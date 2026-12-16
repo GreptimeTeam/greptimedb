@@ -18,12 +18,28 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use arrow::array::{Array, AsArray};
+use arrow::datatypes::{
+    Date32Type, Date64Type, Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type,
+    Int32Type, Int64Type, IntervalDayTimeType, IntervalMonthDayNanoType, IntervalYearMonthType,
+    UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+};
+use arrow_schema::{DataType, IntervalUnit};
 use async_trait::async_trait;
 use auth::{PermissionTableTarget, PermissionTableTargets};
 use catalog::CatalogManagerRef;
+use common_decimal::Decimal128;
 use common_error::ext::{BoxedError, ErrorExt};
 use common_error::status_code::StatusCode;
-use common_query::Output;
+use common_query::native_histogram::is_native_histogram_value_type;
+use common_query::{Output, OutputData};
+use common_recordbatch::{RecordBatch, RecordBatches};
+use common_time::{Date, IntervalDayTime, IntervalMonthDayNano, IntervalYearMonth};
+use datafusion_common::ScalarValue;
+use datatypes::prelude::ConcreteDataType;
+use datatypes::schema::ColumnSchema;
+use datatypes::types::jsonb_to_string;
+use futures::TryStreamExt;
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher, Matchers};
 use promql_parser::parser::{
     AggregateExpr, BinaryExpr, Call, Expr as PromqlExpr, MatrixSelector, ParenExpr, SubqueryExpr,
@@ -31,13 +47,18 @@ use promql_parser::parser::{
 };
 use query::parser::{DEFAULT_LOOKBACK_STRING, PromQuery, QueryLanguageParser, QueryStatement};
 use session::context::{QueryContext, QueryContextRef};
-use snafu::ResultExt;
-
-use crate::error::{ExecuteQuerySnafu, InvalidQuerySnafu, ParsePromQLSnafu, Result};
-use crate::http::prometheus::{
-    Column, get_all_column_names, get_target_column_names, retrieve_labels_name_from_query_result,
-    retrieve_series_from_query_result,
+use snafu::{Location, OptionExt, ResultExt};
+use store_api::metric_engine_consts::{
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
 };
+use table::TableRef;
+
+use crate::error::{
+    CollectRecordbatchSnafu, ConvertScalarValueSnafu, DataFusionSnafu, Error, ExecuteQuerySnafu,
+    InvalidQuerySnafu, NotSupportedSnafu, ParsePromQLSnafu, Result, TableNotFoundSnafu,
+    UnexpectedResultSnafu,
+};
+use crate::http::header::collect_plan_metrics;
 use crate::prom_store::{FIELD_NAME_LABEL, METRIC_NAME_LABEL};
 
 pub const PROMETHEUS_API_VERSION: &str = "v1";
@@ -674,10 +695,8 @@ pub async fn execute_legacy_metadata_queries(
             }
             fetched_labels.retain(|label| labels.contains(label));
             legacy_values.extend(fetched_labels);
-            legacy_values.sort_unstable();
         }
         MetadataPurpose::Series => {
-            let mut rows = Vec::new();
             for query in queries {
                 let Some(target) = resolved_promql_targets(std::slice::from_ref(&query), query_ctx)
                     .and_then(|targets| match targets.as_slice() {
@@ -693,7 +712,7 @@ pub async fn execute_legacy_metadata_queries(
                 let output = handler.do_query_parsed(query, query_ctx.clone()).await;
                 match retrieve_series_from_query_result(
                     output,
-                    &mut rows,
+                    &mut legacy_series,
                     query_ctx,
                     &target,
                     &handler.catalog_manager(),
@@ -706,39 +725,456 @@ pub async fn execute_legacy_metadata_queries(
                     Err(error) => return Err(error),
                 }
             }
-            legacy_series = rows
-                .into_iter()
-                .map(|row| {
-                    let mut metric = String::new();
-                    let mut labels = BTreeMap::new();
-                    for (column, value) in row {
-                        if column.as_str() == METRIC_NAME_LABEL {
-                            metric = value;
-                        } else {
-                            labels.insert(column.as_str().to_string(), value);
-                        }
-                    }
-                    (metric, labels)
-                })
-                .collect();
         }
         MetadataPurpose::LabelValues(_) => {}
     }
 
-    let mut values = legacy_values;
-    values.append(&mut result.values);
-    result.values = values;
-    let mut series = legacy_series;
-    series.append(&mut result.series);
-    result.series = series;
+    legacy_values.append(&mut result.values);
+    result.values = legacy_values;
+    legacy_series.append(&mut result.series);
+    result.series = legacy_series;
     for (name, value) in metrics {
         *result.plan_metrics.entry(name).or_default() += value;
     }
     Ok(())
 }
 
+/// Get all tag column name of the given schema
+pub(crate) async fn get_all_column_names(
+    catalog: &str,
+    schema: &str,
+    manager: &CatalogManagerRef,
+) -> std::result::Result<(HashSet<String>, Vec<String>), catalog::error::Error> {
+    let mut labels = HashSet::new();
+    let mut table_names = Vec::new();
+    let mut tables = manager.tables(catalog, schema, None);
+    while let Some(table) = tables.try_next().await? {
+        if is_internal_metric_table(&table) {
+            continue;
+        }
+        table_names.push(table.table_info().name.clone());
+        extend_tag_column_names(&mut labels, &table);
+    }
+
+    Ok((labels, table_names))
+}
+
+pub(crate) async fn get_target_column_names(
+    targets: &[PermissionTableTarget],
+    manager: &CatalogManagerRef,
+    query_ctx: &QueryContext,
+) -> std::result::Result<HashSet<String>, catalog::error::Error> {
+    let mut labels = HashSet::new();
+    for target in targets {
+        if let Some(table) = manager
+            .table(
+                &target.catalog,
+                &target.schema,
+                &target.table,
+                Some(query_ctx),
+            )
+            .await?
+            && !is_internal_metric_table(&table)
+        {
+            extend_tag_column_names(&mut labels, &table);
+        }
+    }
+    Ok(labels)
+}
+
+fn extend_tag_column_names(labels: &mut HashSet<String>, table: &TableRef) {
+    labels.extend(table.primary_key_columns().filter_map(|column| {
+        (column.name != DATA_SCHEMA_TABLE_ID_COLUMN_NAME
+            && column.name != DATA_SCHEMA_TSID_COLUMN_NAME)
+            .then_some(column.name)
+    }));
+}
+
+pub(crate) fn is_internal_metric_table(table: &TableRef) -> bool {
+    let info = table.table_info();
+    info.is_physical_table() || info.name == common_catalog::consts::METRICS_EXEMPLARS_TABLE
+}
+
+async fn retrieve_series_from_query_result(
+    result: Result<Output>,
+    series: &mut Vec<(String, BTreeMap<String, String>)>,
+    query_ctx: &QueryContext,
+    target: &PermissionTableTarget,
+    manager: &CatalogManagerRef,
+    metrics: &mut HashMap<String, u64>,
+) -> Result<()> {
+    let result = result?;
+
+    // fetch tag list
+    let table = manager
+        .table(
+            &target.catalog,
+            &target.schema,
+            &target.table,
+            Some(query_ctx),
+        )
+        .await?
+        .with_context(|| TableNotFoundSnafu {
+            catalog: &target.catalog,
+            schema: &target.schema,
+            table: &target.table,
+        })?;
+    let tag_columns = table
+        .primary_key_columns()
+        .map(|c| c.name)
+        .collect::<HashSet<_>>();
+
+    match result.data {
+        OutputData::RecordBatches(batches) => {
+            record_batches_to_series(batches, series, &target.table, &tag_columns)
+        }
+        OutputData::Stream(stream) => {
+            let batches = RecordBatches::try_collect(stream)
+                .await
+                .context(CollectRecordbatchSnafu)?;
+            record_batches_to_series(batches, series, &target.table, &tag_columns)
+        }
+        OutputData::AffectedRows(_) => Err(Error::UnexpectedResult {
+            reason: "expected data result, but got affected rows".to_string(),
+            location: Location::default(),
+        }),
+    }?;
+
+    if let Some(ref plan) = result.meta.plan {
+        collect_plan_metrics(plan, &mut [metrics]);
+    }
+    Ok(())
+}
+
+/// Retrieve labels name from query result
+async fn retrieve_labels_name_from_query_result(
+    result: Result<Output>,
+    labels: &mut HashSet<String>,
+    metrics: &mut HashMap<String, u64>,
+) -> Result<()> {
+    let result = result?;
+    match result.data {
+        OutputData::RecordBatches(batches) => record_batches_to_labels_name(batches, labels),
+        OutputData::Stream(stream) => {
+            let batches = RecordBatches::try_collect(stream)
+                .await
+                .context(CollectRecordbatchSnafu)?;
+            record_batches_to_labels_name(batches, labels)
+        }
+        OutputData::AffectedRows(_) => UnexpectedResultSnafu {
+            reason: "expected data result, but got affected rows".to_string(),
+        }
+        .fail(),
+    }?;
+    if let Some(ref plan) = result.meta.plan {
+        collect_plan_metrics(plan, &mut [metrics]);
+    }
+    Ok(())
+}
+
+fn record_batches_to_series(
+    batches: RecordBatches,
+    series: &mut Vec<(String, BTreeMap<String, String>)>,
+    table_name: &str,
+    tag_columns: &HashSet<String>,
+) -> Result<()> {
+    for batch in batches.iter() {
+        // project record batch to only contains tag columns
+        let projection = batch
+            .schema
+            .column_schemas()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, col)| {
+                if tag_columns.contains(&col.name) {
+                    Some(idx)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        let batch = batch
+            .try_project(&projection)
+            .context(CollectRecordbatchSnafu)?;
+
+        let mut writer = RowWriter::new(table_name);
+        writer.write(batch, series)?;
+    }
+    Ok(())
+}
+
+/// Retrieve labels name from record batches
+fn record_batches_to_labels_name(
+    batches: RecordBatches,
+    labels: &mut HashSet<String>,
+) -> Result<()> {
+    let mut column_indices = Vec::new();
+    let mut value_column_indices = Vec::new();
+    for (i, column) in batches.schema().column_schemas().iter().enumerate() {
+        if is_prometheus_value_column(&column.data_type) {
+            value_column_indices.push(i);
+        }
+        column_indices.push(i);
+    }
+
+    if value_column_indices.is_empty() {
+        return Err(Error::Internal {
+            err_msg: "no value column found".to_string(),
+        });
+    }
+
+    for batch in batches.iter() {
+        let names = column_indices
+            .iter()
+            .map(|c| batches.schema().column_name_by_index(*c).to_string())
+            .collect::<Vec<_>>();
+
+        let value_columns = value_column_indices
+            .iter()
+            .map(|i| batch.column(*i))
+            .collect::<Vec<_>>();
+
+        for row_index in 0..batch.num_rows() {
+            // if all value columns are null, skip this row
+            if value_columns.iter().all(|c| c.is_null(row_index)) {
+                continue;
+            }
+
+            // if a value is not null, record the tag name and return
+            names.iter().for_each(|name| {
+                let _ = labels.insert(name.clone());
+            });
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+fn is_prometheus_value_column(data_type: &ConcreteDataType) -> bool {
+    matches!(data_type, ConcreteDataType::Float64(_)) || is_native_histogram_value_type(data_type)
+}
+
+/// Writer from a row in the record batch to a Prometheus time series:
+///
+/// `{__name__="<metric name>", <label name>="<label value>", ...}`
+///
+/// The metrics name is the table name; label names are the column names and
+/// the label values are the corresponding row values (all are converted to strings).
+struct RowWriter {
+    table_name: String,
+    metric: Option<String>,
+    labels: BTreeMap<String, String>,
+}
+
+impl RowWriter {
+    fn new(table_name: &str) -> Self {
+        Self {
+            table_name: table_name.to_string(),
+            metric: None,
+            labels: BTreeMap::new(),
+        }
+    }
+
+    fn insert(&mut self, column: &str, value: impl ToString) {
+        if column == METRIC_NAME_LABEL {
+            self.metric = Some(value.to_string());
+        } else {
+            self.labels.insert(column.to_string(), value.to_string());
+        }
+    }
+
+    fn insert_bytes(&mut self, column_schema: &ColumnSchema, bytes: &[u8]) -> Result<()> {
+        let column_name = column_schema.name.as_str();
+
+        if column_schema.data_type.is_json() {
+            let s = jsonb_to_string(bytes).context(ConvertScalarValueSnafu)?;
+            self.insert(column_name, s);
+        } else {
+            let hex = bytes
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<String>>()
+                .join("");
+            self.insert(column_name, hex);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> (String, BTreeMap<String, String>) {
+        let metric = self
+            .metric
+            .take()
+            .unwrap_or_else(|| self.table_name.clone());
+        let labels = std::mem::take(&mut self.labels);
+        (metric, labels)
+    }
+
+    fn write(
+        &mut self,
+        record_batch: RecordBatch,
+        series: &mut Vec<(String, BTreeMap<String, String>)>,
+    ) -> Result<()> {
+        let schema = record_batch.schema.clone();
+        let record_batch = record_batch.into_df_record_batch();
+        for i in 0..record_batch.num_rows() {
+            for (j, array) in record_batch.columns().iter().enumerate() {
+                let column = schema.column_name_by_index(j);
+
+                // Prometheus has no NULL label value: an absent tag is an absent label.
+                if array.is_null(i) {
+                    continue;
+                }
+
+                match array.data_type() {
+                    DataType::Null => {}
+                    DataType::Boolean => {
+                        let array = array.as_boolean();
+                        let v = array.value(i);
+                        self.insert(column, v);
+                    }
+                    DataType::UInt8 => {
+                        let array = array.as_primitive::<UInt8Type>();
+                        let v = array.value(i);
+                        self.insert(column, v);
+                    }
+                    DataType::UInt16 => {
+                        let array = array.as_primitive::<UInt16Type>();
+                        let v = array.value(i);
+                        self.insert(column, v);
+                    }
+                    DataType::UInt32 => {
+                        let array = array.as_primitive::<UInt32Type>();
+                        let v = array.value(i);
+                        self.insert(column, v);
+                    }
+                    DataType::UInt64 => {
+                        let array = array.as_primitive::<UInt64Type>();
+                        let v = array.value(i);
+                        self.insert(column, v);
+                    }
+                    DataType::Int8 => {
+                        let array = array.as_primitive::<Int8Type>();
+                        let v = array.value(i);
+                        self.insert(column, v);
+                    }
+                    DataType::Int16 => {
+                        let array = array.as_primitive::<Int16Type>();
+                        let v = array.value(i);
+                        self.insert(column, v);
+                    }
+                    DataType::Int32 => {
+                        let array = array.as_primitive::<Int32Type>();
+                        let v = array.value(i);
+                        self.insert(column, v);
+                    }
+                    DataType::Int64 => {
+                        let array = array.as_primitive::<Int64Type>();
+                        let v = array.value(i);
+                        self.insert(column, v);
+                    }
+                    DataType::Float32 => {
+                        let array = array.as_primitive::<Float32Type>();
+                        let v = array.value(i);
+                        self.insert(column, v);
+                    }
+                    DataType::Float64 => {
+                        let array = array.as_primitive::<Float64Type>();
+                        let v = array.value(i);
+                        self.insert(column, v);
+                    }
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+                        let v = datatypes::arrow_array::string_array_value(array, i);
+                        self.insert(column, v);
+                    }
+                    DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
+                        let v = datatypes::arrow_array::binary_array_value(array, i);
+                        let column_schema = &schema.column_schemas()[j];
+                        self.insert_bytes(column_schema, v)?;
+                    }
+                    DataType::Date32 => {
+                        let array = array.as_primitive::<Date32Type>();
+                        let v = Date::new(array.value(i));
+                        self.insert(column, v);
+                    }
+                    DataType::Date64 => {
+                        let array = array.as_primitive::<Date64Type>();
+                        // `Date64` values are milliseconds representation of `Date32` values,
+                        // according to its specification. So we convert the `Date64` value here to
+                        // the `Date32` value to process them unified.
+                        let v = Date::new((array.value(i) / 86_400_000) as i32);
+                        self.insert(column, v);
+                    }
+                    DataType::Timestamp(_, _) => {
+                        let v = datatypes::arrow_array::timestamp_array_value(array, i);
+                        self.insert(column, v.to_iso8601_string());
+                    }
+                    DataType::Time32(_) | DataType::Time64(_) => {
+                        let v = datatypes::arrow_array::time_array_value(array, i);
+                        self.insert(column, v.to_iso8601_string());
+                    }
+                    DataType::Interval(interval_unit) => match interval_unit {
+                        IntervalUnit::YearMonth => {
+                            let array = array.as_primitive::<IntervalYearMonthType>();
+                            let v: IntervalYearMonth = array.value(i).into();
+                            self.insert(column, v.to_iso8601_string());
+                        }
+                        IntervalUnit::DayTime => {
+                            let array = array.as_primitive::<IntervalDayTimeType>();
+                            let v: IntervalDayTime = array.value(i).into();
+                            self.insert(column, v.to_iso8601_string());
+                        }
+                        IntervalUnit::MonthDayNano => {
+                            let array = array.as_primitive::<IntervalMonthDayNanoType>();
+                            let v: IntervalMonthDayNano = array.value(i).into();
+                            self.insert(column, v.to_iso8601_string());
+                        }
+                    },
+                    DataType::Duration(_) => {
+                        let d = datatypes::arrow_array::duration_array_value(array, i);
+                        self.insert(column, d);
+                    }
+                    DataType::List(_) => {
+                        let v = ScalarValue::try_from_array(array, i).context(DataFusionSnafu)?;
+                        self.insert(column, v);
+                    }
+                    DataType::Struct(_) => {
+                        let v = ScalarValue::try_from_array(array, i).context(DataFusionSnafu)?;
+                        self.insert(column, v);
+                    }
+                    DataType::Decimal128(precision, scale) => {
+                        let array = array.as_primitive::<Decimal128Type>();
+                        let v = Decimal128::new(array.value(i), *precision, *scale);
+                        self.insert(column, v);
+                    }
+                    _ => {
+                        return NotSupportedSnafu {
+                            feat: format!("convert {} to http value", array.data_type()),
+                        }
+                        .fail();
+                    }
+                }
+            }
+
+            series.push(self.finish())
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use catalog::memory::MemoryCatalogManager;
+    use catalog::{RegisterSchemaRequest, RegisterTableRequest};
+    use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
+    use common_query::native_histogram::{
+        CounterResetHint, NativeHistogram, build_histogram_array, native_histogram_value_type,
+    };
+    use common_query::prelude::greptime_native_histogram;
+    use datatypes::schema::Schema;
+    use datatypes::vectors::{StringVector, StructVector};
+    use table::metadata::{TableInfoBuilder, TableMetaBuilder, TableType, TableVersion};
+    use table::test_util::EmptyTable;
+
     use super::*;
 
     #[test]
@@ -783,6 +1219,171 @@ mod tests {
         assert!(
             resolve_schema_from_matchers(&[Matcher::new(MatchOp::Equal, "__database__", "",)])
                 .is_err()
+        );
+    }
+    #[tokio::test]
+    async fn test_get_target_column_names_uses_selected_schema() {
+        let manager = MemoryCatalogManager::with_default_setup();
+        manager
+            .register_schema_sync(RegisterSchemaRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: "private".to_string(),
+            })
+            .unwrap();
+
+        for (schema_name, tag_name, table_id) in [
+            (DEFAULT_SCHEMA_NAME, "public_tag", 2048),
+            ("private", "private_tag", 2049),
+        ] {
+            let schema = Arc::new(Schema::new(vec![
+                ColumnSchema::new(
+                    "greptime_timestamp",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                )
+                .with_time_index(true),
+                ColumnSchema::new(tag_name, ConcreteDataType::string_datatype(), false),
+                ColumnSchema::new("value", ConcreteDataType::float64_datatype(), true),
+            ]));
+            let meta = TableMetaBuilder::empty()
+                .schema(schema)
+                .primary_key_indices(vec![1])
+                .engine("metric".to_string())
+                .next_column_id(3)
+                .build()
+                .unwrap();
+            let table_info = TableInfoBuilder::default()
+                .table_id(table_id)
+                .table_version(0 as TableVersion)
+                .name("cpu")
+                .catalog_name(DEFAULT_CATALOG_NAME)
+                .schema_name(schema_name)
+                .table_type(TableType::Base)
+                .meta(meta)
+                .build()
+                .unwrap();
+            manager
+                .register_table_sync(RegisterTableRequest {
+                    catalog: DEFAULT_CATALOG_NAME.to_string(),
+                    schema: schema_name.to_string(),
+                    table_name: "cpu".to_string(),
+                    table_id,
+                    table: EmptyTable::from_table_info(&table_info),
+                })
+                .unwrap();
+        }
+
+        let query_ctx = Arc::new(QueryContext::with(
+            DEFAULT_CATALOG_NAME,
+            DEFAULT_SCHEMA_NAME,
+        ));
+        let queries = [ParsedPromQuery::parse(
+            PromQuery {
+                query: r#"{__name__="cpu",__schema__="private"}"#.to_string(),
+                ..Default::default()
+            },
+            &query_ctx,
+        )
+        .unwrap()];
+        let targets = resolved_promql_targets(&queries, &query_ctx).unwrap();
+        let manager: CatalogManagerRef = manager;
+
+        assert_eq!(
+            get_target_column_names(&targets, &manager, &query_ctx)
+                .await
+                .unwrap(),
+            HashSet::from(["private_tag".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_record_batches_to_labels_name_accepts_native_histogram_value() {
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new("host", ConcreteDataType::string_datatype(), false),
+            ColumnSchema::new(
+                greptime_native_histogram(),
+                native_histogram_value_type().clone(),
+                true,
+            ),
+        ]));
+        let batch = RecordBatch::new_empty(schema.clone());
+        let batches = RecordBatches::try_new(schema.clone(), vec![batch]).unwrap();
+        let mut labels = HashSet::new();
+
+        record_batches_to_labels_name(batches, &mut labels).unwrap();
+
+        assert!(labels.is_empty());
+
+        let histogram = NativeHistogram {
+            schema: 0,
+            zero_threshold: 0.001,
+            sum: 1.0,
+            reset_hint: CounterResetHint::Unknown,
+            start_timestamp: None,
+            custom_values: vec![],
+            positive_spans: vec![],
+            negative_spans: vec![],
+            count: 1.0,
+            zero_count: 1.0,
+            positive_buckets: vec![],
+            negative_buckets: vec![],
+        };
+        let histogram_array = build_histogram_array(&[Some(histogram)]);
+        let histogram_array = histogram_array
+            .as_any()
+            .downcast_ref::<arrow::array::StructArray>()
+            .unwrap()
+            .clone();
+        let ConcreteDataType::Struct(histogram_type) = native_histogram_value_type().clone() else {
+            unreachable!("native histogram type must be a struct")
+        };
+        let batch = RecordBatch::new(
+            schema.clone(),
+            vec![
+                Arc::new(StringVector::from(vec![Some("localhost")])) as _,
+                Arc::new(StructVector::try_new(histogram_type, histogram_array).unwrap()) as _,
+            ],
+        )
+        .unwrap();
+        let batches = RecordBatches::try_new(schema, vec![batch]).unwrap();
+
+        record_batches_to_labels_name(batches, &mut labels).unwrap();
+
+        assert_eq!(
+            labels,
+            HashSet::from(["host".to_string(), greptime_native_histogram().to_string(),])
+        );
+    }
+
+    #[test]
+    fn test_record_batches_to_series_omits_null_tags() {
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new("job", ConcreteDataType::string_datatype(), true),
+            ColumnSchema::new("az", ConcreteDataType::string_datatype(), true),
+        ]));
+        let batch = RecordBatch::new(
+            schema.clone(),
+            vec![
+                Arc::new(StringVector::from(vec![Some("late"), None])) as _,
+                Arc::new(StringVector::from(vec![None::<&str>, None])) as _,
+            ],
+        )
+        .unwrap();
+        let batches = RecordBatches::try_new(schema, vec![batch]).unwrap();
+        let tag_columns = HashSet::from(["job".to_string(), "az".to_string()]);
+        let mut series = Vec::new();
+
+        record_batches_to_series(batches, &mut series, "series_api", &tag_columns).unwrap();
+
+        assert_eq!(
+            series,
+            vec![
+                (
+                    "series_api".to_string(),
+                    BTreeMap::from([("job".to_string(), "late".to_string())]),
+                ),
+                ("series_api".to_string(), BTreeMap::new()),
+            ]
         );
     }
 }
