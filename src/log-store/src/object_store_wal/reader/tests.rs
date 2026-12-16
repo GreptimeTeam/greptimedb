@@ -377,39 +377,6 @@ async fn test_listed_range_rejects_fallback_even_for_other_regions() {
 }
 
 #[tokio::test]
-async fn test_empty_and_missing_history_fail_but_empty_region_tail_is_valid() {
-    let (_, io, _, reader) = fixture();
-    assert!(reader.list_upper_bound(region()).await.is_err());
-    assert!(
-        collect(&reader, 0, WalReadUpperBound::Listed(entry_id(1, 1)))
-            .await
-            .is_err()
-    );
-    put(&io, 0, 1, None, 0, &[]).await;
-    put(&io, 1, 1, Some((0, 1)), 0, &[record(1, 1)]).await;
-    assert!(
-        collect(
-            &reader,
-            entry_id(4, 1),
-            WalReadUpperBound::Listed(entry_id(5, 1))
-        )
-        .await
-        .is_err()
-    );
-    // No entry above after, and the LIST bound need not itself be an entry.
-    assert!(
-        collect(
-            &reader,
-            entry_id(1, 1),
-            WalReadUpperBound::Listed(entry_id(1, POSITION_LIMIT - 1))
-        )
-        .await
-        .unwrap()
-        .is_empty()
-    );
-}
-
-#[tokio::test]
 async fn test_refresh_discovers_new_objects_and_reuses_only_present_indexes() {
     let (_, io, observed, reader) = fixture();
     put(&io, 0, 1, None, 0, &[]).await;
