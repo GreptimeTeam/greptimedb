@@ -10034,10 +10034,13 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
     assert_eq!(StatusCode::OK, status, "{body}");
     assert_eq!(labels, body);
 
-    for flag in ["", "&experimental_narthex=false"] {
+    for (match_suffix, labels_suffix) in [
+        ("", ""),
+        ("&experimental_narthex=false", "?experimental_narthex=false"),
+    ] {
         for endpoint in ["labels", "series", "label/pod/values"] {
             let path = format!(
-                "/v1/prometheus/api/v1/{endpoint}?match[]=flat_metric&start=0&end=10000{flag}"
+                "/v1/prometheus/api/v1/{endpoint}?match[]=flat_metric&start=0&end=10000{match_suffix}"
             );
             let (status, body) = get(&client, &path).await;
             assert_eq!(StatusCode::OK, status, "{path}: {body}");
@@ -10048,7 +10051,7 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
             }
             route.take_promql_executions();
         }
-        let path = format!("/v1/prometheus/api/v1/labels{flag}");
+        let path = format!("/v1/prometheus/api/v1/labels{labels_suffix}");
         let (status, body) = get(&client, &path).await;
         assert_eq!(StatusCode::OK, status, "{path}: {body}");
         assert_eq!(catalog_labels, body, "{path}");
