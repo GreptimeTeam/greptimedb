@@ -582,9 +582,7 @@ pub fn evaluated_frame_stages(
     let NativeType::Samples(schema) = &tree.root().output else {
         return None;
     };
-    if schema.eval_grid.is_none() {
-        return None;
-    }
+    schema.eval_grid.as_ref()?;
     let schema = Arc::clone(schema);
     let frame = FusedSeries::series_frame_schema(&tree).ok()?;
     let frame = DFSchema::try_from(frame.as_ref().clone()).ok()?;
