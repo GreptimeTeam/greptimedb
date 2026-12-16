@@ -955,14 +955,8 @@ pub async fn labels_query(
     }
 
     let mut selectors = Vec::new();
-    let mut targets = Vec::new();
     for query in queries {
-        try_call_return_response!(normalize_match_selector(
-            query,
-            &query_ctx,
-            &mut selectors,
-            &mut targets,
-        ));
+        try_call_return_response!(normalize_match_selector(query, &query_ctx, &mut selectors));
     }
     let MetadataQueryResult {
         values: metadata_labels,
@@ -976,7 +970,6 @@ pub async fn labels_query(
             MetadataPurpose::Labels,
             start_arg.as_deref(),
             end_arg.as_deref(),
-            targets,
         )
         .await
     );
@@ -2122,7 +2115,6 @@ pub async fn label_values_query(
     }
 
     let mut selectors = Vec::new();
-    let mut targets = Vec::new();
     if matches.is_empty() {
         selectors.push(MetadataSelector {
             query: String::new(),
@@ -2130,7 +2122,7 @@ pub async fn label_values_query(
             name_matchers: Vec::new(),
             matchers: Vec::new(),
             exact_metric: None,
-            promql_fallback: false,
+            vector_selector: Some(VectorSelector::default()),
         });
     } else {
         for selector in matches {
@@ -2138,14 +2130,7 @@ pub async fn label_values_query(
                 selector,
                 &query_ctx,
                 &mut selectors,
-                &mut targets,
             ));
-        }
-        if selectors.iter().any(|selector| selector.promql_fallback) {
-            return PrometheusJsonResponse::error(
-                StatusCode::InvalidArguments,
-                "selector shape is not supported for label values",
-            );
         }
     }
 
@@ -2157,7 +2142,6 @@ pub async fn label_values_query(
             MetadataPurpose::LabelValues(label_name),
             params.start.as_deref(),
             params.end.as_deref(),
-            targets,
         )
         .await
     );
@@ -2296,14 +2280,7 @@ async fn query_metadata_batch(
     purpose: MetadataPurpose,
     start: Option<&str>,
     end: Option<&str>,
-    targets: Vec<PermissionTableTarget>,
 ) -> Result<MetadataQueryResult> {
-    handler.check_query_permission(&[], query_ctx).await?;
-    if !targets.is_empty() {
-        handler
-            .check_query_target_permission(PermissionTableTargets::resolved(targets), query_ctx)
-            .await?;
-    }
     let start = parse_optional_promql_timestamp(start)?;
     let end = parse_optional_promql_timestamp(end)?;
     handler
@@ -2311,19 +2288,34 @@ async fn query_metadata_batch(
         .await
 }
 
+fn plain_selector(name_matchers: &[Matcher], matchers: &[Matcher]) -> VectorSelector {
+    let mut all = name_matchers.to_vec();
+    all.extend(matchers.iter().cloned());
+    VectorSelector {
+        name: None,
+        matchers: Matchers::new(all),
+        offset: None,
+        at: None,
+    }
+}
+
 fn normalize_match_selector(
     query: String,
     query_ctx: &QueryContext,
     selectors: &mut Vec<MetadataSelector>,
-    targets: &mut Vec<PermissionTableTarget>,
 ) -> Result<()> {
     let expr = promql_parser::parser::parse(&query)
         .map_err(|reason| InvalidQuerySnafu { reason }.build())?;
     let selector = match expr {
         PromqlExpr::VectorSelector(selector) => selector,
         expr => {
-            let (PermissionTableTargets::Resolved(mut found), unresolved) =
-                static_promql_targets(&expr, query_ctx)?;
+            let (static_targets, unresolved) = static_promql_targets(&expr, query_ctx)?;
+            let PermissionTableTargets::Resolved(mut found) = static_targets else {
+                return InvalidQuerySnafu {
+                    reason: "expected vector selector".to_string(),
+                }
+                .fail();
+            };
             if unresolved != 0 || found.len() != 1 {
                 return InvalidQuerySnafu {
                     reason: "expected vector selector".to_string(),
@@ -2333,18 +2325,13 @@ fn normalize_match_selector(
             let Some(target) = found.pop() else {
                 return Ok(());
             };
-            let schema = target.schema.clone();
-            let metric = target.table.clone();
-            if !targets.contains(&target) {
-                targets.push(target);
-            }
             selectors.push(MetadataSelector {
                 query,
-                schema,
+                schema: target.schema,
                 name_matchers: Vec::new(),
                 matchers: Vec::new(),
-                exact_metric: Some(metric),
-                promql_fallback: true,
+                exact_metric: Some(target.table),
+                vector_selector: None,
             });
             return Ok(());
         }
@@ -2355,20 +2342,14 @@ fn normalize_match_selector(
                 let schema = resolve_schema_from_matchers(&group.matchers)?
                     .unwrap_or_else(|| query_ctx.current_schema().to_string());
                 let exact_metric = exact_metric_name(&group.name_matchers)?;
-                if let Some(metric) = &exact_metric {
-                    let target =
-                        PermissionTableTarget::new(query_ctx.current_catalog(), &schema, metric);
-                    if !targets.contains(&target) {
-                        targets.push(target);
-                    }
-                }
+                let vector_selector = plain_selector(&group.name_matchers, &group.matchers);
                 selectors.push(MetadataSelector {
                     query: query.clone(),
                     schema,
                     name_matchers: group.name_matchers,
                     matchers: group.matchers,
                     exact_metric,
-                    promql_fallback: false,
+                    vector_selector: Some(vector_selector),
                 });
             }
             Ok(())
@@ -2379,24 +2360,66 @@ fn normalize_match_selector(
                 Some(_) => None,
                 None => exact_metric_name(&selector.matchers.find_matchers(METRIC_NAME))?,
             };
-            let Some(metric) = metric else {
-                return Err(error);
-            };
-            let schema = resolve_schema_from_matchers(&selector.matchers.matchers)
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| query_ctx.current_schema().to_string());
-            let target = PermissionTableTarget::new(query_ctx.current_catalog(), &schema, &metric);
-            if !targets.contains(&target) {
-                targets.push(target);
+            if let Some(metric) = metric {
+                let schema = resolve_schema_from_matchers(&selector.matchers.matchers)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| query_ctx.current_schema().to_string());
+                let mut name_matchers = Vec::new();
+                if let Some(name) = &selector.name
+                    && !name.is_empty()
+                {
+                    name_matchers.push(Matcher::new(MatchOp::Equal, METRIC_NAME, name));
+                }
+                name_matchers.extend(selector.matchers.find_matchers(METRIC_NAME));
+                let matchers = selector
+                    .matchers
+                    .matchers
+                    .iter()
+                    .filter(|matcher| matcher.name != METRIC_NAME)
+                    .cloned()
+                    .collect();
+                selectors.push(MetadataSelector {
+                    query,
+                    schema,
+                    name_matchers,
+                    matchers,
+                    exact_metric: Some(metric),
+                    vector_selector: Some(selector),
+                });
+                return Ok(());
             }
+
+            let name_matchers = selector.matchers.find_matchers(METRIC_NAME);
+            let expandable = selector.name.is_none()
+                && selector.matchers.or_matchers.is_empty()
+                && name_matchers.len() == 1
+                && name_matchers[0].op != MatchOp::Equal
+                && !name_matchers[0].is_match("")
+                && !selector
+                    .matchers
+                    .matchers
+                    .iter()
+                    .any(|matcher| matcher.name == FIELD_NAME_LABEL);
+            if !expandable {
+                return Err(error);
+            }
+            let schema = resolve_schema_from_matchers(&selector.matchers.matchers)?
+                .unwrap_or_else(|| query_ctx.current_schema().to_string());
+            let matchers = selector
+                .matchers
+                .matchers
+                .iter()
+                .filter(|matcher| matcher.name != METRIC_NAME)
+                .cloned()
+                .collect();
             selectors.push(MetadataSelector {
                 query,
                 schema,
-                name_matchers: Vec::new(),
-                matchers: Vec::new(),
-                exact_metric: Some(metric),
-                promql_fallback: true,
+                name_matchers,
+                matchers,
+                exact_metric: None,
+                vector_selector: Some(selector),
             });
             Ok(())
         }
@@ -2897,14 +2920,8 @@ pub async fn series_query(
         .start_timer();
 
     let mut selectors = Vec::new();
-    let mut targets = Vec::new();
     for query in queries {
-        try_call_return_response!(normalize_match_selector(
-            query,
-            &query_ctx,
-            &mut selectors,
-            &mut targets,
-        ));
+        try_call_return_response!(normalize_match_selector(query, &query_ctx, &mut selectors));
     }
     let MetadataQueryResult {
         series: metadata_series,
@@ -2918,7 +2935,6 @@ pub async fn series_query(
             MetadataPurpose::Series,
             start_arg.as_deref(),
             end_arg.as_deref(),
-            targets,
         )
         .await
     );
@@ -3268,8 +3284,33 @@ mod tests {
             _: Option<SystemTime>,
             ctx: &QueryContextRef,
         ) -> Result<MetadataQueryResult> {
+            PrometheusHandler::check_query_permission(self, &[], ctx).await?;
+            let mut exact_targets = Vec::new();
+            for selector in &selectors {
+                let Some(metric) = &selector.exact_metric else {
+                    continue;
+                };
+                let target = PermissionTableTarget::new(
+                    ctx.current_catalog(),
+                    selector.schema.as_str(),
+                    metric.as_str(),
+                );
+                if !exact_targets.contains(&target) {
+                    exact_targets.push(target);
+                }
+            }
+            if !exact_targets.is_empty() {
+                PrometheusHandler::check_query_target_permission(
+                    self,
+                    PermissionTableTargets::resolved(exact_targets),
+                    ctx,
+                )
+                .await?;
+            }
+
             let mut result = MetadataQueryResult::default();
             for selector in selectors {
+                let plain = selector.is_plain();
                 if let Some(metric) = selector.exact_metric.clone() {
                     let table = self
                         .catalog_manager
@@ -3282,8 +3323,8 @@ mod tests {
                         }
                         None => false,
                     };
-                    if selector.promql_fallback {
-                        if is_narthex {
+                    if !plain {
+                        if is_narthex || matches!(&purpose, MetadataPurpose::LabelValues(_)) {
                             return InvalidQuerySnafu {
                                 reason: "unsupported selector shape".to_string(),
                             }
@@ -3330,9 +3371,45 @@ mod tests {
                     }
                     continue;
                 }
+                if !plain {
+                    let expandable = matches!(&purpose, MetadataPurpose::Series)
+                        && selector.name_matchers.len() == 1
+                        && selector.name_matchers[0].op != MatchOp::Equal
+                        && !selector.name_matchers[0].is_match("")
+                        && selector.vector_selector.as_ref().is_some_and(|selector| {
+                            selector.name.is_none()
+                                && selector.matchers.or_matchers.is_empty()
+                                && !selector
+                                    .matchers
+                                    .matchers
+                                    .iter()
+                                    .any(|matcher| matcher.name == FIELD_NAME_LABEL)
+                        });
+                    if !expandable {
+                        return InvalidQuerySnafu {
+                            reason: "unsupported selector shape".to_string(),
+                        }
+                        .fail();
+                    }
+                }
                 let (narthex, legacy_names) = self
                     .test_metadata_candidates(&selector.schema, &selector.name_matchers, ctx)
                     .await?;
+                if !plain {
+                    if !narthex.is_empty() {
+                        return InvalidQuerySnafu {
+                            reason: "unsupported selector shape".to_string(),
+                        }
+                        .fail();
+                    }
+                    if !legacy_names.is_empty() {
+                        result.legacy_queries.push(LegacyQuery {
+                            query: selector.query,
+                            metric_names: Some(legacy_names),
+                        });
+                    }
+                    continue;
+                }
                 match &purpose {
                     MetadataPurpose::Labels | MetadataPurpose::Series => {
                         for name in narthex {
@@ -5450,6 +5527,78 @@ mod tests {
         let handler = narthex_selector_test_handler(true, None);
         let response = query_series_response(handler.clone(), vec!["nx_requests"]).await;
         assert_eq!(Some(StatusCode::PermissionDenied), response.status_code);
+        assert!(handler.queries.lock().unwrap().is_empty());
+        assert!(handler.label_lookups.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn regex_offset_selector_expands_authorized_legacy_targets_with_offset() {
+        let handler = narthex_selector_test_handler(false, None);
+        let selector = r#"{__name__=~"pq_requests"} offset 1m"#;
+        let response = query_series_response(handler.clone(), vec![selector]).await;
+        assert!(response.status_code.is_none(), "{:?}", response.error);
+        assert_eq!(handler.ordered_outputs.lock().unwrap().len(), 1);
+        let queries = handler.queries.lock().unwrap().clone();
+        assert_eq!(queries.len(), 1);
+        assert_eq!(
+            retrieve_exact_metric_name_from_promql(&queries[0]).as_deref(),
+            Some("pq_requests")
+        );
+        assert!(!queries[0].contains("=~"), "{}", queries[0]);
+        assert!(queries[0].contains("offset 1m"), "{}", queries[0]);
+        assert!(handler.label_lookups.lock().unwrap().is_empty());
+
+        let handler = narthex_selector_test_handler(false, Some("denied"));
+        let response = query_series_response(
+            handler.clone(),
+            vec![r#"{__name__=~"pq_requests|denied"} offset 1m"#],
+        )
+        .await;
+        assert!(response.status_code.is_none(), "{:?}", response.error);
+        assert_eq!(handler.ordered_outputs.lock().unwrap().len(), 1);
+        let queries = handler.queries.lock().unwrap().clone();
+        assert_eq!(queries.len(), 1);
+        assert_eq!(
+            retrieve_exact_metric_name_from_promql(&queries[0]).as_deref(),
+            Some("pq_requests")
+        );
+        assert!(queries[0].contains("offset 1m"), "{}", queries[0]);
+
+        let handler = narthex_selector_test_handler(false, None);
+        let response = query_series_response(
+            handler.clone(),
+            vec![r#"{__name__=~"nx_requests"} offset 1m"#],
+        )
+        .await;
+        assert_eq!(Some(StatusCode::InvalidArguments), response.status_code);
+        for selector in [
+            r#"{__name__=~"pq_requests", __name__=~"preserved"} offset 1m"#,
+            r#"{__name__=~"pq_requests" or job="demo"} offset 1m"#,
+        ] {
+            handler.queries.lock().unwrap().clear();
+            handler.ordered_outputs.lock().unwrap().clear();
+            let response = query_series_response(handler.clone(), vec![selector]).await;
+            assert_eq!(
+                Some(StatusCode::InvalidArguments),
+                response.status_code,
+                "{selector}"
+            );
+        }
+        for response in [
+            query_labels_response(
+                handler.clone(),
+                vec![r#"{__name__=~"pq_requests"} offset 1m"#],
+            )
+            .await,
+            query_label_values_response(
+                handler.clone(),
+                "host",
+                vec![r#"{__name__=~"pq_requests"} offset 1m"#],
+            )
+            .await,
+        ] {
+            assert_eq!(Some(StatusCode::InvalidArguments), response.status_code);
+        }
         assert!(handler.queries.lock().unwrap().is_empty());
         assert!(handler.label_lookups.lock().unwrap().is_empty());
     }
