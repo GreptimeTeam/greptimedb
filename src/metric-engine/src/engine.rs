@@ -826,8 +826,14 @@ impl MetricEngineInner {
 mod test {
     use std::assert_matches;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use api::v1::Rows;
+    use common_meta::ddl::table_meta::TableMetadataAllocator;
+    use common_meta::ddl::test_util::test_create_physical_table_task;
+    use common_meta::kv_backend::memory::MemoryKvBackend;
+    use common_meta::sequence::SequenceBuilder;
+    use common_meta::wal_provider::{WalProvider, serialize_wal_options};
     use common_recordbatch::RecordBatches;
     use common_telemetry::info;
     use common_wal::options::{KafkaWalOptions, WalOptions};
@@ -835,7 +841,7 @@ mod test {
     use mito2::test_util::{kafka_log_store_factory, prepare_test_for_kafka_log_store};
     use rstest::rstest;
     use store_api::metric_engine_consts::PHYSICAL_TABLE_METADATA_KEY;
-    use store_api::mito_engine_options::WAL_OPTIONS_KEY;
+    use store_api::mito_engine_options::{SKIP_WAL_KEY, WAL_OPTIONS_KEY};
     use store_api::region_request::{
         PathType, RegionCancelCompactionRequest, RegionCleanUpRequest, RegionCloseRequest,
         RegionDiscardPendingTailsRequest, RegionDropRequest, RegionFlushRequest, RegionOpenRequest,
@@ -1275,6 +1281,209 @@ mod test {
                 .logical_regions()
                 .contains_key(&env.default_logical_region_id())
         );
+    }
+
+    /// Opens the default physical region and returns whether its logical region is there.
+    async fn open_finds_logical_region(
+        env: &TestEnv,
+        options: Vec<(String, String)>,
+        skip_wal_replay: bool,
+    ) -> bool {
+        let mut request = open_default_physical_region_request();
+        request.options.extend(options);
+        request.skip_wal_replay = skip_wal_replay;
+        let engine = env.metric();
+        engine
+            .handle_request(
+                env.default_physical_region_id(),
+                RegionRequest::Open(request),
+            )
+            .await
+            .unwrap();
+        engine.is_logical_region(env.default_logical_region_id())
+    }
+
+    /// A crash keeps the logical tables of a physical table created with `skip_wal`, whose rows
+    /// it may lose.
+    #[tokio::test]
+    async fn test_crash_keeps_logical_region_of_skip_wal_physical_table() {
+        let mut env = TestEnv::new().await;
+        // The periodic metadata flush must not persist the logical region before the crash.
+        env.metric().inner.flush_task.stop().await.unwrap();
+        let (physical_region_id, logical_region_id) = (
+            env.default_physical_region_id(),
+            env.default_logical_region_id(),
+        );
+
+        let mut task = test_create_physical_table_task("phy");
+        let table_options = &mut task.table_info.meta.options;
+        table_options.skip_wal = true;
+        table_options
+            .extra_options
+            .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new());
+        let allocator = TableMetadataAllocator::new(
+            Arc::new(SequenceBuilder::new("test", Arc::new(MemoryKvBackend::new())).build()),
+            Arc::new(WalProvider::RaftEngine),
+        );
+        let metadata = allocator.create(&task).await.unwrap();
+        let mut options = HashMap::from(&task.table_info.meta.options);
+        // The table has a single region, numbered 0.
+        serialize_wal_options(
+            &mut options,
+            RegionId::new(physical_region_id.table_id(), 0),
+            &metadata.region_wal_options,
+        )
+        .unwrap();
+        let options = options.into_iter().collect::<Vec<_>>();
+
+        env.create_physical_region(
+            physical_region_id,
+            &TestEnv::default_table_dir(),
+            options.clone(),
+        )
+        .await;
+        env.create_logical_region(physical_region_id, logical_region_id)
+            .await;
+        env.metric()
+            .handle_request(
+                logical_region_id,
+                RegionRequest::Put(RegionPutRequest {
+                    skip_wal: false,
+                    rows: Rows {
+                        schema: row_schema_with_tags(&["job"]),
+                        rows: build_rows(1, 3),
+                    },
+                    hint: None,
+                    partition_expr_version: None,
+                }),
+            )
+            .await
+            .unwrap();
+
+        // Stops the engine without closing its regions.
+        env.reopen_engine(Default::default()).await;
+        assert!(open_finds_logical_region(&env, options, false).await);
+        let stream = env
+            .metric()
+            .scan_to_stream(logical_region_id, ScanRequest::default())
+            .await
+            .unwrap();
+        let batches = RecordBatches::try_collect(stream).await.unwrap();
+        assert_eq!(
+            0,
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>()
+        );
+    }
+
+    /// A close flushes the metadata region only if the data region skips the WAL, so that a node
+    /// without the local WAL still finds the logical regions.
+    #[rstest]
+    #[case::skip_wal(true, RegionRole::Leader, true)]
+    #[case::skip_wal_follower(true, RegionRole::Follower, false)]
+    #[case::ordinary(false, RegionRole::Leader, false)]
+    #[tokio::test]
+    async fn test_close_flushes_metadata_region_of_skip_wal_table(
+        #[case] skip_wal: bool,
+        #[case] metadata_role: RegionRole,
+        #[case] flushed: bool,
+    ) {
+        let env = TestEnv::new().await;
+        env.metric().inner.flush_task.stop().await.unwrap();
+        let physical_region_id = env.default_physical_region_id();
+        let options = vec![(SKIP_WAL_KEY.to_string(), skip_wal.to_string())];
+        env.create_physical_region(
+            physical_region_id,
+            &TestEnv::default_table_dir(),
+            options.clone(),
+        )
+        .await;
+        env.create_logical_region(physical_region_id, env.default_logical_region_id())
+            .await;
+        env.mito()
+            .set_region_role(
+                utils::to_metadata_region_id(physical_region_id),
+                metadata_role,
+            )
+            .unwrap();
+
+        env.metric()
+            .handle_request(
+                physical_region_id,
+                RegionRequest::Close(RegionCloseRequest::default()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            flushed,
+            open_finds_logical_region(&env, options, true).await
+        );
+    }
+
+    /// A metadata region that fails to flush still closes, and its WAL keeps the metadata.
+    #[tokio::test]
+    async fn test_close_survives_failed_metadata_flush() {
+        use object_store::layers::mock::{
+            Buffer, Error, ErrorKind, Metadata, MockLayerBuilder, Result, Write,
+        };
+
+        struct FailingWriter;
+
+        impl Write for FailingWriter {
+            async fn write(&mut self, _: Buffer) -> Result<()> {
+                Err(Error::new(ErrorKind::Unsupported, "injected failure"))
+            }
+
+            async fn close(&mut self) -> Result<Metadata> {
+                Err(Error::new(ErrorKind::Unsupported, "injected failure"))
+            }
+
+            async fn abort(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let failures = Arc::new(AtomicUsize::new(0));
+        let counter = failures.clone();
+        let layer = MockLayerBuilder::default()
+            .writer_factory(Arc::new(move |path, _, inner| {
+                if path.ends_with(".parquet") {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    Box::new(FailingWriter)
+                } else {
+                    inner
+                }
+            }))
+            .build()
+            .unwrap();
+        let mito_env = mito2::test_util::TestEnv::new()
+            .await
+            .with_mock_layer(layer);
+        let env = TestEnv::with_mito_env(mito_env).await;
+        env.metric().inner.flush_task.stop().await.unwrap();
+        let physical_region_id = env.default_physical_region_id();
+        let options = vec![(SKIP_WAL_KEY.to_string(), "true".to_string())];
+        env.create_physical_region(
+            physical_region_id,
+            &TestEnv::default_table_dir(),
+            options.clone(),
+        )
+        .await;
+        env.create_logical_region(physical_region_id, env.default_logical_region_id())
+            .await;
+
+        env.metric()
+            .handle_request(
+                physical_region_id,
+                RegionRequest::Close(RegionCloseRequest::default()),
+            )
+            .await
+            .unwrap();
+        assert!(failures.load(Ordering::Relaxed) > 0);
+        assert!(
+            !env.mito()
+                .is_region_exists(utils::to_metadata_region_id(physical_region_id))
+        );
+        assert!(open_finds_logical_region(&env, options, false).await);
     }
 
     #[tokio::test]

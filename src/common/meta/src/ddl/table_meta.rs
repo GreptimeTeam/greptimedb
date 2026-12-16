@@ -188,3 +188,70 @@ impl TableMetadataAllocator {
         self.region_routes_allocator.clone()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use common_wal::options::WalOptions;
+    use store_api::metric_engine_consts::PHYSICAL_TABLE_METADATA_KEY;
+
+    use super::*;
+    use crate::ddl::test_util::create_table::test_create_table_task;
+    use crate::ddl::test_util::test_create_physical_table_task;
+    use crate::kv_backend::memory::MemoryKvBackend;
+    use crate::sequence::SequenceBuilder;
+    use crate::wal_provider::WalProvider;
+
+    fn skip_wal(mut task: CreateTableTask, physical: bool) -> CreateTableTask {
+        let options = &mut task.table_info.meta.options;
+        options.skip_wal = true;
+        if physical {
+            options
+                .extra_options
+                .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new());
+        }
+        task
+    }
+
+    /// The metadata region of a metric physical table needs a WAL even if the rows skip it.
+    #[tokio::test]
+    async fn test_wal_options_of_skip_wal_tables() {
+        let allocator = TableMetadataAllocator::new(
+            // The table ids of the tasks must be out of the sequence's range.
+            Arc::new(
+                SequenceBuilder::new("test", Arc::new(MemoryKvBackend::new()))
+                    .initial(2048)
+                    .build(),
+            ),
+            Arc::new(WalProvider::RaftEngine),
+        );
+        for (case, task, expected) in [
+            (
+                "metric physical table",
+                skip_wal(test_create_physical_table_task("phy"), true),
+                WalOptions::RaftEngine,
+            ),
+            (
+                "metric table without the physical table option",
+                skip_wal(test_create_physical_table_task("metric"), false),
+                WalOptions::Noop,
+            ),
+            (
+                "mito table",
+                skip_wal(test_create_table_task("mito", 1024), false),
+                WalOptions::Noop,
+            ),
+            (
+                "mito table with the physical table option",
+                skip_wal(test_create_table_task("mito_physical", 1025), true),
+                WalOptions::Noop,
+            ),
+        ] {
+            let metadata = allocator.create(&task).await.unwrap();
+            assert_eq!(
+                RegionWalOptions::from([(0, expected)]),
+                metadata.region_wal_options,
+                "{case}"
+            );
+        }
+    }
+}

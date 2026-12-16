@@ -38,11 +38,11 @@ use rstest_reuse::{self, apply};
 use store_api::ManifestVersion;
 use store_api::metadata::RegionMetadataRef;
 use store_api::mito_engine_options::WRITE_BUFFER_SIZE_KEY;
-use store_api::region_engine::{RegionEngine, RegionRole};
+use store_api::region_engine::{RegionEngine, RegionManifestInfo, RegionRole};
 use store_api::region_request::{
-    AlterKind, PathType, RegionAlterRequest, RegionCloseRequest, RegionCompactRequest,
-    RegionFlushRequest, RegionOpenRequest, RegionPutRequest, RegionRequest, ReplayCheckpoint,
-    SetRegionOption, UnsetRegionOption,
+    AlterKind, PathType, RegionAlterRequest, RegionCatchupRequest, RegionCloseRequest,
+    RegionCompactRequest, RegionFlushRequest, RegionOpenRequest, RegionPutRequest, RegionRequest,
+    ReplayCheckpoint, SetRegionOption, UnsetRegionOption,
 };
 use store_api::storage::{RegionId, ScanRequest, consts};
 use tokio::sync::Notify;
@@ -51,7 +51,7 @@ use crate::access_layer::AccessLayerRef;
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::compaction_test::ManifestWriteFailure;
-use crate::engine::listener::{EventListener, FlushListener, StallListener};
+use crate::engine::listener::{AlterFlushListener, EventListener, FlushListener, StallListener};
 use crate::engine::region_hook::{RegionGcInfo, RegionHook, RegionHookRef, SstFileInfo};
 use crate::error::Error;
 use crate::manifest::action::RegionMetaActionList;
@@ -2232,6 +2232,187 @@ async fn test_update_topic_latest_entry_id(factory: Option<LogStoreFactory>) {
         .await
         .unwrap();
     assert_eq!(region.topic_latest_entry_id.load(Ordering::Relaxed), 1);
+}
+
+/// Rows written without the WAL don't hold back the topic's prunable entry id, while an unflushed
+/// WAL entry does, also when a flush runs or the memtable mixes both kinds of rows.
+#[apply(single_kafka_log_store_factory)]
+async fn test_topic_latest_entry_id_with_skip_wal_rows(factory: Option<LogStoreFactory>) {
+    common_telemetry::init_default_ut_logging();
+    let Some(factory) = factory else {
+        return;
+    };
+    let listener = Arc::new(AlterFlushListener::default());
+    let mut env = TestEnv::new().await.with_log_store_factory(factory.clone());
+    let engine = env
+        .create_engine_with(MitoConfig::default(), None, Some(listener.clone()), None)
+        .await;
+    // Two regions share the topic.
+    let topic = prepare_test_for_kafka_log_store(&factory).await;
+    let request = CreateRequestBuilder::new().kafka_topic(topic).build();
+    let schema = rows_schema(&request);
+    let (region_id, other_region_id) = (RegionId::new(1, 1), RegionId::new(1, 2));
+    for region_id in [region_id, other_region_id] {
+        engine
+            .handle_request(region_id, RegionRequest::Create(request.clone()))
+            .await
+            .unwrap();
+    }
+    let region = engine.get_region(region_id).unwrap();
+    let last_entry_id = |region_id| {
+        let region = engine.get_region(region_id).unwrap();
+        region.version_control.current().last_entry_id
+    };
+    let put = async |region_id, start: usize, skip_wal| {
+        let rows = Rows {
+            schema: schema.clone(),
+            rows: build_rows(start, start + 1),
+        };
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Put(RegionPutRequest {
+                    skip_wal,
+                    rows,
+                    hint: None,
+                    partition_expr_version: None,
+                }),
+            )
+            .await
+            .unwrap();
+    };
+    // Starts a flush, which updates the id before and after it runs, and writes to the region while
+    // the flush runs, so the memtable is empty at neither update.
+    let flush_during_write = async |start: usize, skip_wal| {
+        let flush = tokio::spawn({
+            let engine = engine.clone();
+            async move { flush_region(&engine, region_id, None).await }
+        });
+        listener.wait_flush_begin().await;
+        let id_at_begin = region.topic_latest_entry_id.load(Ordering::Relaxed);
+        put(region_id, start, skip_wal).await;
+        put(other_region_id, start, false).await;
+        listener.wake_flush();
+        flush.await.unwrap();
+        assert!(!region.version().memtables.is_empty());
+        (
+            id_at_begin,
+            region.topic_latest_entry_id.load(Ordering::Relaxed),
+        )
+    };
+
+    put(region_id, 0, true).await;
+    put(other_region_id, 0, false).await;
+    let latest = last_entry_id(other_region_id);
+    let (at_begin, at_end) = flush_during_write(1, true).await;
+    assert_eq!(latest, at_begin);
+    assert_eq!(last_entry_id(other_region_id), at_end);
+    assert!(at_end > latest);
+
+    // The memtable holds a WAL entry between rows written without the WAL.
+    put(region_id, 2, false).await;
+    let unflushed = last_entry_id(region_id);
+    put(region_id, 3, true).await;
+    put(other_region_id, 2, false).await;
+    let (at_begin, at_end) = flush_during_write(4, false).await;
+    assert_eq!(at_begin, latest + 1);
+    assert!(at_begin < unflushed);
+    // The entry that the flush persisted no longer counts, the one written meanwhile does.
+    assert_eq!(unflushed, region.version().flushed_entry_id);
+    assert!(at_end < last_entry_id(region_id));
+
+    let (_, at_end) = flush_during_write(5, true).await;
+    assert_eq!(last_entry_id(other_region_id), at_end);
+}
+
+/// A follower that installed a newer manifest keeps its old last entry id. Once promoted, its rows
+/// written without the WAL don't hold back the topic's prunable entry id either.
+#[apply(single_kafka_log_store_factory)]
+async fn test_topic_latest_entry_id_of_promoted_follower(factory: Option<LogStoreFactory>) {
+    common_telemetry::init_default_ut_logging();
+    let Some(factory) = factory else {
+        return;
+    };
+    let mut env = TestEnv::new().await.with_log_store_factory(factory.clone());
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let listener = Arc::new(AlterFlushListener::default());
+    let follower_engine = env
+        .create_engine_with(MitoConfig::default(), None, Some(listener.clone()), None)
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let topic = prepare_test_for_kafka_log_store(&factory).await;
+    let request = CreateRequestBuilder::new().kafka_topic(topic).build();
+    let rows = Rows {
+        schema: rows_schema(&request),
+        rows: build_rows(0, 1),
+    };
+    engine
+        .handle_request(region_id, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap();
+    reopen_region(
+        &follower_engine,
+        region_id,
+        request.table_dir,
+        false,
+        request.options,
+    )
+    .await;
+
+    put_rows(&engine, region_id, rows.clone()).await;
+    flush_region(&engine, region_id, None).await;
+    let leader = engine.get_region(region_id).unwrap();
+    let flushed_entry_id = leader.version().flushed_entry_id;
+    let manifest_version = leader.manifest_ctx.manifest_version().await;
+    follower_engine
+        .sync_region(
+            region_id,
+            RegionManifestInfo::mito(manifest_version, flushed_entry_id, 0).into(),
+        )
+        .await
+        .unwrap();
+    engine
+        .set_region_role(region_id, RegionRole::Follower)
+        .unwrap();
+    follower_engine
+        .handle_request(
+            region_id,
+            RegionRequest::Catchup(RegionCatchupRequest {
+                set_writable: true,
+                entry_id: Some(flushed_entry_id),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let region = follower_engine.get_region(region_id).unwrap();
+    assert!(region.version_control.current().last_entry_id < flushed_entry_id);
+
+    region.topic_latest_entry_id.store(0, Ordering::Relaxed);
+    follower_engine
+        .handle_request(
+            region_id,
+            RegionRequest::Put(RegionPutRequest {
+                skip_wal: true,
+                rows,
+                hint: None,
+                partition_expr_version: None,
+            }),
+        )
+        .await
+        .unwrap();
+    let flush = tokio::spawn({
+        let engine = follower_engine.clone();
+        async move { flush_region(&engine, region_id, None).await }
+    });
+    // The flush request updates the id while the memtable still holds the row.
+    listener.wait_flush_begin().await;
+    assert_eq!(
+        flushed_entry_id,
+        region.topic_latest_entry_id.load(Ordering::Relaxed)
+    );
+    listener.wake_flush();
+    flush.await.unwrap();
 }
 
 #[derive(Debug)]
