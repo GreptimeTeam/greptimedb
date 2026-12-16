@@ -220,8 +220,8 @@ fn native_planned(
     }
 }
 
-/// Whether `tree` is one direct float `rate` over one raw scan input.
-fn direct_rate_window(tree: &NativeTree) -> bool {
+/// Whether `tree` is one direct float window over one raw scan input.
+fn direct_float_window(tree: &NativeTree) -> bool {
     let NativeType::Samples(schema) = &tree.root().output else {
         return false;
     };
@@ -231,7 +231,15 @@ fn direct_rate_window(tree: &NativeTree) -> bool {
     matches!(
         &tree.root().expr,
         NativeExpr::Window { input, op }
-            if matches!(op.function, RangeFunction::Rate)
+            if matches!(
+                op.function,
+                RangeFunction::Rate
+                    | RangeFunction::Increase
+                    | RangeFunction::Irate
+                    | RangeFunction::Delta
+                    | RangeFunction::AvgOverTime
+                    | RangeFunction::MaxOverTime
+            )
                 && op.input_grid.is_none()
                 && matches!(&input.expr, NativeExpr::Input(_))
                 && input
@@ -1899,27 +1907,27 @@ impl PromPlanner {
             && statement_kind != Some(FieldKind::Histogram)
             && required_placement
             && matches!(FusedSeries::split_aggregate(&tree, &time), Ok(Some(_)));
-        // A direct float `rate` over one bare scan evaluates the window on the regions: each
+        // A direct float window over one bare scan evaluates the window on the regions: each
         // region's `SeriesScan` holds whole series, so the window answers them and the frontend
         // consumer publishes rows. Split series and an unproved route keep the raw reassembly.
-        let rate_candidate = single_bare_scan
+        let window_candidate = single_bare_scan
             && statement_kind == Some(FieldKind::Float)
             && !required_placement
             && prepared.len() == 1
             && prepared[0].2.is_some()
             && !prepared[0].6
             && matches!(prepared[0].0, LogicalPlan::TableScan(_))
-            && direct_rate_window(&tree);
-        let routes_keep_whole_series = if partial_candidate || rate_candidate {
+            && direct_float_window(&tree);
+        let routes_keep_whole_series = if partial_candidate || window_candidate {
             self.routes_keep_series_in_one_region(&prepared[0].0, query_engine_state)
                 .await?
         } else {
             false
         };
         let partial_on_regions = partial_candidate && routes_keep_whole_series;
-        let rate_on_regions = rate_candidate && routes_keep_whole_series;
+        let window_on_regions = window_candidate && routes_keep_whole_series;
         let per_source_inputs = cross_table
-            || (spans_regions && !partial_on_regions && !rate_on_regions)
+            || (spans_regions && !partial_on_regions && !window_on_regions)
             || (any_partitioned && canonical_merge)
             || (multi_input
                 && (any_partitioned
@@ -2174,12 +2182,12 @@ impl PromPlanner {
                 )
             }
         };
-        if rate_on_regions {
+        if window_on_regions {
             let Some(frame_tags) = fused_output_tags(root, &source_tags) else {
                 return Ok(declined("root_has_no_output_labels"));
             };
             let Some(child) = children.into_iter().next() else {
-                return Ok(declined("rate_pushdown_has_no_scan"));
+                return Ok(declined("window_pushdown_has_no_scan"));
             };
             let Some(plan) = evaluated_frame_stages(
                 Arc::from(expression.as_str()),
