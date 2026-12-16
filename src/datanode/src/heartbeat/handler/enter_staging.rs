@@ -19,7 +19,7 @@ use common_meta::instruction::{
 use common_telemetry::{error, warn};
 use futures::future::join_all;
 use store_api::region_request::{
-    EnterStagingRequest, RegionRequest,
+    EnterStagingRequest, RegionRequest, RegionRequirements,
     StagingPartitionDirective as RequestStagingPartitionDirective,
 };
 
@@ -53,7 +53,6 @@ impl EnterStagingRegionsHandler {
         EnterStagingRegion {
             region_id,
             partition_directive,
-            requirements,
         }: EnterStagingRegion,
     ) -> EnterStagingRegionReply {
         let Some(writable) = ctx.region_server.is_region_leader(region_id) else {
@@ -94,7 +93,9 @@ impl EnterStagingRegionsHandler {
                 region_id,
                 RegionRequest::EnterStaging(EnterStagingRequest {
                     partition_directive,
-                    requirements,
+                    // Repartition is the only sender of this instruction, and both the
+                    // surviving and the absorbed regions need shared object storage.
+                    requirements: RegionRequirements::object_storage(),
                 }),
             )
             .await
@@ -142,6 +143,43 @@ mod tests {
     const PARTITION_EXPR: &str = "partition_expr";
 
     #[tokio::test]
+    async fn test_enter_staging_requires_object_storage() {
+        let mock_region_server = mock_region_server();
+        let region_id = RegionId::new(1024, 1);
+        let requirements = Arc::new(std::sync::Mutex::new(None));
+        let captured = requirements.clone();
+        let (mock_engine, _) =
+            MockRegionEngine::with_custom_apply_fn(MITO_ENGINE_NAME, move |region_engine| {
+                region_engine.mock_role = Some(Some(RegionRole::Leader));
+                region_engine.handle_request_mock_fn =
+                    Some(Box::new(move |_region_id, request| {
+                        let RegionRequest::EnterStaging(request) = request else {
+                            panic!("unexpected request: {request:?}");
+                        };
+                        *captured.lock().unwrap() = Some(request.requirements);
+                        Ok(0)
+                    }));
+            });
+        mock_region_server.register_test_region(region_id, mock_engine);
+        let kv_backend = Arc::new(MemoryKvBackend::new());
+        let handler_context = HandlerContext::new_for_test(mock_region_server, kv_backend);
+        // The instruction carries no requirement: the handler must set it.
+        let instruction: EnterStagingRegion = serde_json::from_value(serde_json::json!({
+            "region_id": region_id.as_u64(),
+            "partition_expr": "",
+        }))
+        .unwrap();
+        EnterStagingRegionsHandler
+            .handle(&handler_context, vec![instruction])
+            .await
+            .unwrap();
+        assert_eq!(
+            *requirements.lock().unwrap(),
+            Some(store_api::region_request::RegionRequirements::object_storage())
+        );
+    }
+
+    #[tokio::test]
     async fn test_region_not_exist() {
         let mut mock_region_server = mock_region_server();
         let (mock_engine, _) = MockRegionEngine::new(MITO_ENGINE_NAME);
@@ -153,7 +191,6 @@ mod tests {
             .handle(
                 &handler_context,
                 vec![EnterStagingRegion {
-                    requirements: store_api::region_request::RegionRequirements::empty(),
                     region_id,
                     partition_directive: InstructionStagingPartitionDirective::UpdatePartitionExpr(
                         "".to_string(),
@@ -185,7 +222,6 @@ mod tests {
             .handle(
                 &handler_context,
                 vec![EnterStagingRegion {
-                    requirements: store_api::region_request::RegionRequirements::empty(),
                     region_id,
                     partition_directive: InstructionStagingPartitionDirective::UpdatePartitionExpr(
                         "".to_string(),
@@ -227,7 +263,6 @@ mod tests {
             .handle(
                 &handler_context,
                 vec![EnterStagingRegion {
-                    requirements: store_api::region_request::RegionRequirements::empty(),
                     region_id,
                     partition_directive: InstructionStagingPartitionDirective::UpdatePartitionExpr(
                         PARTITION_EXPR.to_string(),
@@ -247,7 +282,6 @@ mod tests {
             .handle(
                 &handler_context,
                 vec![EnterStagingRegion {
-                    requirements: store_api::region_request::RegionRequirements::empty(),
                     region_id,
                     partition_directive: InstructionStagingPartitionDirective::UpdatePartitionExpr(
                         PARTITION_EXPR.to_string(),
@@ -267,7 +301,6 @@ mod tests {
             .handle(
                 &handler_context,
                 vec![EnterStagingRegion {
-                    requirements: store_api::region_request::RegionRequirements::empty(),
                     region_id,
                     partition_directive: InstructionStagingPartitionDirective::UpdatePartitionExpr(
                         "".to_string(),
@@ -298,7 +331,6 @@ mod tests {
             .handle(
                 &handler_context,
                 vec![EnterStagingRegion {
-                    requirements: store_api::region_request::RegionRequirements::empty(),
                     region_id,
                     partition_directive: InstructionStagingPartitionDirective::RejectAllWrites,
                 }],
