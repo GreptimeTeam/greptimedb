@@ -33,7 +33,9 @@ use mito2::test_util::TestEnv as MitoTestEnv;
 use object_store::ObjectStore;
 use object_store::services::Memory;
 use store_api::logstore::ObjectStoreWalIoPermit;
-use store_api::region_engine::{RegionEngine, RegionRole, SyncRegionFromRequest};
+use store_api::region_engine::{
+    RegionEngine, RegionRole, SyncRegionFromRequest, SyncRegionFromResponse,
+};
 use store_api::region_request::{
     BatchRegionDdlRequest, RegionCloseRequest, RegionDropRequest, RegionPutRequest, RegionRequest,
 };
@@ -619,7 +621,17 @@ async fn test_sync_region_removes_copied_files_after_failed_wait() {
     assert_eq!(ssts_before, sst_num());
 
     permit.0.store(true, Ordering::Release);
-    t.run_with_uploads(sync()).await.unwrap();
+    let response = t.run_with_uploads(sync()).await.unwrap();
+    assert!(
+        matches!(
+            response,
+            SyncRegionFromResponse::Metric {
+                metadata_synced: true,
+                ..
+            }
+        ),
+        "{response:?}"
+    );
     assert_eq!(ssts_before, sst_num());
     assert_eq!([t.logical()], *t.logical_regions(target).await);
 }
