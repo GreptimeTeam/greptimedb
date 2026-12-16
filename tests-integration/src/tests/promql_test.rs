@@ -20601,8 +20601,9 @@ async fn distributed_native_promql_over_a_time_partitioned_narthex_table_matches
 }
 
 /// Two datanodes serve a tag-partitioned logical metric whose series are whole in one region:
-/// direct `rate` ships evaluated frames from the region that evaluated it, while `sum(rate)` keeps
-/// partial aggregate state in the regions and the final fold on the frontend.
+/// direct `rate` and `clamp_min(rate)` ship evaluated frames from the region that evaluated them,
+/// while `sum(rate)` keeps partial aggregate state in the regions and the final fold on the
+/// frontend.
 #[tokio::test(flavor = "multi_thread")]
 async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table() {
     common_telemetry::init_default_ut_logging();
@@ -20637,6 +20638,7 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
     .await;
     // `val` grows by `k` every 30s, so `rate(rate_probe[5m])` is `k/30` per second at every
     // timestamp in `[300s, 600s]`, where the 5m window is fully covered, for `k` = 1..=4.
+    // Clamping at 0.08 raises the first two slopes and leaves the last two positive slopes alone.
     for (times, flush) in [
         (0..=300u32, true),
         (330..=570u32, true),
@@ -20672,9 +20674,10 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
         }
     }
 
-    for (expression, folded) in [
-        ("rate(rate_probe[5m])", false),
-        ("sum(rate(rate_probe[5m]))", true),
+    for (expression, folded, clamp_min) in [
+        ("rate(rate_probe[5m])", false, None),
+        ("sum(rate(rate_probe[5m]))", true, None),
+        ("clamp_min(rate(rate_probe[5m]), 0.08)", false, Some(0.08)),
     ] {
         let before = cluster
             .datanode_rpc_stats
@@ -20730,7 +20733,7 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
         } else {
             assert_eq!(rows.len(), 24, "{expression}: {rows:?}");
             for (ts, labels, value) in &rows {
-                let slope = match (
+                let slope: f64 = match (
                     labels.get("job").map(String::as_str),
                     labels.get("instance").map(String::as_str),
                 ) {
@@ -20740,9 +20743,10 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
                     (Some("db"), Some("1")) => 4.0 / 30.0,
                     other => panic!("{expression} at {ts}: unexpected series {other:?}"),
                 };
+                let expected = clamp_min.map_or(slope, |min| slope.max(min));
                 assert!(
-                    (value - slope).abs() <= 1e-9,
-                    "{expression} at {ts} for {labels:?}: {value} != {slope}"
+                    (value - expected).abs() <= 1e-9,
+                    "{expression} at {ts} for {labels:?}: {value} != {expected}"
                 );
             }
         }
@@ -20814,6 +20818,16 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
                 display.contains("Input: evaluated samples"),
                 "{expression}: the frontend reads the shipped evaluated frames: {display}"
             );
+            if clamp_min.is_some() {
+                assert!(
+                    remote.contains("ClampMin"),
+                    "{expression}: the regions evaluate clamp_min: {remote}"
+                );
+                assert!(
+                    !display.contains("clamp_min") && !display.contains("ClampMin"),
+                    "{expression}: the frontend does not clamp the evaluated frames: {display}"
+                );
+            }
         }
         assert_eq!(
             cluster.network_do_get_active(),
