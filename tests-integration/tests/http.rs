@@ -5105,6 +5105,7 @@ experimental_max_filter_num_per_query = 20
 experimental_time_window_merge_threshold = 3
 experimental_enable_incremental_read = false
 read_preference = "Leader"
+max_concurrent_queries = 0
 
 [logging]
 max_log_files = 720

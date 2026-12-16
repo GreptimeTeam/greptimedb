@@ -548,7 +548,7 @@ max_running_procedures = 128
 ## The maximum number of batching flows executed concurrently on this node.
 ## Zero means unlimited; flows beyond the limit wait in the queue.
 ## This is not the datanode region-read concurrency limit.
-#+max_concurrent_queries=0
+#+ max_concurrent_queries = 0
 
 # Example of using S3 as the storage.
 # [storage]
