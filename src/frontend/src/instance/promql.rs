@@ -722,6 +722,7 @@ impl Instance {
 
     /// Scans `physical` for the distinct `__table_id` and `columns` tuples that
     /// match the members' tag matchers within the optional inclusive time range.
+    #[allow(clippy::too_many_arguments)]
     async fn scan_physical_metric_metadata(
         &self,
         physical: TableRef,
@@ -801,6 +802,7 @@ impl Instance {
         Ok(table_ids)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn scan_label_values(
         &self,
         table: &TableRef,
