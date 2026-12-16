@@ -16990,20 +16990,6 @@ async fn native_promql_cuts_segments_only_where_a_gather_would_swallow_them() {
     )
     .await;
 
-    fn fused_in(
-        plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
-    ) -> Vec<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
-        let mut found = Vec::new();
-        let mut stack = vec![plan.clone()];
-        while let Some(node) = stack.pop() {
-            if node.name() == "FusedSeriesExec" {
-                found.push(node.clone());
-            }
-            stack.extend(node.children().into_iter().cloned());
-        }
-        found
-    }
-
     // `cuts` is how many per-series prefixes the statement has below a gathered node: the number
     // of segment boundaries, so the plan holds `cuts + 1` fused nodes.
     //
@@ -17058,10 +17044,10 @@ async fn native_promql_cuts_segments_only_where_a_gather_would_swallow_them() {
         observer.clear();
         let native = eval_text_nameless(native_tql_output(&instance, &sql, true).await);
         let root = observer.root_plan();
-        let frontend = fused_in(&root);
+        let frontend = fused_nodes_in_root(&root);
         let mut regions = Vec::new();
         for plan in observer.region_plans() {
-            regions.extend(fused_in(&plan));
+            regions.extend(fused_nodes_in_root(&plan));
         }
         assert_eq!(
             frontend.len() + regions.len(),
@@ -17106,29 +17092,49 @@ async fn native_promql_cuts_segments_only_where_a_gather_would_swallow_them() {
         assert_eq!(native, legacy, "{query}: answers differ");
     }
 
-    // This two-table statement is segmented: each segment binds its own scan, so it can be placed
-    // in a region. A cut carrying two sources is still declined in `build_inner_segment`, so each
-    // prefix the parent receives reads exactly one source.
+    // Each side of the division plans on its own: the nested `max` folds over its evaluated prefix
+    // in the frontend side, the `sum` side splits into a regional `Partial` and a frontend `Final`,
+    // and each side reads its own table's region.
     let query = "sum(max by (host) (seg_a)) / sum(seg_b)";
     let sql = format!("TQL EVAL (0, 1, '1s') {query}");
     observer.clear();
     let native = eval_text_nameless(native_tql_output(&instance, &sql, true).await);
     let root = observer.root_plan();
-    let frontend = fused_in(&root);
+    let display = datafusion::physical_plan::displayable(root.as_ref())
+        .indent(true)
+        .to_string();
+    let sides = divided_fused_sides(&root, query);
     let mut regions = 0;
     for plan in observer.region_plans() {
-        regions += fused_in(&plan).len();
+        regions += fused_nodes_in_root(&plan).len();
     }
-    assert_eq!(
-        frontend.len(),
-        1,
-        "{query}: the whole-vector parent is the frontend's own: {}",
-        datafusion::physical_plan::displayable(root.as_ref()).indent(true)
-    );
     assert!(
         regions >= 1,
-        "{query}: each prefix segment runs in a region: {}",
-        datafusion::physical_plan::displayable(root.as_ref()).indent(true)
+        "{query}: each side's segment runs in a region:\n{display}"
+    );
+    let nested_side = sides
+        .iter()
+        .find(|(_, scan)| scan.contains("seg_a"))
+        .unwrap_or_else(|| panic!("{query}: no fused side reads seg_a:\n{display}"));
+    let nested_tree = fused_node_tree(&nested_side.0);
+    assert!(
+        nested_tree.contains("Aggregate: sum by [] complete")
+            && nested_tree.contains("Aggregate: max by [host] complete"),
+        "{query}: the nested max folds in the frontend side over its evaluated prefix:\n{nested_tree}"
+    );
+    assert!(
+        !nested_tree.contains("Input: aggregate state"),
+        "{query}: the nested max side splits no state across the region boundary:\n{nested_tree}"
+    );
+    let summed_side = sides
+        .iter()
+        .find(|(_, scan)| scan.contains("seg_b"))
+        .unwrap_or_else(|| panic!("{query}: no fused side reads seg_b:\n{display}"));
+    let summed_tree = fused_node_tree(&summed_side.0);
+    assert!(
+        summed_tree.contains("Aggregate: sum by [] final")
+            && summed_tree.contains("Input: aggregate state"),
+        "{query}: the plain sum finishes its regional Partial in a frontend Final:\n{summed_tree}"
     );
     let legacy = eval_text(native_tql_output(&instance, &sql, false).await);
     assert_eq!(native, legacy, "{query}: answers differ");
@@ -17314,13 +17320,10 @@ async fn native_promql_cross_table_aggregate_offsets_keep_independent_scan_bound
     observer.clear();
     let legacy_output = native_tql_output(&instance, &offset_sql, false).await;
     let legacy_rows = sorted_rows(eval_values(legacy_output));
-    let legacy_root = observer.root_plan();
-    let mut stack = vec![legacy_root.clone()];
-    while let Some(node) = stack.pop() {
-        assert_ne!(node.name(), "FusedSeriesExec", "legacy plan must not fuse");
-
-        stack.extend(node.children().into_iter().cloned());
-    }
+    assert!(
+        fused_nodes_in_root(&observer.root_plan()).is_empty(),
+        "legacy plan must not fuse"
+    );
     assert_eq!(legacy_rows, vec![(60_000, 20.0), (120_000, 15.0)]);
 
     let unoffset_sql = "TQL EVAL (60, 120, '1m') sum(off_a) / sum(off_b)";
@@ -17358,68 +17361,37 @@ async fn native_promql_cross_table_aggregate_offsets_keep_independent_scan_bound
     observer.clear();
     let _ = native_tql_output(&instance, &offset_sql, true).await;
     let root = observer.root_plan();
-    fn fused_in(
-        plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
-    ) -> Vec<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
-        let mut found = Vec::new();
-        let mut stack = vec![plan.clone()];
-        while let Some(node) = stack.pop() {
-            if node.name() == "FusedSeriesExec" {
-                found.push(node.clone());
-            }
-            stack.extend(node.children().into_iter().cloned());
-        }
-        found
-    }
     let root_display = datafusion::physical_plan::displayable(root.as_ref())
         .indent(true)
         .to_string();
-    let parent_nodes = fused_in(&root);
-    assert_eq!(
-        parent_nodes.len(),
-        1,
-        "frontend has one fused parent:\n{root_display}"
+    let sides = divided_fused_sides(&root, offset_query);
+    assert!(
+        sides.iter().any(|(_, scan)| scan.contains("off_a")),
+        "{offset_query}: one side reads off_a:\n{root_display}"
     );
-    let children = parent_nodes[0].children();
-    assert_eq!(children.len(), 2, "parent has two scans:\n{root_display}");
-    let merge_scans = children
-        .iter()
-        .enumerate()
-        .map(|(index, child)| {
-            let scan = if child.is::<CooperativeExec>() {
-                let wrapped = child.children();
-                assert_eq!(
-                    wrapped.len(),
-                    1,
-                    "child {index} cooperative wrapper:\\n{root_display}"
-                );
-                wrapped[0]
-            } else {
-                child
-            };
-            scan.downcast_ref::<MergeScanExec>()
-                .unwrap_or_else(|| panic!("child {index} is not a MergeScanExec: {root_display}"))
-        })
-        .collect::<Vec<_>>();
-    let scan_debug = merge_scans
-        .iter()
-        .map(|scan| format!("{scan:?}"))
-        .collect::<Vec<_>>();
-    assert!(scan_debug.iter().any(|debug| debug.contains("off_a")));
-    assert!(scan_debug.iter().any(|debug| debug.contains("off_b")));
-    assert!(scan_debug.iter().all(|debug| debug.contains("FusedSeries")));
+    assert!(
+        sides.iter().any(|(_, scan)| scan.contains("off_b")),
+        "{offset_query}: one side reads off_b:\n{root_display}"
+    );
+    for (index, (side, scan)) in sides.iter().enumerate() {
+        let side_tree = fused_node_tree(side);
+        assert!(
+            side_tree.contains("Aggregate: sum by [] final")
+                && side_tree.contains("Input: aggregate state"),
+            "{offset_query}: side {index} finishes its own Partial in a frontend Final:\n{side_tree}"
+        );
+        assert!(
+            scan.contains("stage: Partial"),
+            "{offset_query}: side {index} folds its Partial state in its region:\n{scan}"
+        );
+    }
     assert_ne!(
-        scan_debug[0], scan_debug[1],
-        "segments must bind distinct scans"
+        sides[0].1, sides[1].1,
+        "{offset_query}: the two sides must bind distinct scans:\n{root_display}"
     );
-    // MergeScan Debug contains its table and remote segment plan; the offset/unoffset answer
-    // assertion above independently proves that the two time bounds affect results.
-    // Per-partition segment output evidence is asserted by
-    // `native_aggregate_test.rs::check_two_source_segregation`. Here, MergeScanExec keeps its
-    // remote segment plan privately and the observer cannot reach that region-side physical plan.
 }
 
-/// A range function on each side of a cross-table division remains a cut candidate.
+/// A range function on each side of a cross-table division keeps its own window and scan.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_cross_table_range_aggregate_segments_keep_windows() {
     common_telemetry::init_default_ut_logging();
@@ -17453,13 +17425,10 @@ async fn native_promql_cross_table_range_aggregate_segments_keep_windows() {
 
     observer.clear();
     let legacy_rows = sorted_rows(eval_values(native_tql_output(&instance, &sql, false).await));
-    let legacy_root = observer.root_plan();
-    let mut stack = vec![legacy_root];
-    while let Some(node) = stack.pop() {
-        assert_ne!(node.name(), "FusedSeriesExec", "legacy plan must not fuse");
-
-        stack.extend(node.children().into_iter().cloned());
-    }
+    assert!(
+        fused_nodes_in_root(&observer.root_plan()).is_empty(),
+        "legacy plan must not fuse"
+    );
     assert_eq!(legacy_rows, vec![(60_000, 2.0), (120_000, 4.0 / 3.0)]);
     assert_ne!(
         legacy_rows[0].1, legacy_rows[1].1,
@@ -17479,42 +17448,31 @@ async fn native_promql_cross_table_range_aggregate_segments_keep_windows() {
     let root_display = datafusion::physical_plan::displayable(root.as_ref())
         .indent(true)
         .to_string();
-    let mut fused = Vec::new();
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if node.name() == "FusedSeriesExec" {
-            fused.push(node.clone());
-        }
-        stack.extend(node.children().into_iter().cloned());
+    let sides = divided_fused_sides(&root, query);
+    assert!(
+        sides.iter().any(|(_, scan)| scan.contains("rng_a")),
+        "{query}: one side reads rng_a:\n{root_display}"
+    );
+    assert!(
+        sides.iter().any(|(_, scan)| scan.contains("rng_b")),
+        "{query}: one side reads rng_b:\n{root_display}"
+    );
+    for (index, (side, scan)) in sides.iter().enumerate() {
+        let side_tree = fused_node_tree(side);
+        assert!(
+            side_tree.contains("Aggregate: sum by [] final")
+                && side_tree.contains("Input: aggregate state"),
+            "{query}: side {index} finishes its own window's Partial in a frontend Final:\n{side_tree}"
+        );
+        assert!(
+            scan.contains("stage: Partial"),
+            "{query}: side {index} folds its window's Partial state in its region:\n{scan}"
+        );
     }
-    assert_eq!(fused.len(), 1, "one frontend parent:\n{root_display}");
-    let children = fused[0].children();
-    assert_eq!(children.len(), 2, "two source segments:\n{root_display}");
-    let scans = children
-        .iter()
-        .enumerate()
-        .map(|(index, child)| {
-            let scan = if child.is::<CooperativeExec>() {
-                let wrapped = child.children();
-                assert_eq!(wrapped.len(), 1, "child {index} wrapper:\\n{root_display}");
-                wrapped[0]
-            } else {
-                child
-            };
-            scan.downcast_ref::<MergeScanExec>()
-                .unwrap_or_else(|| panic!("child {index} is not MergeScanExec:\\n{root_display}"))
-        })
-        .collect::<Vec<_>>();
-    let scan_debug = scans
-        .iter()
-        .map(|scan| format!("{scan:?}"))
-        .collect::<Vec<_>>();
-    assert!(scan_debug.iter().any(|debug| debug.contains("rng_a")));
-    assert!(scan_debug.iter().any(|debug| debug.contains("rng_b")));
-    assert!(scan_debug.iter().all(|debug| debug.contains("FusedSeries")));
-    // Per-partition segment evidence is covered by
-    // `native_aggregate_test.rs::check_two_source_segregation`; this harness cannot access the
-    // private region-side physical segment held by each MergeScanExec.
+    assert_ne!(
+        sides[0].1, sides[1].1,
+        "{query}: the two sides must bind distinct scans:\n{root_display}"
+    );
 }
 
 /// Sets up a shared physical metric table and the query-specific logical metric tables and rows.
@@ -17537,6 +17495,140 @@ fn fused_nodes_in_root(
         stack.extend(node.children().into_iter().cloned());
     }
     found
+}
+
+/// The tree a fused node renders under its own operator line.
+fn fused_node_tree(node: &Arc<dyn datafusion::physical_plan::ExecutionPlan>) -> String {
+    datafusion::physical_plan::displayable(node.as_ref())
+        .one_line()
+        .to_string()
+        .split_once('\n')
+        .expect("a fused node renders its own tree")
+        .1
+        .to_string()
+}
+
+/// The node an edge of the frontend native tree reaches through the cooperative wrapper and at
+/// most one unary `SeriesRepartitionExec`.
+fn through_native_edge(
+    node: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+) -> Arc<dyn datafusion::physical_plan::ExecutionPlan> {
+    let mut current = Arc::clone(node);
+    let mut repartitions = 0usize;
+    loop {
+        let cooperative = current.is::<CooperativeExec>();
+        let router = current.is::<promql::extension_plan::SeriesRepartitionExec>();
+        if !cooperative && !router {
+            return current;
+        }
+        if router {
+            repartitions += 1;
+            assert_eq!(
+                repartitions,
+                1,
+                "an edge carries at most one `SeriesRepartitionExec`: {}",
+                datafusion::physical_plan::displayable(node.as_ref()).indent(true)
+            );
+        }
+        let next = {
+            let children = current.children();
+            assert_eq!(
+                children.len(),
+                1,
+                "an edge wrapper takes one input: {}",
+                datafusion::physical_plan::displayable(current.as_ref()).indent(true)
+            );
+            Arc::clone(children[0])
+        };
+        current = next;
+    }
+}
+
+/// The two fused sides of a divided statement, in source order, each with the `Debug` of the
+/// `MergeScanExec` it reads.
+///
+/// The frontend holds one fused node dividing two operand answers and one fused side per operand;
+/// each side reads a distinct region scan that runs fused work. A unary `SeriesRepartitionExec`
+/// and the cooperative wrapper may decorate either edge.
+fn divided_fused_sides(
+    root: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    context: &str,
+) -> [(Arc<dyn datafusion::physical_plan::ExecutionPlan>, String); 2] {
+    let display = datafusion::physical_plan::displayable(root.as_ref())
+        .indent(true)
+        .to_string();
+    let fused = fused_nodes_in_root(root);
+    let division = fused
+        .iter()
+        .find(|node| node.children().len() == 2)
+        .unwrap_or_else(|| panic!("{context}: no fused node divides two answers:\n{display}"));
+    assert_eq!(
+        fused.len(),
+        3,
+        "{context}: the division and its two fused sides are the whole frontend native plan:\n\
+         {display}"
+    );
+    let division_tree = fused_node_tree(division);
+    assert!(
+        division_tree.contains("Binary: /")
+            && [0usize, 1].into_iter().all(|source| {
+                division_tree.contains(&format!("Input: evaluated samples source={source}"))
+            }),
+        "{context}: the division matches each operand's evaluated answer:\n{division_tree}"
+    );
+    assert!(
+        !division_tree.contains("Aggregate:"),
+        "{context}: the division must match the two finished answers without folding:\n\
+         {division_tree}"
+    );
+    let mut sides: Vec<(Arc<dyn datafusion::physical_plan::ExecutionPlan>, String)> =
+        Vec::with_capacity(2);
+    for (index, child) in division.children().into_iter().enumerate() {
+        let side = through_native_edge(child);
+        assert!(
+            side.downcast_ref::<promql::extension_plan::FusedSeriesExec>()
+                .is_some(),
+            "{context}: operand {index} must be a fused side, got `{}`:\n{display}",
+            side.name()
+        );
+        let side_tree = fused_node_tree(&side);
+        assert!(
+            side_tree.contains("Aggregate:") && !side_tree.contains("Binary:"),
+            "{context}: operand {index} must compute its own aggregate answer:\n{side_tree}"
+        );
+        assert!(
+            !sides.iter().any(|(seen, _)| Arc::ptr_eq(seen, &side)),
+            "{context}: the two operands must be distinct fused sides:\n{display}"
+        );
+        let scan = {
+            let children = side.children();
+            assert_eq!(
+                children.len(),
+                1,
+                "{context}: operand {index} must read one region stream:\n{display}"
+            );
+            through_native_edge(children[0])
+        };
+        assert!(
+            scan.downcast_ref::<MergeScanExec>().is_some(),
+            "{context}: operand {index} must read its region through a `MergeScanExec`, got \
+             `{}`:\n{display}",
+            scan.name()
+        );
+        let scan_debug = format!("{scan:?}");
+        assert!(
+            scan_debug.contains("FusedSeries"),
+            "{context}: operand {index} must read a region that runs fused work:\n{scan_debug}"
+        );
+        assert!(
+            !sides.iter().any(|(_, seen)| seen == &scan_debug),
+            "{context}: each operand must read a distinct region scan:\n{display}"
+        );
+        sides.push((side, scan_debug));
+    }
+    sides
+        .try_into()
+        .unwrap_or_else(|_| panic!("{context}: the division must read two operands:\n{display}"))
 }
 
 fn debug_merge_scan_child(child: &Arc<dyn datafusion::physical_plan::ExecutionPlan>) -> String {
