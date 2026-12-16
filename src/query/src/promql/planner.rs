@@ -3186,7 +3186,13 @@ impl PromPlanner {
     }
 
     fn table_from_source(&self, source: &Arc<dyn TableSource>) -> Result<table::TableRef> {
-        table_ref_from_source(source).context(UnknownTableSnafu)
+        Ok(source
+            .downcast_ref::<DefaultTableSource>()
+            .context(UnknownTableSnafu)?
+            .table_provider
+            .downcast_ref::<DfTableProviderAdapter>()
+            .context(UnknownTableSnafu)?
+            .table())
     }
 
     fn table_ref(&self) -> Result<TableReference> {
@@ -3356,15 +3362,8 @@ impl PromPlanner {
                 .physical_table_info(logical_info.table_id())
                 .await
                 .context(CatalogSnafu)?;
-            if !self.ctx.native_promql_requested
-                && physical_table_info
-                    .as_ref()
-                    .is_some_and(|info| is_narthex_table_info(info.as_ref()))
-            {
-                return NarthexTableUnsupportedSnafu {
-                    table: logical_info.name.clone(),
-                }
-                .fail();
+            if let Some(info) = physical_table_info.as_ref() {
+                self.ensure_legacy_backing_supported(&logical_info.name, info.as_ref())?;
             }
 
             let physical_name = physical_table_info
@@ -3393,14 +3392,10 @@ impl PromPlanner {
             if !Arc::ptr_eq(&physical_provider, &scan_provider) {
                 // Only rewrite when internal columns exist in physical schema.
                 let physical_table = self.table_from_source(&physical_provider)?;
-                if !self.ctx.native_promql_requested
-                    && is_narthex_table_info(physical_table.table_info().as_ref())
-                {
-                    return NarthexTableUnsupportedSnafu {
-                        table: logical_info.name.clone(),
-                    }
-                    .fail();
-                }
+                self.ensure_legacy_backing_supported(
+                    &logical_info.name,
+                    physical_table.table_info().as_ref(),
+                )?;
 
                 let has_table_id = physical_table
                     .schema()
@@ -3416,21 +3411,11 @@ impl PromPlanner {
                     maybe_phy_table_ref = physical_table_ref;
                     table_id_filter = Some(logical_info.ident.table_id);
                 }
-            } else if !self.ctx.native_promql_requested
-                && physical_table_info.is_none()
-                && is_narthex_table_info(logical_info.as_ref())
-            {
-                return NarthexTableUnsupportedSnafu {
-                    table: logical_info.name.clone(),
-                }
-                .fail();
+            } else if physical_table_info.is_none() {
+                self.ensure_legacy_backing_supported(&logical_info.name, logical_info.as_ref())?;
             }
-        } else if !self.ctx.native_promql_requested && is_narthex_table_info(logical_info.as_ref())
-        {
-            return NarthexTableUnsupportedSnafu {
-                table: logical_info.name.clone(),
-            }
-            .fail();
+        } else {
+            self.ensure_legacy_backing_supported(&logical_info.name, logical_info.as_ref())?;
         }
 
         let scan_table = self.table_from_source(&scan_provider)?;
@@ -3600,6 +3585,20 @@ impl PromPlanner {
             .build()
             .context(DataFusionPlanningSnafu)?;
         Ok(result)
+    }
+
+    fn ensure_legacy_backing_supported(
+        &self,
+        logical_table: &str,
+        backing_table: &table::metadata::TableInfo,
+    ) -> Result<()> {
+        ensure!(
+            self.ctx.native_promql_requested || !is_narthex_table_info(backing_table),
+            NarthexTableUnsupportedSnafu {
+                table: logical_table.to_string(),
+            }
+        );
+        Ok(())
     }
 
     fn collect_row_key_tag_columns_from_plan(
@@ -6995,14 +6994,6 @@ fn is_narthex_table_info(table_info: &table::metadata::TableInfo) -> bool {
         .extra_options
         .get(SST_FORMAT_KEY)
         .is_some_and(|format| format.eq_ignore_ascii_case(NARTHEX_SST_FORMAT))
-}
-
-fn table_ref_from_source(source: &Arc<dyn TableSource>) -> Option<table::TableRef> {
-    let source = source.downcast_ref::<DefaultTableSource>()?;
-    let adapter = source
-        .table_provider
-        .downcast_ref::<DfTableProviderAdapter>()?;
-    Some(adapter.table())
 }
 
 #[derive(Default, Debug)]
