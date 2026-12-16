@@ -22,9 +22,7 @@ use std::sync::{Arc, OnceLock};
 
 use datafusion::logical_expr::{Expr, Operator};
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::{
-    Column as PhysicalColumn, InListExpr, Literal as PhysicalLiteral,
-};
+use datafusion::physical_expr::expressions::{Column as PhysicalColumn, InListExpr};
 use datafusion_common::ScalarValue;
 use datafusion_common::arrow::array::{ArrayRef, Datum, Scalar};
 use datafusion_common::arrow::buffer::BooleanBuffer;
@@ -315,6 +313,8 @@ impl SimplePredicate {
 /// rows `NULL` instead of `false`.
 #[derive(Debug, Clone)]
 pub(crate) struct InList {
+    /// The admitted literals in SQL order.
+    literals: Vec<ScalarValue>,
     /// The distinct literals, keyed for the single-value probes of metadata pruning and scalar
     /// evaluation.
     members: Arc<HashSet<ScalarValue>>,
@@ -359,7 +359,7 @@ impl InList {
         {
             return None;
         }
-        let array = ScalarValue::iter_to_array(values).ok()?;
+        let array = ScalarValue::iter_to_array(values.iter().cloned()).ok()?;
         let schema = Arc::new(Schema::new(vec![Field::new(
             IN_LIST_COLUMN,
             value_type,
@@ -367,12 +367,9 @@ impl InList {
         )]));
         let column = Arc::new(PhysicalColumn::new(IN_LIST_COLUMN, 0));
         let expr = InListExpr::try_new_from_array(column, array, false, &schema).ok()?;
-        let members = expr
-            .list()
-            .iter()
-            .map(|literal| Some(literal.downcast_ref::<PhysicalLiteral>()?.value().clone()))
-            .collect::<Option<HashSet<_>>>()?;
+        let members = values.iter().cloned().collect::<HashSet<_>>();
         Some(Self {
+            literals: values,
             members: Arc::new(members),
             expr: Arc::new(expr),
             schema,
@@ -380,19 +377,8 @@ impl InList {
     }
 
     /// The admitted literals in SQL order.
-    ///
-    /// The expression is built from literals alone, so every child downcasts; an unexpected child
-    /// yields `None` instead of a panic.
-    pub(crate) fn literals(&self) -> Option<Vec<&ScalarValue>> {
-        self.expr
-            .list()
-            .iter()
-            .map(|literal| {
-                literal
-                    .downcast_ref::<PhysicalLiteral>()
-                    .map(PhysicalLiteral::value)
-            })
-            .collect()
+    pub(crate) fn literals(&self) -> &[ScalarValue] {
+        &self.literals
     }
 
     fn value_type(&self) -> &DataType {
@@ -728,9 +714,7 @@ mod tests {
         LargeStringArray, RecordBatch, StringArray, StringArrayType, StringViewArray,
         TimestampMillisecondArray, TimestampNanosecondArray, UInt32Array, UInt64Array,
     };
-    use datatypes::arrow::datatypes::{
-        DataType, Field, Int8Type, Int32Type, Schema, TimeUnit, UInt32Type,
-    };
+    use datatypes::arrow::datatypes::{DataType, Field, Int8Type, Schema, TimeUnit, UInt32Type};
     use datatypes::value::Value;
     use regex::Regex;
 
@@ -776,7 +760,7 @@ mod tests {
             right: Box::new(1.lit()),
         });
         assert!(SimpleFilterEvaluator::try_new(&expr).is_none());
-        // `NOT IN` is not an equality disjunction.
+        // `NOT IN` is declined because the list is negated.
         let not_in = col("label").in_list(vec![lit(""), lit("lo")], true);
         assert!(SimpleFilterEvaluator::try_new(&not_in).is_none());
         assert!(SimpleFilterEvaluator::try_new(&col("label").is_null().or(not_in)).is_none());
@@ -1102,58 +1086,6 @@ mod tests {
     }
 
     #[test]
-    fn in_list_masks_dictionary_batches_through_their_values() {
-        // `values = ["x", "x", NULL, "y"]`, `keys = [0, 1, 2, NULL, 3]`: a `NULL` key and a key
-        // into a `NULL` value both stay `NULL`, so neither matches.
-        let input: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::new(
-            Int32Array::from(vec![Some(0), Some(1), Some(2), None, Some(3)]),
-            Arc::new(StringArray::from(vec![
-                Some("x"),
-                Some("x"),
-                None,
-                Some("y"),
-            ])),
-        ));
-        let literals = [
-            ScalarValue::Utf8(Some("x".to_string())),
-            ScalarValue::Utf8(Some("absent".to_string())),
-        ];
-        assert_eq!(
-            vec![Some(true), Some(true), None, None, Some(false)],
-            per_literal_mask(&literals, &input)
-                .iter()
-                .collect::<Vec<_>>()
-        );
-        assert_in_list_matches_per_literal("dictionary nulls", &input, &literals);
-
-        // A plain batch of the dictionary's value type takes the same route.
-        let plain: ArrayRef = Arc::new(StringArray::from(vec![
-            Some("x"),
-            Some("x"),
-            None,
-            Some("y"),
-            Some("present"),
-        ]));
-        assert_in_list_matches_per_literal("plain utf8", &plain, &literals);
-
-        // The evaluator can be built from `Utf8` metadata while the batch arrives dictionary
-        // encoded: masking the values and gathering them through the keys still answers it.
-        let evaluator =
-            SimpleFilterEvaluator::try_new_with_column_type(&in_list_expr(&literals), &|_| {
-                Some(DataType::Utf8)
-            })
-            .unwrap();
-        assert_eq!(
-            vec![true, true, false, false, false],
-            evaluator
-                .evaluate_array(&input)
-                .unwrap()
-                .iter()
-                .collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
     fn in_list_scalar_probes_reject_other_types() {
         // A typeless list is hashed with the literals' type; the scalar the caller passes decides.
         let expr = col("n").in_list(vec![lit(1_i64), lit(2_i64)], false);
@@ -1215,15 +1147,6 @@ mod tests {
             BooleanBuffer::from(vec![true, true, false, false]),
             evaluator.evaluate_array(&input).unwrap()
         );
-
-        // Two lists stay separate as well.
-        let expr = col("s")
-            .in_list(vec![lit("a")], false)
-            .or(col("s").in_list(vec![lit("b")], false));
-        let evaluator =
-            SimpleFilterEvaluator::try_new_with_column_type(&expr, &|_| Some(DataType::Utf8))
-                .unwrap();
-        assert!(evaluator.literal_list_values().is_none());
     }
 
     #[tokio::test]

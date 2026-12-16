@@ -221,8 +221,8 @@ impl SimpleFilterEvaluator {
                 })
                 .collect(),
             SimplePredicate::InList(in_list) => in_list
-                .literals()?
-                .into_iter()
+                .literals()
+                .iter()
                 .map(|literal| Value::try_from(literal.clone()).ok())
                 .collect(),
             _ => None,

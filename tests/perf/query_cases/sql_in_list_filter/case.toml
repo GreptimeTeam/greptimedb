@@ -1,27 +1,22 @@
-# IN-list filtering regression guard over a tag column and over a non-indexed
-# integer field.
+# IN-list filtering regression guard over a dictionary-encoded tag and a
+# non-indexed integer field.
 #
-# Both lists hold 64 values on purpose: DataFusion rewrites an `IN` list of up to
-# three items into `OR`, so a short list never reaches the `InList` path. The two
-# queries differ in the column the list applies to, which is what separates the
-# two evaluation paths:
+# Both lists hold 64 values because DataFusion rewrites an `IN` list of up to
+# three items into `OR`, so a shorter list never reaches the `InList` path. The
+# two queries exercise different evaluation paths:
 #
-# - `host` is a tag and the only primary key column, so the list reaches the
-#   encoded primary-key filter, which answers each distinct encoded key once, and
-#   the tag prefilter.
-# - `num` is a plain `UINT64` field with no key and no index, so the list can
+# - `host` is a tag, so its list runs as a direct prefilter over the dictionary
+#   tag column.
+# - `num` is a plain `UINT64` field with no key and no index, so its list can
 #   only be answered by comparing the column.
 #
-# The fixture is a single 262144-row SST: the case is about per-batch predicate
-# cost, not about file layout. `host` cycles through 256 values, so
-# `host0`..`host63` select a quarter of the rows. `num` is a per-row counter, so
-# the 64 listed multiples of 4096 select exactly one row each.
-#
-# The count results are not automatic assertions: they should stay 65536 for the
-# tag query and 64 for the field query on both targets. Both queries carry the
-# same 30% latency regression limit as `mito_prefilter_all_match`, which uses the
-# same single-SST 262144-row direct-SST fixture and the same
-# warmup/iteration shape.
+# The fixture is a single 262144-row dense-encoded flat SST, where
+# `batch_has_raw_pk_columns` is true and `need_pk_prefilter` is false, so the
+# encoded primary-key filter is not used. `host` cycles through 256 values, so
+# `host0`..`host63` select a quarter of the rows; `num` is a per-row counter, so
+# the 64 listed multiples of 4096 select one row each. The expected counts are
+# 65536 and 64, and both queries carry the same 30% latency regression limit and
+# warmup/iteration shape as `mito_prefilter_all_match`.
 
 [case]
 name = "sql_in_list_filter"

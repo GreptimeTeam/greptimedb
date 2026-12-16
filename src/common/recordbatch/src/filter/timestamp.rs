@@ -88,7 +88,7 @@ impl SimplePredicate {
             }
             Self::InList(in_list) => {
                 let converted =
-                    cast_timestamp_literals(in_list.literals()?.into_iter().cloned(), target_unit)?;
+                    cast_timestamp_literals(in_list.literals().iter().cloned(), target_unit)?;
                 if converted.is_empty() {
                     return Some(Self::Constant(Some(false)));
                 }
