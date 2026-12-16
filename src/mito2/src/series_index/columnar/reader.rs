@@ -765,7 +765,7 @@ async fn load_metadata_page(
 pub(crate) enum Decoded {
     Integers(Vec<u64>),
     Strings(Dictionary),
-    Table(u32, usize),
+    Table(u32),
     Null(usize),
 }
 impl Decoded {
@@ -790,7 +790,7 @@ impl Decoded {
     fn value_bytes(&self, index: usize) -> usize {
         match self {
             Self::Integers(_) => 8,
-            Self::Table(_, _) => 4,
+            Self::Table(_) => 4,
             Self::Null(_) => 5,
             Self::Strings(dict) => {
                 dict.values[dict.codes[index] as usize]
@@ -811,13 +811,13 @@ impl Decoded {
                     .iter()
                     .map(|&i| dict.values[dict.codes[i] as usize].as_deref()),
             )),
-            Self::Table(value, _) => Arc::new(UInt32Array::from(vec![*value; selected.len()])),
+            Self::Table(value) => Arc::new(UInt32Array::from(vec![*value; selected.len()])),
             Self::Null(_) => Arc::new(StringArray::from(vec![None::<&str>; selected.len()])),
         }
     }
     fn filter(&self, filter: &SimpleFilterEvaluator, selected: &mut Vec<usize>) -> Result<()> {
         match self {
-            Self::Table(id, _) => {
+            Self::Table(id) => {
                 let value = ScalarValue::UInt32(Some(*id));
                 if !filter.evaluate_scalar(&value).context(RecordBatchSnafu)? {
                     selected.clear();
@@ -1099,7 +1099,7 @@ async fn get_column(
     metrics: &mut ColumnarReadMetrics,
 ) -> Result<Decoded> {
     if name == TABLE_ID_COLUMN {
-        return Ok(Decoded::Table(block.table_id, block.rows as usize));
+        return Ok(Decoded::Table(block.table_id));
     }
     match block.columns.iter().find(|c| c.name.as_ref() == name) {
         Some(column) => load_column_chunk(area, column, block, metrics).await,
