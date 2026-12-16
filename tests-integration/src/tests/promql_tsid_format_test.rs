@@ -114,6 +114,113 @@ async fn eval_series(instance: &Arc<Instance>, expr: &str, native: bool) -> Vec<
     rows
 }
 
+/// The error `expr` reports on the route `native` selects, or on the default route when `None`.
+async fn eval_error(instance: &Arc<Instance>, expr: &str, native: Option<bool>) -> String {
+    let sql = format!("TQL EVAL (0, 0, '1s') {expr}");
+    let mut context = QueryContext::with_db_name(None);
+    if let Some(native) = native {
+        context.set_extension(NATIVE_PROMQL_EXTENSION_KEY, native.to_string());
+    }
+    let mut outputs = instance.do_query(&sql, Arc::new(context)).await;
+    assert_eq!(1, outputs.len(), "{expr}");
+    match outputs.remove(0) {
+        Ok(output) => match output.data {
+            OutputData::Stream(stream) => match collect_batches(stream).await {
+                Ok(_) => panic!("{expr}: expected an error, got an answer"),
+                Err(error) => error.to_string(),
+            },
+            OutputData::RecordBatches(_) => panic!("{expr}: expected an error, got an answer"),
+            _ => panic!("{expr}: TQL EVAL answers record batches"),
+        },
+        Err(error) => format!("{error:?}"),
+    }
+}
+
+/// TQL on the default or legacy route refuses a Narthex logical metric, alone or beside a plain
+/// metric in arithmetic, with an error that names both Narthex and Native PromQL. Legacy reads a
+/// plain metric, native PromQL reads both formats, and ordinary SQL still reads Narthex.
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_tql_over_a_narthex_metric_requires_native_promql() {
+    common_telemetry::init_default_ut_logging();
+    let standalone = GreptimeDbStandaloneBuilder::new("promql_narthex_legacy_guard")
+        .build()
+        .await;
+    let instance = standalone.fe_instance();
+    create_physical_table(instance, "phy_narthex_guard", Some("narthex")).await;
+    create_physical_table(instance, "phy_flat_guard", None).await;
+    create_logical_table(instance, "phy_narthex_guard", "narthex_guard").await;
+    create_logical_table(instance, "phy_flat_guard", "flat_guard").await;
+    for table in ["narthex_guard", "flat_guard"] {
+        run_sql(
+            instance,
+            &format!("INSERT INTO {table} (host, ts, val) VALUES ('host1', 0, 1)"),
+        )
+        .await;
+    }
+
+    for native in [None, Some(false)] {
+        for expr in [
+            "narthex_guard",
+            "narthex_guard + flat_guard",
+            "flat_guard + narthex_guard",
+        ] {
+            let error = eval_error(instance, expr, native).await;
+            let lower = error.to_lowercase();
+            assert!(
+                lower.contains("narthex") && lower.contains("native promql"),
+                "{expr} ({native:?}): expected the error to name Narthex and Native PromQL, \
+                 got: {error}"
+            );
+        }
+    }
+
+    assert_eq!(
+        vec![("host1".to_string(), 1.0)],
+        eval_series(instance, "flat_guard", false).await,
+        "legacy TQL must read a plain metric"
+    );
+    for table in ["narthex_guard", "flat_guard"] {
+        assert_eq!(
+            vec![("host1".to_string(), 1.0)],
+            eval_series(instance, table, true).await,
+            "native TQL must read {table}"
+        );
+    }
+
+    let mut outputs = instance
+        .do_query("SELECT host, val FROM narthex_guard", QueryContext::arc())
+        .await;
+    assert_eq!(1, outputs.len());
+    let batches = match outputs.remove(0).unwrap().data {
+        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
+        OutputData::RecordBatches(batches) => batches,
+        _ => panic!("ordinary SQL answers record batches"),
+    };
+    let mut rows = Vec::new();
+    for batch in batches.iter() {
+        let values = batch
+            .column_by_name("val")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        let hosts = cast(
+            batch.column_by_name("host").unwrap().as_ref(),
+            &DataType::Utf8,
+        )
+        .unwrap();
+        let hosts = hosts.as_any().downcast_ref::<StringArray>().unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((hosts.value(row).to_string(), values.value(row)));
+        }
+    }
+    assert_eq!(
+        vec![("host1".to_string(), 1.0)],
+        rows,
+        "ordinary SQL must still read a Narthex metric"
+    );
+}
+
 /// Two label sets whose FxHash ids collide stay two series in a Narthex table, because its ids
 /// come from XXH3. The ids the table stores are what separates the hashes: the labels share one
 /// `__tsid` in the flat table and hold one each in the Narthex table. The `TQL EVAL` at the end
