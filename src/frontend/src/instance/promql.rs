@@ -29,7 +29,7 @@ use datafusion::common::DFSchemaRef;
 use datafusion_expr::{Expr, LogicalPlan};
 use datatypes::arrow::array::{Array, UInt32Array};
 use futures::StreamExt;
-use promql_parser::label::{METRIC_NAME, MatchOp, Matcher, Matchers};
+use promql_parser::label::{METRIC_NAME, Matcher, Matchers};
 use query::promql;
 use query::promql::planner::PromPlanner;
 use servers::error::{
@@ -233,13 +233,14 @@ impl Instance {
         let mut legacy_queries = Vec::new();
         for selector in selectors {
             let plain = selector.is_plain();
+            let legacy_series = selector.is_legacy_series_expandable();
             let MetadataSelector {
                 query,
                 schema,
                 name_matchers,
                 matchers,
                 exact_metric,
-                vector_selector,
+                ..
             } = selector;
             let mut candidates = Vec::new();
             if let Some(metric) = exact_metric {
@@ -293,20 +294,11 @@ impl Instance {
                     }
                 }
             } else {
-                if !plain {
-                    let expandable = matches!(&purpose, MetadataPurpose::Series)
-                        && name_matchers.len() == 1
-                        && name_matchers[0].op != MatchOp::Equal
-                        && !name_matchers[0].is_match("")
-                        && vector_selector.as_ref().is_some_and(|selector| {
-                            selector.name.is_none() && selector.matchers.or_matchers.is_empty()
-                        });
-                    if !expandable {
-                        return InvalidQuerySnafu {
-                            reason: "unsupported selector shape".to_string(),
-                        }
-                        .fail();
+                if !plain && !(matches!(&purpose, MetadataPurpose::Series) && legacy_series) {
+                    return InvalidQuerySnafu {
+                        reason: "unsupported selector shape".to_string(),
                     }
+                    .fail();
                 }
                 let (narthex_candidates, legacy_names) = self
                     .metadata_candidate_tables(&purpose, &matchers, &schema, &name_matchers, ctx)
@@ -330,8 +322,7 @@ impl Instance {
                     continue;
                 }
                 if matches!(&purpose, MetadataPurpose::Series)
-                    && name_matchers.len() == 1
-                    && name_matchers[0].op != MatchOp::Equal
+                    && legacy_series
                     && !legacy_names.is_empty()
                 {
                     legacy_queries.extend(legacy_prom_queries(

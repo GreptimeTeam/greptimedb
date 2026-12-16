@@ -87,6 +87,17 @@ impl MetadataSelector {
                 .iter()
                 .any(|matcher| matcher.name == FIELD_NAME_LABEL)
     }
+
+    /// Whether a single non-equality metric name matcher may expand to
+    /// authorized legacy Flat targets.
+    pub fn is_legacy_series_expandable(&self) -> bool {
+        matches!(
+            self.name_matchers.as_slice(),
+            [matcher] if matcher.op != MatchOp::Equal
+        ) && self.vector_selector.as_ref().is_some_and(|selector| {
+            selector.name.is_none() && selector.matchers.or_matchers.is_empty()
+        })
+    }
 }
 
 /// Time inputs for one batch metadata query.
