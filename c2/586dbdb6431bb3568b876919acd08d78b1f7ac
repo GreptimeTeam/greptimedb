@@ -1,0 +1,19 @@
+src/servers-api/src/batcher/logical_table/test_util.rs
+  s_65c3d8db9d2f8f::t_d164ee80a10742 31
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "c2586dbdb6431bb3568b876919acd08d78b1f7ac",
+  "prompts": {},
+  "sessions": {
+    "s_65c3d8db9d2f8f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a62-47be-7b83-b16c-0214dccc49a8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
