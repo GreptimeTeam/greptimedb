@@ -15,6 +15,8 @@
 //! Shared write request primitives used by request partitioning and dispatch.
 
 mod attribution;
+#[cfg(test)]
+pub(crate) mod test_support;
 
 use api::v1::region::{
     BulkInsertRequest, RegionRequest, bulk_insert_request, region_request::Body,
