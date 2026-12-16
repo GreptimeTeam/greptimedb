@@ -44,6 +44,7 @@ use serde::{Deserialize, Serialize};
 use snafu::{ResultExt, ensure};
 use tracing_appender::non_blocking::WorkerGuard;
 
+use crate::BuiltinApp;
 use crate::config::load_server_options;
 use crate::datanode::builder::InstanceBuilder;
 use crate::datanode::objbench::ObjbenchCommand;
@@ -87,7 +88,7 @@ impl Instance {
     }
 }
 
-impl crate::BuiltinApp for Instance {
+impl BuiltinApp for Instance {
     fn name(&self) -> &str {
         APP_NAME
     }

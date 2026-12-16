@@ -31,7 +31,7 @@ use tracing_appender::non_blocking::WorkerGuard;
 use crate::config::load_server_options;
 use crate::error::{self, Result, StartMetaServerSnafu};
 use crate::options::{GlobalOptions, GreptimeOptions};
-use crate::{create_resource_limit_metrics, log_versions, maybe_activate_heap_profile};
+use crate::{BuiltinApp, create_resource_limit_metrics, log_versions, maybe_activate_heap_profile};
 
 type MetasrvOptions = GreptimeOptions<meta_srv::metasrv::MetasrvOptions>;
 
@@ -61,7 +61,7 @@ impl Instance {
     }
 }
 
-impl crate::BuiltinApp for Instance {
+impl BuiltinApp for Instance {
     fn name(&self) -> &str {
         APP_NAME
     }

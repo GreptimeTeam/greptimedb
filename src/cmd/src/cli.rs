@@ -20,7 +20,8 @@ use snafu::ResultExt;
 use tracing_appender::non_blocking::WorkerGuard;
 
 use crate::options::GlobalOptions;
-use crate::{Result, error};
+use crate::{BuiltinApp, Result, error};
+
 pub const APP_NAME: &str = "greptime-cli";
 
 pub struct Instance {
@@ -43,7 +44,7 @@ impl Instance {
     }
 }
 
-impl crate::BuiltinApp for Instance {
+impl BuiltinApp for Instance {
     fn name(&self) -> &str {
         APP_NAME
     }

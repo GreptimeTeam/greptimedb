@@ -83,7 +83,9 @@ use tracing_appender::non_blocking::WorkerGuard;
 use crate::config::load_server_options;
 use crate::error::{OtherSnafu, Result, StartFlownodeSnafu};
 use crate::options::{GlobalOptions, GreptimeOptions};
-use crate::{create_resource_limit_metrics, error, log_versions, maybe_activate_heap_profile};
+use crate::{
+    BuiltinApp, create_resource_limit_metrics, error, log_versions, maybe_activate_heap_profile,
+};
 
 pub const APP_NAME: &str = "greptime-standalone";
 
@@ -248,7 +250,7 @@ impl Instance {
     }
 }
 
-impl crate::BuiltinApp for Instance {
+impl BuiltinApp for Instance {
     fn name(&self) -> &str {
         APP_NAME
     }
@@ -1190,7 +1192,7 @@ mod tests {
         services.start_all().await.unwrap();
         instance.datanode.setup_services(services);
 
-        let err = instance.stop().await.unwrap_err();
+        let err = App::stop(&mut instance).await.unwrap_err();
 
         assert!(
             matches!(&err, error::Error::IllegalConfig { msg, .. } if msg == "leader services failed to stop"),
