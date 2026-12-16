@@ -103,6 +103,7 @@ server = [
   "src/cmd/**",
   "src/standalone/**",
   "src/datanode/**",
+  "src/datanode-server/**",
   "src/common/base/**",
   "src/common/batcher/**",
   "src/common/cache/**",

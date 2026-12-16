@@ -23,17 +23,18 @@ use servers::metrics_handler::MetricsHandler;
 use servers::server::{ServerHandler, ServerHandlers};
 use snafu::ResultExt;
 
-use crate::config::DatanodeOptions;
-use crate::error::{ParseAddrSnafu, Result, TomlFormatSnafu};
-use crate::region_server::RegionServer;
+use datanode::config::DatanodeOptions;
+use datanode::error::{ParseAddrSnafu, Result, TomlFormatSnafu};
+use datanode::region_server::RegionServer;
 
-pub struct DatanodeServiceBuilder<'a> {
+/// Builds the gRPC and HTTP listeners for a datanode.
+pub struct DatanodeServerBuilder<'a> {
     opts: &'a DatanodeOptions,
     grpc_server: Option<GrpcServer>,
     enable_http_service: bool,
 }
 
-impl<'a> DatanodeServiceBuilder<'a> {
+impl<'a> DatanodeServerBuilder<'a> {
     pub fn new(opts: &'a DatanodeOptions) -> Self {
         Self {
             opts,
@@ -104,9 +105,9 @@ mod tests {
     use api::v1::health_check_client::HealthCheckClient;
     use servers::grpc::GRPC_SERVER;
 
-    use super::DatanodeServiceBuilder;
-    use crate::config::DatanodeOptions;
-    use crate::tests::mock_region_server;
+    use super::DatanodeServerBuilder;
+    use datanode::config::DatanodeOptions;
+    use datanode::tests::mock_region_server;
 
     #[tokio::test]
     async fn test_default_grpc_server_health_check_is_reachable() {
@@ -116,7 +117,7 @@ mod tests {
             ..Default::default()
         };
         let region_server = mock_region_server();
-        let mut services = DatanodeServiceBuilder::new(&opts)
+        let mut services = DatanodeServerBuilder::new(&opts)
             .with_default_grpc_server(&region_server)
             .build()
             .unwrap();
@@ -139,7 +140,7 @@ mod tests {
     async fn test_service_builder_without_grpc_server_does_not_expose_grpc_address() {
         // Arrange
         let opts = DatanodeOptions::default();
-        let mut services = DatanodeServiceBuilder::new(&opts).build().unwrap();
+        let mut services = DatanodeServerBuilder::new(&opts).build().unwrap();
 
         // Act
         services.start_all().await.unwrap();

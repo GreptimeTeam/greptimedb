@@ -81,6 +81,7 @@ datafusion-common.workspace = true
 datafusion-physical-plan.workspace = true
 datafusion_object_store.workspace = true
 datanode.workspace = true
+datanode-server.workspace = true
 datatypes.workspace = true
 flow.workspace = true
 frontend = { workspace = true, default-features = false }

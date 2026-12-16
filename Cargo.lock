@@ -2228,6 +2228,7 @@ dependencies = [
  "datafusion-common",
  "datafusion-physical-plan",
  "datanode",
+ "datanode-server",
  "datatypes",
  "file-engine",
  "flow",
@@ -4652,6 +4653,7 @@ dependencies = [
  "serde",
  "serde_json",
  "servers",
+ "servers-api",
  "session",
  "snafu 0.8.6",
  "store-api",
@@ -4661,6 +4663,18 @@ dependencies = [
  "toml 0.8.23",
  "tonic 0.14.2",
  "tracing",
+]
+
+[[package]]
+name = "datanode-server"
+version = "1.4.0-beta.1"
+dependencies = [
+ "api",
+ "common-config",
+ "datanode",
+ "servers",
+ "snafu 0.8.6",
+ "tokio",
 ]
 
 [[package]]

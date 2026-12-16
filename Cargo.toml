@@ -46,6 +46,7 @@ members = [
     "src/common/wal",
     "src/common/workload",
     "src/datanode",
+    "src/datanode-server",
     "src/datatypes",
     "src/file-engine",
     "src/flow",
@@ -370,6 +371,7 @@ common-version = { path = "src/common/version" }
 common-wal = { path = "src/common/wal" }
 common-workload = { path = "src/common/workload" }
 datanode = { path = "src/datanode" }
+datanode-server = { path = "src/datanode-server" }
 datatypes = { path = "src/datatypes" }
 file-engine = { path = "src/file-engine" }
 flow = { path = "src/flow" }
