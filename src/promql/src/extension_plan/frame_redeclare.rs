@@ -33,7 +33,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, Int64Array, ListArray, StructArray};
-use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
+use datafusion::arrow::buffer::ScalarBuffer;
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::DFSchemaRef;
@@ -344,18 +344,17 @@ fn widened_time(
         return Err(malformed("timestamps are not a list"));
     };
     // The rows keep the windows they had, counted from the first tick this batch shows.
-    let lengths = offsets
-        .windows(2)
-        .map(|pair| {
-            let length = pair[1]
-                .checked_sub(pair[0])
-                .ok_or_else(|| malformed("offsets do not ascend"))?;
-            usize::try_from(length).map_err(|_| malformed("offsets are not a length"))
-        })
-        .collect::<std::result::Result<Vec<_>, DataFusionError>>()?;
+    for pair in offsets.windows(2) {
+        let length = pair[1]
+            .checked_sub(pair[0])
+            .ok_or_else(|| malformed("offsets do not ascend"))?;
+        if length < 0 {
+            return Err(malformed("offsets are not a length"));
+        }
+    }
     let widened = ListArray::new(
         Arc::clone(member),
-        OffsetBuffer::from_lengths(lengths),
+        timestamps.offsets().clone().subtract(offsets[0]),
         Arc::new(values),
         timestamps.nulls().cloned(),
     );
