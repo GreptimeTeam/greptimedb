@@ -124,7 +124,7 @@ pub fn timestamp_from_millis(timestamp: i64) -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use common_query::prelude::{EXEMPLAR_METRIC_COLUMN, greptime_exemplar_labels};
-    use metric_engine::batch_modifier::TsidHash;
+    use mito_codec::tsid::TsidHash;
     use store_api::metric_engine_consts::{
         DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
     };
