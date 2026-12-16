@@ -259,7 +259,15 @@ pub(crate) fn evaluate_histograms_with_annotations(
                         if let Some(collector) = collector {
                             let info = match function {
                                 HistogramFunction::Quantile(q) => {
-                                    quantile_nan_info(&h, q).map(quantile_nan_info_message)
+                                    // A custom histogram's ±Inf bucket answers its bound before
+                                    // the kernel checks the rank, so NaNResult can come with a
+                                    // finite estimate.
+                                    quantile_nan_info(&h, q)
+                                        .filter(|info| {
+                                            !matches!(info, NativeHistogramQuantileInfo::NaNResult)
+                                                || estimate.is_nan()
+                                        })
+                                        .map(quantile_nan_info_message)
                                 }
                                 HistogramFunction::Fraction { lower, upper } => {
                                     fraction_excludes_nans(&h, lower, upper)
