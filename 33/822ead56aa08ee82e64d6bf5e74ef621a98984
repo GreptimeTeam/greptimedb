@@ -1,0 +1,19 @@
+tests-integration/src/test_util.rs
+  s_65c3d8db9d2f8f::t_c52d37886c0f20 765,893,913
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "33822ead56aa08ee82e64d6bf5e74ef621a98984",
+  "prompts": {},
+  "sessions": {
+    "s_65c3d8db9d2f8f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a62-47be-7b83-b16c-0214dccc49a8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
