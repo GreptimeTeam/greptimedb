@@ -520,81 +520,7 @@ pub async fn instant_query(
         @output_msg ParsedPromQuery::parse(prom_query, &query_ctx),
         StatusCode::InvalidArguments
     );
-    let promql_expr = prom_query.expr();
-
-    let metric_name_discovery =
-        try_call_return_response!(find_metric_name_not_equal_matchers(promql_expr));
-    if let Some(discovery) = metric_name_discovery {
-        debug!("Find metric name matchers: {:?}", discovery.name_matchers);
-
-        try_call_return_response!(handler.check_query_permission(&[], &query_ctx).await);
-        let (static_targets, unresolved_selectors) =
-            try_call_return_response!(static_promql_targets(promql_expr, &query_ctx));
-        try_call_return_response!(
-            handler
-                .check_query_target_permission(static_targets, &query_ctx,)
-                .await
-        );
-        if unresolved_selectors != 1 {
-            try_call_return_response!(
-                handler
-                    .check_query_target_permission(PermissionTableTargets::Unresolved, &query_ctx,)
-                    .await
-            );
-            return do_instant_query(&handler, prom_query, query_ctx).await;
-        }
-
-        // A multi-metric selector is one expression: the fused-series plan answers it as written
-        // and authorizes the tables it discovers itself.
-        if try_call_return_response!(handler.uses_fused_series_planner(&query_ctx).await) {
-            return do_instant_query(&handler, prom_query, query_ctx).await;
-        }
-
-        let schema = discovery
-            .schema
-            .unwrap_or_else(|| query_ctx.current_schema());
-        let metric_names = try_call_return_response!(
-            handler
-                .query_metric_names(discovery.name_matchers, &schema, &query_ctx)
-                .await
-        );
-
-        debug!("Find metric names: {:?}", metric_names);
-
-        let prom_queries = expand_metric_name_queries(&prom_query, metric_names);
-        try_call_return_response!(
-            handler
-                .check_query_permission_parsed(&prom_queries, &query_ctx)
-                .await
-        );
-
-        if prom_queries.is_empty() {
-            let result_type = promql_expr.value_type();
-
-            return PrometheusJsonResponse::success(PrometheusResponse::PromData(PromData {
-                result_type: result_type.to_string(),
-                ..Default::default()
-            }));
-        }
-
-        let responses = join_all(prom_queries.into_iter().map(|prom_query| {
-            let query_ctx = query_ctx.clone();
-            let handler = handler.clone();
-
-            async move { do_instant_query(&handler, prom_query, query_ctx).await }
-        }))
-        .await;
-
-        responses
-            .into_iter()
-            .reduce(|mut acc, resp| {
-                acc.append_query_response(resp);
-                acc
-            })
-            .unwrap()
-    } else {
-        do_instant_query(&handler, prom_query, query_ctx).await
-    }
+    evaluate_promql_query(&handler, prom_query, query_ctx, QueryEndpoint::Instant).await
 }
 
 /// Applies `experimental_narthex` as the query's native PromQL option; native
@@ -713,10 +639,9 @@ pub async fn range_query(
             "end timestamp must not be before start time",
         );
     }
-    let promql_expr = prom_query.expr();
     // Prometheus rejects a range-vector or string expression in a range query even when
     // start == end, which the planner cannot tell apart from an instant query.
-    match promql_expr.value_type() {
+    match prom_query.expr().value_type() {
         ValueType::Matrix => {
             let err = query::promql::error::RangeVectorInRangeQuerySnafu.build();
             return PrometheusJsonResponse::error(err.status_code(), err.output_msg());
@@ -730,78 +655,7 @@ pub async fn range_query(
         _ => {}
     }
 
-    let metric_name_discovery =
-        try_call_return_response!(find_metric_name_not_equal_matchers(promql_expr));
-    if let Some(discovery) = metric_name_discovery {
-        debug!("Find metric name matchers: {:?}", discovery.name_matchers);
-
-        try_call_return_response!(handler.check_query_permission(&[], &query_ctx).await);
-        let (static_targets, unresolved_selectors) =
-            try_call_return_response!(static_promql_targets(promql_expr, &query_ctx));
-        try_call_return_response!(
-            handler
-                .check_query_target_permission(static_targets, &query_ctx,)
-                .await
-        );
-        if unresolved_selectors != 1 {
-            try_call_return_response!(
-                handler
-                    .check_query_target_permission(PermissionTableTargets::Unresolved, &query_ctx,)
-                    .await
-            );
-            return do_range_query(&handler, prom_query, query_ctx).await;
-        }
-
-        // A multi-metric selector is one expression: the fused-series plan answers it as written
-        // and authorizes the tables it discovers itself.
-        if try_call_return_response!(handler.uses_fused_series_planner(&query_ctx).await) {
-            return do_range_query(&handler, prom_query, query_ctx).await;
-        }
-
-        let schema = discovery
-            .schema
-            .unwrap_or_else(|| query_ctx.current_schema());
-        let metric_names = try_call_return_response!(
-            handler
-                .query_metric_names(discovery.name_matchers, &schema, &query_ctx)
-                .await
-        );
-
-        debug!("Find metric names: {:?}", metric_names);
-
-        let prom_queries = expand_metric_name_queries(&prom_query, metric_names);
-        try_call_return_response!(
-            handler
-                .check_query_permission_parsed(&prom_queries, &query_ctx)
-                .await
-        );
-
-        if prom_queries.is_empty() {
-            return PrometheusJsonResponse::success(PrometheusResponse::PromData(PromData {
-                result_type: ValueType::Matrix.to_string(),
-                ..Default::default()
-            }));
-        }
-
-        let responses = join_all(prom_queries.into_iter().map(|prom_query| {
-            let query_ctx = query_ctx.clone();
-            let handler = handler.clone();
-
-            async move { do_range_query(&handler, prom_query, query_ctx).await }
-        }))
-        .await;
-
-        // Safety: at least one responses, checked above
-        responses
-            .into_iter()
-            .reduce(|mut acc, resp| {
-                acc.append_query_response(resp);
-                acc
-            })
-            .unwrap()
-    } else {
-        do_range_query(&handler, prom_query, query_ctx).await
-    }
+    evaluate_promql_query(&handler, prom_query, query_ctx, QueryEndpoint::Range).await
 }
 
 /// Executes a single range query and returns response
@@ -821,6 +675,118 @@ async fn do_range_query(
         .await;
     PrometheusJsonResponse::from_query_result(result, metric_name, ValueType::Matrix, collector)
         .await
+}
+
+/// The endpoint a request arrived on; it fixes how one query is evaluated and
+/// what the `resultType` of an answer holding no sample is.
+#[derive(Clone, Copy)]
+enum QueryEndpoint {
+    Instant,
+    Range,
+}
+
+impl QueryEndpoint {
+    async fn evaluate(
+        self,
+        handler: &PrometheusHandlerRef,
+        prom_query: ParsedPromQuery,
+        query_ctx: QueryContextRef,
+    ) -> PrometheusJsonResponse {
+        match self {
+            Self::Instant => do_instant_query(handler, prom_query, query_ctx).await,
+            Self::Range => do_range_query(handler, prom_query, query_ctx).await,
+        }
+    }
+
+    fn empty_result_type(self, expr: &PromqlExpr) -> String {
+        match self {
+            Self::Instant => expr.value_type().to_string(),
+            Self::Range => ValueType::Matrix.to_string(),
+        }
+    }
+}
+
+/// Evaluates a parsed query on the route its planner serves. The fused-series
+/// planner answers the statement as written; the legacy planner is the only one
+/// that discovers the metrics a `__name__` matcher selects, evaluates the
+/// statement once per metric and combines those answers.
+async fn evaluate_promql_query(
+    handler: &PrometheusHandlerRef,
+    prom_query: ParsedPromQuery,
+    query_ctx: QueryContextRef,
+    endpoint: QueryEndpoint,
+) -> PrometheusJsonResponse {
+    let discovery =
+        try_call_return_response!(find_metric_name_not_equal_matchers(prom_query.expr()));
+    let Some(discovery) = discovery else {
+        return endpoint.evaluate(handler, prom_query, query_ctx).await;
+    };
+    debug!("Find metric name matchers: {:?}", discovery.name_matchers);
+
+    try_call_return_response!(handler.check_query_permission(&[], &query_ctx).await);
+    let (static_targets, unresolved_selectors) =
+        try_call_return_response!(static_promql_targets(prom_query.expr(), &query_ctx));
+    try_call_return_response!(
+        handler
+            .check_query_target_permission(static_targets, &query_ctx)
+            .await
+    );
+    if unresolved_selectors != 1 {
+        try_call_return_response!(
+            handler
+                .check_query_target_permission(PermissionTableTargets::Unresolved, &query_ctx)
+                .await
+        );
+        return endpoint.evaluate(handler, prom_query, query_ctx).await;
+    }
+
+    // A multi-metric selector is one expression: the fused-series plan answers it as written
+    // and authorizes the tables it discovers itself.
+    if try_call_return_response!(handler.uses_fused_series_planner(&query_ctx).await) {
+        return endpoint.evaluate(handler, prom_query, query_ctx).await;
+    }
+
+    let schema = discovery
+        .schema
+        .unwrap_or_else(|| query_ctx.current_schema());
+    let metric_names = try_call_return_response!(
+        handler
+            .query_metric_names(discovery.name_matchers, &schema, &query_ctx)
+            .await
+    );
+
+    debug!("Find metric names: {:?}", metric_names);
+
+    let prom_queries = expand_metric_name_queries(&prom_query, metric_names);
+    try_call_return_response!(
+        handler
+            .check_query_permission_parsed(&prom_queries, &query_ctx)
+            .await
+    );
+
+    if prom_queries.is_empty() {
+        return PrometheusJsonResponse::success(PrometheusResponse::PromData(PromData {
+            result_type: endpoint.empty_result_type(prom_query.expr()),
+            ..Default::default()
+        }));
+    }
+
+    let responses = join_all(prom_queries.into_iter().map(move |prom_query| {
+        let query_ctx = query_ctx.clone();
+        let handler = handler.clone();
+
+        async move { endpoint.evaluate(&handler, prom_query, query_ctx).await }
+    }))
+    .await;
+
+    // Safety: at least one response, checked above
+    responses
+        .into_iter()
+        .reduce(|mut acc, resp| {
+            acc.append_query_response(resp);
+            acc
+        })
+        .unwrap()
 }
 
 #[derive(Debug, Default, Serialize)]
