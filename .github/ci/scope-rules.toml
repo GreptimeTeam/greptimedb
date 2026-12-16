@@ -84,6 +84,7 @@ server = [
   "src/session/**",
   "src/api/**",
   "src/servers/**",
+  "src/servers-api/**",
   "src/frontend/**",
   # Also covers `src/query/src/promql/`, which is exempt (see
   # `[[matching.exempt]]`): a PromQL-only change must not run the fuzz fleet.

@@ -17,6 +17,7 @@ use std::convert::Infallible;
 use std::fmt::Display;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
+#[cfg(test)]
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -86,7 +87,6 @@ use crate::query_handler::{
 };
 use crate::request_memory_limiter::ServerMemoryLimiter;
 use crate::server::Server;
-use crate::tls::TlsOption;
 
 pub mod authorize;
 #[cfg(feature = "dashboard")]
@@ -96,7 +96,7 @@ pub mod dyn_trace;
 pub mod event;
 pub mod extractor;
 pub mod handler;
-pub mod header;
+pub use servers_api::http::{AUTHORIZATION_HEADER, HttpOptions, header};
 pub mod influxdb;
 pub mod jaeger;
 mod listener;
@@ -162,14 +162,6 @@ impl ExtraHttpRouterProviders {
         self.providers.iter().map(|x| x.as_ref())
     }
 }
-
-/// Default http body limit (64M).
-const DEFAULT_BODY_LIMIT: ReadableSize = ReadableSize::mb(64);
-/// Default address port for the public HTTP API server.
-const DEFAULT_HTTP_API_ADDR_PORT: u16 = 4006;
-
-/// Authorization header
-pub const AUTHORIZATION_HEADER: &str = "x-greptime-auth";
 
 // TODO(fys): This is a temporary workaround, it will be improved later
 // these APIs will bypass authentication.
@@ -275,54 +267,6 @@ impl HttpServer {
         match self.kind {
             HttpServerKind::Api => "HTTP API",
             HttpServerKind::Full => "HTTP",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct HttpOptions {
-    pub addr: String,
-
-    /// TLS options, using the same mode semantics as gRPC.
-    pub tls: TlsOption,
-
-    /// Request timeout; zero disables it. Frontend raises a nonzero timeout to at least
-    /// the largest active synchronous Prom or shared table batch flush interval plus one second.
-    #[serde(with = "humantime_serde")]
-    pub timeout: Duration,
-
-    #[serde(skip)]
-    pub disable_dashboard: bool,
-
-    pub body_limit: ReadableSize,
-
-    pub cors_allowed_origins: Vec<String>,
-
-    pub enable_cors: bool,
-
-    /// Whether to start the dedicated public HTTP **API** server, which serves
-    /// only the `v1` interfaces plus the dashboard. It shares every other
-    /// `[http]` option with the main server and only differs by its bound
-    /// address (see `api_server_addr`).
-    pub enable_api_server: bool,
-    /// The address to bind the dedicated HTTP API server, in the same form as
-    /// `addr` (e.g. `127.0.0.1:4006`).
-    pub api_server_addr: String,
-}
-
-impl Default for HttpOptions {
-    fn default() -> Self {
-        Self {
-            addr: "127.0.0.1:4000".to_string(),
-            tls: TlsOption::default(),
-            timeout: Duration::from_secs(0),
-            disable_dashboard: false,
-            body_limit: DEFAULT_BODY_LIMIT,
-            cors_allowed_origins: Vec::new(),
-            enable_cors: true,
-            enable_api_server: false,
-            api_server_addr: format!("127.0.0.1:{}", DEFAULT_HTTP_API_ADDR_PORT),
         }
     }
 }

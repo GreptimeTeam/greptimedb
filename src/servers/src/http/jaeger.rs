@@ -53,7 +53,9 @@ use crate::otlp::trace::{
 };
 use crate::query_handler::JaegerQueryHandlerRef;
 
-pub const JAEGER_QUERY_TABLE_NAME_KEY: &str = "jaeger_query_table_name";
+pub use servers_api::http::jaeger::{
+    JAEGER_QUERY_TABLE_NAME_KEY, QueryTraceParams, TraceUserAgent,
+};
 
 const REF_TYPE_CHILD_OF: &str = "CHILD_OF";
 const SPAN_KIND_TIME_FMTS: [&str; 2] = ["%Y-%m-%d %H:%M:%S%.6f%z", "%Y-%m-%d %H:%M:%S%.9f%z"];
@@ -288,8 +290,9 @@ fn update_query_context(query_ctx: &mut QueryContext, table_name: Option<String>
     }
 }
 
-impl QueryTraceParams {
-    fn from_jaeger_query_params(query_params: JaegerQueryParams) -> Result<Self> {
+impl TryFrom<JaegerQueryParams> for QueryTraceParams {
+    type Error = Error;
+    fn try_from(query_params: JaegerQueryParams) -> Result<Self> {
         let mut internal_query_params: QueryTraceParams = QueryTraceParams {
             service_name: Some(query_params.service_name.context(InvalidJaegerQuerySnafu {
                 reason: "service_name is required".to_string(),
@@ -344,51 +347,6 @@ impl QueryTraceParams {
         internal_query_params.limit = query_params.limit;
 
         Ok(internal_query_params)
-    }
-}
-
-#[derive(Debug, Default, PartialEq)]
-pub struct QueryTraceParams {
-    pub service_name: Option<String>,
-    pub operation_name: Option<String>,
-
-    // The limit of the number of traces to return.
-    pub limit: Option<usize>,
-
-    // Select the traces with the given tags(span attributes).
-    pub tags: Option<HashMap<String, JsonValue>>,
-
-    // The unit of the following time related parameters is nanoseconds.
-    pub start_time: Option<i64>,
-    pub end_time: Option<i64>,
-    pub min_duration: Option<u64>,
-    pub max_duration: Option<u64>,
-
-    /// Fetch all spans of matching traces, including spans outside the search window.
-    pub fetch_full_trace: bool,
-
-    // The user agent of the trace query, mainly find traces
-    pub user_agent: TraceUserAgent,
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-pub enum TraceUserAgent {
-    Grafana,
-    // Jaeger-UI does not actually send user agent
-    // But it's a jaeger API, so let's treat it as jaeger
-    #[default]
-    Jaeger,
-}
-
-impl From<UserAgent> for TraceUserAgent {
-    fn from(value: UserAgent) -> Self {
-        let ua_str = value.as_str().to_lowercase();
-        debug!("received user agent: {}", ua_str);
-        if ua_str.contains("grafana") {
-            Self::Grafana
-        } else {
-            Self::Jaeger
-        }
     }
 }
 
@@ -549,7 +507,7 @@ pub async fn handle_find_traces(
         .with_label_values(&[db.as_str(), "/api/traces"])
         .start_timer();
 
-    match QueryTraceParams::from_jaeger_query_params(query_params) {
+    match QueryTraceParams::try_from(query_params) {
         Ok(mut query_params) => {
             if let Some(TypedHeader(user_agent)) = optional_user_agent {
                 query_params.user_agent = user_agent.into();
@@ -1731,7 +1689,7 @@ mod tests {
         ];
 
         for (query_params, expected) in tests {
-            let query_params = QueryTraceParams::from_jaeger_query_params(query_params).unwrap();
+            let query_params = QueryTraceParams::try_from(query_params).unwrap();
             assert_eq!(query_params, expected);
         }
     }

@@ -102,7 +102,7 @@ pub(crate) const COPY_IN_FLUSH_ROWS: usize = 32768;
 /// bounded ingestion request (the whole payload is buffered like one HTTP
 /// request body); a larger import is multiple COPY statements. Deployments
 /// override it with `postgres.max_copy_in_payload` (0 disables the bound).
-pub const COPY_IN_MAX_PAYLOAD_BYTES: u64 = 64 * 1024 * 1024;
+pub use servers_api::postgres::COPY_IN_MAX_PAYLOAD_BYTES;
 
 /// Builds a format from the format-neutral option set.
 type FormatBuilder = fn(options::CopyOptionSet) -> PgWireResult<CopyFormat>;

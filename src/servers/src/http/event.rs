@@ -129,16 +129,7 @@ pub struct LogIngesterQueryParams {
     pub skip_error: Option<bool>,
 }
 
-/// LogIngestRequest is the internal request for log ingestion. The raw log input can be transformed into multiple LogIngestRequests.
-/// Multiple LogIngestRequests will be ingested into the same database with the same pipeline.
-#[derive(Debug, PartialEq)]
-pub(crate) struct PipelineIngestRequest {
-    /// The table where the log data will be written to.
-    pub table: String,
-    /// The log data to be ingested.
-    pub values: Vec<VrlValue>,
-}
-
+pub(crate) use servers_api::http::event::PipelineIngestRequest;
 pub struct PipelineContent(String);
 
 impl<S> FromRequest<S> for PipelineContent
