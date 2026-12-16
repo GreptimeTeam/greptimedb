@@ -20,6 +20,7 @@ use std::time::Instant;
 
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use common_time::Timestamp;
+use datafusion_common::ScalarValue;
 use datatypes::arrow::array::{
     Array, ArrayRef, BooleanArray, StringArray, UInt32Array, UInt64Array,
 };
@@ -815,21 +816,30 @@ impl Decoded {
         }
     }
     fn filter(&self, filter: &SimpleFilterEvaluator, selected: &mut Vec<usize>) -> Result<()> {
-        if let Self::Strings(dict) = self {
-            let values: ArrayRef = Arc::new(StringArray::from_iter(
-                dict.values.iter().map(|v| v.as_deref()),
-            ));
-            let mask = filter.evaluate_array(&values).context(RecordBatchSnafu)?;
-            selected.retain(|&i| mask.value(dict.codes[i] as usize));
-        } else {
-            let length = match self {
-                Self::Integers(v) => v.len(),
-                Self::Null(n) | Self::Table(_, n) => *n,
-                Self::Strings(_) => 0,
-            };
-            let values = self.array(&(0..length).collect::<Vec<_>>());
-            let mask = filter.evaluate_array(&values).context(RecordBatchSnafu)?;
-            selected.retain(|&i| mask.value(i));
+        match self {
+            Self::Table(id, _) => {
+                let value = ScalarValue::UInt32(Some(*id));
+                if !filter.evaluate_scalar(&value).context(RecordBatchSnafu)? {
+                    selected.clear();
+                }
+            }
+            Self::Strings(dict) => {
+                let values: ArrayRef = Arc::new(StringArray::from_iter(
+                    dict.values.iter().map(|v| v.as_deref()),
+                ));
+                let mask = filter.evaluate_array(&values).context(RecordBatchSnafu)?;
+                selected.retain(|&i| mask.value(dict.codes[i] as usize));
+            }
+            _ => {
+                let length = match self {
+                    Self::Integers(v) => v.len(),
+                    Self::Null(n) => *n,
+                    Self::Table(..) | Self::Strings(_) => 0,
+                };
+                let values = self.array(&(0..length).collect::<Vec<_>>());
+                let mask = filter.evaluate_array(&values).context(RecordBatchSnafu)?;
+                selected.retain(|&i| mask.value(i));
+            }
         }
         Ok(())
     }

@@ -1249,15 +1249,6 @@ mod tests {
             vec![col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11i64)], false)],
             vec![col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), col("tag_0")], false)],
             vec![
-                col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11u32)], false),
-                col(TABLE_ID_COLUMN).eq(lit(12u32)),
-            ],
-            vec![
-                col(TABLE_ID_COLUMN)
-                    .in_list(vec![lit(10u32), lit(11u32)], false)
-                    .or(col(TABLE_ID_COLUMN).eq(lit(12u32))),
-            ],
-            vec![
                 col(TABLE_ID_COLUMN)
                     .in_list(vec![lit(10u32), lit(11u32)], false)
                     .or(col("tag_0").eq(lit("a"))),
@@ -1274,28 +1265,6 @@ mod tests {
                 "{filters:?}"
             );
             assert!(!has_exact_table_id_filter(&context, 10), "{filters:?}");
-        }
-        for filters in [
-            vec![col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11u32)], true)],
-            vec![col(TABLE_ID_COLUMN).in_list(Vec::<Expr>::new(), false)],
-            vec![
-                col(TABLE_ID_COLUMN)
-                    .in_list(vec![lit(10u32), lit(ScalarValue::UInt32(None))], false),
-            ],
-            vec![col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11i64)], false)],
-            vec![col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), col("tag_0")], false)],
-            vec![
-                col(TABLE_ID_COLUMN)
-                    .in_list(vec![lit(10u32), lit(11u32)], false)
-                    .or(col("tag_0").eq(lit("a"))),
-            ],
-        ] {
-            let mut predicates = vec![
-                col(time_name.as_str()).gt_eq(time_lit(1000)),
-                col(time_name.as_str()).lt_eq(time_lit(5000)),
-            ];
-            predicates.extend(filters.clone());
-            let context = make_context(predicates, indexes.clone());
             let ranges = context.partition_ranges();
             assert!(
                 read_live_series_tags(&context, &ranges, &[tag_id], &pool, max_bytes)
@@ -1304,6 +1273,29 @@ mod tests {
                     .is_none(),
                 "unsupported native IN shapes must fall back to the ordinary scan: {filters:?}"
             );
+        }
+        for filters in [
+            vec![
+                col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11u32)], false),
+                col(TABLE_ID_COLUMN).eq(lit(12u32)),
+            ],
+            vec![
+                col(TABLE_ID_COLUMN)
+                    .in_list(vec![lit(10u32), lit(11u32)], false)
+                    .or(col(TABLE_ID_COLUMN).eq(lit(12u32))),
+            ],
+        ] {
+            let mut predicates = vec![
+                col(time_name.as_str()).gt_eq(time_lit(1000)),
+                col(time_name.as_str()).lt_eq(time_lit(5000)),
+            ];
+            predicates.extend(filters.clone());
+            let context = make_context(predicates, indexes.clone());
+            assert!(
+                !has_allowed_table_id_filter(&context, &[10, 11]),
+                "{filters:?}"
+            );
+            assert!(!has_exact_table_id_filter(&context, 10), "{filters:?}");
         }
         assert_eq!(0, pool.reserved());
 
