@@ -1,7 +1,9 @@
 .github/ci/scope-rules.toml
   s_0ae850e36a278a::t_58a9906382e3e1 106
+  s_65c3d8db9d2f8f::t_30946cb37e4fe8 87
 Cargo.lock
   s_0ae850e36a278a::t_73e80acbed4c1e 2231,4656,4668-4679
+  s_65c3d8db9d2f8f::t_a70632229a680c 4656
 Cargo.toml
   s_0ae850e36a278a::t_336b1d91154a6e 49,374
 src/cmd/Cargo.toml
@@ -14,18 +16,59 @@ src/datanode-server/src/lib.rs
   s_0ae850e36a278a::t_bc0ddc1f08d61a 26-28,30-31,37,108-110,120,143
 src/datanode/Cargo.toml
   s_0ae850e36a278a::t_ea477e23798ab7 69,88
+  s_65c3d8db9d2f8f::t_15043e4404c6ec 69
+  s_21a3d9552d0f2a::t_b860fc96c24847 88
 src/datanode/src/config.rs
   s_0ae850e36a278a::t_0b41d8c9f4dc45 33-34
+  s_65c3d8db9d2f8f::t_7a066bf9c62ceb 33-34
 src/datanode/src/datanode.rs
   s_0ae850e36a278a::t_392ea3161c7378 67
+  s_65c3d8db9d2f8f::t_4751e8d4ecc8d7 67
 src/datanode/src/error.rs
   s_0ae850e36a278a::t_324d2d89443004 99,162
+  s_65c3d8db9d2f8f::t_5e38f8e9a6ef15 99,162
 src/datanode/src/heartbeat.rs
   s_0ae850e36a278a::t_eadc50777cc71d 44
+  s_65c3d8db9d2f8f::t_e5bcdadfecb11f 44
 src/datanode/src/region_server.rs
   s_0ae850e36a278a::t_63e5759ac85ad7 67,70-71,75
+  s_65c3d8db9d2f8f::t_498dd89cc5eb3e 67,70-71,75
 src/datanode/src/tests.rs
   s_0ae850e36a278a::t_81299936932023 33
+src/frontend/Cargo.toml
+  s_21a3d9552d0f2a::t_22ccdf623408a2 96
+src/servers-api/Cargo.toml
+  s_21a3d9552d0f2a::t_28acbc2c67938d 70
+src/servers/Cargo.toml
+  s_21a3d9552d0f2a::t_8b45dc1e832cb1 137,139,145,149-150
+src/servers-api/src/otlp/metrics/resource_info.rs
+  s_65c3d8db9d2f8f::t_30946cb37e4fe8 86
+src/servers-api/src/batcher/logical_table/batch.rs
+  s_65c3d8db9d2f8f::t_30946cb37e4fe8 49,75
+src/servers-api/src/batcher/logical_table.rs
+  s_65c3d8db9d2f8f::t_30946cb37e4fe8 24,79-82
+src/servers-api/src/otlp/metrics/exemplars.rs
+  s_65c3d8db9d2f8f::t_30946cb37e4fe8 29,31,37,81
+src/servers-api/src/prom_remote_write/decode.rs
+  s_65c3d8db9d2f8f::t_30946cb37e4fe8 49-51,53-54,388-390
+src/servers-api/src/prom_remote_write/row_builder.rs
+  s_65c3d8db9d2f8f::t_30946cb37e4fe8 119
+src/servers-api/src/metrics/jemalloc.rs
+  s_65c3d8db9d2f8f::t_30946cb37e4fe8 59
+src/servers-api/src/batcher/logical_table/region_write.rs
+  s_65c3d8db9d2f8f::t_30946cb37e4fe8 200,205
+src/servers-api/src/batcher/logical_table/batch_convert.rs
+  s_65c3d8db9d2f8f::t_30946cb37e4fe8 80
+tests/compatibility/README.md
+  s_65c3d8db9d2f8f::t_3cb1c112b89148 35,76
+tests/compatibility/wire/native_histogram_remote_read/README.md
+  s_65c3d8db9d2f8f::t_3cb1c112b89148 32,64
+src/servers-api/src/prom_remote_write/mod.rs
+  s_65c3d8db9d2f8f::t_a62abdb38c5769 22
+src/servers-api/src/batcher/logical_table/test_util.rs
+  s_65c3d8db9d2f8f::t_d164ee80a10742 31
+src/servers-api/src/tls.rs
+  s_65c3d8db9d2f8f::t_20e482360a3933 519-522,553
 ---
 {
   "schema_version": "authorship/3.0.0",
@@ -37,6 +80,22 @@ src/datanode/src/tests.rs
       "agent_id": {
         "tool": "codex",
         "id": "01a27eac-3c65-71d1-9f61-5edf72504804",
+        "model": "unknown"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    },
+    "s_21a3d9552d0f2a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27e60-62d9-70f3-873b-6f9244ef70e3",
+        "model": "unknown"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    },
+    "s_65c3d8db9d2f8f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a62-47be-7b83-b16c-0214dccc49a8",
         "model": "unknown"
       },
       "human_author": "WenyXu <wenymedia@gmail.com>"

@@ -4,104 +4,314 @@ Cargo.lock
   s_65c3d8db9d2f8f::t_90201250b9606c 14069,14101-14196
 Cargo.toml
   s_65c3d8db9d2f8f::t_158f106871244a 72,180,191,218-219,238,282-283,298,394
+  s_65c3d8db9d2f8f::t_41d75929971e1a 218
+  s_65c3d8db9d2f8f::t_e126f5a9878682 72,394
+  s_65c3d8db9d2f8f::t_91efe0e11bfddb 219
 licenserc.toml
   s_65c3d8db9d2f8f::t_b16e25a72b5a39 27
+  s_65c3d8db9d2f8f::t_41d75929971e1a 27
 src/servers-api/Cargo.toml
   s_65c3d8db9d2f8f::t_54a5adc9961625 1-123
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-11,13-56,58-61,63-69,71-72,74,75-77,79-92,95-108,110-118,120-123
+  s_65c3d8db9d2f8f::t_e0d8b3646a470d 12
+  s_65c3d8db9d2f8f::t_80b14db9971b04 57
+  s_65c3d8db9d2f8f::t_d316438728238f 62
+  s_65c3d8db9d2f8f::t_9eb811e6610039 73
+  s_65c3d8db9d2f8f::t_08ca24e4505d49 78
+  s_65c3d8db9d2f8f::t_99c133a815193e 93-94
+  s_65c3d8db9d2f8f::t_503ca99e187040 109
+  s_65c3d8db9d2f8f::t_3f7c66e60051ba 119
 src/servers-api/src/batcher.rs
   s_65c3d8db9d2f8f::t_0a14a7dea2410f 22
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-21,23-80
+  s_65c3d8db9d2f8f::t_45c7c541568968 22
 src/servers-api/src/batcher/logical_table.rs
   s_65c3d8db9d2f8f::t_8988c00a1c1536 20-21,181,222
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-19,23,25-78,83-755
+  s_65c3d8db9d2f8f::t_9a930423c4cd4b 20-21
 src/servers-api/src/batcher/logical_table/pending_worker.rs
   s_65c3d8db9d2f8f::t_947a1e7f9f159a 60
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-964
 src/servers-api/src/batcher/logical_table/submission.rs
   s_65c3d8db9d2f8f::t_5d8a167666c654 1-119
 src/servers-api/src/batcher/logical_table/test_util.rs
   s_65c3d8db9d2f8f::t_b59f9bab2b9f38 31
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-30,32-148
 src/servers-api/src/error.rs
   s_65c3d8db9d2f8f::t_bca9c7e0baba9c 885
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-1056
 src/servers-api/src/grpc.rs
   s_65c3d8db9d2f8f::t_1d10aee7fb0085 1-255
+  s_65c3d8db9d2f8f::t_41d75929971e1a 15-17,25-36
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-14,18-19,21-24,37-224
+  s_65c3d8db9d2f8f::t_d90ed9e3e39b44 225-227,230-255
+  s_65c3d8db9d2f8f::t_a736989cc87535 20,228-229
 src/servers-api/src/grpc/database.rs
   s_65c3d8db9d2f8f::t_e711a17825f25d 33,38
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-204
 src/servers-api/src/grpc/greptime_handler.rs
   s_65c3d8db9d2f8f::t_63380b61c9cf1a 272
+  s_65c3d8db9d2f8f::t_d90ed9e3e39b44 58,60,79,96,158,226,347
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-57,59,61-78,80-95,97-157,159-225,227-271,273-346,348-1173
+  s_65c3d8db9d2f8f::t_9c809c8c0cb5b3 272
 src/servers-api/src/hint_headers.rs
   s_65c3d8db9d2f8f::t_5bfebf01aede83 21,53,95
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-293
 src/servers-api/src/http.rs
   s_65c3d8db9d2f8f::t_c3a84215edfe2b 1-79
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-14,22-26,28-31,33-79
+  s_65c3d8db9d2f8f::t_41d75929971e1a 15-21,27,32
 src/servers-api/src/http/authorize.rs
   s_65c3d8db9d2f8f::t_b89029dc6874ba 1-73
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-19,23-59,62-73
+  s_65c3d8db9d2f8f::t_d90ed9e3e39b44 60-61
+  s_65c3d8db9d2f8f::t_41d75929971e1a 20-22
 src/servers-api/src/http/event.rs
   s_65c3d8db9d2f8f::t_827154531f0b2f 1-25
+  s_65c3d8db9d2f8f::t_41d75929971e1a 16
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-15,17-25
 src/servers-api/src/http/jaeger.rs
   s_65c3d8db9d2f8f::t_81ead78eebdc08 1-66
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-14,17,21,23-66
+  s_65c3d8db9d2f8f::t_41d75929971e1a 15-16,20,22
+  s_65c3d8db9d2f8f::t_22ebe5ab4dd6ee 18-19
 src/servers-api/src/http/prom_store.rs
   s_65c3d8db9d2f8f::t_76078bedd9f8fa 1-40
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-14,22-40
+  s_65c3d8db9d2f8f::t_41d75929971e1a 17-21
+  s_65c3d8db9d2f8f::t_7e8e3c9773437b 15-16
 src/servers-api/src/influxdb.rs
   s_65c3d8db9d2f8f::t_4b4beaa9c7df91 31,36,118
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-340
 src/servers-api/src/lib.rs
   s_65c3d8db9d2f8f::t_99aba87833abd9 1-84
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-14,18-41,43-49,51-84
+  s_65c3d8db9d2f8f::t_41d75929971e1a 15-17,42,50
 src/servers-api/src/metrics.rs
   s_65c3d8db9d2f8f::t_f117f515965a76 1-544
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-544
 src/servers-api/src/metrics/jemalloc.rs
   s_65c3d8db9d2f8f::t_edb53c29391754 38,52,70
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-51,53-58,60-78
+  s_65c3d8db9d2f8f::t_e048fd2d902cbc 52
 src/servers-api/src/otlp/metrics.rs
   s_65c3d8db9d2f8f::t_68a38226faee17 63
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-3558
 src/servers-api/src/otlp/metrics/translator.rs
   s_65c3d8db9d2f8f::t_21d149ad422f02 223
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-515
 src/servers-api/src/pipeline.rs
   s_65c3d8db9d2f8f::t_78e2f12c107867 65
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-286
 src/servers-api/src/postgres.rs
   s_65c3d8db9d2f8f::t_0dc04fba62cb6f 1-15
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-15
 src/servers-api/src/prom_remote_write/decode.rs
   s_65c3d8db9d2f8f::t_ebc67411bd0f77 385,464,561,564,570
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-48,52,55-387,391-560,562-563,565-569,571-1132
+  s_65c3d8db9d2f8f::t_d90ed9e3e39b44 561,564,570
 src/servers-api/src/prom_remote_write/mod.rs
   s_65c3d8db9d2f8f::t_4fe21bc170aace 143
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-21,23-151
 src/servers-api/src/prom_remote_write/row_builder.rs
   s_65c3d8db9d2f8f::t_04ff3f322c6756 53,81
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-118,120-380
 src/servers-api/src/prom_remote_write/v2.rs
   s_65c3d8db9d2f8f::t_42c86a1dce1516 122,197
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-121,123-3215
+  s_65c3d8db9d2f8f::t_c3acaa202a3c93 122
 src/servers-api/src/prom_store.rs
   s_65c3d8db9d2f8f::t_082a5e1444430d 717,740,745,751,762
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-2499
 src/servers-api/src/prometheus_handler.rs
   s_65c3d8db9d2f8f::t_4bee380ce19370 79,92
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-290
 src/servers-api/src/repeated_field.rs
   s_65c3d8db9d2f8f::t_c7cbf9c6016f21 246
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-527
 src/servers-api/src/request_memory_limiter.rs
   s_65c3d8db9d2f8f::t_1ade74ebbb510a 69,76,81,133
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-68,70-105,107-164
+  s_65c3d8db9d2f8f::t_d90ed9e3e39b44 106
+  s_65c3d8db9d2f8f::t_d019712a4344dd 69
 src/servers-api/src/server.rs
   s_65c3d8db9d2f8f::t_cb9dbe1ab923e0 33,241,248,261,269,278,283
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-286
 src/servers-api/src/tls.rs
   s_65c3d8db9d2f8f::t_f2fe468a33e832 519-522,553
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-518,523-552,554-574
 src/servers/AGENTS.md
   s_65c3d8db9d2f8f::t_7e03241e81e104 13-15,18-20,54,66
+  s_65c3d8db9d2f8f::t_41d75929971e1a 13-15,18-20,54,66
 src/servers/Cargo.toml
   s_65c3d8db9d2f8f::t_1ebcba95cdca3c 10-13,62,78,88,104,108,137,139,145,149-150,166
+  s_65c3d8db9d2f8f::t_e126f5a9878682 10-12
+  s_65c3d8db9d2f8f::t_d90ed9e3e39b44 13,62,78,88,104,108
+  s_65c3d8db9d2f8f::t_1f79261d611ed7 166
 src/servers/src/grpc.rs
   s_65c3d8db9d2f8f::t_7e52c7b47d1f2b 15-20,24,41,265,276,394-490
+  s_65c3d8db9d2f8f::t_e126f5a9878682 24,41
+  s_65c3d8db9d2f8f::t_d90ed9e3e39b44 276,394-396,404-417,420-489
+  s_65c3d8db9d2f8f::t_41d75929971e1a 15-20
+  s_65c3d8db9d2f8f::t_97403f43865a42 397-399,401-403
+  s_65c3d8db9d2f8f::t_10200e1657a5dc 418-419
+  s_65c3d8db9d2f8f::t_a4fd306aeb5a5a 490
 src/servers/src/http.rs
   s_65c3d8db9d2f8f::t_590e3021100b3c 20,99
+  s_65c3d8db9d2f8f::t_e126f5a9878682 20
+  s_65c3d8db9d2f8f::t_41d75929971e1a 99
 src/servers/src/http/authorize.rs
   s_65c3d8db9d2f8f::t_9d6c403f1a0aac 24,26,36-37
+  s_65c3d8db9d2f8f::t_e126f5a9878682 24,26
+  s_65c3d8db9d2f8f::t_995020c07b2cea 36-37
 src/servers/src/http/event.rs
   s_65c3d8db9d2f8f::t_ece0b0fc5575b8 132
+  s_65c3d8db9d2f8f::t_41d75929971e1a 132
 src/servers/src/http/jaeger.rs
   s_65c3d8db9d2f8f::t_cfc40cbaeda0ec 56-58,293-295,510,1692
+  s_65c3d8db9d2f8f::t_d90ed9e3e39b44 293-295,510,1692
+  s_65c3d8db9d2f8f::t_41d75929971e1a 56,58
+  s_65c3d8db9d2f8f::t_5ab11f9f5d1fb8 57
 src/servers/src/http/prom_store.rs
   s_65c3d8db9d2f8f::t_df6b9dcb4507ad 25-27,54,66
+  s_65c3d8db9d2f8f::t_e126f5a9878682 25-27,54,66
 src/servers/src/http/prom_store/exemplar.rs
   s_65c3d8db9d2f8f::t_a60c51f57d2bd9 787,905
 src/servers/src/lib.rs
   s_65c3d8db9d2f8f::t_85c924256906b0 15-22
+  s_65c3d8db9d2f8f::t_41d75929971e1a 15-22
 src/servers/src/metrics.rs
   s_65c3d8db9d2f8f::t_9e17ccc0bcedd1 15,37,48-94
+  s_65c3d8db9d2f8f::t_41d75929971e1a 37
+  s_65c3d8db9d2f8f::t_d90ed9e3e39b44 15,48-50
+  s_65c3d8db9d2f8f::t_20c30d57591688 51-94
 src/servers/src/postgres/copy_in/mod.rs
   s_65c3d8db9d2f8f::t_973c7db912f46c 105
+  s_65c3d8db9d2f8f::t_e126f5a9878682 105
 tests/compatibility/README.md
   s_65c3d8db9d2f8f::t_de23e4fca04041 35,76
 tests/compatibility/wire/native_histogram_remote_read/README.md
   s_65c3d8db9d2f8f::t_bec83624a48069 32,64
+src/servers-api/src/batcher/logical_table/region_write.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-199,201-204,206-619
+src/servers-api/src/grpc/flight.rs
+  s_65c3d8db9d2f8f::t_d90ed9e3e39b44 306
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-305,307-752
+src/servers-api/src/batcher/logical_table/flow_notifier.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-329
+src/servers-api/src/grpc/region_server.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-219
+src/servers-api/src/otel_arrow.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-285
+src/servers-api/src/otlp/trace/v1.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-1216
+src/servers-api/src/prometheus.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-183
+src/servers-api/src/batcher/test_util.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-47
+src/servers-api/src/batcher/logical_table/batch_convert.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-79,81-671
+src/servers-api/src/http/header.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-201
+src/servers-api/src/query_handler.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-424
+src/servers-api/src/batcher/table/flow_notifier.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-375
+src/servers-api/src/row_writer.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-69,71-93,95-111,113-139,141-225,227-232,234-332,334-360,362-393,395-407,409-621
+  s_65c3d8db9d2f8f::t_41d75929971e1a 70,226
+  s_65c3d8db9d2f8f::t_d90ed9e3e39b44 94,112,140,233,333,361,394,408
+src/servers-api/src/batcher/table/metrics.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-64
+src/servers-api/src/otlp/logs.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-1865
+src/servers-api/src/batcher/table/batch.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-165
+src/servers-api/src/batcher/table.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-1169
+src/servers-api/src/otlp/metrics/resource_info/tests/delta.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-95
+src/servers-api/src/otlp/trace/v2.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-205
+src/servers-api/src/batcher/flow_notifier.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-172
+src/servers-api/src/prom_remote_write/types.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-90
+src/servers-api/src/prom_row_builder.rs
+  s_65c3d8db9d2f8f::t_d90ed9e3e39b44 89,190
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-88,90-189,191-767
+src/servers-api/src/otlp/metrics/prepare.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-661
+src/servers-api/src/query_handler/sql.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-90
+src/servers-api/src/addrs.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-68
+src/servers-api/src/otlp/metrics/exemplars.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-28,30,32-36,38-80,82-337
+src/servers-api/src/grpc/cancellation.rs
+  s_65c3d8db9d2f8f::t_d90ed9e3e39b44 22
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-21,23-90
+src/servers-api/src/otlp/metrics/resource_info.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-85,87-346
+src/servers-api/src/otlp/trace.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-148
+src/servers-api/src/otlp/trace/v0.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-294
+src/servers-api/src/otlp/coerce.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-457
+src/servers-api/src/otlp.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-19
+src/servers-api/src/batcher/table/pending_batch.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-110
+src/servers-api/src/otlp/metrics/tests/delta.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-1220
+src/servers-api/src/opentsdb/codec.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-64
+src/servers-api/src/grpc/memory_limit.rs
+  s_65c3d8db9d2f8f::t_d90ed9e3e39b44 62
+  s_65c3d8db9d2f8f::t_41d75929971e1a 67
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-61,63-66,68-298
+src/servers-api/src/semantic.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-334
+src/servers-api/src/otlp/trace/span.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-455
+src/servers-api/src/grpc/frontend_grpc_handler.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-69
+src/servers-api/src/otlp/trace/attributes.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-404
+src/servers-api/src/exemplar/query.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-290
+src/servers-api/src/metrics_handler.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-49
+src/servers-api/src/batcher/logical_table/batch.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-48,50-74,76-1141
+src/servers-api/src/batcher/table/pending_worker.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-185
+src/servers-api/src/opentsdb.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-59
+src/servers-api/src/batcher/logical_table/tables.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-572
+src/servers-api/src/query_handler/grpc.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-41
+src/servers-api/src/grpc/context_auth.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-41,43-432
+  s_65c3d8db9d2f8f::t_d90ed9e3e39b44 42
+src/servers-api/src/otlp/utils.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-109
+src/servers-api/src/prom_remote_write/README.md
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-91
+src/servers-api/src/grpc/flight/stream.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-1927
+src/servers-api/src/interceptor.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-605
+src/servers-api/src/request_memory_metrics.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-40
+src/servers-api/src/prom_remote_write/validation.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-131
+src/servers-api/src/batcher/flow_sender.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-212
+src/servers-api/src/exemplar.rs
+  s_65c3d8db9d2f8f::t_e126f5a9878682 1-213
 ---
 {
   "schema_version": "authorship/3.0.0",

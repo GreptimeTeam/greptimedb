@@ -2,6 +2,7 @@
   s_0ae850e36a278a::t_4b8a6c6041081b 89
 Cargo.lock
   s_0ae850e36a278a::t_26076c593f9567 2235,5826,5843-5875,15692
+  s_65c3d8db9d2f8f::t_55df1897ef77ee 5826
 Cargo.toml
   s_0ae850e36a278a::t_5d7430d407e9c6 53,377
 src/cmd/Cargo.toml
@@ -18,62 +19,90 @@ src/frontend-server/src/lifecycle_tests.rs
   s_0ae850e36a278a::t_18d8a5cc5d666f 1-498
 src/frontend/AGENTS.md
   s_0ae850e36a278a::t_91a5a015ced072 16-18,38,80,124,147
+  s_65c3d8db9d2f8f::t_7074454f45303b 18
 src/frontend/Cargo.toml
   s_0ae850e36a278a::t_0cd3d909fae985 8,74,96
+  s_65c3d8db9d2f8f::t_86dc6fe773e8ec 74
 src/frontend/src/error.rs
   s_0ae850e36a278a::t_995e0ec20c16ed 56,63,202,216,223
+  s_65c3d8db9d2f8f::t_d56b6a24b19d57 56,63,202,216,223
 src/frontend/src/frontend.rs
   s_0ae850e36a278a::t_cd142b89fd652e 31-33,163,238-240
+  s_65c3d8db9d2f8f::t_e48badeed449e9 31-33,163
 src/frontend/src/heartbeat.rs
   s_0ae850e36a278a::t_0f7b36585aefea 760-762
 src/frontend/src/instance.rs
   s_0ae850e36a278a::t_63cc5d20849938 89-91,94,97-98,138-139,254-268,284-285,927,2010,2012,2131
+  s_65c3d8db9d2f8f::t_9739f4c4b7254b 89-91,94,97-98,138-139,284-285,927,2010,2012,2131
 src/frontend/src/instance/builder.rs
   s_0ae850e36a278a::t_733fd3dfd5b82c 56-58,128-130
+  s_65c3d8db9d2f8f::t_e06473a64d42ef 56-58
 src/frontend/src/instance/copy_in.rs
   s_0ae850e36a278a::t_bd493b3e919cd6 24-25,101,122,128
+  s_65c3d8db9d2f8f::t_34967123bfaa6e 24-25,101,122,128
 src/frontend/src/instance/dashboard.rs
   s_0ae850e36a278a::t_d962e0e9d0bfee 45,49,184,254,305,389,416,467,473,485-488,521
+  s_65c3d8db9d2f8f::t_31f1c07d4487f8 45,49,184,254,305,389,416,467,473,485-488,521
 src/frontend/src/instance/entity_graph.rs
   s_0ae850e36a278a::t_f860290f4717c7 232
+  s_65c3d8db9d2f8f::t_44f56c78b57c92 232
 src/frontend/src/instance/exemplar.rs
   s_0ae850e36a278a::t_77e24290acf643 40-43
+  s_65c3d8db9d2f8f::t_d5fbb7597c8076 40-43
 src/frontend/src/instance/grpc.rs
   s_0ae850e36a278a::t_62f610d59a33fa 43-46,356,458
+  s_65c3d8db9d2f8f::t_8d5f436536d912 43-46,356,458
 src/frontend/src/instance/influxdb.rs
   s_0ae850e36a278a::t_5d4e5b4aa72f88 26-29,59,97,112,178
+  s_65c3d8db9d2f8f::t_0038e955346715 26-29,59,97,112,178
 src/frontend/src/instance/jaeger.rs
   s_0ae850e36a278a::t_2d49920360414b 44,47-48,53
+  s_65c3d8db9d2f8f::t_7ac5318b27b6ff 44,47-48,53
 src/frontend/src/instance/log_handler.rs
   s_0ae850e36a278a::t_7a2b9ef1843e9e 27,30-31,85
+  s_65c3d8db9d2f8f::t_21bc0fd86203ac 27,30-31,85
 src/frontend/src/instance/logical_batcher.rs
   s_0ae850e36a278a::t_dd75ead9dae32b 19-23,68-69
+  s_65c3d8db9d2f8f::t_f2ab977f3bd8d0 19-23,68-69
 src/frontend/src/instance/logs.rs
   s_0ae850e36a278a::t_7fcdbed472658e 22-24
+  s_65c3d8db9d2f8f::t_c0aa6a817de6f5 22-24
 src/frontend/src/instance/opentsdb.rs
   s_0ae850e36a278a::t_abc31d31908c41 24-27
+  s_65c3d8db9d2f8f::t_f77955dc0500ef 24-27
 src/frontend/src/instance/otlp.rs
   s_0ae850e36a278a::t_5b3058cb3c3fa7 40-47,50,114,185,205,240,407,445
+  s_65c3d8db9d2f8f::t_1948cb8da65dcc 40-47,50,114,185,205,240,407,445
 src/frontend/src/instance/otlp/trace_ingest.rs
   s_0ae850e36a278a::t_aa66b1249c296f 37-45,2209,2463
+  s_65c3d8db9d2f8f::t_f953b5954d3a5a 37-45,2209,2463
 src/frontend/src/instance/otlp/trace_types.rs
   s_0ae850e36a278a::t_ceb65ecbc124fa 17-18,97,265
+  s_65c3d8db9d2f8f::t_f7615f14e3fcd1 17-18,97,265
 src/frontend/src/instance/prom_store.rs
   s_0ae850e36a278a::t_381b34a4f2d16f 49-57,528,563,640
+  s_65c3d8db9d2f8f::t_03939293605959 49-57,528,563,640
 src/frontend/src/instance/promql.rs
   s_0ae850e36a278a::t_236fbcf77c008e 32
+  s_65c3d8db9d2f8f::t_0f22b9e0662d14 32
 src/frontend/src/instance/promql_rollup_cache.rs
   s_0ae850e36a278a::t_eb1cdebd1cf5d2 36
+  s_65c3d8db9d2f8f::t_a10e3377443cc8 36
 src/frontend/src/promql_query_cache.rs
   s_0ae850e36a278a::t_d36b9a31049487 46
+  s_65c3d8db9d2f8f::t_a84412b8e15ffd 46
 src/frontend/src/service_config/mysql.rs
   s_0ae850e36a278a::t_e38d3719075fb9 16
+  s_65c3d8db9d2f8f::t_ac5a4a171009dc 16
 src/frontend/src/service_config/pending_rows_batcher.rs
   s_0ae850e36a278a::t_6def1772dbe312 20,114,119
+  s_65c3d8db9d2f8f::t_b533f0320b1d39 20,114,119
 src/frontend/src/service_config/postgres.rs
   s_0ae850e36a278a::t_d0f895338019da 17-18
+  s_65c3d8db9d2f8f::t_845c7143d6be54 17-18
 src/frontend/src/service_config/prom_store.rs
   s_0ae850e36a278a::t_f1c6a38971ad27 20
+  s_65c3d8db9d2f8f::t_0e64f731251250 20
 tests-integration/Cargo.toml
   s_0ae850e36a278a::t_98c73a59ab91bd 51
 tests-integration/src/cluster.rs
@@ -101,6 +130,14 @@ tests-integration/tests/truncate.rs
       "agent_id": {
         "tool": "codex",
         "id": "01a27eac-3c65-71d1-9f61-5edf72504804",
+        "model": "unknown"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    },
+    "s_65c3d8db9d2f8f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a62-47be-7b83-b16c-0214dccc49a8",
         "model": "unknown"
       },
       "human_author": "WenyXu <wenymedia@gmail.com>"
