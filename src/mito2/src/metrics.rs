@@ -379,6 +379,13 @@ lazy_static! {
         &[TYPE_LABEL, STAGE_LABEL], exponential_buckets(0.0001, 10.0, 6).unwrap()
     ).unwrap();
 
+    /// Bytes scans read ahead of their readers, by whether a reader used them.
+    pub static ref READ_AHEAD_BYTES: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_read_ahead_bytes_total",
+        "Bytes read ahead of scan readers: read (fetched), and used (handed to the reader of their row group)",
+        &["kind"]
+    )
+    .unwrap();
     /// Cache hit counter.
     pub static ref CACHE_HIT: IntCounterVec = register_int_counter_vec!(
         "greptime_mito_cache_hit",
@@ -600,6 +607,19 @@ lazy_static! {
 }
 
 lazy_static! {
+    pub(crate) static ref REMOTE_COMPACTION_L0_INPUT_FILES: IntCounter = register_int_counter!(
+        "greptime_mito_remote_compaction_l0_input_files_total",
+        "L0 files removed by successfully applied remote compaction edits, including expired files"
+    ).unwrap();
+    pub(crate) static ref REMOTE_COMPACTION_L0_INPUT_ROWS: IntCounter = register_int_counter!(
+        "greptime_mito_remote_compaction_l0_input_rows_total",
+        "Rows in L0 files removed by successfully applied remote compaction edits, including expired files"
+    ).unwrap();
+    pub(crate) static ref REMOTE_COMPACTION_L0_INPUT_BYTES: IntCounter = register_int_counter!(
+        "greptime_mito_remote_compaction_l0_input_bytes_total",
+        "Bytes in L0 files removed by successfully applied remote compaction edits, including expired files"
+    ).unwrap();
+
     /// Counter for compaction input file size.
     pub static ref COMPACTION_INPUT_BYTES: Counter = register_counter!(
         "greptime_mito_compaction_input_bytes",

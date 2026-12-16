@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use api::v1::CreateTableExpr;
 use catalog::{CatalogManagerRef, RegisterSystemTableRequest};
-use common_catalog::consts::{DEFAULT_PRIVATE_SCHEMA_NAME, default_engine};
+use common_catalog::consts::{DEFAULT_PRIVATE_SCHEMA_NAME, PIPELINE_TABLE_NAME, default_engine};
 use common_frontend::metrics;
 use common_meta::rpc::ddl::TriggerReason;
 use common_telemetry::info;
@@ -41,7 +41,7 @@ use crate::metrics::{
     METRIC_PIPELINE_RETRIEVE_HISTOGRAM,
 };
 use crate::options::PipelineOptions;
-use crate::table::{PIPELINE_TABLE_NAME, PipelineTable};
+use crate::table::PipelineTable;
 
 /// PipelineOperator is responsible for managing pipelines.
 /// It provides the ability to:

@@ -16,7 +16,6 @@ meta:
     auto_prune_interval = "30s"
     auto_prune_parallelism = 3
     auto_prune_logical_delete = true
-    trigger_flush_threshold = 100
     region_flush_trigger_interval = "30s"
     periodic_checkpoint_persist_interval = "60s"
     flush_trigger_size = "1MB"

@@ -112,14 +112,14 @@ pub fn declared_relationships_schema_matches(table_info: &table::metadata::Table
         .iter()
         .zip(schema.column_schemas())
         .all(|(def, column)| {
-            let Ok(wrapper) = api::helper::ColumnDataTypeWrapper::try_new(
+            let Ok(data_type) = api::helper::ColumnDataTypeWrapper::try_new(
                 def.data_type,
                 def.datatype_extension.clone(),
-            ) else {
+            )
+            .and_then(datatypes::prelude::ConcreteDataType::try_from) else {
                 return false;
             };
-            def.name == column.name
-                && datatypes::prelude::ConcreteDataType::from(wrapper) == column.data_type
+            def.name == column.name && data_type == column.data_type
         })
 }
 
@@ -1311,17 +1311,14 @@ mod tests {
             .column_defs
             .iter()
             .map(|def| {
-                let wrapper = api::helper::ColumnDataTypeWrapper::try_new(
+                let data_type = api::helper::ColumnDataTypeWrapper::try_new(
                     def.data_type,
                     def.datatype_extension.clone(),
                 )
+                .and_then(datatypes::prelude::ConcreteDataType::try_from)
                 .unwrap();
-                datatypes::schema::ColumnSchema::new(
-                    &def.name,
-                    datatypes::prelude::ConcreteDataType::from(wrapper),
-                    def.is_nullable,
-                )
-                .with_time_index(def.name == OBSERVED_AT_COLUMN)
+                datatypes::schema::ColumnSchema::new(&def.name, data_type, def.is_nullable)
+                    .with_time_index(def.name == OBSERVED_AT_COLUMN)
             })
             .collect();
         mutate_columns(&mut columns);

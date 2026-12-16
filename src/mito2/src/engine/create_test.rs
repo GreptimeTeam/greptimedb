@@ -90,6 +90,7 @@ async fn create_carries_sketch_window_on_time_index() {
 #[cfg(feature = "enterprise")]
 #[tokio::test]
 async fn alter_sketch_window_survives_reopen() {
+    use store_api::index_snapshot::RegionIndexSnapshot;
     use store_api::mito_engine_options::SketchWindow;
     use store_api::region_request::{
         AlterKind, RegionAlterRequest, SetRegionOption, UnsetRegionOption,
@@ -140,7 +141,7 @@ async fn alter_sketch_window_survives_reopen() {
             Default::default(),
         )
         .await;
-        let snapshot = engine.index_snapshot(region_id).unwrap();
+        let snapshot = engine.build_index_snapshot(region_id).unwrap();
         let options = snapshot
             .metadata()
             .time_index_column()

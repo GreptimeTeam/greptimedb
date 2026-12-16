@@ -3601,19 +3601,10 @@ fn fused_merges_answer_histograms(plan: &LogicalPlan) -> bool {
 
 /// Every native tree the plan carries, outermost first: one per stage the plan splits into.
 fn fused_trees(plan: &LogicalPlan) -> Vec<String> {
-    fn visit(plan: &LogicalPlan, trees: &mut Vec<String>) {
-        if let LogicalPlan::Extension(Extension { node }) = plan
-            && let Some(fused) = node.as_any().downcast_ref::<FusedSeries>()
-        {
-            trees.push(fused.tree().to_string());
-        }
-        for input in plan.inputs() {
-            visit(input, trees);
-        }
-    }
-    let mut trees = Vec::new();
-    visit(plan, &mut trees);
-    trees
+    fused_stages(plan)
+        .into_iter()
+        .map(|fused| fused.tree().to_string())
+        .collect()
 }
 
 /// The fixture `build_native_fused_plan` plans against, for tests that state the outcome themselves.
@@ -19714,4 +19705,320 @@ async fn count_values_with_an_empty_destination_is_rejected_on_both_routes() {
             .expect_err("an empty destination leaves the route no output label");
         assert_eq!(reason, decline_reason(&native), "`{query}`: {native}");
     }
+}
+
+/// The engine state a frontend plans with when it owns the regions: the dist planner is what makes
+/// a selector read through one source per region and puts a merge scan between them.
+fn build_dist_query_engine_state() -> QueryEngineState {
+    QueryEngineState::new(
+        new_memory_catalog_manager().unwrap(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        true,
+        Plugins::default(),
+        QueryOptions::default(),
+    )
+}
+
+/// The plan of `query` over `provider` after the real analyzer ran, which is where the merge scan
+/// boundaries are decided.
+async fn analyzed_dist_plan(query: &str, provider: DfTableSourceProvider) -> LogicalPlan {
+    let state = build_dist_query_engine_state();
+    let plan = PromPlanner::stmt_to_plan_with_annotations(
+        provider,
+        &build_eval_stmt(query),
+        &state,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    state.optimize_logical_plan(plan).unwrap()
+}
+
+/// Whether `plan` publishes frames that carry each series' own labels, the one form of evaluated
+/// input a fused node reads above the merges.
+fn publishes_explicit_frames(plan: &LogicalPlan) -> bool {
+    SeriesFrameDeclaration::parse(plan.schema().as_arrow()).is_ok_and(|declaration| {
+        declaration.labels() == datatypes::series::frame::FrameLabelMode::Explicit
+    })
+}
+
+/// The compiled trees of the fused nodes whose inputs it cannot read, in plan order.
+///
+/// A node reads the scan it is bound to - which only exists where that scan is read - or the frames
+/// its inputs publish. Anything else is a node no physical plan can build.
+fn fused_nodes_with_an_unreadable_input(plan: &LogicalPlan) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut pending = vec![plan];
+    while let Some(plan) = pending.pop() {
+        if let LogicalPlan::Extension(Extension { node }) = plan {
+            if let Some(merge) = node
+                .as_any()
+                .downcast_ref::<crate::dist_plan::MergeScanLogicalPlan>()
+            {
+                // A merge scan hides the plan its regions run.
+                pending.push(merge.input());
+            }
+            if let Some(fused) = node.as_any().downcast_ref::<FusedSeries>()
+                && fused.children().iter().any(|child| {
+                    !matches!(child, LogicalPlan::TableScan(_)) && !publishes_explicit_frames(child)
+                })
+            {
+                found.push(fused.tree().to_string());
+            }
+        }
+        pending.extend(plan.inputs());
+    }
+    found
+}
+
+/// A fused node the analyzer keeps above the merge reads the frames its inputs publish, so the
+/// merge below it has to carry a raw series source; a node bound to its own region scan reads that
+/// scan, and there is none above the merge.
+///
+/// A scalar broadcast drops the metadata labels, so the canonical pass collects the vector it
+/// broadcasts over, and the subtree that reads across series is cut under that collection. Bound to
+/// its own scan, that cut is one the analyzer refuses to place in the region - it reads across
+/// series, while a region holds only its own - so the merge scan becomes its input, and its rows are
+/// the table's columns rather than series frames: no physical plan can read them, and the statement
+/// fails instead of answering every region's share as the whole answer.
+#[tokio::test]
+async fn distributed_cross_series_segments_read_the_frames_above_the_merge() {
+    for (query, metadata_labels) in [
+        ("scalar(some_metric) * vector(2)", false),
+        ("vector(2) * scalar(some_metric)", false),
+        ("scalar(some_metric) + vector(2)", false),
+        // A name-dropping window over a table whose tag is a metadata label collects, which is what
+        // makes the multiplication above it read across series.
+        ("rate(some_metric[25m]) * 25 * 60", true),
+        ("rate(some_metric[25m]) * 25 + 0", true),
+    ] {
+        let provider = if metadata_labels {
+            let specs = vec![(
+                (DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string()),
+                2,
+                1,
+            )];
+            let tags = vec![vec!["job".to_string(), "__type__".to_string()]];
+            build_test_table_provider_with_tsid_tag_names(&specs, &tags, None).await
+        } else {
+            build_native_fused_table_provider().await
+        };
+        let plan = analyzed_dist_plan(query, provider).await;
+        assert!(
+            find_fused_series(&plan).is_some(),
+            "`{query}` is still planned natively: {plan}"
+        );
+        let unreadable = fused_nodes_with_an_unreadable_input(&plan);
+        assert!(
+            unreadable.is_empty(),
+            "`{query}`: a fused node was left with an input it cannot read: {unreadable:#?}\n{plan}"
+        );
+    }
+}
+
+/// Every `FusedSeries` stage the plan carries, outermost first.
+fn fused_stages(plan: &LogicalPlan) -> Vec<&FusedSeries> {
+    fn visit<'a>(plan: &'a LogicalPlan, stages: &mut Vec<&'a FusedSeries>) {
+        if let LogicalPlan::Extension(Extension { node }) = plan
+            && let Some(fused) = node.as_any().downcast_ref::<FusedSeries>()
+        {
+            stages.push(fused);
+        }
+        for input in plan.inputs() {
+            visit(input, stages);
+        }
+    }
+    let mut stages = Vec::new();
+    visit(plan, &mut stages);
+    stages
+}
+
+/// Every stage publishes the grid its parent binds for the input it feeds.
+///
+/// A frame declares the grid it is addressed on, and a parent that binds a different one refuses
+/// the frame instead of reading it, so the two have to agree before either runs.
+fn assert_stage_grids_agree(plan: &LogicalPlan, query: &str) {
+    if let LogicalPlan::Extension(Extension { node }) = plan
+        && let Some(fused) = node.as_any().downcast_ref::<FusedSeries>()
+    {
+        for (source_index, child) in fused.children().iter().enumerate() {
+            let Some(stage) = find_fused_series(child) else {
+                continue;
+            };
+            let bound = fused
+                .tree()
+                .root()
+                .inputs()
+                .into_iter()
+                .find(|input| input.source_index == source_index)
+                .unwrap_or_else(|| panic!("`{query}`: no input names source {source_index}"));
+            let Some(declared) = bound
+                .output
+                .samples()
+                .and_then(|schema| schema.eval_grid.as_ref())
+            else {
+                panic!(
+                    "`{query}`: source {source_index} feeds a FusedSeries stage without a grid: {}",
+                    plan.display_indent()
+                );
+            };
+            assert_eq!(
+                declared.spec(),
+                stage.binding().grid.spec(),
+                "`{query}`: the stage feeding source {source_index} has to publish the grid its \
+                 parent binds"
+            );
+        }
+    }
+    for input in plan.inputs() {
+        assert_stage_grids_agree(input, query);
+    }
+}
+
+/// A nested subquery places its per-series prefix where its scan is, and the frame it hands up is
+/// addressed on the subquery's grid.
+///
+/// Each statement root is placed: `absent_over_time` reads a vector as a whole, while
+/// `days_in_month` and `clamp_max` answer per series but sit above a subquery window whose input
+/// is not an `Input`, and such a window may receive fragments of one label set. Cutting the prefix
+/// inside the window keeps the scan width, and the statement's grid cannot address that prefix,
+/// because the prefix answers on the subquery's grid.
+///
+/// A scan whose tags carry `__type__` and `__unit__` keeps two series apart, so a window that
+/// drops the name cannot prove its series distinct and the statement gathers. Each per-series
+/// prefix becomes a stage of its own, and the canonical boundary a rewrite needs becomes one too:
+/// the pieces of one label set have to be collected before the window above them folds.
+#[tokio::test]
+async fn native_subquery_frame_placement_publishes_on_the_subquery_grid() {
+    let metadata_specs = vec![(
+        (DEFAULT_SCHEMA_NAME.to_string(), "m_meta".to_string()),
+        3,
+        1,
+    )];
+    let metadata_tags = vec![vec![
+        "tag_0".to_string(),
+        "__type__".to_string(),
+        "__unit__".to_string(),
+    ]];
+    for (query_metric, metadata_tagged) in [("m", false), ("m_meta", true)] {
+        let mut queries = vec![
+            (
+                format!("days_in_month(min_over_time((idelta({query_metric}[1m]))[1m:1m]))"),
+                60_000,
+            ),
+            (
+                format!("clamp_max(sum_over_time(acos({query_metric})[90s:30s]),10)"),
+                30_000,
+            ),
+        ];
+        if metadata_tagged {
+            queries.extend([
+                (
+                    format!("absent_over_time(rate({query_metric}[5m])[5m:1m])"),
+                    60_000,
+                ),
+                (
+                    format!("max_over_time(avg_over_time({query_metric}[1m:1m])[5m:10s])"),
+                    10_000,
+                ),
+                (
+                    format!("max_over_time(rate({query_metric}[5m])[5m:])"),
+                    60_000,
+                ),
+            ]);
+        } else {
+            // A metric neither fixture holds answers the same typed empty input, so the shape is
+            // checked once rather than under both fixtures.
+            queries.push((
+                "absent_over_time(rate(nonexistent[5m])[5m:])".to_string(),
+                60_000,
+            ));
+        }
+        for (query, subquery_step_ms) in queries {
+            let provider = if metadata_tagged {
+                build_test_table_provider_with_tsid_tag_names(&metadata_specs, &metadata_tags, None)
+                    .await
+            } else {
+                build_test_table_provider_with_options(
+                    &[(DEFAULT_SCHEMA_NAME.to_string(), query_metric.to_string())],
+                    1,
+                    1,
+                    vec![],
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                    ConcreteDataType::float64_datatype(),
+                    NATIVE_ENGINE,
+                )
+                .await
+            };
+            let plan = PromPlanner::stmt_to_plan_with_annotations(
+                provider,
+                &build_eval_stmt(&query),
+                &build_query_engine_state(),
+                None,
+                true,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("`{query}` has to answer natively: {error}"));
+            let stages = fused_stages(&plan);
+            if metadata_tagged {
+                assert!(
+                    stages.iter().any(|stage| stage.is_canonical_producer()),
+                    "`{query}` collects the pieces of a label set at a canonical boundary: {}",
+                    plan.display_indent()
+                );
+            }
+            // The statement evaluates every 5 s, so a stage on another step is one the cut placed.
+            assert_eq!(
+                5_000,
+                stages[0].binding().grid.spec().step_ms,
+                "`{query}` answers on the statement grid: {}",
+                plan.display_indent()
+            );
+            assert!(
+                stages
+                    .iter()
+                    .any(|stage| stage.binding().grid.spec().step_ms == subquery_step_ms),
+                "`{query}` publishes a stage on the subquery's {subquery_step_ms}ms grid: {}",
+                plan.display_indent()
+            );
+            assert_stage_grids_agree(&plan, &query);
+        }
+    }
+}
+
+/// A pointwise parent of a two-input match stays in the fused segment that matches.
+///
+/// The match runs over the scans of two inputs and publishes frames; a scalar broadcast over its
+/// answer reads the same rows pointwise. Cutting it into a stage of its own adds a boundary that
+/// gathers nothing.
+#[tokio::test]
+async fn native_scalar_broadcast_of_a_match_stays_in_its_segment() {
+    let tables = [
+        (DEFAULT_SCHEMA_NAME.to_string(), "a".to_string()),
+        (DEFAULT_SCHEMA_NAME.to_string(), "b".to_string()),
+    ];
+    let query = "(a / b) * 100";
+    let provider = build_test_table_provider_with_tsid(&tables, 2, 1).await;
+    let plan = build_native_fused_plan_with_provider(query, true, provider).await;
+    let stages = fused_stages(&plan);
+    let root = stages
+        .first()
+        .unwrap_or_else(|| panic!("`{query}` answers natively: {}", plan.display_indent()));
+    let NativeExpr::Binary { left, .. } = &root.tree().root().expr else {
+        panic!(
+            "`{query}` broadcasts a scalar over the match: {}",
+            root.tree()
+        );
+    };
+    assert!(
+        matches!(left.expr, NativeExpr::Binary { .. }),
+        "`{query}` broadcasts a scalar over the match in the segment that matches: {}",
+        plan.display_indent()
+    );
 }

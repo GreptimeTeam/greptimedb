@@ -15,9 +15,9 @@
 //! Timestamp-unit adaptation for predicates evaluated against historical SSTs.
 
 use common_time::timestamp::div_mod_units;
-use datafusion::logical_expr::Operator;
 use datafusion_common::ScalarValue;
 use datafusion_common::arrow::array::{ArrayRef, Datum, Scalar};
+use datafusion_expr::Operator;
 use datatypes::arrow::datatypes::{DataType, TimeUnit};
 
 use crate::filter::predicate::{InList, SimplePredicate};

@@ -58,13 +58,14 @@ use crate::compaction::CompactionStateRef;
 use crate::engine::region_hook::{PendingManifestHook, RegionHookRef};
 use crate::error::{
     CatchupAbandonedSnafu, EndStagingSnafu, Error, FlushableRegionStateSnafu,
-    InvalidPartitionExprSnafu, RegionBusySnafu, RegionLeaseExpiredSnafu,
-    RegionLeaseNotReceivedSnafu, RegionNotFoundSnafu, RegionStateSnafu, RegionStoppedSnafu,
-    RegionTruncatedSnafu, Result, UnexpectedSnafu, UpdateManifestSnafu,
+    InvalidPartitionExprSnafu, PartitionExprVersionMismatchSnafu, RegionBusySnafu,
+    RegionLeaseExpiredSnafu, RegionLeaseNotReceivedSnafu, RegionNotFoundSnafu, RegionStateSnafu,
+    RegionStoppedSnafu, RegionTruncatedSnafu, Result, UnexpectedSnafu, UpdateManifestSnafu,
 };
 use crate::lease::{Deadline, NodeLease, lease_nanos};
 use crate::manifest::action::{
     PendingTail, RegionChange, RegionEdit, RegionManifest, RegionMetaAction, RegionMetaActionList,
+    RegionTruncate, TruncateKind,
 };
 use crate::manifest::manager::RegionManifestManager;
 use crate::memtable::MemtableId;
@@ -72,7 +73,7 @@ use crate::memtable::version::MemtableVersion;
 use crate::metrics::manifest_size::RegionManifestSizeMetric;
 use crate::region::version::{VersionControlRef, VersionRef};
 use crate::request::{OnFailure, OptionOutputTx};
-use crate::sst::file::{FileMeta, FileTimeRange};
+use crate::sst::file::{FileHandle, FileMeta, FileTimeRange, RegionFileId, overlaps};
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::location::index_file_path;
 use crate::sst::version::{SstStatistics, SstVersion};
@@ -129,6 +130,23 @@ pub enum RegionRoleState {
 }
 
 impl RegionRoleState {
+    /// Returns whether local compaction can publish a manifest edit.
+    fn can_publish_compaction(self) -> bool {
+        matches!(
+            self,
+            Self::Leader(
+                RegionLeaderState::Writable
+                    | RegionLeaderState::Editing
+                    | RegionLeaderState::Downgrading
+            )
+        )
+    }
+
+    /// Remote publication revalidates the captured schema and inputs under the manifest lock.
+    fn can_publish_remote_compaction(self) -> bool {
+        self.can_publish_compaction() || self == Self::Leader(RegionLeaderState::Altering)
+    }
+
     /// Returns whether a region in this state can replay pending tails: a leader that is
     /// Writable, Altering or Editing. A region with pending tails cannot enter staging; a
     /// downgrading one is leaving.
@@ -376,7 +394,7 @@ impl StorageStatsSnapshot {
 pub(crate) struct RegionStats {
     /// The total bytes written to the region.
     pub(crate) written_bytes: Arc<AtomicU64>,
-    /// Parquet bytes committed by flushes since this region instance was opened.
+    /// Parquet bytes committed by flushes and direct ingestion since this region instance was opened.
     pub(crate) ingested_parquet_bytes: AtomicU64,
     /// The total query CPU time of the region in nanoseconds.
     pub(crate) query_cpu_time: Arc<AtomicU64>,
@@ -529,11 +547,14 @@ impl MitoRegion {
         // An edit can publish while an earlier writer, or a notification of another object, is
         // still firing its manifest hook. Install what the manifest commits for the file ID
         // instead, under the manifest lock.
-        let manifest_guard = if edit.files_to_add.iter().any(&disagrees_with_visible) {
-            Some(self.manifest_ctx.manifest_manager.read().await)
-        } else {
-            None
-        };
+        let edits_series =
+            !edit.series_indexes_to_add.is_empty() || !edit.series_indexes_to_remove.is_empty();
+        let manifest_guard =
+            if edits_series || edit.files_to_add.iter().any(&disagrees_with_visible) {
+                Some(self.manifest_ctx.manifest_manager.read().await)
+            } else {
+                None
+            };
         if let Some(manager) = &manifest_guard {
             let manifest = manager.manifest();
             edit.files_to_add.retain_mut(|file| {
@@ -549,6 +570,17 @@ impl MitoRegion {
                 *file = current.as_ref().clone();
                 true
             });
+            // A delayed notification must not reinstall an index already retired
+            // by a newer manifest edit.
+            edit.series_indexes_to_add.retain(|index| {
+                manifest
+                    .series_indexes
+                    .get(&index.file_id)
+                    .map(AsRef::as_ref)
+                    == Some(index)
+            });
+            edit.series_indexes_to_remove
+                .retain(|id| !manifest.series_indexes.contains_key(&id.file_id()));
         }
         self.version_control
             .apply_edit(Some(edit), memtables_to_remove, self.file_purger.clone());
@@ -1314,12 +1346,12 @@ impl MitoRegion {
         let role = self.region_role();
         let region_options = serde_json::to_string(&version.options)
             .unwrap_or_else(|err| serde_json::json!({ "error": err.to_string() }).to_string());
-        let sst_format = match version.options.sst_format.unwrap_or_default() {
-            crate::sst::FormatType::Narthex => "narthex",
-            crate::sst::FormatType::PrimaryKey => "primary_key",
-            crate::sst::FormatType::Flat => "flat",
-        }
-        .to_string();
+        let sst_format = version
+            .options
+            .sst_format
+            .unwrap_or_default()
+            .as_str()
+            .to_string();
 
         RegionInfoEntry {
             region_id,
@@ -1674,6 +1706,22 @@ impl MitoRegion {
             }
             result => result.map(Some),
         }
+    }
+
+    /// Checks the partition version used by the writer against this region's active routing rule.
+    pub(crate) fn check_partition_expr_version(&self, request_version: Option<u64>) -> Result<()> {
+        if let Some(request_version) = request_version {
+            let expected_version = self.expected_partition_expr_version();
+            ensure!(
+                request_version == expected_version,
+                PartitionExprVersionMismatchSnafu {
+                    region_id: self.region_id,
+                    request_version,
+                    expected_version,
+                }
+            );
+        }
+        Ok(())
     }
 
     pub fn expected_partition_expr_version(&self) -> u64 {
@@ -2116,6 +2164,67 @@ impl ManifestContext {
         .await
     }
 
+    /// Retires unused indexes in the same manifest version as the sample range truncate.
+    pub(crate) async fn update_manifest_for_partial_truncate(
+        &self,
+        truncate: RegionTruncate,
+        ranges: &[FileTimeRange],
+    ) -> Result<Vec<RegionFileId>> {
+        let manager = self.manifest_manager.write().await;
+        let manifest = manager.manifest();
+        let region_id = truncate.region_id;
+        let state = self.state.load();
+        ensure!(
+            matches!(
+                state,
+                RegionRoleState::Leader(
+                    RegionLeaderState::Truncating | RegionLeaderState::Downgrading
+                )
+            ),
+            UpdateManifestSnafu { region_id, state }
+        );
+        let TruncateKind::Partial { files_to_remove } = &truncate.kind else {
+            return UnexpectedSnafu {
+                reason: "expected a partial truncate",
+            }
+            .fail();
+        };
+        let removed: HashSet<_> = files_to_remove.iter().map(|file| file.file_id).collect();
+        let surviving_ranges: Vec<_> = manifest
+            .files
+            .values()
+            .filter(|sample| !removed.contains(&sample.file_id))
+            .map(|sample| sample.time_range)
+            .collect();
+        let indexes: Vec<_> = manifest
+            .series_indexes
+            .values()
+            .filter(|index| {
+                ranges
+                    .iter()
+                    .any(|range| overlaps(&index.time_range, range))
+                    && !surviving_ranges
+                        .iter()
+                        .any(|range| overlaps(&index.time_range, range))
+            })
+            .map(|index| index.file_id())
+            .collect();
+        if removed.is_empty() && indexes.is_empty() {
+            return Ok(indexes);
+        }
+        let timestamp_ms = truncate.timestamp_ms;
+        let mut actions = RegionMetaActionList::with_action(RegionMetaAction::Truncate(truncate));
+        if !indexes.is_empty() {
+            actions.actions.push(RegionMetaAction::Edit(RegionEdit {
+                series_indexes_to_remove: indexes.clone(),
+                timestamp_ms,
+                ..Default::default()
+            }));
+        }
+        self.update_and_fire(manager, actions, false).await?;
+        Ok(indexes)
+    }
+
     /// Updates the manifest for compaction.
     ///
     /// Compaction may finish while a direct external region edit is in the transient
@@ -2181,7 +2290,11 @@ impl ManifestContext {
     ) -> Result<Arc<RegionManifest>> {
         let manifest = manager.manifest();
         let region_id = manifest.metadata.region_id;
-        Self::check_compaction_state(self.state.load(), region_id)?;
+        let state = self.state.load();
+        ensure!(
+            state.can_publish_remote_compaction(),
+            UpdateManifestSnafu { region_id, state }
+        );
         ensure!(
             !manager.is_stopped() && !self.is_stopped(),
             RegionStoppedSnafu { region_id }
@@ -2193,25 +2306,19 @@ impl ManifestContext {
 
     fn check_compaction_state(state: RegionRoleState, region_id: RegionId) -> Result<()> {
         ensure!(
-            matches!(
-                state,
-                RegionRoleState::Leader(
-                    RegionLeaderState::Writable
-                        | RegionLeaderState::Editing
-                        | RegionLeaderState::Downgrading
-                )
-            ),
+            state.can_publish_compaction(),
             UpdateManifestSnafu { region_id, state }
         );
         Ok(())
     }
 
-    /// Publish against the same truncate boundary and the watermarks used to select inputs.
+    /// Validates the pinned inputs and publishes a maintenance edit under one lock.
     pub(crate) async fn publish_series_indexes(
         &self,
-        edit: &crate::manifest::action::RegionEdit,
+        edit: &RegionEdit,
         truncated: Option<crate::wal::EntryId>,
-        expected: &HashMap<i64, u64>,
+        metadata: &RegionMetadataRef,
+        inputs: &[FileHandle],
     ) -> Result<()> {
         let mut manager = self.manifest_manager.write().await;
         let manifest = manager.manifest();
@@ -2220,38 +2327,17 @@ impl ManifestContext {
             !manager.is_stopped()
                 && self.state.load() == RegionRoleState::Leader(RegionLeaderState::Writable)
                 && manifest.truncated_entry_id == truncated
-                && manifest.pending_tails.is_empty(),
+                && manifest.pending_tails.is_empty()
+                && manifest.metadata == *metadata,
             RegionBusySnafu { region_id }
         );
-        // A competing merge may replace inputs without advancing the watermark.
-        for id in &edit.series_indexes_to_remove {
+        for input in inputs {
             ensure!(
                 manifest
                     .series_indexes
-                    .get(&id.file_id())
-                    .is_some_and(|file| file.file_id() == *id),
-                RegionBusySnafu { region_id }
-            );
-        }
-        let mut current = HashMap::<i64, u64>::new();
-        for w in manifest
-            .series_indexes
-            .values()
-            .filter_map(|f| f.series_window())
-        {
-            let seq = current.entry(w.start).or_default();
-            *seq = (*seq).max(w.max_sequence);
-        }
-        for window in edit
-            .series_indexes_to_add
-            .iter()
-            .filter_map(FileMeta::series_window)
-        {
-            ensure!(
-                manifest
-                    .series_window_seconds
-                    .is_none_or(|width| width == window.end - window.start)
-                    && current.get(&window.start) == expected.get(&window.start),
+                    .get(&input.file_id().file_id())
+                    .map(AsRef::as_ref)
+                    == Some(input.meta_ref()),
                 RegionBusySnafu { region_id }
             );
         }
@@ -3828,7 +3914,7 @@ mod tests {
         let env = SchedulerEnv::new().await;
         let region = build_test_region(&env).await;
         let id = FileId::random();
-        let dir = crate::sst::location::narthex_file_dir(
+        let dir = crate::sst::location::narthex_samples_dir(
             &region.access_layer.build_region_dir(region.region_id),
             id,
         );
@@ -4147,7 +4233,7 @@ mod tests {
         region.set_editing(RegionLeaderState::Writable).unwrap();
 
         let file_id = FileId::random();
-        let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
+        let edit = RegionEdit {
             files_to_add: vec![crate::sst::file::FileMeta {
                 region_id: region.region_id,
                 file_id,
@@ -4161,11 +4247,13 @@ mod tests {
             flushed_sequence: None,
             committed_sequence: None,
             ..Default::default()
-        }));
+        };
 
         region
             .manifest_ctx
-            .update_manifest_for_compaction(action_list)
+            .update_manifest_for_compaction(RegionMetaActionList::with_action(
+                RegionMetaAction::Edit(edit),
+            ))
             .await
             .unwrap();
 

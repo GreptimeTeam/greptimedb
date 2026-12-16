@@ -22,13 +22,13 @@ mod timestamp;
 use std::borrow::Borrow;
 use std::sync::Arc;
 
-use datafusion::error::Result as DfResult;
-use datafusion::logical_expr::{Expr, Literal, Operator, utils};
-use datafusion::physical_plan::PhysicalExpr;
+use datafusion_common::Result as DfResult;
 use datafusion_common::arrow::array::{ArrayRef, Datum, Scalar};
 use datafusion_common::arrow::buffer::BooleanBuffer;
 use datafusion_common::cast::{as_boolean_array, as_null_array};
 use datafusion_common::{DataFusionError, ScalarValue, internal_err};
+use datafusion_expr::{Expr, Literal, Operator, utils};
+use datafusion_physical_plan::PhysicalExpr;
 use datatypes::arrow::array::{Array, BooleanArray, BooleanBufferBuilder, RecordBatch};
 use datatypes::arrow::compute::filter_record_batch;
 use datatypes::arrow::datatypes::DataType;

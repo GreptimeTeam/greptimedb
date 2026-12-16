@@ -32,8 +32,8 @@ use catalog::CatalogManagerRef;
 use chrono::Utc;
 use common_base::regex_pattern::NAME_PATTERN_REG;
 use common_catalog::consts::{
-    DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, is_ddl_reserved_table, is_readonly_schema,
-    is_readonly_table,
+    DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, FILE_ENGINE, is_ddl_reserved_table,
+    is_readonly_schema, is_readonly_table,
 };
 use common_catalog::{format_full_flow_name, format_full_table_name};
 use common_error::ext::BoxedError;
@@ -101,7 +101,7 @@ use sqlparser::ast::{
 use store_api::metric_engine_consts::{
     LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
 };
-use store_api::mito_engine_options::TTL_KEY;
+use store_api::mito_engine_options::{APPEND_MODE_KEY, TTL_KEY};
 use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
 use table::TableRef;
 use table::dist_table::DistTable;
@@ -117,12 +117,13 @@ use crate::error::{
     self, AlterExprToRequestSnafu, BuildDfLogicalPlanSnafu, CatalogSnafu, ColumnDataTypeSnafu,
     ColumnNotFoundSnafu, ConvertSchemaSnafu, CreateLogicalTablesSnafu,
     DeserializePartitionExprSnafu, EmptyDdlExprSnafu, ExternalSnafu, ExtractTableNamesSnafu,
-    FlowNotFoundSnafu, InvalidPartitionRuleSnafu, InvalidPartitionSnafu, InvalidSqlSnafu,
-    InvalidTableNameSnafu, InvalidViewNameSnafu, InvalidViewStmtSnafu, NotSupportedSnafu,
-    PartitionExprToPbSnafu, Result, RetentionTtlOnLogicalTableSnafu, SchemaInUseSnafu,
-    SchemaNotFoundSnafu, SchemaReadOnlySnafu, SerializePartitionExprSnafu, SubstraitCodecSnafu,
-    TableAlreadyExistsSnafu, TableDdlReservedSnafu, TableMetadataManagerSnafu, TableNotFoundSnafu,
-    TableReadOnlySnafu, UnrecognizedTableOptionSnafu, ViewAlreadyExistsSnafu,
+    FlowNotFoundSnafu, InvalidPartitionColumnsSnafu, InvalidPartitionRuleSnafu,
+    InvalidPartitionSnafu, InvalidSqlSnafu, InvalidTableNameSnafu, InvalidViewNameSnafu,
+    InvalidViewStmtSnafu, NotSupportedSnafu, PartitionExprToPbSnafu, Result,
+    RetentionTtlOnLogicalTableSnafu, SchemaInUseSnafu, SchemaNotFoundSnafu, SchemaReadOnlySnafu,
+    SerializePartitionExprSnafu, SubstraitCodecSnafu, TableAlreadyExistsSnafu,
+    TableDdlReservedSnafu, TableMetadataManagerSnafu, TableNotFoundSnafu, TableReadOnlySnafu,
+    UnrecognizedTableOptionSnafu, ViewAlreadyExistsSnafu,
 };
 use crate::expr_helper::{self, RepartitionRequest, RepartitionSource};
 use crate::statement::StatementExecutor;
@@ -158,13 +159,40 @@ const ALLOWED_FLOW_OPTIONS: [&str; 2] = [
     FLOW_EXPERIMENTAL_ENABLE_INCREMENTAL_READ_KEY,
 ];
 
+/// Schema of the single row a DDL statement submitted with `wait = false`
+/// returns in place of waiting for its procedure.
+fn procedure_id_schema() -> Schema {
+    Schema::new(vec![ColumnSchema::new(
+        "Procedure ID",
+        ConcreteDataType::string_datatype(),
+        false,
+    )])
+}
+
+/// Output schema of a DDL statement that returns its procedure ID instead of
+/// waiting: `TRUNCATE` or a repartitioning `ALTER TABLE` with `wait = false`.
+/// `None` for any other statement, or when the options don't parse; execution
+/// will then surface the error.
+pub fn ddl_procedure_id_schema(stmt: &Statement) -> Option<Schema> {
+    let options = match stmt {
+        Statement::TruncateTable(truncate) => truncate.options(),
+        Statement::AlterTable(alter)
+            if matches!(
+                alter.alter_operation(),
+                AlterTableOperation::Repartition { .. } | AlterTableOperation::Partition { .. }
+            ) =>
+        {
+            alter.options()
+        }
+        _ => return None,
+    };
+    let wait = parse_ddl_options(options).ok()?.wait;
+    (!wait).then(procedure_id_schema)
+}
+
 fn build_procedure_id_output(procedure_id: &str) -> Result<Output> {
     let vector: VectorRef = Arc::new(StringVector::from(vec![procedure_id]));
-    let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
-        "Procedure ID",
-        vector.data_type(),
-        false,
-    )]));
+    let schema = Arc::new(procedure_id_schema());
     let batch =
         RecordBatch::new(schema.clone(), vec![vector]).context(error::BuildRecordBatchSnafu)?;
     let batches =
@@ -664,6 +692,7 @@ impl StatementExecutor {
         );
 
         let (partitions, partition_cols) = parse_partitions(create_table, partitions, &query_ctx)?;
+        validate_new_table_partition_columns(create_table, &partition_cols)?;
         let mut table_info = create_table_info(create_table, partition_cols)?;
 
         let resp = self
@@ -1711,6 +1740,26 @@ impl StatementExecutor {
         .await
     }
 
+    // Database DDL must see changes made by other frontends before their invalidations arrive.
+    async fn database_exists(&self, catalog: &str, schema: &str) -> Result<bool> {
+        self.table_metadata_manager
+            .schema_manager()
+            .exists(SchemaNameKey::new(catalog, schema))
+            .await
+            .context(TableMetadataManagerSnafu)
+    }
+
+    async fn invalidate_schema_cache(&self, catalog: String, schema: String) -> Result<()> {
+        let cache_ident = [CacheIdent::SchemaName(SchemaName {
+            catalog_name: catalog,
+            schema_name: schema,
+        })];
+        self.cache_invalidator
+            .invalidate(&Context::default(), &cache_ident)
+            .await
+            .context(error::InvalidateTableCacheSnafu)
+    }
+
     #[tracing::instrument(skip_all)]
     pub async fn drop_database(
         &self,
@@ -1724,29 +1773,29 @@ impl StatementExecutor {
             SchemaReadOnlySnafu { name: schema }
         );
 
-        if self
-            .catalog_manager
-            .schema_exists(&catalog, &schema, None)
-            .await
-            .context(CatalogSnafu)?
-        {
-            if schema == query_context.current_schema() {
-                SchemaInUseSnafu { name: schema }.fail()
-            } else {
-                self.drop_database_procedure(catalog, schema, drop_if_exists, query_context)
-                    .await?;
-
-                Ok(Output::new_with_affected_rows(0))
-            }
-        } else if drop_if_exists {
-            // DROP TABLE IF EXISTS meets table not found - ignored
-            Ok(Output::new_with_affected_rows(0))
-        } else {
-            SchemaNotFoundSnafu {
+        if self.database_exists(&catalog, &schema).await? {
+            ensure!(
+                schema != query_context.current_schema(),
+                SchemaInUseSnafu { name: schema }
+            );
+            self.drop_database_procedure(
+                catalog.clone(),
+                schema.clone(),
+                drop_if_exists,
+                query_context,
+            )
+            .await?;
+        } else if !drop_if_exists {
+            self.invalidate_schema_cache(catalog, schema.clone())
+                .await?;
+            return SchemaNotFoundSnafu {
                 schema_info: schema,
             }
-            .fail()
+            .fail();
         }
+
+        self.invalidate_schema_cache(catalog, schema).await?;
+        Ok(Output::new_with_affected_rows(0))
     }
 
     pub async fn truncate_table(
@@ -1935,12 +1984,16 @@ impl StatementExecutor {
             }
         };
 
-        let from_column_name_and_type = column_name_and_type(&existing_partition_columns);
-        let target_column_name_and_type = column_name_and_type(&target_partition_columns);
+        // The deduplication key is fixed by the existing schema, so a repartition must not
+        // introduce a rule that `CREATE TABLE` would refuse.
         let target_partition_column_names = target_partition_columns
             .iter()
             .map(|column| column.name.clone())
             .collect::<Vec<_>>();
+        validate_table_partition_columns(&table_info, &target_partition_column_names)?;
+
+        let from_column_name_and_type = column_name_and_type(&existing_partition_columns);
+        let target_column_name_and_type = column_name_and_type(&target_partition_columns);
         let timezone = query_context.timezone();
         // Convert SQL Exprs to PartitionExprs.
         let from_partition_exprs = match &request.source {
@@ -2276,35 +2329,23 @@ impl StatementExecutor {
         ensure!(
             !is_readonly_schema(&alter_expr.schema_name),
             SchemaReadOnlySnafu {
-                name: query_context.current_schema().clone()
+                name: alter_expr.schema_name
             }
         );
 
-        let exists = self
-            .catalog_manager
-            .schema_exists(&alter_expr.catalog_name, &alter_expr.schema_name, None)
-            .await
-            .context(CatalogSnafu)?;
-        ensure!(
-            exists,
-            SchemaNotFoundSnafu {
+        let catalog = alter_expr.catalog_name.clone();
+        let schema = alter_expr.schema_name.clone();
+        if !self.database_exists(&catalog, &schema).await? {
+            self.invalidate_schema_cache(catalog, schema).await?;
+            return SchemaNotFoundSnafu {
                 schema_info: alter_expr.schema_name,
             }
-        );
-
-        let cache_ident = [CacheIdent::SchemaName(SchemaName {
-            catalog_name: alter_expr.catalog_name.clone(),
-            schema_name: alter_expr.schema_name.clone(),
-        })];
+            .fail();
+        }
 
         self.alter_database_procedure(alter_expr, query_context)
             .await?;
-
-        // Invalidates local cache ASAP.
-        self.cache_invalidator
-            .invalidate(&Context::default(), &cache_ident)
-            .await
-            .context(error::InvalidateTableCacheSnafu)?;
+        self.invalidate_schema_cache(catalog, schema).await?;
 
         Ok(Output::new_with_affected_rows(0))
     }
@@ -2499,15 +2540,15 @@ impl StatementExecutor {
         let catalog = query_context.current_catalog();
         ensure!(
             NAME_PATTERN_REG.is_match(catalog),
-            error::UnexpectedSnafu {
-                violated: format!("Invalid catalog name: {}", catalog)
+            InvalidSqlSnafu {
+                err_msg: format!("Invalid catalog name: {}", catalog)
             }
         );
 
         ensure!(
             NAME_PATTERN_REG.is_match(database),
-            error::UnexpectedSnafu {
-                violated: format!("Invalid database name: {}", database)
+            InvalidSqlSnafu {
+                err_msg: format!("Invalid database name: {}", database)
             }
         );
 
@@ -2519,11 +2560,7 @@ impl StatementExecutor {
         #[cfg(not(feature = "enterprise"))]
         let creator = None;
 
-        let output = if !self
-            .catalog_manager
-            .schema_exists(catalog, database, None)
-            .await
-            .context(CatalogSnafu)?
+        let output = if !self.database_exists(catalog, database).await?
             && !self.catalog_manager.is_reserved_schema_name(database)
         {
             self.create_database_procedure(
@@ -2535,6 +2572,8 @@ impl StatementExecutor {
                 creator,
             )
             .await?;
+            self.invalidate_schema_cache(catalog.to_string(), database.to_string())
+                .await?;
 
             Output::new_with_affected_rows(1)
         } else if create_if_not_exists {
@@ -2579,6 +2618,104 @@ impl StatementExecutor {
     }
 }
 
+/// Rejects partition columns the engine's deduplication cannot see across.
+///
+/// A deduplicating engine keys a row by its primary keys plus its time index, and
+/// deduplicates inside one region. If a partition expression reads a column outside
+/// that key, two rows sharing the same key can hash/range into different regions and
+/// both survive. Append-only tables keep duplicates by design, so they are free to
+/// partition on any column.
+fn validate_partition_columns_in_dedup_key(
+    table: &str,
+    dedup_columns: &HashSet<&str>,
+    partition_cols: &[String],
+) -> Result<()> {
+    ensure!(
+        partition_cols
+            .iter()
+            .all(|col| dedup_columns.contains(col.as_str())),
+        InvalidPartitionColumnsSnafu {
+            table,
+            reason: "partition column must belong to primary keys or be the time index, \
+                     unless the table is append-only (append_mode = 'true')",
+        }
+    );
+    Ok(())
+}
+
+/// CREATE-side entry: validates the partition columns of a table that does not exist yet.
+fn validate_new_table_partition_columns(
+    create_table: &CreateTableExpr,
+    partition_cols: &[String],
+) -> Result<()> {
+    if keeps_duplicate_rows(
+        &create_table.engine,
+        create_table
+            .table_options
+            .get(APPEND_MODE_KEY)
+            .map(String::as_str),
+    ) {
+        return Ok(());
+    }
+
+    let mut dedup_columns: HashSet<&str> = create_table
+        .primary_keys
+        .iter()
+        .map(String::as_str)
+        .collect();
+    dedup_columns.insert(create_table.time_index.as_str());
+    validate_partition_columns_in_dedup_key(
+        &create_table.table_name,
+        &dedup_columns,
+        partition_cols,
+    )
+}
+
+/// ALTER-side entry: validates the target partition columns of an existing table.
+///
+/// Repartitioning must not build a rule that `CREATE TABLE` refuses. Only the target
+/// columns are checked, so a table created before this rule can still be moved back to
+/// a rule the deduplication key covers.
+fn validate_table_partition_columns(
+    table_info: &TableInfo,
+    partition_cols: &[String],
+) -> Result<()> {
+    let meta = &table_info.meta;
+    let append_mode = meta.options.extra_options.get(APPEND_MODE_KEY);
+    if keeps_duplicate_rows(&meta.engine, append_mode.map(String::as_str)) {
+        return Ok(());
+    }
+
+    let schema = &meta.schema;
+    let column_schemas = schema.column_schemas();
+    let mut dedup_columns: HashSet<&str> = meta
+        .primary_key_indices
+        .iter()
+        .map(|&index| column_schemas[index].name.as_str())
+        .collect();
+    if let Some(time_index) = schema.timestamp_column() {
+        dedup_columns.insert(time_index.name.as_str());
+    }
+    // Metric physical tables (and sparse-encoded regions) carry the series identity in
+    // reserved columns. They belong to the deduplication key, but the table metadata does
+    // not list them in `primary_key_indices`.
+    if meta.column_ids.len() == column_schemas.len() {
+        for (index, column_id) in meta.column_ids.iter().enumerate() {
+            if *column_id == store_api::storage::consts::ReservedColumnId::table_id()
+                || *column_id == store_api::storage::consts::ReservedColumnId::tsid()
+            {
+                dedup_columns.insert(column_schemas[index].name.as_str());
+            }
+        }
+    }
+    validate_partition_columns_in_dedup_key(&table_info.name, &dedup_columns, partition_cols)
+}
+
+/// Returns whether the table keeps duplicate rows instead of deduplicating them.
+fn keeps_duplicate_rows(engine: &str, append_mode: Option<&str>) -> bool {
+    engine == FILE_ENGINE || append_mode.is_some_and(|mode| mode == "true")
+}
+
 /// Parse partition statement [Partitions] into [PartitionExpr] and partition columns.
 pub fn parse_partitions(
     create_table: &CreateTableExpr,
@@ -2619,10 +2756,10 @@ fn parse_partitions_for_logical_validation(
                 .find(|c| &c.name == pc)
                 .context(ColumnNotFoundSnafu { msg: pc.clone() })?;
             let column_name = &column.name;
-            let data_type = ConcreteDataType::from(
+            let data_type =
                 ColumnDataTypeWrapper::try_new(column.data_type, column.datatype_extension.clone())
-                    .context(ColumnDataTypeSnafu)?,
-            );
+                    .and_then(ConcreteDataType::try_from)
+                    .context(ColumnDataTypeSnafu)?;
             Ok((column_name, data_type))
         })
         .collect::<Result<HashMap<_, _>>>()?;
@@ -2667,8 +2804,8 @@ pub fn verify_alter(
     if let AlterKind::RenameTable { new_table_name } = alter_kind {
         ensure!(
             NAME_PATTERN_REG.is_match(new_table_name),
-            error::UnexpectedSnafu {
-                violated: format!("Invalid table name: {}", new_table_name)
+            InvalidTableNameSnafu {
+                table_name: new_table_name,
             }
         );
         // Renaming INTO a computed graph table's name would let the overlay
@@ -2857,7 +2994,7 @@ fn validate_and_normalize_annotations(
             err_msg: e.to_string(),
         }
         .build(),
-        e @ (CheckError::NotSingleColumn
+        e @ (CheckError::InvalidColumnList
         | CheckError::PartitionMetadataConflict
         | CheckError::TimeIndexConflict) => InvalidPartitionRuleSnafu {
             reason: e.to_string(),
@@ -2905,10 +3042,10 @@ fn find_partition_entries(
                 // unwrap is safe here because we have checked that partition columns are defined
                 .unwrap();
             let column_name = &column.name;
-            let data_type = ConcreteDataType::from(
+            let data_type =
                 ColumnDataTypeWrapper::try_new(column.data_type, column.datatype_extension.clone())
-                    .context(ColumnDataTypeSnafu)?,
-            );
+                    .and_then(ConcreteDataType::try_from)
+                    .context(ColumnDataTypeSnafu)?;
             Ok((column_name, data_type))
         })
         .collect::<Result<HashMap<_, _>>>()?;
@@ -3218,34 +3355,38 @@ async fn execute_undrop_table(
 
 #[cfg(test)]
 mod test {
-    #[cfg(feature = "enterprise")]
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    #[cfg(feature = "enterprise")]
+    use api::v1::UnsetDatabaseOptions;
+    use api::v1::alter_database_expr::Kind as AlterDatabaseKind;
     use api::v1::meta::{ProcedureDetailResponse, ReconcileRequest, ReconcileResponse};
+    use catalog::information_schema::NoopInformationExtension;
+    use catalog::kvbackend::{
+        CachedKvBackend, CachedKvBackendBuilder, KvBackendCatalogManagerBuilder,
+    };
+    use common_meta::cache::{CacheRegistryBuilder, LayeredCacheRegistryBuilder};
     #[cfg(feature = "enterprise")]
     use common_meta::cache_invalidator::{CacheInvalidator, CacheInvalidatorRef};
     #[cfg(feature = "enterprise")]
     use common_meta::instruction::CacheIdent;
+    use common_meta::key::MetadataKey;
+    use common_meta::key::schema_name::SchemaManager;
     #[cfg(feature = "enterprise")]
     use common_meta::key::table_route::TableRouteValue;
     #[cfg(feature = "enterprise")]
     use common_meta::key::test_utils::new_test_table_info_with_name;
     #[cfg(feature = "enterprise")]
     use common_meta::key::{TableMetadataManager, TableMetadataManagerRef};
-    #[cfg(feature = "enterprise")]
     use common_meta::kv_backend::memory::MemoryKvBackend;
     #[cfg(feature = "enterprise")]
-    use common_meta::procedure_executor::{
-        ExecutorContext, ProcedureExecutor, ProcedureExecutorRef,
-    };
-    #[cfg(feature = "enterprise")]
+    use common_meta::procedure_executor::ProcedureExecutorRef;
+    use common_meta::procedure_executor::{ExecutorContext, ProcedureExecutor};
     use common_meta::rpc::ddl::{DdlTask, SubmitDdlTaskRequest, SubmitDdlTaskResponse};
-    #[cfg(feature = "enterprise")]
     use common_meta::rpc::procedure::{
         MigrateRegionRequest, MigrateRegionResponse, ProcedureStateResponse,
     };
+    use common_meta::test_util::MockDatanodeManager;
     use session::context::QueryContext;
     use sql::dialect::GreptimeDbDialect;
     use sql::parser::{ParseOptions, ParserContext};
@@ -3255,16 +3396,16 @@ mod test {
 
     use super::*;
     use crate::expr_helper;
+    use crate::insert::Inserter;
 
-    #[cfg(feature = "enterprise")]
     #[derive(Default)]
     struct RecordingProcedureExecutor {
+        backend: Arc<MemoryKvBackend<common_meta::error::Error>>,
         requests: Mutex<Vec<SubmitDdlTaskRequest>>,
         contexts: Mutex<Vec<ExecutorContext>>,
         fail: bool,
     }
 
-    #[cfg(feature = "enterprise")]
     #[async_trait::async_trait]
     impl ProcedureExecutor for RecordingProcedureExecutor {
         async fn submit_ddl_task(
@@ -3273,12 +3414,31 @@ mod test {
             request: SubmitDdlTaskRequest,
         ) -> common_meta::error::Result<SubmitDdlTaskResponse> {
             self.contexts.lock().unwrap().push(ctx);
-            self.requests.lock().unwrap().push(request);
+            self.requests.lock().unwrap().push(request.clone());
             if self.fail {
                 return common_meta::error::UnsupportedSnafu {
                     operation: "test submit failure",
                 }
                 .fail();
+            }
+            // Apply database DDL to the underlying store without broadcasting invalidations.
+            let schemas = SchemaManager::new(self.backend.clone());
+            match request.task {
+                DdlTask::CreateDatabase(task) => {
+                    schemas
+                        .create(
+                            SchemaNameKey::new(&task.catalog, &task.schema),
+                            Some((&task.options).try_into()?),
+                            task.create_if_not_exists,
+                        )
+                        .await?;
+                }
+                DdlTask::DropDatabase(task) => {
+                    schemas
+                        .delete(SchemaNameKey::new(&task.catalog, &task.schema))
+                        .await?;
+                }
+                _ => {}
             }
             Ok(SubmitDdlTaskResponse::default())
         }
@@ -3309,6 +3469,199 @@ mod test {
             _: &ExecutorContext,
         ) -> common_meta::error::Result<ProcedureDetailResponse> {
             unimplemented!()
+        }
+    }
+
+    const DATABASE: SchemaNameKey<'static> = SchemaNameKey {
+        catalog: DEFAULT_CATALOG_NAME,
+        schema: "mydb",
+    };
+
+    async fn database_ddl_fixture() -> (
+        StatementExecutor,
+        Arc<CachedKvBackend>,
+        Arc<RecordingProcedureExecutor>,
+    ) {
+        let procedure = Arc::new(RecordingProcedureExecutor::default());
+        let backend = procedure.backend.clone();
+        let cached = Arc::new(CachedKvBackendBuilder::new(backend.clone()).build());
+        let registry = Arc::new(
+            cache::with_default_composite_cache_registry(
+                LayeredCacheRegistryBuilder::default()
+                    .add_cache_registry(
+                        CacheRegistryBuilder::default()
+                            .add_cache(cached.clone())
+                            .build(),
+                    )
+                    .add_cache_registry(cache::build_fundamental_cache_registry(backend.clone())),
+            )
+            .unwrap()
+            .build(),
+        );
+        let catalog = KvBackendCatalogManagerBuilder::new(
+            Arc::new(NoopInformationExtension),
+            cached.clone(),
+            registry.clone(),
+        )
+        .build();
+        let partition_manager = catalog.partition_manager();
+        let inserter = Arc::new(Inserter::new(
+            catalog.clone(),
+            partition_manager.clone(),
+            Arc::new(MockDatanodeManager::new(())),
+            registry.get().unwrap(),
+            false,
+        ));
+        let query_engine = query::QueryEngineFactory::new(
+            catalog.clone(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            Default::default(),
+        )
+        .query_engine();
+        let executor = StatementExecutor::new(
+            catalog,
+            query_engine,
+            procedure.clone(),
+            cached.clone(),
+            registry,
+            inserter,
+            partition_manager,
+            None,
+            String::new(),
+            Default::default(),
+            common_datasource::object_store::RemoteStorageAccess::unrestricted(),
+        );
+        SchemaManager::new(backend)
+            .create(DATABASE, None, false)
+            .await
+            .unwrap();
+        assert!(
+            executor
+                .catalog_manager
+                .schema_exists(DATABASE.catalog, DATABASE.schema, None)
+                .await
+                .unwrap()
+        );
+        assert!(cached.cache().contains_key(&DATABASE.to_bytes()));
+        (executor, cached, procedure)
+    }
+
+    #[tokio::test]
+    async fn test_drop_database_then_immediate_create() {
+        for if_not_exists in [false, true] {
+            let (executor, cached, procedure) = database_ddl_fixture().await;
+            let schemas = SchemaManager::new(procedure.backend.clone());
+            executor
+                .drop_database(
+                    DATABASE.catalog.into(),
+                    DATABASE.schema.into(),
+                    false,
+                    QueryContext::arc(),
+                )
+                .await
+                .unwrap();
+            assert!(!schemas.exists(DATABASE).await.unwrap());
+            assert!(!cached.cache().contains_key(&DATABASE.to_bytes()));
+
+            executor
+                .create_database(
+                    DATABASE.schema,
+                    if_not_exists,
+                    HashMap::new(),
+                    QueryContext::arc(),
+                )
+                .await
+                .unwrap();
+            assert!(schemas.exists(DATABASE).await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_database_ignores_stale_schema_cache() {
+        for if_not_exists in [false, true] {
+            let (executor, cached, procedure) = database_ddl_fixture().await;
+            let schemas = SchemaManager::new(procedure.backend.clone());
+            schemas.delete(DATABASE).await.unwrap();
+            assert!(cached.cache().contains_key(&DATABASE.to_bytes()));
+
+            executor
+                .create_database(
+                    DATABASE.schema,
+                    if_not_exists,
+                    HashMap::from([(TTL_KEY.into(), "1h".into())]),
+                    QueryContext::arc(),
+                )
+                .await
+                .unwrap();
+            assert!(schemas.exists(DATABASE).await.unwrap());
+            assert!(!cached.cache().contains_key(&DATABASE.to_bytes()));
+            assert!(matches!(
+                procedure.requests.lock().unwrap().as_slice(),
+                [SubmitDdlTaskRequest { task: DdlTask::CreateDatabase(task), .. }]
+                    if task.create_if_not_exists == if_not_exists
+            ));
+            let value = executor
+                .table_metadata_manager
+                .schema_manager()
+                .get(DATABASE)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(value.ttl, Some(Duration::from_secs(3600).into()));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_alter_database_evicts_missing_schema() {
+        let (executor, cached, procedure) = database_ddl_fixture().await;
+        SchemaManager::new(procedure.backend.clone())
+            .delete(DATABASE)
+            .await
+            .unwrap();
+        let expr = AlterDatabaseExpr {
+            catalog_name: DATABASE.catalog.into(),
+            schema_name: DATABASE.schema.into(),
+            kind: Some(AlterDatabaseKind::UnsetDatabaseOptions(
+                UnsetDatabaseOptions {
+                    keys: vec![TTL_KEY.into()],
+                },
+            )),
+        };
+        let result = executor
+            .alter_database_inner(expr, QueryContext::arc())
+            .await;
+        assert!(matches!(result, Err(error::Error::SchemaNotFound { .. })));
+        assert!(procedure.requests.lock().unwrap().is_empty());
+        assert!(!cached.cache().contains_key(&DATABASE.to_bytes()));
+    }
+
+    #[tokio::test]
+    async fn test_drop_database_evicts_missing_schema() {
+        for if_exists in [false, true] {
+            let (executor, cached, procedure) = database_ddl_fixture().await;
+            SchemaManager::new(procedure.backend.clone())
+                .delete(DATABASE)
+                .await
+                .unwrap();
+            let result = executor
+                .drop_database(
+                    DATABASE.catalog.into(),
+                    DATABASE.schema.into(),
+                    if_exists,
+                    QueryContext::arc(),
+                )
+                .await;
+            if if_exists {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(error::Error::SchemaNotFound { .. })));
+            }
+            assert!(procedure.requests.lock().unwrap().is_empty());
+            assert!(!cached.cache().contains_key(&DATABASE.to_bytes()));
         }
     }
 
@@ -3498,6 +3851,35 @@ mod test {
                 parse_ddl_options(&options),
                 Err(error::Error::InvalidSql { .. })
             ));
+        }
+    }
+
+    #[test]
+    fn test_ddl_procedure_id_schema() {
+        let repartition = "ALTER TABLE t REPARTITION (device_id < 100) \
+                           INTO (device_id < 50, device_id >= 50 AND device_id < 100)";
+        let cases = [
+            ("TRUNCATE TABLE t WITH (wait = false)".to_string(), true),
+            ("TRUNCATE TABLE t WITH (wait = true)".to_string(), false),
+            ("TRUNCATE TABLE t".to_string(), false),
+            (format!("{repartition} WITH (wait = false)"), true),
+            (repartition.to_string(), false),
+            ("ALTER TABLE t ADD COLUMN c INT".to_string(), false),
+            ("TRUNCATE TABLE t WITH (wait = 'maybe')".to_string(), false),
+        ];
+        for (sql, returns_procedure_id) in cases {
+            let stmt = ParserContext::create_with_dialect(
+                &sql,
+                &GreptimeDbDialect {},
+                ParseOptions::default(),
+            )
+            .unwrap()
+            .remove(0);
+            let schema = ddl_procedure_id_schema(&stmt);
+            assert_eq!(schema.is_some(), returns_procedure_id, "{sql}");
+            if let Some(schema) = schema {
+                assert_eq!(schema, procedure_id_schema(), "{sql}");
+            }
         }
     }
 
@@ -4034,6 +4416,90 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
     }
 
     #[test]
+    fn test_validate_new_table_partition_columns() {
+        let create_table = CreateTableExpr {
+            table_name: "my_table".to_string(),
+            time_index: "ts".to_string(),
+            primary_keys: vec!["a".to_string(), "b".to_string()],
+            ..Default::default()
+        };
+
+        for partition_columns in [
+            vec![],
+            vec!["a".to_string()],
+            vec!["b".to_string(), "a".to_string()],
+            vec!["ts".to_string()],
+        ] {
+            validate_new_table_partition_columns(&create_table, &partition_columns).unwrap();
+        }
+
+        let err =
+            validate_new_table_partition_columns(&create_table, &["c".to_string()]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid partition columns for table 'my_table', reason: partition column \
+             must belong to primary keys or be the time index, unless the table is append-only \
+             (append_mode = 'true')",
+        );
+
+        // Append-only tables keep duplicates, so any column may partition them.
+        let mut append_only = create_table.clone();
+        append_only
+            .table_options
+            .insert(APPEND_MODE_KEY.to_string(), "true".to_string());
+        assert!(keeps_duplicate_rows(
+            &append_only.engine,
+            append_only
+                .table_options
+                .get(APPEND_MODE_KEY)
+                .map(String::as_str)
+        ));
+        validate_new_table_partition_columns(&append_only, &["c".to_string()]).unwrap();
+
+        // The file engine never deduplicates rows.
+        let mut file_engine = create_table.clone();
+        file_engine.engine = FILE_ENGINE.to_string();
+        assert!(keeps_duplicate_rows(&file_engine.engine, None));
+        validate_new_table_partition_columns(&file_engine, &["c".to_string()]).unwrap();
+    }
+
+    #[test]
+    fn test_validate_table_partition_columns() {
+        use crate::test_util::new_test_table_info;
+
+        let table_info = new_test_table_info(1024, "my_table", [1].into_iter());
+        for partition_columns in [
+            vec![],
+            vec!["a".to_string()],
+            vec!["ts".to_string()],
+            vec!["a".to_string(), "ts".to_string()],
+        ] {
+            validate_table_partition_columns(&table_info, &partition_columns).unwrap();
+        }
+
+        let err = validate_table_partition_columns(&table_info, &["b".to_string()]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid partition columns for table 'my_table', reason: partition column \
+             must belong to primary keys or be the time index, unless the table is append-only \
+             (append_mode = 'true')",
+        );
+
+        // A table that keeps duplicate rows may partition on any column.
+        let mut append_only = new_test_table_info(1025, "my_table", [1].into_iter());
+        append_only
+            .meta
+            .options
+            .extra_options
+            .insert(APPEND_MODE_KEY.to_string(), "true".to_string());
+        validate_table_partition_columns(&append_only, &["b".to_string()]).unwrap();
+
+        let mut file_engine = new_test_table_info(1026, "my_table", [1].into_iter());
+        file_engine.meta.engine = FILE_ENGINE.to_string();
+        validate_table_partition_columns(&file_engine, &["b".to_string()]).unwrap();
+    }
+
+    #[test]
     fn test_create_table_with_repartition_partition_num_hint() {
         let key = table::requests::REPARTITION_PARTITION_NUM_HINT_KEY;
         for (value, expected) in [
@@ -4189,6 +4655,26 @@ WITH ('repartition.column.hint' = ' host ')",
     }
 
     #[test]
+    fn test_verify_alter_rejects_invalid_rename_table_name() {
+        let expr = create_expr_from_sql("CREATE TABLE t (ts TIMESTAMP TIME INDEX);");
+        let table_info = Arc::new(create_table_info(&expr, vec![]).unwrap());
+        let rename = AlterTableExpr {
+            catalog_name: "greptime".to_string(),
+            schema_name: "public".to_string(),
+            table_name: "t".to_string(),
+            kind: Some(Kind::RenameTable(api::v1::RenameTable {
+                new_table_name: "Hi👋".to_string(),
+            })),
+        };
+
+        let err = verify_alter(1, table_info, rename).unwrap_err();
+        assert!(matches!(
+            err,
+            error::Error::InvalidTableName { table_name, .. } if table_name == "Hi👋"
+        ));
+    }
+
+    #[test]
     fn test_json2_supports_non_append_mode() -> std::result::Result<(), Box<dyn std::error::Error>>
     {
         for options in [
@@ -4237,7 +4723,7 @@ WITH ('repartition.column.hint' = '')",
         let err = create_table_info(&expr, vec![]).unwrap_err();
         assert!(
             err.to_string()
-                .contains("repartition.column.hint expects exactly one column name")
+                .contains("expects distinct, non-empty column names")
         );
     }
 
@@ -4252,13 +4738,13 @@ CREATE TABLE metrics (
   cpu DOUBLE,
   PRIMARY KEY(host)
 )
-WITH ('repartition.column.hint' = 'host,region_id')",
+WITH ('repartition.column.hint' = ' region_id, host ')",
         );
 
-        let err = create_table_info(&expr, vec![]).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("repartition.column.hint expects exactly one column name")
+        let info = create_table_info(&expr, vec![]).unwrap();
+        assert_eq!(
+            info.meta.options.extra_options[REPARTITION_COLUMN_HINT_KEY],
+            "region_id,host"
         );
     }
 

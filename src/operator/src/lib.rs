@@ -31,3 +31,11 @@ pub mod table;
 pub mod test_util;
 pub mod utils;
 pub mod write_dispatcher;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by the write-queue record and admission layers"
+    )
+)]
+pub(crate) mod write_queue;

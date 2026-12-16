@@ -37,6 +37,7 @@ use prometheus::HistogramTimer;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use session::context::{Channel, QueryContext, QueryContextRef};
+use session::hints::EXPERIMENTAL_NARTHEX_EXTENSION_KEY;
 use snafu::IntoError;
 use snafu::prelude::*;
 use table::requests::{
@@ -96,6 +97,9 @@ pub struct RemoteWriteQuery {
     pub physical_table: Option<String>,
     /// For VictoriaMetrics modified remote write protocol
     pub get_vm_proto_version: Option<String>,
+    /// Writes to Narthex storage. Auto-created physical tables use Narthex, and
+    /// rows that would land in an existing non-Narthex table are rejected.
+    pub experimental_narthex: Option<bool>,
 }
 
 impl Default for RemoteWriteQuery {
@@ -104,6 +108,7 @@ impl Default for RemoteWriteQuery {
             db: Some(DEFAULT_SCHEMA_NAME.to_string()),
             physical_table: Some(GREPTIME_PHYSICAL_TABLE.to_string()),
             get_vm_proto_version: None,
+            experimental_narthex: None,
         }
     }
 }
@@ -128,8 +133,22 @@ pub async fn remote_write(
         .get::<BodyMemoryAccounting>()
         .map_or(0, BodyMemoryAccounting::reserved_bytes);
 
+    // Checked after content negotiation so unsupported requests keep their 415.
+    // Without the metric engine, rows go to ordinary tables in the default format.
+    let narthex_without_metric_engine =
+        params.experimental_narthex == Some(true) && !state.prom_store_with_metric_engine;
+    let narthex_error = || {
+        error::InvalidParameterSnafu {
+            reason: "experimental_narthex requires prom_store.with_metric_engine",
+        }
+        .build()
+    };
+
     match remote_write_proto(content_type) {
         RemoteWriteProto::V1 => {
+            if narthex_without_metric_engine {
+                return Err(narthex_error());
+            }
             remote_write_v1(
                 state,
                 params,
@@ -145,6 +164,9 @@ pub async fn remote_write(
             if let Some(response) = unsupported_remote_write_v2_encoding_response(&content_encoding)
             {
                 return Ok(response);
+            }
+            if narthex_without_metric_engine {
+                return Ok(remote_write_v2_error_response(narthex_error(), 0, 0, 0));
             }
             remote_write_v2(
                 state,
@@ -378,6 +400,7 @@ async fn ingest_remote_write_v1_inner(
         }
         return Ok(PromWriteResult {
             written: outcome.written,
+            discarded_exemplars: 0,
             cost: outcome.cost,
             accepted: outcome.accepted,
         });
@@ -392,6 +415,7 @@ async fn ingest_remote_write_v1_inner(
     .await
     .map(|outcome| PromWriteResult {
         written: [outcome.rows_written, 0, 0],
+        discarded_exemplars: 0,
         cost: outcome.write_cost,
         accepted: false,
     })
@@ -430,6 +454,7 @@ async fn remote_write_v2(
     {
         Ok(PromWriteResult {
             written,
+            discarded_exemplars,
             cost,
             accepted,
         }) => {
@@ -438,7 +463,7 @@ async fn remote_write_v2(
                 &mut headers,
                 written[0],
                 written[1],
-                written[2],
+                written[2].saturating_add(discarded_exemplars),
             );
             let status = if accepted {
                 StatusCode::ACCEPTED
@@ -497,6 +522,7 @@ pub(crate) async fn ingest_remote_write_v2(
             });
         }
     };
+    let discarded_exemplars = req.discarded_exemplars;
     if has_pipeline && req.exemplar_count > 0 {
         return Err(PromWriteV2Error {
             error: error::NotSupportedSnafu {
@@ -569,6 +595,7 @@ pub(crate) async fn ingest_remote_write_v2(
         }
         return Ok(PromWriteResult {
             written: outcome.written,
+            discarded_exemplars,
             cost: outcome.cost,
             accepted: outcome.accepted,
         });
@@ -585,6 +612,7 @@ pub(crate) async fn ingest_remote_write_v2(
     debug_assert!(outcome.histograms_written <= histogram_count);
     Ok(PromWriteResult {
         written: [outcome.samples_written, outcome.histograms_written, 0],
+        discarded_exemplars,
         cost: outcome.write_cost,
         accepted: outcome.accepted,
     })
@@ -612,6 +640,9 @@ fn prepare_remote_write_context(
         params.physical_table.as_deref(),
         remote_write_version,
     );
+    if params.experimental_narthex == Some(true) {
+        query_ctx.set_extension(EXPERIMENTAL_NARTHEX_EXTENSION_KEY, "true");
+    }
     let timer = crate::metrics::METRIC_HTTP_PROM_STORE_WRITE_ELAPSED
         .with_label_values(&[db.as_str(), remote_write_version])
         .start_timer();
@@ -657,6 +688,8 @@ pub(crate) struct PromWriteError {
 pub(crate) struct PromWriteResult {
     /// Written counts, or accepted counts when v2 asynchronous batching is enabled.
     pub(crate) written: [u64; 3],
+    /// Intentionally discarded exemplars acknowledged only on HTTP success, excluded from `written`.
+    pub(crate) discarded_exemplars: u64,
     pub(crate) cost: usize,
     pub(crate) accepted: bool,
 }
@@ -1713,10 +1746,12 @@ mod tests {
             ("partial", StatusCode::INTERNAL_SERVER_ERROR, "1"),
             ("queued", StatusCode::ACCEPTED, "2"),
         ] {
-            let request = crate::prom_remote_write::v2::test_util::request_with_labels_and_samples(
-                vec![("__name__", name)],
-                vec![api::greptime_proto::io::prometheus::write::v2::Sample::default(); 2],
-            );
+            let mut request =
+                crate::prom_remote_write::v2::test_util::request_with_labels_and_samples(
+                    vec![("__name__", name)],
+                    vec![api::greptime_proto::io::prometheus::write::v2::Sample::default(); 2],
+                );
+            request.timeseries[0].exemplars.push(Default::default());
             let body =
                 Bytes::from(crate::prom_store::snappy_compress(&request.encode_to_vec()).unwrap());
             let mut state = test_state();
@@ -1745,7 +1780,11 @@ mod tests {
             );
             assert_eq!(
                 response.headers()[REMOTE_WRITE_V2_EXEMPLARS_WRITTEN_HEADER],
-                "0"
+                if expected_status.is_success() {
+                    "1"
+                } else {
+                    "0"
+                }
             );
         }
     }
@@ -2470,14 +2509,30 @@ mod tests {
             memory_limiter: ServerMemoryLimiter::default(),
         };
 
+        let Ok(result) = ingest_remote_write_v2(
+            &state(false),
+            db,
+            false,
+            false,
+            QueryContext::with("greptime", "public"),
+            mixed_body.clone(),
+            0,
+        )
+        .await
+        else {
+            panic!("mixed batch should succeed")
+        };
+        assert_eq!(result.written, [2, 1, 0]);
+        assert_eq!(result.discarded_exemplars, 3);
+
         for (body, store_exemplars, pipeline, status, headers, expected_dropped) in [
-            // Disabled storage mixed batch -> 204 with actual sample/histogram counts and 0 exemplars.
+            // Disabled storage mixed batch -> 204 with actual sample/histogram counts and acknowledged discards.
             (
                 &mixed_body,
                 false,
                 None,
                 StatusCode::NO_CONTENT,
-                ["2", "1", "0"],
+                ["2", "1", "3"],
                 3,
             ),
             // Disabled storage mixed batch + pipeline -> 204, pipeline ignored, exemplars dropped.
@@ -2486,7 +2541,7 @@ mod tests {
                 false,
                 Some("pipeline"),
                 StatusCode::NO_CONTENT,
-                ["2", "1", "0"],
+                ["2", "1", "3"],
                 3,
             ),
             // Enabled storage mixed batch + pipeline -> 400 rejecting pipelines with exemplars.
@@ -2498,13 +2553,21 @@ mod tests {
                 ["0", "0", "0"],
                 0,
             ),
-            // Disabled storage exemplar-only batch -> 204 with all-zero headers (v1.3.2 compatibility).
+            (
+                &exemplar_only_body,
+                true,
+                None,
+                StatusCode::NO_CONTENT,
+                ["0", "0", "2"],
+                0,
+            ),
+            // Disabled storage exemplar-only batch -> 204 acknowledging both discards.
             (
                 &exemplar_only_body,
                 false,
                 None,
                 StatusCode::NO_CONTENT,
-                ["0", "0", "0"],
+                ["0", "0", "2"],
                 2,
             ),
         ] {
@@ -2538,7 +2601,51 @@ mod tests {
                 headers[2]
             );
             assert_eq!(dropped.get() - before_dropped, expected_dropped);
-            assert_eq!(written_exemplars.get() - before_written, 0);
+            if !store_exemplars {
+                assert_eq!(written_exemplars.get() - before_written, 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_experimental_narthex_requires_metric_engine() {
+        const V1: &str = "application/x-protobuf";
+        const V2: &str = "application/x-protobuf;proto=io.prometheus.write.v2.Request";
+        // `test_state` disables the metric engine. Content negotiation still
+        // runs first, and a v2 rejection carries the written-count headers.
+        for (content_type, encoding, status, v2_headers) in [
+            (V1, DEFAULT_ENCODING, http::StatusCode::BAD_REQUEST, false),
+            (V2, DEFAULT_ENCODING, http::StatusCode::BAD_REQUEST, true),
+            (V2, "gzip", http::StatusCode::UNSUPPORTED_MEDIA_TYPE, false),
+            (
+                "application/json",
+                DEFAULT_ENCODING,
+                http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                false,
+            ),
+        ] {
+            let app = memory_limited_prom_write_app(ServerMemoryLimiter::default(), false);
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/write?experimental_narthex=true")
+                        .method("POST")
+                        .header(header::CONTENT_TYPE, content_type)
+                        .header(header::CONTENT_ENCODING, encoding)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{content_type} {encoding}");
+            for header in [
+                REMOTE_WRITE_V2_SAMPLES_WRITTEN_HEADER,
+                REMOTE_WRITE_V2_HISTOGRAMS_WRITTEN_HEADER,
+                REMOTE_WRITE_V2_EXEMPLARS_WRITTEN_HEADER,
+            ] {
+                let value = response.headers().get(header).map(|v| v.to_str().unwrap());
+                assert_eq!(value, v2_headers.then_some("0"), "{content_type} {header}");
+            }
         }
     }
 

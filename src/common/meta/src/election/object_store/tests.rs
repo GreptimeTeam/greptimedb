@@ -181,14 +181,14 @@ async fn failed_write(store: &HeadStore, backend: &Backend, replace: bool) -> cr
 #[test]
 fn test_head_version_selection() {
     let mut b = Backend::default();
-    b.capability.write_with_if_version_match = true;
+    b.capability = b.capability.with_write_with_if_version_match(true);
     let s = store(&b);
     let a = metadata_value(Some("a"), Some("v1"), true);
     let c = metadata_value(Some("b"), Some("v1"), true);
     assert!(s.same_version(&a, &c).unwrap());
     let etag = metadata_value(Some("a"), None, true);
     assert!(s.same_version(&a, &etag).is_err());
-    b.capability.write_with_if_version_match = false;
+    b.capability = b.capability.with_write_with_if_version_match(false);
     assert!(!store(&b).same_version(&a, &c).unwrap());
     assert!(store(&b).same_version(&etag, &etag).unwrap());
     assert!(
@@ -271,7 +271,7 @@ fn test_backend_admission() {
     }
     b.scheme = "azblob";
     assert!(store(&b).check_capabilities().is_ok());
-    b.capability.list = false;
+    b.capability = b.capability.with_list(false);
     assert!(store(&b).check_capabilities().is_err());
 }
 
@@ -310,7 +310,7 @@ async fn test_head_read_coherent_metadata() {
 #[test]
 fn test_head_empty_native_identity_rejected() {
     let mut backend = Backend::default();
-    backend.capability.write_with_if_version_match = true;
+    backend.capability = backend.capability.with_write_with_if_version_match(true);
     let metadata = metadata_value(Some("valid"), Some(""), true);
     assert!(store(&backend).same_version(&metadata, &metadata).is_err());
 }
@@ -362,7 +362,7 @@ fn metadata_value(etag: Option<&str>, version: Option<&str>, time: bool) -> Meta
 #[tokio::test]
 async fn test_head_native_version_replace() {
     let mut backend = Backend::default();
-    backend.capability.write_with_if_version_match = true;
+    backend.capability = backend.capability.with_write_with_if_version_match(true);
     let store = store(&backend);
     store.create_initial_head().await.unwrap();
     let old = store.read_head().await.unwrap();
@@ -408,14 +408,14 @@ async fn test_probe_metadata_cleanup() {
 fn test_backend_required_capabilities() {
     for missing in 0..6 {
         let mut backend = Backend::default();
-        match missing {
-            0 => backend.capability.read = false,
-            1 => backend.capability.write = false,
-            2 => backend.capability.list = false,
-            3 => backend.capability.delete = false,
-            4 => backend.capability.write_with_if_not_exists = false,
-            _ => backend.capability.write_with_if_match = false,
-        }
+        backend.capability = match missing {
+            0 => backend.capability.with_read(false),
+            1 => backend.capability.with_write(false),
+            2 => backend.capability.with_list(false),
+            3 => backend.capability.with_delete(false),
+            4 => backend.capability.with_write_with_if_not_exists(false),
+            _ => backend.capability.with_write_with_if_match(false),
+        };
         assert!(store(&backend).check_capabilities().is_err());
     }
 }

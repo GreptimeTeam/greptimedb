@@ -21,13 +21,12 @@ use api::v1::OpType;
 use common_telemetry::{debug, error};
 use snafu::ensure;
 use store_api::codec::PrimaryKeyEncoding;
-use store_api::logstore::LogStore;
+use store_api::logstore::{AppendBatchResponse, LogStore};
 use store_api::storage::RegionId;
 
 use crate::error::{
-    InvalidRequestSnafu, PartitionExprVersionMismatchSnafu, RegionLeaseExpiredSnafu,
-    RegionNotFoundSnafu, RegionStateSnafu, RejectWriteInStagingSnafu, RejectWriteSnafu, Result,
-    UnacknowledgedWriteSnafu,
+    Error, InvalidRequestSnafu, RegionLeaseExpiredSnafu, RegionNotFoundSnafu, RegionStateSnafu,
+    RejectWriteInStagingSnafu, RejectWriteSnafu, Result, UnacknowledgedWriteSnafu,
 };
 use crate::metrics;
 use crate::metrics::{
@@ -39,7 +38,7 @@ use crate::request::{
     SenderBulkRequest, SenderWriteRequest, WriteRequest, check_bulk_insert_batch,
 };
 use crate::sst::FormatType;
-use crate::wal::Wal;
+use crate::wal::{Wal, WalTicket};
 use crate::worker::RegionWorkerLoop;
 
 impl<S: LogStore> RegionWorkerLoop<S> {
@@ -115,7 +114,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let _timer = WRITE_STAGE_ELAPSED
                 .with_label_values(&["write_wal"])
                 .start_timer();
-            if !write_wal(&self.wal, &mut region_ctxs).await {
+            let completed = match submit_wal(&self.wal, &mut region_ctxs).await {
+                Submitted::Failed => false,
+                Submitted::NoWal => true,
+                Submitted::Ticket(ticket) => complete_wal(ticket.await, &mut region_ctxs),
+            };
+            if !completed {
                 // Failed to write to the WAL, all waiters are notified with the error.
                 return;
             }
@@ -431,12 +435,9 @@ impl<S> RegionWorkerLoop<S> {
                     .send(RejectWriteInStagingSnafu { region_id }.fail());
                 continue;
             }
-            let expected_version = region.expected_partition_expr_version();
-            if let Err(e) = check_partition_expr_version(
-                region_id,
-                expected_version,
-                sender_req.request.partition_expr_version,
-            ) {
+            if let Err(e) =
+                region.check_partition_expr_version(sender_req.request.partition_expr_version)
+            {
                 sender_req.sender.send(Err(e));
                 continue;
             }
@@ -603,12 +604,7 @@ impl<S> RegionWorkerLoop<S> {
                     .send(RejectWriteInStagingSnafu { region_id }.fail());
                 continue;
             }
-            let expected_version = region.expected_partition_expr_version();
-            if let Err(e) = check_partition_expr_version(
-                region_id,
-                expected_version,
-                bulk_req.partition_expr_version,
-            ) {
+            if let Err(e) = region.check_partition_expr_version(bulk_req.partition_expr_version) {
                 bulk_req.sender.send(Err(e));
                 continue;
             }
@@ -714,16 +710,22 @@ impl<S> RegionWorkerLoop<S> {
     }
 }
 
-/// Writes WAL entries of all region contexts to the WAL in one batch and updates
-/// the next entry id of each region on success.
-///
-/// Returns `false` if the batch fails to be written to the WAL. In this case all
-/// contexts are consumed and their waiters are notified with the error, so the
-/// caller should skip the memtable phase.
-async fn write_wal<S: LogStore>(
+enum Submitted {
+    /// The log store refused the batch at submission. All contexts are
+    /// consumed and their waiters are notified with the error.
+    Failed,
+    /// No context has a WAL entry, so nothing was submitted.
+    NoWal,
+    /// The log store issued a ticket, which completes with the outcome of the
+    /// append, possibly a refusal.
+    Ticket(WalTicket),
+}
+
+/// Submits WAL entries of all region contexts to the WAL in one batch.
+async fn submit_wal<S: LogStore>(
     wal: &Wal<S>,
     region_ctxs: &mut HashMap<RegionId, RegionWriteCtx>,
-) -> bool {
+) -> Submitted {
     let mut wal_writer = wal.writer();
     let mut has_wal_entries = false;
     for region_ctx in region_ctxs.values_mut() {
@@ -738,9 +740,28 @@ async fn write_wal<S: LogStore>(
     }
     // All-skipped batches should not touch the log store, even with an empty append.
     if !has_wal_entries {
-        return true;
+        return Submitted::NoWal;
     }
-    match wal_writer.write_to_wal().await.map_err(Arc::new) {
+    match wal_writer.submit_to_wal().await.map_err(Arc::new) {
+        Ok(ticket) => Submitted::Ticket(ticket),
+        Err(e) => {
+            fail_region_ctxs(e, region_ctxs);
+            Submitted::Failed
+        }
+    }
+}
+
+/// Updates the next entry id of each region from the outcome of the submitted
+/// WAL batch.
+///
+/// Returns `false` if the batch failed to be written to the WAL. In this case all
+/// contexts are consumed and their waiters are notified with the error, so the
+/// caller should skip the memtable phase.
+fn complete_wal(
+    result: Result<AppendBatchResponse>,
+    region_ctxs: &mut HashMap<RegionId, RegionWriteCtx>,
+) -> bool {
+    match result.map_err(Arc::new) {
         Ok(response) => {
             for (region_id, region_ctx) in region_ctxs.iter_mut() {
                 if region_ctx.skip_wal() {
@@ -753,7 +774,7 @@ async fn write_wal<S: LogStore>(
                     continue;
                 }
 
-                // Safety: the log store implementation ensures that either the `write_to_wal` fails and no
+                // Safety: the log store implementation ensures that either the append fails and no
                 // response is returned or the last entry ids for each region in the batch do exist.
                 let last_entry_id = response.last_entry_ids.get(region_id).unwrap();
                 region_ctx.set_next_entry_id(last_entry_id + 1);
@@ -761,12 +782,16 @@ async fn write_wal<S: LogStore>(
             true
         }
         Err(e) => {
-            // Failed to write wal.
-            for (_, mut region_ctx) in region_ctxs.drain() {
-                region_ctx.set_error(e.clone());
-            }
+            fail_region_ctxs(e, region_ctxs);
             false
         }
+    }
+}
+
+/// Consumes all contexts and notifies their waiters with the WAL error.
+fn fail_region_ctxs(e: Arc<Error>, region_ctxs: &mut HashMap<RegionId, RegionWriteCtx>) {
+    for (_, mut region_ctx) in region_ctxs.drain() {
+        region_ctx.set_error(e.clone());
     }
 }
 
@@ -833,41 +858,22 @@ fn check_op_type(append_mode: bool, request: &WriteRequest) -> Result<()> {
     Ok(())
 }
 
-fn check_partition_expr_version(
-    region_id: RegionId,
-    expected_version: u64,
-    request_version: Option<u64>,
-) -> Result<()> {
-    let request_version = match request_version {
-        None => return Ok(()),
-        Some(value) => value,
-    };
-    if request_version != expected_version {
-        return PartitionExprVersionMismatchSnafu {
-            region_id,
-            request_version,
-            expected_version,
-        }
-        .fail();
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use api::v1::helper::{tag_column_schema, time_index_column_schema};
     use api::v1::value::ValueData;
     use api::v1::{ColumnDataType, Row, Rows};
+    use common_error::ext::ErrorExt;
     use common_recordbatch::DfRecordBatch;
     use datatypes::arrow::array::{ArrayRef, StringArray, TimestampMillisecondArray};
     use datatypes::arrow::datatypes::{DataType, Field, Schema};
-    use futures::stream;
+    use futures::{FutureExt, stream};
     use log_store::error::{
         Error as LogStoreError, IllegalStateSnafu, InvalidProviderSnafu, Result as LogStoreResult,
     };
     use store_api::logstore::entry::{Entry, NaiveEntry};
     use store_api::logstore::provider::Provider;
-    use store_api::logstore::{AppendBatchResponse, EntryId, SendableEntryStream};
+    use store_api::logstore::{AppendTicket, EntryId, SendableEntryStream};
     use store_api::region_request::AffectedRows;
     use tokio::sync::oneshot;
 
@@ -911,6 +917,10 @@ mod tests {
     struct MockLogStore {
         failing_region: Option<RegionId>,
         fail_append: bool,
+        refuse_submit: bool,
+        /// The next submission returns a ticket that waits on this receiver.
+        pending_ticket:
+            std::sync::Mutex<Option<oneshot::Receiver<LogStoreResult<AppendBatchResponse>>>>,
     }
 
     #[async_trait::async_trait]
@@ -931,6 +941,22 @@ mod tests {
                 *last_entry_id = entry.entry_id().max(*last_entry_id);
             }
             Ok(AppendBatchResponse { last_entry_ids })
+        }
+
+        async fn submit_batch(
+            &self,
+            entries: Vec<Entry>,
+        ) -> LogStoreResult<AppendTicket<Self::Error>> {
+            assert!(!entries.is_empty(), "submitted an empty batch");
+            if self.refuse_submit {
+                return IllegalStateSnafu {}.fail();
+            }
+            let pending = self.pending_ticket.lock().unwrap().take();
+            if let Some(pending) = pending {
+                return Ok(Box::pin(async move { pending.await.unwrap() }));
+            }
+            let result = self.append_batch(entries).await;
+            Ok(Box::pin(std::future::ready(result)))
         }
 
         async fn read(
@@ -997,6 +1023,17 @@ mod tests {
         }
     }
 
+    async fn submit_ticket(
+        wal: &Wal<MockLogStore>,
+        region_ctxs: &mut HashMap<RegionId, RegionWriteCtx>,
+    ) -> WalTicket {
+        match submit_wal(wal, region_ctxs).await {
+            Submitted::Ticket(ticket) => ticket,
+            Submitted::Failed => panic!("the batch is refused"),
+            Submitted::NoWal => panic!("the batch has no WAL entry"),
+        }
+    }
+
     fn new_region_ctx(
         region_id: RegionId,
         skip_wal: bool,
@@ -1037,7 +1074,7 @@ mod tests {
     #[tokio::test]
     async fn test_request_skip_wal_does_not_append_empty_batch() {
         // Only change the request flag. A failing log store demonstrates that
-        // the all-skipped path never invokes append_batch, including empty appends.
+        // the all-skipped path never submits a batch, including empty ones.
         check_request_skip_wal_does_not_append_empty_batch(false, false).await;
         check_request_skip_wal_does_not_append_empty_batch(false, true).await;
         check_request_skip_wal_does_not_append_empty_batch(true, false).await;
@@ -1067,7 +1104,15 @@ mod tests {
         };
         let version_control = ctx.version_control().clone();
         let mut contexts = HashMap::from([(region_id, ctx)]);
-        assert_eq!(write_wal(&wal, &mut contexts).await, skip_wal);
+        match submit_wal(&wal, &mut contexts).await {
+            Submitted::NoWal => assert!(skip_wal),
+            Submitted::Ticket(ticket) => {
+                assert!(!skip_wal);
+                assert!(!complete_wal(ticket.await, &mut contexts));
+                assert!(contexts.is_empty());
+            }
+            Submitted::Failed => panic!("the batch is refused"),
+        }
         if skip_wal {
             let ctx = contexts.get_mut(&region_id).unwrap();
             assert_eq!(ctx.next_entry_id(), 1);
@@ -1098,7 +1143,8 @@ mod tests {
         let entry_id = region_ctxs[&ok_region].next_entry_id();
 
         // The failed region must not fail the batch.
-        assert!(write_wal(&wal, &mut region_ctxs).await);
+        let ticket = submit_ticket(&wal, &mut region_ctxs).await;
+        assert!(complete_wal(ticket.await, &mut region_ctxs));
 
         assert!(region_ctxs[&failing_region].is_failed());
         assert!(!region_ctxs[&ok_region].is_failed());
@@ -1157,7 +1203,15 @@ mod tests {
         region_ctxs.insert(region_id, ctx);
 
         let wal = Wal::new(Arc::new(MockLogStore::default()));
-        assert!(write_wal(&wal, &mut region_ctxs).await);
+        if skip_wal {
+            assert!(matches!(
+                submit_wal(&wal, &mut region_ctxs).await,
+                Submitted::NoWal
+            ));
+        } else {
+            let ticket = submit_ticket(&wal, &mut region_ctxs).await;
+            assert!(complete_wal(ticket.await, &mut region_ctxs));
+        }
         assert!(!region_ctxs[&region_id].is_failed());
 
         let mut barrier = crate::region_write_ctx::test_hooks::arm_bulk_install_barrier(
@@ -1212,9 +1266,11 @@ mod tests {
         let (ctx, rx) = new_region_ctx(failing_region, false);
         region_ctxs.insert(failing_region, ctx);
 
-        // Writing an empty batch to the WAL succeeds, the failed region must not panic
-        // the worker.
-        assert!(write_wal(&wal, &mut region_ctxs).await);
+        // Nothing is submitted, the failed region must not panic the worker.
+        assert!(matches!(
+            submit_wal(&wal, &mut region_ctxs).await,
+            Submitted::NoWal
+        ));
 
         assert!(region_ctxs[&failing_region].is_failed());
         drop(region_ctxs);
@@ -1234,11 +1290,84 @@ mod tests {
         let version_control = ctx.version_control().clone();
         region_ctxs.insert(region_id, ctx);
 
-        assert!(!write_wal(&wal, &mut region_ctxs).await);
+        let ticket = submit_ticket(&wal, &mut region_ctxs).await;
+        assert!(!complete_wal(ticket.await, &mut region_ctxs));
+        check_wal_failure(region_ctxs, rx, version_control).await;
+    }
 
-        // All contexts are consumed and waiters are notified with the error.
+    #[tokio::test]
+    async fn test_write_wal_submit_failure() {
+        let region_id = RegionId::new(1, 1);
+        let wal = Wal::new(Arc::new(MockLogStore {
+            refuse_submit: true,
+            ..Default::default()
+        }));
+
+        let mut region_ctxs = HashMap::new();
+        let (ctx, rx) = new_region_ctx(region_id, false);
+        let version_control = ctx.version_control().clone();
+        region_ctxs.insert(region_id, ctx);
+
+        assert!(matches!(
+            submit_wal(&wal, &mut region_ctxs).await,
+            Submitted::Failed
+        ));
+        check_wal_failure(region_ctxs, rx, version_control).await;
+    }
+
+    #[tokio::test]
+    async fn test_write_wal_pending_ticket_failure() {
+        let region_id = RegionId::new(1, 1);
+        let (ticket_tx, ticket_rx) = oneshot::channel();
+        let wal = Wal::new(Arc::new(MockLogStore {
+            pending_ticket: std::sync::Mutex::new(Some(ticket_rx)),
+            ..Default::default()
+        }));
+
+        let mut region_ctxs = HashMap::new();
+        let (ctx, mut rx) = new_region_ctx(region_id, false);
+        let version_control = ctx.version_control().clone();
+        region_ctxs.insert(region_id, ctx);
+
+        // Submitting does not wait for the ticket.
+        let mut ticket = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            submit_ticket(&wal, &mut region_ctxs),
+        )
+        .await
+        .unwrap();
+        // The submitted batch keeps its waiters until the ticket completes.
+        assert!((&mut ticket).now_or_never().is_none());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(1, region_ctxs.len());
+
+        ticket_tx.send(IllegalStateSnafu {}.fail()).unwrap();
+        assert!(!complete_wal(ticket.await, &mut region_ctxs));
+        check_wal_failure(region_ctxs, rx, version_control).await;
+    }
+
+    async fn check_wal_failure(
+        region_ctxs: HashMap<RegionId, RegionWriteCtx>,
+        rx: oneshot::Receiver<Result<AffectedRows>>,
+        version_control: crate::region::version::VersionControlRef,
+    ) {
+        // All contexts are consumed and waiters are notified with the error
+        // of the log store.
         assert!(region_ctxs.is_empty());
-        assert!(rx.await.unwrap().is_err());
+        let error = rx.await.unwrap().unwrap_err();
+        let crate::error::Error::WriteGroup { source, .. } = &error else {
+            panic!("unexpected error: {error:?}");
+        };
+        let crate::error::Error::WriteWal { source, .. } = source.as_ref() else {
+            panic!("unexpected error: {source:?}");
+        };
+        assert!(
+            matches!(
+                source.as_any().downcast_ref::<LogStoreError>(),
+                Some(LogStoreError::IllegalState { .. })
+            ),
+            "unexpected error: {source:?}"
+        );
         let current = version_control.current();
         assert_eq!(current.last_sequence, 1);
         assert_eq!(current.committed_sequence, 0);
