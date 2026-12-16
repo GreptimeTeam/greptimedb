@@ -106,6 +106,7 @@ use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
     METRIC_ENGINE_NAME, is_metric_engine_internal_column,
 };
+use store_api::mito_engine_options::SST_FORMAT_KEY;
 use table::table::adapter::DfTableProviderAdapter;
 
 use crate::parser::{
@@ -116,11 +117,11 @@ use crate::promql::error::{
     CatalogSnafu, ColumnNotFoundSnafu, DataFusionPlanningSnafu, ExpectRangeSelectorSnafu,
     FunctionInvalidArgumentSnafu, InvalidDestinationLabelNameSnafu, InvalidLabelNameSnafu,
     InvalidRegularExpressionSnafu, InvalidTimeRangeSnafu, MultiFieldsNotSupportedSnafu,
-    MultipleMetricMatchersSnafu, MultipleVectorSnafu, NoMetricMatcherSnafu,
-    RangeVectorInRangeQuerySnafu, Result, SubqueryTimestampOutOfRangeSnafu, TableNameNotFoundSnafu,
-    TimeIndexNotFoundSnafu, UnexpectedPlanExprSnafu, UnexpectedTokenSnafu, UnknownTableSnafu,
-    UnsupportedExprSnafu, UnsupportedMatcherOpSnafu, ValueNotFoundSnafu, ZeroRangeSelectorSnafu,
-    ZeroSubqueryStepSnafu,
+    MultipleMetricMatchersSnafu, MultipleVectorSnafu, NarthexTableUnsupportedSnafu,
+    NoMetricMatcherSnafu, RangeVectorInRangeQuerySnafu, Result, SubqueryTimestampOutOfRangeSnafu,
+    TableNameNotFoundSnafu, TimeIndexNotFoundSnafu, UnexpectedPlanExprSnafu, UnexpectedTokenSnafu,
+    UnknownTableSnafu, UnsupportedExprSnafu, UnsupportedMatcherOpSnafu, ValueNotFoundSnafu,
+    ZeroRangeSelectorSnafu, ZeroSubqueryStepSnafu,
 };
 use crate::promql::label_values::signed_millis_since_epoch;
 use crate::query_engine::QueryEngineState;
@@ -171,6 +172,8 @@ const MAX_SCATTER_POINTS: i64 = 400;
 
 /// Interval 1 hour in millisecond
 const INTERVAL_1H: i64 = 60 * 60 * 1000;
+
+const NARTHEX_SST_FORMAT: &str = "narthex";
 
 #[derive(Default, Debug, Clone)]
 struct PromPlannerContext {
@@ -3160,13 +3163,7 @@ impl PromPlanner {
     }
 
     fn table_from_source(&self, source: &Arc<dyn TableSource>) -> Result<table::TableRef> {
-        Ok(source
-            .downcast_ref::<DefaultTableSource>()
-            .context(UnknownTableSnafu)?
-            .table_provider
-            .downcast_ref::<DfTableProviderAdapter>()
-            .context(UnknownTableSnafu)?
-            .table())
+        table_ref_from_source(source).context(UnknownTableSnafu)
     }
 
     fn table_ref(&self) -> Result<TableReference> {
@@ -6925,6 +6922,149 @@ impl PromPlanner {
             .build()
             .context(DataFusionPlanningSnafu)
     }
+}
+
+/// Rejects a statement the legacy planner would read from a Narthex-backed table.
+pub(crate) async fn reject_narthex_selectors(
+    table_provider: &mut DfTableSourceProvider,
+    stmt: &EvalStmt,
+) -> Result<()> {
+    let mut selectors = SelectorTables::default();
+    let _ = promql_parser::util::walk_expr(&mut selectors, &stmt.expr);
+    for (table_ref, schema_name) in selectors.tables {
+        let Ok(source) = table_provider.resolve_table(table_ref).await else {
+            continue;
+        };
+        let Some(table) = table_ref_from_source(&source) else {
+            continue;
+        };
+        if backing_is_narthex(table_provider, &table, schema_name.as_deref()).await {
+            return NarthexTableUnsupportedSnafu {
+                table: table.table_info().name.clone(),
+            }
+            .fail();
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct SelectorTables {
+    tables: Vec<(TableReference, Option<String>)>,
+    info_label_selectors: Vec<usize>,
+}
+
+impl promql_parser::util::ExprVisitor for SelectorTables {
+    type Error = std::convert::Infallible;
+
+    fn pre_visit(&mut self, expr: &PromExpr) -> std::result::Result<bool, Self::Error> {
+        match expr {
+            PromExpr::Call(call) if call.func.name == "info" => {
+                if let Some(PromExpr::VectorSelector(labels)) =
+                    call.args.args.get(1).map(|labels| labels.as_ref())
+                {
+                    self.info_label_selectors
+                        .push(std::ptr::from_ref(labels) as usize);
+                }
+            }
+            PromExpr::VectorSelector(selector)
+                if !self
+                    .info_label_selectors
+                    .contains(&(std::ptr::from_ref(selector) as usize)) =>
+            {
+                if let Some(table) = selector_table_reference(selector) {
+                    self.tables.push(table);
+                }
+            }
+            PromExpr::MatrixSelector(selector) => {
+                if let Some(table) = selector_table_reference(&selector.vs) {
+                    self.tables.push(table);
+                }
+            }
+            _ => {}
+        }
+        Ok(true)
+    }
+}
+
+fn selector_table_reference(selector: &VectorSelector) -> Option<(TableReference, Option<String>)> {
+    let metric_name = match &selector.name {
+        Some(name) => {
+            if !selector.matchers.find_matchers(METRIC_NAME).is_empty() {
+                return None;
+            }
+            name.clone()
+        }
+        None => {
+            let mut names = selector.matchers.find_matchers(METRIC_NAME);
+            if names.len() != 1 || names[0].op != MatchOp::Equal {
+                return None;
+            }
+            names.pop()?.value
+        }
+    };
+    if metric_name.is_empty() {
+        return None;
+    }
+    let mut schema_name = None;
+    for matcher in &selector.matchers.matchers {
+        if matcher.name == SCHEMA_COLUMN_MATCHER || matcher.name == DB_COLUMN_MATCHER {
+            if matcher.op != MatchOp::Equal {
+                return None;
+            }
+            schema_name = Some(matcher.value.clone());
+        }
+    }
+    let table_ref = match &schema_name {
+        Some(schema) => TableReference::partial(schema.as_str(), metric_name.as_str()),
+        None => TableReference::bare(metric_name.as_str()),
+    };
+    Some((table_ref, schema_name))
+}
+
+async fn backing_is_narthex(
+    table_provider: &mut DfTableSourceProvider,
+    table: &table::TableRef,
+    schema_name: Option<&str>,
+) -> bool {
+    let info = table.table_info();
+    if info.meta.engine == METRIC_ENGINE_NAME
+        && let Some(physical_table_name) = info
+            .meta
+            .options
+            .extra_options
+            .get(LOGICAL_TABLE_METADATA_KEY)
+    {
+        let physical_table_ref = match schema_name {
+            Some(schema) => TableReference::partial(schema, physical_table_name.as_str()),
+            None => TableReference::bare(physical_table_name.as_str()),
+        };
+        return match table_provider.resolve_table(physical_table_ref).await {
+            Ok(source) => {
+                table_ref_from_source(&source).is_some_and(|physical| is_narthex_table(&physical))
+            }
+            Err(_) => is_narthex_table(table),
+        };
+    }
+    is_narthex_table(table)
+}
+
+fn is_narthex_table(table: &table::TableRef) -> bool {
+    table
+        .table_info()
+        .meta
+        .options
+        .extra_options
+        .get(SST_FORMAT_KEY)
+        .is_some_and(|format| format.eq_ignore_ascii_case(NARTHEX_SST_FORMAT))
+}
+
+fn table_ref_from_source(source: &Arc<dyn TableSource>) -> Option<table::TableRef> {
+    let source = source.downcast_ref::<DefaultTableSource>()?;
+    let adapter = source
+        .table_provider
+        .downcast_ref::<DfTableProviderAdapter>()?;
+    Some(adapter.table())
 }
 
 #[derive(Default, Debug)]

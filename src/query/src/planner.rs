@@ -61,7 +61,7 @@ use crate::optimizer::count_wildcard::CountWildcardToTimeIndexRule;
 use crate::optimizer::expr_depth;
 use crate::options::{NativePromqlExtension, ScheduledTimeExtension};
 use crate::parser::{DEFAULT_LOOKBACK_STRING, PromQuery, QueryLanguageParser, QueryStatement};
-use crate::promql::planner::PromPlanner;
+use crate::promql::planner::{PromPlanner, reject_narthex_selectors};
 use crate::query_engine::{DefaultPlanDecoder, QueryEngineState};
 use crate::range_select::plan_rewrite::RangePlanRewriter;
 use crate::{DfContextProviderAdapter, QueryEngineContext};
@@ -722,7 +722,7 @@ impl DfLogicalPlanner {
             scheduled_state.clone(),
             &query_ctx,
         )?);
-        let table_provider = DfTableSourceProvider::new(
+        let mut table_provider = DfTableSourceProvider::new(
             self.engine_state.catalog_manager().clone(),
             self.engine_state.disallow_cross_catalog_query(),
             query_ctx.clone(),
@@ -732,6 +732,12 @@ impl DfLogicalPlanner {
                 .sql_parser
                 .enable_ident_normalization,
         );
+        if !native_promql {
+            reject_narthex_selectors(&mut table_provider, stmt)
+                .await
+                .map_err(BoxedError::new)
+                .context(QueryPlanSnafu)?;
+        }
         let native_requested = native_route_allowed && native_promql;
         let plan = PromPlanner::stmt_to_plan_with_annotations(
             table_provider,
