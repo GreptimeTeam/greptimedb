@@ -21645,11 +21645,12 @@ async fn distributed_native_promql_narthex_aggregate_ratio_finals_before_divisio
 
 /// Two datanodes serve a tag-partitioned logical metric whose series are whole in one region:
 /// direct `rate`, `increase`, `irate`, `delta`, `avg_over_time`, `max_over_time`,
-/// `first_over_time`, `last_over_time`, `quantile_over_time` and an `@`-anchored `last_over_time`
-/// ship evaluated frames from the region that evaluated them, while `sum(rate)` keeps partial
-/// aggregate state in the regions and the final fold on the frontend. Every direct window reads the
-/// left-open window `(t - 5m, t]` and must answer each series at each grid timestamp once, with the
-/// function's own value, naming the series only where the function keeps the name.
+/// `first_over_time`, `last_over_time`, `quantile_over_time`, `clamp_min(rate)` and an `@`-anchored
+/// `last_over_time` ship evaluated frames from the region that evaluated them, while `sum(rate)`
+/// keeps partial aggregate state in the regions and the final fold on the frontend. Every direct
+/// window reads the left-open window `(t - 5m, t]` and must answer each series at each grid
+/// timestamp once, with the function's own value, naming the series only where the function keeps
+/// the name.
 #[tokio::test(flavor = "multi_thread")]
 async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table() {
     common_telemetry::init_default_ut_logging();
@@ -21685,6 +21686,7 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
     // `val` grows by `k` every 30s, so at each `t` in `[300s, 600s]` the left-open window
     // `(t - 5m, t]` holds the ten samples from `t - 270s` through `t` (`n = t/30`) of a series of
     // slope `k` = 1..=4, and the window `@ 300 offset 30s` holds the ten from `0` through `270s`.
+    // Clamping at 0.08 raises the first two slopes and leaves the last two positive slopes alone.
     for (times, flush) in [
         (0..=300u32, true),
         (330..=570u32, true),
@@ -21729,70 +21731,93 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
     ];
 
     // The query, the function the regions evaluate, the value a series of slope `k` answers at
-    // `n = t/30`, and whether the answer keeps the metric name. The folded `sum(rate)` answers one
-    // value for the whole vector, so it reads no series.
+    // `n = t/30`, whether the answer keeps the metric name, and the operation the regions run over
+    // the evaluated frames. The folded `sum(rate)` answers one value for the whole vector, so it
+    // reads no series.
     type ProbeAnswer = Option<fn(f64, f64) -> f64>;
-    let probes: [(&str, &str, ProbeAnswer, bool); 11] = [
-        ("rate(rate_probe[5m])", "Rate", Some(|k, _| k / 30.0), false),
-        ("sum(rate(rate_probe[5m]))", "Rate", None, false),
+    let probes: [(&str, &str, ProbeAnswer, bool, Option<&str>); 12] = [
+        (
+            "rate(rate_probe[5m])",
+            "Rate",
+            Some(|k, _| k / 30.0),
+            false,
+            None,
+        ),
+        ("sum(rate(rate_probe[5m]))", "Rate", None, false, None),
+        (
+            "clamp_min(rate(rate_probe[5m]), 0.08)",
+            "Rate",
+            Some(|k, _| (k / 30.0).max(0.08)),
+            false,
+            Some("ClampMin"),
+        ),
         (
             "increase(rate_probe[5m])",
             "Increase",
             Some(|k, _| k * 10.0),
             false,
+            None,
         ),
         (
             "irate(rate_probe[5m])",
             "Irate",
             Some(|k, _| k / 30.0),
             false,
+            None,
         ),
         (
             "delta(rate_probe[5m])",
             "Delta",
             Some(|k, _| k * 10.0),
             false,
+            None,
         ),
         (
             "avg_over_time(rate_probe[5m])",
             "AvgOverTime",
             Some(|k, n| k * (n - 4.5) + 1.0),
             false,
+            None,
         ),
         (
             "max_over_time(rate_probe[5m])",
             "MaxOverTime",
             Some(|k, n| k * n + 1.0),
             false,
+            None,
         ),
         (
             "first_over_time(rate_probe[5m])",
             "FirstOverTime",
             Some(|k, n| k * (n - 9.0) + 1.0),
             true,
+            None,
         ),
         (
             "last_over_time(rate_probe[5m])",
             "LastOverTime",
             Some(|k, n| k * n + 1.0),
             true,
+            None,
         ),
         (
             "quantile_over_time(0.5, rate_probe[5m])",
             "QuantileOverTime(0.5)",
             Some(|k, n| k * (n - 4.5) + 1.0),
             false,
+            None,
         ),
         (
             "last_over_time(rate_probe[5m] @ 300 offset 30s)",
             "LastOverTime",
             Some(|k, _| k * 9.0 + 1.0),
             true,
+            None,
         ),
     ];
 
     let mut direct = Vec::new();
-    for (expression, function, answers, keeps_name) in probes {
+    for (expression, function, answers, keeps_name, remote_op) in probes {
         let folded = answers.is_none();
         let before = cluster
             .datanode_rpc_stats
@@ -21964,6 +21989,17 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
                 display.contains("Input: evaluated samples"),
                 "{expression}: the frontend reads the shipped evaluated frames: {display}"
             );
+            if let Some(op) = remote_op {
+                let expression_op = expression.split('(').next().unwrap_or(expression);
+                assert!(
+                    remote.contains(op),
+                    "{expression}: the regions evaluate {expression_op}: {remote}"
+                );
+                assert!(
+                    !display.contains(expression_op) && !display.contains(op),
+                    "{expression}: the frontend does not evaluate {expression_op}: {display}"
+                );
+            }
         }
         assert_eq!(
             cluster.network_do_get_active(),
