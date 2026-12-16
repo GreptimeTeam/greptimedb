@@ -84,7 +84,7 @@ pub(crate) fn quantile_with_info(
 ) -> (f64, Option<NativeHistogramQuantileInfo>) {
     let view = LegacyView::new(histogram);
     match native::quantile(q, &view.view(), &mut Vec::new()) {
-        Ok(value) => (value, quantile_nan_info(&view.view(), q)),
+        Ok(value) => (value, quantile_nan_info(&view.view(), q, value)),
         // A layout the kernel refuses (e.g. custom buckets with a zero count) is NaN with no
         // note, as the legacy estimator answered.
         Err(_) => (f64::NAN, None),
@@ -424,6 +424,16 @@ mod tests {
             Some(NativeHistogramQuantileInfo::NaNSkew),
             "a rank inside the bucket total is still an estimate"
         );
+    }
+
+    #[test]
+    fn custom_bound_answers_before_the_rank_check_without_a_nan_note() {
+        let mut custom = empty(CUSTOM_BUCKETS_SCHEMA, 0.0, 10.0, f64::NAN, 0.0);
+        custom.custom_values = vec![1.0];
+        custom.positive_spans = vec![span(0, 2)];
+        custom.positive_buckets = vec![1.0, 8.0];
+
+        assert_eq!(quantile_with_info(&custom, 0.95), (1.0, None));
     }
 
     #[test]

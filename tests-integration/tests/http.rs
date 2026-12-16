@@ -8685,21 +8685,70 @@ pub async fn test_prometheus_remote_write_v2_native_histogram(store_type: Storag
     let body = written.text().await;
     assert_eq!(status, StatusCode::NO_CONTENT, "write rejected: {body}");
 
+    // The same NaN observation on a custom-bound histogram: custom bound [1] gives buckets of
+    // 1 and 8 observations, so the rank 9.5 belongs to the +Inf bucket, whose lower bound answers 1
+    // before the kernel checks the rank.
+    let custom_request = remote_write_v2::request_with_labels_and_histograms(
+        vec![
+            (
+                prom_store::METRIC_NAME_LABEL,
+                "remote_write_v2_custom_nan_quantile",
+            ),
+            ("job", "api"),
+        ],
+        vec![Histogram {
+            count: Some(Count::CountInt(10)),
+            sum: f64::NAN,
+            schema: common_query::native_histogram::CUSTOM_BUCKETS_SCHEMA,
+            custom_values: vec![1.0],
+            positive_spans: vec![BucketSpan {
+                offset: 0,
+                length: 2,
+            }],
+            // Increments: the two buckets hold 1 and then 8 observations.
+            positive_deltas: vec![1, 7],
+            reset_hint: 2,
+            timestamp: 3_000,
+            ..Default::default()
+        }],
+    );
+    let custom_payload = prom_store::snappy_compress(&custom_request.encode_to_vec()).unwrap();
+    let custom_written = client
+        .post("/v1/prometheus/write")
+        .header("Content-Encoding", "snappy")
+        .header(
+            "Content-Type",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+        )
+        .body(custom_payload)
+        .send()
+        .await;
+    let status = custom_written.status();
+    let body = custom_written.text().await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "write rejected: {body}");
+
     for (query, expected, info) in [
         (
             "histogram_quantile(0.5, remote_write_v2_nan_quantile)",
             "32.0",
-            "input to histogram_quantile has NaN observations, result is skewed higher",
+            Some("input to histogram_quantile has NaN observations, result is skewed higher"),
         ),
         (
             "histogram_quantile(0.95, remote_write_v2_nan_quantile)",
             "NaN",
-            "input to histogram_quantile has NaN observations, result is NaN",
+            Some("input to histogram_quantile has NaN observations, result is NaN"),
         ),
         (
             "histogram_fraction(0, 2, remote_write_v2_nan_quantile)",
             "0.9",
-            "input to histogram_fraction has NaN observations, which are excluded from all fractions",
+            Some(
+                "input to histogram_fraction has NaN observations, which are excluded from all fractions",
+            ),
+        ),
+        (
+            "histogram_quantile(0.95, remote_write_v2_custom_nan_quantile)",
+            "1.0",
+            None,
         ),
     ] {
         let mut answers = Vec::new();
@@ -8720,11 +8769,17 @@ pub async fn test_prometheus_remote_write_v2_native_histogram(store_type: Storag
                 body["data"]["result"][0]["value"][1], expected,
                 "{query}: native={native}: {body}"
             );
-            assert_eq!(
-                body["infos"],
-                json!([info]),
-                "{query}: native={native}: {body}"
-            );
+            match info {
+                Some(info) => assert_eq!(
+                    body["infos"],
+                    json!([info]),
+                    "{query}: native={native}: {body}"
+                ),
+                None => assert!(
+                    body.get("infos").is_none(),
+                    "{query}: native={native}: finite custom-bound result has no NaN note: {body}"
+                ),
+            }
             assert_eq!(
                 executes_fused_series(&route.take_plan()),
                 native,

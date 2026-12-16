@@ -259,14 +259,7 @@ pub(crate) fn evaluate_histograms_with_annotations(
                         if let Some(collector) = collector {
                             let info = match function {
                                 HistogramFunction::Quantile(q) => {
-                                    // A custom histogram's ±Inf bucket answers its bound before
-                                    // the kernel checks the rank, so NaNResult can come with a
-                                    // finite estimate.
-                                    quantile_nan_info(&h, q)
-                                        .filter(|info| {
-                                            !matches!(info, NativeHistogramQuantileInfo::NaNResult)
-                                                || estimate.is_nan()
-                                        })
+                                    quantile_nan_info(&h, q, estimate)
                                         .map(quantile_nan_info_message)
                                 }
                                 HistogramFunction::Fraction { lower, upper } => {
@@ -299,22 +292,27 @@ pub(crate) fn evaluate_histograms_with_annotations(
 }
 
 /// The NaN-observation note the kernel does not report. A NaN observation leaves the sum NaN and
-/// the bucket total below the count: the estimate is NaN when the requested rank falls past the
-/// bucket total, and skewed otherwise.
+/// the bucket total below the count: the estimate is skewed when the requested rank falls within
+/// the bucket total, and `NaNResult` only when the rank falls past it and `estimate` is NaN. A
+/// custom histogram's ±Inf bucket answers its bound before the kernel checks the rank, so a finite
+/// estimate can come with such a rank.
 pub(crate) fn quantile_nan_info(
     h: &HistogramView<'_>,
     q: f64,
+    estimate: f64,
 ) -> Option<NativeHistogramQuantileInfo> {
     if h.count == 0.0 || !(0.0..=1.0).contains(&q) || !h.sum.is_nan() {
         return None;
     }
     let total = bucket_total(h);
     if total < h.count {
-        Some(if total < q * h.count {
-            NativeHistogramQuantileInfo::NaNResult
+        if total < q * h.count {
+            estimate
+                .is_nan()
+                .then_some(NativeHistogramQuantileInfo::NaNResult)
         } else {
-            NativeHistogramQuantileInfo::NaNSkew
-        })
+            Some(NativeHistogramQuantileInfo::NaNSkew)
+        }
     } else {
         None
     }
