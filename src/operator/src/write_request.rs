@@ -376,17 +376,17 @@ mod tests {
 
     #[test]
     fn test_write_row_count_skips_entries_without_rows() {
-        let mut insert = insert_request_with_rows(&[2, 3]);
+        let mut insert = insert_request_with_rows(&[2, 3, 4]);
         if let Some(Body::Inserts(inserts)) = &mut insert.body {
             inserts.requests[1].rows = None;
         }
-        assert_eq!(write_row_count(&insert), 2);
+        assert_eq!(write_row_count(&insert), 6);
 
-        let mut delete = delete_request_with_rows(&[4, 1]);
+        let mut delete = delete_request_with_rows(&[4, 2, 1]);
         if let Some(Body::Deletes(deletes)) = &mut delete.body {
             deletes.requests[1].rows = None;
         }
-        assert_eq!(write_row_count(&delete), 4);
+        assert_eq!(write_row_count(&delete), 5);
     }
 
     #[test]

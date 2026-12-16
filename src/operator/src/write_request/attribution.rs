@@ -81,10 +81,11 @@ impl WriteAttribution {
 
     /// Records acknowledged rows for tracked ownership.
     ///
-    /// Untracked ownership is a no-op. For tracked ownership, returns an error
-    /// unless `affected_rows` matches [`Self::row_count`] (including duplicates,
-    /// as Mito's `RegionWriteCtx::push_bulk` does); on success, each span with
-    /// progress advances its [`WriteProgress`].
+    /// Successful writes must acknowledge every input row, including duplicates,
+    /// as Mito's `RegionWriteCtx::push_bulk` does. A partial count cannot
+    /// identify owners. Untracked ownership is a no-op. For tracked ownership,
+    /// returns an error unless `affected_rows` matches [`Self::row_count`]; on
+    /// success, each span with progress advances its [`WriteProgress`].
     pub(crate) fn record(&self, affected_rows: usize) -> Result<()> {
         if !self.is_tracked() {
             return Ok(());
@@ -108,6 +109,8 @@ impl WriteAttribution {
 
     /// Creates an attribution with one ownership span for `rows` rows, preserving
     /// the owner of the single ownership span in `self`, if any.
+    ///
+    /// Direct row writes have one owner even when a refreshed route splits them.
     ///
     /// Returns an error when `self` has more than one ownership span.
     pub(crate) fn for_rows(&self, rows: usize) -> Result<Self> {
