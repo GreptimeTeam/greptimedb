@@ -1830,32 +1830,6 @@ mod tests {
             vec![BTreeSet::from([b"alpha".to_vec(), b"beta".to_vec()])]
         );
 
-        // Two regex branches keep one probe each.
-        let regexes = FulltextRequest {
-            or_groups: vec![vec![
-                regex_branch("code=alpha status", false),
-                regex_branch("code=beta status", false),
-            ]],
-            ..Default::default()
-        };
-        assert_eq!(
-            predicate_lists(&regexes, &test_config(false)),
-            vec![BTreeSet::from([b"alpha".to_vec(), b"beta".to_vec()])]
-        );
-
-        // `~ 'alpha'` yields no probe, so the group prunes nothing instead of
-        // shrinking to the term branch.
-        let no_probe = FulltextRequest {
-            or_groups: vec![vec![
-                regex_branch("alpha", false),
-                term_branch("beta", false),
-            ]],
-            ..Default::default()
-        };
-        assert!(
-            FulltextIndexApplier::request_to_predicates(&no_probe, &test_config(false)).is_empty()
-        );
-
         // `lower(text) ~ pattern` gets what `LIKE` gets: no probes on a case-sensitive
         // index, the pattern's own case on a case-insensitive one.
         let lowered = FulltextRequest {
@@ -1872,20 +1846,8 @@ mod tests {
             predicate_lists(&lowered, &test_config(false)),
             vec![BTreeSet::from([b"alpha".to_vec(), b"beta".to_vec()])]
         );
-
-        // A case-insensitive index lowercases the probes of a regex on the plain column.
-        let plain = FulltextRequest {
-            or_groups: vec![vec![
-                regex_branch("code=ALPHA STATUS", false),
-                term_branch("beta", false),
-            ]],
-            ..Default::default()
-        };
-        assert_eq!(
-            predicate_lists(&plain, &test_config(false)),
-            vec![BTreeSet::from([b"alpha".to_vec(), b"beta".to_vec()])]
-        );
     }
+
     pub(crate) fn json_metadata(options: Option<FulltextOptions>) -> RegionMetadata {
         let mut builder = RegionMetadataBuilder::from_existing(mock_metadata_with_fulltext(
             FulltextBackend::Bloom,

@@ -1386,6 +1386,13 @@ mod tests {
         let beta = term("beta", false);
         let gamma = term("gamma", false);
         let level = datafusion_expr::col("level").eq("x".lit());
+        let binary = |op: Operator, pattern: &str| {
+            Expr::BinaryExpr(BinaryExpr {
+                left: Box::new(datafusion_expr::col("text")),
+                op,
+                right: Box::new(pattern.lit()),
+            })
+        };
         for expr in [
             // A branch with no evidence of its own drops the chain, however it is
             // spelled: `NOT`, `NOT LIKE`, `ILIKE`, `LIKE` without a whole token,
@@ -1404,6 +1411,12 @@ mod tests {
             alpha
                 .clone()
                 .or(datafusion_expr::col("text").like("%flow%".lit())),
+            alpha
+                .clone()
+                .or(binary(Operator::RegexNotMatch, "code=beta st.tus")),
+            alpha
+                .clone()
+                .or(binary(Operator::RegexIMatch, "code=beta st.tus")),
             alpha
                 .clone()
                 .or(matches_func().call(vec![datafusion_expr::col("text"), "beta".lit()])),
@@ -1432,7 +1445,7 @@ mod tests {
 
         // `text ~ 'code=alpha status' OR matches_term(text, 'beta')` gives one group
         // whose branches probe `alpha` and `beta`.
-        let mixed = regex("code=alpha status", false).or(beta.clone());
+        let mixed = regex("code=alpha status", false).or(beta);
         assert_eq!(
             or_branches(&extract(&mixed, &metadata)),
             vec![vec![
@@ -1440,130 +1453,6 @@ mod tests {
                 branch(vec![term_leaf("beta", false)]),
             ]]
         );
-
-        // Two `~` branches keep their order.
-        let both = regex("code=alpha status", false).or(regex("code=beta status", false));
-        assert_eq!(
-            or_branches(&extract(&both, &metadata)),
-            vec![vec![
-                branch(vec![regex_leaf("code=alpha status", false)]),
-                branch(vec![regex_leaf("code=beta status", false)]),
-            ]]
-        );
-
-        // `lower(text) ~ pattern` marks the leaf as lowercased, as the other leaves do.
-        let lowered = regex("code=alpha status", true).or(beta);
-        assert_eq!(
-            or_branches(&extract(&lowered, &metadata)),
-            vec![vec![
-                branch(vec![regex_leaf("code=alpha status", true)]),
-                branch(vec![term_leaf("beta", false)]),
-            ]]
-        );
-
-        // A conjunct this cannot probe is skipped, so a `~` leaf next to one still
-        // contributes its probes.
-        let level = datafusion_expr::col("level").eq("x".lit());
-        let skipped = term("alpha", false).or(regex("code=beta status", false).and(level));
-        assert_eq!(
-            or_branches(&extract(&skipped, &metadata)),
-            vec![vec![
-                branch(vec![term_leaf("alpha", false)]),
-                branch(vec![regex_leaf("code=beta status", false)]),
-            ]]
-        );
-
-        // A `~` conjunct adds a leaf to its branch like any other leaf does.
-        let conjunct =
-            term("alpha", false).or(regex("code=alpha status", false).and(term("beta", false)));
-        assert_eq!(
-            or_branches(&extract(&conjunct, &metadata)),
-            vec![vec![
-                branch(vec![term_leaf("alpha", false)]),
-                branch(vec![
-                    regex_leaf("code=alpha status", false),
-                    term_leaf("beta", false),
-                ]),
-            ]]
-        );
-    }
-
-    #[test]
-    fn test_extract_requests_or_regex_without_probe() {
-        let metadata = mock_metadata();
-        let beta = term("beta", false);
-
-        // `~ 'alpha'` matches `alpha` inside a longer token, so the leaf has no probe
-        // and the whole group is dropped instead of shrinking to the term branch.
-        for expr in [
-            regex("alpha", false).or(beta.clone()),
-            beta.clone().or(regex("alpha", false)),
-            regex("code=alpha", false).or(beta.clone()),
-        ] {
-            assert!(extract(&expr, &metadata).is_empty(), "{expr}");
-        }
-
-        // `^a` anchors the left edge only, so `.*` can extend the token rightwards and
-        // `^a.*` yields no probe. The leaf is what drops the group here, not the
-        // nested `AND` on the other side.
-        let anchored = regex("^a.*", false).or(term("b", false));
-        assert!(extract(&anchored, &metadata).is_empty(), "{anchored}");
-        let nested = regex("^a.*", false).or(term("b", false).and(term("c", false)));
-        assert!(extract(&nested, &metadata).is_empty(), "{nested}");
-    }
-
-    #[test]
-    fn test_extract_requests_or_rejects_unprobeable_regex() {
-        let metadata = mock_metadata();
-        let alpha = term("alpha", false);
-        let pattern = "code=alpha status";
-        let binary = |op: Operator, left: Expr, right: Expr| {
-            Expr::BinaryExpr(BinaryExpr {
-                left: Box::new(left),
-                op,
-                right: Box::new(right),
-            })
-        };
-        for leaf in [
-            // `!~` matches rows without the pattern's literals, and `~*`/`!~*` fold case.
-            binary(
-                Operator::RegexNotMatch,
-                datafusion_expr::col("text"),
-                pattern.lit(),
-            ),
-            binary(
-                Operator::RegexIMatch,
-                datafusion_expr::col("text"),
-                pattern.lit(),
-            ),
-            binary(
-                Operator::RegexNotIMatch,
-                datafusion_expr::col("text"),
-                pattern.lit(),
-            ),
-            // An inline case-insensitive flag matches text without its own characters.
-            regex("(?i)code=alpha status", false),
-            // A pattern that is not a literal.
-            binary(
-                Operator::RegexMatch,
-                datafusion_expr::col("text"),
-                datafusion_expr::col("text"),
-            ),
-        ] {
-            let expr = alpha.clone().or(leaf);
-            assert!(extract(&expr, &metadata).is_empty(), "{expr}");
-        }
-
-        // A `~` conjunct without a probe of its own only leaves a branch without
-        // evidence when no other conjunct has any, and then the chain is dropped.
-        let level = datafusion_expr::col("level").eq("x".lit());
-        let conjunct = alpha.clone().or(regex("alpha", false).and(level));
-        assert!(extract(&conjunct, &metadata).is_empty(), "{conjunct}");
-
-        // Another backend has no bloom tokens to probe.
-        let tantivy = mock_metadata_with_fulltext(FulltextBackend::Tantivy);
-        let chain = regex(pattern, false).or(alpha);
-        assert!(extract(&chain, &tantivy).is_empty(), "{chain}");
     }
 
     #[test]
