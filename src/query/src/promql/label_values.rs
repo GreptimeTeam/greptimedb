@@ -402,69 +402,89 @@ mod tests {
 
     #[test]
     fn series_labels_plan_projects_only_tags_without_time_bounds() {
-        let table = metric_table(&["host", "zone"], TimeUnit::Millisecond);
-        let plan = rewrite_series_labels_query(
-            table.clone(),
-            scan_plan(&table),
-            vec![],
-            vec!["host".to_string(), "zone".to_string()],
-            None,
-            None,
-        )
-        .unwrap();
+        let tag_table = metric_table(&["host", "zone"], TimeUnit::Millisecond);
+        let physical_table = physical_metric_table(&["host", "zone"], TimeUnit::Millisecond);
 
-        let names = plan
-            .schema()
-            .fields()
-            .iter()
-            .map(|field| field.name().as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(names, vec!["host", "zone"]);
-        assert!(matches!(&plan, LogicalPlan::Distinct(_)));
-        assert!(filter_below_distinct(&plan).is_none());
-        assert!(matches!(
-            projection_input(distinct_input(&plan)),
-            LogicalPlan::TableScan(_)
-        ));
-    }
-
-    #[test]
-    fn series_labels_plan_has_optional_one_sided_time_bounds() {
-        let table = metric_table(&["host"], TimeUnit::Millisecond);
-        let instant = UNIX_EPOCH + Duration::from_nanos(1_001_500_000);
-
-        for (start, end, expected) in [
-            (Some(instant), None, vec![(Operator::GtEq, 1002)]),
-            (None, Some(instant), vec![(Operator::LtEq, 1001)]),
+        for (table, tags, expected) in [
             (
-                Some(instant),
-                Some(instant),
-                vec![(Operator::GtEq, 1002), (Operator::LtEq, 1001)],
+                tag_table,
+                vec!["host".to_string(), "zone".to_string()],
+                vec!["host", "zone"],
+            ),
+            (
+                physical_table,
+                vec![
+                    DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string(),
+                    "host".to_string(),
+                    "zone".to_string(),
+                ],
+                vec![DATA_SCHEMA_TABLE_ID_COLUMN_NAME, "host", "zone"],
             ),
         ] {
             let plan = rewrite_series_labels_query(
                 table.clone(),
                 scan_plan(&table),
                 vec![],
-                vec!["host".to_string()],
-                start,
-                end,
+                tags,
+                None,
+                None,
             )
             .unwrap();
-            let predicate = filter_below_distinct(&plan).expect("time bound adds a filter");
-            assert_eq!(bound_literals(predicate, TimeUnit::Millisecond), expected);
+
+            let names = plan
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(names, expected);
+            assert!(matches!(&plan, LogicalPlan::Distinct(_)));
+            assert!(filter_below_distinct(&plan).is_none());
+            assert!(matches!(
+                projection_input(distinct_input(&plan)),
+                LogicalPlan::TableScan(_)
+            ));
         }
     }
 
     #[test]
-    fn series_labels_plan_rounds_pre_epoch_bounds_in_column_unit() {
-        let table = metric_table(&["host"], TimeUnit::Second);
-        let instant = UNIX_EPOCH - Duration::from_millis(1_500);
+    fn series_labels_plan_has_optional_one_sided_time_bounds() {
+        let instant = UNIX_EPOCH + Duration::from_nanos(1_001_500_000);
+        let pre_epoch = UNIX_EPOCH - Duration::from_millis(1_500);
 
-        for (start, end, expected) in [
-            (Some(instant), None, vec![(Operator::GtEq, -1)]),
-            (None, Some(instant), vec![(Operator::LtEq, -2)]),
+        for (unit, start, end, expected) in [
+            (
+                TimeUnit::Millisecond,
+                Some(instant),
+                None,
+                vec![(Operator::GtEq, 1002)],
+            ),
+            (
+                TimeUnit::Millisecond,
+                None,
+                Some(instant),
+                vec![(Operator::LtEq, 1001)],
+            ),
+            (
+                TimeUnit::Millisecond,
+                Some(instant),
+                Some(instant),
+                vec![(Operator::GtEq, 1002), (Operator::LtEq, 1001)],
+            ),
+            (
+                TimeUnit::Second,
+                Some(pre_epoch),
+                None,
+                vec![(Operator::GtEq, -1)],
+            ),
+            (
+                TimeUnit::Second,
+                None,
+                Some(pre_epoch),
+                vec![(Operator::LtEq, -2)],
+            ),
         ] {
+            let table = metric_table(&["host"], unit);
             let plan = rewrite_series_labels_query(
                 table.clone(),
                 scan_plan(&table),
@@ -475,7 +495,7 @@ mod tests {
             )
             .unwrap();
             let predicate = filter_below_distinct(&plan).expect("time bound adds a filter");
-            assert_eq!(bound_literals(predicate, TimeUnit::Second), expected);
+            assert_eq!(bound_literals(predicate, unit), expected);
         }
     }
 
@@ -533,41 +553,6 @@ mod tests {
             bound_literals(predicate, TimeUnit::Millisecond),
             vec![(Operator::GtEq, 0)]
         );
-    }
-
-    #[test]
-    fn physical_metadata_plan_projects_table_id_with_tags_through_distinct() {
-        let table = physical_metric_table(&["host", "zone"], TimeUnit::Millisecond);
-        let plan = rewrite_series_labels_query(
-            table.clone(),
-            scan_plan(&table),
-            vec![],
-            vec![
-                DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string(),
-                "host".to_string(),
-                "zone".to_string(),
-            ],
-            None,
-            None,
-        )
-        .unwrap();
-
-        let names = plan
-            .schema()
-            .fields()
-            .iter()
-            .map(|field| field.name().as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            names,
-            vec![DATA_SCHEMA_TABLE_ID_COLUMN_NAME, "host", "zone"]
-        );
-        assert!(matches!(&plan, LogicalPlan::Distinct(_)));
-        assert!(filter_below_distinct(&plan).is_none());
-        assert!(matches!(
-            projection_input(distinct_input(&plan)),
-            LogicalPlan::TableScan(_)
-        ));
     }
 
     #[test]
