@@ -24,6 +24,7 @@ use itertools::Itertools;
 use serde::Serialize;
 use snafu::ResultExt;
 use sqlparser::ast::{ColumnOptionDef, DataType, Expr, visit_expressions_mut};
+use sqlparser::dialect::Dialect;
 use sqlparser_derive::{Visit, VisitMut};
 
 use crate::ast::{ColumnDef, Ident, ObjectName};
@@ -31,6 +32,8 @@ use crate::error::{
     InvalidFlowQuerySnafu, InvalidSqlSnafu, Result, SetCompressionOptionSnafu,
     SetFulltextOptionSnafu, SetSkippingIndexOptionSnafu,
 };
+use crate::parser::ParserContext;
+use crate::parsers::utils;
 use crate::statements::query::Query as GtQuery;
 use crate::statements::statement::Statement;
 use crate::statements::tql::Tql;
@@ -211,31 +214,12 @@ impl Display for Json2Options {
             f.write_char(' ')?;
             write_data_type(f, &hint.data_type)?;
             if let Some(options) = &hint.skipping_index {
-                write!(
-                    f,
-                    " SKIPPING INDEX WITH (granularity = '{}', false_positive_rate = '{}', type = '{}')",
-                    options.granularity,
-                    options.false_positive_rate(),
-                    options.index_type
-                )?;
+                write_skipping_index(f, options)?;
             }
             if let Some(options) = &hint.fulltext_index
                 && options.enable
             {
-                write!(
-                    f,
-                    " FULLTEXT INDEX WITH (analyzer = '{}', case_sensitive = '{}', backend = '{}'",
-                    options.analyzer, options.case_sensitive, options.backend
-                )?;
-                if options.backend == datatypes::schema::FulltextBackend::Bloom {
-                    write!(
-                        f,
-                        ", granularity = '{}', false_positive_rate = '{}'",
-                        options.granularity,
-                        options.false_positive_rate()
-                    )?;
-                }
-                f.write_char(')')?;
+                write_fulltext_index(f, options)?;
             }
             if hint.inverted_index {
                 f.write_str(" INVERTED INDEX")?;
@@ -243,6 +227,41 @@ impl Display for Json2Options {
         }
         f.write_str("\n  )")
     }
+}
+
+/// Writes a SKIPPING INDEX clause for a column or JSON2 type hint.
+pub(crate) fn write_skipping_index(
+    f: &mut Formatter<'_>,
+    options: &SkippingIndexOptions,
+) -> std::fmt::Result {
+    write!(
+        f,
+        " SKIPPING INDEX WITH (granularity = '{}', false_positive_rate = '{}', type = '{}')",
+        options.granularity,
+        options.false_positive_rate(),
+        options.index_type
+    )
+}
+
+/// Writes a FULLTEXT INDEX clause, including granularity and error rate only for Bloom.
+pub(crate) fn write_fulltext_index(
+    f: &mut Formatter<'_>,
+    options: &FulltextOptions,
+) -> std::fmt::Result {
+    write!(
+        f,
+        " FULLTEXT INDEX WITH (analyzer = '{}', case_sensitive = '{}', backend = '{}'",
+        options.analyzer, options.case_sensitive, options.backend
+    )?;
+    if options.backend == datatypes::schema::FulltextBackend::Bloom {
+        write!(
+            f,
+            ", granularity = '{}', false_positive_rate = '{}'",
+            options.granularity,
+            options.false_positive_rate()
+        )?;
+    }
+    f.write_char(')')
 }
 
 impl Json2Options {
@@ -697,6 +716,19 @@ impl std::fmt::Display for SqlOrTql {
 }
 
 impl SqlOrTql {
+    /// Formats a stored flow query for SHOW CREATE FLOW and information_schema.flows.
+    /// TQL parsing evaluates `now()`, so keep the original text for TQL and TQL CTEs.
+    pub fn parse_for_display(dialect: &dyn Dialect, sql: &str) -> Result<Self> {
+        let stmt = ParserContext::new(dialect, sql)?.parse_statement()?;
+        match stmt {
+            Statement::Query(query) if !utils::has_tql_cte(&query) => {
+                let formatted = query.to_string();
+                Ok(Self::Sql(*query, formatted))
+            }
+            _ => Self::try_from_statement(stmt, sql),
+        }
+    }
+
     pub fn try_from_statement(
         value: Statement,
         original_query: &str,
@@ -1450,6 +1482,20 @@ WITH(
                 unreachable!();
             }
         }
+    }
+
+    #[test]
+    fn test_display_stored_flow_query() {
+        let tql = "TQL EVAL (now() - '1m'::interval, now(), '5s') metric";
+        for sql in [
+            tql.to_string(),
+            format!("WITH m AS ({tql}) SELECT * FROM m"),
+        ] {
+            let query = SqlOrTql::parse_for_display(&GreptimeDbDialect {}, &sql).unwrap();
+            assert_eq!(query.to_string(), sql);
+        }
+        let query = SqlOrTql::parse_for_display(&GreptimeDbDialect {}, "select 1").unwrap();
+        assert_eq!(query.to_string(), "SELECT 1");
     }
 
     #[test]
