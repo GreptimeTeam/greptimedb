@@ -1534,8 +1534,28 @@ mod test {
             .unwrap();
         assert!(prometheus_metadata_distinct_eligible(&projected));
         assert!(approve_prometheus_metadata_distinct_plan(&projected).is_some());
-        let reordered = physical_group_over(tag_scan(provider, vec![2, 0], allowed()));
+        let reordered = physical_group_over(tag_scan(provider.clone(), vec![2, 0], allowed()));
         assert!(prometheus_metadata_distinct_eligible(&reordered));
+        let native_in = physical_group_over(tag_scan(
+            provider.clone(),
+            vec![0, 2],
+            vec![
+                col("job").eq(lit("demo")),
+                table_id().in_list(vec![lit(10u32), lit(11u32), lit(12u32), lit(13u32)], false),
+            ],
+        ));
+        assert!(prometheus_metadata_distinct_eligible(&native_in));
+        let approved_in =
+            approve_prometheus_metadata_distinct_plan(&native_in).expect("eligible native IN");
+        assert_eq!(
+            scan_prometheus_metadata_distinct_approvals(&approved_in),
+            vec![true]
+        );
+        assert_eq!(
+            scan_prometheus_metadata_distinct_approvals(&native_in),
+            vec![false]
+        );
+        assert!(!provider.has_prometheus_metadata_distinct_approval());
     }
 
     #[test]
@@ -1570,9 +1590,17 @@ mod test {
         };
         for filters in [
             vec![col("job").eq(lit("demo"))],
-            vec![table_id().in_list(vec![lit(10u32), lit(11u32)], false)],
+            vec![table_id().in_list(vec![lit(10u32), lit(11u32)], true)],
+            vec![table_id().in_list(Vec::<Expr>::new(), false)],
+            vec![table_id().in_list(vec![lit(10u32), lit(ScalarValue::UInt32(None))], false)],
+            vec![table_id().in_list(vec![lit(10u32), lit(11i64)], false)],
+            vec![table_id().in_list(vec![lit(10u32), col("job")], false)],
             vec![
-                col("job").eq(lit("demo")),
+                table_id().in_list(vec![lit(10u32), lit(11u32)], false),
+                table_id().eq(lit(12u32)),
+            ],
+            vec![
+                table_id().in_list(vec![lit(10u32), lit(11u32)], false),
                 table_id().in_list(vec![lit(10u32), lit(11u32)], false),
             ],
             vec![table_id().eq(lit(10u32)), table_id().eq(lit(11u32))],
@@ -1580,6 +1608,16 @@ mod test {
             vec![table_id().not_eq(lit(10u32))],
             vec![table_id().gt(lit(10u32))],
             vec![table_id().eq(lit(10u32)).or(col("job").eq(lit("demo")))],
+            vec![
+                table_id()
+                    .in_list(vec![lit(10u32), lit(11u32)], false)
+                    .or(col("job").eq(lit("demo"))),
+            ],
+            vec![
+                table_id()
+                    .eq(lit(10u32))
+                    .or(table_id().in_list(vec![lit(11u32), lit(12u32)], false)),
+            ],
         ] {
             let plan = with_filters(filters.clone());
             assert!(!prometheus_metadata_distinct_eligible(&plan), "{filters:?}");
@@ -1612,11 +1650,11 @@ mod test {
 
         let in_filter = vec![
             col("job").eq(lit("demo")),
-            table_id().in_list(vec![lit(10u32), lit(11u32)], false),
+            table_id().in_list(vec![lit(10u32), lit(11u32), lit(12u32), lit(13u32)], false),
         ];
         let scan = tag_scan(provider.clone(), vec![0, 2], in_filter.clone());
         let residual = LogicalPlanBuilder::from(scan)
-            .filter(table_id().in_list(vec![lit(10u32), lit(11u32)], false))
+            .filter(table_id().in_list(vec![lit(10u32), lit(11u32), lit(12u32), lit(13u32)], false))
             .unwrap()
             .build()
             .unwrap();
