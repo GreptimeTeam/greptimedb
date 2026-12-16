@@ -13073,14 +13073,15 @@ fn holds_split_merge(plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>) -
     false
 }
 
-/// Two aggregates, one per metric logical table of one physical table, answered by one multi-input
-/// native node and by the existing plan alike.
+/// Two aggregates, one per metric logical table of one physical table, answered by two independent
+/// aggregate sides and by the existing plan alike.
 ///
 /// The two logical tables are two metrics over one physical table, so both rewrites prepare a scan
 /// of that same table and only the id each one restricts to tells them apart: one binding read for
-/// both inputs would report one metric's sum where the query asks for a ratio. The pair is not a
-/// split either - the node has more than one input, so it declares one partition and folds every
-/// input's partitions in that one execution - and the plans the engines ran say so.
+/// both inputs would report one metric's sum where the query asks for a ratio. Each aggregate is a
+/// side of its own: its region folds a `Partial` state over the scan bound to its metric, the
+/// frontend side folds that state into the `Final` sum, and the division matches the two evaluated
+/// answers rather than an aggregate half.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_metric_two_aggregate_pair_matches_legacy() {
     common_telemetry::init_default_ut_logging();
@@ -13123,7 +13124,7 @@ async fn native_promql_metric_two_aggregate_pair_matches_legacy() {
             value,
         )
     };
-    for (query, expected, expected_columns) in [
+    for (query, expected, expected_columns, final_aggregate) in [
         (
             "sum(native_pair_demo) / sum(native_pair_other)",
             vec![(0, std::collections::BTreeMap::new(), 0.375)],
@@ -13131,11 +13132,13 @@ async fn native_promql_metric_two_aggregate_pair_matches_legacy() {
             // a value of its own and reports no name, so the column is there and every value in it
             // is null.
             vec!["ts", "val", "__name__"],
+            "Aggregate: sum by [] final",
         ),
         (
             "sum by (host) (native_pair_demo) / sum by (host) (native_pair_other)",
             vec![grouped("a", 0.25), grouped("b", 0.5)],
             vec!["ts", "val", "host", "__name__"],
+            "Aggregate: sum by [host] final",
         ),
     ] {
         let sql = format!("TQL EVAL (0, 0, '1s') {query}");
@@ -13155,9 +13158,10 @@ async fn native_promql_metric_two_aggregate_pair_matches_legacy() {
         );
         assert_eq!(legacy_rows, expected, "legacy: {query}");
 
-        // The native plan: the whole-vector parent at the frontend, one per-series prefix segment
-        // per region. Each segment binds its own source's metric, which is what makes the division
-        // read two different metrics rather than one read twice.
+        // The native plan: each sum is an aggregate side of its own, its region exporting a
+        // `Partial` state over the scan bound to its metric and its frontend side folding that
+        // state into a `Final`. Each side binding its own source's metric is what makes the
+        // division read two different metrics rather than one read twice.
         observer.clear();
         let native_output = native_tql_output(&instance, &sql, true).await;
         // Check the actual output schema before the row reader sorts the columns.
@@ -13221,16 +13225,8 @@ async fn native_promql_metric_two_aggregate_pair_matches_legacy() {
             );
             Arc::clone(&root)
         };
-        assert_eq!(root.output_partitioning().partition_count(), 1, "{query}");
-        assert_eq!(
-            fused_parent.children().len(),
-            2,
-            "{query}: one input per segmented prefix: {}",
-            datafusion::physical_plan::displayable(root.as_ref()).indent(true)
-        );
         let root = fused_parent;
-        // Each region answers one prefix: a repartition over the segment that evaluates the
-        // selector, over the scan bound to that selector's metric.
+        // The scan each side's region runs binds that side's logical metric.
         fn scan_metric(plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>) -> Option<String> {
             if let Some(scan) = plan.downcast_ref::<SeriesScanExec>() {
                 return match scan.scan_binding() {
@@ -13256,10 +13252,19 @@ async fn native_promql_metric_two_aggregate_pair_matches_legacy() {
             "{query}: each logical table must be scanned as its own metric: {}",
             datafusion::physical_plan::displayable(root.as_ref()).indent(true)
         );
-        assert!(
-            !holds_split_merge(&observer.root_plan()),
-            "{query}: a multi-input aggregate is one execution, not a split"
-        );
+        let sides = divided_fused_sides(&root, query);
+        for (index, (side, scan)) in sides.iter().enumerate() {
+            let side_tree = fused_node_tree(side);
+            assert!(
+                side_tree.contains(final_aggregate) && side_tree.contains("Input: aggregate state"),
+                "{query}: side {index} folds its own sum in a frontend Final over its aggregate \
+                 state:\n{side_tree}"
+            );
+            assert!(
+                scan.contains("stage: Partial"),
+                "{query}: side {index} folds its Partial state in its region:\n{scan}"
+            );
+        }
 
         assert_eq!(native_rows, legacy_rows, "{query}: rows");
         assert_eq!(native_rows, expected, "{query}");
