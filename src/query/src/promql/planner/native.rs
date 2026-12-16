@@ -38,7 +38,7 @@ use datafusion::common::{Column, DFSchema, DFSchemaRef, TableReference};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::UserDefinedLogicalNode;
 use datafusion::logical_expr::{
-    EmptyRelation, Extension, LogicalPlan, LogicalPlanBuilder, TableScanBuilder, Union,
+    EmptyRelation, Extension, LogicalPlan, LogicalPlanBuilder, TableScanBuilder, TableSource, Union,
 };
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::Expr as DfExpr;
@@ -612,6 +612,7 @@ impl PromPlanner {
             return Ok(None);
         }
         let mut physical: Option<TableReference> = None;
+        let mut route_proven_source: Option<Arc<dyn TableSource>> = None;
         let mut inputs = Vec::with_capacity(sources.len());
         for source in sources {
             let LogicalPlan::Extension(extension) = source else {
@@ -639,12 +640,17 @@ impl PromPlanner {
             if RawTimeUnit::from(self.scan_time_unit(table_scan)?) != leaf.time_unit {
                 return Ok(None);
             }
-            if !self
-                .routes_keep_series_in_one_region(scan, query_engine_state)
-                .await?
+            let route_proven_here = route_proven_source
+                .as_ref()
+                .is_some_and(|proven| Arc::ptr_eq(proven, &table_scan.source));
+            if !route_proven_here
+                && !self
+                    .routes_keep_series_in_one_region(scan, query_engine_state)
+                    .await?
             {
                 return Ok(None);
             }
+            route_proven_source = Some(Arc::clone(&table_scan.source));
             inputs.push(DiscoveredSplitInput {
                 scan: scan.clone(),
                 metric: Arc::from(source.metric_name()),
@@ -2773,6 +2779,34 @@ fn check_split_value_schema(
     Ok(())
 }
 
+/// The `Final` half of a split aggregate: its output schema for `format` over `state_input`.
+fn plan_split_final(
+    promql: Arc<str>,
+    final_tree: NativeTree,
+    binding: FusedSeriesBinding,
+    state_input: LogicalPlan,
+    value_schema: DFSchemaRef,
+    format: FusedOutputFormat,
+) -> Result<FusedSeries> {
+    let output_schema = match format {
+        FusedOutputFormat::PlainRows => value_schema,
+        FusedOutputFormat::SeriesFrame => {
+            let frame =
+                FusedSeries::series_frame_schema(&final_tree).context(DataFusionPlanningSnafu)?;
+            Arc::new(DFSchema::try_from(frame.as_ref().clone()).context(DataFusionPlanningSnafu)?)
+        }
+    };
+    FusedSeries::try_new_with_format(
+        promql,
+        final_tree,
+        binding,
+        vec![state_input],
+        output_schema,
+        format,
+    )
+    .context(DataFusionPlanningSnafu)
+}
+
 /// Builds the two nodes a split native aggregate runs in.
 ///
 /// A state-exporting [`FusedSeries`] runs the per-series prefix and the `Partial` aggregate over
@@ -2804,25 +2838,16 @@ fn plan_split_aggregate(
         vec![rawinput],
     )
     .context(DataFusionPlanningSnafu)?;
-    let output_schema = match format {
-        FusedOutputFormat::PlainRows => value_schema,
-        FusedOutputFormat::SeriesFrame => {
-            let frame =
-                FusedSeries::series_frame_schema(&final_tree).context(DataFusionPlanningSnafu)?;
-            Arc::new(DFSchema::try_from(frame.as_ref().clone()).context(DataFusionPlanningSnafu)?)
-        }
-    };
-    FusedSeries::try_new_with_format(
+    plan_split_final(
         promql,
         final_tree,
         binding,
-        vec![LogicalPlan::Extension(Extension {
+        LogicalPlan::Extension(Extension {
             node: Arc::new(partial),
-        })],
-        output_schema,
+        }),
+        value_schema,
         format,
     )
-    .context(DataFusionPlanningSnafu)
 }
 
 /// One discovered source read by a metric-bound `Partial` aggregate.
@@ -2878,23 +2903,14 @@ fn plan_discovered_split(
                 .context(DataFusionPlanningSnafu)?,
         )
     };
-    let output_schema = match format {
-        FusedOutputFormat::PlainRows => value_schema,
-        FusedOutputFormat::SeriesFrame => {
-            let frame =
-                FusedSeries::series_frame_schema(&final_tree).context(DataFusionPlanningSnafu)?;
-            Arc::new(DFSchema::try_from(frame.as_ref().clone()).context(DataFusionPlanningSnafu)?)
-        }
-    };
-    FusedSeries::try_new_with_format(
+    plan_split_final(
         promql,
         final_tree,
         binding,
-        vec![state_input],
-        output_schema,
+        state_input,
+        value_schema,
         format,
     )
-    .context(DataFusionPlanningSnafu)
 }
 
 /// The time-range filter a selector's scan reads, from the millisecond bounds its compiled

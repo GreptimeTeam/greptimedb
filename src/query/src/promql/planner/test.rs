@@ -1230,15 +1230,9 @@ thread_local! {
 }
 
 async fn metric_discovery_provider(names: &[&str]) -> DfTableSourceProvider {
-    let specs = names
-        .iter()
-        .map(|name| ((DEFAULT_SCHEMA_NAME.to_string(), (*name).to_string()), 1, 1))
-        .collect::<Vec<_>>();
-    let tags = names
-        .iter()
-        .map(|_| vec!["tag_0".to_string()])
-        .collect::<Vec<_>>();
-    build_test_table_provider_with_tsid_tag_names(&specs, &tags, None).await
+    metric_discovery_provider_with_catalog(names, "tag_0")
+        .await
+        .0
 }
 
 /// The metric discovery fixture with its catalog and physical table exposed, so a test can give
@@ -20116,15 +20110,18 @@ async fn dist_query_engine_state_with_single_region(
 
 /// A fold over a discovered selector splits per discovered metric: each metric-bound `Partial`
 /// runs on the regions of its own bare scan, the frontend concatenates their state frames without
-/// deduplicating them, and one `Final` folds the groups. The state `Union` stays above the regions.
+/// deduplicating them, and one `Final` folds the groups. The state `Union` stays above the regions;
+/// a regex discovering one metric feeds the `Final` from its one `Partial` without a `Union`.
 #[tokio::test]
 async fn native_discovered_selector_aggregate_runs_a_partial_per_metric_on_the_regions() {
-    for (query, grouped) in [
-        (r#"sum({__name__=~"alpha_total|beta_total"})"#, false),
+    for (query, grouped, single_metric) in [
+        (r#"sum({__name__=~"alpha_total|beta_total"})"#, false, false),
         (
             r#"sum by (job) ({__name__=~"alpha_total|beta_total"})"#,
             true,
+            false,
         ),
+        (r#"sum({__name__=~"alpha_total"})"#, false, true),
     ] {
         let (provider, catalog_manager, physical_table) =
             metric_discovery_provider_with_catalog(&["alpha_total", "beta_total"], "job").await;
@@ -20157,18 +20154,20 @@ async fn native_discovered_selector_aggregate_runs_a_partial_per_metric_on_the_r
         );
         let final_node = find_final_split(&plan)
             .unwrap_or_else(|| panic!("`{query}` must split into Partial and Final: {display}"));
-        let [LogicalPlan::Union(union)] = final_node.children() else {
-            panic!("`{query}`: the states are concatenated above the regions: {display}");
-        };
-        assert_eq!(
-            2,
-            union.inputs.len(),
-            "`{query}`: one state per discovered metric: {display}"
-        );
-        let mut metrics = Vec::new();
-        let mut labels = Vec::new();
-        for child in &union.inputs {
-            let LogicalPlan::Extension(extension) = child.as_ref() else {
+        let partial_nodes: Vec<&FusedSeries> = if single_metric {
+            let [child] = final_node.children() else {
+                panic!("`{query}`: a single discovered metric keeps no state union: {display}");
+            };
+            assert!(
+                !matches!(child, LogicalPlan::Union(_)),
+                "`{query}`: a single discovered metric keeps no state union: {display}"
+            );
+            assert_eq!(
+                2,
+                fused_stages(&plan).len(),
+                "`{query}`: one Partial and one Final: {display}"
+            );
+            let LogicalPlan::Extension(extension) = child else {
                 panic!("`{query}`: a state producer is a fused node: {display}");
             };
             let partial = extension
@@ -20178,6 +20177,36 @@ async fn native_discovered_selector_aggregate_runs_a_partial_per_metric_on_the_r
                 .unwrap_or_else(|| {
                     panic!("`{query}`: the state producer is not a fused node: {display}")
                 });
+            vec![partial]
+        } else {
+            let [LogicalPlan::Union(union)] = final_node.children() else {
+                panic!("`{query}`: the states are concatenated above the regions: {display}");
+            };
+            assert_eq!(
+                2,
+                union.inputs.len(),
+                "`{query}`: one state per discovered metric: {display}"
+            );
+            union
+                .inputs
+                .iter()
+                .map(|child| {
+                    let LogicalPlan::Extension(extension) = child.as_ref() else {
+                        panic!("`{query}`: a state producer is a fused node: {display}");
+                    };
+                    extension
+                        .node
+                        .as_any()
+                        .downcast_ref::<FusedSeries>()
+                        .unwrap_or_else(|| {
+                            panic!("`{query}`: the state producer is not a fused node: {display}")
+                        })
+                })
+                .collect()
+        };
+        let mut metrics = Vec::new();
+        let mut labels = Vec::new();
+        for partial in partial_nodes {
             assert!(
                 matches!(&partial.tree().root().expr, NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial),
                 "`{query}`: the producer exports Partial state: {display}"
@@ -20196,10 +20225,14 @@ async fn native_discovered_selector_aggregate_runs_a_partial_per_metric_on_the_r
             labels = partial.binding().tags.clone();
         }
         assert_eq!(
-            vec![
-                Some("alpha_total".to_string()),
-                Some("beta_total".to_string())
-            ],
+            if single_metric {
+                vec![Some("alpha_total".to_string())]
+            } else {
+                vec![
+                    Some("alpha_total".to_string()),
+                    Some("beta_total".to_string()),
+                ]
+            },
             metrics,
             "`{query}`: each producer names the metric it reads: {display}"
         );
@@ -20226,11 +20259,29 @@ async fn native_discovered_selector_aggregate_runs_a_partial_per_metric_on_the_r
         let final_analyzed = find_final_split(&analyzed).unwrap_or_else(|| {
             panic!("`{query}`: the final split survives the analyzer: {analyzed_display}")
         });
-        let [LogicalPlan::Union(state_union)] = final_analyzed.children() else {
-            panic!("`{query}`: the state union stays on the frontend: {analyzed_display}");
+        let region_children: Vec<&LogicalPlan> = if single_metric {
+            let [child] = final_analyzed.children() else {
+                panic!(
+                    "`{query}`: a single discovered metric keeps no state union: {analyzed_display}"
+                );
+            };
+            assert!(
+                !matches!(child, LogicalPlan::Union(_)),
+                "`{query}`: a single discovered metric keeps no state union: {analyzed_display}"
+            );
+            vec![child]
+        } else {
+            let [LogicalPlan::Union(state_union)] = final_analyzed.children() else {
+                panic!("`{query}`: the state union stays on the frontend: {analyzed_display}");
+            };
+            state_union
+                .inputs
+                .iter()
+                .map(|child| child.as_ref())
+                .collect()
         };
-        for child in &state_union.inputs {
-            let LogicalPlan::Extension(extension) = child.as_ref() else {
+        for child in region_children {
+            let LogicalPlan::Extension(extension) = child else {
                 panic!("`{query}`: a region producer is a merge scan: {analyzed_display}");
             };
             let merge_scan = extension
