@@ -339,7 +339,7 @@ impl Display for AlterTableOperation {
                     column_name,
                     options,
                 } => {
-                    write!(f, "MODIFY COLUMN {column_name} SET")?;
+                    write!(f, "MODIFY COLUMN {column_name} SET ")?;
                     create::write_fulltext_index(f, options)
                 }
                 SetIndexOperation::Hll {
@@ -370,7 +370,7 @@ impl Display for AlterTableOperation {
                     column_name,
                     options,
                 } => {
-                    write!(f, "MODIFY COLUMN {column_name} SET")?;
+                    write!(f, "MODIFY COLUMN {column_name} SET ")?;
                     create::write_skipping_index(f, options)
                 }
             },

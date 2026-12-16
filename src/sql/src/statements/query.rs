@@ -92,6 +92,8 @@ mod test {
     fn test_statement_display_with_tql_ctes() {
         for sql in [
             "WITH m AS (TQL EVAL (0, 100, '5s') up) SELECT * FROM m",
+            "WITH m AS (TQL EVAL ('2024-01-01T00:00:00Z', '2024-01-01T00:01:00Z', '5s') up) SELECT * FROM m",
+            "WITH m AS (TQL EVAL (0.5, '2024-01-01T00:01:00Z', '5s') up) SELECT * FROM m",
             "WITH m AS (TQL EVAL (0, 100, '5s', '5m') up) SELECT * FROM m",
             "WITH m AS (TQL EVAL (0, 100, '5s') up), q AS (SELECT * FROM m) SELECT * FROM q",
         ] {

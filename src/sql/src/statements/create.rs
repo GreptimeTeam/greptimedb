@@ -214,11 +214,13 @@ impl Display for Json2Options {
             f.write_char(' ')?;
             write_data_type(f, &hint.data_type)?;
             if let Some(options) = &hint.skipping_index {
+                f.write_char(' ')?;
                 write_skipping_index(f, options)?;
             }
             if let Some(options) = &hint.fulltext_index
                 && options.enable
             {
+                f.write_char(' ')?;
                 write_fulltext_index(f, options)?;
             }
             if hint.inverted_index {
@@ -236,21 +238,22 @@ pub(crate) fn write_skipping_index(
 ) -> std::fmt::Result {
     write!(
         f,
-        " SKIPPING INDEX WITH (granularity = '{}', false_positive_rate = '{}', type = '{}')",
+        "SKIPPING INDEX WITH (granularity = '{}', false_positive_rate = '{}', type = '{}')",
         options.granularity,
         options.false_positive_rate(),
         options.index_type
     )
 }
 
-/// Writes a FULLTEXT INDEX clause, including granularity and error rate only for Bloom.
+/// Writes a FULLTEXT INDEX clause, including granularity and false positive rate
+/// only for [`datatypes::schema::FulltextBackend::Bloom`].
 pub(crate) fn write_fulltext_index(
     f: &mut Formatter<'_>,
     options: &FulltextOptions,
 ) -> std::fmt::Result {
     write!(
         f,
-        " FULLTEXT INDEX WITH (analyzer = '{}', case_sensitive = '{}', backend = '{}'",
+        "FULLTEXT INDEX WITH (analyzer = '{}', case_sensitive = '{}', backend = '{}'",
         options.analyzer, options.case_sensitive, options.backend
     )?;
     if options.backend == datatypes::schema::FulltextBackend::Bloom {
