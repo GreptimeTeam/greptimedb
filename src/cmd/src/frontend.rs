@@ -19,7 +19,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use cache::{build_fundamental_cache_registry, with_default_composite_cache_registry};
 use catalog::information_extension::DistributedInformationExtension;
 use catalog::information_schema::InformationExtensionRef;
@@ -60,7 +59,7 @@ use tracing_appender::non_blocking::WorkerGuard;
 use crate::config::load_server_options;
 use crate::error::{self, OtherSnafu, Result};
 use crate::options::{GlobalOptions, GreptimeOptions};
-use crate::{App, create_resource_limit_metrics, log_versions, maybe_activate_heap_profile};
+use crate::{create_resource_limit_metrics, log_versions, maybe_activate_heap_profile};
 
 type FrontendOptions = GreptimeOptions<frontend::frontend::FrontendOptions>;
 type HeartbeatExtensionSetupFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
@@ -87,8 +86,7 @@ impl Instance {
     }
 }
 
-#[async_trait]
-impl App for Instance {
+impl crate::BuiltinApp for Instance {
     fn name(&self) -> &str {
         APP_NAME
     }
@@ -660,7 +658,7 @@ mod tests {
     #[derive(Debug)]
     struct TestExtension(&'static str);
 
-    #[async_trait]
+    #[async_trait::async_trait]
     impl frontend::heartbeat::FrontendHeartbeatExtension for TestExtension {
         fn name(&self) -> &'static str {
             self.0
