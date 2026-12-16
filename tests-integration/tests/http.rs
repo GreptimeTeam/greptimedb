@@ -8423,8 +8423,8 @@ pub async fn test_remote_write_v2_histogram_multi_input_aggregate_native_route(
 
 pub async fn test_prometheus_remote_write_v2_native_histogram(store_type: StorageType) {
     common_telemetry::init_default_ut_logging();
-    // The histogram answers at the end of this test are legacy ones, so the route observer is what
-    // proves the route they ran on: the engine-wide option stays off and no request carries a hint.
+    // The engine-wide option stays off, so unhinted requests take the legacy route and only the
+    // NaN loop hints the native one; the route observer proves which route each request ran on.
     let route = Arc::new(PromRouteObserver::default());
     let plugins = Plugins::default();
     plugins.insert::<PromQueryInterceptorRef<servers::error::Error>>(route.clone());
@@ -8685,29 +8685,63 @@ pub async fn test_prometheus_remote_write_v2_native_histogram(store_type: Storag
     let body = written.text().await;
     assert_eq!(status, StatusCode::NO_CONTENT, "write rejected: {body}");
 
-    let res = client
-        .get(&format!(
-            "/v1/prometheus/api/v1/query?query={}&time=3",
-            encode("histogram_quantile(0.5, remote_write_v2_nan_quantile)")
-        ))
-        .send()
-        .await;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body: Value = res.json().await;
-    assert_eq!(body["data"]["resultType"], "vector", "{body}");
-    assert_eq!(
-        body["data"]["result"][0]["value"][1], "32.0",
-        "the NaN walk leaves the top bucket: {body}"
-    );
-    assert_eq!(
-        body["infos"],
-        json!(["input to histogram_quantile has NaN observations, result is skewed higher"]),
-        "{body}"
-    );
-    assert!(
-        !executes_fused_series(&route.take_plan()),
-        "`histogram_quantile` did not run on the legacy route"
-    );
+    for (query, expected, info) in [
+        (
+            "histogram_quantile(0.5, remote_write_v2_nan_quantile)",
+            "32.0",
+            "input to histogram_quantile has NaN observations, result is skewed higher",
+        ),
+        (
+            "histogram_quantile(0.95, remote_write_v2_nan_quantile)",
+            "NaN",
+            "input to histogram_quantile has NaN observations, result is NaN",
+        ),
+        (
+            "histogram_fraction(0, 2, remote_write_v2_nan_quantile)",
+            "0.9",
+            "input to histogram_fraction has NaN observations, which are excluded from all fractions",
+        ),
+    ] {
+        let mut answers = Vec::new();
+        for native in [false, true] {
+            let mut request = client.get(&format!(
+                "/v1/prometheus/api/v1/query?query={}&time=3",
+                encode(query)
+            ));
+            if native {
+                request =
+                    request.header("x-greptime-hints", "query.experimental_native_promql=true");
+            }
+            let res = request.send().await;
+            assert_eq!(res.status(), StatusCode::OK, "{query}: native={native}");
+            let body: Value = res.json().await;
+            assert_eq!(body["data"]["resultType"], "vector", "{query}: {body}");
+            assert_eq!(
+                body["data"]["result"][0]["value"][1], expected,
+                "{query}: native={native}: {body}"
+            );
+            assert_eq!(
+                body["infos"],
+                json!([info]),
+                "{query}: native={native}: {body}"
+            );
+            assert_eq!(
+                executes_fused_series(&route.take_plan()),
+                native,
+                "{query}: native={native} ran on the other route"
+            );
+            let mut data = body["data"].clone();
+            data["result"][0]["metric"]
+                .as_object_mut()
+                .unwrap()
+                .remove("__name__");
+            answers.push(data);
+        }
+        assert_eq!(
+            answers[0], answers[1],
+            "{query}: the routes answer different vector data"
+        );
+    }
 
     for flushed in [false, true] {
         if flushed {
