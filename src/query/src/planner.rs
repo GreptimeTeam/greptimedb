@@ -2266,12 +2266,57 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(fields.contains(&"tag_0"), "{fields:?}");
         assert!(!fields.contains(&"tag_1"), "{fields:?}");
-        engine
-            .engine_state()
-            .session_state()
-            .create_physical_plan(&admitted)
-            .await
+        let state = engine.engine_state().session_state();
+        state.create_physical_plan(&admitted).await.unwrap();
+        let analyzed = state
+            .analyzer()
+            .execute_and_check(admitted.clone(), state.config_options(), |_, _| {})
             .unwrap();
+        let merge_scans = logical_plan_nodes(&analyzed)
+            .into_iter()
+            .filter_map(|node| match node {
+                LogicalPlan::Extension(extension) => extension
+                    .node
+                    .as_any()
+                    .downcast_ref::<crate::dist_plan::MergeScanLogicalPlan>(
+                ),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(1, merge_scans.len(), "{analyzed}");
+        let LogicalPlan::Extension(extension) = merge_scans[0].input() else {
+            panic!("the admitted pair must be one MergeScan remote input: {analyzed}");
+        };
+        let fused = extension
+            .node
+            .as_any()
+            .downcast_ref::<promql::extension_plan::FusedSeries>()
+            .expect("the remote input must stay a FusedSeries");
+        let [
+            LogicalPlan::TableScan(first),
+            LogicalPlan::TableScan(second),
+        ] = fused.children()
+        else {
+            panic!("the admitted pair must keep both scans: {analyzed}");
+        };
+        for (scan, fixed) in [(first, "a"), (second, "b")] {
+            assert!(
+                scan.filters.iter().any(|filter| {
+                    let DfExpr::BinaryExpr(binary) = filter else {
+                        return false;
+                    };
+                    binary.op == datafusion_expr::Operator::Eq
+                        && matches!(
+                            (binary.left.as_ref(), binary.right.as_ref()),
+                            (
+                                DfExpr::Column(column),
+                                DfExpr::Literal(ScalarValue::Utf8(Some(value)), _),
+                            ) if column.name.as_str() == "tag_1" && value.as_str() == fixed
+                        )
+                }),
+                "the admitted pair must keep both selector filters in one remote input: {analyzed}"
+            );
+        }
 
         // Ignoring the partition column leaves the retained key unable to co-locate the pair.
         let ignored = plan_remote_native_promql(
