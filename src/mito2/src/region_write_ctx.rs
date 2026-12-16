@@ -236,15 +236,16 @@ impl RegionWriteCtx {
         Ok(())
     }
 
-    /// Takes the region's current version, whose mutable memtable receives the writes. Only a
-    /// memtable freeze may have changed the version since the context was created. A context
-    /// without a WAL entry also takes the entry id that earlier writes published.
+    /// Takes the region's current version, whose mutable memtable receives the writes. Since the
+    /// context was created, a memtable may have been frozen and the end of staging may have
+    /// changed the partition expression, but never the columns. A context without a WAL entry
+    /// also takes the entry id that earlier writes published.
     pub(crate) fn refresh_version(&mut self) {
         let current = self.version_control.current();
-        debug_assert!(Arc::ptr_eq(
-            &current.version.metadata,
-            &self.version.metadata
-        ));
+        debug_assert_eq!(
+            current.version.metadata.column_metadatas,
+            self.version.metadata.column_metadatas
+        );
         debug_assert_eq!(current.version.options, self.version.options);
         if self.skip_wal() {
             self.next_entry_id = current.last_entry_id + 1;

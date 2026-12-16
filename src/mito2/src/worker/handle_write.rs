@@ -81,9 +81,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     }
 
     /// Waits for every write in flight and applies them in submission order. The worker calls
-    /// it before it changes a region's state or schema, so a write applies to the region state
-    /// and schema it was prepared for. The Leader lease may still expire while a write is in
-    /// flight, which applying the write checks.
+    /// it before it changes a region's state or schema, so a write applies to the schema it was
+    /// prepared for. Staging may still end while a write is in flight, which keeps the columns,
+    /// and the Leader lease may expire, which applying the write checks.
     pub(crate) async fn drain_writes(&mut self, reason: DrainReason) {
         if self.inflight_writes.is_empty() {
             return;

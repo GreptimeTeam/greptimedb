@@ -50,7 +50,9 @@ use crate::engine::object_store_wal_test::{
     count_rows, create_region, fence, new_log_store, scan_rows, stored_entry_ids, wait_until,
     wal_config, wal_options,
 };
-use crate::engine::staging_test::enter_staging;
+use crate::engine::staging_test::{
+    enter_staging, first_file, float_range_expr, submit_staging_edit,
+};
 use crate::region::MitoRegionRef;
 use crate::request::{BackgroundNotify, WorkerRequest, WriteRequest};
 use crate::test_util::{
@@ -1112,6 +1114,39 @@ async fn test_inflight_writes_count_toward_staging_limit() {
     log_store.release_creates();
     assert_eq!(50, held.await.unwrap().unwrap());
     assert_eq!(1, admitted.await.unwrap().unwrap());
+}
+
+/// Ending staging runs outside the worker, so it may change the region's partition expression
+/// while a write is in flight.
+#[tokio::test]
+async fn test_staging_ends_with_write_in_flight() {
+    let mut env = TestEnv::with_prefix("pipeline-end-staging").await;
+    let (engine, log_store) = new_engine(&mut env, MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let (_, schema) = create_region(&engine, region_id).await;
+    put_rows(&engine, region_id, rows_of(&schema, build_rows(0, 3))).await;
+    flush(&engine, region_id).await.unwrap().unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    let before = region.metadata();
+    enter_staging(&engine, region_id).await;
+    let partition_expr = float_range_expr("field_0", 0., 100.).as_json_str().unwrap();
+    let file = first_file(&region).await;
+    submit_staging_edit(&engine, region_id, file, partition_expr)
+        .await
+        .unwrap();
+
+    log_store.hold_creates();
+    let write = put_range(&engine, region_id, &schema, 3, 6);
+    wait_parked(&log_store, 1).await;
+    region
+        .set_role_state_gracefully(SettableRegionRoleState::Leader, async {}, || false)
+        .await
+        .unwrap();
+    assert_ne!(before.partition_expr, region.metadata().partition_expr);
+
+    log_store.release_creates();
+    assert_eq!(3, wait_written(write).await);
+    assert_eq!(6, count_rows(&engine, region_id).await);
 }
 
 /// Records the committed sequence of a region when the work it deferred until its Leader lease
