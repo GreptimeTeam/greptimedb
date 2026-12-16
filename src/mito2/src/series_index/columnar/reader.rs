@@ -387,6 +387,7 @@ impl FormatReader for ColumnarReader {
 
 /// One validated input block. Only physically present columns are held, in the
 /// label-name order used to build canonical sparse keys, not file ordinal order.
+#[derive(Default)]
 pub(crate) struct MergeBlock {
     pub(crate) table_id: u32,
     pub(crate) tsids: Vec<u64>,

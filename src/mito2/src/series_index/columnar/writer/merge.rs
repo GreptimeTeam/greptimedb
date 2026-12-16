@@ -30,6 +30,8 @@ use crate::series_index::columnar::{TimeBounds, invalid};
 use crate::sst::file::FileTimeRange;
 
 /// A nonempty input. Both the head and its code translations belong to this block.
+/// A block is released before the next one is read, so only the key of the row the
+/// next block is ordered against survives the boundary.
 pub(crate) struct MergeCursor {
     blocks: BoxStream<'static, Result<MergeBlock>>,
     block: MergeBlock,
@@ -118,14 +120,46 @@ impl Head {
         }
     }
 
+    /// The labels the exact key keeps, which `sparse_key_size` bounds.
+    fn labels<'a>(self, block: &'a MergeBlock) -> impl Iterator<Item = (u32, &'a str)> + 'a {
+        block.labels(self.row).take(self.labels)
+    }
+
     fn compare(self, block: &MergeBlock, other: Self, right: &MergeBlock) -> Ordering {
-        // The prefix and column IDs are big-endian. Memcomparable strings have the
-        // same order as their UTF-8 bytes. Codes and ordinals are local to a file.
-        self.id.cmp(&other.id).then_with(|| {
-            block
-                .labels(self.row)
-                .take(self.labels)
-                .cmp(right.labels(other.row).take(other.labels))
+        // The prefix and column IDs are big-endian, so numeric order is byte order.
+        // Memcomparable strings have the same order as their UTF-8 bytes. Codes and
+        // ordinals are local to one file.
+        self.id
+            .cmp(&other.id)
+            .then_with(|| self.labels(block).cmp(other.labels(right)))
+    }
+}
+
+/// The last row of a block, copied out so the block can be released before its
+/// successor is decoded. It holds only the labels the exact key keeps.
+struct Tail {
+    id: MetricSeriesId,
+    labels: Vec<(u32, Box<str>)>,
+}
+
+impl Tail {
+    fn new(block: &MergeBlock, head: Head) -> Self {
+        Self {
+            id: head.id,
+            labels: head
+                .labels(block)
+                .map(|(id, label)| (id, Box::from(label)))
+                .collect(),
+        }
+    }
+
+    /// Orders the last row of one block against the first row of the next.
+    fn compare(&self, block: &MergeBlock, head: Head) -> Ordering {
+        self.id.cmp(&head.id).then_with(|| {
+            self.labels
+                .iter()
+                .map(|(id, label)| (*id, label.as_ref()))
+                .cmp(head.labels(block))
         })
     }
 }
@@ -167,14 +201,18 @@ impl MergeCursor {
                 self.head = next;
                 order
             } else {
+                // An input holds one decoded block at a time: copy out the row the next
+                // block is ordered against, then release this block before reading it.
+                let tail = Tail::new(&self.block, self.head);
+                self.block = MergeBlock::default();
+                self.columns.clear();
                 let Some(block) = self.blocks.try_next().await? else {
                     return Ok(false);
                 };
                 let next = Head::new(&block, 0);
-                let order = self.head.compare(&self.block, next, &block);
+                let order = tail.compare(&block, next);
                 self.block = block;
                 self.head = next;
-                self.columns.clear();
                 order
             };
             match order {
