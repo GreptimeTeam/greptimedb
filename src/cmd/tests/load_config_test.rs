@@ -33,7 +33,7 @@ use common_wal::config::DatanodeWalConfig;
 use common_wal::config::raft_engine::RaftEngineConfig;
 use datanode::config::{DatanodeOptions, RegionEngineConfig, StorageConfig};
 use file_engine::config::EngineConfig as FileEngineConfig;
-use flow::FlownodeOptions;
+use flow::{BatchingModeOptions, FlowConfig, FlownodeOptions};
 use frontend::frontend::FrontendOptions;
 use frontend::service_config::PendingRowsBatcherOptions;
 use meta_client::MetaClientOptions;
@@ -866,6 +866,75 @@ fn test_load_standalone_example_config() {
         ..Default::default()
     };
     similar_asserts::assert_eq!(options, expected);
+}
+
+#[test]
+fn test_load_flow_batching_mode_max_concurrent_queries() {
+    let flownode_defaults =
+        GreptimeOptions::<FlownodeOptions>::load_layered_options(None, "").unwrap();
+    let standalone_defaults =
+        GreptimeOptions::<StandaloneOptions>::load_layered_options(None, "").unwrap();
+    assert_eq!(
+        flownode_defaults
+            .component
+            .flow
+            .batching_mode
+            .max_concurrent_queries,
+        0
+    );
+    assert_eq!(
+        standalone_defaults
+            .component
+            .flow
+            .batching_mode
+            .max_concurrent_queries,
+        0
+    );
+
+    let config = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        config.path(),
+        "[flow.batching_mode]\nmax_concurrent_queries = 4\n",
+    )
+    .unwrap();
+
+    let flownode =
+        GreptimeOptions::<FlownodeOptions>::load_layered_options(config.path().to_str(), "")
+            .unwrap();
+    let standalone =
+        GreptimeOptions::<StandaloneOptions>::load_layered_options(config.path().to_str(), "")
+            .unwrap();
+    let expected = BatchingModeOptions {
+        max_concurrent_queries: 4,
+        ..Default::default()
+    };
+    assert_eq!(flownode.component.flow.batching_mode, expected);
+    assert_eq!(standalone.component.flow.batching_mode, expected);
+
+    let flow = FlowConfig {
+        batching_mode: expected.clone(),
+        ..Default::default()
+    };
+    let serialized = toml::to_string(&flow).unwrap();
+    assert!(serialized.contains("max_concurrent_queries = 4"));
+    let restored: FlowConfig = toml::from_str(&serialized).unwrap();
+    assert_eq!(restored, flow);
+
+    // A `batching_mode` section written before the option existed still loads.
+    let legacy = serialized
+        .lines()
+        .filter(|line| !line.starts_with("max_concurrent_queries"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!legacy.contains("max_concurrent_queries"));
+    let legacy_flow: FlowConfig = toml::from_str(&legacy).unwrap();
+    assert_eq!(
+        legacy_flow.batching_mode,
+        BatchingModeOptions {
+            max_concurrent_queries: 0,
+            ..expected
+        }
+    );
 }
 
 /// Renders an example config with its `#+` options enabled, as `config.md`
