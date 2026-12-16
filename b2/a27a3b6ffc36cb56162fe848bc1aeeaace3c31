@@ -1,0 +1,37 @@
+src/servers-api/src/otlp/metrics/resource_info.rs
+  s_65c3d8db9d2f8f::t_30946cb37e4fe8 86
+src/servers-api/src/batcher/logical_table/batch.rs
+  s_65c3d8db9d2f8f::t_30946cb37e4fe8 49,75
+src/servers-api/src/batcher/logical_table.rs
+  s_65c3d8db9d2f8f::t_30946cb37e4fe8 24,79-82
+src/servers-api/src/otlp/metrics/exemplars.rs
+  s_65c3d8db9d2f8f::t_30946cb37e4fe8 29,31,37,81
+src/servers-api/src/prom_remote_write/decode.rs
+  s_65c3d8db9d2f8f::t_30946cb37e4fe8 49-51,53-54,388-390
+src/servers-api/src/prom_remote_write/row_builder.rs
+  s_65c3d8db9d2f8f::t_30946cb37e4fe8 119
+.github/ci/scope-rules.toml
+  s_65c3d8db9d2f8f::t_30946cb37e4fe8 87
+src/servers-api/src/metrics/jemalloc.rs
+  s_65c3d8db9d2f8f::t_30946cb37e4fe8 59
+src/servers-api/src/batcher/logical_table/region_write.rs
+  s_65c3d8db9d2f8f::t_30946cb37e4fe8 200,205
+src/servers-api/src/batcher/logical_table/batch_convert.rs
+  s_65c3d8db9d2f8f::t_30946cb37e4fe8 80
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "b2a27a3b6ffc36cb56162fe848bc1aeeaace3c31",
+  "prompts": {},
+  "sessions": {
+    "s_65c3d8db9d2f8f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a62-47be-7b83-b16c-0214dccc49a8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
