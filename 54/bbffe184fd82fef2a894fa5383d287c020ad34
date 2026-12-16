@@ -1,0 +1,19 @@
+Cargo.lock
+  s_cf0047a13c2e28::t_05109b07180983 8564
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "54bbffe184fd82fef2a894fa5383d287c020ad34",
+  "prompts": {},
+  "sessions": {
+    "s_cf0047a13c2e28": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a278d6-4729-7e62-9abb-aba015ed8a3f",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
