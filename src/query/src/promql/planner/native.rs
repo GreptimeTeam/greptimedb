@@ -238,7 +238,7 @@ fn direct_rate_over_raw_input(node: &NativeNode) -> bool {
 
 /// Whether `tree` is one direct float `rate` over one raw scan input, optionally under one
 /// constant `clamp_min`.
-fn direct_rate_window(tree: &NativeTree) -> bool {
+pub(crate) fn direct_rate_window(tree: &NativeTree) -> bool {
     let NativeType::Samples(schema) = &tree.root().output else {
         return false;
     };
