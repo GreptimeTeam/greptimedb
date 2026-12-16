@@ -10692,7 +10692,8 @@ async fn test_prometheus_name_regex_permission_filtering() {
     permitted_series.sort();
 
     // SchemaRead denial blocks explicit selectors even though table action on
-    // the metric is permitted; anonymous selectors stay on the readable schema.
+    // the metric is permitted; discovery on the denied schema is dropped rather
+    // than resolved against the current schema.
     for alias in ["__schema__", "__database__", "x_greptime_database"] {
         for (endpoint, path) in endpoints {
             let (status, body) = get(
@@ -10705,20 +10706,20 @@ async fn test_prometheus_name_regex_permission_filtering() {
             assert_eq!(StatusCode::FORBIDDEN, status, "{endpoint} {alias}: {body}");
         }
     }
-    for selector in ["nx_hidden", r#"{job="hidden"}"#] {
-        for (endpoint, path) in endpoints {
-            let (status, body) = get(
-                &client,
-                &format!("{path}?match[]={selector}&start=1&end=10&experimental_narthex=true"),
-            )
-            .await;
-            assert_eq!(StatusCode::OK, status, "{endpoint} {selector}: {body}");
-            assert_eq!(
-                no_values,
-                serde_json::from_str::<Value>(&body).unwrap(),
-                "{endpoint} {selector}: {body}"
-            );
-        }
+    for alias in ["__schema__", "__database__", "x_greptime_database"] {
+        let (status, body) = get(
+            &client,
+            &format!(
+                r#"/v1/prometheus/api/v1/series?match[]={{{alias}="denied_schema",job=~"demo|hidden"}}&start=1&end=10&experimental_narthex=true"#
+            ),
+        )
+        .await;
+        assert_eq!(StatusCode::OK, status, "{alias}: {body}");
+        assert_eq!(
+            no_values,
+            serde_json::from_str::<Value>(&body).unwrap(),
+            "{alias}: {body}"
+        );
     }
     let (status, body) = get(
         &client,
