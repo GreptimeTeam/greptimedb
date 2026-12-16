@@ -1,0 +1,39 @@
+Cargo.lock
+  s_65c3d8db9d2f8f::t_b20c9ac4b845de 14031
+src/mito-codec/src/lib.rs
+  s_65c3d8db9d2f8f::t_87ee17e2db38d5 17
+src/servers/src/error.rs
+  s_65c3d8db9d2f8f::t_4377bb20e7386d 691
+src/metric-engine/AGENTS.md
+  s_65c3d8db9d2f8f::t_a9c20a9ca2a9a1 29
+src/metric-engine/src/batch_modifier.rs
+  s_65c3d8db9d2f8f::t_de605cd7a90a38 16-17,20,22,30-42,54-55,67,107-128
+src/mito-codec/src/batch_modifier.rs
+  s_65c3d8db9d2f8f::t_2ccfc1503b5179 1-240
+src/servers/Cargo.toml
+  s_65c3d8db9d2f8f::t_af519c8ddc9581 89,137
+src/servers/src/batcher/logical_table/batch.rs
+  s_65c3d8db9d2f8f::t_017808471a44fb 22
+src/servers/src/batcher/logical_table/batch_convert.rs
+  s_65c3d8db9d2f8f::t_52c643071641ef 24-25,315-316
+src/servers/src/batcher/logical_table/region_write.rs
+  s_65c3d8db9d2f8f::t_2694775526d57c 340
+src/servers/src/exemplar.rs
+  s_65c3d8db9d2f8f::t_8b454e36f4a46c 127
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "3af02c07e3feaa6671a56f74639b0d831704bdb0",
+  "prompts": {},
+  "sessions": {
+    "s_65c3d8db9d2f8f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a62-47be-7b83-b16c-0214dccc49a8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
