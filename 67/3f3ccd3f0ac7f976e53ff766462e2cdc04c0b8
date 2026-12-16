@@ -1,0 +1,121 @@
+.github/ci/scope-rules.toml
+  s_65c3d8db9d2f8f::t_400089e9bedbad 87
+Cargo.lock
+  s_65c3d8db9d2f8f::t_90201250b9606c 14069,14101-14196
+Cargo.toml
+  s_65c3d8db9d2f8f::t_158f106871244a 72,180,191,218-219,238,282-283,298,394
+licenserc.toml
+  s_65c3d8db9d2f8f::t_b16e25a72b5a39 27
+src/servers-api/Cargo.toml
+  s_65c3d8db9d2f8f::t_54a5adc9961625 1-123
+src/servers-api/src/batcher.rs
+  s_65c3d8db9d2f8f::t_0a14a7dea2410f 22
+src/servers-api/src/batcher/logical_table.rs
+  s_65c3d8db9d2f8f::t_8988c00a1c1536 20-21,181,222
+src/servers-api/src/batcher/logical_table/pending_worker.rs
+  s_65c3d8db9d2f8f::t_947a1e7f9f159a 60
+src/servers-api/src/batcher/logical_table/submission.rs
+  s_65c3d8db9d2f8f::t_5d8a167666c654 1-119
+src/servers-api/src/batcher/logical_table/test_util.rs
+  s_65c3d8db9d2f8f::t_b59f9bab2b9f38 31
+src/servers-api/src/error.rs
+  s_65c3d8db9d2f8f::t_bca9c7e0baba9c 885
+src/servers-api/src/grpc.rs
+  s_65c3d8db9d2f8f::t_1d10aee7fb0085 1-255
+src/servers-api/src/grpc/database.rs
+  s_65c3d8db9d2f8f::t_e711a17825f25d 33,38
+src/servers-api/src/grpc/greptime_handler.rs
+  s_65c3d8db9d2f8f::t_63380b61c9cf1a 272
+src/servers-api/src/hint_headers.rs
+  s_65c3d8db9d2f8f::t_5bfebf01aede83 21,53,95
+src/servers-api/src/http.rs
+  s_65c3d8db9d2f8f::t_c3a84215edfe2b 1-79
+src/servers-api/src/http/authorize.rs
+  s_65c3d8db9d2f8f::t_b89029dc6874ba 1-73
+src/servers-api/src/http/event.rs
+  s_65c3d8db9d2f8f::t_827154531f0b2f 1-25
+src/servers-api/src/http/jaeger.rs
+  s_65c3d8db9d2f8f::t_81ead78eebdc08 1-66
+src/servers-api/src/http/prom_store.rs
+  s_65c3d8db9d2f8f::t_76078bedd9f8fa 1-40
+src/servers-api/src/influxdb.rs
+  s_65c3d8db9d2f8f::t_4b4beaa9c7df91 31,36,118
+src/servers-api/src/lib.rs
+  s_65c3d8db9d2f8f::t_99aba87833abd9 1-84
+src/servers-api/src/metrics.rs
+  s_65c3d8db9d2f8f::t_f117f515965a76 1-544
+src/servers-api/src/metrics/jemalloc.rs
+  s_65c3d8db9d2f8f::t_edb53c29391754 38,52,70
+src/servers-api/src/otlp/metrics.rs
+  s_65c3d8db9d2f8f::t_68a38226faee17 63
+src/servers-api/src/otlp/metrics/translator.rs
+  s_65c3d8db9d2f8f::t_21d149ad422f02 223
+src/servers-api/src/pipeline.rs
+  s_65c3d8db9d2f8f::t_78e2f12c107867 65
+src/servers-api/src/postgres.rs
+  s_65c3d8db9d2f8f::t_0dc04fba62cb6f 1-15
+src/servers-api/src/prom_remote_write/decode.rs
+  s_65c3d8db9d2f8f::t_ebc67411bd0f77 385,464,561,564,570
+src/servers-api/src/prom_remote_write/mod.rs
+  s_65c3d8db9d2f8f::t_4fe21bc170aace 143
+src/servers-api/src/prom_remote_write/row_builder.rs
+  s_65c3d8db9d2f8f::t_04ff3f322c6756 53,81
+src/servers-api/src/prom_remote_write/v2.rs
+  s_65c3d8db9d2f8f::t_42c86a1dce1516 122,197
+src/servers-api/src/prom_store.rs
+  s_65c3d8db9d2f8f::t_082a5e1444430d 717,740,745,751,762
+src/servers-api/src/prometheus_handler.rs
+  s_65c3d8db9d2f8f::t_4bee380ce19370 79,92
+src/servers-api/src/repeated_field.rs
+  s_65c3d8db9d2f8f::t_c7cbf9c6016f21 246
+src/servers-api/src/request_memory_limiter.rs
+  s_65c3d8db9d2f8f::t_1ade74ebbb510a 69,76,81,133
+src/servers-api/src/server.rs
+  s_65c3d8db9d2f8f::t_cb9dbe1ab923e0 33,241,248,261,269,278,283
+src/servers-api/src/tls.rs
+  s_65c3d8db9d2f8f::t_f2fe468a33e832 519-522,553
+src/servers/AGENTS.md
+  s_65c3d8db9d2f8f::t_7e03241e81e104 13-15,18-20,54,66
+src/servers/Cargo.toml
+  s_65c3d8db9d2f8f::t_1ebcba95cdca3c 10-13,62,78,88,104,108,137,139,145,149-150,166
+src/servers/src/grpc.rs
+  s_65c3d8db9d2f8f::t_7e52c7b47d1f2b 15-20,24,41,265,276,394-490
+src/servers/src/http.rs
+  s_65c3d8db9d2f8f::t_590e3021100b3c 20,99
+src/servers/src/http/authorize.rs
+  s_65c3d8db9d2f8f::t_9d6c403f1a0aac 24,26,36-37
+src/servers/src/http/event.rs
+  s_65c3d8db9d2f8f::t_ece0b0fc5575b8 132
+src/servers/src/http/jaeger.rs
+  s_65c3d8db9d2f8f::t_cfc40cbaeda0ec 56-58,293-295,510,1692
+src/servers/src/http/prom_store.rs
+  s_65c3d8db9d2f8f::t_df6b9dcb4507ad 25-27,54,66
+src/servers/src/http/prom_store/exemplar.rs
+  s_65c3d8db9d2f8f::t_a60c51f57d2bd9 787,905
+src/servers/src/lib.rs
+  s_65c3d8db9d2f8f::t_85c924256906b0 15-22
+src/servers/src/metrics.rs
+  s_65c3d8db9d2f8f::t_9e17ccc0bcedd1 15,37,48-94
+src/servers/src/postgres/copy_in/mod.rs
+  s_65c3d8db9d2f8f::t_973c7db912f46c 105
+tests/compatibility/README.md
+  s_65c3d8db9d2f8f::t_de23e4fca04041 35,76
+tests/compatibility/wire/native_histogram_remote_read/README.md
+  s_65c3d8db9d2f8f::t_bec83624a48069 32,64
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "673f3ccd3f0ac7f976e53ff766462e2cdc04c0b8",
+  "prompts": {},
+  "sessions": {
+    "s_65c3d8db9d2f8f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a62-47be-7b83-b16c-0214dccc49a8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
