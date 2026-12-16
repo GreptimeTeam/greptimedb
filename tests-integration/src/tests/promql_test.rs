@@ -22108,12 +22108,12 @@ async fn distributed_native_promql_histogram_count_and_sum_over_two_datanodes() 
     // from the writes: a histogram write adds its native histogram field to the shared physical
     // table.
     for table in [
-        "CREATE TABLE hist_probe_phy (ts TIMESTAMP TIME INDEX, job STRING, val DOUBLE, \
+        "CREATE TABLE hist_probe_phy (greptime_timestamp TIMESTAMP TIME INDEX, job STRING, val DOUBLE, \
          PRIMARY KEY(job)) PARTITION ON COLUMNS (job) (job < 'm', job >= 'm') \
          ENGINE=metric WITH ('physical_metric_table'='true')",
-        "CREATE TABLE hist_split_phy (ts TIMESTAMP TIME INDEX, job STRING, val DOUBLE, \
-         PRIMARY KEY(job)) PARTITION ON COLUMNS (ts) \
-         (ts < '1970-01-01 00:02:00', ts >= '1970-01-01 00:02:00') \
+        "CREATE TABLE hist_split_phy (greptime_timestamp TIMESTAMP TIME INDEX, job STRING, val DOUBLE, \
+         PRIMARY KEY(job)) PARTITION ON COLUMNS (greptime_timestamp) \
+         (greptime_timestamp < '1970-01-01 00:02:00', greptime_timestamp >= '1970-01-01 00:02:00') \
          ENGINE=metric WITH ('physical_metric_table'='true')",
     ] {
         execute_all(&instance, table, QueryContext::arc()).await;
