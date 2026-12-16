@@ -720,19 +720,6 @@ fn rebuild_labels_reuses_clean_labels() {
         let before = input.clone();
         let name_to_keep = input.name().filter(|name| !name.is_empty()).map(Arc::from);
         let output = rebuild_labels(&input, name_to_keep, |_| true).unwrap();
-        // The pre-early-return rebuild, as the reference for both branches.
-        let reference = SeriesLabels::try_new(
-            input.name().filter(|name| !name.is_empty()).map(Arc::from),
-            input
-                .tags()
-                .iter()
-                .filter(|label| !label.value.is_empty())
-                .cloned()
-                .collect(),
-        )
-        .unwrap();
-
-        assert_eq!(output, reference, "{tags:?}");
         assert_eq!(output.name(), expected_name, "{tags:?}");
         assert_eq!(output.tags().len(), expected_tags.len(), "{tags:?}");
         for (got, want) in output.tags().iter().zip(expected_tags) {

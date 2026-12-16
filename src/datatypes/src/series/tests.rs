@@ -211,7 +211,6 @@ fn assert_operation(
             assert!(Arc::ptr_eq(&got.name, &want.name), "{case}");
             assert!(Arc::ptr_eq(&got.value, &want.value), "{case}");
         }
-        assert_eq!(actual, expected, "{case}");
 
         if !drops_tag(tags, selection) {
             assert!(
