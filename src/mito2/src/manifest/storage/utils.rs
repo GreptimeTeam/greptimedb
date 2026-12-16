@@ -24,15 +24,15 @@ use crate::error::{OpenDalSnafu, Result};
 const CHUNK_SIZE: usize = 64 * 1024 * 1024; // 64MB
 const TRANSFER_CONCURRENCY: usize = 8;
 
-/// Reads a checkpoint or staging blob. The checkpoint pointer records the
+/// Reads a checkpoint, delta or staging blob. The checkpoint pointer records the
 /// uncompressed size, so it can skip a stat but cannot define the read range.
 pub(crate) async fn read_manifest_object(
     store: &ObjectStore,
     path: &str,
-    size_hint: usize,
+    size_hint: u64,
 ) -> object_store::Result<Buffer> {
     let capability = store.info().capability();
-    if (size_hint != 0 && size_hint <= CHUNK_SIZE)
+    if (size_hint != 0 && size_hint <= CHUNK_SIZE as u64)
         || !capability.stat()
         || !capability.read_with_if_match()
     {
@@ -95,6 +95,22 @@ pub(crate) async fn remove_from_cache(cache: Option<&ManifestCache>, key: &str) 
     cache.remove(key).await
 }
 
+/// Keeps the create condition on the upload itself, including multipart completion.
+pub(crate) async fn write_manifest_object(
+    store: &ObjectStore,
+    path: &str,
+    data: Buffer,
+    if_not_exists: bool,
+) -> object_store::Result<()> {
+    let multipart = data.len() > CHUNK_SIZE && store.info().capability().write_can_multi();
+    let mut write = store.write_with(path, data).if_not_exists(if_not_exists);
+    if multipart {
+        write = write.chunk(CHUNK_SIZE).concurrent(TRANSFER_CONCURRENCY);
+    }
+    write.await?;
+    Ok(())
+}
+
 /// Writes data to object store and caches the same encoded payload.
 pub(crate) async fn write_and_put_cache(
     object_store: &ObjectStore,
@@ -103,10 +119,7 @@ pub(crate) async fn write_and_put_cache(
     data: Vec<u8>,
 ) -> Result<()> {
     let cache_data = cache.map(|cache| (cache, data.clone()));
-    object_store
-        .write_with(path, data)
-        .chunk(CHUNK_SIZE)
-        .concurrent(TRANSFER_CONCURRENCY)
+    write_manifest_object(object_store, path, data.into(), false)
         .await
         .context(OpenDalSnafu)?;
 
@@ -131,6 +144,50 @@ mod tests {
 
     use super::*;
 
+    fn s3_store(server: &MockHttpServer) -> ObjectStore {
+        ObjectStore::new(
+            S3::default()
+                .bucket("bucket")
+                .region("us-east-1")
+                .endpoint(&format!("http://127.0.0.1:{}", server.port))
+                .skip_signature(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_conditional_multipart_delta_rejects_existing_version() {
+        let server = MockHttpServer::start(|head| {
+            if head.starts_with("POST ") && head.contains("?uploads") {
+                return http_response(
+                    "200 OK",
+                    &[],
+                    "<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>",
+                );
+            }
+            if head.starts_with("PUT ") {
+                return http_response("200 OK", &[("ETag", "\"part\"".into())], "");
+            }
+            if head.starts_with("POST ") && head.to_ascii_lowercase().contains("if-none-match: *") {
+                return http_response("412 Precondition Failed", &[], "");
+            }
+            http_response("204 No Content", &[], "")
+        })
+        .await;
+        let store = s3_store(&server);
+        let data = vec![0; CHUNK_SIZE + 1].into();
+        let err = write_manifest_object(&store, "delta", data, true)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                ErrorKind::AlreadyExists | ErrorKind::ConditionNotMatch
+            ),
+            "{err:?}"
+        );
+    }
+
     #[tokio::test]
     async fn test_manifest_read_rejects_replaced_object() {
         let server = MockHttpServer::start(|head| {
@@ -146,14 +203,7 @@ mod tests {
             http_response("200 OK", &[], "replacement")
         })
         .await;
-        let store = ObjectStore::new(
-            S3::default()
-                .bucket("bucket")
-                .region("us-east-1")
-                .endpoint(&format!("http://127.0.0.1:{}", server.port))
-                .skip_signature(),
-        )
-        .unwrap();
+        let store = s3_store(&server);
 
         let err = read_manifest_object(&store, "manifest", 0)
             .await

@@ -115,7 +115,7 @@ impl<T: Tracker> CheckpointStorage<T> {
 
         // Due to backward compatibility, it is possible that the user's checkpoint not compressed,
         // so if we don't find file by compressed type. fall back to checkpoint not compressed find again.
-        let read = read_manifest_object(&self.object_store, &path, metadata.size).await;
+        let read = read_manifest_object(&self.object_store, &path, metadata.size as u64).await;
         let checkpoint_data = match read {
             Ok(checkpoint) => {
                 let checkpoint_size = checkpoint.len();
@@ -166,7 +166,7 @@ impl<T: Tracker> CheckpointStorage<T> {
                         let read = read_manifest_object(
                             &self.object_store,
                             &fall_back_path,
-                            metadata.size,
+                            metadata.size as u64,
                         )
                         .await;
                         match read {

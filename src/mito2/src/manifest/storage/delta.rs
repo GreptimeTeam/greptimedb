@@ -31,7 +31,8 @@ use crate::error::{
 };
 use crate::manifest::storage::size_tracker::Tracker;
 use crate::manifest::storage::utils::{
-    get_from_cache_decoded, sort_manifests, write_and_put_cache,
+    get_from_cache_decoded, read_manifest_object, sort_manifests, write_and_put_cache,
+    write_manifest_object,
 };
 use crate::manifest::storage::{
     FETCH_MANIFEST_PARALLELISM, delta_file, file_compress_type, file_version, gen_path,
@@ -212,7 +213,12 @@ impl<T: Tracker> DeltaStorage<T> {
             }
 
             // Fetch from remote object store
-            let bytes = match self.object_store.read(entry.path()).await {
+            let read = read_manifest_object(
+                &self.object_store,
+                entry.path(),
+                entry.metadata().content_length(),
+            ).await;
+            let bytes = match read {
                 Ok(bytes) => bytes,
                 Err(error) if error.kind() == ErrorKind::NotFound => {
                     return Err(error).context(ManifestDeltaNotFoundSnafu {
@@ -305,13 +311,9 @@ impl<T: Tracker> DeltaStorage<T> {
         })?;
         let data = Buffer::from(data);
 
-        let stored_size = match self
-            .object_store
-            .write_with(&path, data.clone())
-            .if_not_exists(true)
-            .await
-        {
-            Ok(_) => data.len(),
+        let write = write_manifest_object(&self.object_store, &path, data.clone(), true).await;
+        let stored_size = match write {
+            Ok(()) => data.len(),
             Err(error)
                 if matches!(
                     error.kind(),
@@ -347,9 +349,7 @@ impl<T: Tracker> DeltaStorage<T> {
             }
             .build()
         };
-        let existing = self
-            .object_store
-            .read(path)
+        let existing = read_manifest_object(&self.object_store, path, 0)
             .await
             .map_err(|e| conflict(format!("cannot read the existing delta: {e}")))?;
         let stored_size = existing.len();
