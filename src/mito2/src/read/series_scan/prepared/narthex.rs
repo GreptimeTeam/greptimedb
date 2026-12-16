@@ -18,8 +18,8 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use api::v1::SemanticType;
-use datafusion_common::ScalarValue;
-use datafusion_expr::{Expr, Operator};
+use common_recordbatch::filter::SimpleFilterEvaluator;
+use datafusion_expr::Expr;
 use datatypes::arrow::array::{ArrayRef, StringBuilder, UInt32Array, UInt64Array};
 use datatypes::arrow::compute::filter_record_batch;
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -53,12 +53,38 @@ use store_api::metric_engine_consts::{
     DATA_SCHEMA_TSID_COLUMN_NAME as TSID_COLUMN,
 };
 
-/// Whether the scanner predicate constrains `__table_id` to exactly `table_id`.
-pub(crate) fn has_exact_table_id_filter(context: &StreamContext, table_id: TableId) -> bool {
-    let Some(predicate) = context.input.predicate_group().predicate() else {
-        return false;
+/// Returns the non-empty allowed table ids of an exact `__table_id` equality or
+/// equality-OR restriction expression, refusing every other shape.
+fn table_id_restriction_ids(expr: &Expr) -> Option<Vec<TableId>> {
+    let filter = SimpleFilterEvaluator::try_new_with_column_type(expr, &|name| {
+        (name == TABLE_ID_COLUMN).then_some(DataType::UInt32)
+    })?;
+    if filter.column_name() != TABLE_ID_COLUMN {
+        return None;
+    }
+    let values = if filter.is_eq() {
+        vec![filter.literal_value()?]
+    } else if filter.is_or_eq_chain() {
+        filter.literal_list_values()?
+    } else {
+        return None;
     };
-    let mut matches = 0;
+    if values.is_empty() {
+        return None;
+    }
+    let mut ids = Vec::with_capacity(values.len());
+    for value in values {
+        let Value::UInt32(id) = value else {
+            return None;
+        };
+        ids.push(id);
+    }
+    Some(ids)
+}
+
+fn predicate_table_id_restriction(context: &StreamContext) -> Option<Vec<TableId>> {
+    let predicate = context.input.predicate_group().predicate()?;
+    let mut ids = None;
     for expr in super::predicate_conjuncts(Some(predicate)) {
         let references_table_id = expr
             .column_refs()
@@ -67,27 +93,37 @@ pub(crate) fn has_exact_table_id_filter(context: &StreamContext, table_id: Table
         if !references_table_id {
             continue;
         }
-        let Expr::BinaryExpr(binary) = expr else {
-            return false;
-        };
-        if binary.op != Operator::Eq {
-            return false;
+        if ids.is_some() {
+            return None;
         }
-        let exact = match (binary.left.as_ref(), binary.right.as_ref()) {
-            (Expr::Column(column), Expr::Literal(ScalarValue::UInt32(Some(value)), _)) => {
-                column.name.as_str() == TABLE_ID_COLUMN && *value == table_id
-            }
-            (Expr::Literal(ScalarValue::UInt32(Some(value)), _), Expr::Column(column)) => {
-                column.name.as_str() == TABLE_ID_COLUMN && *value == table_id
-            }
-            _ => false,
-        };
-        if !exact {
-            return false;
-        }
-        matches += 1;
+        ids = Some(table_id_restriction_ids(expr)?);
     }
-    matches == 1
+    ids
+}
+
+/// Whether the scanner predicate constrains `__table_id` to exactly `table_id`.
+pub(crate) fn has_exact_table_id_filter(context: &StreamContext, table_id: TableId) -> bool {
+    predicate_table_id_restriction(context).is_some_and(|ids| ids.as_slice() == [table_id])
+}
+
+/// Whether the scanner predicate carries an exact non-empty `__table_id`
+/// restriction equivalent to `allowed_table_ids`.
+pub(crate) fn has_allowed_table_id_filter(
+    context: &StreamContext,
+    allowed_table_ids: &[TableId],
+) -> bool {
+    let mut expected = allowed_table_ids.to_vec();
+    expected.sort_unstable();
+    expected.dedup();
+    if expected.is_empty() {
+        return false;
+    }
+    let Some(mut ids) = predicate_table_id_restriction(context) else {
+        return false;
+    };
+    ids.sort_unstable();
+    ids.dedup();
+    ids == expected
 }
 
 /// Validates every assignment before opening authoritative objects. Missing support is an
@@ -931,7 +967,7 @@ mod tests {
         use common_time::Timestamp;
         use common_time::range::TimestampRange;
         use datafusion_common::ScalarValue;
-        use datafusion_expr::{col, lit};
+        use datafusion_expr::{Operator, binary_expr, col, lit};
         use datatypes::arrow::array::StringArray;
         use store_api::storage::ColumnId;
 
@@ -985,7 +1021,11 @@ mod tests {
             };
             put
         };
-        for (table, tsid, tag, ts) in [(10u32, 1u64, "a", 1000i64), (11, 2, "b", 1000)] {
+        for (table, tsid, tag, ts) in [
+            (10u32, 1u64, "a", 1000i64),
+            (11, 2, "b", 1000),
+            (12, 4, "d", 1000),
+        ] {
             let put = write(table, tsid, tag, ts);
             engine
                 .handle_request(region_id, RegionRequest::Put(put))
@@ -1122,6 +1162,103 @@ mod tests {
         let mut rows = tag_rows(&batches);
         rows.sort_unstable();
         assert_eq!(vec![(10, "a".to_string()), (10, "c".to_string())], rows);
+        drop(batches);
+        drop(reservation);
+        assert_eq!(0, pool.reserved());
+
+        let context = make_context(
+            vec![
+                col(time_name.as_str()).gt_eq(time_lit(1000)),
+                col(time_name.as_str()).lt_eq(time_lit(5000)),
+                col(TABLE_ID_COLUMN)
+                    .eq(lit(10u32))
+                    .or(col(TABLE_ID_COLUMN).eq(lit(11u32))),
+            ],
+            indexes.clone(),
+        );
+        assert!(has_allowed_table_id_filter(&context, &[10, 11]));
+        assert!(!has_allowed_table_id_filter(&context, &[10]));
+        assert!(!has_allowed_table_id_filter(&context, &[]));
+        assert!(!has_allowed_table_id_filter(&context, &[10, 11, 12]));
+        assert!(!has_exact_table_id_filter(&context, 10));
+        let ranges = context.partition_ranges();
+        let materialized = read_live_series_tags(&context, &ranges, &[tag_id], &pool, max_bytes)
+            .await
+            .unwrap()
+            .expect("allowed table ids are evaluated from the index");
+        let LiveSeriesTagBatches {
+            batches,
+            reservation,
+        } = materialized;
+        assert_eq!(pool.reserved(), reservation.size());
+        let mut rows = tag_rows(&batches);
+        rows.sort_unstable();
+        assert_eq!(
+            vec![
+                (10, "a".to_string()),
+                (10, "c".to_string()),
+                (11, "b".to_string())
+            ],
+            rows,
+            "the excluded third table must not leave the index read"
+        );
+        drop(batches);
+        drop(reservation);
+        assert_eq!(0, pool.reserved());
+
+        let context = make_context(
+            vec![
+                col(time_name.as_str()).gt_eq(time_lit(1000)),
+                col(time_name.as_str()).lt_eq(time_lit(5000)),
+                col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11u32)], false),
+            ],
+            indexes.clone(),
+        );
+        assert!(!has_allowed_table_id_filter(&context, &[10, 11]));
+        let ranges = context.partition_ranges();
+        assert!(
+            read_live_series_tags(&context, &ranges, &[tag_id], &pool, max_bytes)
+                .await
+                .unwrap()
+                .is_none(),
+            "native IN lists must fall back to the ordinary scan"
+        );
+        assert_eq!(0, pool.reserved());
+
+        let context = make_context(
+            vec![
+                col(time_name.as_str()).gt_eq(time_lit(1000)),
+                col(time_name.as_str()).lt_eq(time_lit(5000)),
+                col(TABLE_ID_COLUMN).eq(lit(10u32)),
+                col(TABLE_ID_COLUMN).eq(lit(10u32)),
+            ],
+            indexes.clone(),
+        );
+        assert!(!has_exact_table_id_filter(&context, 10));
+        assert!(!has_allowed_table_id_filter(&context, &[10]));
+
+        let context = make_context(
+            vec![
+                col(time_name.as_str()).gt_eq(time_lit(1000)),
+                col(time_name.as_str()).lt_eq(time_lit(5000)),
+                binary_expr(col("tag_0"), Operator::RegexMatch, lit("^(a|b)$")),
+            ],
+            indexes.clone(),
+        );
+        let ranges = context.partition_ranges();
+        let materialized = read_live_series_tags(&context, &ranges, &[tag_id], &pool, max_bytes)
+            .await
+            .unwrap()
+            .expect("one tag predicate matches both logical tables from the index");
+        let LiveSeriesTagBatches {
+            batches,
+            reservation,
+        } = materialized;
+        assert_eq!(pool.reserved(), reservation.size());
+        assert!(reservation.size() > 0);
+        let mut rows = tag_rows(&batches);
+        rows.sort_unstable();
+        assert_eq!(vec![(10, "a".to_string()), (11, "b".to_string())], rows);
         drop(batches);
         drop(reservation);
         assert_eq!(0, pool.reserved());

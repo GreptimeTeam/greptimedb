@@ -98,6 +98,13 @@ pub(crate) fn has_exact_table_id_filter(context: &StreamContext, table_id: Table
     narthex::has_exact_table_id_filter(context, table_id)
 }
 
+pub(crate) fn has_allowed_table_id_filter(
+    context: &StreamContext,
+    allowed_table_ids: &[TableId],
+) -> bool {
+    narthex::has_allowed_table_id_filter(context, allowed_table_ids)
+}
+
 /// Errors are shared too: a failed execution must not restart discovery in another partition.
 #[derive(Default)]
 pub(crate) struct Preparation {

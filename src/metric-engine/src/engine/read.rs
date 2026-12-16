@@ -916,6 +916,42 @@ mod test {
         drop(batches);
         drop(reservation);
         assert_eq!(0, pool.reserved());
+
+        let materialized = scanner
+            .read_live_series_tags_by_table_ids(
+                &[job_id],
+                &[logical_region_id.table_id()],
+                &pool,
+                max_bytes,
+            )
+            .await
+            .unwrap()
+            .expect("the exact allowed table id answers from live indexes");
+        assert_eq!(materialized.batches.len(), 1);
+        assert_eq!(materialized.batches[0].batch.num_rows(), 1);
+        drop(materialized);
+        assert_eq!(0, pool.reserved());
+        assert!(
+            scanner
+                .read_live_series_tags_by_table_ids(
+                    &[job_id],
+                    &[logical_region_id.table_id() + 1],
+                    &pool,
+                    max_bytes,
+                )
+                .await
+                .unwrap()
+                .is_none(),
+            "an allowed table id set that does not match the restriction must refuse"
+        );
+        assert!(
+            scanner
+                .read_live_series_tags_by_table_ids(&[job_id], &[], &pool, max_bytes)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(0, pool.reserved());
     }
 
     /// Writes the same rows to every logical region in four flushes, then
