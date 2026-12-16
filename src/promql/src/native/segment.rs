@@ -132,6 +132,27 @@ fn evaluated_input_window(node: &NativeNode) -> bool {
     matches!(&node.expr, NativeExpr::Window { op, .. } if op.input_grid.is_some())
 }
 
+/// Whether `segment_tree` may cut `node`: the shapes the caller asks for a placement of.
+///
+/// A gathering root is [`InputLocality::SinglePartition`] and a subquery window answers per series
+/// on a grid of its own. Placing either gathers its scan, so cutting a per-series prefix out of it
+/// keeps that scan where it is read; [`cut_as_segment`] decides which prefixes those are. A
+/// partition-local node that cannot run inside a region is placed for the same reason.
+///
+/// A match is not one of them: [`InputLocality::MatchingLocal`] says the router below brings the two
+/// sides of each pairing together, so the node above the match runs in the match's own segment
+/// instead of a stage of its own.
+fn segmentable(node: &NativeNode) -> bool {
+    if evaluated_input_window(node) {
+        return true;
+    }
+    match input_locality(node) {
+        InputLocality::SinglePartition => true,
+        InputLocality::MatchingLocal(_) => false,
+        InputLocality::PartitionLocal => !region_local_segment(node),
+    }
+}
+
 /// Whether a segment over `node` can run inside a region. Shared by `segment_tree` and the
 /// `FusedSeries` arm of `Categorizer::check_extension_plan`; a cut that fails it reads its inputs'
 /// series frames instead of a bare scan.
@@ -448,7 +469,6 @@ pub fn canonical_boundary_stages(
     tree: &NativeTree,
     children: &[LogicalPlan],
     source_tags: &[Vec<String>],
-    grid: &Arc<EvalGrid>,
     time_index: &str,
     tags: &[String],
     metric: &Option<Arc<str>>,
@@ -466,7 +486,7 @@ pub fn canonical_boundary_stages(
     let NativeType::Samples(schema) = &tree.root().output else {
         return None;
     };
-    schema.eval_grid.as_ref()?;
+    let grid = schema.eval_grid.as_ref()?;
     let fields = schema
         .fields
         .iter()
@@ -722,7 +742,6 @@ fn build_evaluated_segment(
             &tree,
             &inputs,
             &local_tags,
-            grid,
             time_index,
             &[],
             &None,
@@ -874,11 +893,7 @@ pub fn segment_tree(
     field_names: FieldNames,
     root_schema: RootSchema,
 ) -> Option<LogicalPlan> {
-    // A subquery window root may read across series even where `input_locality` reports a local
-    // tree, so it is attempted too; `cut_as_segment` admits each cut.
-    if !matches!(input_locality(tree.root()), InputLocality::SinglePartition)
-        && !evaluated_input_window(tree.root())
-    {
+    if !segmentable(tree.root()) {
         return None;
     }
     let mut current_tree = tree.clone();
@@ -888,11 +903,7 @@ pub fn segment_tree(
     let mut first_iteration = true;
     let mut changed = false;
     loop {
-        if !matches!(
-            input_locality(current_tree.root()),
-            InputLocality::SinglePartition
-        ) && !evaluated_input_window(current_tree.root())
-        {
+        if !segmentable(current_tree.root()) {
             break;
         }
         let segment = cut_segments(current_tree.root(), canonical_segmentation);
@@ -911,38 +922,35 @@ pub fn segment_tree(
             .iter()
             .map(|&index| current_source_ids.get(index).copied().flatten())
             .collect::<Vec<_>>();
+        let segmented_cut = |cut: &NativeNode| -> Option<(LogicalPlan, Vec<String>)> {
+            let cut_tree = NativeTree::try_new(cut.clone()).ok()?;
+            let plan = segment_tree(
+                Arc::clone(&promql),
+                &cut_tree,
+                &current_children,
+                &current_tags,
+                bare_scans,
+                per_source,
+                grid,
+                time_index,
+                tags,
+                metric,
+                FusedOutputFormat::SeriesFrame,
+                canonical_segmentation,
+                root_kind,
+                remote_raw_boundary,
+                output_tags_of,
+                field_names,
+                root_schema,
+            )?;
+            Some((plan, output_tags_of(cut, &current_tags)?))
+        };
         for cut in &segment.cut {
             // A cut wrapping a global consumer is segmented recursively, so its inner canonical
             // boundary stays below the consumer.
             let canonical = matches!(cut.expr, NativeExpr::Merge { .. });
             let built = if first_iteration && contains_global_consumer(cut) {
-                let cut_tree = NativeTree::try_new(cut.clone()).ok()?;
-                let plan = segment_tree(
-                    Arc::clone(&promql),
-                    &cut_tree,
-                    &current_children,
-                    &current_tags,
-                    bare_scans,
-                    per_source,
-                    grid,
-                    time_index,
-                    tags,
-                    metric,
-                    FusedOutputFormat::SeriesFrame,
-                    canonical_segmentation,
-                    root_kind,
-                    remote_raw_boundary,
-                    output_tags_of,
-                    field_names,
-                    root_schema,
-                );
-                match plan {
-                    Some(plan) => {
-                        let cut_tags = output_tags_of(cut, &current_tags)?;
-                        Some((plan, cut_tags))
-                    }
-                    None => None,
-                }
+                segmented_cut(cut)
             } else if first_iteration
                 && !canonical
                 && !remote_raw_boundary
@@ -970,6 +978,13 @@ pub fn segment_tree(
                     output_tags_of,
                     field_names,
                 )
+            });
+            // `canonical_boundary_stages` refuses a prefix that is itself a boundary, so a
+            // canonical cut whose prefix is one becomes a segment of its own first.
+            let built = built.or_else(|| {
+                (first_iteration && canonical)
+                    .then(|| segmented_cut(cut))
+                    .flatten()
             });
             let (plan, cut_tags) = built?;
             inputs.push(plan);
@@ -1027,7 +1042,6 @@ pub fn segment_tree(
             &parent,
             &inputs,
             &child_tags,
-            grid,
             time_index,
             tags,
             metric,

@@ -49,6 +49,7 @@ use tower::{Layer, ServiceBuilder};
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::decompression::RequestDecompressionLayer;
+use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
 
 use self::authorize::AuthState;
@@ -1464,6 +1465,9 @@ impl HttpServer {
     }
 
     fn route_sql<S>(api_state: ApiState, batch_body_limit: usize) -> Router<S> {
+        let hostname = hostname::get()
+            .ok()
+            .and_then(|name| HeaderValue::from_str(&name.to_string_lossy()).ok());
         Router::new()
             .route(
                 "/capabilities",
@@ -1483,12 +1487,17 @@ impl HttpServer {
             )
             .route(
                 "/sql",
-                routing::get(handler::sql).post(handler::sql).layer(
-                    middleware::from_fn_with_state(
+                routing::get(handler::sql)
+                    .post(handler::sql)
+                    .layer::<_, Infallible>(middleware::from_fn_with_state(
                         BatchingProtocol::HttpSql,
                         set_http_write_batching,
-                    ),
-                ),
+                    ))
+                    // Tells clients behind a load balancer whose logs to read.
+                    .layer(SetResponseHeaderLayer::overriding(
+                        header::GREPTIME_DB_HEADER_HOSTNAME.clone(),
+                        hostname,
+                    )),
             )
             .route(
                 "/sql/parse",
@@ -1937,6 +1946,36 @@ mod test {
         assert_eq!(
             response.json::<serde_json::Value>().await,
             serde_json::json!({"auth_required": false, "methods": []})
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sql_response_names_host_only_after_auth() {
+        let (tx, _rx) = mpsc::channel(100);
+        let provider =
+            auth::static_user_provider_from_option("static_user_provider:cmd:user=password")
+                .unwrap();
+        let server = HttpServerBuilder::new(HttpOptions::default())
+            .with_sql_handler(Arc::new(DummyInstance { _tx: tx }))
+            .with_user_provider(Arc::new(provider))
+            .build();
+        let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+        let host_header = &header::GREPTIME_DB_HEADER_HOSTNAME;
+
+        let response = client.post("/v1/sql").send().await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(!response.headers().contains_key(host_header));
+
+        // The missing `sql` parameter fails the request, and errors name the host too.
+        let response = client
+            .get("/v1/sql")
+            .header("Authorization", "Basic dXNlcjpwYXNzd29yZA==")
+            .send()
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers().get(host_header).unwrap(),
+            hostname::get().unwrap().to_str().unwrap()
         );
     }
 
