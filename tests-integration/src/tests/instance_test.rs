@@ -5423,21 +5423,15 @@ async fn test_exemplar_source_tag_reconciliation() {
         exemplar("first", "later", "present"),
     ];
     let requests = ExemplarBatch::try_new(exemplars.clone()).unwrap();
-    let tsids = exemplars
-        .iter()
-        .map(|exemplar| exemplar.tsid().to_string())
-        .collect::<Vec<_>>();
     frontend
         .write_exemplars_prepared(requests, QueryContext::arc())
         .await
         .unwrap();
-    let mut source_ids = BTreeMap::new();
     for (name, expected) in [
         ("first", vec!["first_only", "later"]),
         ("second", vec!["second_only"]),
     ] {
         let info = get_table(frontend, name).await.table_info();
-        source_ids.insert(name, info.table_id());
         let tags = info
             .meta
             .primary_key_indices
@@ -5459,15 +5453,15 @@ async fn test_exemplar_source_tag_reconciliation() {
         .await
         .unwrap();
     assert_eq!(before.len(), 3);
-    for (exemplar, tsid) in exemplars.iter().zip(tsids) {
+    // The stored source IDs stay out of the reported labels.
+    for exemplar in &exemplars {
         let mut expected = (*exemplar.series_labels).clone();
         expected.insert("__name__".into(), exemplar.metric.to_string());
-        expected.insert(
-            "__table_id".into(),
-            source_ids[exemplar.metric.as_ref()].to_string(),
-        );
-        expected.insert("__tsid".into(), tsid);
         assert!(before.iter().any(|series| series.series_labels == expected));
+    }
+    for series in &before {
+        assert!(!series.series_labels.contains_key("__table_id"));
+        assert!(!series.series_labels.contains_key("__tsid"));
     }
 
     // Disabled automatic DDL and malformed values must not add source tags.
@@ -5513,16 +5507,46 @@ async fn test_exemplar_source_tag_reconciliation() {
         .query_exemplars(query(), QueryContext::arc())
         .await
         .unwrap();
+    // Dropping the source prunes its tags; with the stored IDs gone from the
+    // labels, the two pruned `first` series share one label set and merge into
+    // a single entry, keeping both observations.
     let mut pruned = before.clone();
     for series in &mut pruned {
         series.series_labels.remove("first_only");
         series.series_labels.remove("later");
     }
-    assert_eq!(pruned, after);
+    pruned.sort_by(|a, b| a.series_labels.cmp(&b.series_labels));
+    let mut merged: Vec<servers::exemplar::query::Series> = Vec::new();
+    for series in pruned {
+        if let Some(last) = merged.last_mut()
+            && last.series_labels == series.series_labels
+        {
+            last.exemplars.extend(series.exemplars);
+            last.exemplars.sort_by(|a, b| {
+                a.labels
+                    .cmp(&b.labels)
+                    .then(a.timestamp.total_cmp(&b.timestamp))
+            });
+            continue;
+        }
+        merged.push(series);
+    }
+    assert_eq!(merged, after);
     assert_eq!(
         after.len(),
-        3,
-        "stored IDs must keep pruned series distinct"
+        2,
+        "series that share a public label set merge into one entry"
+    );
+    let first = after
+        .iter()
+        .find(|series| {
+            series.series_labels == BTreeMap::from([("__name__".into(), "first".to_string())])
+        })
+        .unwrap();
+    assert_eq!(
+        first.exemplars.len(),
+        2,
+        "both pruned observations survive the merge"
     );
     let filtered = frontend
         .query_exemplars(
@@ -5534,8 +5558,8 @@ async fn test_exemplar_source_tag_reconciliation() {
     assert_eq!(filtered.len(), 1);
     assert!(!filtered[0].series_labels.contains_key("later"));
     assert_eq!(
-        filtered[0].series_labels["__table_id"],
-        source_ids["first"].to_string()
+        filtered[0].series_labels,
+        BTreeMap::from([("__name__".into(), "first".to_string())])
     );
     for expression in [
         "{__name__=~\"first|second\"}",
@@ -6134,8 +6158,11 @@ async fn test_exemplar_query_bounds_and_malformed_rows(
             assert!(response.get("warnings").is_none(), "{response}");
         }
         if series > 0 {
-            assert_eq!(response["data"][0]["seriesLabels"]["__table_id"], "42");
-            assert_eq!(response["data"][0]["seriesLabels"]["__tsid"], "7");
+            assert_eq!(
+                response["data"][0]["seriesLabels"],
+                serde_json::json!({"__name__": "metric", "job": "api"}),
+                "{response}"
+            );
             assert_eq!(
                 response["data"][0]["exemplars"].as_array().unwrap().len(),
                 2,

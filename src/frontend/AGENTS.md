@@ -56,7 +56,9 @@ including caches owned by pipeline and protocol handlers.
   before resolving logical schemas or calling
   `PromQueryInterceptor::pre_execute_exemplars`. Exact metric selectors project
   the union of current logical-table tags; broad or unresolved selectors retain
-  all tags. Responses include the stored `__table_id` and `__tsid` as string labels.
+  all tags. Responses report only public labels: series that share a label set
+  merge into one entry, while the stored source IDs stay in the observation key
+  so distinct stored rows are not deduplicated against each other.
   The process ticket retains the configured slow-query timer through collection;
   its query text includes the expression and inclusive nanosecond scan bounds.
 - **Logical-table batch DDL** (`instance.rs`): dedicated SQL handler → bounded
