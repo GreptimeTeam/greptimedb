@@ -299,13 +299,7 @@ impl Instance {
                         && name_matchers[0].op != MatchOp::Equal
                         && !name_matchers[0].is_match("")
                         && vector_selector.as_ref().is_some_and(|selector| {
-                            selector.name.is_none()
-                                && selector.matchers.or_matchers.is_empty()
-                                && !selector
-                                    .matchers
-                                    .matchers
-                                    .iter()
-                                    .any(|matcher| matcher.name == FIELD_NAME_LABEL)
+                            selector.name.is_none() && selector.matchers.or_matchers.is_empty()
                         });
                     if !expandable {
                         return InvalidQuerySnafu {
