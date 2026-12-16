@@ -221,7 +221,7 @@ fn native_planned(
 }
 
 /// Whether `tree` is one direct float window over one raw scan input.
-fn direct_float_window(tree: &NativeTree) -> bool {
+pub(crate) fn direct_float_window(tree: &NativeTree) -> bool {
     let NativeType::Samples(schema) = &tree.root().output else {
         return false;
     };
