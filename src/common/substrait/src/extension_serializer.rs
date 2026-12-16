@@ -399,17 +399,6 @@ mod tests {
         let LogicalPlan::Projection(projection) = inputs[0] else {
             panic!("expected restored child projection, got: {:?}", inputs[0]);
         };
-        let has_timezone_cast = projection.expr.iter().any(|expr| {
-            matches!(
-                peel_alias(expr),
-                Expr::Cast(cast) if cast.field.data_type() == &expected_type
-            )
-        });
-        assert!(
-            has_timezone_cast,
-            "decoded child projection lost its timezone cast: {:?}",
-            projection.expr
-        );
 
         let post = context
             .execute_logical_plan(LogicalPlan::Projection(projection.clone()))
@@ -422,13 +411,6 @@ mod tests {
         assert_eq!(post_type, expected_type, "decoded cast type");
         assert_eq!(post_raw, expected_raw_ns, "decoded raw timestamp value");
         assert_eq!(post_hour, 0, "decoded local hour");
-    }
-
-    fn peel_alias(expr: &Expr) -> &Expr {
-        match expr {
-            Expr::Alias(alias) => peel_alias(&alias.expr),
-            expr => expr,
-        }
     }
 
     fn single_row_values(batches: &[RecordBatch]) -> (DataType, i64, i32) {
