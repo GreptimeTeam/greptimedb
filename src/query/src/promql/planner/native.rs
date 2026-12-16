@@ -1335,32 +1335,24 @@ impl PromPlanner {
                         )?);
                         continue;
                     }
-                    // One `=` `__field__` matcher names the single column the selector reads: a
-                    // candidate whose metadata lacks it selects nothing there, as a table a label
-                    // matcher cannot satisfy selects nothing, so it is not a source of this
-                    // selector. Any other field selection is a condition over the table's own
-                    // columns, which only that table decides, so every candidate is kept and each
-                    // states its own outcome. Resolved over the candidates the scope left and
-                    // before any of them is planned, so a table outside the scope is neither read
-                    // nor named.
+                    // A single `=` `__field__` matcher names the column the selector reads, so a
+                    // candidate lacking it is not a source; any other field selection stays for
+                    // each candidate to decide its own outcome. Applied after scope filtering and
+                    // before planning, so an out-of-scope table is neither read nor named.
                     if let Some([field]) = self.ctx.field_column_matcher.as_deref()
                         && field.op == MatchOp::Equal
                     {
-                        let mut carrying = Vec::with_capacity(metrics.len());
-                        for table in &metrics {
-                            if table
+                        let carries_field = |table: &table::TableRef| {
+                            table
                                 .table_info()
                                 .meta
                                 .field_column_names()
                                 .any(|column| column == &field.value)
-                            {
-                                carrying.push(table.clone());
-                            }
-                        }
-                        // A statement no candidate can answer keeps the refusal one table alone
-                        // states, which the candidates below report with their own field columns.
-                        if !carrying.is_empty() {
-                            metrics = carrying;
+                        };
+                        // No candidate carries the field: keep the candidates so the refusal one
+                        // table alone states is still reported with its own field columns.
+                        if metrics.iter().any(&carries_field) {
+                            metrics.retain(carries_field);
                         }
                     }
                     if metrics.len() > MAX_DISCOVERED_METRICS {
