@@ -1,0 +1,109 @@
+.github/ci/scope-rules.toml
+  s_0ae850e36a278a::t_4b8a6c6041081b 89
+Cargo.lock
+  s_0ae850e36a278a::t_26076c593f9567 2235,5826,5843-5875,15692
+Cargo.toml
+  s_0ae850e36a278a::t_5d7430d407e9c6 53,377
+src/cmd/Cargo.toml
+  s_0ae850e36a278a::t_80221e5b22844e 87
+src/cmd/src/frontend.rs
+  s_0ae850e36a278a::t_280161fe7fd9e5 47,561
+src/cmd/src/standalone.rs
+  s_0ae850e36a278a::t_94bc066ded5dee 67,771
+src/frontend-server/Cargo.toml
+  s_0ae850e36a278a::t_22880b4fd2d5c2 1-40
+src/frontend-server/src/lib.rs
+  s_0ae850e36a278a::t_657d45349d3624 15-19,34-37,62-63,77,575,582,586,610-611,626,666,986,990,1028,1085,1092,1096,1100,1117-1118,1127-1129,1132,1140-1141,1159-1160,1180,1184,1201,1234,1238,1255,1349
+src/frontend-server/src/lifecycle_tests.rs
+  s_0ae850e36a278a::t_18d8a5cc5d666f 1-498
+src/frontend/AGENTS.md
+  s_0ae850e36a278a::t_91a5a015ced072 16-18,38,80,124,147
+src/frontend/Cargo.toml
+  s_0ae850e36a278a::t_0cd3d909fae985 8,74,96
+src/frontend/src/error.rs
+  s_0ae850e36a278a::t_995e0ec20c16ed 56,63,202,216,223
+src/frontend/src/frontend.rs
+  s_0ae850e36a278a::t_cd142b89fd652e 31-33,163,238-240
+src/frontend/src/heartbeat.rs
+  s_0ae850e36a278a::t_0f7b36585aefea 760-762
+src/frontend/src/instance.rs
+  s_0ae850e36a278a::t_63cc5d20849938 89-91,94,97-98,138-139,254-268,284-285,927,2010,2012,2131
+src/frontend/src/instance/builder.rs
+  s_0ae850e36a278a::t_733fd3dfd5b82c 56-58,128-130
+src/frontend/src/instance/copy_in.rs
+  s_0ae850e36a278a::t_bd493b3e919cd6 24-25,101,122,128
+src/frontend/src/instance/dashboard.rs
+  s_0ae850e36a278a::t_d962e0e9d0bfee 45,49,184,254,305,389,416,467,473,485-488,521
+src/frontend/src/instance/entity_graph.rs
+  s_0ae850e36a278a::t_f860290f4717c7 232
+src/frontend/src/instance/exemplar.rs
+  s_0ae850e36a278a::t_77e24290acf643 40-43
+src/frontend/src/instance/grpc.rs
+  s_0ae850e36a278a::t_62f610d59a33fa 43-46,356,458
+src/frontend/src/instance/influxdb.rs
+  s_0ae850e36a278a::t_5d4e5b4aa72f88 26-29,59,97,112,178
+src/frontend/src/instance/jaeger.rs
+  s_0ae850e36a278a::t_2d49920360414b 44,47-48,53
+src/frontend/src/instance/log_handler.rs
+  s_0ae850e36a278a::t_7a2b9ef1843e9e 27,30-31,85
+src/frontend/src/instance/logical_batcher.rs
+  s_0ae850e36a278a::t_dd75ead9dae32b 19-23,68-69
+src/frontend/src/instance/logs.rs
+  s_0ae850e36a278a::t_7fcdbed472658e 22-24
+src/frontend/src/instance/opentsdb.rs
+  s_0ae850e36a278a::t_abc31d31908c41 24-27
+src/frontend/src/instance/otlp.rs
+  s_0ae850e36a278a::t_5b3058cb3c3fa7 40-47,50,114,185,205,240,407,445
+src/frontend/src/instance/otlp/trace_ingest.rs
+  s_0ae850e36a278a::t_aa66b1249c296f 37-45,2209,2463
+src/frontend/src/instance/otlp/trace_types.rs
+  s_0ae850e36a278a::t_ceb65ecbc124fa 17-18,97,265
+src/frontend/src/instance/prom_store.rs
+  s_0ae850e36a278a::t_381b34a4f2d16f 49-57,528,563,640
+src/frontend/src/instance/promql.rs
+  s_0ae850e36a278a::t_236fbcf77c008e 32
+src/frontend/src/instance/promql_rollup_cache.rs
+  s_0ae850e36a278a::t_eb1cdebd1cf5d2 36
+src/frontend/src/promql_query_cache.rs
+  s_0ae850e36a278a::t_d36b9a31049487 46
+src/frontend/src/service_config/mysql.rs
+  s_0ae850e36a278a::t_e38d3719075fb9 16
+src/frontend/src/service_config/pending_rows_batcher.rs
+  s_0ae850e36a278a::t_6def1772dbe312 20,114,119
+src/frontend/src/service_config/postgres.rs
+  s_0ae850e36a278a::t_d0f895338019da 17-18
+src/frontend/src/service_config/prom_store.rs
+  s_0ae850e36a278a::t_f1c6a38971ad27 20
+tests-integration/Cargo.toml
+  s_0ae850e36a278a::t_98c73a59ab91bd 51
+tests-integration/src/cluster.rs
+  s_0ae850e36a278a::t_35d937fba6d2c7 58,766
+tests-integration/src/otlp.rs
+  s_0ae850e36a278a::t_5c97a1648c4506 1124,1141-1142,1251,1273-1274,1360,1387-1388,3404
+tests-integration/src/prom_store.rs
+  s_0ae850e36a278a::t_41a97b99c6058b 844,858-859
+tests-integration/src/standalone.rs
+  s_0ae850e36a278a::t_cae6bbb01882d8 56,416
+tests-integration/src/tests/postgres_copy_in_test.rs
+  s_0ae850e36a278a::t_8d291945ff161c 1844,1924,2807,2966-2968
+tests-integration/tests/sql.rs
+  s_0ae850e36a278a::t_cb8251f078facb 2821,2859-2862,3006,3053-3056,3111,3123-3126
+tests-integration/tests/truncate.rs
+  s_0ae850e36a278a::t_faaa6ee2f9fff0 306-312
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "10725bb0b13db917e283e88dc06496f8c4ac4bba",
+  "prompts": {},
+  "sessions": {
+    "s_0ae850e36a278a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27eac-3c65-71d1-9f61-5edf72504804",
+        "model": "unknown"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
