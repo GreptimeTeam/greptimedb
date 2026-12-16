@@ -114,7 +114,8 @@ lazy_static! {
     pub static ref WRITE_REJECT_TOTAL: IntCounter =
         register_int_counter!("greptime_mito_write_reject_total", "mito write reject total").unwrap();
     /// Elapsed time of each write stage. The `write_wal` stage runs from a batch's WAL
-    /// submission until the worker applies the batch, after the batches submitted before it.
+    /// submission until the worker applies the batch, after the batches submitted before it. A
+    /// batch without WAL entries has no such stage.
     pub static ref WRITE_STAGE_ELAPSED: HistogramVec = register_histogram_vec!(
             "greptime_mito_write_stage_elapsed",
             "mito write stage elapsed",

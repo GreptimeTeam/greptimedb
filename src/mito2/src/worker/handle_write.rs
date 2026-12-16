@@ -237,11 +237,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .regions
             .iter()
             .any(|(region, _)| stalled.contains_key(&region.region_id));
-        observe_write_wal(write.submitted_at);
-        if let Some(result) = result
-            && !complete_wal(result, &mut write.region_ctxs)
-        {
-            return;
+        if let Some(result) = result {
+            observe_write_wal(write.submitted_at);
+            if !complete_wal(result, &mut write.region_ctxs) {
+                return;
+            }
         }
         self.listener.on_write_wal_end().await;
         self.fail_writes_after_lease_expiry(&mut write.region_ctxs);
@@ -637,8 +637,8 @@ impl<S> RegionWorkerLoop<S> {
                 continue;
             }
 
-            // The write buffer limits count rows, so a write without rows must not wait in the
-            // queue of writes in flight.
+            // The write buffer limits count estimated bytes, so a write without rows adds nothing
+            // and must not wait in the queue of writes in flight.
             if sender_req.request.rows.rows.is_empty() {
                 sender_req.sender.send(Ok(0));
                 continue;
@@ -898,8 +898,9 @@ impl DrainReason {
     }
 }
 
-/// A write whose WAL entries were submitted and whose memtables are not written yet.
-pub(crate) struct InFlightWrite {
+/// A write the worker has submitted, with its WAL entries if it has any, and has not written to
+/// the memtables yet.
+struct InFlightWrite {
     region_ctxs: HashMap<RegionId, RegionWriteCtx>,
     /// `None` if the write has no WAL entry.
     ticket: Option<WalTicket>,
@@ -1024,8 +1025,8 @@ impl InFlightWrites {
     }
 }
 
-/// Observes the time from a batch's WAL submission until the worker applies it or the
-/// submission fails.
+/// Observes the time from the WAL submission of a batch with WAL entries until the worker applies
+/// it or the submission fails.
 fn observe_write_wal(submitted_at: Instant) {
     WRITE_STAGE_ELAPSED
         .with_label_values(&["write_wal"])

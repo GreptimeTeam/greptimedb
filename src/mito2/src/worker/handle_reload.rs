@@ -27,26 +27,23 @@ use crate::region::{MitoRegion, MitoRegionRef};
 use crate::request::{BackgroundNotify, WorkerRequest, WorkerRequestWithTime};
 use crate::worker::RegionWorkerLoop;
 
+/// Logs that a region whose reload is due is not a Follower, so it is not reloaded.
+pub(crate) fn warn_reload_refused(region: &MitoRegionRef) {
+    warn!(
+        "Region {} waits for a reload but is {:?}, not reloading it",
+        region.region_id,
+        region.state()
+    );
+}
+
 impl<S: LogStore> RegionWorkerLoop<S> {
-    /// Returns whether the region waits for a reload that may start now. A flush of the old
-    /// instance would report to the replacement, so the reload waits until the flush reports
-    /// here, which checks again.
-    pub(crate) fn can_start_reload(&self, region: &MitoRegionRef) -> bool {
-        let region_id = region.region_id;
-        if !region.manifest_ctx.is_reload_pending()
-            || self.catchup_regions.is_region_exists(region_id)
-            || self.flush_scheduler.is_flush_requested(region_id)
-        {
-            return false;
-        }
-        if !region.is_follower() {
-            warn!(
-                "Region {region_id} waits for a reload but is {:?}, not reloading it",
-                region.state()
-            );
-            return false;
-        }
-        true
+    /// Returns whether the region waits for a reload that no catchup, other reload or flush of it
+    /// holds back. A flush of the old instance would report to the replacement, so the reload
+    /// waits until the flush reports here, which checks again.
+    pub(crate) fn is_reload_due(&self, region: &MitoRegionRef) -> bool {
+        region.manifest_ctx.is_reload_pending()
+            && !self.catchup_regions.is_region_exists(region.region_id)
+            && !self.flush_scheduler.is_flush_requested(region.region_id)
     }
 
     /// Starts reloading the region from its manifest and this node's WAL if a manifest version
@@ -56,7 +53,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let Some(region) = self.regions.get_region(region_id) else {
             return;
         };
-        if !self.can_start_reload(&region) {
+        if !self.is_reload_due(&region) {
+            return;
+        }
+        if !region.is_follower() {
+            warn_reload_refused(&region);
             return;
         }
         // The worker drained its writes in flight before it got here and a Follower takes no

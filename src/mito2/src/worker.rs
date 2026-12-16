@@ -104,6 +104,7 @@ use crate::time_provider::{StdTimeProvider, TimeProviderRef};
 use crate::wal::Wal;
 use crate::worker::handle_flush::StagingRegionsRef;
 use crate::worker::handle_manifest::RegionEditQueues;
+use crate::worker::handle_reload::warn_reload_refused;
 use crate::worker::handle_write::{DrainReason, InFlightWrites};
 
 /// Identifier for a worker.
@@ -1845,8 +1846,15 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         }
         // A reload reads the region's last entry id, which must cover every acknowledged write.
-        let mut reloads = self.regions.list_regions();
-        reloads.retain(|region| self.can_start_reload(region));
+        let (reloads, refused): (Vec<_>, Vec<_>) = self
+            .regions
+            .list_regions()
+            .into_iter()
+            .filter(|region| self.is_reload_due(region))
+            .partition(|region| region.is_follower());
+        for region in refused {
+            warn_reload_refused(&region);
+        }
         if !reloads.is_empty() {
             self.drain_writes(DrainReason::Periodical).await;
         }

@@ -327,8 +327,8 @@ pub(crate) fn region_write_buffer_size(
     (size.as_bytes() > 0).then_some(size.as_bytes() as usize)
 }
 
-/// Returns the pressure state of a region's write buffer. The writes in flight count as memtable
-/// usage that a flush cannot release yet.
+/// Returns the pressure state of a region's write buffer. Writes in flight add to the pressure
+/// that stalls and rejects writes. They do not trigger a flush, which cannot release them yet.
 fn region_write_buffer_status(
     version: &VersionRef,
     default_region_write_buffer_size: ReadableSize,
