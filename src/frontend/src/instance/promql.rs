@@ -19,7 +19,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use auth::PermissionTableTarget;
 use client::OutputData;
+use common_catalog::format_full_table_name;
 use common_error::ext::{BoxedError, ErrorExt};
 use common_error::status_code::StatusCode;
 use common_recordbatch::{RecordBatch, util};
@@ -27,30 +29,29 @@ use common_telemetry::tracing;
 use datafusion::common::DFSchemaRef;
 use datafusion_expr::{Expr, LogicalPlan};
 use datatypes::arrow::array::{Array, UInt32Array};
-use promql_parser::label::{Matcher, Matchers};
+use promql_parser::label::{MatchOp, Matcher, Matchers};
 use query::promql;
 use query::promql::planner::PromPlanner;
-use servers::error::{self as server_error, ExecuteQuerySnafu, InvalidQuerySnafu};
-use servers::prom_store::METRIC_NAME_LABEL;
+use servers::error::{self as server_error, ExecuteQuerySnafu};
+use servers::prom_store::{FIELD_NAME_LABEL, METRIC_NAME_LABEL, is_database_selection_label};
 use servers::prometheus;
 use servers::prometheus_handler::{
-    MetadataPurpose, MetadataQueryResult, MetadataQueryTime, MetadataSelector, ParsedPromQuery,
-    execute_legacy_metadata_queries, expand_metric_name_queries,
+    MetadataPurpose, MetadataQueryResult, MetadataQueryTime, MetadataSelector, metric_name_matches,
 };
 use session::context::QueryContextRef;
-use snafu::ResultExt;
+use snafu::{OptionExt, ResultExt};
 use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
 use store_api::storage::TableId;
 use table::TableRef;
 
 use crate::error::{
-    CollectRecordbatchSnafu, ExecLogicalPlanSnafu, PrometheusLabelValuesQueryPlanSnafu,
-    PrometheusMetricNamesQueryPlanSnafu, ReadTableSnafu, Result, TableSnafu,
-    UnexpectedColumnTypeSnafu,
+    CatalogSnafu, CollectRecordbatchSnafu, ExecLogicalPlanSnafu,
+    PrometheusLabelValuesQueryPlanSnafu, PrometheusMetricNamesQueryPlanSnafu, ReadTableSnafu,
+    Result, TableNotFoundSnafu, TableSnafu, UnexpectedColumnTypeSnafu,
 };
 use crate::instance::Instance;
 use crate::instance::promql::discovery::{
-    ExactMetricResolution, MetadataScanCandidate, PhysicalMetricMember, logical_metric_label_scan,
+    MetadataScanCandidate, PhysicalMetricMember, logical_metric_label_scan,
 };
 use crate::instance::promql::permission::check_metadata_permissions;
 
@@ -180,116 +181,56 @@ impl Instance {
         ctx: &QueryContextRef,
     ) -> server_error::Result<MetadataQueryResult> {
         check_metadata_permissions(self, &selectors, ctx).await?;
+        if let MetadataPurpose::LabelValues(label_name) = &purpose
+            && (label_name == METRIC_NAME_LABEL
+                || label_name == FIELD_NAME_LABEL
+                || is_database_selection_label(label_name))
+        {
+            return self
+                .handle_special_label_values(label_name, selectors, time, ctx)
+                .await;
+        }
         let start = time.start;
         let end = time.end;
 
         let mut result = MetadataQueryResult::default();
-        let mut legacy_queries = Vec::new();
         for selector in selectors {
-            let plain = selector.is_plain();
-            let legacy_series = selector.is_legacy_series_expandable();
             let MetadataSelector {
-                query,
                 schema,
                 name_matchers,
                 matchers,
                 exact_metric,
                 ..
             } = selector;
-            let mut candidates = Vec::new();
-            if let Some(metric) = exact_metric {
-                match self
-                    .resolve_exact_metric(&purpose, &metric, &schema, &name_matchers, plain, ctx)
+            let candidates = if let Some(metric) = exact_metric {
+                self.resolve_exact_metric(&metric, &schema, &name_matchers, ctx)
                     .await?
-                {
-                    None => continue,
-                    Some(ExactMetricResolution::Legacy) => {
-                        legacy_queries
-                            .extend(legacy_prom_queries(&purpose, &time, query, None, ctx)?);
-                        continue;
-                    }
-                    Some(ExactMetricResolution::Candidate(candidate)) => {
-                        candidates.push(candidate);
-                    }
-                }
+                    .into_iter()
+                    .collect::<Vec<_>>()
             } else {
-                if !plain && !(matches!(&purpose, MetadataPurpose::Series) && legacy_series) {
-                    return InvalidQuerySnafu {
-                        reason: "unsupported selector shape".to_string(),
-                    }
-                    .fail();
-                }
-                let (narthex_candidates, legacy_names) = self
-                    .metadata_candidate_tables(&purpose, &matchers, &schema, &name_matchers, ctx)
-                    .await?;
-                if !plain {
-                    if !narthex_candidates.is_empty() {
-                        return InvalidQuerySnafu {
-                            reason: "unsupported selector shape".to_string(),
-                        }
-                        .fail();
-                    }
-                    if !legacy_names.is_empty() {
-                        legacy_queries.extend(legacy_prom_queries(
-                            &purpose,
-                            &time,
-                            query,
-                            Some(legacy_names),
-                            ctx,
-                        )?);
-                    }
-                    continue;
-                }
-                if matches!(&purpose, MetadataPurpose::Series)
-                    && legacy_series
-                    && !legacy_names.is_empty()
-                {
-                    legacy_queries.extend(legacy_prom_queries(
-                        &purpose,
-                        &time,
-                        query,
-                        Some(legacy_names),
-                        ctx,
-                    )?);
-                }
-                candidates.extend(narthex_candidates);
-            }
+                self.metadata_candidate_tables(&purpose, &matchers, &schema, &name_matchers, ctx)
+                    .await?
+            };
 
             for candidate in candidates {
                 match candidate {
-                    MetadataScanCandidate::Logical { table, is_narthex } => match &purpose {
+                    MetadataScanCandidate::Logical { table } => match &purpose {
                         MetadataPurpose::Labels | MetadataPurpose::Series => {
-                            let Some((tag_names, table_matchers)) =
-                                logical_metric_label_scan(&table, None, matchers.clone())
-                            else {
-                                continue;
-                            };
-                            let batches = map_server_query_result(
-                                self.scan_distinct_series_labels(
-                                    table.clone(),
-                                    table_matchers,
-                                    tag_names.clone(),
+                            let rows = self
+                                .scan_series_candidate(
+                                    MetadataScanCandidate::Logical { table },
+                                    matchers.clone(),
                                     start,
                                     end,
                                     ctx,
                                 )
-                                .await,
-                            )?;
-                            let rows = collect_series_label_rows(batches, &tag_names);
-                            let metric = table.table_info().name.clone();
-                            record_series_rows(
-                                &purpose,
-                                rows.into_iter()
-                                    .map(|labels| (metric.clone(), labels))
-                                    .collect(),
-                                &mut result,
-                            );
+                                .await?;
+                            record_series_rows(&purpose, rows, &mut result);
                         }
                         MetadataPurpose::LabelValues(label_name) => {
                             let values = self
                                 .scan_label_values(
                                     &table,
-                                    is_narthex,
                                     label_name,
                                     matchers.clone(),
                                     start,
@@ -307,25 +248,20 @@ impl Instance {
                         tag_matchers,
                     } => match &purpose {
                         MetadataPurpose::Labels | MetadataPurpose::Series => {
-                            let table_name = physical.table_info().full_table_name();
-                            let batches = map_server_query_result(
-                                self.scan_physical_metric_metadata(
-                                    physical,
-                                    &members,
-                                    tag_matchers,
-                                    columns.clone(),
+                            let rows = self
+                                .scan_series_candidate(
+                                    MetadataScanCandidate::Physical {
+                                        physical,
+                                        members,
+                                        columns,
+                                        tag_matchers,
+                                    },
+                                    matchers.clone(),
                                     start,
                                     end,
                                     ctx,
                                 )
-                                .await,
-                            )?;
-                            let rows = map_server_query_result(collect_physical_series_labels(
-                                batches,
-                                &table_name,
-                                &members,
-                                &columns,
-                            ))?;
+                                .await?;
                             record_series_rows(&purpose, rows, &mut result);
                         }
                         MetadataPurpose::LabelValues(_) => {
@@ -350,8 +286,231 @@ impl Instance {
                 }
             }
         }
-        execute_legacy_metadata_queries(self, &purpose, &mut result, legacy_queries, ctx).await?;
         Ok(result)
+    }
+
+    async fn scan_series_candidate(
+        &self,
+        candidate: MetadataScanCandidate,
+        matchers: Vec<Matcher>,
+        start: Option<SystemTime>,
+        end: Option<SystemTime>,
+        ctx: &QueryContextRef,
+    ) -> server_error::Result<Vec<(String, BTreeMap<String, String>)>> {
+        match candidate {
+            MetadataScanCandidate::Logical { table } => {
+                let Some((tag_names, table_matchers)) =
+                    logical_metric_label_scan(&table, None, matchers)
+                else {
+                    return Ok(Vec::new());
+                };
+                let batches = map_server_query_result(
+                    self.scan_distinct_series_labels(
+                        table.clone(),
+                        table_matchers,
+                        tag_names.clone(),
+                        start,
+                        end,
+                        ctx,
+                    )
+                    .await,
+                )?;
+                let metric = table.table_info().name.clone();
+                Ok(collect_series_label_rows(batches, &tag_names)
+                    .into_iter()
+                    .map(|labels| (metric.clone(), labels))
+                    .collect())
+            }
+            MetadataScanCandidate::Physical {
+                physical,
+                members,
+                columns,
+                tag_matchers,
+            } => {
+                let table_name = physical.table_info().full_table_name();
+                let batches = map_server_query_result(
+                    self.scan_physical_metric_metadata(
+                        physical,
+                        &members,
+                        tag_matchers,
+                        columns.clone(),
+                        start,
+                        end,
+                        ctx,
+                    )
+                    .await,
+                )?;
+                map_server_query_result(collect_physical_series_labels(
+                    batches,
+                    &table_name,
+                    &members,
+                    &columns,
+                ))
+            }
+        }
+    }
+
+    async fn handle_special_label_values(
+        &self,
+        label_name: &str,
+        selectors: Vec<MetadataSelector>,
+        time: MetadataQueryTime,
+        ctx: &QueryContextRef,
+    ) -> server_error::Result<MetadataQueryResult> {
+        let start = time.start;
+        let end = time.end;
+        let mut result = MetadataQueryResult::default();
+        if label_name == METRIC_NAME_LABEL {
+            let mut names = BTreeSet::new();
+            for selector in selectors {
+                let MetadataSelector {
+                    schema,
+                    name_matchers,
+                    matchers,
+                    exact_metric,
+                    ..
+                } = selector;
+                let Some(name_matchers) =
+                    metric_name_selector_matchers(&name_matchers, exact_metric.as_deref())
+                else {
+                    continue;
+                };
+                let ordinary_matchers = matchers
+                    .into_iter()
+                    .filter(is_ordinary_label_matcher)
+                    .collect::<Vec<_>>();
+                if ordinary_matchers.is_empty() {
+                    self.collect_narthex_names(&schema, &name_matchers, ctx, &mut names)
+                        .await?;
+                } else {
+                    let candidates = self
+                        .metadata_candidate_tables(
+                            &MetadataPurpose::Series,
+                            &ordinary_matchers,
+                            &schema,
+                            &name_matchers,
+                            ctx,
+                        )
+                        .await?;
+                    for candidate in candidates {
+                        let rows = self
+                            .scan_series_candidate(
+                                candidate,
+                                ordinary_matchers.clone(),
+                                start,
+                                end,
+                                ctx,
+                            )
+                            .await?;
+                        names.extend(rows.into_iter().map(|(name, _)| name));
+                    }
+                }
+            }
+            result.values = names.into_iter().collect();
+        } else if label_name == FIELD_NAME_LABEL {
+            let mut fields = BTreeSet::new();
+            for selector in selectors {
+                let MetadataSelector {
+                    schema,
+                    name_matchers,
+                    matchers,
+                    exact_metric,
+                    ..
+                } = selector;
+                let Some(name_matchers) =
+                    metric_name_selector_matchers(&name_matchers, exact_metric.as_deref())
+                else {
+                    continue;
+                };
+                if name_matchers.is_empty() && !matchers.is_empty() {
+                    continue;
+                }
+                self.collect_narthex_fields(&schema, &name_matchers, ctx, &mut fields)
+                    .await?;
+            }
+            result.values = fields.into_iter().collect();
+        } else if is_database_selection_label(label_name) {
+            let candidate_schemas = map_server_query_result(
+                self.catalog_manager
+                    .schema_names(ctx.current_catalog(), Some(ctx))
+                    .await
+                    .context(CatalogSnafu),
+            )?;
+            let candidate_schemas =
+                permission::filter_metadata_schema_names(self, candidate_schemas, ctx).await?;
+            let mut schemas = BTreeSet::new();
+            for selector in selectors {
+                let MetadataSelector {
+                    name_matchers,
+                    matchers,
+                    exact_metric,
+                    ..
+                } = selector;
+                let Some(name_matchers) =
+                    metric_name_selector_matchers(&name_matchers, exact_metric.as_deref())
+                else {
+                    continue;
+                };
+                let database_matchers = matchers
+                    .into_iter()
+                    .filter(|matcher| is_database_selection_label(&matcher.name))
+                    .collect::<Vec<_>>();
+                for schema in &candidate_schemas {
+                    if !metric_name_matches(schema, &database_matchers) {
+                        continue;
+                    }
+                    if !self
+                        .metadata_narthex_table_groups(schema, &name_matchers, ctx)
+                        .await?
+                        .is_empty()
+                    {
+                        schemas.insert(schema.clone());
+                    }
+                }
+            }
+            result.values = schemas.into_iter().collect();
+        }
+        Ok(result)
+    }
+
+    async fn collect_narthex_names(
+        &self,
+        schema: &str,
+        name_matchers: &[Matcher],
+        ctx: &QueryContextRef,
+        names: &mut BTreeSet<String>,
+    ) -> server_error::Result<()> {
+        for tables in self
+            .metadata_narthex_table_groups(schema, name_matchers, ctx)
+            .await?
+            .into_values()
+        {
+            names.extend(
+                tables
+                    .into_iter()
+                    .map(|table| table.table_info().name.clone()),
+            );
+        }
+        Ok(())
+    }
+
+    async fn collect_narthex_fields(
+        &self,
+        schema: &str,
+        name_matchers: &[Matcher],
+        ctx: &QueryContextRef,
+        fields: &mut BTreeSet<String>,
+    ) -> server_error::Result<()> {
+        for tables in self
+            .metadata_narthex_table_groups(schema, name_matchers, ctx)
+            .await?
+            .into_values()
+        {
+            for table in tables {
+                fields.extend(table.field_columns().map(|column| column.name));
+            }
+        }
+        Ok(())
     }
 
     fn table_scan_plan(&self, table: &TableRef) -> Result<LogicalPlan> {
@@ -522,31 +681,16 @@ impl Instance {
     async fn scan_label_values(
         &self,
         table: &TableRef,
-        is_narthex: bool,
         label_name: &str,
         matchers: Vec<Matcher>,
         start: Option<SystemTime>,
         end: Option<SystemTime>,
         ctx: &QueryContextRef,
     ) -> Result<Vec<String>> {
-        let matchers = if is_narthex {
-            let Some((_, matchers)) = logical_metric_label_scan(table, Some(label_name), matchers)
-            else {
-                return Ok(Vec::new());
-            };
-            matchers
-        } else {
-            if table.schema().column_schema_by_name(label_name).is_none() {
-                return table::error::ColumnNotExistsSnafu {
-                    column_name: label_name.to_string(),
-                    table_name: table.table_info().full_table_name(),
-                }
-                .fail()
-                .context(TableSnafu);
-            }
-            matchers
+        let Some((_, matchers)) = logical_metric_label_scan(table, Some(label_name), matchers)
+        else {
+            return Ok(Vec::new());
         };
-
         let batches = self
             .scan_distinct_column(
                 table.clone(),
@@ -568,22 +712,75 @@ impl Instance {
 
         Ok(results)
     }
+
+    /// Handles label values query request, returns the values.
+    #[tracing::instrument(skip_all)]
+    pub(crate) async fn handle_query_label_values(
+        &self,
+        target: PermissionTableTarget,
+        label_name: String,
+        matchers: Vec<Matcher>,
+        start: SystemTime,
+        end: SystemTime,
+        ctx: &QueryContextRef,
+    ) -> Result<Vec<String>> {
+        let full_table_name =
+            format_full_table_name(&target.catalog, &target.schema, &target.table);
+        let table = self
+            .catalog_manager
+            .table(&target.catalog, &target.schema, &target.table, Some(ctx))
+            .await
+            .context(CatalogSnafu)?
+            .with_context(|| TableNotFoundSnafu {
+                table_name: full_table_name.clone(),
+            })?;
+
+        // Check label column existence before building the query plan so a missing label can be
+        // reported as `TableColumnNotFound` and handled like Prometheus expects.
+        if table.schema().column_schema_by_name(&label_name).is_none() {
+            return table::error::ColumnNotExistsSnafu {
+                column_name: label_name,
+                table_name: full_table_name,
+            }
+            .fail()
+            .context(TableSnafu);
+        }
+
+        let batches = self
+            .scan_distinct_column(table, matchers, label_name, Some(start), Some(end), ctx)
+            .await?;
+
+        let mut results = Vec::with_capacity(batches.iter().map(|b| b.num_rows()).sum());
+        for batch in batches {
+            batch
+                .iter_column_as_string(0)
+                .flatten()
+                .for_each(|x| results.push(x))
+        }
+
+        Ok(results)
+    }
 }
 
-fn legacy_prom_queries(
-    purpose: &MetadataPurpose,
-    time: &MetadataQueryTime,
-    query: String,
-    metric_names: Option<Vec<String>>,
-    ctx: &QueryContextRef,
-) -> server_error::Result<Vec<ParsedPromQuery>> {
-    let query = ParsedPromQuery::parse(time.prom_query(query), ctx)?;
-    match metric_names {
-        Some(metric_names) if matches!(purpose, MetadataPurpose::Series) => {
-            Ok(expand_metric_name_queries(&query, metric_names))
-        }
-        _ => Ok(vec![query]),
+fn metric_name_selector_matchers(
+    name_matchers: &[Matcher],
+    exact_metric: Option<&str>,
+) -> Option<Vec<Matcher>> {
+    match exact_metric {
+        Some(metric) if !metric_name_matches(metric, name_matchers) => None,
+        Some(metric) => Some(vec![Matcher::new(
+            MatchOp::Equal,
+            METRIC_NAME_LABEL,
+            metric,
+        )]),
+        None => Some(name_matchers.to_vec()),
     }
+}
+
+fn is_ordinary_label_matcher(matcher: &Matcher) -> bool {
+    matcher.name != METRIC_NAME_LABEL
+        && matcher.name != FIELD_NAME_LABEL
+        && !is_database_selection_label(&matcher.name)
 }
 
 fn map_server_query_result<T>(result: Result<T>) -> server_error::Result<T> {
@@ -797,8 +994,8 @@ mod tests {
     use table::test_util::EmptyTable;
 
     use super::discovery::{
-        is_logical_metric_table, is_narthex_physical_info, metric_tag_matchers, metric_tag_names,
-        physical_metric_members, physical_metric_required_tags, physical_metric_scan_supports,
+        is_narthex_physical_info, metric_tag_matchers, physical_metric_members,
+        physical_metric_required_tags, physical_metric_scan_supports,
     };
     use super::*;
 
@@ -900,63 +1097,15 @@ mod tests {
         );
     }
 
-    fn metric_table_with_schema(physical: bool) -> TableRef {
-        metric_table_with_format(physical, None)
-    }
-
     fn metric_table_with_format(physical: bool, sst_format: Option<&str>) -> TableRef {
-        let schema = Arc::new(Schema::new(vec![
-            ColumnSchema::new("host", ConcreteDataType::string_datatype(), false),
-            ColumnSchema::new("zone", ConcreteDataType::string_datatype(), true),
-            ColumnSchema::new(
-                "greptime_timestamp",
-                ConcreteDataType::timestamp_millisecond_datatype(),
-                false,
-            )
-            .with_time_index(true),
-            ColumnSchema::new("value", ConcreteDataType::float64_datatype(), true),
-            ColumnSchema::new(
-                DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
-                ConcreteDataType::uint32_datatype(),
-                false,
-            ),
-            ColumnSchema::new(
-                DATA_SCHEMA_TSID_COLUMN_NAME,
-                ConcreteDataType::uint64_datatype(),
-                false,
-            ),
-            ColumnSchema::new(METRIC_NAME, ConcreteDataType::string_datatype(), true),
-        ]));
-        let mut options = TableOptions::default();
-        options.extra_options.insert(
-            if physical {
-                PHYSICAL_TABLE_METADATA_KEY
-            } else {
-                LOGICAL_TABLE_METADATA_KEY
-            }
-            .to_string(),
-            "physical_metric".to_string(),
-        );
-        if let Some(sst_format) = sst_format {
-            options
-                .extra_options
-                .insert(SST_FORMAT_KEY.to_string(), sst_format.to_string());
-        }
-        let meta = TableMetaBuilder::empty()
-            .schema(schema)
-            .primary_key_indices(vec![0, 1, 4, 5, 6])
-            .value_indices(vec![3])
-            .engine(METRIC_ENGINE_NAME.to_string())
-            .next_column_id(7)
-            .options(options)
-            .build()
-            .unwrap();
-        let info = TableInfoBuilder::default()
-            .name("cpu_usage")
-            .meta(meta)
-            .build()
-            .unwrap();
-        EmptyTable::from_table_info(&info)
+        test_metric_table(
+            "cpu_usage",
+            0,
+            &["host", "zone"],
+            Some("host"),
+            physical,
+            sst_format,
+        )
     }
 
     fn scan_plan(table: &TableRef) -> LogicalPlan {
@@ -971,11 +1120,19 @@ mod tests {
         name: &str,
         table_id: TableId,
         tag_names: &[&str],
+        nonnullable_tag: Option<&str>,
         physical: bool,
+        sst_format: Option<&str>,
     ) -> TableRef {
         let mut columns = tag_names
             .iter()
-            .map(|name| ColumnSchema::new(*name, ConcreteDataType::string_datatype(), true))
+            .map(|name| {
+                ColumnSchema::new(
+                    *name,
+                    ConcreteDataType::string_datatype(),
+                    nonnullable_tag != Some(*name),
+                )
+            })
             .collect::<Vec<_>>();
         columns.push(
             ColumnSchema::new(
@@ -1003,8 +1160,14 @@ mod tests {
             ConcreteDataType::uint64_datatype(),
             false,
         ));
+        let metric_name_index = columns.len();
+        columns.push(ColumnSchema::new(
+            METRIC_NAME,
+            ConcreteDataType::string_datatype(),
+            true,
+        ));
         let mut primary_key_indices = (0..tag_names.len()).collect::<Vec<_>>();
-        primary_key_indices.extend([table_id_index, tsid_index]);
+        primary_key_indices.extend([table_id_index, tsid_index, metric_name_index]);
         let schema = Arc::new(Schema::new(columns));
         let mut options = TableOptions::default();
         options.extra_options.insert(
@@ -1020,17 +1183,17 @@ mod tests {
                 "physical_metric".to_string()
             },
         );
-        if physical {
+        if let Some(sst_format) = sst_format {
             options
                 .extra_options
-                .insert(SST_FORMAT_KEY.to_string(), "narthex".to_string());
+                .insert(SST_FORMAT_KEY.to_string(), sst_format.to_string());
         }
         let meta = TableMetaBuilder::empty()
             .schema(schema)
             .primary_key_indices(primary_key_indices)
             .value_indices(vec![value_index])
             .engine(METRIC_ENGINE_NAME.to_string())
-            .next_column_id((tsid_index + 1) as u32)
+            .next_column_id((metric_name_index + 1) as u32)
             .options(options)
             .build()
             .unwrap();
@@ -1044,11 +1207,18 @@ mod tests {
     }
 
     fn logical_metric_table(name: &str, table_id: TableId, tag_names: &[&str]) -> TableRef {
-        test_metric_table(name, table_id, tag_names, false)
+        test_metric_table(name, table_id, tag_names, None, false, None)
     }
 
     fn physical_metric_table(table_id: TableId, tag_names: &[&str]) -> TableRef {
-        test_metric_table("physical_metric", table_id, tag_names, true)
+        test_metric_table(
+            "physical_metric",
+            table_id,
+            tag_names,
+            None,
+            true,
+            Some("narthex"),
+        )
     }
 
     fn physical_conditions(
@@ -1059,28 +1229,6 @@ mod tests {
         let tag_matchers =
             metric_tag_matchers(&physical_metric_required_tags(members), matchers.to_vec())?;
         physical_metric_conditions(members, tag_matchers, scan_plan(physical).schema()).unwrap()
-    }
-
-    fn split_or_terms(expr: &Expr) -> Vec<&Expr> {
-        match expr {
-            Expr::BinaryExpr(binary) if binary.op == datafusion_expr::Operator::Or => {
-                let mut terms = split_or_terms(binary.left.as_ref());
-                terms.extend(split_or_terms(binary.right.as_ref()));
-                terms
-            }
-            expr => vec![expr],
-        }
-    }
-
-    #[test]
-    fn metric_tags_only_include_real_row_key_tags() {
-        let table = metric_table_with_schema(false);
-        assert!(is_logical_metric_table(&table));
-        assert_eq!(
-            metric_tag_names(&table),
-            vec!["host".to_string(), "zone".to_string()]
-        );
-        assert!(!is_logical_metric_table(&metric_table_with_schema(true)));
     }
 
     #[test]
@@ -1099,7 +1247,7 @@ mod tests {
 
     #[test]
     fn discovered_label_projection_rejects_non_tags() {
-        let table = metric_table_with_schema(false);
+        let table = metric_table_with_format(false, None);
         for label in [
             "value",
             "greptime_timestamp",
@@ -1124,7 +1272,7 @@ mod tests {
         assert_eq!(tag_names, vec!["host".to_string(), "zone".to_string()]);
         assert_eq!(matchers, vec![Matcher::new(MatchOp::Equal, "host", "a")]);
         assert!(
-            logical_metric_label_scan(&metric_table_with_schema(true), Some("host"), vec![])
+            logical_metric_label_scan(&metric_table_with_format(true, None), Some("host"), vec![])
                 .is_none()
         );
     }
@@ -1140,7 +1288,7 @@ mod tests {
 
     #[test]
     fn non_tag_matchers_follow_missing_label_semantics() {
-        let table = metric_table_with_schema(false);
+        let table = metric_table_with_format(false, None);
         for label in [
             "value",
             "greptime_timestamp",
@@ -1183,7 +1331,7 @@ mod tests {
 
     #[test]
     fn series_label_scan_matches_tags_and_missing_labels() {
-        let table = metric_table_with_schema(false);
+        let table = metric_table_with_format(false, None);
         let (tag_names, matchers) = logical_metric_label_scan(
             &table,
             None,
@@ -1203,12 +1351,15 @@ mod tests {
             )
             .is_none()
         );
-        assert!(logical_metric_label_scan(&metric_table_with_schema(true), None, vec![]).is_none());
+        assert!(
+            logical_metric_label_scan(&metric_table_with_format(true, None), None, vec![])
+                .is_none()
+        );
     }
 
     #[test]
     fn discovered_label_plan_only_reads_tags() {
-        let table = metric_table_with_schema(false);
+        let table = metric_table_with_format(false, None);
         let (_, matchers) = logical_metric_label_scan(
             &table,
             Some("host"),
@@ -1376,7 +1527,10 @@ mod tests {
             );
             let terms = datafusion_expr::utils::split_conjunction(shared);
             assert_eq!(terms.len(), 2);
-            assert_eq!(split_or_terms(shared).len(), 1);
+            assert!(!matches!(
+                shared,
+                Expr::BinaryExpr(binary) if binary.op == datafusion_expr::Operator::Or
+            ));
             assert!(terms.iter().any(|term| term.to_string().contains("host")));
             assert!(terms.iter().any(|term| term.to_string().contains("zone")));
         }
@@ -1499,7 +1653,7 @@ mod tests {
             &["value".to_string()]
         ));
 
-        let nonnullable = metric_table_with_schema(true);
+        let nonnullable = metric_table_with_format(true, None);
         assert!(!physical_metric_scan_supports(&nonnullable, &required_tags));
 
         let extended = logical_metric_table("extended", 2, &["host", "zone", "missing"]);

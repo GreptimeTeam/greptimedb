@@ -20,9 +20,7 @@ use common_error::ext::BoxedError;
 use common_meta::key::table_route::TableRouteValue;
 use futures::StreamExt;
 use promql_parser::label::Matcher;
-use servers::error::{
-    self as server_error, ExecuteQuerySnafu, InvalidQuerySnafu, UnexpectedResultSnafu,
-};
+use servers::error::{self as server_error, ExecuteQuerySnafu, UnexpectedResultSnafu};
 use servers::prom_store::{FIELD_NAME_LABEL, is_database_selection_label};
 use servers::prometheus_handler::{MetadataPurpose, metric_name_matches};
 use session::context::QueryContextRef;
@@ -42,7 +40,6 @@ use crate::instance::Instance;
 pub(super) enum MetadataScanCandidate {
     Logical {
         table: TableRef,
-        is_narthex: bool,
     },
     Physical {
         physical: TableRef,
@@ -58,86 +55,47 @@ pub(super) struct PhysicalMetricMember {
     pub(super) tag_names: Vec<String>,
 }
 
-pub(super) enum ExactMetricResolution {
-    Legacy,
-    Candidate(MetadataScanCandidate),
-}
-
 impl Instance {
     pub(super) async fn resolve_exact_metric(
         &self,
-        purpose: &MetadataPurpose,
         metric: &str,
         schema: &str,
         name_matchers: &[Matcher],
-        plain: bool,
         ctx: &QueryContextRef,
-    ) -> server_error::Result<Option<ExactMetricResolution>> {
-        if matches!(purpose, MetadataPurpose::LabelValues(_))
-            && !metric_name_matches(metric, name_matchers)
-        {
+    ) -> server_error::Result<Option<MetadataScanCandidate>> {
+        if !metric_name_matches(metric, name_matchers) {
             return Ok(None);
         }
-        let table = super::map_server_query_result(
+        let Some(table) = super::map_server_query_result(
             self.catalog_manager
                 .table(ctx.current_catalog(), schema, metric, Some(ctx))
                 .await
                 .context(CatalogSnafu),
-        )?;
-        let is_narthex = match table.as_ref() {
-            Some(table) if is_logical_metric_table(table) => self
-                .logical_tables_are_narthex(std::slice::from_ref(table))
-                .await?
-                .into_iter()
-                .next()
-                .unwrap_or(false),
-            _ => false,
+        )?
+        else {
+            return Ok(None);
         };
-        if !plain {
-            if is_narthex || matches!(purpose, MetadataPurpose::LabelValues(_)) {
-                return InvalidQuerySnafu {
-                    reason: "unsupported selector shape".to_string(),
-                }
-                .fail();
-            }
-            return Ok(Some(ExactMetricResolution::Legacy));
+        if !is_logical_metric_table(&table) {
+            return Ok(None);
         }
-        match table {
-            Some(table) if is_narthex => {
-                if !metric_name_matches(metric, name_matchers) {
-                    return Ok(None);
-                }
-                Ok(Some(ExactMetricResolution::Candidate(
-                    MetadataScanCandidate::Logical {
-                        table,
-                        is_narthex: true,
-                    },
-                )))
-            }
-            Some(table) if matches!(purpose, MetadataPurpose::LabelValues(_)) => Ok(Some(
-                ExactMetricResolution::Candidate(MetadataScanCandidate::Logical {
-                    table,
-                    is_narthex: false,
-                }),
-            )),
-            _ => {
-                if matches!(purpose, MetadataPurpose::Labels | MetadataPurpose::Series) {
-                    Ok(Some(ExactMetricResolution::Legacy))
-                } else {
-                    Ok(None)
-                }
-            }
+        let is_narthex = self
+            .logical_tables_physical_owners(std::slice::from_ref(&table))
+            .await?
+            .into_iter()
+            .next()
+            .is_some_and(|(_, is_narthex)| is_narthex);
+        if !is_narthex {
+            return Ok(None);
         }
+        Ok(Some(MetadataScanCandidate::Logical { table }))
     }
 
-    pub(super) async fn metadata_candidate_tables(
+    pub(super) async fn metadata_narthex_table_groups(
         &self,
-        purpose: &MetadataPurpose,
-        matchers: &[Matcher],
         schema: &str,
         name_matchers: &[Matcher],
         ctx: &QueryContextRef,
-    ) -> server_error::Result<(Vec<MetadataScanCandidate>, Vec<String>)> {
+    ) -> server_error::Result<BTreeMap<TableId, Vec<TableRef>>> {
         let mut stream = self
             .catalog_manager
             .tables(ctx.current_catalog(), schema, Some(ctx));
@@ -148,7 +106,7 @@ impl Instance {
         let candidates = tables
             .into_iter()
             .filter(|table| {
-                !table.table_info().is_physical_table()
+                is_logical_metric_table(table)
                     && table.table_info().name != METRICS_EXEMPLARS_TABLE
                     && metric_name_matches(&table.table_info().name, name_matchers)
             })
@@ -163,20 +121,29 @@ impl Instance {
             .collect::<HashSet<_>>();
         let logical = candidates
             .into_iter()
-            .filter(|table| {
-                allowed.contains(&table.table_info().name) && is_logical_metric_table(table)
-            })
+            .filter(|table| allowed.contains(&table.table_info().name))
             .collect::<Vec<_>>();
         let ownership = self.logical_tables_physical_owners(&logical).await?;
         let mut groups = BTreeMap::<TableId, Vec<TableRef>>::new();
-        let mut legacy_names = Vec::new();
         for (table, (physical_id, is_narthex)) in logical.into_iter().zip(ownership) {
             if is_narthex {
                 groups.entry(physical_id).or_default().push(table);
-            } else {
-                legacy_names.push(table.table_info().name.clone());
             }
         }
+        Ok(groups)
+    }
+
+    pub(super) async fn metadata_candidate_tables(
+        &self,
+        purpose: &MetadataPurpose,
+        matchers: &[Matcher],
+        schema: &str,
+        name_matchers: &[Matcher],
+        ctx: &QueryContextRef,
+    ) -> server_error::Result<Vec<MetadataScanCandidate>> {
+        let groups = self
+            .metadata_narthex_table_groups(schema, name_matchers, ctx)
+            .await?;
         let physical_ids = groups
             .iter()
             .filter(|(_, tables)| tables.len() > 1)
@@ -233,13 +200,10 @@ impl Instance {
             candidates.extend(
                 tables
                     .into_iter()
-                    .map(|table| MetadataScanCandidate::Logical {
-                        table,
-                        is_narthex: true,
-                    }),
+                    .map(|table| MetadataScanCandidate::Logical { table }),
             );
         }
-        Ok((candidates, legacy_names))
+        Ok(candidates)
     }
 
     pub(super) async fn metric_names_table(&self, ctx: &QueryContextRef) -> Result<TableRef> {
@@ -293,18 +257,6 @@ impl Instance {
             .collect())
     }
 
-    async fn logical_tables_are_narthex(
-        &self,
-        tables: &[TableRef],
-    ) -> server_error::Result<Vec<bool>> {
-        Ok(self
-            .logical_tables_physical_owners(tables)
-            .await?
-            .into_iter()
-            .map(|(_, is_narthex)| is_narthex)
-            .collect())
-    }
-
     async fn logical_tables_physical_owners(
         &self,
         tables: &[TableRef],
@@ -325,6 +277,7 @@ impl Instance {
             .map_err(BoxedError::new)
             .context(ExecuteQuerySnafu)?;
         let mut physical_ids = Vec::new();
+        let mut seen_physical_ids = HashSet::new();
         let mut owners = Vec::new();
         for (table, route) in tables.iter().zip(routes) {
             let Some(TableRouteValue::Logical(route)) = route else {
@@ -335,7 +288,7 @@ impl Instance {
                 .fail();
             };
             let physical_id = route.physical_table_id();
-            if !physical_ids.contains(&physical_id) {
+            if seen_physical_ids.insert(physical_id) {
                 physical_ids.push(physical_id);
             }
             owners.push(physical_id);

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use auth::{
-    PROMQL_QUERY, PermissionCheckerRef, PermissionReq, PermissionTableTarget,
+    PROMQL_QUERY, PermissionChecker, PermissionCheckerRef, PermissionReq, PermissionTableTarget,
     PermissionTableTargets,
 };
 use common_error::ext::ErrorExt;
