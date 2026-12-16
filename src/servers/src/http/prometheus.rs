@@ -2058,7 +2058,7 @@ fn normalize_match_selector(
             }
             Ok(())
         }
-        Err(error) => {
+        Err(_) => {
             let metric = match &selector.name {
                 Some(name) if !name.is_empty() => Some(name.clone()),
                 Some(_) => None,
@@ -2095,14 +2095,6 @@ fn normalize_match_selector(
             }
 
             let name_matchers = selector.matchers.find_matchers(METRIC_NAME);
-            let expandable = selector.name.is_none()
-                && selector.matchers.or_matchers.is_empty()
-                && name_matchers.len() == 1
-                && name_matchers[0].op != MatchOp::Equal
-                && !name_matchers[0].is_match("");
-            if !expandable {
-                return Err(error);
-            }
             let schema = resolve_schema_from_matchers(&selector.matchers.matchers)?
                 .unwrap_or_else(|| query_ctx.current_schema().to_string());
             let matchers = selector
@@ -2938,6 +2930,7 @@ mod tests {
             let mut legacy_specs = Vec::new();
             for selector in selectors {
                 let plain = selector.is_plain();
+                let legacy_series = selector.is_legacy_series_expandable();
                 if let Some(metric) = selector.exact_metric.clone() {
                     let table = self
                         .catalog_manager
@@ -2992,20 +2985,11 @@ mod tests {
                     }
                     continue;
                 }
-                if !plain {
-                    let expandable = matches!(&purpose, MetadataPurpose::Series)
-                        && selector.name_matchers.len() == 1
-                        && selector.name_matchers[0].op != MatchOp::Equal
-                        && !selector.name_matchers[0].is_match("")
-                        && selector.vector_selector.as_ref().is_some_and(|selector| {
-                            selector.name.is_none() && selector.matchers.or_matchers.is_empty()
-                        });
-                    if !expandable {
-                        return InvalidQuerySnafu {
-                            reason: "unsupported selector shape".to_string(),
-                        }
-                        .fail();
+                if !plain && !(matches!(&purpose, MetadataPurpose::Series) && legacy_series) {
+                    return InvalidQuerySnafu {
+                        reason: "unsupported selector shape".to_string(),
                     }
+                    .fail();
                 }
                 let (narthex, legacy_names) = self
                     .test_metadata_candidates(&selector.schema, &selector.name_matchers, ctx)
@@ -3033,8 +3017,7 @@ mod tests {
                             );
                         }
                         if matches!(&purpose, MetadataPurpose::Series)
-                            && selector.name_matchers.len() == 1
-                            && selector.name_matchers[0].op != MatchOp::Equal
+                            && legacy_series
                             && !legacy_names.is_empty()
                         {
                             legacy_specs.push((selector.query, Some(legacy_names)));
