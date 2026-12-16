@@ -1,0 +1,61 @@
+src/servers/src/elasticsearch.rs
+  s_65c3d8db9d2f8f::t_6d5488952af42c 33-36
+src/servers/src/grpc.rs
+  s_65c3d8db9d2f8f::t_2a61b29cc2d591 33-35
+src/servers/src/http.rs
+  s_65c3d8db9d2f8f::t_1f02bda072710d 44-46
+src/servers/src/http/authorize.rs
+  s_65c3d8db9d2f8f::t_ff4c96fd11132f 49-53
+src/servers/src/http/dashboard.rs
+  s_65c3d8db9d2f8f::t_e15447a2e67978 24
+src/servers/src/http/event.rs
+  s_65c3d8db9d2f8f::t_4928d45711d2b0 45-48
+src/servers/src/http/handler.rs
+  s_65c3d8db9d2f8f::t_109ea39c8df878 42-45
+src/servers/src/http/jaeger.rs
+  s_65c3d8db9d2f8f::t_217508b4580184 36-38
+src/servers/src/http/listener.rs
+  s_65c3d8db9d2f8f::t_7e01070a84188a 22
+src/servers/src/http/loki.rs
+  s_65c3d8db9d2f8f::t_9ac6a6d0708079 42-45
+src/servers/src/http/mem_prof.rs
+  s_65c3d8db9d2f8f::t_10f4af4b8d4e2c 22-25
+src/servers/src/http/opentsdb.rs
+  s_65c3d8db9d2f8f::t_14709c749ee032 24
+src/servers/src/http/otlp.rs
+  s_65c3d8db9d2f8f::t_caad38227749fa 39
+src/servers/src/http/pprof.rs
+  s_65c3d8db9d2f8f::t_126cac582c31b4 26
+src/servers/src/http/prometheus.rs
+  s_65c3d8db9d2f8f::t_6a0b396da8c171 67-70
+src/servers/src/http/workload_scheduler.rs
+  s_65c3d8db9d2f8f::t_7d4a9674914ace 22
+src/servers/src/mysql/handler.rs
+  s_65c3d8db9d2f8f::t_5816eea49a1f78 58-60
+src/servers/src/mysql/helper.rs
+  s_65c3d8db9d2f8f::t_7f979e4a671547 27
+src/servers/src/mysql/server.rs
+  s_65c3d8db9d2f8f::t_87a3bab75b74e6 30
+src/servers/src/mysql/writer.rs
+  s_65c3d8db9d2f8f::t_419e7fa28723ab 45-48
+src/servers/src/postgres/handler.rs
+  s_65c3d8db9d2f8f::t_23226698ba2425 52
+src/servers/src/postgres/types.rs
+  s_65c3d8db9d2f8f::t_bd036a9e7552b9 53
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a0876b52d40118dc2d3db09a06ce130d6b99dfa4",
+  "prompts": {},
+  "sessions": {
+    "s_65c3d8db9d2f8f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a62-47be-7b83-b16c-0214dccc49a8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
