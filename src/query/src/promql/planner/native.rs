@@ -55,12 +55,12 @@ use promql::extension_plan::{
 };
 use promql::native::plan::{
     BoundInput, InstantValue, NativeExpr, NativeNode, NativeTree, NativeType,
-    binary_output_field_kind, fused_output_tags, native_tree_supported, uniform_field_kind,
+    binary_output_field_kind, fused_output_tags, isolated_candidate_ranking, native_tree_supported,
+    reads_across_series, uniform_field_kind,
 };
 use promql::native::segment::{
     self, NATIVE_ORDERING, canonical_boundary_stages, canonical_local_prefix,
-    contains_canonical_merge, contains_global_consumer, region_local_segment, segment_tree,
-    with_row_name_column,
+    contains_canonical_merge, contains_global_consumer, segment_tree, with_row_name_column,
 };
 // Re-exported for the dist planner's commutativity check, `crate::planner` and tests.
 pub(crate) use promql::native::segment::{
@@ -1844,7 +1844,8 @@ impl PromPlanner {
                 .with(|unproved| unproved.set(Some(UNPROVED_LABELSET_CHECK_NULLABLE_KEY)));
         }
         let root = tree.root();
-        let per_partition = region_local_segment(root);
+        let per_partition =
+            !reads_across_series(root) || pointwise_operand(root) || independent_scan_pair(root);
         let locality = input_locality(root);
         let computed_key_case =
             matches!(locality, InputLocality::SinglePartition) && matching_operands_drop_key(root);
@@ -1888,6 +1889,24 @@ impl PromPlanner {
                         .iter()
                         .any(|(scan, ..)| is_empty_discovered_input(scan))));
         let any_split_series = prepared.iter().any(|input| input.6);
+        let mut isolated_candidate_scan = selectors.len() == 1
+            && !multi_input
+            && !cross_table
+            && !logical_ids_differ
+            && subquery_root.is_none()
+            && statement_kind == Some(FieldKind::Float)
+            && prepared.len() == 1
+            && prepared[0].2.is_some()
+            && !prepared[0].6
+            && matches!(&prepared[0].0, LogicalPlan::TableScan(_))
+            && !is_empty_discovered_input(&prepared[0].0)
+            && native_tree_supported(&tree)
+            && isolated_candidate_ranking(tree.root());
+        if isolated_candidate_scan && spans_regions {
+            isolated_candidate_scan = self
+                .routes_keep_series_in_one_region(&prepared[0].0, query_engine_state)
+                .await?;
+        }
         let bare_scans = prepared
             .iter()
             .map(|(scan, ..)| scan.clone())
@@ -1992,6 +2011,93 @@ impl PromPlanner {
                 expression_field_names,
             )
         {
+            return Ok(Some(native_planned(
+                plan,
+                frame_metadata,
+                root_kind,
+                time,
+                grid,
+            )));
+        }
+        if isolated_candidate_scan
+            && let Some((candidate_tree, final_tree)) = isolated_candidate_trees(&tree)
+        {
+            let NativeType::Samples(schema) = &tree.root().output else {
+                return Ok(declined("candidate_ranking_is_not_samples"));
+            };
+            let Some(publish_grid) = schema.eval_grid.clone() else {
+                return Ok(declined("candidate_ranking_has_no_grid"));
+            };
+            let Some((candidate_metric, candidate_time, candidate_tags)) =
+                per_source.first().cloned()
+            else {
+                return Ok(declined("candidate_ranking_has_no_input"));
+            };
+            let Some(candidate_scan) = bare_scans.first().cloned() else {
+                return Ok(declined("candidate_ranking_has_no_input"));
+            };
+            let candidate_frame = FusedSeries::series_frame_schema(&candidate_tree)
+                .context(DataFusionPlanningSnafu)?;
+            let candidate_schema = Arc::new(
+                DFSchema::try_from(candidate_frame.as_ref().clone())
+                    .context(DataFusionPlanningSnafu)?,
+            );
+            let candidate = FusedSeries::try_new_with_format(
+                Arc::from("segment"),
+                candidate_tree,
+                FusedSeriesBinding {
+                    grid: Arc::clone(&publish_grid),
+                    time_index: candidate_time,
+                    tags: candidate_tags,
+                    metric_name: candidate_metric,
+                },
+                vec![candidate_scan],
+                candidate_schema,
+                FusedOutputFormat::SeriesFrame,
+            )
+            .context(DataFusionPlanningSnafu)?;
+            let output_schema = match format {
+                FusedOutputFormat::PlainRows => {
+                    let Some(schema) = Self::fused_root_schema(
+                        &expression,
+                        &final_tree,
+                        &source_tags,
+                        &time,
+                        root_kind,
+                    )?
+                    else {
+                        return Ok(declined("root_has_no_value_columns"));
+                    };
+                    schema
+                }
+                FusedOutputFormat::SeriesFrame => {
+                    let frame = FusedSeries::series_frame_schema(&final_tree)
+                        .context(DataFusionPlanningSnafu)?;
+                    Arc::new(
+                        DFSchema::try_from(frame.as_ref().clone())
+                            .context(DataFusionPlanningSnafu)?,
+                    )
+                }
+            };
+            let node = FusedSeries::try_new_with_format(
+                Arc::from(expression.as_str()),
+                final_tree,
+                FusedSeriesBinding {
+                    grid: publish_grid,
+                    time_index: time.clone(),
+                    tags: tags.clone(),
+                    metric_name: metric.clone(),
+                },
+                vec![LogicalPlan::Extension(Extension {
+                    node: Arc::new(candidate),
+                })],
+                output_schema,
+                format,
+            )
+            .context(DataFusionPlanningSnafu)?;
+            let plan = LogicalPlan::Extension(Extension {
+                node: Arc::new(node),
+            });
             return Ok(Some(native_planned(
                 plan,
                 frame_metadata,
@@ -2609,6 +2715,44 @@ fn fused_output_schema(
     segment::fused_output_schema(&value_names, tags, time_index, field_kind)
         .map(Some)
         .context(DataFusionPlanningSnafu)
+}
+
+/// The two trees an isolated candidate ranking runs in: the candidate `topk` that ranks whole
+/// series on one source partition, and the same ranking over the evaluated candidate union.
+fn isolated_candidate_trees(tree: &NativeTree) -> Option<(NativeTree, NativeTree)> {
+    if !isolated_candidate_ranking(tree.root()) {
+        return None;
+    }
+    let NativeExpr::Vector { input, op } = &tree.root().expr else {
+        return None;
+    };
+    let output = tree.root().output.clone();
+    let candidate = NativeTree::try_new(NativeNode {
+        expr: NativeExpr::Vector {
+            input: input.clone(),
+            op: op.clone(),
+        },
+        output: output.clone(),
+    })
+    .ok()?;
+    let evaluated = candidate.root().output.clone();
+    let final_tree = NativeTree::try_new(NativeNode {
+        expr: NativeExpr::Vector {
+            input: Box::new(NativeNode {
+                expr: NativeExpr::Input(BoundInput {
+                    source_index: 0,
+                    output: evaluated.clone(),
+                    ordering: NATIVE_ORDERING,
+                    time_unit: Default::default(),
+                }),
+                output: evaluated,
+            }),
+            op: op.clone(),
+        },
+        output,
+    })
+    .ok()?;
+    Some((candidate, final_tree))
 }
 
 /// Builds the two nodes a split native aggregate runs in.

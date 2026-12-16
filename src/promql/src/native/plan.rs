@@ -1560,6 +1560,58 @@ fn single_metric_name(node: &NativeNode, source_metrics: &[Option<Arc<str>>]) ->
     }
 }
 
+/// Whether `node` is an ungrouped `topk` with a fixed positive integer `k` over one bare instant
+/// selection of a raw source.
+///
+/// A per-partition ranking of disjoint whole series composes with a global ranking of the
+/// candidates: `topk(k, A ∪ B)` is `topk(k, topk(k, A) ∪ topk(k, B))`. The shape is what the
+/// planner isolates; it carries no field kind, so the planner also checks the source and the
+/// statement's kind before placing it.
+pub fn isolated_candidate_ranking(node: &NativeNode) -> bool {
+    let NativeExpr::Vector {
+        input,
+        op:
+            BoundVectorOp::TopK {
+                k,
+                top,
+                group: Grouping::By(labels),
+            },
+    } = &node.expr
+    else {
+        return false;
+    };
+    if !*top
+        || !labels.is_empty()
+        || !k.is_finite()
+        || *k < 1.0
+        || k.fract().to_bits() != 0
+        || *k >= 9_223_372_036_854_774_784.0
+    {
+        return false;
+    }
+    let NativeExpr::Instant { input: raw, op } = &input.expr else {
+        return false;
+    };
+    let NativeExpr::Input(bound) = &raw.expr else {
+        return false;
+    };
+    op.value == InstantValue::Sample
+        && bound.source_index == 0
+        && node.inputs().len() == 1
+        && raw
+            .output
+            .samples()
+            .is_some_and(|schema| schema.eval_grid.is_none())
+        && input
+            .output
+            .samples()
+            .is_some_and(|schema| schema.eval_grid.is_some() && schema.fields.len() == 1)
+        && node
+            .output
+            .samples()
+            .is_some_and(|schema| schema.eval_grid.is_some() && schema.fields.len() == 1)
+}
+
 /// Whether `node` reads the whole input vector at a point rather than one series at a time.
 ///
 /// Aggregates, vector-vector binaries, sets, `info`, vector operations, `scalar()`, per-point

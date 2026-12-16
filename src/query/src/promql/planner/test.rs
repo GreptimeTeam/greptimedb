@@ -7701,6 +7701,40 @@ async fn native_fused_whole_vector_nodes_over_a_bare_scan_stay_native() {
     }
 }
 
+/// `topk(k, bare_float_metric)` ranks an isolated candidate on each scan partition and leaves the
+/// frontend ranking the candidate union globally again.
+#[tokio::test]
+async fn native_fused_topk_over_a_bare_float_metric_ranks_isolated_candidates() {
+    let query = "topk(3, some_metric)";
+    let plan = build_native_fused_plan(query, true).await;
+    let display = plan.display_indent().to_string();
+    let frontend = find_fused_series(&plan)
+        .unwrap_or_else(|| panic!("`{query}` must keep its frontend ranking: {display}"));
+    let NativeExpr::Vector {
+        input,
+        op: BoundVectorOp::TopK { .. },
+    } = &frontend.tree().root().expr
+    else {
+        panic!("`{query}` must rank on the frontend: {display}");
+    };
+    assert!(
+        matches!(&input.expr, NativeExpr::Input(bound) if bound.source_index == 0),
+        "`{query}` must rank the candidate union: {display}"
+    );
+    let [LogicalPlan::Extension(Extension { node })] = frontend.children() else {
+        panic!("`{query}` must have one candidate segment: {display}");
+    };
+    let candidate = node
+        .as_any()
+        .downcast_ref::<FusedSeries>()
+        .unwrap_or_else(|| panic!("`{query}` must isolate a fused candidate: {display}"));
+    assert!(
+        promql::native::plan::isolated_candidate_ranking(candidate.tree().root()),
+        "`{query}` must rank its whole series per partition: {}",
+        candidate.tree()
+    );
+}
+
 /// A ranking above the split reads the merged vector as a whole - `topk(k, A ∪ B)` is
 /// `topk(k, topk(k, A) ∪ topk(k, B))` - so it is carried above the `Final` in every form of `k`.
 #[tokio::test]

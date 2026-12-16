@@ -41,7 +41,8 @@ use crate::extension_plan::{
 };
 use crate::native::plan::native_tree_supported;
 use crate::native::plan::{
-    BoundInput, METRIC_NAME, NativeExpr, NativeNode, NativeTree, NativeType, reads_across_series,
+    BoundInput, METRIC_NAME, NativeExpr, NativeNode, NativeTree, NativeType,
+    isolated_candidate_ranking, reads_across_series,
 };
 use crate::vector_match::Cardinality;
 
@@ -156,8 +157,14 @@ fn segmentable(node: &NativeNode) -> bool {
 /// Whether a segment over `node` can run inside a region. Shared by `segment_tree` and the
 /// `FusedSeries` arm of `Categorizer::check_extension_plan`; a cut that fails it reads its inputs'
 /// series frames instead of a bare scan.
+///
+/// An isolated candidate ranking runs per region over whole series, each region ranking its own
+/// candidates before the frontend ranks the candidate union again.
 pub fn region_local_segment(node: &NativeNode) -> bool {
-    !reads_across_series(node) || pointwise_operand(node) || independent_scan_pair(node)
+    !reads_across_series(node)
+        || pointwise_operand(node)
+        || independent_scan_pair(node)
+        || isolated_candidate_ranking(node)
 }
 
 /// Whether `node` becomes a segment of its own under a parent that must gather.
