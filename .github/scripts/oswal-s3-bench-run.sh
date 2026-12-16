@@ -111,7 +111,7 @@ generate() {
 scrape_metrics() {
     curl --noproxy '*' -fsS --max-time 30 http://127.0.0.1:4000/metrics > "$dir/metrics.all" || { rm -f "$dir/metrics.all"; return 1; }
     # grep exits 1 when nothing matched; a failed grep or an output it cannot open fails the scrape.
-    { grep -E '^(# (HELP|TYPE) )?(greptime_logstore_object_store_wal_|greptime_mito_flush_requests_total|greptime_mito_(request_wait_time|write_stage_elapsed|handle_request_elapsed)(_(bucket|sum|count))?([[:space:]{]|$)|opendal_operation_(duration_seconds_(count|sum)|errors_total))' \
+    { grep -E '^(# (HELP|TYPE) )?(greptime_logstore_object_store_wal_|greptime_mito_flush_requests_total|greptime_mito_(request_wait_time|write_stage_elapsed|handle_request_elapsed|write_inflight_batches|write_drain_elapsed|write_apply_batches)(_(bucket|sum|count))?([[:space:]{]|$)|opendal_operation_(duration_seconds_(count|sum)|errors_total))' \
         "$dir/metrics.all" || (($? == 1)); } > "$dir/metrics$phase.prom" || { rm -f "$dir/metrics.all" "$dir/metrics$phase.prom"; return 1; }
     rm -f "$dir/metrics.all"
     case "$phase" in "") metrics_scraped=true ;; -restart) restart_scraped=true ;; esac
@@ -427,6 +427,10 @@ cell() {
     [[ -n "$version" ]]
     if jq -e '.mode == "crash"' <<< "$spec" >/dev/null; then crash_cycles; return; fi
     if jq -e '.mode == "drop"' <<< "$spec" >/dev/null; then drop_restart; return; fi
+    if jq -e '.env.OSWAL_DDL_SECONDS' <<< "$spec" >/dev/null; then
+        python3 "$here/oswal-s3-bench-ddl.py" "$dir/ddl.json" "$(jq -r .env.OSWAL_DDL_SECONDS <<< "$spec")" | tee "$dir/ddl.log"
+        return
+    fi
     corpus="$CORPUS_DIR/corpus-$(jq -r .rows <<< "$spec")" partitions=$(jq -r '.partitions // 1' <<< "$spec")
     # Only the load phase, run exactly as run-agent-observability.sh runs it, or with the
     # loader writing into a table the cell created first: one split into regions, or the
