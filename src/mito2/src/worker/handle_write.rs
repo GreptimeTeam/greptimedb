@@ -1186,7 +1186,10 @@ fn check_op_type(append_mode: bool, request: &WriteRequest) -> Result<()> {
 /// Test-only hooks to observe what happens while writes are in flight.
 #[cfg(test)]
 pub(crate) mod test_hooks {
-    use std::sync::{Arc, Mutex};
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::task::{Context, Poll};
 
     use tokio::sync::oneshot;
 
@@ -1194,74 +1197,117 @@ pub(crate) mod test_hooks {
     use crate::region::MitoRegionRef;
     use crate::region::version::VersionControlRef;
 
-    /// A region (by the identity of its version control) whose next round pauses, the sender
-    /// that reports the pause and the receiver that ends it.
-    type Pause = (
-        VersionControlRef,
-        oneshot::Sender<usize>,
-        oneshot::Receiver<()>,
-    );
+    /// A region (by the identity of its version control) whose next round pauses.
+    struct Pause {
+        id: u64,
+        version_control: VersionControlRef,
+        paused: oneshot::Sender<usize>,
+        resume: oneshot::Receiver<()>,
+    }
+
+    /// A region (by the identity of its version control) whose next drain is reported.
+    struct Drain {
+        id: u64,
+        version_control: VersionControlRef,
+        started: oneshot::Sender<()>,
+    }
 
     static PAUSES: Mutex<Vec<Pause>> = Mutex::new(Vec::new());
-    static DRAINS: Mutex<Vec<(VersionControlRef, oneshot::Sender<()>)>> = Mutex::new(Vec::new());
+    static DRAINS: Mutex<Vec<Drain>> = Mutex::new(Vec::new());
+    static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
+
+    fn lock<T>(hooks: &Mutex<T>) -> MutexGuard<'_, T> {
+        // A panic in one test must not break unrelated ones.
+        hooks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Resolves once its hook fires. Dropping it disarms the hook.
+    pub(crate) struct ArmedHook<T> {
+        id: u64,
+        fired: oneshot::Receiver<T>,
+    }
+
+    impl<T> Future for ArmedHook<T> {
+        type Output = Result<T, oneshot::error::RecvError>;
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            Pin::new(&mut self.fired).poll(cx)
+        }
+    }
+
+    impl<T> Drop for ArmedHook<T> {
+        fn drop(&mut self) {
+            lock(&PAUSES).retain(|pause| pause.id != self.id);
+            lock(&DRAINS).retain(|drain| drain.id != self.id);
+        }
+    }
 
     /// Pauses the worker at the end of the next round of writes in its main loop that has a
-    /// write request of `region`, whether or not the worker submitted it. Returns a receiver
+    /// write request of `region`, whether or not the worker submitted it. Returns a hook
     /// that resolves to the number of batches in flight once the worker pauses, and a sender
     /// that resumes it.
     pub(crate) fn pause_after_round(
         region: &MitoRegionRef,
-    ) -> (oneshot::Receiver<usize>, oneshot::Sender<()>) {
-        let (paused_tx, paused_rx) = oneshot::channel();
-        let (resume_tx, resume_rx) = oneshot::channel();
-        PAUSES
-            .lock()
-            .unwrap()
-            .push((region.version_control.clone(), paused_tx, resume_rx));
-        (paused_rx, resume_tx)
+    ) -> (ArmedHook<usize>, oneshot::Sender<()>) {
+        let (paused, fired) = oneshot::channel();
+        let (resume_tx, resume) = oneshot::channel();
+        let id = NEXT_HOOK_ID.fetch_add(1, Ordering::Relaxed);
+        lock(&PAUSES).push(Pause {
+            id,
+            version_control: region.version_control.clone(),
+            paused,
+            resume,
+        });
+        (ArmedHook { id, fired }, resume_tx)
     }
 
-    /// Returns a receiver that resolves once the worker of `region` starts to wait for its
+    /// Returns a hook that resolves once the worker of `region` starts to wait for its
     /// writes in flight while one of them writes `region`.
-    pub(crate) fn drain_started(region: &MitoRegionRef) -> oneshot::Receiver<()> {
-        let (tx, rx) = oneshot::channel();
-        DRAINS
-            .lock()
-            .unwrap()
-            .push((region.version_control.clone(), tx));
-        rx
+    pub(crate) fn drain_started(region: &MitoRegionRef) -> ArmedHook<()> {
+        let (started, fired) = oneshot::channel();
+        let id = NEXT_HOOK_ID.fetch_add(1, Ordering::Relaxed);
+        lock(&DRAINS).push(Drain {
+            id,
+            version_control: region.version_control.clone(),
+            started,
+        });
+        ArmedHook { id, fired }
     }
 
     pub(super) fn signal_drain(writes: &InFlightWrites) {
-        let mut drains = DRAINS.lock().unwrap();
-        let started = drains.extract_if(.., |(version_control, _)| {
+        let mut drains = lock(&DRAINS);
+        let started = drains.extract_if(.., |drain| {
             writes.queue.iter().any(|write| {
                 write
                     .region_ctxs
                     .values()
-                    .any(|ctx| Arc::ptr_eq(ctx.version_control(), version_control))
+                    .any(|ctx| Arc::ptr_eq(ctx.version_control(), &drain.version_control))
             })
         });
-        for (_, started) in started {
-            let _ = started.send(());
+        for drain in started {
+            let _ = drain.started.send(());
         }
     }
 
     pub(super) async fn maybe_pause(regions: &[MitoRegionRef], inflight: usize) {
         let pause = {
-            let mut pauses = PAUSES.lock().unwrap();
+            let mut pauses = lock(&PAUSES);
             pauses
                 .iter()
-                .position(|(version_control, _, _)| {
+                .position(|pause| {
                     regions
                         .iter()
-                        .any(|region| Arc::ptr_eq(&region.version_control, version_control))
+                        .any(|region| Arc::ptr_eq(&region.version_control, &pause.version_control))
                 })
                 .map(|i| pauses.swap_remove(i))
         };
-        if let Some((_, paused, resume)) = pause {
-            let _ = paused.send(inflight);
-            let _ = resume.await;
+        // A hook dropped meanwhile must not pause the worker.
+        if let Some(pause) = pause
+            && pause.paused.send(inflight).is_ok()
+        {
+            let _ = pause.resume.await;
         }
     }
 }

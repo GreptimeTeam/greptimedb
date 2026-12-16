@@ -150,7 +150,7 @@ async fn wait_parked(log_store: &ObjectStoreLogStore, n: usize) {
 }
 
 /// Waits until the worker pauses, and returns the number of batches it has in flight.
-async fn wait_paused(paused: oneshot::Receiver<usize>) -> usize {
+async fn wait_paused(paused: test_hooks::ArmedHook<usize>) -> usize {
     tokio::time::timeout(WAIT, paused)
         .await
         .expect("the worker never paused")
@@ -182,7 +182,7 @@ async fn write_then_send<T>(
 }
 
 /// Waits until the worker waits for the writes in flight.
-async fn wait_drain(drain: oneshot::Receiver<()>) {
+async fn wait_drain(drain: test_hooks::ArmedHook<()>) {
     tokio::time::timeout(WAIT, drain)
         .await
         .expect("the worker never waited for its writes in flight")
