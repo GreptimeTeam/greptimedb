@@ -24,6 +24,7 @@ use table::TableRef;
 
 use crate::promql::error::{
     DataFusionPlanningSnafu, Result, SystemTimeOutOfRangeSnafu, TimeIndexNotFoundSnafu,
+    TimestampOutOfRangeSnafu,
 };
 
 /// Converts a [`SystemTime`] to signed milliseconds since the Unix epoch, rejecting instants
@@ -37,6 +38,10 @@ pub fn signed_millis_since_epoch(time: SystemTime) -> Result<i64> {
         Err(earlier) => (earlier.duration().as_nanos().div_ceil(1_000_000), true),
     };
     signed_millis(millis, before_epoch).with_context(|| SystemTimeOutOfRangeSnafu { time })
+}
+
+fn millis_since_epoch(time: SystemTime) -> Result<Timestamp> {
+    Ok(Timestamp::new_millisecond(signed_millis_since_epoch(time)?))
 }
 
 /// Converts a millisecond magnitude and epoch direction without platform time limits.
@@ -89,11 +94,22 @@ pub fn rewrite_label_values_query(
     start: SystemTime,
     end: SystemTime,
 ) -> Result<LogicalPlan> {
-    rewrite_label_values_query_with_bounds(
-        table,
+    let (ts_name, unit) = time_index_column(&table)?;
+    let start = millis_since_epoch(start)?;
+    let start = start.convert_to(unit).context(TimestampOutOfRangeSnafu {
+        timestamp: start.value(),
+        unit,
+    })?;
+    let end = millis_since_epoch(end)?;
+    let end = end.convert_to(unit).context(TimestampOutOfRangeSnafu {
+        timestamp: end.value(),
+        unit,
+    })?;
+    build_distinct_plan(
         scan_plan,
         conditions,
-        label_name,
+        vec![col(Column::from_name(label_name))],
+        &ts_name,
         Some(start),
         Some(end),
     )
@@ -144,14 +160,7 @@ pub fn rewrite_series_labels_query(
     rewrite_distinct_query(table, scan_plan, conditions, projections, start, end)
 }
 
-fn rewrite_distinct_query(
-    table: TableRef,
-    scan_plan: LogicalPlan,
-    mut conditions: Vec<Expr>,
-    projections: Vec<Expr>,
-    start: Option<SystemTime>,
-    end: Option<SystemTime>,
-) -> Result<LogicalPlan> {
+fn time_index_column(table: &TableRef) -> Result<(String, TimeUnit)> {
     let schema = table.schema();
     let ts_column = schema
         .timestamp_column()
@@ -165,10 +174,36 @@ fn rewrite_distinct_query(
         .with_context(|| TimeIndexNotFoundSnafu {
             table: table.table_info().full_table_name(),
         })?;
-    let time_index_expr = col(Column::from_name(ts_column.name.clone()));
+    Ok((ts_column.name.clone(), unit))
+}
+
+fn rewrite_distinct_query(
+    table: TableRef,
+    scan_plan: LogicalPlan,
+    conditions: Vec<Expr>,
+    projections: Vec<Expr>,
+    start: Option<SystemTime>,
+    end: Option<SystemTime>,
+) -> Result<LogicalPlan> {
+    let (ts_name, unit) = time_index_column(&table)?;
+    let start = start
+        .map(|start| time_bound(start, unit, true))
+        .transpose()?;
+    let end = end.map(|end| time_bound(end, unit, false)).transpose()?;
+    build_distinct_plan(scan_plan, conditions, projections, &ts_name, start, end)
+}
+
+fn build_distinct_plan(
+    scan_plan: LogicalPlan,
+    mut conditions: Vec<Expr>,
+    projections: Vec<Expr>,
+    ts_name: &str,
+    start: Option<Timestamp>,
+    end: Option<Timestamp>,
+) -> Result<LogicalPlan> {
+    let time_index_expr = col(Column::from_name(ts_name));
 
     if let Some(start) = start {
-        let start = time_bound(start, unit, true)?;
         conditions.push(
             time_index_expr
                 .clone()
@@ -176,7 +211,6 @@ fn rewrite_distinct_query(
         );
     }
     if let Some(end) = end {
-        let end = time_bound(end, unit, false)?;
         conditions.push(time_index_expr.lt_eq(Expr::Literal(timestamp_to_scalar_value(end), None)));
     }
 
@@ -522,6 +556,42 @@ mod tests {
             Expr::Literal(ScalarValue::Utf8(Some(value)), _) if value.is_empty()
         ));
         assert_eq!(plan.schema().fields().len(), 1);
+    }
+
+    #[test]
+    fn label_values_off_floors_sub_millisecond_bounds() {
+        let instant = UNIX_EPOCH + Duration::from_nanos(1_000_100_000);
+        let table = metric_table(&["host"], TimeUnit::Millisecond);
+
+        let legacy = rewrite_label_values_query(
+            table.clone(),
+            scan_plan(&table),
+            vec![],
+            "host".to_string(),
+            instant,
+            instant,
+        )
+        .unwrap();
+        let predicate = filter_below_distinct(&legacy).expect("time bounds add a filter");
+        assert_eq!(
+            bound_literals(predicate, TimeUnit::Millisecond),
+            vec![(Operator::GtEq, 1000), (Operator::LtEq, 1000)]
+        );
+
+        let optional = rewrite_label_values_query_with_bounds(
+            table.clone(),
+            scan_plan(&table),
+            vec![],
+            "host".to_string(),
+            Some(instant),
+            Some(instant),
+        )
+        .unwrap();
+        let predicate = filter_below_distinct(&optional).expect("time bounds add a filter");
+        assert_eq!(
+            bound_literals(predicate, TimeUnit::Millisecond),
+            vec![(Operator::GtEq, 1001), (Operator::LtEq, 1000)]
+        );
     }
 
     #[test]
