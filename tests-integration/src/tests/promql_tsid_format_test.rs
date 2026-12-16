@@ -136,28 +136,8 @@ async fn eval_error(instance: &Arc<Instance>, expr: &str, native: Option<bool>) 
     }
 }
 
-/// TQL on the default or legacy route refuses a Narthex logical metric, alone or beside a plain
-/// metric in arithmetic, with an error that names both Narthex and Native PromQL. Legacy reads a
-/// plain metric, native PromQL reads both formats, and ordinary SQL still reads Narthex.
-#[tokio::test(flavor = "multi_thread")]
-async fn legacy_tql_over_a_narthex_metric_requires_native_promql() {
-    common_telemetry::init_default_ut_logging();
-    let standalone = GreptimeDbStandaloneBuilder::new("promql_narthex_legacy_guard")
-        .build()
-        .await;
-    let instance = standalone.fe_instance();
-    create_physical_table(instance, "phy_narthex_guard", Some("narthex")).await;
-    create_physical_table(instance, "phy_flat_guard", None).await;
-    create_logical_table(instance, "phy_narthex_guard", "narthex_guard").await;
-    create_logical_table(instance, "phy_flat_guard", "flat_guard").await;
-    for table in ["narthex_guard", "flat_guard"] {
-        run_sql(
-            instance,
-            &format!("INSERT INTO {table} (host, ts, val) VALUES ('host1', 0, 1)"),
-        )
-        .await;
-    }
-
+/// Asserts direct and mixed TQL refuses `narthex_guard` on the default and legacy routes.
+async fn assert_narthex_guard_refuses(instance: &Arc<Instance>) {
     for native in [None, Some(false)] {
         for expr in [
             "narthex_guard",
@@ -173,28 +153,21 @@ async fn legacy_tql_over_a_narthex_metric_requires_native_promql() {
             );
         }
     }
+}
 
-    assert_eq!(
-        vec![("host1".to_string(), 1.0)],
-        eval_series(instance, "flat_guard", false).await,
-        "legacy TQL must read a plain metric"
-    );
-    for table in ["narthex_guard", "flat_guard"] {
-        assert_eq!(
-            vec![("host1".to_string(), 1.0)],
-            eval_series(instance, table, true).await,
-            "native TQL must read {table}"
-        );
-    }
-
+/// The `(host, val)` rows of `SELECT host, val FROM {table}`.
+async fn sql_host_val_rows(instance: &Arc<Instance>, table: &str) -> Vec<(String, f64)> {
     let mut outputs = instance
-        .do_query("SELECT host, val FROM narthex_guard", QueryContext::arc())
+        .do_query(
+            &format!("SELECT host, val FROM {table}"),
+            QueryContext::arc(),
+        )
         .await;
-    assert_eq!(1, outputs.len());
+    assert_eq!(1, outputs.len(), "{table}");
     let batches = match outputs.remove(0).unwrap().data {
         OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
         OutputData::RecordBatches(batches) => batches,
-        _ => panic!("ordinary SQL answers record batches"),
+        _ => panic!("{table}: ordinary SQL answers record batches"),
     };
     let mut rows = Vec::new();
     for batch in batches.iter() {
@@ -214,10 +187,79 @@ async fn legacy_tql_over_a_narthex_metric_requires_native_promql() {
             rows.push((hosts.value(row).to_string(), values.value(row)));
         }
     }
+    rows
+}
+
+/// TQL on the default or legacy route refuses a Narthex logical metric, alone or beside a plain
+/// metric in arithmetic, with an error that names both Narthex and Native PromQL. The guard still
+/// holds after the physical backing table is renamed. Legacy reads a plain metric, native PromQL
+/// reads both formats, and ordinary SQL still reads Narthex.
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_tql_over_a_narthex_metric_requires_native_promql() {
+    common_telemetry::init_default_ut_logging();
+    let standalone = GreptimeDbStandaloneBuilder::new("promql_narthex_legacy_guard")
+        .build()
+        .await;
+    let instance = standalone.fe_instance();
+    create_physical_table(instance, "phy_narthex_guard", Some("narthex")).await;
+    create_physical_table(instance, "phy_flat_guard", None).await;
+    create_logical_table(instance, "phy_narthex_guard", "narthex_guard").await;
+    create_logical_table(instance, "phy_flat_guard", "flat_guard").await;
+    for table in ["narthex_guard", "flat_guard"] {
+        run_sql(
+            instance,
+            &format!("INSERT INTO {table} (host, ts, val) VALUES ('host1', 0, 1)"),
+        )
+        .await;
+    }
+
+    assert_narthex_guard_refuses(instance).await;
     assert_eq!(
         vec![("host1".to_string(), 1.0)],
-        rows,
+        eval_series(instance, "flat_guard", false).await,
+        "legacy TQL must read a plain metric"
+    );
+    for table in ["narthex_guard", "flat_guard"] {
+        assert_eq!(
+            vec![("host1".to_string(), 1.0)],
+            eval_series(instance, table, true).await,
+            "native TQL must read {table}"
+        );
+    }
+    assert_eq!(
+        vec![("host1".to_string(), 1.0)],
+        eval_series(instance, "narthex_guard AS v", true).await,
+        "native TQL must answer an aliased Narthex metric"
+    );
+    assert_eq!(
+        vec![("host1".to_string(), 1.0)],
+        sql_host_val_rows(instance, "narthex_guard").await,
         "ordinary SQL must still read a Narthex metric"
+    );
+
+    run_sql(
+        instance,
+        "ALTER TABLE phy_narthex_guard RENAME phy_narthex_guard_renamed",
+    )
+    .await;
+
+    assert_narthex_guard_refuses(instance).await;
+    assert_eq!(
+        vec![("host1".to_string(), 1.0)],
+        eval_series(instance, "flat_guard", false).await,
+        "legacy TQL must still read a plain metric after a Narthex physical rename"
+    );
+    for table in ["narthex_guard", "flat_guard"] {
+        assert_eq!(
+            vec![("host1".to_string(), 1.0)],
+            eval_series(instance, table, true).await,
+            "native TQL must still read {table} after a Narthex physical rename"
+        );
+    }
+    assert_eq!(
+        vec![("host1".to_string(), 1.0)],
+        sql_host_val_rows(instance, "narthex_guard").await,
+        "ordinary SQL must still read a Narthex metric after its physical table is renamed"
     );
 }
 
