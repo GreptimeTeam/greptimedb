@@ -133,6 +133,10 @@ impl Table {
         self.table_info.table_type
     }
 
+    pub fn requires_frontend_scan(&self) -> bool {
+        self.data_source.requires_frontend_scan()
+    }
+
     pub fn partition_rules(&self) -> Option<&PartitionRules> {
         self.partition_rules.as_ref()
     }

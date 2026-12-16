@@ -123,7 +123,7 @@ EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_evolution WHERE json_get(attr
 |_|_|_|
 | 1_| 0_|_FilterExec: json_get(attrs@1, $.value, NULL) > 600, projection=[ts@0] metrics=REDACTED_|
 |_|_|_CooperativeExec metrics=REDACTED_|
-|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":2, "mem_ranges":0, "files":2, "file_ranges":2}, "projection": ["ts", "attrs"], "filters": ["json_get(attrs, Utf8(\"$.value\"), Int64(NULL)) > Int64(600)"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":2,"rows":2,"row_groups":2,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "files":REDACTED,"flat_format":REDACTED, "metrics_per_partition":{"rows_inverted_filtered":1} metrics=REDACTED |
+|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":2, "mem_ranges":0, "files":2, "file_ranges":2}, "projection": ["ts", "attrs"], "filters": ["json_get(attrs, Utf8(\"$.value\"), Int64(NULL)) > Int64(600)"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":2,"rows":2,"row_groups":2,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "json_target_types": {"attrs":{"value":"I64"}}, "files":REDACTED,"flat_format":REDACTED, "metrics_per_partition":{"rows_inverted_filtered":1} metrics=REDACTED |
 |_|_|_|
 |_|_| Total rows: REDACTED_|
 +-+-+-+
@@ -227,7 +227,7 @@ EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_evolution WHERE json_get(attr
 |_|_|_|
 | 1_| 0_|_FilterExec: json_get(attrs@1, $.value, NULL) = 42, projection=[ts@0] metrics=REDACTED_|
 |_|_|_CooperativeExec metrics=REDACTED_|
-|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":3, "mem_ranges":0, "files":3, "file_ranges":3}, "projection": ["ts", "attrs"], "filters": ["json_get(attrs, Utf8(\"$.value\"), Float64(NULL)) = Float64(42)"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":3,"rows":3,"row_groups":3,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "files":REDACTED,"flat_format":REDACTED, "metrics_per_partition":{"rows_inverted_filtered":1} metrics=REDACTED |
+|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":3, "mem_ranges":0, "files":3, "file_ranges":3}, "projection": ["ts", "attrs"], "filters": ["json_get(attrs, Utf8(\"$.value\"), Float64(NULL)) = Float64(42)"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":3,"rows":3,"row_groups":3,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "json_target_types": {"attrs":{"value":"F64"}}, "files":REDACTED,"flat_format":REDACTED, "metrics_per_partition":{"rows_inverted_filtered":1} metrics=REDACTED |
 |_|_|_|
 |_|_| Total rows: REDACTED_|
 +-+-+-+
@@ -302,7 +302,7 @@ EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_evolution WHERE json_get(attr
 |_|_|_|
 | 1_| 0_|_FilterExec: json_get(attrs@1, $.value, NULL) = 42, projection=[ts@0] metrics=REDACTED_|
 |_|_|_CooperativeExec metrics=REDACTED_|
-|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":3, "mem_ranges":0, "files":3, "file_ranges":3}, "projection": ["ts", "attrs"], "filters": ["json_get(attrs, Utf8(\"$.value\"), Float64(NULL)) = Float64(42)"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":3,"rows":3,"row_groups":3,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "files":REDACTED,"flat_format":REDACTED, "metrics_per_partition":{"rows_inverted_filtered":1} metrics=REDACTED |
+|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":3, "mem_ranges":0, "files":3, "file_ranges":3}, "projection": ["ts", "attrs"], "filters": ["json_get(attrs, Utf8(\"$.value\"), Float64(NULL)) = Float64(42)"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":3,"rows":3,"row_groups":3,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "json_target_types": {"attrs":{"value":"F64"}}, "files":REDACTED,"flat_format":REDACTED, "metrics_per_partition":{"rows_inverted_filtered":1} metrics=REDACTED |
 |_|_|_|
 |_|_| Total rows: REDACTED_|
 +-+-+-+
@@ -373,7 +373,7 @@ EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_evolution WHERE json_get(attr
 |_|_|_|
 | 1_| 0_|_FilterExec: json_get(attrs@1, $.value, NULL) > 600, projection=[ts@0] metrics=REDACTED_|
 |_|_|_CooperativeExec metrics=REDACTED_|
-|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":1, "mem_ranges":0, "files":1, "file_ranges":1}, "projection": ["ts", "attrs"], "filters": ["json_get(attrs, Utf8(\"$.value\"), Float64(NULL)) > Float64(600)"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":1,"rows":3,"row_groups":1,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "files":REDACTED,"flat_format":REDACTED, "metrics_per_partition":{"rows_inverted_filtered":3} metrics=REDACTED |
+|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":1, "mem_ranges":0, "files":1, "file_ranges":1}, "projection": ["ts", "attrs"], "filters": ["json_get(attrs, Utf8(\"$.value\"), Float64(NULL)) > Float64(600)"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":1,"rows":3,"row_groups":1,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "json_target_types": {"attrs":{"value":"F64"}}, "files":REDACTED,"flat_format":REDACTED, "metrics_per_partition":{"rows_inverted_filtered":3} metrics=REDACTED |
 |_|_|_|
 |_|_| Total rows: REDACTED_|
 +-+-+-+
@@ -509,7 +509,7 @@ EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_schema WHERE json_get(attrs, 
 |_|_|_|
 | 1_| 0_|_FilterExec: json_get(attrs@1, $.value) = missing, projection=[ts@0] metrics=REDACTED_|
 |_|_|_CooperativeExec metrics=REDACTED_|
-|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":2, "mem_ranges":0, "files":2, "file_ranges":2}, "projection": ["ts", "attrs"], "filters": ["json_get(attrs, Utf8(\"$.value\")) = Utf8View(\"missing\")"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":2,"rows":3,"row_groups":2,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "files":REDACTED,"flat_format":REDACTED, "metrics_per_partition":REDACTED metrics=REDACTED |
+|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":2, "mem_ranges":0, "files":2, "file_ranges":2}, "projection": ["ts", "attrs"], "filters": ["json_get(attrs, Utf8(\"$.value\")) = Utf8View(\"missing\")"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":2,"rows":3,"row_groups":2,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "json_target_types": {"attrs":{"value":"String"}}, "files":REDACTED,"flat_format":REDACTED, "metrics_per_partition":REDACTED metrics=REDACTED |
 |_|_|_|
 |_|_| Total rows: REDACTED_|
 +-+-+-+
@@ -591,7 +591,7 @@ EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_schema WHERE json_get(attrs, 
 |_|_|_|
 | 1_| 0_|_FilterExec: json_get(attrs@1, $.value) = missing, projection=[ts@0] metrics=REDACTED_|
 |_|_|_CooperativeExec metrics=REDACTED_|
-|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":1, "mem_ranges":0, "files":1, "file_ranges":1}, "projection": ["ts", "attrs"], "filters": ["json_get(attrs, Utf8(\"$.value\")) = Utf8View(\"missing\")"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":1,"rows":3,"row_groups":1,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "files":REDACTED,"flat_format":REDACTED, "metrics_per_partition":REDACTED metrics=REDACTED |
+|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":1, "mem_ranges":0, "files":1, "file_ranges":1}, "projection": ["ts", "attrs"], "filters": ["json_get(attrs, Utf8(\"$.value\")) = Utf8View(\"missing\")"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":1,"rows":3,"row_groups":1,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "json_target_types": {"attrs":{"value":"String"}}, "files":REDACTED,"flat_format":REDACTED, "metrics_per_partition":REDACTED metrics=REDACTED |
 |_|_|_|
 |_|_| Total rows: REDACTED_|
 +-+-+-+
@@ -712,7 +712,7 @@ EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_disabled WHERE json_get(attrs
 |_|_|_|
 | 1_| 0_|_FilterExec: json_get(attrs@1, $.value, NULL) > 600, projection=[ts@0] metrics=REDACTED_|
 |_|_|_CooperativeExec metrics=REDACTED_|
-|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":2, "mem_ranges":0, "files":2, "file_ranges":2}, "projection": ["ts", "attrs"], "filters": ["json_get(attrs, Utf8(\"$.value\"), Int64(NULL)) > Int64(600)"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":2,"rows":3,"row_groups":2,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "files":REDACTED,"flat_format":REDACTED, "metrics_per_partition":REDACTED metrics=REDACTED |
+|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":2, "mem_ranges":0, "files":2, "file_ranges":2}, "projection": ["ts", "attrs"], "filters": ["json_get(attrs, Utf8(\"$.value\"), Int64(NULL)) > Int64(600)"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":2,"rows":3,"row_groups":2,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "json_target_types": {"attrs":{"value":"I64"}}, "files":REDACTED,"flat_format":REDACTED, "metrics_per_partition":REDACTED metrics=REDACTED |
 |_|_|_|
 |_|_| Total rows: REDACTED_|
 +-+-+-+

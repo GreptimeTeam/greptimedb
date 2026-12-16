@@ -26,7 +26,7 @@ use common_telemetry::info;
 use common_test_util::recordbatch::check_output_stream;
 use common_test_util::temp_dir::{TempDir, create_temp_dir};
 use common_wal::config::DatanodeWalConfig;
-use datatypes::arrow::array::AsArray;
+use datatypes::arrow::array::{Array, AsArray};
 use datatypes::value::Value;
 use frontend::instance::Instance;
 use frontend::service_config::BatcherOptions;
@@ -43,6 +43,10 @@ use sqlx::Row;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metric_engine_consts::{DATA_SCHEMA_TABLE_ID_COLUMN_NAME, METRIC_DATA_REGION_GROUP};
 use store_api::storage::{RegionId, TableId};
+use tests_integration::cluster::partition::{
+    assert_partition_expression, check_partition_column_change, create_on_columns_test_table,
+    query_partitions_sql, repartition_on_columns_sql, split_on_columns_sql,
+};
 use tests_integration::cluster::{GreptimeDbCluster, GreptimeDbClusterBuilder};
 use tests_integration::test_util::{
     StorageType, get_test_store_config, setup_mysql_server_for_frontend_instance,
@@ -230,6 +234,151 @@ async fn test_repartition_procedure_id_session() {
         .unwrap();
 }
 
+/// A repartition must not build a partition rule that `CREATE TABLE` refuses: for a table that
+/// deduplicates, the target partition columns have to come from the primary key or the time index.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_repartition_rejects_partition_columns_outside_the_dedup_key() {
+    common_telemetry::init_default_ut_logging();
+    let (cluster, _home_guard) = repartition_cluster("repartition_dedup_key_check").await;
+    let instance = cluster.fe_instance();
+    let ctx = QueryContext::arc();
+
+    for sql in [
+        "CREATE TABLE repart_dedup_plain (device_id INT, city STRING, ts TIMESTAMP TIME INDEX, \
+         val DOUBLE, PRIMARY KEY(device_id))",
+        "CREATE TABLE repart_dedup_range (device_id INT, city STRING, ts TIMESTAMP TIME INDEX, \
+         val DOUBLE, PRIMARY KEY(device_id)) \
+         PARTITION ON COLUMNS (device_id) (device_id < 10, device_id >= 10)",
+        "CREATE TABLE repart_keeps_duplicates (device_id INT, city STRING, \
+         ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(device_id)) \
+         WITH (append_mode = 'true')",
+    ] {
+        run_sql(instance, sql, ctx.clone())
+            .await
+            .unwrap_or_else(|err| panic!("failed to run `{sql}`: {err:?}"));
+    }
+
+    // Partitioning an existing table on a value column is refused.
+    let err = run_sql(
+        instance,
+        "ALTER TABLE repart_dedup_plain PARTITION ON COLUMNS (val) (val < 0, val >= 0)",
+        ctx.clone(),
+    )
+    .await
+    .unwrap_err();
+    let root = root_source(&err).unwrap_or(&err);
+    assert!(
+        root.to_string()
+            .contains("Invalid partition columns for table 'repart_dedup_plain'"),
+        "{root}"
+    );
+
+    // Repartitioning onto a value column is refused as well, and the original rule survives.
+    let err = run_sql(
+        instance,
+        "ALTER TABLE repart_dedup_range \
+         REPARTITION (device_id >= 10) ON COLUMNS (val) INTO (val < 0, val >= 0)",
+        ctx.clone(),
+    )
+    .await
+    .unwrap_err();
+    let root = root_source(&err).unwrap_or(&err);
+    assert!(
+        root.to_string()
+            .contains("Invalid partition columns for table 'repart_dedup_range'"),
+        "{root}"
+    );
+    let expressions = partition_expressions_of(instance, "repart_dedup_range", ctx.clone()).await;
+    assert_eq!(expressions.len(), 2, "{expressions:?}");
+    assert!(
+        expressions.iter().all(|expr| !expr.contains("val")),
+        "a refused repartition must keep the original rule: {expressions:?}"
+    );
+
+    // The refused `PARTITION ON COLUMNS` left the table unpartitioned: partitioning it on a key
+    // column only works while the table has no partition rule.
+    run_sql(
+        instance,
+        "ALTER TABLE repart_dedup_plain PARTITION ON COLUMNS (device_id) \
+         (device_id < 10, device_id >= 10)",
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+
+    // Key columns and the time index stay legal targets.
+    run_sql(
+        instance,
+        "ALTER TABLE repart_dedup_range \
+         REPARTITION (device_id >= 10) ON COLUMNS (device_id, ts) \
+         INTO (device_id >= 10 AND ts < '2024-01-01 00:00:00', \
+               device_id >= 10 AND ts >= '2024-01-01 00:00:00')",
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        partition_expressions_of(instance, "repart_dedup_range", ctx.clone())
+            .await
+            .len(),
+        3
+    );
+
+    // A table that keeps duplicate rows may be partitioned on any column.
+    run_sql(
+        instance,
+        "ALTER TABLE repart_keeps_duplicates PARTITION ON COLUMNS (val) (val < 0, val >= 0)",
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        partition_expressions_of(instance, "repart_keeps_duplicates", ctx.clone())
+            .await
+            .len(),
+        2
+    );
+}
+
+/// Returns the partition expressions `information_schema.partitions` reports for `table_name`.
+async fn partition_expressions_of(
+    instance: &Arc<Instance>,
+    table_name: &str,
+    ctx: QueryContextRef,
+) -> Vec<String> {
+    let output = run_sql(
+        instance,
+        &format!(
+            "SELECT partition_expression FROM information_schema.partitions \
+             WHERE table_name = '{table_name}' ORDER BY partition_ordinal_position"
+        ),
+        ctx,
+    )
+    .await
+    .unwrap();
+    let batches = match output.data {
+        OutputData::Stream(stream) => common_recordbatch::util::collect_batches(stream)
+            .await
+            .unwrap(),
+        OutputData::RecordBatches(batches) => batches,
+        _ => panic!("unexpected output data for {table_name}"),
+    };
+
+    let mut expressions = Vec::new();
+    for batch in batches.iter() {
+        let column = batch
+            .column_by_name("partition_expression")
+            .expect("partition_expression column");
+        let column = column.as_string::<i32>();
+        for index in 0..column.len() {
+            if column.is_valid(index) {
+                expressions.push(column.value(index).to_string());
+            }
+        }
+    }
+    expressions
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_repartition_physical_metric_without_logical_table() {
     common_telemetry::init_default_ut_logging();
@@ -355,7 +504,8 @@ async fn test_split_append_count_file() {
         "PARTITION ON COLUMNS (device_id) (device_id < 50, device_id >= 50)",
     )
     .await;
-    assert_append_count(instance, table, 100, 2).await;
+    // The memtable bounds cannot prove that the partition predicate on device_id retains all rows.
+    assert_append_count(instance, table, 100, 0).await;
     flush_append_count_table(instance, table).await;
     assert_append_count(instance, table, 100, 2).await;
 
@@ -443,7 +593,7 @@ async fn flush_append_count_table(instance: &Arc<Instance>, table: &str) {
 async fn check_append_count_after_write(
     instance: &Arc<Instance>,
     table: &str,
-    statistics_regions: usize,
+    flushed_statistics_regions: usize,
 ) {
     run_sql(
         instance,
@@ -452,9 +602,9 @@ async fn check_append_count_after_write(
     )
     .await
     .unwrap();
-    assert_append_count(instance, table, 101, statistics_regions).await;
+    assert_append_count(instance, table, 101, 0).await;
     flush_append_count_table(instance, table).await;
-    assert_append_count(instance, table, 101, statistics_regions).await;
+    assert_append_count(instance, table, 101, flushed_statistics_regions).await;
 }
 
 async fn wait_for_append_count_regions(instance: &Arc<Instance>, table: &str, expected: usize) {
@@ -1725,18 +1875,16 @@ pub async fn test_repartition_on_columns_data_correctness_mito(store_type: Stora
     let query_ctx = QueryContext::arc();
     let instance = cluster.fe_instance();
 
-    assert_on_columns_data_correctness(
+    check_partition_column_change(
         instance,
         "repartition_on_columns_data_table",
         &repartition_on_columns_sql("repartition_on_columns_data_table"),
-        query_ctx.clone(),
     )
     .await;
-    assert_on_columns_data_correctness(
+    check_partition_column_change(
         instance,
         "split_on_columns_data_table",
         &split_on_columns_sql("split_on_columns_data_table"),
-        query_ctx.clone(),
     )
     .await;
 
@@ -2560,20 +2708,6 @@ async fn cluster_manifest_index_paths(cluster: &GreptimeDbCluster) -> BTreeSet<S
         .collect()
 }
 
-fn query_partitions_sql(table_name: &str) -> String {
-    // We query information_schema.partitions to assert repartition results across engines,
-    // rather than relying on SHOW CREATE TABLE formatting differences.
-    format!(
-        "\
-SELECT table_catalog, table_schema, table_name, partition_name, partition_expression, \
-partition_description, greptime_partition_id, partition_ordinal_position \
-FROM information_schema.partitions \
-WHERE table_name = '{}' \
-ORDER BY partition_ordinal_position;",
-        table_name
-    )
-}
-
 pub async fn test_repartition_mito(store_type: StorageType, flat_format: bool) {
     info!(
         "test_repartition_mito: store_type: {:?}, flat_format: {:?}",
@@ -3285,58 +3419,17 @@ pub async fn test_repartition_metric(
     .unwrap();
 }
 
-async fn create_on_columns_test_table(
-    instance: &Arc<Instance>,
-    table_name: &str,
-    query_ctx: QueryContextRef,
-) {
-    let sql = format!(
-        r#"
-        CREATE TABLE `{table_name}`(
-          `id` INT,
-          `city` STRING,
-          `ts` TIMESTAMP TIME INDEX,
-          PRIMARY KEY(`id`, `city`)
-        ) PARTITION ON COLUMNS (`id`) (
-          `id` < 10,
-          `id` >= 10 AND `id` < 20,
-          `id` >= 20
-        ) ENGINE = mito;
-        "#
-    );
-    run_sql(instance, &sql, query_ctx).await.unwrap();
-}
-
-async fn insert_on_columns_old_rows(
-    instance: &Arc<Instance>,
-    table_name: &str,
-    query_ctx: QueryContextRef,
-) {
-    let sql = format!(
-        r#"
-        INSERT INTO `{table_name}` VALUES
-          (1, 'London', '2022-01-01 00:00:00'),
-          (5, 'New York', '2022-01-01 00:00:00'),
-          (10, 'Paris', '2022-01-01 00:00:00'),
-          (15, 'Tokyo', '2022-01-01 00:00:00'),
-          (20, 'Beijing', '2022-01-01 00:00:00');
-        "#
-    );
-    run_sql(instance, &sql, query_ctx).await.unwrap();
-}
-
 async fn assert_on_columns_metadata_overwrite(
     instance: &Arc<Instance>,
     table_name: &str,
     alter_sql: &str,
     query_ctx: QueryContextRef,
 ) {
-    create_on_columns_test_table(instance, table_name, query_ctx.clone()).await;
+    create_on_columns_test_table(instance, table_name).await;
     run_sql(instance, alter_sql, query_ctx.clone())
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_partition_expression(instance, table_name, "id, city", query_ctx).await;
+    assert_partition_expression(instance, table_name, "id, city").await;
 }
 
 async fn assert_on_columns_rejects_removed_remaining_column(
@@ -3345,7 +3438,7 @@ async fn assert_on_columns_rejects_removed_remaining_column(
     alter_sql: &str,
     query_ctx: QueryContextRef,
 ) {
-    create_on_columns_test_table(instance, table_name, query_ctx.clone()).await;
+    create_on_columns_test_table(instance, table_name).await;
     assert_sql_err_eq(
         instance,
         alter_sql,
@@ -3353,97 +3446,6 @@ async fn assert_on_columns_rejects_removed_remaining_column(
         query_ctx,
     )
     .await;
-}
-
-async fn assert_on_columns_data_correctness(
-    instance: &Arc<Instance>,
-    table_name: &str,
-    alter_sql: &str,
-    query_ctx: QueryContextRef,
-) {
-    create_on_columns_test_table(instance, table_name, query_ctx.clone()).await;
-    insert_on_columns_old_rows(instance, table_name, query_ctx.clone()).await;
-    run_sql(instance, alter_sql, query_ctx.clone())
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    let result = run_sql(
-        instance,
-        &format!("SELECT * FROM `{table_name}` ORDER BY `id`, `city`"),
-        query_ctx.clone(),
-    )
-    .await
-    .unwrap();
-    let expected = "\
-+----+----------+---------------------+
-| id | city     | ts                  |
-+----+----------+---------------------+
-| 1  | London   | 2022-01-01T00:00:00 |
-| 5  | New York | 2022-01-01T00:00:00 |
-| 10 | Paris    | 2022-01-01T00:00:00 |
-| 15 | Tokyo    | 2022-01-01T00:00:00 |
-| 20 | Beijing  | 2022-01-01T00:00:00 |
-+----+----------+---------------------+";
-    check_output_stream(result.data, expected).await;
-
-    let sql = format!(
-        r#"
-        INSERT INTO `{table_name}` VALUES
-          (2, 'Amsterdam', '2022-01-02 00:00:00'),
-          (7, 'Zurich', '2022-01-02 00:00:00'),
-          (12, 'Berlin', '2022-01-02 00:00:00');
-        "#
-    );
-    run_sql(instance, &sql, query_ctx.clone()).await.unwrap();
-
-    let result = run_sql(
-        instance,
-        &format!("SELECT * FROM `{table_name}` ORDER BY `id`, `city`"),
-        query_ctx,
-    )
-    .await
-    .unwrap();
-    let expected = "\
-+----+-----------+---------------------+
-| id | city      | ts                  |
-+----+-----------+---------------------+
-| 1  | London    | 2022-01-01T00:00:00 |
-| 2  | Amsterdam | 2022-01-02T00:00:00 |
-| 5  | New York  | 2022-01-01T00:00:00 |
-| 7  | Zurich    | 2022-01-02T00:00:00 |
-| 10 | Paris     | 2022-01-01T00:00:00 |
-| 12 | Berlin    | 2022-01-02T00:00:00 |
-| 15 | Tokyo     | 2022-01-01T00:00:00 |
-| 20 | Beijing   | 2022-01-01T00:00:00 |
-+----+-----------+---------------------+";
-    check_output_stream(result.data, expected).await;
-}
-
-fn repartition_on_columns_sql(table_name: &str) -> String {
-    format!(
-        r#"
-        ALTER TABLE `{table_name}` REPARTITION (
-          `id` < 10
-        ) ON COLUMNS (`id`, `city`) INTO (
-          `id` < 10 AND `city` < 'M',
-          `id` < 10 AND `city` >= 'M'
-        );
-        "#
-    )
-}
-
-fn split_on_columns_sql(table_name: &str) -> String {
-    format!(
-        r#"
-        ALTER TABLE `{table_name}` SPLIT PARTITION (
-          `id` < 10
-        ) ON COLUMNS (`id`, `city`) INTO (
-          `id` < 10 AND `city` < 'M',
-          `id` < 10 AND `city` >= 'M'
-        );
-        "#
-    )
 }
 
 fn repartition_on_columns_removed_column_sql(table_name: &str) -> String {
@@ -3470,32 +3472,6 @@ fn split_on_columns_removed_column_sql(table_name: &str) -> String {
         );
         "#
     )
-}
-
-async fn assert_partition_expression(
-    instance: &Arc<Instance>,
-    table_name: &str,
-    expected_partition_expression: &str,
-    query_ctx: QueryContextRef,
-) {
-    let result = run_sql(
-        instance,
-        &format!(
-            "SELECT DISTINCT partition_expression FROM information_schema.partitions WHERE table_name = '{table_name}' ORDER BY partition_expression"
-        ),
-        query_ctx,
-    )
-    .await
-    .unwrap();
-    let expected = format!(
-        "\
-+----------------------+
-| partition_expression |
-+----------------------+
-| {expected_partition_expression:<20} |
-+----------------------+"
-    );
-    check_output_stream(result.data, &expected).await;
 }
 
 async fn assert_sql_err_eq(

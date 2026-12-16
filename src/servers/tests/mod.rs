@@ -94,7 +94,11 @@ impl servers::query_handler::PipelineHandler for CountingOtlpHandler {
         unimplemented!("not part of this test double")
     }
 
-    fn check_pipeline_query_permission(&self, _query_ctx: &QueryContextRef) -> Result<()> {
+    fn check_pipeline_query_permission(
+        &self,
+        _query_ctx: &QueryContextRef,
+        _name: Option<&str>,
+    ) -> Result<()> {
         Ok(())
     }
 

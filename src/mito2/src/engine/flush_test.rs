@@ -24,11 +24,14 @@ use api::v1::Rows;
 use async_trait::async_trait;
 use common_base::Plugins;
 use common_base::readable_size::ReadableSize;
-use common_error::ext::{ErrorExt, RetryHint};
+use common_error::ext::{ErrorExt, RetryHint, WhateverResult};
 use common_recordbatch::RecordBatches;
 use common_time::util::current_time_millis;
 use common_wal::options::{KafkaWalOptions, WAL_OPTIONS_KEY, WalOptions};
 use datafusion_expr::{col, lit};
+use datatypes::arrow::array::AsArray;
+use datatypes::arrow::datatypes::UInt64Type;
+use futures::TryStreamExt;
 use parquet::basic::{Encoding, Type as PhysicalType};
 use rstest::rstest;
 use rstest_reuse::{self, apply};
@@ -41,7 +44,7 @@ use store_api::region_request::{
     RegionFlushRequest, RegionOpenRequest, RegionPutRequest, RegionRequest, ReplayCheckpoint,
     SetRegionOption, UnsetRegionOption,
 };
-use store_api::storage::{RegionId, ScanRequest};
+use store_api::storage::{RegionId, ScanRequest, consts};
 use tokio::sync::Notify;
 
 use crate::access_layer::AccessLayerRef;
@@ -53,32 +56,116 @@ use crate::engine::region_hook::{RegionGcInfo, RegionHook, RegionHookRef, SstFil
 use crate::error::Error;
 use crate::manifest::action::RegionMetaActionList;
 use crate::memtable::RangesOptions;
+use crate::series_index::format::{SamplesFormatReader, SamplesReadRequest};
+use crate::series_index::samples::reader::SamplesReader;
 use crate::test_util::sst_util::new_sparse_primary_key;
 use crate::test_util::{
     CreateRequestBuilder, LogStoreFactory, MockWriteBufferManager, TestEnv,
     build_delete_rows_for_key, build_rows, build_rows_for_key, build_rows_with_fields, delete_rows,
     delete_rows_schema, flush_region, kafka_log_store_factory, multiple_log_store_factories,
     prepare_test_for_kafka_log_store, put_rows, raft_engine_log_store_factory, reopen_region,
-    rows_schema, single_kafka_log_store_factory, sparse_metric_create_request, sparse_metric_put,
+    reopen_region_with, rows_schema, single_kafka_log_store_factory, sparse_metric_create_request,
+    sparse_metric_put,
 };
 use crate::time_provider::TimeProvider;
 use crate::time_provider::mock::MockTimeProvider;
 use crate::worker::MAX_INITIAL_CHECK_DELAY_SECS;
 
 #[rstest]
-#[case::rejected(ManifestWriteFailure::BeforeWrite)]
-#[case::lost_reply(ManifestWriteFailure::AfterWrite)]
+#[case::ipc_override(&[], &[2, 2], false)]
+#[case::columnar_override(&[], &[9; 9], false)]
+#[case::preserve_sequence(
+    &[("append_mode", "true"), ("preserve_row_sequence", "true")], &[1, 2], true,
+)]
+#[case::last_non_null(&[("merge_mode", "last_non_null")], &[1, 2], false)]
 #[tokio::test]
-async fn direct_narthex_flush_manifest_failure(#[case] failure: ManifestWriteFailure) {
+async fn narthex_flush_sequence_override(
+    #[case] options: &[(&str, &str)],
+    #[case] expected_sequences: &[u64],
+    #[case] expected_trust: bool,
+) -> WhateverResult<()> {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let id = RegionId::new(1024, 0);
+    let mut request = sparse_metric_create_request("narthex");
+    // Keep these rows below the thresholds for direct upload.
+    for (key, value) in [
+        ("memtable.bulk.encode_row_threshold", "1000"),
+        ("memtable.bulk.encode_bytes_threshold", "1000000"),
+    ]
+    .into_iter()
+    .chain(options.iter().copied())
+    {
+        request.options.insert(key.into(), value.into());
+    }
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await?;
+    let region = engine.get_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    // A single series with more than eight points selects the columnar layout.
+    let rows = expected_sequences.len();
+    for time in 1..=rows as i64 {
+        engine
+            .handle_request(id, sparse_metric_put(key.clone(), time, Some(1.0)))
+            .await?;
+    }
+    flush_region(&engine, id, None).await;
+    let version = region.version();
+    let files = &version.ssts.levels()[0].files;
+    assert_eq!(files.len(), 1);
+    let file = files.values().next().unwrap();
+    assert_eq!(file.meta_ref().sequence.unwrap().get(), rows as u64);
+    assert_eq!(file.meta_ref().preserve_row_sequence, expected_trust);
+
+    let reader = SamplesReader::open(
+        region.access_layer.object_store().clone(),
+        file.clone(),
+        &region.access_layer.build_region_dir(id),
+    )
+    .await?;
+    let mut stream = reader.read(SamplesReadRequest {
+        projection: vec![consts::SEQUENCE_COLUMN_NAME.into()],
+        ..Default::default()
+    })?;
+    let mut sequences = Vec::new();
+    while let Some(batch) = stream.try_next().await? {
+        sequences.extend_from_slice(batch.column(0).as_primitive::<UInt64Type>().values());
+    }
+    assert_eq!(sequences, expected_sequences);
+    engine.stop().await?;
+    Ok(())
+}
+
+#[rstest]
+#[case::rejected(ManifestWriteFailure::BeforeWrite, false)]
+#[case::lost_reply(ManifestWriteFailure::AfterWrite, false)]
+#[case::series_upload(ManifestWriteFailure::BeforeWrite, true)]
+#[tokio::test]
+async fn direct_narthex_flush_manifest_failure(
+    #[case] failure: ManifestWriteFailure,
+    #[case] fail_index: bool,
+) {
     let armed = Arc::new(AtomicBool::new(false));
     let inject = armed.clone();
+    let series_paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let uploaded_series = series_paths.clone();
     let layer = object_store::layers::mock::MockLayerBuilder::default()
         .writer_factory(Arc::new(move |path, _, inner| {
-            if path.contains("/manifest/")
-                && path.contains(".json")
-                && inject.swap(false, Ordering::SeqCst)
-            {
-                failure.writer(inner)
+            if path.ends_with(".series") {
+                uploaded_series.lock().unwrap().push(path.to_owned());
+            }
+            let matching_object = if fail_index {
+                path.ends_with(".series")
+            } else {
+                path.contains("/manifest/") && path.contains(".json")
+            };
+            if matching_object && inject.swap(false, Ordering::SeqCst) {
+                if fail_index {
+                    ManifestWriteFailure::BeforeWrite.writer(inner)
+                } else {
+                    failure.writer(inner)
+                }
             } else {
                 inner
             }
@@ -126,23 +213,24 @@ async fn direct_narthex_flush_manifest_failure(#[case] failure: ManifestWriteFai
     let ranges = mem.ranges(None, RangesOptions::default()).unwrap();
     let encoded = ranges.ranges.values().next().unwrap().encoded().unwrap();
     let file_id = encoded.sst_info.file_id;
-    let prefix =
-        crate::sst::location::narthex_file_dir(&region.access_layer.build_region_dir(id), file_id);
+    let prefix = crate::sst::location::narthex_samples_dir(
+        &region.access_layer.build_region_dir(id),
+        file_id,
+    );
+    let before = region.manifest_ctx.manifest().await;
     armed.store(true, Ordering::SeqCst);
-    engine
+    let result = engine
         .handle_request(id, RegionRequest::Flush(RegionFlushRequest::default()))
-        .await
-        .unwrap_err();
+        .await;
     assert!(!armed.load(Ordering::SeqCst));
     let landed = matches!(failure, ManifestWriteFailure::AfterWrite);
+    assert!(result.is_err());
+    let after = region.manifest_ctx.manifest().await;
+    assert_eq!(after.manifest_version, before.manifest_version);
+    assert!(after.series_indexes.is_empty());
+    assert_eq!(before.flushed_entry_id, after.flushed_entry_id);
+    assert!(!region.version().memtables.is_empty());
     let store = region.access_layer.object_store();
-    assert_eq!(
-        landed,
-        store
-            .exists(&crate::sst::location::narthex_manifest_path(&prefix))
-            .await
-            .unwrap()
-    );
     assert_eq!(
         landed,
         store
@@ -151,14 +239,35 @@ async fn direct_narthex_flush_manifest_failure(#[case] failure: ManifestWriteFai
             .unwrap()
     );
     let disk = engine.cache_manager().write_cache().unwrap().file_cache();
-    let cache_keys = [Some(0), None].map(|part| {
-        crate::cache::file_cache::IndexKey::new(
+    let key = crate::cache::file_cache::IndexKey::new(
+        id,
+        file_id,
+        crate::cache::file_cache::FileType::Samples(0),
+    );
+    assert_eq!(disk.get(key).await.is_some(), landed);
+    assert_eq!(
+        disk.local_store()
+            .exists(&disk.cache_file_path(key))
+            .await
+            .unwrap(),
+        landed
+    );
+    let series_paths = std::mem::take(&mut *series_paths.lock().unwrap());
+    assert!(!series_paths.is_empty());
+    for path in series_paths {
+        let id_of_index = crate::sst::location::parse_narthex_file_id(&path).unwrap();
+        let index_dir = crate::sst::location::narthex_series_index_dir(
+            &region.access_layer.build_region_dir(id),
+            id_of_index,
+        );
+        assert!(path.trim_start_matches('/').starts_with(&index_dir));
+        assert_eq!(store.exists(&path).await.unwrap(), landed);
+        assert_eq!(store.exists(&index_dir).await.unwrap(), landed);
+        let key = crate::cache::file_cache::IndexKey::new(
             id,
-            file_id,
-            crate::cache::file_cache::FileType::Samples(part),
-        )
-    });
-    for key in cache_keys {
+            id_of_index,
+            crate::cache::file_cache::FileType::Series(0),
+        );
         assert_eq!(disk.get(key).await.is_some(), landed);
         assert_eq!(
             disk.local_store()
@@ -170,22 +279,240 @@ async fn direct_narthex_flush_manifest_failure(#[case] failure: ManifestWriteFai
     }
     if !landed {
         flush_region(&engine, id, None).await;
-        assert!(
-            region.version().ssts.levels()[0]
-                .files
-                .contains_key(&file_id)
-        );
-        for key in cache_keys {
-            assert!(disk.get(key).await.is_some());
-        }
     }
     reopen_region(&engine, id, dir, true, HashMap::new()).await;
+    let region = engine.get_region(id).unwrap();
+    let snapshot = region.version();
+    let samples = snapshot.ssts.levels()[0].files[&file_id].meta_ref();
+    assert!(!samples.preserve_row_sequence);
+    assert_eq!(snapshot.ssts.series_indexes().len(), 1);
     let stream = engine
         .scan_to_stream(id, ScanRequest::default())
         .await
         .unwrap();
     let batches = RecordBatches::try_collect(stream).await.unwrap();
     assert_eq!(2, batches.iter().map(|b| b.num_rows()).sum::<usize>());
+    engine.stop().await.unwrap();
+}
+
+#[rstest]
+#[case::parquet("flat", ".parquet")]
+#[case::write_cache("flat", ".puffin")]
+#[case::narthex("narthex", ".samples")]
+#[tokio::test]
+async fn encoded_flush_retry_preserves_committed_sst(
+    #[case] format: &str,
+    #[case] failure_suffix: &'static str,
+) {
+    use object_store::config::FileConfig;
+    use object_store::factory::new_fs_object_store;
+    use object_store::layers::mock::MockLayerBuilder;
+    use object_store::manager::ObjectStoreManager;
+
+    use crate::sst::file::{RegionFileId, RegionIndexId};
+    use crate::sst::location;
+
+    let fail_manifest = Arc::new(AtomicBool::new(false));
+    let fail_retry = Arc::new(AtomicBool::new(false));
+    let (manifest, retry) = (fail_manifest.clone(), fail_retry.clone());
+    let layer = MockLayerBuilder::default()
+        .writer_factory(Arc::new(move |path, _, inner| {
+            if path.contains("/manifest/")
+                && path.contains(".json")
+                && manifest.swap(false, Ordering::SeqCst)
+            {
+                ManifestWriteFailure::AfterWrite.writer(inner)
+            } else if path.ends_with(failure_suffix) && retry.swap(false, Ordering::SeqCst) {
+                ManifestWriteFailure::BeforeWrite.writer(inner)
+            } else {
+                inner
+            }
+        }))
+        .build()
+        .unwrap();
+
+    let mut env = TestEnv::new().await;
+    // Use production filesystem semantics so a failed upload leaves the existing
+    // destination intact unless the flush or uploader deletes it.
+    let data_home = env.data_home().join("data");
+    let store = new_fs_object_store(data_home.to_str().unwrap(), &FileConfig::default())
+        .unwrap()
+        .layer(layer);
+    env.object_store_manager = Some(Arc::new(ObjectStoreManager::new("default", store)));
+    env.log_store = Some(env.create_log_store().await);
+    let mut config = MitoConfig {
+        enable_refill_cache_on_read: false,
+        ..Default::default()
+    };
+    let write_cache = failure_suffix == ".puffin";
+    if write_cache {
+        config = config.enable_write_cache(
+            env.data_home().join("write-cache").display().to_string(),
+            ReadableSize::mb(64),
+            None,
+        );
+    }
+    let engine = env.new_mito_engine(config).await;
+    let region_id = RegionId::new(1024, 0);
+    let narthex = format == "narthex";
+    let request = if narthex {
+        sparse_metric_create_request(format)
+    } else {
+        CreateRequestBuilder::new()
+            .insert_option("sst_format", format)
+            .insert_option("memtable.type", "bulk")
+            .insert_option("memtable.bulk.merge_threshold", "2")
+            .insert_option("memtable.bulk.encode_row_threshold", "1")
+            .build_with_index()
+    };
+    engine
+        .handle_request(region_id, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    if narthex {
+        let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+        for ts in [1000, 2000] {
+            engine
+                .handle_request(region_id, sparse_metric_put(key.clone(), ts, Some(1.0)))
+                .await
+                .unwrap();
+        }
+    } else {
+        for start in [0, 1024] {
+            put_rows(
+                &engine,
+                region_id,
+                Rows {
+                    schema: rows_schema(&request),
+                    rows: build_rows_for_key("api", start, start + 1024, 0),
+                },
+            )
+            .await;
+        }
+    }
+    compact_bulk_memtables(&engine, region_id);
+    let version = region.version();
+    let memtables = version.memtables.list_memtables();
+    let ranges = memtables[0]
+        .ranges(None, RangesOptions::for_flush())
+        .unwrap();
+    assert_eq!(1, ranges.ranges.len());
+    let encoded = ranges.ranges.values().next().unwrap().encoded().unwrap();
+    let file_id = encoded.sst_info.file_id;
+    let region_file_id = RegionFileId::new(region_id, file_id);
+    let mut paths = if narthex {
+        let prefix = location::narthex_samples_dir(
+            &region.access_layer.build_region_dir(region_id),
+            file_id,
+        );
+        vec![location::narthex_part_path(&prefix, 0, "samples")]
+    } else {
+        vec![location::sst_file_path(
+            region.table_dir(),
+            region_file_id,
+            region.path_type(),
+        )]
+    };
+    if write_cache {
+        paths.push(location::index_file_path(
+            region.table_dir(),
+            RegionIndexId::new(region_file_id, 0),
+            region.path_type(),
+        ));
+    }
+
+    let flush = || {
+        engine.handle_request(
+            region_id,
+            RegionRequest::Flush(RegionFlushRequest::default()),
+        )
+    };
+    fail_manifest.store(true, Ordering::SeqCst);
+    flush().await.unwrap_err();
+    assert!(!fail_manifest.load(Ordering::SeqCst));
+
+    let store = region.access_layer.object_store();
+    let mut original_objects = Vec::new();
+    for path in &paths {
+        original_objects.push(store.read(path).await.unwrap().to_bytes());
+    }
+    fail_retry.store(true, Ordering::SeqCst);
+    flush().await.unwrap_err();
+    assert!(!fail_retry.load(Ordering::SeqCst));
+    for (path, original) in paths.iter().zip(original_objects) {
+        assert_eq!(
+            original,
+            store.read(path).await.unwrap().to_bytes(),
+            "{path}"
+        );
+    }
+
+    reopen_region_with(
+        &engine,
+        region_id,
+        request.table_dir,
+        request.path_type,
+        false,
+        request.options,
+        true,
+    )
+    .await;
+    let reopened = engine.get_region(region_id).unwrap().version();
+    assert!(reopened.memtables.is_empty());
+    assert!(reopened.ssts.levels()[0].files.contains_key(&file_id));
+    let stream = engine
+        .scan_to_stream(region_id, ScanRequest::default())
+        .await
+        .unwrap();
+    let batches = RecordBatches::try_collect(stream).await.unwrap();
+    let expected_rows = if narthex { 2 } else { 2048 };
+    assert_eq!(
+        expected_rows,
+        batches.iter().map(|b| b.num_rows()).sum::<usize>()
+    );
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_narthex_flush_and_reopen_with_large_label() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let id = RegionId::new(1024, 0);
+    let request = sparse_metric_create_request("narthex");
+    let dir = request.table_dir.clone();
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let label = "x".repeat(5 * 1024 * 1024);
+    let region = engine.get_region(id).unwrap();
+    let key = new_sparse_primary_key(&[&label], &region.metadata(), 42, 7);
+    engine
+        .handle_request(id, sparse_metric_put(key.clone(), 1000, Some(1.0)))
+        .await
+        .unwrap();
+    flush_region(&engine, id, None).await;
+    reopen_region(&engine, id, dir, true, HashMap::new()).await;
+
+    let region = engine.get_region(id).unwrap();
+    let version = region.version();
+    let index = version.ssts.series_indexes().values().next().unwrap();
+    let reader =
+        crate::sst::narthex::open_series(&region.access_layer, None, index, &version.metadata)
+            .await
+            .unwrap();
+    let keys = reader
+        .read_full_keys()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(keys.len(), 1);
+    assert!(
+        keys[0].0.bytes() == key.as_slice(),
+        "large key changed on reopen"
+    );
+    assert_eq!(keys[0].1, 1);
     engine.stop().await.unwrap();
 }
 
@@ -2184,6 +2511,129 @@ async fn test_bulk_flush_keeps_newer_version(#[values(false, true)] delete_newer
     )
     .await;
     assert_eq!(expected, scan_bulk_test_keys(&engine, region_id).await);
+}
+
+/// A preserving bulk memtable that flush uploads as one pre-encoded part proves the numbers its
+/// rows were assigned: the encoded part holds the memtable's own numbers, and the file the flush
+/// publishes states that its bytes carry them, before and after a reopen.
+#[tokio::test]
+async fn test_bulk_encoded_flush_proves_row_sequences() {
+    use crate::sst::file::RowSequenceProvenance;
+
+    let mut env = TestEnv::new().await;
+    let config = MitoConfig {
+        default_flat_format: true,
+        min_compaction_interval: Duration::from_secs(3600),
+        ..Default::default()
+    };
+    let engine = env.create_engine(config.clone()).await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .insert_option("sst_format", "flat")
+        .insert_option("memtable.type", "bulk")
+        .insert_option("memtable.bulk.merge_threshold", "2")
+        .insert_option("memtable.bulk.encode_row_threshold", "1")
+        .insert_option("compaction.type", "twcs")
+        .insert_option("compaction.twcs.time_window", "1h")
+        .build();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap();
+    // Each write is larger than the unordered-part threshold, so both parts merge into one
+    // pre-encoded part instead of staying in the unsorted tail.
+    for start in [0, 1024] {
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: schema.clone(),
+                rows: build_rows_for_key("a", start, start + 1024, 0),
+            },
+        )
+        .await;
+    }
+    compact_bulk_memtables(&engine, region_id);
+
+    let encoded = {
+        let version = engine.get_region(region_id).unwrap().version();
+        let mut ranges = Vec::new();
+        for memtable in version.memtables.list_memtables() {
+            ranges.extend(
+                memtable
+                    .ranges(None, RangesOptions::for_flush())
+                    .unwrap()
+                    .ranges
+                    .into_values(),
+            );
+        }
+        assert_eq!(1, ranges.len(), "the two parts must merge into one");
+        ranges[0]
+            .encoded()
+            .expect("the merged part must be encoded, so flush uploads it byte-for-byte")
+    };
+
+    flush_region(&engine, region_id, None).await;
+
+    let region = engine.get_region(region_id).unwrap();
+    let file = {
+        let version = region.version();
+        let files: Vec<_> = version.ssts.levels()[0].files().collect();
+        assert_eq!(1, files.len());
+        files[0].meta_ref().clone()
+    };
+    // The option alone marks the file. Only the proof below says its bytes agree.
+    assert!(file.preserve_row_sequence);
+    assert!(
+        file.has_original_row_sequences(),
+        "the uploaded part keeps the allocator's numbers, so the file must state them: {:?}",
+        file.row_sequence_provenance
+    );
+    assert_eq!(
+        Some(RowSequenceProvenance::Original),
+        file.row_sequence_provenance
+    );
+    let uploaded = region
+        .access_layer
+        .object_store()
+        .read(&file.file_path(region.table_dir(), region.path_type()))
+        .await
+        .unwrap()
+        .to_bytes();
+    // The test writes a parquet table, so the encoded part is parquet bytes. `EncodedData`
+    // gained a Narthex variant that is neither `PartialEq` nor `Debug`, so the comparison
+    // names the parquet bytes instead of comparing the enum.
+    let crate::memtable::EncodedData::Parquet(encoded_bytes) = encoded.data else {
+        panic!("a parquet table must flush a parquet part, not a Narthex one");
+    };
+    assert_eq!(
+        encoded_bytes, uploaded,
+        "the flush must upload the encoded part byte-for-byte"
+    );
+
+    let engine = env.reopen_engine(engine, config).await;
+    reopen_region(
+        &engine,
+        region_id,
+        request.table_dir,
+        false,
+        request.options,
+    )
+    .await;
+    let manifest = engine
+        .get_region(region_id)
+        .unwrap()
+        .manifest_ctx
+        .manifest()
+        .await;
+    assert_eq!(
+        Some(RowSequenceProvenance::Original),
+        manifest.files[&file.file_id].row_sequence_provenance,
+        "the proof is persisted, so a reopen rebuilds it"
+    );
 }
 
 #[rstest]

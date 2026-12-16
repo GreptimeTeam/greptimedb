@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::any::Any;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -114,8 +115,11 @@ pub fn mock_region_server() -> RegionServer {
 pub type MockRequestHandler =
     Box<dyn Fn(RegionId, RegionRequest) -> Result<AffectedRows, Error> + Send + Sync>;
 
-pub type MockSetReadonlyGracefullyHandler =
-    Box<dyn Fn(RegionId) -> Result<SetRegionRoleStateResponse, Error> + Send + Sync>;
+pub type MockSetReadonlyGracefullyHandler = Box<
+    dyn Fn(RegionId, SettableRegionRoleState) -> Result<SetRegionRoleStateResponse, Error>
+        + Send
+        + Sync,
+>;
 
 pub type MockGetMetadataHandler =
     Box<dyn Fn(RegionId) -> Result<RegionMetadataRef, Error> + Send + Sync>;
@@ -136,8 +140,11 @@ pub struct MockRegionEngine {
     pub(crate) handle_stop_mock_fn: Option<MockStopHandler>,
     pub(crate) mock_role: Option<Option<RegionRole>>,
     pub(crate) mock_confirmed_leader: Option<bool>,
+    pub(crate) mock_skip_wal_writes: bool,
     /// The candidate lease ids of the leases the engine received.
     pub(crate) candidate_lease_ids: Mutex<Vec<Option<u64>>>,
+    /// How many times the backfilled metadata was persisted.
+    pub(crate) persisted_backfills: AtomicUsize,
     engine: String,
 }
 
@@ -156,7 +163,9 @@ impl MockRegionEngine {
                 handle_stop_mock_fn: None,
                 mock_role: None,
                 mock_confirmed_leader: None,
+                mock_skip_wal_writes: false,
                 candidate_lease_ids: Mutex::default(),
+                persisted_backfills: AtomicUsize::default(),
                 engine: engine.to_string(),
             }),
             rx,
@@ -180,7 +189,9 @@ impl MockRegionEngine {
                 handle_stop_mock_fn: None,
                 mock_role: None,
                 mock_confirmed_leader: None,
+                mock_skip_wal_writes: false,
                 candidate_lease_ids: Mutex::default(),
+                persisted_backfills: AtomicUsize::default(),
                 engine: engine.to_string(),
             }),
             rx,
@@ -204,7 +215,9 @@ impl MockRegionEngine {
                 handle_stop_mock_fn: None,
                 mock_role: None,
                 mock_confirmed_leader: None,
+                mock_skip_wal_writes: false,
                 candidate_lease_ids: Mutex::default(),
+                persisted_backfills: AtomicUsize::default(),
                 engine: engine.to_string(),
             }),
             rx,
@@ -229,7 +242,9 @@ impl MockRegionEngine {
             handle_stop_mock_fn: None,
             mock_role: None,
             mock_confirmed_leader: None,
+            mock_skip_wal_writes: false,
             candidate_lease_ids: Mutex::default(),
+            persisted_backfills: AtomicUsize::default(),
             engine: engine.to_string(),
         };
 
@@ -316,13 +331,18 @@ impl RegionEngine for MockRegionEngine {
         Ok(self.mock_role.flatten().is_none_or(|mocked| mocked == role))
     }
 
+    async fn persist_backfilled_metadata(&self, _region_id: RegionId) -> Result<(), BoxedError> {
+        self.persisted_backfills.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
     async fn set_region_role_state_gracefully(
         &self,
         region_id: RegionId,
-        _region_role_state: SettableRegionRoleState,
+        region_role_state: SettableRegionRoleState,
     ) -> Result<SetRegionRoleStateResponse, BoxedError> {
         if let Some(mock_fn) = &self.handle_set_readonly_gracefully_mock_fn {
-            return mock_fn(region_id).map_err(BoxedError::new);
+            return mock_fn(region_id, region_role_state).map_err(BoxedError::new);
         };
 
         unreachable!()
@@ -340,6 +360,10 @@ impl RegionEngine for MockRegionEngine {
             self.mock_confirmed_leader
                 .unwrap_or(role != RegionRole::Follower)
         })
+    }
+
+    fn has_skip_wal_writes(&self, _region_id: RegionId) -> bool {
+        self.mock_skip_wal_writes
     }
 
     async fn sync_region(

@@ -34,6 +34,11 @@ use crate::prom_row_builder::{
 
 #[async_trait]
 pub trait PendingRowsSchemaAlterer: Send + Sync {
+    /// Returns whether `ctx` permits creating and altering tables. The batcher
+    /// cannot honor a disabled auto-create policy, so such requests keep the
+    /// ordinary insert path.
+    fn auto_create_enabled(&self, ctx: &QueryContextRef) -> bool;
+
     /// Batch-create multiple logical tables that are missing.
     /// Each entry is `(table_name, request_schema)`.
     async fn create_tables_if_missing_batch(
@@ -41,7 +46,6 @@ pub trait PendingRowsSchemaAlterer: Send + Sync {
         catalog: &str,
         schema: &str,
         tables: &[(&str, &[ColumnSchema])],
-        with_metric_engine: bool,
         ctx: QueryContextRef,
     ) -> Result<()>;
 
@@ -274,13 +278,7 @@ impl LogicalTablePendingRowsBatcher {
                 .with_label_values(&["align_batch_create_tables"])
                 .start_timer();
             self.schema_alterer
-                .create_tables_if_missing_batch(
-                    catalog,
-                    schema,
-                    &create_refs,
-                    self.prom_store_with_metric_engine,
-                    ctx.clone(),
-                )
+                .create_tables_if_missing_batch(catalog, schema, &create_refs, ctx.clone())
                 .await?;
         }
 

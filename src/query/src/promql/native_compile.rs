@@ -484,15 +484,6 @@ fn binary_operation(context: &Context, binary: &BinaryExpr) -> Result<NativeNode
         let right = compile_expr(context, &binary.rhs)?;
         return bind_vector_binary(binary, left, right, op);
     }
-    // One side is a scalar. Prometheus drops an empty `on()`/`ignoring()` here and rejects one with
-    // labels or a fill at parse time; this refuses all of them.
-    if refuses_modifier(binary.modifier.as_ref()) {
-        return Err(not_implemented(&format!(
-            "the vector matching in `{binary}`, which a constant operand has nothing to match: \
-             `on`, `ignoring`, `group_left` and `group_right` name labels of a vector, and a fill \
-             value fills in a match group that could miss"
-        )));
-    }
     // Prometheus refuses to parse a scalar–scalar comparison without `bool`. Two constants never
     // reach here: they fold.
     if binary.lhs.value_type() == ValueType::Scalar
@@ -505,12 +496,11 @@ fn binary_operation(context: &Context, binary: &BinaryExpr) -> Result<NativeNode
              comparison of two scalars is written with `bool` to say whether it holds"
         )));
     }
-    Ok(broadcast(
+    let (left, right) = (
         compile_expr(context, &binary.lhs)?,
         compile_expr(context, &binary.rhs)?,
-        op,
-        binary.return_bool(),
-    ))
+    );
+    bind_scalar_binary(binary, left, right, op)
 }
 
 /// Binds the same vector operation over compiled or already evaluated operands.
@@ -536,6 +526,26 @@ fn bind_vector_binary(
     })
 }
 
+/// Binds `op` between two operands, at least one of them a scalar, in written order.
+///
+/// Prometheus drops an empty `on()`/`ignoring()` here and rejects one with labels or a fill at parse
+/// time; this refuses all of them.
+fn bind_scalar_binary(
+    binary: &BinaryExpr,
+    left: NativeNode,
+    right: NativeNode,
+    op: BinaryOp,
+) -> Result<NativeNode> {
+    if refuses_modifier(binary.modifier.as_ref()) {
+        return Err(not_implemented(&format!(
+            "the vector matching in `{binary}`, which a constant operand has nothing to match: \
+             `on`, `ignoring`, `group_left` and `group_right` name labels of a vector, and a fill \
+             value fills in a match group that could miss"
+        )));
+    }
+    Ok(broadcast(left, right, op, binary.return_bool()))
+}
+
 /// Uses the ordinary binary binder for two evaluated frame inputs.
 pub(crate) fn bind_evaluated_binary(
     binary: &BinaryExpr,
@@ -549,6 +559,23 @@ pub(crate) fn bind_evaluated_binary(
         ))
     })?;
     NativeTree::try_new(bind_vector_binary(binary, left, right, op)?)
+}
+
+/// Uses the ordinary broadcast binder for one evaluated frame and one scalar operand: Prometheus
+/// broadcasts a scalar over the vector it meets rather than matching series, so such a pair carries
+/// no `on`, `ignoring`, `group_left`, `group_right` or fill value.
+pub(crate) fn bind_evaluated_broadcast(
+    binary: &BinaryExpr,
+    left: NativeNode,
+    right: NativeNode,
+) -> Result<NativeTree> {
+    let op = binary_op(&binary.op).ok_or_else(|| {
+        not_implemented(&format!(
+            "the binary operator `{}` in `{binary}`",
+            binary.op
+        ))
+    })?;
+    NativeTree::try_new(bind_scalar_binary(binary, left, right, op)?)
 }
 
 /// Compiles `and`, `or` or `unless` between two vectors, matched by the labels the query wrote.

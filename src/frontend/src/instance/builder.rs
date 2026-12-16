@@ -64,7 +64,9 @@ use crate::error::{
 use crate::events::EventHandlerImpl;
 use crate::frontend::FrontendOptions;
 use crate::instance::Instance;
+use crate::instance::dashboard::StoredTableReaderImpl;
 use crate::instance::entity_graph::EntityGraphProviderImpl;
+use crate::instance::metadata_visibility::PermissionBasedVisibility;
 use crate::instance::otlp::TraceAuxCache;
 use crate::instance::region_query::FrontendRegionQueryHandler;
 use crate::promql_query_cache::PromqlRollupCache;
@@ -368,6 +370,14 @@ impl FrontendBuilder {
                 plugins.get::<PermissionCheckerRef>(),
             ));
             kv_catalog.set_entity_graph_provider(provider);
+
+            if let Some(checker) = plugins.get::<PermissionCheckerRef>() {
+                kv_catalog.set_stored_table_reader(Arc::new(StoredTableReaderImpl(
+                    Arc::downgrade(&query_engine),
+                )));
+                kv_catalog
+                    .set_metadata_visibility_provider(Arc::new(PermissionBasedVisibility(checker)));
+            }
         }
 
         let frontend_peer_addr = self.options.peer_addr();
@@ -459,7 +469,6 @@ impl FrontendBuilder {
                 })?;
                 info!(
                     max_bytes = config.max_bytes(),
-                    chunk = ?config.chunk(),
                     tail = ?config.tail(),
                     ttl = ?config.ttl(),
                     "PromQL rollup cache enabled"
@@ -486,13 +495,11 @@ impl FrontendBuilder {
             process_manager,
             slow_query_options: self.options.slow_query.clone(),
             influxdb_default_merge_mode: self.options.influxdb.default_merge_mode,
-            auto_create_physical_table_timestamp_unit: self
-                .options
-                .auto_create_physical_table_timestamp_unit,
             trace_ingest_chunk_size: self.options.otlp.trace_ingest_chunk_size,
             trace_aux_cache: TraceAuxCache::new(self.options.otlp.trace_aux_cache_size.as_bytes()),
             trace_aux_limiter,
             otlp_resource_info: self.options.otlp.experimental_enable_resource_info,
+            otlp_store_exemplars: self.options.otlp.store_exemplars,
             suspend: Arc::new(AtomicBool::new(false)),
             promql_rollup_cache,
         })

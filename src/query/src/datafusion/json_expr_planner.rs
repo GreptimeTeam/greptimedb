@@ -12,12 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use arrow_schema::Field;
 use arrow_schema::extension::ExtensionType;
 use common_function::scalars::json::json_get::{JsonGetWithType, parse_json_get_path};
-use common_function::scalars::udf::create_udf;
 use datafusion_common::arrow::datatypes::DataType;
 use datafusion_common::{
     Column, DFSchema, DataFusionError, ExprSchema, Result, ScalarValue, TableReference,
@@ -29,9 +28,7 @@ use datafusion_expr::planner::{
     RawWindowExpr,
 };
 use datafusion_expr::type_coercion::functions::{UDFCoercionExt, fields_with_udf};
-use datafusion_expr::{
-    Expr, ExprSchemable, GetFieldAccess, Operator, ScalarUDF, WindowFunctionDefinition,
-};
+use datafusion_expr::{Expr, ExprSchemable, GetFieldAccess, Operator, WindowFunctionDefinition};
 use datatypes::extension::json::{
     Json2ExtensionType, is_any_json_extension_type, is_json2_extension_type,
     parse_legacy_json2_settings,
@@ -149,10 +146,6 @@ impl ExprPlanner for JsonExprPlanner {
             return Ok(PlannerResult::Original(Vec::new()));
         }
 
-        static JSON_GET_UDF: LazyLock<Arc<ScalarUDF>> =
-            LazyLock::new(|| Arc::new(create_udf(Arc::new(JsonGetWithType::default()))));
-
-        let json_get = JSON_GET_UDF.clone();
         let mut path = "$".to_string();
         for name in nested_names {
             path.push('.');
@@ -166,7 +159,7 @@ impl ExprPlanner for JsonExprPlanner {
         apply_json_type_hint(field, nested_names, &mut args)?;
 
         Ok(PlannerResult::Planned(Expr::ScalarFunction(
-            ScalarFunction::new_udf(json_get, args),
+            ScalarFunction::new_udf(JsonGetWithType::udf(), args),
         )))
     }
 
@@ -529,7 +522,7 @@ mod tests {
     use super::*;
 
     fn json_get_expr(base: Expr, path: &str) -> Expr {
-        let json_get = Arc::new(create_udf(Arc::new(JsonGetWithType::default())));
+        let json_get = JsonGetWithType::udf();
         Expr::ScalarFunction(ScalarFunction::new_udf(
             json_get,
             vec![

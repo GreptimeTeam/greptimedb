@@ -23,12 +23,14 @@ use api::helper::{
     proto_value_type_match,
 };
 use api::v1::column_def::options_from_column_schema;
+use api::v1::value::ValueData;
 use api::v1::{ColumnDataType, ColumnSchema, OpType, Rows, SemanticType, Value, WriteHint};
 use common_telemetry::info;
-use datatypes::arrow::array::{Array, ArrayRef};
+use datatypes::arrow::array::{Array, ArrayRef, AsArray};
 use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::prelude::DataType;
+use mito_codec::row_converter::sparse::MAX_SPARSE_KEY_BYTES;
 use partition::expr::PartitionExpr;
 use prometheus::HistogramTimer;
 use prost::Message;
@@ -184,6 +186,20 @@ impl WriteRequest {
                 reason: "sparse regions require pre-encoded primary keys",
             }
         );
+        if self.primary_key_encoding() == PrimaryKeyEncoding::Sparse
+            && let Some(index) = self.column_index_by_name(PRIMARY_KEY_COLUMN_NAME)
+        {
+            ensure!(
+                !self.rows.rows.iter().any(|row| matches!(
+                    &row.values[index].value_data,
+                    Some(ValueData::BinaryValue(key)) if key.len() > MAX_SPARSE_KEY_BYTES
+                )),
+                InvalidRequestSnafu {
+                    region_id: self.region_id,
+                    reason: oversized_sparse_key_reason(),
+                }
+            );
+        }
         Ok(())
     }
 
@@ -632,6 +648,13 @@ pub fn check_bulk_insert_batch(metadata: &RegionMetadata, batch: &RecordBatch) -
                 ),
             }
         );
+        ensure!(
+            !sparse_key_array_exceeds_limit(primary_key.as_ref()),
+            InvalidRequestSnafu {
+                region_id,
+                reason: oversized_sparse_key_reason(),
+            }
+        );
     }
     let mut needs_fill = false;
     check_request_columns(region_id, metadata, columns, |column| {
@@ -643,6 +666,30 @@ pub fn check_bulk_insert_batch(metadata: &RegionMetadata, batch: &RecordBatch) -
         }
     })?;
     Ok(needs_fill)
+}
+
+fn oversized_sparse_key_reason() -> String {
+    format!("encoded sparse primary key exceeds {MAX_SPARSE_KEY_BYTES} bytes")
+}
+
+/// Checks lengths after the bulk schema has established the Binary key type.
+fn sparse_key_array_exceeds_limit(keys: &dyn Array) -> bool {
+    if let Some(dictionary) = keys.as_any_dictionary_opt() {
+        let values = dictionary.values().as_binary::<i32>();
+        values
+            .iter()
+            .flatten()
+            .any(|key| key.len() > MAX_SPARSE_KEY_BYTES)
+            && dictionary
+                .normalized_keys()
+                .into_iter()
+                .any(|index| values.value_length(index) as usize > MAX_SPARSE_KEY_BYTES)
+    } else {
+        keys.as_binary::<i32>()
+            .iter()
+            .flatten()
+            .any(|key| key.len() > MAX_SPARSE_KEY_BYTES)
+    }
 }
 
 /// Validate proto value schema.
@@ -692,6 +739,11 @@ impl OutputTx {
         // Ignores send result.
         let _ = self.0.send(result);
     }
+
+    /// Returns whether nobody waits for the result any more.
+    fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
 }
 
 /// Optional output result sender.
@@ -726,6 +778,11 @@ impl OptionOutputTx {
     /// Takes the inner sender.
     pub(crate) fn take_inner(&mut self) -> Option<OutputTx> {
         self.0.take()
+    }
+
+    /// Returns whether there is a sender and nobody waits for its result any more.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.as_ref().is_some_and(|sender| sender.is_closed())
     }
 }
 
@@ -831,6 +888,12 @@ pub(crate) enum WorkerRequest {
         region_role_state: SettableRegionRoleState,
         /// The sender of [SetReadonlyResponse].
         sender: Sender<SetRegionRoleStateResponse>,
+    },
+
+    /// Finalizes a promotion by a Leader lease without changing the role.
+    FinalizeLeasePromotion {
+        region_id: RegionId,
+        sender: Sender<()>,
     },
 
     /// Stops admitting compactions and reports when the active cycle ends.
@@ -1390,12 +1453,13 @@ pub(crate) struct IndexBuildStopped {
     pub(crate) file_id: FileId,
 }
 
-/// A local unit event carries only identity, never an input reservation lease.
+/// A batch unit event carries only identity, never an input reservation lease.
 #[derive(Debug)]
 pub(crate) enum CompactionUnitNotification {
     /// A persisted edit or error awaits worker apply or failure acknowledgement.
     Finished {
         plan_id: u64,
+        remote: bool,
         result: std::result::Result<RegionEdit, Arc<Error>>,
         applied: tokio::sync::oneshot::Sender<()>,
     },
@@ -1406,7 +1470,7 @@ pub(crate) enum CompactionUnitNotification {
     },
 }
 
-/// Notifies a compaction job has finished.
+/// Whole-plan remote completion from the remote job notifier. Local tasks use unit notifications.
 #[derive(Debug)]
 pub(crate) struct CompactionFinished {
     /// Region id.
@@ -1464,8 +1528,8 @@ pub(crate) struct TruncateResult {
     pub(crate) region_id: RegionId,
     /// Result sender.
     pub(crate) sender: OptionOutputTx,
-    /// Truncate result.
-    pub(crate) result: Result<()>,
+    /// Series indexes retired by a successful partial truncate.
+    pub(crate) result: Result<Vec<crate::sst::file::RegionFileId>>,
     pub(crate) kind: TruncateKind,
 }
 
@@ -1550,13 +1614,10 @@ impl Waiters {
 }
 
 /// Transient execution semantics; this is never serialized into the manifest.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RegionEditKind {
-    Import {
-        external: bool,
-    },
-    #[cfg(feature = "enterprise")]
-    Compaction(Box<crate::engine::table_compaction::PublicationContext>),
+    Ingest { partition_expr_version: u64 },
+    Import { external: bool },
 }
 
 /// Request to edit a region directly.
@@ -1597,20 +1658,12 @@ impl RegionEditRequest {
         self.staging_partition_expr = Some(partition_expr);
         self
     }
-
-    /// Preserves the provenance of SSTs copied from a source region's manifest.
-    pub(crate) fn for_copy_region(mut self) -> Self {
-        self.kind = RegionEditKind::Import { external: false };
-        self
-    }
 }
 
 /// Whether the worker needs to install the edit in the in-memory version.
 #[derive(Debug)]
 pub(crate) enum RegionEditOutcome {
     Written,
-    #[cfg(feature = "enterprise")]
-    AlreadyApplied,
 }
 
 /// Notifies the region of the result of editing its manifest.
@@ -1732,6 +1785,16 @@ mod tests {
     use super::*;
     use crate::error::Error;
     use crate::test_util::ts_ms_value;
+
+    #[test]
+    fn test_output_tx_is_closed() {
+        assert!(!OptionOutputTx::none().is_closed());
+        let (sender, receiver) = oneshot::channel();
+        let sender = OptionOutputTx::from(sender);
+        assert!(!sender.is_closed());
+        drop(receiver);
+        assert!(sender.is_closed());
+    }
 
     #[test]
     fn test_sparse_write_requires_encoded_keys() {

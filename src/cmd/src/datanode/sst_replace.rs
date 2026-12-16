@@ -157,10 +157,10 @@ impl SstReplaceCommand {
 
         if old_file.format != FileFormat::Parquet
             || old_file.region_id != region_id
-            || old_file.level == mito2::sst::file::LEVEL_SHARED
+            || old_file.level > 1
         {
             return error::IllegalConfigSnafu {
-                msg: format!("file {file_id} must be a locally owned, unshared Parquet SST"),
+                msg: format!("file {file_id} must be a locally owned L0/L1 Parquet SST"),
             }
             .fail();
         }
@@ -600,7 +600,7 @@ mod tests {
                 .handle_query(
                     region_id,
                     ScanRequest {
-                        metadata_aggr_hint: true,
+                        metadata_aggr_hint: Some(store_api::storage::MetadataAggrHint::row_count()),
                         ..request
                     },
                 )

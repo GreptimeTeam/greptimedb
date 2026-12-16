@@ -55,12 +55,15 @@ struct UnexpectedSchemaAlterer;
 
 #[async_trait]
 impl PendingRowsSchemaAlterer for UnexpectedSchemaAlterer {
+    fn auto_create_enabled(&self, _: &QueryContextRef) -> bool {
+        true
+    }
+
     async fn create_tables_if_missing_batch(
         &self,
         _: &str,
         _: &str,
         _: &[(&str, &[ColumnSchema])],
-        _: bool,
         _: QueryContextRef,
     ) -> error::Result<()> {
         unreachable!()
@@ -109,7 +112,6 @@ pub(crate) async fn submission_batcher(
         dispatcher,
         catalog,
         mock_table_flownode_cache(1, vec![]).await,
-        true,
         Arc::new(UnexpectedSchemaAlterer),
         TimeUnit::Millisecond,
         Duration::from_secs(1),

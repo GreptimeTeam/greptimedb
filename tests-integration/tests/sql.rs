@@ -2068,6 +2068,19 @@ pub async fn test_postgres_extended_query_row_returning_statements(store_type: S
     assert_eq!(1, rows[0].columns().len());
     assert_eq!("TIMEZONE", rows[0].columns()[0].name());
     let _ = rows[0].get::<_, String>(0);
+    let rows = client
+        .query("SHOW VARIABLES \"query.parallelism\"", &[])
+        .await
+        .unwrap();
+    assert_eq!("query.parallelism", rows[0].columns()[0].name());
+
+    // ---- SHOW CREATE TABLE: `Table` + `Create Table` columns ----
+    let rows = client
+        .query("SHOW CREATE TABLE demo_metrics", &[])
+        .await
+        .unwrap();
+    let names: Vec<&str> = rows[0].columns().iter().map(|c| c.name()).collect();
+    assert_eq!(vec!["Table", "Create Table"], names);
 
     // ---- DESCRIBE TABLE: fixed six-column string schema ----
     let rows = client
@@ -2129,6 +2142,51 @@ pub async fn test_postgres_extended_query_row_returning_statements(store_type: S
         .await
         .unwrap();
     assert!(!rows.is_empty());
+
+    // ---- TRUNCATE: no rows when it waits, the procedure ID when it doesn't ----
+    client
+        .execute(
+            "CREATE TABLE truncate_demo (ts timestamp time index, val double)",
+            &[],
+        )
+        .await
+        .unwrap();
+    client
+        .execute("INSERT INTO truncate_demo VALUES (1000, 1.0)", &[])
+        .await
+        .unwrap();
+    let rows = client
+        .query("TRUNCATE TABLE truncate_demo", &[])
+        .await
+        .unwrap();
+    assert!(rows.is_empty());
+    client
+        .execute("INSERT INTO truncate_demo VALUES (2000, 2.0)", &[])
+        .await
+        .unwrap();
+    let rows = client
+        .query("TRUNCATE TABLE truncate_demo WITH (wait = false)", &[])
+        .await
+        .unwrap();
+    assert_eq!(1, rows.len());
+    let names: Vec<&str> = rows[0].columns().iter().map(|c| c.name()).collect();
+    assert_eq!(vec!["Procedure ID"], names);
+    assert!(!rows[0].get::<_, String>(0).is_empty());
+    // The submitted procedure still truncates the table.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let row = client
+                .query_one("SELECT count(*) FROM truncate_demo", &[])
+                .await
+                .unwrap();
+            if row.get::<_, i64>(0) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
 
     // ---- the same statements also work over the simple query protocol ----
     for sql in [
@@ -2447,6 +2505,33 @@ pub async fn test_mysql_prepare_stmt_insert_timestamp(store_type: StorageType) {
 
     let x: DateTime<Utc> = rows[2].get("ts");
     assert_eq!(x.to_string(), "2023-12-19 13:20:01.123 UTC");
+
+    // Microsecond columns keep the sub-millisecond part.
+    sqlx::query("create table demo_us(i bigint, ts timestamp(6) time index)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (i, micros) in [(0, 123100), (1, 123200)] {
+        sqlx::query("insert into demo_us values(?, ?)")
+            .bind(i)
+            .bind(
+                NaiveDate::from_ymd_opt(2023, 12, 19)
+                    .and_then(|x| x.and_hms_micro_opt(13, 20, 1, micros))
+                    .unwrap(),
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let rows = sqlx::query("select i, ts from demo_us order by i")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    let x: DateTime<Utc> = rows[0].get("ts");
+    assert_eq!(x.to_string(), "2023-12-19 13:20:01.123100 UTC");
+    let x: DateTime<Utc> = rows[1].get("ts");
+    assert_eq!(x.to_string(), "2023-12-19 13:20:01.123200 UTC");
 
     let _ = server.shutdown().await;
     guard.remove_all().await;
@@ -3019,18 +3104,19 @@ async fn test_postgres_copy_in_with_batching() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_delete_partitioned_on_value_column() {
+async fn test_create_partitioned_on_value_column_rejected() {
     use common_telemetry::init_default_ut_logging;
     use frontend::server::Services;
     use tests_integration::standalone::GreptimeDbStandaloneBuilder;
 
     init_default_ut_logging();
-    let mut instance = GreptimeDbStandaloneBuilder::new("delete_value_partition_10705")
+    let mut instance = GreptimeDbStandaloneBuilder::new("create_value_partition_rejected")
         .build()
         .await;
     let mut opts = instance.opts.clone();
     opts.http.addr = "127.0.0.1:0".into();
     opts.grpc.bind_addr = "127.0.0.1:0".into();
+    opts.mysql.addr = "127.0.0.1:0".into();
     opts.postgres.addr = "127.0.0.1:0".into();
     let mut servers = Services::new(opts, instance.fe_instance().clone(), Default::default())
         .build()
@@ -3047,76 +3133,31 @@ async fn test_delete_partitioned_on_value_column() {
     .unwrap();
     let pg_task = tokio::spawn(async move { connection.await.unwrap() });
 
-    // 1) Metric engine: physical table partitioned on non-key value column `val`
-    pg.batch_execute(
-        "CREATE TABLE phy (
-            job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job)
-        ) PARTITION ON COLUMNS (val) (val < 0, val >= 0)
-        ENGINE=metric WITH ('physical_metric_table'='true');
-
-        CREATE TABLE m (
-            job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job)
-        ) ENGINE=metric WITH ('on_physical_table'='phy');
-
-        INSERT INTO m VALUES ('neg', 60000, -1), ('pos', 60000, 1);",
-    )
-    .await
-    .unwrap();
-
-    let deleted = pg
-        .execute("DELETE FROM m WHERE job = 'pos' AND ts = 60000", &[])
-        .await
-        .unwrap();
-    assert_eq!(deleted, 1);
-
-    let rows: Vec<(String, f64)> = pg
-        .query("SELECT job, val FROM m ORDER BY job", &[])
-        .await
-        .unwrap()
-        .iter()
-        .map(|r| (r.get(0), r.get(1)))
-        .collect();
-    assert_eq!(rows, vec![("neg".to_string(), -1.0)]);
-
-    // Verify deleted row stays deleted after flushing the physical table
-    pg.batch_execute("ADMIN flush_table('phy');").await.unwrap();
-    let rows_after_flush: Vec<(String, f64)> = pg
-        .query("SELECT job, val FROM m ORDER BY job", &[])
-        .await
-        .unwrap()
-        .iter()
-        .map(|r| (r.get(0), r.get(1)))
-        .collect();
-    assert_eq!(rows_after_flush, vec![("neg".to_string(), -1.0)]);
-
-    // 2) Mito engine: base table partitioned on non-key value column `val`
-    pg.batch_execute(
-        "CREATE TABLE mito_val_part (
-            job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job)
-        ) PARTITION ON COLUMNS (val) (val < 0, val >= 0);
-
-        INSERT INTO mito_val_part VALUES ('neg', 60000, -1), ('pos', 60000, 1);",
-    )
-    .await
-    .unwrap();
-
-    let deleted_mito = pg
-        .execute(
-            "DELETE FROM mito_val_part WHERE job = 'pos' AND ts = 60000",
-            &[],
-        )
-        .await
-        .unwrap();
-    assert_eq!(deleted_mito, 1);
-
-    let mito_rows: Vec<(String, f64)> = pg
-        .query("SELECT job, val FROM mito_val_part ORDER BY job", &[])
-        .await
-        .unwrap()
-        .iter()
-        .map(|r| (r.get(0), r.get(1)))
-        .collect();
-    assert_eq!(mito_rows, vec![("neg".to_string(), -1.0)]);
+    // A deduplicating table keys a row by its primary keys plus its time index, so a
+    // partition rule that reads a value column could send two writes of the same key to
+    // different regions, where both survive. Creating such a table is rejected, for both
+    // the mito engine and the metric engine's physical tables. This replaces the DELETE
+    // routing regression from #10705, whose configuration can no longer be created.
+    for (name, engine) in [
+        ("mito_val_part", "ENGINE=mito"),
+        ("phy", "ENGINE=metric WITH ('physical_metric_table'='true')"),
+    ] {
+        let ddl = format!(
+            "CREATE TABLE {name} (
+                job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job)
+            ) PARTITION ON COLUMNS (val) (val < 0, val >= 0)
+            {engine}"
+        );
+        let err = pg.batch_execute(&ddl).await.unwrap_err();
+        let message = err
+            .as_db_error()
+            .map(|db_err| db_err.message().to_string())
+            .unwrap_or_else(|| format!("{err:?}"));
+        assert!(
+            message.contains(&format!("Invalid partition columns for table '{name}'")),
+            "unexpected error creating {name} partitioned on a value column: {message}"
+        );
+    }
 
     drop(pg);
     pg_task.await.unwrap();

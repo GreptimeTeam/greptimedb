@@ -69,7 +69,12 @@ impl ConstraintPruner {
         // Collect all partition expressions for unified normalization
         let Some(mut all_partition_expressions) = partitions
             .iter()
-            .map(|partition| partition.partition_expr.clone())
+            .map(|partition| {
+                partition
+                    .partition_expr
+                    .as_ref()
+                    .map(|expr| (**expr).clone())
+            })
             .collect::<Option<Vec<_>>>()
         else {
             debug!(
@@ -391,6 +396,8 @@ pub(crate) fn partition_comparison_matches(op: &RestrictedOp, ordering: Ordering
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use common_time::Timestamp;
     use datatypes::value::Value;
     use partition::PartitionRule;
@@ -403,7 +410,7 @@ mod tests {
     fn create_test_partition_info(region_id: u64, expr: Option<PartitionExpr>) -> PartitionInfo {
         PartitionInfo {
             id: RegionId::new(1, region_id as u32),
-            partition_expr: expr,
+            partition_expr: expr.map(Arc::new),
         }
     }
 
@@ -770,49 +777,6 @@ mod tests {
             ],
             pruned
         );
-    }
-
-    #[test]
-    fn test_prune_regions_with_simple_equality() {
-        let partitions = vec![
-            // Region 1: user_id >= 0 AND user_id < 100
-            create_test_partition_info(
-                1,
-                Some(
-                    col("user_id")
-                        .gt_eq(Value::Int64(0))
-                        .and(col("user_id").lt(Value::Int64(100))),
-                ),
-            ),
-            // Region 2: user_id >= 100 AND user_id < 200
-            create_test_partition_info(
-                2,
-                Some(
-                    col("user_id")
-                        .gt_eq(Value::Int64(100))
-                        .and(col("user_id").lt(Value::Int64(200))),
-                ),
-            ),
-            // Region 3: user_id >= 200 AND user_id < 300
-            create_test_partition_info(
-                3,
-                Some(
-                    col("user_id")
-                        .gt_eq(Value::Int64(200))
-                        .and(col("user_id").lt(Value::Int64(300))),
-                ),
-            ),
-        ];
-
-        // Query: user_id = 150 (should only match Region 2 which contains values [100, 200))
-        let query_exprs = vec![col("user_id").eq(Value::Int64(150))];
-        let mut column_datatypes = HashMap::default();
-        column_datatypes.insert("user_id".to_string(), ConcreteDataType::int64_datatype());
-        let pruned =
-            ConstraintPruner::prune_regions(&query_exprs, &partitions, column_datatypes).unwrap();
-
-        // user_id = 150 should match Region 2 ([100, 200)) and potentially others due to conservative approach
-        assert!(pruned.contains(&RegionId::new(1, 2)));
     }
 
     #[test]

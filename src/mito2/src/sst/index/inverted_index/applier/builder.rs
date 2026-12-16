@@ -624,16 +624,12 @@ mod tests {
     }
 
     fn json_expr(path: &str, ty: Option<ScalarValue>) -> Expr {
-        use common_function::scalars::udf::create_udf;
         use datafusion_expr::expr::ScalarFunction;
         let mut args = vec![datafusion_expr::col("attrs"), string_lit(path)];
         if let Some(ty) = ty {
             args.push(Expr::Literal(ty, None));
         }
-        Expr::ScalarFunction(ScalarFunction::new_udf(
-            Arc::new(create_udf(Arc::new(JsonGetWithType::default()))),
-            args,
-        ))
+        Expr::ScalarFunction(ScalarFunction::new_udf(JsonGetWithType::udf(), args))
     }
 
     fn json_metadata() -> RegionMetadata {

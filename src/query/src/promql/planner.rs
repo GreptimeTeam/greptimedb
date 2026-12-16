@@ -29,7 +29,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use arrow::datatypes::IntervalDayTime;
 use async_recursion::async_recursion;
 use catalog::table_source::DfTableSourceProvider;
 use common_error::ext::ErrorExt;
@@ -67,7 +66,9 @@ use datafusion_expr::expr_fn::when;
 use datafusion_expr::utils::{conjunction, disjunction};
 use datafusion_expr::{ExprSchemable, Literal, SortExpr, TableSource, ident, lit};
 use datafusion_functions::core::coalesce;
-use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field, TimeUnit as ArrowTimeUnit};
+use datatypes::arrow::datatypes::{
+    DataType as ArrowDataType, Field, IntervalDayTime, TimeUnit as ArrowTimeUnit,
+};
 use datatypes::data_type::{ConcreteDataType, DataType as GreptimeDataType};
 use itertools::Itertools;
 use once_cell::sync::Lazy;
@@ -77,8 +78,8 @@ use promql::extension_plan::{
 };
 use promql::functions::{
     AbsentOverTime, AvgOverTime, Changes, CountOverTime, Delta, Deriv, DoubleExponentialSmoothing,
-    IDelta, IeeeComparison, IeeeSqrt, Increase, LastOverTime, MatchGroupViolation, MaxOverTime,
-    MinOverTime, MixedRange, NativeHistogramAbsentOverTime, NativeHistogramAdd,
+    GoDatePart, IDelta, IeeeComparison, IeeeSqrt, Increase, LastOverTime, MatchGroupViolation,
+    MaxOverTime, MinOverTime, MixedRange, NativeHistogramAbsentOverTime, NativeHistogramAdd,
     NativeHistogramAggAvg, NativeHistogramAggSum, NativeHistogramAvg, NativeHistogramAvgOverTime,
     NativeHistogramChanges, NativeHistogramCount, NativeHistogramCountOverTime,
     NativeHistogramDelta, NativeHistogramDivScalar, NativeHistogramDrop, NativeHistogramEq,
@@ -90,6 +91,7 @@ use promql::functions::{
     PredictLinear, PresentOverTime, PromqlFloatToString, QuantileOverTime, Rate, Resets, Round,
     StddevOverTime, StdvarOverTime, SumOverTime, UniqueMatchGroup, quantile_udaf,
 };
+use promql::map_time::DateFunction;
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher, Matchers};
 use promql_parser::parser::token::TokenType;
 use promql_parser::parser::value::ValueType;
@@ -1557,6 +1559,12 @@ impl PromPlanner {
                     &right_context.tag_columns,
                     &left_context.aggregation_field_labels,
                     &right_context.aggregation_field_labels,
+                    |label| {
+                        [&left_input, &right_input].into_iter().all(|plan| {
+                            Self::matcher_scan_schema(plan)
+                                .is_some_and(|schema| Self::scan_label_is_string(schema, label))
+                        })
+                    },
                 ) {
                     // A copied matcher belongs to the scan, not to the operand's identity:
                     // `absent()` turns `selector_matcher` into the labels it reports, so the
@@ -2523,6 +2531,7 @@ impl PromPlanner {
             input.schema(),
             query_engine_state,
             range_fold_offset,
+            args.input.is_some(),
         )?;
         func_exprs.insert(0, self.create_time_index_column_expr()?);
         func_exprs.extend_from_slice(&self.create_tag_column_exprs()?);
@@ -2751,6 +2760,73 @@ impl PromPlanner {
         Ok(Matchers::new(matchers))
     }
 
+    /// The field columns `field_matchers` select from `field_columns`, in the order `field_columns`
+    /// lists them, for both planner paths.
+    ///
+    /// `=` and `!=` must name a column the table carries, while `=~` and `!~` keep or drop what they
+    /// match; a selection without an `=` or `=~` starts from every column, so `!=` and `!~` only drop.
+    fn field_columns_selected_by(
+        field_matchers: &[Matcher],
+        field_columns: &[String],
+    ) -> Result<Vec<String>> {
+        let col_set = field_columns.iter().collect::<HashSet<_>>();
+        // opt-in set
+        let mut result_set = HashSet::new();
+        // opt-out set
+        let mut reverse_set = HashSet::new();
+        for matcher in field_matchers {
+            match &matcher.op {
+                MatchOp::Equal => {
+                    if col_set.contains(&matcher.value) {
+                        let _ = result_set.insert(matcher.value.clone());
+                    } else {
+                        return Err(ColumnNotFoundSnafu {
+                            col: matcher.value.clone(),
+                        }
+                        .build());
+                    }
+                }
+                MatchOp::NotEqual => {
+                    if col_set.contains(&matcher.value) {
+                        let _ = reverse_set.insert(matcher.value.clone());
+                    } else {
+                        return Err(ColumnNotFoundSnafu {
+                            col: matcher.value.clone(),
+                        }
+                        .build());
+                    }
+                }
+                MatchOp::Re(regex) => {
+                    for col in field_columns {
+                        if regex.is_match(col) {
+                            let _ = result_set.insert(col.clone());
+                        }
+                    }
+                }
+                MatchOp::NotRe(regex) => {
+                    for col in field_columns {
+                        if regex.is_match(col) {
+                            let _ = reverse_set.insert(col.clone());
+                        }
+                    }
+                }
+            }
+        }
+        // merge two set
+        if result_set.is_empty() {
+            result_set = col_set.into_iter().cloned().collect();
+        }
+        for col in reverse_set {
+            let _ = result_set.remove(&col);
+        }
+
+        Ok(field_columns
+            .iter()
+            .filter(|col| result_set.contains(*col))
+            .cloned()
+            .collect())
+    }
+
     async fn selector_to_series_normalize_plan(
         &mut self,
         offset_duration: Millisecond,
@@ -2779,68 +2855,12 @@ impl PromPlanner {
 
         // make a projection plan if there is any `__field__` matcher
         if let Some(field_matchers) = &self.ctx.field_column_matcher {
-            let col_set = self.ctx.field_columns.iter().collect::<HashSet<_>>();
-            // opt-in set
-            let mut result_set = HashSet::new();
-            // opt-out set
-            let mut reverse_set = HashSet::new();
-            for matcher in field_matchers {
-                match &matcher.op {
-                    MatchOp::Equal => {
-                        if col_set.contains(&matcher.value) {
-                            let _ = result_set.insert(matcher.value.clone());
-                        } else {
-                            return Err(ColumnNotFoundSnafu {
-                                col: matcher.value.clone(),
-                            }
-                            .build());
-                        }
-                    }
-                    MatchOp::NotEqual => {
-                        if col_set.contains(&matcher.value) {
-                            let _ = reverse_set.insert(matcher.value.clone());
-                        } else {
-                            return Err(ColumnNotFoundSnafu {
-                                col: matcher.value.clone(),
-                            }
-                            .build());
-                        }
-                    }
-                    MatchOp::Re(regex) => {
-                        for col in &self.ctx.field_columns {
-                            if regex.is_match(col) {
-                                let _ = result_set.insert(col.clone());
-                            }
-                        }
-                    }
-                    MatchOp::NotRe(regex) => {
-                        for col in &self.ctx.field_columns {
-                            if regex.is_match(col) {
-                                let _ = reverse_set.insert(col.clone());
-                            }
-                        }
-                    }
-                }
-            }
-            // merge two set
-            if result_set.is_empty() {
-                result_set = col_set.into_iter().cloned().collect();
-            }
-            for col in reverse_set {
-                let _ = result_set.remove(&col);
-            }
+            let field_columns =
+                Self::field_columns_selected_by(field_matchers, &self.ctx.field_columns)?;
 
-            // mask the field columns in context using computed result set
-            self.ctx.field_columns = self
-                .ctx
-                .field_columns
-                .drain(..)
-                .filter(|col| result_set.contains(col))
-                .collect();
-
-            let exprs = result_set
-                .into_iter()
-                .map(|col| DfExpr::Column(Column::new_unqualified(col)))
+            let exprs = field_columns
+                .iter()
+                .map(|col| DfExpr::Column(Column::new_unqualified(col.as_str())))
                 .chain(self.create_tag_column_exprs()?)
                 .chain(
                     self.ctx
@@ -2858,6 +2878,9 @@ impl PromPlanner {
                 .context(DataFusionPlanningSnafu)?
                 .build()
                 .context(DataFusionPlanningSnafu)?;
+
+            // mask the field columns in context using the computed selection
+            self.ctx.field_columns = field_columns;
         }
 
         // make sort plan
@@ -3807,6 +3830,7 @@ impl PromPlanner {
         input_schema: &DFSchemaRef,
         query_engine_state: &QueryEngineState,
         range_fold_offset: Option<Millisecond>,
+        has_input_arg: bool,
     ) -> Result<(Vec<DfExpr>, Vec<String>)> {
         // TODO(ruihang): check function args list
         let mut other_input_exprs: VecDeque<DfExpr> = other_input_exprs.into();
@@ -4062,81 +4086,81 @@ impl PromPlanner {
                 ));
                 ScalarFunc::GeneratedExpr
             }
-            "minute" => {
-                // date_part('minute', time_index)
-                let expr = self.date_part_on_time_index("minute")?;
-                exprs.push(expr);
-                ScalarFunc::GeneratedExpr
-            }
-            "hour" => {
-                // date_part('hour', time_index)
-                let expr = self.date_part_on_time_index("hour")?;
-                exprs.push(expr);
-                ScalarFunc::GeneratedExpr
-            }
-            "month" => {
-                // date_part('month', time_index)
-                let expr = self.date_part_on_time_index("month")?;
-                exprs.push(expr);
-                ScalarFunc::GeneratedExpr
-            }
-            "year" => {
-                // date_part('year', time_index)
-                let expr = self.date_part_on_time_index("year")?;
-                exprs.push(expr);
-                ScalarFunc::GeneratedExpr
-            }
-            "day_of_month" => {
-                // date_part('day', time_index)
-                let expr = self.date_part_on_time_index("day")?;
-                exprs.push(expr);
-                ScalarFunc::GeneratedExpr
-            }
-            "day_of_week" => {
-                // date_part('dow', time_index)
-                let expr = self.date_part_on_time_index("dow")?;
-                exprs.push(expr);
-                ScalarFunc::GeneratedExpr
-            }
-            "day_of_year" => {
-                // date_part('doy', time_index)
-                let expr = self.date_part_on_time_index("doy")?;
-                exprs.push(expr);
-                ScalarFunc::GeneratedExpr
-            }
-            "days_in_month" => {
-                // date_part(
-                //     'days',
-                //     (date_trunc('month', <TIME INDEX>::date) + interval '1 month - 1 day')
-                // );
-                let day_lit_expr = "day".lit();
-                let month_lit_expr = "month".lit();
-                let interval_1month_lit_expr =
-                    DfExpr::Literal(ScalarValue::IntervalYearMonth(Some(1)), None);
-                let interval_1day_lit_expr = DfExpr::Literal(
-                    ScalarValue::IntervalDayTime(Some(IntervalDayTime::new(1, 0))),
-                    None,
-                );
-                let the_1month_minus_1day_expr = DfExpr::BinaryExpr(BinaryExpr {
-                    left: Box::new(interval_1month_lit_expr),
-                    op: Operator::Minus,
-                    right: Box::new(interval_1day_lit_expr),
-                });
-                let date_trunc_expr = DfExpr::ScalarFunction(ScalarFunction {
-                    func: datafusion_functions::datetime::date_trunc(),
-                    args: vec![month_lit_expr, self.create_time_index_column_expr()?],
-                });
-                let date_trunc_plus_interval_expr = DfExpr::BinaryExpr(BinaryExpr {
-                    left: Box::new(date_trunc_expr),
-                    op: Operator::Plus,
-                    right: Box::new(the_1month_minus_1day_expr),
-                });
-                let date_part_expr = DfExpr::ScalarFunction(ScalarFunction {
-                    func: datafusion_functions::datetime::date_part(),
-                    args: vec![day_lit_expr, date_trunc_plus_interval_expr],
-                });
-
-                exprs.push(date_part_expr);
+            "minute" | "hour" | "month" | "year" | "day_of_month" | "day_of_week"
+            | "day_of_year" | "days_in_month" => {
+                let (function, date_part) = match func.name {
+                    "minute" => (DateFunction::Minute, Some("minute")),
+                    "hour" => (DateFunction::Hour, Some("hour")),
+                    "month" => (DateFunction::Month, Some("month")),
+                    "year" => (DateFunction::Year, Some("year")),
+                    "day_of_month" => (DateFunction::DayOfMonth, Some("day")),
+                    "day_of_week" => (DateFunction::DayOfWeek, Some("dow")),
+                    "day_of_year" => (DateFunction::DayOfYear, Some("doy")),
+                    "days_in_month" => (DateFunction::DaysInMonth, None),
+                    _ => unreachable!("not a date function: {}", func.name),
+                };
+                if has_input_arg {
+                    let udf = Arc::new(GoDatePart::scalar_udf(function));
+                    for value in &self.ctx.field_columns {
+                        if Self::field_column_is_native_histogram(input_schema, value) {
+                            continue;
+                        }
+                        let output = DfExpr::ScalarFunction(ScalarFunction {
+                            func: Arc::clone(&udf),
+                            args: vec![DfExpr::Column(Column::from_name(value))],
+                        });
+                        exprs.push(output.alias(format!("{}({value})", func.name)));
+                    }
+                    if exprs.is_empty() {
+                        // Keep a value column for the empty-vector filter on histogram-only input.
+                        exprs.push(DfExpr::Literal(ScalarValue::Float64(None), None));
+                    }
+                } else {
+                    // Without an argument, they read the evaluation instant, which the
+                    // time index of the input table carries. The time index is a proper
+                    // timestamp well inside Chrono's range, so `date_part` is fine here.
+                    exprs.push(match date_part {
+                        Some(date_part) => self.date_part_on_time_index(date_part)?,
+                        None => {
+                            let input = self.ctx.time_index_column.clone().with_context(|| {
+                                TimeIndexNotFoundSnafu {
+                                    table: "<doesn't matter>",
+                                }
+                            })?;
+                            // date_part(
+                            //     'day',
+                            //     (date_trunc('month', <TIME_INDEX>) + interval '1 month - 1 day')
+                            // );
+                            let day_lit_expr = "day".lit();
+                            let month_lit_expr = "month".lit();
+                            let interval_1month_lit_expr =
+                                DfExpr::Literal(ScalarValue::IntervalYearMonth(Some(1)), None);
+                            let interval_1day_lit_expr = DfExpr::Literal(
+                                ScalarValue::IntervalDayTime(Some(IntervalDayTime::new(1, 0))),
+                                None,
+                            );
+                            let the_1month_minus_1day_expr = DfExpr::BinaryExpr(BinaryExpr {
+                                left: Box::new(interval_1month_lit_expr),
+                                op: Operator::Minus,
+                                right: Box::new(interval_1day_lit_expr),
+                            });
+                            let date_trunc_expr = DfExpr::ScalarFunction(ScalarFunction {
+                                func: datafusion_functions::datetime::date_trunc(),
+                                args: vec![month_lit_expr, self.create_time_index_column_expr()?],
+                            });
+                            let date_trunc_plus_interval_expr = DfExpr::BinaryExpr(BinaryExpr {
+                                left: Box::new(date_trunc_expr),
+                                op: Operator::Plus,
+                                right: Box::new(the_1month_minus_1day_expr),
+                            });
+                            let date_part_expr = DfExpr::ScalarFunction(ScalarFunction {
+                                func: datafusion_functions::datetime::date_part(),
+                                args: vec![day_lit_expr, date_trunc_plus_interval_expr],
+                            });
+                            date_part_expr.alias(format!("{}({})", func.name, input))
+                        }
+                    });
+                }
                 ScalarFunc::GeneratedExpr
             }
 
@@ -5759,6 +5783,23 @@ impl PromPlanner {
 
     fn native_histogram_arrow_type() -> ArrowDataType {
         native_histogram_value_type().as_arrow_type()
+    }
+
+    /// Matcher rewrites cover selectors beneath unary plans with one scan.
+    fn matcher_scan_schema(plan: &LogicalPlan) -> Option<&DFSchemaRef> {
+        match plan {
+            LogicalPlan::TableScan(_) => Some(plan.schema()),
+            _ => match plan.inputs().as_slice() {
+                [input] => Self::matcher_scan_schema(input),
+                _ => None,
+            },
+        }
+    }
+
+    fn scan_label_is_string(schema: &DFSchemaRef, name: &str) -> bool {
+        Self::field_column_type(schema, name)
+            .and_then(Self::string_value_data_type)
+            .is_some()
     }
 
     fn field_column_type<'a>(

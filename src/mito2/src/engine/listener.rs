@@ -78,6 +78,9 @@ pub trait EventListener: Send + Sync {
     /// Notifies the listener each time a tail replay checks for a Leader lease while it waits.
     fn on_tail_lease_check(&self, _region_id: RegionId) {}
 
+    /// Notifies the listener that a replay waits for a permit.
+    fn on_replay_permit_wait(&self, _region_id: RegionId) {}
+
     /// Notifies the listener before a tail replay that found a newer manifest waits to fence
     /// the region.
     fn on_tail_fence_begin(&self, _region_id: RegionId) {}
@@ -458,10 +461,16 @@ impl EventListener for NotifyRegionChangeResultListener {
 
 #[derive(Default)]
 pub struct NotifyEnterStagingResultListener {
+    begin: Notify,
     notify: Notify,
 }
 
 impl NotifyEnterStagingResultListener {
+    /// Waits until an enter staging result is held back.
+    pub async fn wait_begin(&self) {
+        self.begin.notified().await;
+    }
+
     /// Continue to sending enter staging result.
     pub fn wake_notify(&self) {
         self.notify.notify_one();
@@ -475,6 +484,7 @@ impl EventListener for NotifyEnterStagingResultListener {
             "Wait on notify to start notify enter staging result for region {}",
             region_id
         );
+        self.begin.notify_one();
         self.notify.notified().await;
         info!(
             "Continue to sending enter staging result for region {}",

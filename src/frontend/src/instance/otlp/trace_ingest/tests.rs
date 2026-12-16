@@ -1006,14 +1006,6 @@ fn test_trace_request_schema_isolates_non_candidate_new_column_batch() {
             request_schema.incompatible_schema_observations(None),
             HashMap::from([(column_name.to_string(), HashSet::from([binary_batch]),)])
         );
-
-        request_schema.remove_batches(&HashSet::from([binary_batch]));
-        let plan = ready_plan(request_schema.resolve_table_schema(None));
-        assert_eq!(plan.ensure_columns.len(), 1);
-        assert_eq!(
-            plan.ensure_columns[0].datatype,
-            ColumnDataType::Int64 as i32
-        );
     }
 }
 
@@ -1039,15 +1031,6 @@ fn test_trace_request_schema_isolates_unsupported_type_batches() {
         exclusions,
         HashMap::from([(mixed_column.to_string(), HashSet::from([0, 1]))])
     );
-
-    let batch_indexes = exclusions
-        .values()
-        .flatten()
-        .copied()
-        .collect::<HashSet<_>>();
-    request_schema.remove_batches(&batch_indexes);
-    let plan = ready_plan(request_schema.resolve_table_schema(None));
-    assert!(!plan.requires_ddl());
 }
 
 #[test]

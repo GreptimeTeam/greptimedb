@@ -20,14 +20,14 @@ use async_trait::async_trait;
 use common_error::ext::BoxedError;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::schema::SkippingIndexOptions;
-use index::target::IndexTarget;
+use index::target::{IndexTarget, JsonPathTarget};
 
 use crate::config::BloomFilterConfig;
 use crate::read::Batch;
 use crate::sst::file::FileMeta;
 use crate::sst::index::bloom_filter::creator::BloomFilterIndexer;
 use crate::sst::index::handler::builtin::{
-    builtin_is_current, column_target_id, normalize_entries, target_column_id,
+    builtin_is_current, normalize_entries, target_column_id,
 };
 use crate::sst::index::handler::{
     BuildContext, IndexCreator, PlanContext, PlanEntry, PlannedIndex,
@@ -61,9 +61,7 @@ impl BloomPlan {
         let mut targets = Vec::new();
         let mut entries = Vec::new();
         for column in &context.metadata.column_metadatas {
-            for (target, options) in
-                BloomFilterIndexer::targets(column, &context.build_type).map_err(BoxedError::new)?
-            {
+            for (target, options) in BloomFilterIndexer::targets(column).map_err(BoxedError::new)? {
                 entries.push(PlanEntry {
                     column_id: target_column_id(&target),
                     kind: IndexKind::Bloom,
@@ -94,16 +92,29 @@ impl PlannedIndex for BloomPlan {
         &self.entries
     }
 
+    fn json_path_indexes(&self) -> Box<dyn Iterator<Item = (IndexKind, &JsonPathTarget)> + '_> {
+        super::json_path_indexes(
+            IndexKind::Bloom,
+            self.targets.iter().map(|(target, _)| target),
+        )
+    }
+
     async fn build(
         &self,
         context: &BuildContext<'_>,
     ) -> Result<Option<Box<dyn IndexCreator>>, BoxedError> {
+        let targets = self
+            .targets
+            .iter()
+            .filter(|(target, _)| !context.should_skip(IndexKind::Bloom, target))
+            .cloned()
+            .collect();
         BloomFilterIndexer::new_with_targets(
             context.output.file_id(),
             context.metadata,
             context.intermediate_manager.clone(),
             self.config.mem_threshold_on_create(),
-            self.targets.clone(),
+            targets,
         )
         .map(|creator| creator.map(|c| Box::new(c) as Box<dyn IndexCreator>))
         .map_err(BoxedError::new)
@@ -130,23 +141,15 @@ impl IndexCreator for BloomFilterIndexer {
         &mut self,
         writer: &mut SstPuffinWriter,
     ) -> Result<Vec<CompletedEntry>, BoxedError> {
-        let mut columns: Vec<_> = Self::indexed_targets(self)
-            .filter_map(column_target_id)
-            .map(Some)
-            .collect();
+        let targets: Vec<_> = Self::indexed_targets(self).cloned().collect();
         let (_, bytes) = Self::finish(self, writer).await.map_err(BoxedError::new)?;
         if bytes == 0 {
             return Ok(Vec::new());
         }
-        if columns.is_empty() {
-            columns.push(None);
-        }
-        columns.sort_unstable();
-        columns.dedup();
-        Ok(columns
+        Ok(targets
             .into_iter()
-            .map(|column_id| CompletedEntry {
-                column_id,
+            .map(|target| CompletedEntry {
+                target,
                 kind: IndexKind::Bloom,
                 format_version: 0,
             })

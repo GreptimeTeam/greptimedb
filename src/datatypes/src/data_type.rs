@@ -25,6 +25,7 @@ use common_time::timestamp::TimeUnit;
 use enum_dispatch::enum_dispatch;
 use paste::paste;
 use serde::{Deserialize, Serialize};
+use snafu::OptionExt;
 
 use crate::error::{self, Error, Result};
 use crate::type_id::LogicalTypeId;
@@ -477,11 +478,11 @@ impl TryFrom<&ArrowDataType> for ConcreteDataType {
             ArrowDataType::Utf8View => Self::String(StringType::utf8_view()),
             ArrowDataType::LargeUtf8 => Self::String(StringType::large_utf8()),
             ArrowDataType::List(field) => Self::List(ListType::new(Arc::new(
-                ConcreteDataType::from_arrow_type(field.data_type()),
+                ConcreteDataType::try_from(field.data_type())?,
             ))),
             ArrowDataType::Dictionary(key_type, value_type) => {
-                let key_type = ConcreteDataType::from_arrow_type(key_type);
-                let value_type = ConcreteDataType::from_arrow_type(value_type);
+                let key_type = ConcreteDataType::try_from(key_type.as_ref())?;
+                let value_type = ConcreteDataType::try_from(value_type.as_ref())?;
                 Self::Dictionary(DictionaryType::new(key_type, value_type))
             }
             ArrowDataType::Time32(u) => ConcreteDataType::Time(TimeType::from_unit(u.into())),
@@ -490,7 +491,11 @@ impl TryFrom<&ArrowDataType> for ConcreteDataType {
                 ConcreteDataType::Duration(DurationType::from_unit(u.into()))
             }
             ArrowDataType::Decimal128(precision, scale) => {
-                ConcreteDataType::decimal128_datatype(*precision, *scale)
+                Decimal128Type::try_new(*precision, *scale)
+                    .map(ConcreteDataType::Decimal128)
+                    .with_context(|| error::UnsupportedArrowTypeSnafu {
+                        arrow_type: dt.clone(),
+                    })?
             }
             ArrowDataType::Struct(fields) => {
                 ConcreteDataType::Struct(StructType::try_from_arrow_fields(fields)?)
@@ -922,6 +927,28 @@ mod tests {
             ConcreteDataType::timestamp_second_datatype(),
             ConcreteDataType::from_arrow_time_unit(&ArrowTimeUnit::Second)
         );
+    }
+
+    #[test]
+    fn test_from_arrow_decimal() {
+        assert_eq!(
+            ConcreteDataType::decimal128_datatype(10, 2),
+            ConcreteDataType::try_from(&ArrowDataType::Decimal128(10, 2)).unwrap()
+        );
+        for (precision, scale) in [(0, 0), (39, 0), (10, -2), (5, 6)] {
+            let arrow_type = ArrowDataType::Decimal128(precision, scale);
+            assert!(
+                ConcreteDataType::try_from(&arrow_type).is_err(),
+                "{arrow_type} should be rejected"
+            );
+        }
+        let invalid_decimal = ArrowDataType::Decimal128(10, -2);
+        let list_type =
+            ArrowDataType::List(Arc::new(Field::new("item", invalid_decimal.clone(), true)));
+        assert!(ConcreteDataType::try_from(&list_type).is_err());
+        let dictionary_type =
+            ArrowDataType::Dictionary(Box::new(ArrowDataType::Int32), Box::new(invalid_decimal));
+        assert!(ConcreteDataType::try_from(&dictionary_type).is_err());
     }
 
     #[test]

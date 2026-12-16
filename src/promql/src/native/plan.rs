@@ -699,7 +699,8 @@ pub enum InstantValue {
     /// labels, as Prometheus' `evalSeries` records it for `info`.
     InfoTimestamp,
     /// The selected row as stored: its samples, or a row of nulls where every field is null. A
-    /// selector at the statement root reports its rows this way, as the existing planner does.
+    /// selector at the statement root reports its rows this way, as the existing planner does. The
+    /// start of an OTLP delta histogram moves with its reported time, so it keeps its duration.
     Row,
     /// A range selector root's window, as the existing planner reports it: a row of nulls where
     /// every field is null is kept, and a row with a stale marker in any field is dropped

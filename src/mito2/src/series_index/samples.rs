@@ -17,6 +17,7 @@
 pub(crate) mod bulk;
 mod codec;
 mod histogram;
+mod ipc_pages;
 mod key_pages;
 mod metadata;
 #[cfg(test)]
@@ -38,11 +39,9 @@ use serde::{Deserialize, Serialize};
 use store_api::storage::FileId;
 
 use crate::error::Result;
-use crate::series_index::artifact::ArtifactFormat;
 use crate::series_index::columnar::{invalid, require, unsupported};
-use crate::series_index::identity::IdentityEncoding;
 use crate::series_index::{MetricSeriesId, TABLE_ID_COLUMN, TSID_COLUMN};
-use crate::sst::location;
+use crate::sst::file::NarthexSamplePartMeta;
 
 /// Reject unsupported narthex schemas before accepting mutations that cannot flush.
 pub(crate) fn validate_narthex_metadata(
@@ -117,7 +116,6 @@ pub(crate) fn check_histogram_batch(
         .try_for_each(histogram::check_array_sample_sizes)
 }
 
-const VERSION: u32 = 1;
 const MANIFEST_LIMIT: usize = 64 * 1024 * 1024;
 const MAX_ROWS: usize = 8192;
 const MAX_FIELDS: usize = 1024;
@@ -130,6 +128,9 @@ const PRIMARY_KEY: &str = store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 /// Internal packing knobs; the backend is disabled unless selected explicitly.
 #[derive(Debug, Clone)]
 pub(crate) struct ColumnarSamplesFormat {
+    pub(crate) ipc_pages: bool,
+    /// The producer requests the file's admission sequence for every row.
+    pub(crate) use_file_sequence: bool,
     pub(crate) block_rows: usize,
     pub(crate) part_bytes: u64,
     pub(crate) metadata_bytes: usize,
@@ -139,6 +140,8 @@ pub(crate) struct ColumnarSamplesFormat {
 impl Default for ColumnarSamplesFormat {
     fn default() -> Self {
         Self {
+            ipc_pages: false,
+            use_file_sequence: false,
             block_rows: MAX_ROWS,
             part_bytes: 512 * 1024 * 1024,
             metadata_bytes: 4 * 1024 * 1024,
@@ -148,13 +151,13 @@ impl Default for ColumnarSamplesFormat {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct TimestampColumn {
     column_id: u32,
     name: String,
     unit: TimestampUnit,
 }
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum TimestampUnit {
     Second,
@@ -180,18 +183,19 @@ impl TimestampUnit {
         }
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ValueColumn {
     column_id: u32,
     name: String,
     #[serde(rename = "type")]
     data_type: String,
-    nullable: bool,
 }
 const FLOAT64_TYPE: &str = "float64";
 const NATIVE_HISTOGRAM_TYPE: &str = "native_histogram";
 /// Sample column encoding ID of a nullable Float64 field.
 const FLOAT64_ENCODING: u16 = 5;
+/// Sample column encoding ID for Float64 bits stored in eight byte planes.
+const SHUFFLED_FLOAT64_ENCODING: u16 = 9;
 impl ValueColumn {
     fn new(column: &store_api::metadata::ColumnMetadata) -> Result<Self> {
         let data_type = &column.column_schema.data_type;
@@ -208,7 +212,6 @@ impl ValueColumn {
             column_id: column.column_id,
             name: column.column_schema.name.clone(),
             data_type: data_type.to_string(),
-            nullable: true,
         })
     }
 
@@ -216,7 +219,7 @@ impl ValueColumn {
         self.data_type == NATIVE_HISTOGRAM_TYPE
     }
 
-    /// The only column encoding a chunk of this field may carry.
+    /// The default column encoding for this field type.
     fn encoding(&self) -> Result<u16> {
         match self.data_type.as_str() {
             FLOAT64_TYPE => Ok(FLOAT64_ENCODING),
@@ -236,39 +239,23 @@ impl ValueColumn {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Part {
     part_id: u32,
-    directory_bytes: u64,
-    file_size: u64,
-    num_rows: u64,
-    num_blocks: u64,
     first: MetricSeriesId,
     last: MetricSeriesId,
     min_timestamp: i64,
     max_timestamp: i64,
 }
 impl Part {
-    fn from_groups(part_id: u32, file_size: u64, groups: &[metadata::Group]) -> Result<Self> {
+    fn from_groups(part_id: u32, groups: &[metadata::Group]) -> Result<Self> {
         let mut bounds = groups
             .first()
             .ok_or_else(|| invalid("empty sample part"))?
             .root
             .bounds;
-        let mut rows = 0u64;
-        let mut blocks = 0u64;
         for group in groups {
             bounds.extend(group.root.bounds);
-            rows = rows
-                .checked_add(group.rows)
-                .ok_or_else(|| invalid("sample part row count overflow"))?;
-            blocks = blocks
-                .checked_add(group.blocks)
-                .ok_or_else(|| invalid("sample part block count overflow"))?;
         }
         Ok(Self {
             part_id,
-            file_size,
-            directory_bytes: (groups.len() * metadata::GROUP_BYTES) as u64,
-            num_rows: rows,
-            num_blocks: blocks,
             first: bounds.first,
             last: bounds.last,
             min_timestamp: bounds.min,
@@ -276,27 +263,59 @@ impl Part {
         })
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Manifest {
-    /// Resolved from the owning file, not persisted in the codec manifest.
-    #[serde(skip)]
-    prefix: String,
-    format: ArtifactFormat,
-    version: u32,
-    /// Mandatory discriminator; see [`IdentityEncoding`]. Never defaulted on read.
-    identity_encoding: IdentityEncoding,
-    region_id: u64,
-    source_file_id: FileId,
-    generation: FileId,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SamplesLayout {
+    SeriesBlocks,
+    ArrowIpc,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SamplesSchema {
+    layout: SamplesLayout,
     timestamp: TimestampColumn,
     fields: Vec<ValueColumn>,
+}
+
+/// The writer borrows the samples schema to serialize it without cloning.
+/// The reader deserializes the same descriptor with an owned schema.
+#[derive(Debug, Serialize, Deserialize)]
+struct PartDescriptor<S> {
+    file_id: FileId,
+    #[serde(flatten)]
+    schema: S,
+    part: Part,
+    /// The producer repeats this file-wide choice in every part.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    use_file_sequence: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Manifest {
+    file_id: FileId,
+    schema: SamplesSchema,
     files: Vec<Part>,
 }
+
+#[derive(Debug)]
+pub(crate) struct MemorySamplePart {
+    pub(crate) bytes: Bytes,
+    pub(crate) tail_size: u64,
+}
+
+impl From<&MemorySamplePart> for NarthexSamplePartMeta {
+    fn from(part: &MemorySamplePart) -> Self {
+        Self {
+            file_size: part.bytes.len() as u64,
+            tail_size: part.tail_size,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct MemoryArtifact {
     file_id: FileId,
-    manifest: Bytes,
-    parts: Vec<Bytes>,
+    parts: Vec<MemorySamplePart>,
     /// Decoded keys addressed by the resident block descriptors.
     keys: Bytes,
     blocks: Vec<(usize, metadata::Block)>,
@@ -306,26 +325,20 @@ struct MemoryArtifact {
 impl Manifest {
     fn retained_size(&self) -> usize {
         std::mem::size_of::<Self>()
-            + self.prefix.capacity()
-            + self.timestamp.name.capacity()
+            + self.schema.timestamp.name.capacity()
             + self.files.capacity() * std::mem::size_of::<Part>()
-            + self.fields.capacity() * std::mem::size_of::<ValueColumn>()
+            + self.schema.fields.capacity() * std::mem::size_of::<ValueColumn>()
             + self
+                .schema
                 .fields
                 .iter()
                 .map(|field| field.name.capacity() + field.data_type.capacity())
                 .sum::<usize>()
     }
 
-    fn path(&self) -> String {
-        location::narthex_manifest_path(&self.prefix)
-    }
-    fn part_path(&self, id: u32) -> String {
-        location::narthex_part_path(&self.prefix, id as usize, "samples")
-    }
     fn validate_schema(&self) -> Result<()> {
         require(
-            (1..=MAX_FIELDS).contains(&self.fields.len()),
+            (1..=MAX_FIELDS).contains(&self.schema.fields.len()),
             "invalid samples field count",
         )?;
         let mut names = HashSet::from([
@@ -336,15 +349,12 @@ impl Manifest {
             PRIMARY_KEY,
         ]);
         require(
-            names.insert(&self.timestamp.name),
+            names.insert(&self.schema.timestamp.name),
             "duplicate samples timestamp name",
         )?;
-        let mut ids = HashSet::from([self.timestamp.column_id]);
-        for field in &self.fields {
-            require(
-                field.encoding().is_ok() && field.nullable,
-                "unsupported samples field type/nullability",
-            )?;
+        let mut ids = HashSet::from([self.schema.timestamp.column_id]);
+        for field in &self.schema.fields {
+            require(field.encoding().is_ok(), "unsupported samples field type")?;
             require(
                 names.insert(&field.name) && ids.insert(field.column_id),
                 "duplicate samples field name/id",
@@ -358,16 +368,16 @@ impl Manifest {
             Field::new(TSID_COLUMN, DataType::UInt64, false),
             crate::sst::with_field_id(
                 Field::new(
-                    &self.timestamp.name,
-                    DataType::Timestamp(self.timestamp.unit.arrow(), None),
+                    &self.schema.timestamp.name,
+                    DataType::Timestamp(self.schema.timestamp.unit.arrow(), None),
                     false,
                 ),
-                self.timestamp.column_id,
+                self.schema.timestamp.column_id,
             ),
             Field::new(SEQUENCE, DataType::UInt64, false),
             Field::new(OPERATION, DataType::UInt8, false),
         ];
-        fields.extend(self.fields.iter().map(|f| {
+        fields.extend(self.schema.fields.iter().map(|f| {
             crate::sst::with_field_id(Field::new(&f.name, f.arrow_type(), true), f.column_id)
         }));
         // Appended after the data fields so stored row indices stay stable. The column is the
@@ -379,7 +389,7 @@ impl Manifest {
 
     /// Index of the exact series key column in [`Self::schema`].
     fn primary_key_index(&self) -> usize {
-        5 + self.fields.len()
+        5 + self.schema.fields.len()
     }
 }
 

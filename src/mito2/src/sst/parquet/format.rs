@@ -628,6 +628,27 @@ pub(crate) struct FormatProjection {
 }
 
 impl FormatProjection {
+    /// Drops the time index and internal columns appended after the projected
+    /// columns, so batches hold only the projected columns. Returns false and keeps
+    /// them if the projection includes the time index.
+    pub(crate) fn drop_fixed_columns(&mut self) -> bool {
+        let num_read = self.parquet_read_cols.columns().len();
+        let Some(num_projected) = num_read.checked_sub(FIXED_POS_COLUMN_NUM) else {
+            return false;
+        };
+        if self
+            .column_id_to_projected_index
+            .values()
+            .any(|index| *index >= num_projected)
+        {
+            return false;
+        }
+        self.parquet_read_cols = ParquetReadColumns::from_deduped(
+            self.parquet_read_cols.columns()[..num_projected].to_vec(),
+        );
+        true
+    }
+
     /// Computes the projection.
     ///
     /// `id_to_index` is a mapping from column id to the index of the column in the SST.

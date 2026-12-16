@@ -39,8 +39,6 @@ pub const STAGING_TYPE: &str = "index_staging";
 /// Recycle bin type label.
 pub const RECYCLE_TYPE: &str = "recycle_bin";
 
-/// Discard reason when an operation cannot admit extension index work.
-pub(crate) const INDEX_DISCARD_ADMISSION_REJECTED: &str = "admission_rejected";
 /// Discard reason when a creator exceeds its retained-memory allowance.
 pub(crate) const INDEX_DISCARD_MEMORY_BUDGET_EXCEEDED: &str = "memory_budget_exceeded";
 
@@ -381,6 +379,13 @@ lazy_static! {
         &[TYPE_LABEL, STAGE_LABEL], exponential_buckets(0.0001, 10.0, 6).unwrap()
     ).unwrap();
 
+    /// Bytes scans read ahead of their readers, by whether a reader used them.
+    pub static ref READ_AHEAD_BYTES: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_read_ahead_bytes_total",
+        "Bytes read ahead of scan readers: read (fetched), and used (handed to the reader of their row group)",
+        &["kind"]
+    )
+    .unwrap();
     /// Cache hit counter.
     pub static ref CACHE_HIT: IntCounterVec = register_int_counter_vec!(
         "greptime_mito_cache_hit",
@@ -481,6 +486,21 @@ lazy_static! {
         &[STAGE_LABEL, TYPE_LABEL],
         // 0.1 ~ 10000
         exponential_buckets(0.1, 10.0, 6).unwrap(),
+    )
+    .unwrap();
+    /// Wall time of successful Narthex series-index builds, merges, and stages.
+    pub static ref SERIES_INDEX_BUILD_ELAPSED: HistogramVec = register_histogram_vec!(
+        "greptime_mito_series_index_build_elapsed_seconds",
+        "Narthex series-index build and merge wall time in seconds",
+        &["operation", STAGE_LABEL],
+        exponential_buckets(0.001, 4.0, 11).unwrap(),
+    )
+    .unwrap();
+    /// Counter of failed Narthex series-index builds and merges.
+    pub static ref SERIES_INDEX_FAILURES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_series_index_failures_total",
+        "Failed Narthex series-index builds and merges",
+        &["operation", STAGE_LABEL],
     )
     .unwrap();
     /// Counter of rows indexed.
@@ -587,6 +607,19 @@ lazy_static! {
 }
 
 lazy_static! {
+    pub(crate) static ref REMOTE_COMPACTION_L0_INPUT_FILES: IntCounter = register_int_counter!(
+        "greptime_mito_remote_compaction_l0_input_files_total",
+        "L0 files removed by successfully applied remote compaction edits, including expired files"
+    ).unwrap();
+    pub(crate) static ref REMOTE_COMPACTION_L0_INPUT_ROWS: IntCounter = register_int_counter!(
+        "greptime_mito_remote_compaction_l0_input_rows_total",
+        "Rows in L0 files removed by successfully applied remote compaction edits, including expired files"
+    ).unwrap();
+    pub(crate) static ref REMOTE_COMPACTION_L0_INPUT_BYTES: IntCounter = register_int_counter!(
+        "greptime_mito_remote_compaction_l0_input_bytes_total",
+        "Bytes in L0 files removed by successfully applied remote compaction edits, including expired files"
+    ).unwrap();
+
     /// Counter for compaction input file size.
     pub static ref COMPACTION_INPUT_BYTES: Counter = register_counter!(
         "greptime_mito_compaction_input_bytes",

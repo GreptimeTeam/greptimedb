@@ -114,12 +114,11 @@ pub enum FileDescriptor {
     },
     /// A data file.
     Data { file_id: FileId, size: u64 },
-    /// One narthex object; manifests carry rewritten owner metadata.
+    /// One immutable Narthex part.
     NarthexObject {
         source: String,
         target: String,
         size: u64,
-        manifest: Option<bytes::Bytes>,
     },
 }
 
@@ -239,21 +238,7 @@ impl RegionFileCopier {
                         path_type,
                     );
                     let now = Instant::now();
-                    let result = if let FileDescriptor::NarthexObject {
-                        manifest: Some(bytes),
-                        ..
-                    } = &file_desc
-                    {
-                        object_store
-                            .write(&target_path, bytes.clone())
-                            .await
-                            .map(|_| ())
-                    } else {
-                        object_store
-                            .copy(&source_path, &target_path)
-                            .await
-                            .map(|_| ())
-                    };
+                    let result = object_store.copy(&source_path, &target_path).await;
                     result
                         .inspect_err(
                             |e| error!(e; "Failed to copy file {} to {}", source_path, target_path),
@@ -472,7 +457,7 @@ mod tests {
         std::fs::create_dir(&storage_dir).unwrap();
         let object_store = ObjectStore::new(Fs::default().root(storage_dir.to_str().unwrap()))
             .unwrap()
-            .layer(HdfsCompatibilityLayer::new_for_test());
+            .layer(HdfsCompatibilityLayer);
         let access_layer = Arc::new(AccessLayer::new(
             "table_dir",
             PathType::Bare,

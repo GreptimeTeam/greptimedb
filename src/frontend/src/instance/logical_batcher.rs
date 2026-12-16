@@ -51,7 +51,6 @@ impl Instance {
                 self.inserter.write_dispatcher().clone(),
                 self.catalog_manager().clone(),
                 self.table_flownode_set_cache().clone(),
-                true,
                 Arc::new(LogicalTables(Arc::downgrade(self))),
                 options.auto_create_physical_table_timestamp_unit,
                 options_batcher.pending_rows_flush_interval,
@@ -75,18 +74,23 @@ struct LogicalTables(Weak<Instance>);
 
 #[async_trait]
 impl PendingRowsSchemaAlterer for LogicalTables {
+    fn auto_create_enabled(&self, ctx: &QueryContextRef) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|instance| instance.auto_create_enabled(ctx))
+    }
+
     async fn create_tables_if_missing_batch(
         &self,
         catalog: &str,
         schema: &str,
         tables: &[(&str, &[ColumnSchema])],
-        with_metric_engine: bool,
         ctx: QueryContextRef,
     ) -> Result<()> {
         self.0
             .upgrade()
             .context(BatcherChannelClosedSnafu)?
-            .create_tables_if_missing_batch(catalog, schema, tables, with_metric_engine, ctx)
+            .create_tables_if_missing_batch(catalog, schema, tables, ctx)
             .await
     }
 

@@ -113,6 +113,7 @@ pub async fn decode_remote_write_request(
     is_zstd: bool,
     body: Bytes,
     prom_validation_mode: PromValidationMode,
+    store_exemplars: bool,
     processor: &mut PromSeriesProcessor,
     limiter: &ServerMemoryLimiter,
     body_reserved_bytes: u64,
@@ -135,7 +136,7 @@ pub async fn decode_remote_write_request(
     let mut request = PROM_WRITE_REQUEST_POOL.pull(PromWriteRequest::default);
 
     request
-        .decode(data, prom_validation_mode, processor)
+        .decode(data, prom_validation_mode, store_exemplars, processor)
         .context(error::DecodePromRemoteRequestSnafu)?;
     let tables = std::mem::take(&mut request.table_data);
     Ok((tables, guards))

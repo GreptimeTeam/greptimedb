@@ -22,7 +22,7 @@ use store_api::storage::RegionId;
 use crate::error::{RegionNotFoundSnafu, Result, StagingPartitionExprMismatchSnafu};
 use crate::flush::FlushReason;
 use crate::manifest::action::{RegionMetaAction, RegionMetaActionList, RegionPartitionExprChange};
-use crate::region::{MitoRegionRef, RegionLeaderState, StagingPartitionInfo};
+use crate::region::{MitoRegionRef, RegionLeaderState, StagingPartitionInfo, StagingReentry};
 use crate::request::{
     BackgroundNotify, DdlRequest, EnterStagingResult, OptionOutputTx, SenderDdlRequest,
     WorkerRequest, WorkerRequestWithTime,
@@ -40,15 +40,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         };
 
-        // If the region is already in staging mode, verify the partition directive matches.
-        if region.is_staging() {
-            let staging_partition_info = region.manifest_ctx.staging_partition_info();
-            // If the partition directive mismatches, return error.
-            if staging_partition_info
-                .as_ref()
-                .map(|info| &info.partition_directive)
-                != Some(&partition_directive)
-            {
+        match region.reenter_staging(&partition_directive) {
+            StagingReentry::Refreshed => {
+                sender.send(Ok(0));
+                return;
+            }
+            StagingReentry::Conflicts(staging_partition_info) => {
                 sender.send(Err(StagingPartitionExprMismatchSnafu {
                     manifest_expr: staging_partition_info
                         .as_ref()
@@ -58,10 +55,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 .build()));
                 return;
             }
-
-            // If the partition expr matches, return success.
-            sender.send(Ok(0));
-            return;
+            StagingReentry::NotStaging => {}
         }
         if let Err(e) = region.version().ensure_no_pending_tails() {
             sender.send(Err(e));
@@ -276,33 +270,28 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
         };
 
-        if enter_staging_result.result.is_ok() {
-            info!(
-                "Updating region {} staging partition directive to {:?}",
-                region.region_id, enter_staging_result.partition_directive
-            );
-            Self::update_region_staging_partition_info(
-                &region,
-                enter_staging_result.partition_directive,
-            );
-            region.switch_state_to_staging(RegionLeaderState::EnteringStaging);
-        } else {
-            region.switch_state_to_writable(RegionLeaderState::EnteringStaging);
-        }
-        enter_staging_result
-            .sender
-            .send(enter_staging_result.result.map(|_| 0));
+        let result = match enter_staging_result.result {
+            Ok(()) => {
+                let directive = enter_staging_result.partition_directive;
+                region
+                    .finish_entering_staging(StagingPartitionInfo::from_partition_directive(
+                        directive.clone(),
+                    ))
+                    .inspect(|_| {
+                        info!(
+                            "Updated region {} staging partition directive to {:?}",
+                            region.region_id, directive
+                        )
+                    })
+            }
+            Err(e) => {
+                region.switch_state_to_writable(RegionLeaderState::EnteringStaging);
+                Err(e)
+            }
+        };
+        enter_staging_result.sender.send(result.map(|_| 0));
         // Handles the stalled requests.
         self.handle_region_stalled_requests(&enter_staging_result.region_id, true)
             .await;
-    }
-
-    fn update_region_staging_partition_info(
-        region: &MitoRegionRef,
-        partition_directive: StagingPartitionDirective,
-    ) {
-        region.manifest_ctx.set_staging_partition_info(
-            StagingPartitionInfo::from_partition_directive(partition_directive),
-        );
     }
 }

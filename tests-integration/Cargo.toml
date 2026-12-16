@@ -130,6 +130,7 @@ sqlx = { workspace = true, features = [
 store-api.workspace = true
 temp-env.workspace = true
 time = "0.3"
+tokio = { workspace = true, features = ["test-util"] }
 tokio-postgres = { workspace = true }
 tokio-util.workspace = true
 url = "2.3"

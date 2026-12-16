@@ -1,9 +1,8 @@
-mode = 'standalone'
-enable_memory_catalog = false
-require_lease_before_startup = true
-
 [query]
 parallelism = 4
+{{ if enable_native_promql }}
+experimental_native_promql = true
+{{ endif }}
 
 [[region_engine]]
 [region_engine.mito]
@@ -37,7 +36,6 @@ runtime_size = 8
 [mysql]
 enable = true
 addr = "{addrs.mysql_addr}"
-runtime_size = 2
 prepared_stmt_cache_size= 10000
 
 [mysql.tls]
@@ -46,7 +44,6 @@ mode = "disable"
 [postgres]
 enable = true
 addr = "{addrs.postgres_addr}"
-runtime_size = 2
 
 [procedure]
 max_retry_times = 3

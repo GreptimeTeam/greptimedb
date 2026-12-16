@@ -24,8 +24,10 @@ use common_meta::kv_backend::KvBackendRef;
 use common_meta::kv_backend::memory::MemoryKvBackend;
 use common_meta::node_manager::NodeManagerRef;
 use common_meta::peer::Peer;
+use common_meta::region_registry::LeaderRegionRegistry;
 use common_meta::rpc::router::{Region, RegionRoute};
 use common_meta::sequence::SequenceBuilder;
+use common_meta::test_util::MockDatanodeManager;
 use common_meta::test_util::new_ddl_context_with_kv_backend;
 use common_meta::wal_provider::RegionWalOptions;
 use common_procedure::{Context as ProcedureContext, ProcedureId, Status};
@@ -77,6 +79,17 @@ impl TestingEnv {
     }
 
     pub fn create_context(&self, persistent_context: PersistentContext) -> Context {
+        self.create_context_with_node_manager(
+            persistent_context,
+            Arc::new(MockDatanodeManager::new(())),
+        )
+    }
+
+    pub fn create_context_with_node_manager(
+        &self,
+        persistent_context: PersistentContext,
+        node_manager: NodeManagerRef,
+    ) -> Context {
         let cache_invalidator = Arc::new(MetasrvCacheInvalidator::new(
             self.mailbox_ctx.mailbox().clone(),
             MetasrvInfo {
@@ -88,6 +101,8 @@ impl TestingEnv {
             persistent_ctx: persistent_context,
             table_metadata_manager: self.table_metadata_manager.clone(),
             cache_invalidator,
+            node_manager,
+            leader_region_registry: Arc::new(LeaderRegionRegistry::new()),
             mailbox: self.mailbox_ctx.mailbox().clone(),
             server_addr: self.server_addr.clone(),
             start_time: Instant::now(),

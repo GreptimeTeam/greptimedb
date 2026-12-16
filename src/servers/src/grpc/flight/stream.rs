@@ -15,7 +15,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use arrow_flight::FlightData;
@@ -646,8 +646,17 @@ impl Stream for FlightRecordBatchStream {
             }
             match this.rx.poll_next(cx) {
                 Poll::Ready(None) => {
+                    // The channel also closes when the producer task panics, so
+                    // check how the task ended before reporting the end of the data.
+                    let result = ready!(Pin::new(this.join_handle).poll(cx));
                     *this.done = true;
-                    Poll::Ready(None)
+                    match result.context(error::JoinTaskSnafu) {
+                        Ok(()) => Poll::Ready(None),
+                        Err(e) => {
+                            error!(e; "Flight data stream task failed");
+                            Poll::Ready(Some(Err(e.into())))
+                        }
+                    }
                 }
                 Poll::Ready(Some(result)) => match result {
                     Ok(flight_message) => {
@@ -919,6 +928,34 @@ mod test {
         })
         .await
         .expect("dropping Flight stream must release upstream");
+    }
+
+    #[tokio::test]
+    async fn test_panic_after_first_batch_is_reported_instead_of_end() {
+        let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+            "a",
+            ConcreteDataType::int32_datatype(),
+            false,
+        )]));
+        let first = int_batch(schema.clone(), [1]);
+        let source = futures::stream::iter([Ok(first)]).chain(futures::stream::once(async {
+            panic!("record batch stream panicked")
+        }));
+        let recordbatches: SendableRecordBatchStream = Box::pin(
+            common_recordbatch::RecordBatchStreamWrapper::new(schema, Box::pin(source)),
+        );
+
+        let messages = flight_messages(recordbatches).await;
+
+        // A truncated result must never look like a complete one.
+        assert_eq!(3, messages.len(), "{messages:?}");
+        assert!(matches!(messages[0], Ok(FlightMessage::Schema(_))));
+        assert!(matches!(messages[1], Ok(FlightMessage::RecordBatch(_))));
+        let status = messages[2].as_ref().unwrap_err();
+        assert!(
+            status.message().contains("Failed to join task"),
+            "{status:?}"
+        );
     }
 
     #[tokio::test]

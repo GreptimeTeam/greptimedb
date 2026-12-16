@@ -19,7 +19,6 @@ use servers::tls::TlsOption;
 pub struct MysqlOptions {
     pub enable: bool,
     pub addr: String,
-    pub runtime_size: usize,
     #[serde(default = "Default::default")]
     pub tls: TlsOption,
     pub reject_no_database: Option<bool>,
@@ -37,7 +36,6 @@ impl Default for MysqlOptions {
         Self {
             enable: true,
             addr: "127.0.0.1:4002".to_string(),
-            runtime_size: 2,
             tls: TlsOption::default(),
             reject_no_database: None,
             keep_alive: std::time::Duration::from_secs(0),

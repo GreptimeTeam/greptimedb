@@ -908,6 +908,7 @@ impl IntoResponse for Error {
 pub fn status_code_to_http_status(status_code: &StatusCode) -> HttpStatusCode {
     match status_code {
         StatusCode::Success => HttpStatusCode::OK,
+        StatusCode::ResourceNotFound => HttpStatusCode::NOT_FOUND,
 
         // When a request is cancelled by the client (e.g., by a client side timeout),
         // we should return a gateway timeout status code to the external client.
@@ -915,6 +916,7 @@ pub fn status_code_to_http_status(status_code: &StatusCode) -> HttpStatusCode {
 
         StatusCode::Unsupported
         | StatusCode::InvalidArguments
+        | StatusCode::SchemaTypeMismatch
         | StatusCode::InvalidSyntax
         | StatusCode::RequestOutdated
         | StatusCode::RegionAlreadyExists
@@ -943,6 +945,7 @@ pub fn status_code_to_http_status(status_code: &StatusCode) -> HttpStatusCode {
         StatusCode::RateLimited => HttpStatusCode::TOO_MANY_REQUESTS,
 
         StatusCode::RegionNotReady
+        | StatusCode::NotLeader
         | StatusCode::TableUnavailable
         | StatusCode::RegionBusy
         | StatusCode::StorageUnavailable
@@ -968,29 +971,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn collect_recordbatch_preserves_poll_stream_status_in_tonic_status() {
-        let error = Error::CollectRecordbatch {
-            source: common_recordbatch::error::Error::PollStream {
-                error: DataFusionError::External(Box::new(BoxedError::new(PlainError::new(
-                    "neutral error".to_string(),
-                    StatusCode::RequestOutdated,
-                )))),
-                location: Location::default(),
-            },
-            location: Location::default(),
-        };
-
-        let status: tonic::Status = error.into();
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    fn resource_not_found_maps_to_http_not_found() {
         assert_eq!(
-            status
-                .metadata()
-                .get(GREPTIME_DB_HEADER_ERROR_CODE)
-                .unwrap()
-                .to_str()
-                .unwrap(),
-            (StatusCode::RequestOutdated as u32).to_string()
+            status_code_to_http_status(&StatusCode::ResourceNotFound),
+            HttpStatusCode::NOT_FOUND
         );
+    }
+
+    #[test]
+    fn test_not_leader_maps_to_service_unavailable() {
+        assert_eq!(
+            HttpStatusCode::SERVICE_UNAVAILABLE,
+            status_code_to_http_status(&StatusCode::NotLeader)
+        );
+    }
+
+    #[test]
+    fn collect_recordbatch_preserves_poll_stream_status_in_tonic_status() {
+        for (code, expected) in [
+            (StatusCode::RequestOutdated, "5001"),
+            (StatusCode::SchemaTypeMismatch, "1011"),
+        ] {
+            let error = Error::CollectRecordbatch {
+                source: common_recordbatch::error::Error::PollStream {
+                    error: DataFusionError::External(Box::new(BoxedError::new(PlainError::new(
+                        "neutral error".to_string(),
+                        code,
+                    )))),
+                    location: Location::default(),
+                },
+                location: Location::default(),
+            };
+
+            let status: tonic::Status = error.into();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert_eq!(
+                status
+                    .metadata()
+                    .get(GREPTIME_DB_HEADER_ERROR_CODE)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                expected,
+            );
+        }
     }
 
     #[tokio::test]

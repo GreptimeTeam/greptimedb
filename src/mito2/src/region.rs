@@ -24,7 +24,7 @@ use std::cell::OnceCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use common_base::hash::partition_expr_version;
@@ -50,29 +50,33 @@ use store_api::region_request::{PathType, StagingPartitionDirective};
 use store_api::sst_entry::{self, ManifestSstEntry};
 use store_api::storage::{FileId, RegionId, SequenceNumber};
 use tokio::sync::RwLockWriteGuard;
+use tokio_util::sync::CancellationToken;
 pub use utils::*;
 
 use crate::access_layer::AccessLayerRef;
 use crate::compaction::CompactionStateRef;
 use crate::engine::region_hook::{PendingManifestHook, RegionHookRef};
 use crate::error::{
-    EndStagingSnafu, Error, FlushableRegionStateSnafu, InvalidPartitionExprSnafu,
-    InvalidRequestSnafu, RegionBusySnafu, RegionLeaseExpiredSnafu, RegionLeaseNotReceivedSnafu,
-    RegionNotFoundSnafu, RegionStateSnafu, RegionStoppedSnafu, RegionTruncatedSnafu, Result,
-    UnexpectedSnafu, UpdateManifestSnafu,
+    CatchupAbandonedSnafu, EndStagingSnafu, Error, FlushableRegionStateSnafu,
+    InvalidPartitionExprSnafu, PartitionExprVersionMismatchSnafu, RegionBusySnafu,
+    RegionLeaseExpiredSnafu, RegionLeaseNotReceivedSnafu, RegionNotFoundSnafu, RegionStateSnafu,
+    RegionStoppedSnafu, RegionTruncatedSnafu, Result, UnexpectedSnafu, UpdateManifestSnafu,
 };
 use crate::lease::{Deadline, NodeLease, lease_nanos};
 use crate::manifest::action::{
     PendingTail, RegionChange, RegionEdit, RegionManifest, RegionMetaAction, RegionMetaActionList,
+    RegionTruncate, TruncateKind,
 };
 use crate::manifest::manager::RegionManifestManager;
 use crate::memtable::MemtableId;
+use crate::memtable::version::MemtableVersion;
 use crate::metrics::manifest_size::RegionManifestSizeMetric;
 use crate::region::version::{VersionControlRef, VersionRef};
 use crate::request::{OnFailure, OptionOutputTx};
-use crate::sst::file::{self, FileMeta};
+use crate::sst::file::{FileHandle, FileMeta, FileTimeRange, RegionFileId, overlaps};
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::location::index_file_path;
+use crate::sst::version::{SstStatistics, SstVersion};
 use crate::time_provider::TimeProviderRef;
 
 /// This is the approximate factor to estimate the size of wal.
@@ -126,6 +130,23 @@ pub enum RegionRoleState {
 }
 
 impl RegionRoleState {
+    /// Returns whether local compaction can publish a manifest edit.
+    fn can_publish_compaction(self) -> bool {
+        matches!(
+            self,
+            Self::Leader(
+                RegionLeaderState::Writable
+                    | RegionLeaderState::Editing
+                    | RegionLeaderState::Downgrading
+            )
+        )
+    }
+
+    /// Remote publication revalidates the captured schema and inputs under the manifest lock.
+    fn can_publish_remote_compaction(self) -> bool {
+        self.can_publish_compaction() || self == Self::Leader(RegionLeaderState::Altering)
+    }
+
     /// Returns whether a region in this state can replay pending tails: a leader that is
     /// Writable, Altering or Editing. A region with pending tails cannot enter staging; a
     /// downgrading one is leaving.
@@ -183,6 +204,70 @@ impl RegionRoleState {
     }
 }
 
+/// What [ManifestContext::set_role] does to a region in a given state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoleTransition {
+    To(RegionRoleState),
+    /// The region already has the role, or the operation in progress keeps it.
+    Keep,
+    /// The state cannot take the role; logged as a warning.
+    Refuse,
+}
+
+/// The role transition table of [ManifestContext::set_role].
+fn next_state(current: RegionRoleState, role: RegionRole) -> RoleTransition {
+    match role {
+        RegionRole::Follower => match current {
+            RegionRoleState::Follower => RoleTransition::Keep,
+            // `leave_ending_staging` picks the next state from the commit result, the Leader
+            // lease and a downgrade begun meanwhile.
+            RegionRoleState::Leader(RegionLeaderState::EndingStaging) => RoleTransition::Refuse,
+            RegionRoleState::Leader(
+                RegionLeaderState::Writable
+                | RegionLeaderState::Staging
+                | RegionLeaderState::EnteringStaging
+                | RegionLeaderState::Altering
+                | RegionLeaderState::Dropping
+                | RegionLeaderState::Truncating
+                | RegionLeaderState::Editing
+                | RegionLeaderState::Downgrading,
+            ) => RoleTransition::To(RegionRoleState::Follower),
+        },
+        RegionRole::Leader => match current {
+            RegionRoleState::Follower
+            | RegionRoleState::Leader(
+                RegionLeaderState::Staging | RegionLeaderState::Downgrading,
+            ) => RoleTransition::To(RegionRoleState::Leader(RegionLeaderState::Writable)),
+            RegionRoleState::Leader(
+                RegionLeaderState::Writable
+                | RegionLeaderState::EnteringStaging
+                | RegionLeaderState::EndingStaging
+                | RegionLeaderState::Altering
+                | RegionLeaderState::Dropping
+                | RegionLeaderState::Truncating
+                | RegionLeaderState::Editing,
+            ) => RoleTransition::Keep,
+        },
+        RegionRole::DowngradingLeader => match current {
+            RegionRoleState::Leader(RegionLeaderState::Writable | RegionLeaderState::Staging) => {
+                RoleTransition::To(RegionRoleState::Leader(RegionLeaderState::Downgrading))
+            }
+            RegionRoleState::Leader(RegionLeaderState::Downgrading) => RoleTransition::Keep,
+            RegionRoleState::Follower
+            | RegionRoleState::Leader(
+                RegionLeaderState::EnteringStaging
+                | RegionLeaderState::EndingStaging
+                | RegionLeaderState::Altering
+                | RegionLeaderState::Dropping
+                | RegionLeaderState::Truncating
+                | RegionLeaderState::Editing,
+            ) => RoleTransition::Refuse,
+        },
+        // Staging is entered only through its own workflow.
+        RegionRole::StagingLeader => RoleTransition::Keep,
+    }
+}
+
 /// Metadata and runtime status of a region.
 ///
 /// Writing and reading a region follow a single-writer-multi-reader rule:
@@ -226,10 +311,82 @@ pub struct MitoRegion {
     /// There are no WAL entries in range [flushed_entry_id, topic_latest_entry_id] for current region,
     /// which means these WAL entries maybe able to be pruned up to `topic_latest_entry_id`.
     pub(crate) topic_latest_entry_id: AtomicU64,
+    /// Latest sampled storage usage for heartbeat reports.
+    storage_stats: Mutex<StorageStatsSnapshot>,
     /// Region stats.
     pub(crate) region_stats: RegionStats,
     /// manifest stats
     stats: ManifestStats,
+}
+
+/// Storage statistics from one region version. A concurrent flush cannot move
+/// rows between the two halves of this sample.
+#[derive(Debug, Default, Clone, Copy)]
+struct RegionStorageStats {
+    num_rows: u64,
+    memtable_size: u64,
+    wal_size: u64,
+    sst_size: u64,
+    sst_num: u64,
+    index_size: u64,
+    time_range: Option<FileTimeRange>,
+}
+
+impl RegionStorageStats {
+    fn from_memtables(memtables: &MemtableVersion) -> Self {
+        Self {
+            num_rows: memtables.num_rows(),
+            memtable_size: (memtables.mutable_usage() + memtables.immutables_usage()) as u64,
+            wal_size: (memtables.decoded_bytes() as f32 * ESTIMATED_WAL_FACTOR) as u64,
+            time_range: memtables.time_range(),
+            ..Default::default()
+        }
+    }
+
+    fn with_sst_stats(mut self, sst_stats: SstStatistics) -> Self {
+        self.num_rows += sst_stats.num_rows;
+        self.sst_size = sst_stats.sst_size;
+        self.sst_num = sst_stats.num_files;
+        self.index_size = sst_stats.index_size;
+        self.time_range = match (self.time_range, sst_stats.time_range) {
+            (Some((mem_min, mem_max)), Some((sst_min, sst_max))) => {
+                Some((mem_min.min(sst_min), mem_max.max(sst_max)))
+            }
+            (range, None) | (None, range) => range,
+        };
+        self
+    }
+}
+
+/// Latest heartbeat sample and the SST totals reusable by the next refresh.
+#[derive(Debug, Default)]
+struct StorageStatsSnapshot {
+    /// Identifies the sampled files without retaining an obsolete file set.
+    sst_version: Weak<SstVersion>,
+    /// Statistics of the SST version above, excluding memtables.
+    sst_stats: SstStatistics,
+    /// Combined storage statistics reported by heartbeats.
+    storage_stats: RegionStorageStats,
+    /// A catchup can publish a newer memtable sample while a periodic scan is running.
+    generation: u64,
+}
+
+impl StorageStatsSnapshot {
+    fn new(version: &VersionRef, sst_stats: SstStatistics) -> Self {
+        Self {
+            sst_version: Arc::downgrade(&version.ssts),
+            sst_stats,
+            storage_stats: RegionStorageStats::from_memtables(&version.memtables)
+                .with_sst_stats(sst_stats),
+            generation: 0,
+        }
+    }
+
+    fn cached_sst_stats(&self, version: &Arc<SstVersion>) -> Option<SstStatistics> {
+        self.sst_version
+            .ptr_eq(&Arc::downgrade(version))
+            .then_some(self.sst_stats)
+    }
 }
 
 /// Runtime statistics of a region.
@@ -237,7 +394,7 @@ pub struct MitoRegion {
 pub(crate) struct RegionStats {
     /// The total bytes written to the region.
     pub(crate) written_bytes: Arc<AtomicU64>,
-    /// Parquet bytes committed by flushes since this region instance was opened.
+    /// Parquet bytes committed by flushes and direct ingestion since this region instance was opened.
     pub(crate) ingested_parquet_bytes: AtomicU64,
     /// The total query CPU time of the region in nanoseconds.
     pub(crate) query_cpu_time: Arc<AtomicU64>,
@@ -292,6 +449,16 @@ impl StagingPartitionInfo {
     }
 }
 
+/// Outcome of [MitoRegion::reenter_staging].
+pub(crate) enum StagingReentry {
+    /// The region stays staging with the same directive and a raised fence.
+    Refreshed,
+    /// The region stages another directive.
+    Conflicts(Option<StagingPartitionInfo>),
+    /// The region is not staging.
+    NotStaging,
+}
+
 impl MitoRegion {
     /// Publishes the current size when this instance enters the live map.
     pub(crate) fn activate_region_manifest_size_metric(&self) {
@@ -322,9 +489,11 @@ impl MitoRegion {
         let _ = REGION_QUERY_SCANNED_BYTES.remove_label_values(labels);
     }
 
-    /// Stops background managers for this region and fences off further promotions.
+    /// Stops background managers for this region, fences off further promotions and cancels an
+    /// in-flight metadata-path catchup replay (see [Self::replays_source_before_writable]).
     pub(crate) async fn stop(&self) {
         self.manifest_ctx.promotion_fence.lock().unwrap().stopped = true;
+        self.manifest_ctx.stopped.cancel();
         self.manifest_ctx
             .manifest_manager
             .write()
@@ -364,37 +533,54 @@ impl MitoRegion {
         memtables_to_remove: &[MemtableId],
     ) {
         let ssts = self.version().ssts.clone();
-        let conflicts = |file: &FileMeta| {
+        // A slot is keyed by bare `FileId`, but a handle names one physical object, so a
+        // different creator under the same `FileId` is not a newer view of the current handle.
+        let disagrees_with_visible = |file: &FileMeta| {
             ssts.levels()
                 .iter()
                 .filter_map(|level| level.files.get(&file.file_id))
                 .any(|visible| {
-                    visible.file_id() == file.file_id()
-                        && visible.dedup_marker_trusted() != file.dedup_marker_trusted
+                    visible.file_id() != file.file_id()
+                        || visible.dedup_marker_trusted() != file.dedup_marker_trusted
                 })
         };
-        // An edit can publish while an earlier writer is still firing its manifest hook.
-        // When their proof differs, install the current metadata under the manifest lock.
-        let manifest_guard = if edit.files_to_add.iter().any(&conflicts) {
-            Some(self.manifest_ctx.manifest_manager.read().await)
-        } else {
-            None
-        };
+        // An edit can publish while an earlier writer, or a notification of another object, is
+        // still firing its manifest hook. Install what the manifest commits for the file ID
+        // instead, under the manifest lock.
+        let edits_series =
+            !edit.series_indexes_to_add.is_empty() || !edit.series_indexes_to_remove.is_empty();
+        let manifest_guard =
+            if edits_series || edit.files_to_add.iter().any(&disagrees_with_visible) {
+                Some(self.manifest_ctx.manifest_manager.read().await)
+            } else {
+                None
+            };
         if let Some(manager) = &manifest_guard {
             let manifest = manager.manifest();
             edit.files_to_add.retain_mut(|file| {
-                if !conflicts(file) {
+                if !disagrees_with_visible(file) {
                     return true;
                 }
                 let Some(current) = manifest.files.get(&file.file_id) else {
                     return false;
                 };
-                if current.file_id() != file.file_id() || current.level != file.level {
+                if current.level != file.level {
                     return false;
                 }
                 *file = current.as_ref().clone();
                 true
             });
+            // A delayed notification must not reinstall an index already retired
+            // by a newer manifest edit.
+            edit.series_indexes_to_add.retain(|index| {
+                manifest
+                    .series_indexes
+                    .get(&index.file_id)
+                    .map(AsRef::as_ref)
+                    == Some(index)
+            });
+            edit.series_indexes_to_remove
+                .retain(|id| !manifest.series_indexes.contains_key(&id.file_id()));
         }
         self.version_control
             .apply_edit(Some(edit), memtables_to_remove, self.file_purger.clone());
@@ -436,6 +622,16 @@ impl MitoRegion {
     /// Returns the path type of the region.
     pub(crate) fn path_type(&self) -> PathType {
         self.access_layer.path_type()
+    }
+
+    /// Returns whether a handover or takeover of the region replays the entries its source left
+    /// unflushed before it makes the region writable, instead of recording them as a pending tail:
+    /// the region is the metadata region of a metric engine table ([PathType::Metadata]), whose
+    /// rows the metric engine loads once the catchup ends. A range of the source's WAL that cannot
+    /// be read therefore blocks the catchup, which is retried, and `DiscardPendingTails` does not
+    /// apply to it, as no tail is recorded.
+    pub(crate) fn replays_source_before_writable(&self) -> bool {
+        self.path_type() == PathType::Metadata
     }
 
     /// Returns whether the region is writable.
@@ -483,6 +679,16 @@ impl MitoRegion {
     /// commit a flush yet.
     pub(crate) fn defers_background_flush(&self) -> bool {
         self.is_staging() || self.manifest_ctx.awaits_leader_lease()
+    }
+
+    /// Returns whether a downgrade's flush has to write the region's memtable. It may skip the
+    /// rows logged in this node's WAL only where the next leader's handover or takeover recovers
+    /// them from this node's WAL, as the catchup of a conditionally published region that names
+    /// its source does; a caller that wants the region flushed regardless, such as the metric
+    /// engine for its metadata region, asks for a full flush instead.
+    pub(crate) fn downgrade_needs_flush(&self) -> bool {
+        !self.manifest_ctx.is_conditional_publication()
+            || self.version().memtables.has_skip_wal_writes()
     }
 
     /// Returns whether the region is in a staging session: staging, ending staging, or in a
@@ -611,12 +817,42 @@ impl MitoRegion {
         )
     }
 
-    /// Sets the entering staging state.
+    /// Sets the entering staging state. A Leader lease from a heartbeat sent before this point
+    /// may have been granted before the route marked the region staging, so it no longer ends
+    /// staging, see [ManifestContext::promote_unless_downgrade_started_after].
     pub(crate) fn set_entering_staging(&self) -> Result<()> {
         self.compare_exchange_state(
             RegionLeaderState::Writable,
             RegionRoleState::Leader(RegionLeaderState::EnteringStaging),
-        )
+        )?;
+        // A Leader lease keeps EnteringStaging, so raising the fence after the switch still
+        // precedes the Staging state.
+        self.manifest_ctx
+            .promotion_fence
+            .lock()
+            .unwrap()
+            .staging_started_at = Instant::now();
+        Ok(())
+    }
+
+    /// Raises the fence of [Self::set_entering_staging] again for an EnterStaging repeated on a
+    /// staging region with the same directive: a Leader lease granted before the repeated request
+    /// marked the route staging must not end the session.
+    pub(crate) fn reenter_staging(
+        &self,
+        partition_directive: &StagingPartitionDirective,
+    ) -> StagingReentry {
+        // A Leader lease ends staging and clears the staging info under this lock.
+        let mut fence = self.manifest_ctx.promotion_fence.lock().unwrap();
+        if !self.is_staging() {
+            return StagingReentry::NotStaging;
+        }
+        let info = self.manifest_ctx.staging_partition_info();
+        if info.as_ref().map(|info| &info.partition_directive) != Some(partition_directive) {
+            return StagingReentry::Conflicts(info);
+        }
+        fence.staging_started_at = Instant::now();
+        StagingReentry::Refreshed
     }
 
     /// Exits the staging state back to writable.
@@ -655,6 +891,8 @@ impl MitoRegion {
 
     /// Sets the region role state gracefully. This acquires the manifest write lock, and releases
     /// it while a change to follower or downgrading leader waits for the pending checkpoint.
+    /// Returns false, having changed nothing, for a change to follower or downgrading leader that
+    /// `abandoned` reports under the lock, because nobody waits for its reply any more.
     ///
     /// Ending staging awaits `drain_stalled_writes` (see [Self::end_staging]); other changes
     /// drop it.
@@ -662,20 +900,22 @@ impl MitoRegion {
         &self,
         state: SettableRegionRoleState,
         drain_stalled_writes: impl Future<Output = ()>,
-    ) -> Result<()> {
+        abandoned: impl FnOnce() -> bool,
+    ) -> Result<bool> {
         let mut manager: RwLockWriteGuard<'_, RegionManifestManager> =
             self.manifest_ctx.manifest_manager.write().await;
+        let downgrade = state.is_downgrade();
         // Another writer advanced the manifest of a region waiting for a reload, so a migration
         // from its last entry id could skip the rows still in its memtable.
-        if matches!(
-            state,
-            SettableRegionRoleState::Follower | SettableRegionRoleState::DowngradingLeader
-        ) && self.manifest_ctx.is_reload_pending()
-        {
+        if downgrade && self.manifest_ctx.is_reload_pending() {
             return RegionBusySnafu {
                 region_id: self.region_id,
             }
             .fail();
+        }
+        // A rollback may have made the region writable again since its caller gave up.
+        if downgrade && abandoned() {
+            return Ok(false);
         }
         let current_state = self.state();
         let mut wait_for_checkpoint = false;
@@ -835,7 +1075,7 @@ impl MitoRegion {
             pending.fire().await;
         }
 
-        Ok(())
+        Ok(true)
     }
 
     /// Persists the metadata backfilled when the region was opened if the manifest lacks it.
@@ -944,6 +1184,19 @@ impl MitoRegion {
         }
     }
 
+    /// Publishes the partition info of a staging entry and switches the region from
+    /// EnteringStaging to Staging. The info goes first, so a staging region always has it.
+    /// A role change may have left EnteringStaging after it cleared the info; the info is then
+    /// cleared again, so it does not outlive the staging entry.
+    pub(crate) fn finish_entering_staging(&self, info: StagingPartitionInfo) -> Result<()> {
+        self.manifest_ctx.set_staging_partition_info(info);
+        self.compare_exchange_state(
+            RegionLeaderState::EnteringStaging,
+            RegionRoleState::Leader(RegionLeaderState::Staging),
+        )
+        .inspect_err(|_| self.manifest_ctx.clear_staging_partition_info())
+    }
+
     /// Returns the current manifest byte count without computing other region statistics.
     pub(crate) fn manifest_size(&self) -> u64 {
         self.stats.total_manifest_size()
@@ -952,27 +1205,78 @@ impl MitoRegion {
     /// Returns the region statistic.
     pub(crate) fn region_statistic(&self) -> RegionStatistic {
         let version = self.version();
-        let memtables = &version.memtables;
-        let memtable_usage = (memtables.mutable_usage() + memtables.immutables_usage()) as u64;
+        let stats = RegionStorageStats::from_memtables(&version.memtables)
+            .with_sst_stats(version.ssts.statistics(self.region_id));
+        self.statistic_with_storage_stats(&version, stats)
+    }
 
-        let sst_usage = version.ssts.owned_sst_usage(self.region_id);
-        let index_usage = version.ssts.owned_index_usage(self.region_id);
+    /// Refreshes heartbeat storage usage without holding the region or its memtables
+    /// through the SST scan. A region closed while waiting is skipped.
+    pub(crate) fn refresh_storage_stats(region: &Weak<Self>) {
+        Self::refresh_storage_stats_with(region, |region_id, ssts| ssts.statistics(region_id))
+    }
+
+    fn refresh_storage_stats_with(
+        region: &Weak<Self>,
+        scan: impl FnOnce(RegionId, &SstVersion) -> SstStatistics,
+    ) {
+        let (region_id, ssts, memtable_stats, cached, generation) = {
+            let Some(current) = region.upgrade() else {
+                return;
+            };
+            let (version, cached, generation) = {
+                let mut snapshot = current.storage_stats.lock().unwrap();
+                let version = current.version();
+                snapshot.generation += 1;
+                let cached = snapshot.cached_sst_stats(&version.ssts);
+                (version, cached, snapshot.generation)
+            };
+            (
+                current.region_id,
+                Arc::clone(&version.ssts),
+                RegionStorageStats::from_memtables(&version.memtables),
+                cached,
+                generation,
+            )
+        };
+        let sst_stats = cached.unwrap_or_else(|| scan(region_id, &ssts));
+        if let Some(current) = region.upgrade() {
+            let mut snapshot = current.storage_stats.lock().unwrap();
+            if snapshot.generation == generation {
+                snapshot.sst_version = Arc::downgrade(&ssts);
+                snapshot.sst_stats = sst_stats;
+                snapshot.storage_stats = memtable_stats.with_sst_stats(sst_stats);
+            }
+        }
+    }
+
+    /// Publishes replayed memtable statistics if the region already has current SST
+    /// totals. A cache miss is left to the background scanner.
+    pub(crate) fn refresh_memtable_stats_after_replay(&self) {
+        let version = self.version();
+        let memtable_stats = RegionStorageStats::from_memtables(&version.memtables);
+        let mut snapshot = self.storage_stats.lock().unwrap();
+        if let Some(sst_stats) = snapshot.cached_sst_stats(&version.ssts) {
+            snapshot.generation += 1;
+            snapshot.storage_stats = memtable_stats.with_sst_stats(sst_stats);
+        }
+    }
+
+    /// Combines the last published storage sample with current WAL and manifest progress.
+    pub(crate) fn heartbeat_statistic(&self) -> RegionStatistic {
+        let stats = self.storage_stats.lock().unwrap().storage_stats;
+        self.statistic_with_storage_stats(&self.version(), stats)
+    }
+
+    fn statistic_with_storage_stats(
+        &self,
+        version: &VersionRef,
+        stats: RegionStorageStats,
+    ) -> RegionStatistic {
         let flushed_entry_id = version.flushed_entry_id;
-
-        let wal_usage = self.estimated_wal_usage(memtables.decoded_bytes() as u64);
         let manifest_usage = self.manifest_size();
-        let num_rows = version.ssts.owned_num_rows(self.region_id) + version.memtables.num_rows();
-        let num_files = version.ssts.owned_num_files(self.region_id);
         let manifest_version = self.stats.manifest_version();
         let file_removed_cnt = self.stats.file_removed_cnt();
-
-        let time_range = match (version.ssts.time_range(), version.memtables.time_range()) {
-            (Some((sst_min, sst_max)), Some((mem_min, mem_max))) => {
-                Some((sst_min.min(mem_min), sst_max.max(mem_max)))
-            }
-            (range, None) | (None, range) => range,
-        };
-
         let topic_latest_entry_id = self.topic_latest_entry_id.load(Ordering::Relaxed);
         let written_bytes = self.region_stats.written_bytes.load(Ordering::Relaxed);
         let query_cpu_time = self.region_stats.query_cpu_time.load(Ordering::Relaxed);
@@ -982,13 +1286,13 @@ impl MitoRegion {
             .load(Ordering::Relaxed);
 
         RegionStatistic {
-            num_rows,
-            memtable_size: memtable_usage,
-            wal_size: wal_usage,
+            num_rows: stats.num_rows,
+            memtable_size: stats.memtable_size,
+            wal_size: stats.wal_size,
             manifest_size: manifest_usage,
-            sst_size: sst_usage,
-            sst_num: num_files,
-            index_size: index_usage,
+            sst_size: stats.sst_size,
+            sst_num: stats.sst_num,
+            index_size: stats.index_size,
             manifest: RegionManifestInfo::Mito {
                 manifest_version,
                 flushed_entry_id,
@@ -1003,16 +1307,10 @@ impl MitoRegion {
                 .load(Ordering::Relaxed),
             query_cpu_time,
             query_scanned_bytes,
-            min_timestamp: time_range.map(|(min, _)| min),
-            max_timestamp: time_range.map(|(_, max)| max),
+            min_timestamp: stats.time_range.map(|(min, _)| min),
+            max_timestamp: stats.time_range.map(|(_, max)| max),
             has_pending_tails: version.has_pending_tails(),
         }
-    }
-
-    /// Estimated WAL size in bytes.
-    /// Use the decoded size of the memtable rows to estimate the size of wal.
-    fn estimated_wal_usage(&self, memtable_decoded_bytes: u64) -> u64 {
-        ((memtable_decoded_bytes as f32) * ESTIMATED_WAL_FACTOR) as u64
     }
 
     /// Sets the state of the region to given state if the current state equals to
@@ -1048,12 +1346,12 @@ impl MitoRegion {
         let role = self.region_role();
         let region_options = serde_json::to_string(&version.options)
             .unwrap_or_else(|err| serde_json::json!({ "error": err.to_string() }).to_string());
-        let sst_format = match version.options.sst_format.unwrap_or_default() {
-            crate::sst::FormatType::Narthex => "narthex",
-            crate::sst::FormatType::PrimaryKey => "primary_key",
-            crate::sst::FormatType::Flat => "flat",
-        }
-        .to_string();
+        let sst_format = version
+            .options
+            .sst_format
+            .unwrap_or_default()
+            .as_str()
+            .to_string();
 
         RegionInfoEntry {
             region_id,
@@ -1410,6 +1708,22 @@ impl MitoRegion {
         }
     }
 
+    /// Checks the partition version used by the writer against this region's active routing rule.
+    pub(crate) fn check_partition_expr_version(&self, request_version: Option<u64>) -> Result<()> {
+        if let Some(request_version) = request_version {
+            let expected_version = self.expected_partition_expr_version();
+            ensure!(
+                request_version == expected_version,
+                PartitionExprVersionMismatchSnafu {
+                    region_id: self.region_id,
+                    request_version,
+                    expected_version,
+                }
+            );
+        }
+        Ok(())
+    }
+
     pub fn expected_partition_expr_version(&self) -> u64 {
         if self.is_staging() {
             self.manifest_ctx
@@ -1571,6 +1885,8 @@ pub(crate) struct ManifestContext {
     staging_partition_info: Mutex<Option<StagingPartitionInfo>>,
     /// Optional region hook for observing manifest mutations.
     hook: Option<RegionHookRef>,
+    /// Cancelled once the region is stopped, see [MitoRegion::stop].
+    pub(crate) stopped: CancellationToken,
     /// Notifications that the region became writable sent to its worker.
     #[cfg(test)]
     pub(crate) writable_notifications: std::sync::atomic::AtomicUsize,
@@ -1589,6 +1905,7 @@ impl ManifestContext {
             state: AtomicCell::new(state),
             promotion_fence: Mutex::new(PromotionFence {
                 downgrade_started_at: Instant::now(),
+                staging_started_at: Instant::now(),
                 reload_pending: false,
                 catching_up: false,
                 stopped: false,
@@ -1600,6 +1917,7 @@ impl ManifestContext {
             node_lease,
             staging_partition_info: Mutex::new(None),
             hook,
+            stopped: CancellationToken::new(),
             #[cfg(test)]
             writable_notifications: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -1846,6 +2164,67 @@ impl ManifestContext {
         .await
     }
 
+    /// Retires unused indexes in the same manifest version as the sample range truncate.
+    pub(crate) async fn update_manifest_for_partial_truncate(
+        &self,
+        truncate: RegionTruncate,
+        ranges: &[FileTimeRange],
+    ) -> Result<Vec<RegionFileId>> {
+        let manager = self.manifest_manager.write().await;
+        let manifest = manager.manifest();
+        let region_id = truncate.region_id;
+        let state = self.state.load();
+        ensure!(
+            matches!(
+                state,
+                RegionRoleState::Leader(
+                    RegionLeaderState::Truncating | RegionLeaderState::Downgrading
+                )
+            ),
+            UpdateManifestSnafu { region_id, state }
+        );
+        let TruncateKind::Partial { files_to_remove } = &truncate.kind else {
+            return UnexpectedSnafu {
+                reason: "expected a partial truncate",
+            }
+            .fail();
+        };
+        let removed: HashSet<_> = files_to_remove.iter().map(|file| file.file_id).collect();
+        let surviving_ranges: Vec<_> = manifest
+            .files
+            .values()
+            .filter(|sample| !removed.contains(&sample.file_id))
+            .map(|sample| sample.time_range)
+            .collect();
+        let indexes: Vec<_> = manifest
+            .series_indexes
+            .values()
+            .filter(|index| {
+                ranges
+                    .iter()
+                    .any(|range| overlaps(&index.time_range, range))
+                    && !surviving_ranges
+                        .iter()
+                        .any(|range| overlaps(&index.time_range, range))
+            })
+            .map(|index| index.file_id())
+            .collect();
+        if removed.is_empty() && indexes.is_empty() {
+            return Ok(indexes);
+        }
+        let timestamp_ms = truncate.timestamp_ms;
+        let mut actions = RegionMetaActionList::with_action(RegionMetaAction::Truncate(truncate));
+        if !indexes.is_empty() {
+            actions.actions.push(RegionMetaAction::Edit(RegionEdit {
+                series_indexes_to_remove: indexes.clone(),
+                timestamp_ms,
+                ..Default::default()
+            }));
+        }
+        self.update_and_fire(manager, actions, false).await?;
+        Ok(indexes)
+    }
+
     /// Updates the manifest for compaction.
     ///
     /// Compaction may finish while a direct external region edit is in the transient
@@ -1866,31 +2245,80 @@ impl ManifestContext {
         &self,
         action_list: RegionMetaActionList,
     ) -> Result<ManifestVersion> {
-        self.update_manifest_with_state_check(action_list, false, |current_state, region_id| {
-            ensure!(
-                matches!(
-                    current_state,
-                    RegionRoleState::Leader(RegionLeaderState::Writable)
-                        | RegionRoleState::Leader(RegionLeaderState::Editing)
-                        | RegionRoleState::Leader(RegionLeaderState::Downgrading)
-                ),
-                UpdateManifestSnafu {
-                    region_id,
-                    state: current_state,
-                }
-            );
-
-            Ok(())
-        })
-        .await
+        self.update_manifest_with_state_check(action_list, false, Self::check_compaction_state)
+            .await
     }
 
-    /// Publish against the same truncate boundary and the watermarks used to select inputs.
+    /// Checks the proposal against the current manifest under the same write lock as
+    /// the ordinary edit checks and commit. Disjoint edits need not share a version.
+    ///
+    /// `check` may replace the edit's file metadata with the current manifest
+    /// entries, so a publication can record the inputs it removes without trusting
+    /// pick-time metadata (for example, index metadata updated since the pick).
+    pub(crate) async fn update_manifest_for_remote_compaction(
+        &self,
+        mut edit: RegionEdit,
+        check: impl FnOnce(&RegionManifest, &mut RegionEdit) -> Result<()>,
+    ) -> Result<(RegionEdit, ManifestVersion)> {
+        let mut manager = self.manifest_manager.write().await;
+        let manifest = self.remote_compaction_manifest(&manager)?;
+        check(&manifest, &mut edit)?;
+        let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
+        Self::validate_edit_actions(&manifest, &action_list)?;
+        let pending = match self.update_locked(&mut manager, action_list, false).await {
+            Ok(pending) => pending,
+            Err(err) => {
+                // Legacy storage allocates a version before saving the delta. If it
+                // landed but its reply was lost, the next writer could checkpoint a
+                // view missing this edit. A conditional conflict already fenced us.
+                if !manager.is_stopped() && err.may_have_persisted_manifest_update() {
+                    self.fence_for_reload(&mut manager, manifest.metadata.region_id)
+                        .await;
+                }
+                return Err(err);
+            }
+        };
+        let version = self.unlock_and_fire(manager, pending).await;
+        Ok((edit, version))
+    }
+
+    /// Returns the manifest for a guarded remote publication. Also used to preflight
+    /// the SST hook: do not report files if publication is already known to be invalid.
+    pub(crate) fn remote_compaction_manifest(
+        &self,
+        manager: &RegionManifestManager,
+    ) -> Result<Arc<RegionManifest>> {
+        let manifest = manager.manifest();
+        let region_id = manifest.metadata.region_id;
+        let state = self.state.load();
+        ensure!(
+            state.can_publish_remote_compaction(),
+            UpdateManifestSnafu { region_id, state }
+        );
+        ensure!(
+            !manager.is_stopped() && !self.is_stopped(),
+            RegionStoppedSnafu { region_id }
+        );
+        self.ensure_leader_lease_or_downgrading(region_id)?;
+        self.ensure_commit_deadline(manager)?;
+        Ok(manifest)
+    }
+
+    fn check_compaction_state(state: RegionRoleState, region_id: RegionId) -> Result<()> {
+        ensure!(
+            state.can_publish_compaction(),
+            UpdateManifestSnafu { region_id, state }
+        );
+        Ok(())
+    }
+
+    /// Validates the pinned inputs and publishes a maintenance edit under one lock.
     pub(crate) async fn publish_series_indexes(
         &self,
-        edit: &crate::manifest::action::RegionEdit,
+        edit: &RegionEdit,
         truncated: Option<crate::wal::EntryId>,
-        expected: &HashMap<i64, u64>,
+        metadata: &RegionMetadataRef,
+        inputs: &[FileHandle],
     ) -> Result<()> {
         let mut manager = self.manifest_manager.write().await;
         let manifest = manager.manifest();
@@ -1899,38 +2327,17 @@ impl ManifestContext {
             !manager.is_stopped()
                 && self.state.load() == RegionRoleState::Leader(RegionLeaderState::Writable)
                 && manifest.truncated_entry_id == truncated
-                && manifest.pending_tails.is_empty(),
+                && manifest.pending_tails.is_empty()
+                && manifest.metadata == *metadata,
             RegionBusySnafu { region_id }
         );
-        // A competing merge may replace inputs without advancing the watermark.
-        for id in &edit.series_indexes_to_remove {
+        for input in inputs {
             ensure!(
                 manifest
                     .series_indexes
-                    .get(&id.file_id())
-                    .is_some_and(|file| file.file_id() == *id),
-                RegionBusySnafu { region_id }
-            );
-        }
-        let mut current = HashMap::<i64, u64>::new();
-        for w in manifest
-            .series_indexes
-            .values()
-            .filter_map(|f| f.series_window())
-        {
-            let seq = current.entry(w.start).or_default();
-            *seq = (*seq).max(w.max_sequence);
-        }
-        for window in edit
-            .series_indexes_to_add
-            .iter()
-            .filter_map(FileMeta::series_window)
-        {
-            ensure!(
-                manifest
-                    .series_window_seconds
-                    .is_none_or(|width| width == window.end - window.start)
-                    && current.get(&window.start) == expected.get(&window.start),
+                    .get(&input.file_id().file_id())
+                    .map(AsRef::as_ref)
+                    == Some(input.meta_ref()),
                 RegionBusySnafu { region_id }
             );
         }
@@ -1994,6 +2401,7 @@ impl ManifestContext {
         let mut committed = source.file_meta.clone();
         committed.available_indexes = updated.available_indexes;
         committed.indexes = updated.indexes;
+        committed.json_path_index_skips = updated.json_path_index_skips;
         committed.index_file_size = updated.index_file_size;
         committed.index_version = updated.index_version;
 
@@ -2094,14 +2502,25 @@ impl ManifestContext {
     /// leaves the region and its manifest manager as they are: the next catchup reopens the
     /// region from the newer manifest. A stopped region commits nothing.
     ///
+    /// Fails if `abandoned` reports that nobody waits for the catchup any more; the caller must
+    /// then not make the region writable. The check runs once, under the manifest lock: right
+    /// before the commit or, without conditional publication, before this returns. In the latter
+    /// case the caller's steps up to the promotion (for a catchup again, registering the
+    /// replacement) follow the check.
+    ///
     /// Returns the receipt of the manifest hook, which the caller fires once it holds no manifest
     /// lock, or None if it committed nothing.
-    pub(crate) async fn commit_catchup(&self) -> Result<Option<PendingManifestHook>> {
+    pub(crate) async fn commit_catchup(
+        &self,
+        abandoned: impl FnOnce() -> bool,
+    ) -> Result<Option<PendingManifestHook>> {
         let mut manager = self.manifest_manager.write().await;
         if !manager.is_conditional_publication() {
+            let region_id = manager.manifest().metadata.region_id;
+            ensure!(!abandoned(), CatchupAbandonedSnafu { region_id });
             return Ok(None);
         }
-        self.commit_catchup_locked(&mut manager, RegionEdit::default())
+        self.commit_catchup_locked(&mut manager, RegionEdit::default(), abandoned)
             .await
             .map(Some)
     }
@@ -2113,6 +2532,7 @@ impl ManifestContext {
         &self,
         manager: &mut RegionManifestManager,
         edit: RegionEdit,
+        abandoned: impl FnOnce() -> bool,
     ) -> Result<PendingManifestHook> {
         let region_id = manager.manifest().metadata.region_id;
         let state = self.state.load();
@@ -2127,6 +2547,8 @@ impl ManifestContext {
         ensure!(!self.is_reload_pending(), RegionBusySnafu { region_id });
         // A stop marks the region before it waits for this lock to stop the manager.
         ensure!(!self.is_stopped(), RegionStoppedSnafu { region_id });
+        // The migration may have rolled back since the caller of the catchup gave up.
+        ensure!(!abandoned(), CatchupAbandonedSnafu { region_id });
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit));
         let action_list_for_hook = self.hook.as_ref().map(|_| action_list.clone());
         let version = manager
@@ -2355,41 +2777,24 @@ impl ManifestContext {
         is_staging: bool,
         check_state: impl FnOnce(RegionRoleState, RegionId) -> Result<()>,
     ) -> Result<ManifestVersion> {
-        // Acquires the write lock of the manifest manager.
         let manager = self.manifest_manager.write().await;
-        // Gets current manifest.
         let manifest = manager.manifest();
         // Checks state inside the lock. This is to ensure that we won't update the manifest
         // after `set_readonly_gracefully()` is called.
-        let current_state = self.state.load();
-        check_state(current_state, manifest.metadata.region_id)?;
+        check_state(self.state.load(), manifest.metadata.region_id)?;
+        Self::validate_edit_actions(&manifest, &action_list)?;
+        self.update_and_fire(manager, action_list, is_staging).await
+    }
 
+    fn validate_edit_actions(
+        manifest: &RegionManifest,
+        action_list: &RegionMetaActionList,
+    ) -> Result<()> {
         for action in &action_list.actions {
             // Checks whether the edit is still applicable.
             let RegionMetaAction::Edit(edit) = &action else {
                 continue;
             };
-
-            edit.validate_shared_reclassification(manifest.metadata.region_id)?;
-            // Imports may add shared references, but ordinary edits must not retire
-            // or overwrite them. Table publication performs its own locked input check.
-            ensure!(
-                edit.files_to_remove.iter().all(|file| {
-                    file.level != file::LEVEL_SHARED
-                        && manifest
-                            .files
-                            .get(&file.file_id)
-                            .is_none_or(|current| current.level != file::LEVEL_SHARED)
-                }) && edit.files_to_add.iter().all(|file| {
-                    manifest.files.get(&file.file_id).is_none_or(|current| {
-                        current.level != file::LEVEL_SHARED || current.as_ref() == file
-                    })
-                }),
-                InvalidRequestSnafu {
-                    region_id: manifest.metadata.region_id,
-                    reason: "Ordinary manifest edits cannot modify shared SSTs",
-                }
-            );
 
             // Checks whether the region is truncated.
             let Some(truncated_entry_id) = manifest.truncated_entry_id else {
@@ -2435,7 +2840,7 @@ impl ManifestContext {
             }
         }
 
-        self.update_and_fire(manager, action_list, is_staging).await
+        Ok(())
     }
 
     /// Raises the downgrade start time to now, then marks the region downgrading.
@@ -2445,12 +2850,12 @@ impl ManifestContext {
         self.set_role(RegionRole::DowngradingLeader, region_id);
     }
 
-    /// Promotes the region to a writable leader unless a downgrade started after `issued_at`, a
-    /// catchup runs on it, it waits for a reload or it was stopped. `promoted` is false if the
-    /// promotion is ignored for one of these reasons; otherwise the role changes as
-    /// [`Self::set_role`] allows.
+    /// Promotes the region to a writable leader unless a downgrade or a staging entry started
+    /// after `issued_at`, a catchup runs on it, it waits for a reload or it was stopped.
+    /// `promoted` is false if the promotion is ignored for one of these reasons; otherwise the
+    /// role changes as [`Self::set_role`] allows.
     /// `ended_wait` tells whether this lease ended the region's wait for its Leader lease. A lease
-    /// ignored for a downgrade or a catchup ends no wait.
+    /// ignored for a downgrade, a staging entry or a catchup ends no wait.
     pub(crate) fn promote_unless_downgrade_started_after(
         &self,
         issued_at: Instant,
@@ -2469,7 +2874,10 @@ impl ManifestContext {
             };
         }
         let fence = self.promotion_fence.lock().unwrap();
-        if issued_at < fence.downgrade_started_at || fence.catching_up {
+        if issued_at < fence.downgrade_started_at
+            || issued_at < fence.staging_started_at
+            || fence.catching_up
+        {
             return LeaderLeasePromotion {
                 promoted: false,
                 ended_wait: None,
@@ -2600,6 +3008,7 @@ impl ManifestContext {
     #[cfg(test)]
     pub(crate) fn mark_stopped_for_test(&self) {
         self.promotion_fence.lock().unwrap().stopped = true;
+        self.stopped.cancel();
     }
 
     /// Promotes the region unless it waits for a reload or was stopped. The caller holds the fence
@@ -2699,42 +3108,8 @@ impl ManifestContext {
             && self.state.load() != RegionRoleState::Leader(RegionLeaderState::Downgrading)
     }
 
-    /// Sets the [`RegionRole`].
-    ///
-    /// ```text
-    ///                  +---------------------+
-    ///                  |   Staging Leader    |
-    ///                  +----------+----------+
-    ///                             |
-    ///                             v
-    ///     +----------+     +------+-------+     +-------------+
-    ///     | Follower | <-> |    Leader    | <-> | Downgrading |
-    ///     +-----+----+     +------+-------+     +------+------+
-    ///           ^                 ^                    |
-    ///           +-----------------+--------------------+
-    ///
-    /// ```
-    ///
-    /// # State Transitions
-    ///
-    /// From `Follower`:
-    /// - `Follower -> Leader`
-    ///
-    /// From `Leader`:
-    /// - `Leader -> Follower`
-    /// - `Leader -> Downgrading Leader`
-    ///
-    /// From `Staging Leader`:
-    /// - `Staging Leader -> Leader`
-    /// - `Staging Leader -> Follower`
-    /// - `Staging Leader -> Downgrading Leader`
-    ///
-    /// From `Downgrading Leader`:
-    /// - `Downgrading Leader -> Leader`
-    /// - `Downgrading Leader -> Follower`
-    ///
-    /// A region that is ending staging keeps its state: the end of staging reads the Leader
-    /// deadline and the downgrade start when it leaves that state.
+    /// Sets the [`RegionRole`] following [next_state]. Leaving staging or becoming a follower
+    /// clears the staging partition info.
     ///
     /// Returns the state this call replaced, None if it left the state unchanged. It comes from
     /// the atomic operation that replaced it.
@@ -2743,147 +3118,40 @@ impl ManifestContext {
         next_role: RegionRole,
         region_id: RegionId,
     ) -> Option<RegionRoleState> {
-        match next_role {
-            RegionRole::Follower => {
-                if self
-                    .exit_staging(region_id, RegionRoleState::Follower)
-                    .is_ok()
+        let updated = self
+            .state
+            .fetch_update(|current| match next_state(current, next_role) {
+                RoleTransition::To(next) => Some(next),
+                RoleTransition::Keep | RoleTransition::Refuse => None,
+            });
+        match updated {
+            Ok(previous) => {
+                // A follower is in no staging session, including a staged edit or a staging
+                // entry that has already recorded its partition info.
+                if previous == RegionRoleState::Leader(RegionLeaderState::Staging)
+                    || next_role == RegionRole::Follower
                 {
-                    info!(
-                        "Convert region {} to follower, previous role state: {:?}",
-                        region_id,
-                        RegionRoleState::Leader(RegionLeaderState::Staging)
-                    );
-                    return Some(RegionRoleState::Leader(RegionLeaderState::Staging));
+                    self.clear_staging_partition_info();
                 }
-                match self.state.fetch_update(|state| {
-                    if !matches!(
-                        state,
-                        RegionRoleState::Follower
-                            | RegionRoleState::Leader(RegionLeaderState::EndingStaging)
-                    ) {
-                        Some(RegionRoleState::Follower)
-                    } else {
-                        None
-                    }
-                }) {
-                    Ok(state) => {
-                        info!(
-                            "Convert region {} to follower, previous role state: {:?}",
-                            region_id, state
-                        );
-                        Some(state)
-                    }
-                    Err(state) => {
-                        if state != RegionRoleState::Follower {
-                            warn!(
-                                "Failed to convert region {} to follower, current role state: {:?}",
-                                region_id, state
-                            )
-                        }
-                        None
-                    }
-                }
-            }
-            RegionRole::Leader => {
-                if self
-                    .exit_staging(
-                        region_id,
-                        RegionRoleState::Leader(RegionLeaderState::Writable),
-                    )
-                    .is_ok()
-                {
-                    info!(
-                        "Convert region {} to leader, previous role state: {:?}",
-                        region_id,
-                        RegionRoleState::Leader(RegionLeaderState::Staging)
-                    );
-                    return Some(RegionRoleState::Leader(RegionLeaderState::Staging));
-                }
-                match self.state.fetch_update(|state| {
-                    if matches!(
-                        state,
-                        RegionRoleState::Follower
-                            | RegionRoleState::Leader(RegionLeaderState::Downgrading)
-                    ) {
-                        Some(RegionRoleState::Leader(RegionLeaderState::Writable))
-                    } else {
-                        None
-                    }
-                }) {
-                    Ok(state) => {
-                        info!(
-                            "Convert region {} to leader, previous role state: {:?}",
-                            region_id, state
-                        );
-                        Some(state)
-                    }
-                    Err(state) => {
-                        // These states already have the leader role; keep their ongoing operation.
-                        if !matches!(
-                            state,
-                            RegionRoleState::Leader(
-                                RegionLeaderState::Writable
-                                    | RegionLeaderState::Altering
-                                    | RegionLeaderState::Dropping
-                                    | RegionLeaderState::Truncating
-                                    | RegionLeaderState::Editing
-                                    | RegionLeaderState::EnteringStaging
-                                    | RegionLeaderState::EndingStaging
-                            )
-                        ) {
-                            warn!(
-                                "Failed to convert region {} to leader, current role state: {:?}",
-                                region_id, state
-                            )
-                        }
-                        None
-                    }
-                }
-            }
-            RegionRole::StagingLeader => {
                 info!(
-                    "Ignore direct conversion of region {} to staging leader; staging requires the dedicated workflow",
-                    region_id
+                    "Convert region {} to {}, previous role state: {:?}",
+                    region_id, next_role, previous
                 );
-                None
+                Some(previous)
             }
-            RegionRole::DowngradingLeader => {
-                if self
-                    .exit_staging(
-                        region_id,
-                        RegionRoleState::Leader(RegionLeaderState::Downgrading),
-                    )
-                    .is_ok()
-                {
-                    info!(
-                        "Convert region {} to downgrading region, previous role state: {:?}",
-                        region_id,
-                        RegionRoleState::Leader(RegionLeaderState::Staging)
-                    );
-                    return Some(RegionRoleState::Leader(RegionLeaderState::Staging));
+            Err(current) => {
+                match next_state(current, next_role) {
+                    RoleTransition::Refuse => warn!(
+                        "Failed to convert region {} to {}, current role state: {:?}",
+                        region_id, next_role, current
+                    ),
+                    RoleTransition::Keep if next_role == RegionRole::StagingLeader => info!(
+                        "Ignore direct conversion of region {} to staging leader; staging requires the dedicated workflow",
+                        region_id
+                    ),
+                    _ => {}
                 }
-                match self.state.compare_exchange(
-                    RegionRoleState::Leader(RegionLeaderState::Writable),
-                    RegionRoleState::Leader(RegionLeaderState::Downgrading),
-                ) {
-                    Ok(state) => {
-                        info!(
-                            "Convert region {} to downgrading region, previous role state: {:?}",
-                            region_id, state
-                        );
-                        Some(state)
-                    }
-                    Err(state) => {
-                        if state != RegionRoleState::Leader(RegionLeaderState::Downgrading) {
-                            warn!(
-                                "Failed to convert region {} to downgrading leader, current role state: {:?}",
-                                region_id, state
-                            )
-                        }
-                        None
-                    }
-                }
+                None
             }
         }
     }
@@ -2918,6 +3186,10 @@ struct PromotionFence {
     /// its last downgrade began. A reloaded one is created while this one is still registered, so
     /// it raises the time when it replaces this one.
     downgrade_started_at: Instant,
+    /// When the region last began entering staging. A promotion issued before it does not apply:
+    /// metasrv marks the route staging before it asks the region to enter staging, so a Leader
+    /// lease from an earlier heartbeat may predate the staging route and would end staging.
+    staging_started_at: Instant,
     /// Whether another writer advanced the manifest, so this instance stays a Follower until a
     /// reload replaces it.
     reload_pending: bool,
@@ -3106,6 +3378,16 @@ impl RegionMap {
     pub(crate) fn list_regions(&self) -> Vec<MitoRegionRef> {
         let regions = self.regions.read().unwrap();
         regions.values().cloned().collect()
+    }
+
+    /// Returns identities for work that must not pin queued regions.
+    pub(crate) fn region_weak_refs(&self) -> Vec<Weak<MitoRegion>> {
+        self.regions
+            .read()
+            .unwrap()
+            .values()
+            .map(Arc::downgrade)
+            .collect()
     }
 
     /// Clear the map.
@@ -3341,7 +3623,7 @@ mod tests {
     use crate::region::{
         IndexBuildSource, IndexPublication, IndexPublicationStale, ManifestContext, ManifestStats,
         MitoRegion, PromotionFence, RegionLeaderState, RegionRoleState, RegionStats,
-        StagingPartitionInfo, TailPublication, TailsEditor,
+        RoleTransition, StagingPartitionInfo, TailPublication, TailsEditor, next_state,
     };
     use crate::sst::FormatType;
     use crate::sst::index::intermediate::IntermediateManager;
@@ -3436,6 +3718,39 @@ mod tests {
         build_test_region_with_checkpoint_distance(env, 10).await
     }
 
+    #[tokio::test]
+    async fn test_storage_scan_releases_region_and_memtables() {
+        let env = SchedulerEnv::new().await;
+        let region = Arc::new(build_test_region(&env).await);
+        let weak_region = Arc::downgrade(&region);
+        let weak_memtables = Arc::downgrade(&region.version().memtables);
+        MitoRegion::refresh_storage_stats_with(&weak_region, |id, ssts| {
+            drop(region);
+            assert!(weak_region.upgrade().is_none());
+            assert!(weak_memtables.upgrade().is_none());
+            ssts.statistics(id)
+        });
+    }
+
+    #[tokio::test]
+    async fn test_replayed_storage_stats_survive_older_scan() {
+        let env = SchedulerEnv::new().await;
+        let region = Arc::new(build_test_region(&env).await);
+        let weak = Arc::downgrade(&region);
+        MitoRegion::refresh_storage_stats_with(&weak, |id, ssts| {
+            // A second refresh completes while the first one is scanning.
+            MitoRegion::refresh_storage_stats(&weak);
+            region.refresh_memtable_stats_after_replay();
+            let mut stale = ssts.statistics(id);
+            stale.num_rows += 1;
+            stale
+        });
+        assert_eq!(
+            region.heartbeat_statistic().num_rows,
+            region.region_statistic().num_rows
+        );
+    }
+
     async fn build_test_region_with_checkpoint_distance(
         env: &SchedulerEnv,
         checkpoint_distance: u64,
@@ -3483,6 +3798,7 @@ mod tests {
             last_schedule_compaction_millis: Default::default(),
             time_provider: Arc::new(StdTimeProvider),
             topic_latest_entry_id: Default::default(),
+            storage_stats: Default::default(),
             region_stats: RegionStats::new(),
             stats: ManifestStats::default(),
         }
@@ -3593,26 +3909,26 @@ mod tests {
         use futures::StreamExt;
 
         use super::ManifestSstProjection;
-        use crate::sst::file::{FileFormat, FileMeta, NarthexPartMeta, NarthexSamplesMeta};
+        use crate::sst::file::{FileFormat, FileMeta, NarthexSamplePartMeta, NarthexSamplesMeta};
 
         let env = SchedulerEnv::new().await;
         let region = build_test_region(&env).await;
         let id = FileId::random();
-        let path = format!(
-            "{}manifest.json",
-            crate::sst::location::narthex_file_dir(
-                &region.access_layer.build_region_dir(region.region_id),
-                id
-            )
+        let dir = crate::sst::location::narthex_samples_dir(
+            &region.access_layer.build_region_dir(region.region_id),
+            id,
         );
+        let path = crate::sst::location::narthex_part_path(&dir, 0, "samples");
         let mut edit = empty_edit();
         edit.files_to_add.push(FileMeta {
             file_id: id,
             region_id: region.region_id,
             file_size: 2,
             format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
-                manifest_size: 1,
-                parts: smallvec::smallvec![NarthexPartMeta { file_size: 1 }],
+                parts: smallvec::smallvec![NarthexSamplePartMeta {
+                    file_size: 2,
+                    tail_size: 1
+                }],
             })),
             ..Default::default()
         });
@@ -3917,7 +4233,7 @@ mod tests {
         region.set_editing(RegionLeaderState::Writable).unwrap();
 
         let file_id = FileId::random();
-        let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
+        let edit = RegionEdit {
             files_to_add: vec![crate::sst::file::FileMeta {
                 region_id: region.region_id,
                 file_id,
@@ -3931,11 +4247,13 @@ mod tests {
             flushed_sequence: None,
             committed_sequence: None,
             ..Default::default()
-        }));
+        };
 
         region
             .manifest_ctx
-            .update_manifest_for_compaction(action_list)
+            .update_manifest_for_compaction(RegionMetaActionList::with_action(
+                RegionMetaAction::Edit(edit),
+            ))
             .await
             .unwrap();
 
@@ -4350,6 +4668,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_follower_clears_staging_partition_info() {
+        let env = SchedulerEnv::new().await;
+        let version_control = VersionControlBuilder::new().build();
+        let ctx = env
+            .mock_manifest_context(version_control.current().version.metadata.clone())
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        for state in [
+            RegionLeaderState::Editing,
+            RegionLeaderState::EnteringStaging,
+        ] {
+            ctx.state.store(RegionRoleState::Leader(state));
+            ctx.set_staging_partition_info(StagingPartitionInfo::from_partition_directive(
+                StagingPartitionDirective::RejectAllWrites,
+            ));
+            ctx.set_role(RegionRole::Follower, region_id);
+            assert_eq!(ctx.state.load(), RegionRoleState::Follower, "{state:?}");
+            assert!(ctx.staging_partition_info().is_none(), "{state:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn test_ending_staging_holds_role_changes() {
         let env = SchedulerEnv::new().await;
         let version_control = VersionControlBuilder::new().build();
@@ -4410,6 +4750,67 @@ mod tests {
         ctx.node_lease.enable();
         assert_eq!(end(&committed, &|| {}), RegionRoleState::Follower);
         assert_eq!(end(&unknown, &|| {}), RegionRoleState::Follower);
+    }
+
+    #[test]
+    fn test_role_transition_table() {
+        use RoleTransition::{Keep, Refuse, To};
+
+        let leader = RegionRoleState::Leader;
+        let follower = To(RegionRoleState::Follower);
+        let writable = To(leader(RegionLeaderState::Writable));
+        let downgrading = To(leader(RegionLeaderState::Downgrading));
+        let roles = [
+            RegionRole::Follower,
+            RegionRole::Leader,
+            RegionRole::StagingLeader,
+            RegionRole::DowngradingLeader,
+        ];
+        // Expected transitions per state, in the order of `roles`.
+        let table = [
+            (RegionRoleState::Follower, [Keep, writable, Keep, Refuse]),
+            (
+                leader(RegionLeaderState::Writable),
+                [follower, Keep, Keep, downgrading],
+            ),
+            (
+                leader(RegionLeaderState::Staging),
+                [follower, writable, Keep, downgrading],
+            ),
+            (
+                leader(RegionLeaderState::EnteringStaging),
+                [follower, Keep, Keep, Refuse],
+            ),
+            (
+                leader(RegionLeaderState::EndingStaging),
+                [Refuse, Keep, Keep, Refuse],
+            ),
+            (
+                leader(RegionLeaderState::Altering),
+                [follower, Keep, Keep, Refuse],
+            ),
+            (
+                leader(RegionLeaderState::Dropping),
+                [follower, Keep, Keep, Refuse],
+            ),
+            (
+                leader(RegionLeaderState::Truncating),
+                [follower, Keep, Keep, Refuse],
+            ),
+            (
+                leader(RegionLeaderState::Editing),
+                [follower, Keep, Keep, Refuse],
+            ),
+            (
+                leader(RegionLeaderState::Downgrading),
+                [follower, writable, Keep, Keep],
+            ),
+        ];
+        for (current, expected) in table {
+            for (role, expected) in roles.into_iter().zip(expected) {
+                assert_eq!(next_state(current, role), expected, "{current:?} -> {role}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -4656,6 +5057,7 @@ mod tests {
             last_schedule_compaction_millis: Default::default(),
             time_provider: Arc::new(StdTimeProvider),
             topic_latest_entry_id: Default::default(),
+            storage_stats: Default::default(),
             region_stats: RegionStats::new(),
             stats: ManifestStats::default(),
         };

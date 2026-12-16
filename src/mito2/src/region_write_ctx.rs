@@ -620,6 +620,7 @@ mod tests {
     use super::*;
     use crate::error::UnexpectedSnafu;
     use crate::memtable::bulk::part::BulkPart;
+    use crate::memtable::time_series::TimeSeriesMemtableBuilder;
     use crate::test_util::version_util::VersionControlBuilder;
 
     #[test]
@@ -889,7 +890,11 @@ mod tests {
             for skip_wal in [false, true] {
                 for bulk in [false, true] {
                     for fail_before_install in [false, true] {
-                        let builder = VersionControlBuilder::new();
+                        let mut builder = VersionControlBuilder::new();
+                        // Only a memtable that holds rows reports skip-WAL writes, so use one that
+                        // keeps them.
+                        builder
+                            .set_memtable_builder(Arc::new(TimeSeriesMemtableBuilder::default()));
                         let region_id = builder.region_id();
                         let version_control = Arc::new(builder.build());
                         let mut ctx = RegionWriteCtx::new(

@@ -192,6 +192,7 @@ pub(crate) async fn compaction_region_with_ssts(
         },
         file_purger: None,
         ttl: Some(ttl.into()),
+        remote_publication: None,
         max_parallelism: 1,
         plugins: Plugins::new(),
     }
