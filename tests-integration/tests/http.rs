@@ -10723,6 +10723,13 @@ async fn test_prometheus_name_regex_permission_filtering() {
     }
     let (status, body) = get(
         &client,
+        "/v1/prometheus/api/v1/label/__database__/values?db=denied_schema&experimental_narthex=true",
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(r#"{"status":"success","data":["public"]}"#, body, "{body}");
+    let (status, body) = get(
+        &client,
         r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=1&end=10&experimental_narthex=true"#,
     )
     .await;

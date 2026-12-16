@@ -164,7 +164,7 @@ impl Instance {
         time: MetadataQueryTime,
         ctx: &QueryContextRef,
     ) -> server_error::Result<MetadataQueryResult> {
-        let selectors = check_metadata_permissions(self, selectors, ctx).await?;
+        let selectors = check_metadata_permissions(self, &purpose, selectors, ctx).await?;
         if let MetadataPurpose::LabelValues(label_name) = &purpose
             && (label_name == METRIC_NAME_LABEL
                 || label_name == FIELD_NAME_LABEL
