@@ -241,101 +241,47 @@ mod tests {
     #[test]
     fn time_bound_rounds_to_the_column_unit_and_direction() {
         let positive = UNIX_EPOCH + Duration::from_nanos(1_500_000);
-        assert_eq!(
-            time_bound(positive, TimeUnit::Millisecond, true)
-                .unwrap()
-                .value(),
-            2
-        );
-        assert_eq!(
-            time_bound(positive, TimeUnit::Millisecond, false)
-                .unwrap()
-                .value(),
-            1
-        );
-        assert_eq!(
-            time_bound(positive, TimeUnit::Second, true)
-                .unwrap()
-                .value(),
-            1
-        );
-        assert_eq!(
-            time_bound(positive, TimeUnit::Second, false)
-                .unwrap()
-                .value(),
-            0
-        );
-        assert_eq!(
-            time_bound(positive, TimeUnit::Microsecond, true)
-                .unwrap()
-                .value(),
-            1500
-        );
-        assert_eq!(
-            time_bound(positive, TimeUnit::Nanosecond, true)
-                .unwrap()
-                .value(),
-            1_500_000
-        );
-
         let negative = UNIX_EPOCH - Duration::from_nanos(100_000);
-        assert_eq!(
-            time_bound(negative, TimeUnit::Millisecond, true)
-                .unwrap()
-                .value(),
-            0
-        );
-        assert_eq!(
-            time_bound(negative, TimeUnit::Millisecond, false)
-                .unwrap()
-                .value(),
-            -1
-        );
-        assert_eq!(
-            time_bound(negative, TimeUnit::Nanosecond, true)
-                .unwrap()
-                .value(),
-            -100_000
-        );
-        assert_eq!(
-            time_bound(negative, TimeUnit::Nanosecond, false)
-                .unwrap()
-                .value(),
-            -100_000
-        );
-
         let before = UNIX_EPOCH - Duration::from_millis(1);
-        assert_eq!(
-            time_bound(before, TimeUnit::Second, true).unwrap().value(),
-            0
-        );
-        assert_eq!(
-            time_bound(before, TimeUnit::Second, false).unwrap().value(),
-            -1
-        );
-        assert_eq!(
-            time_bound(before, TimeUnit::Millisecond, false)
-                .unwrap()
-                .value(),
-            -1
-        );
+        for (time, unit, round_up, expected) in [
+            (positive, TimeUnit::Millisecond, true, 2),
+            (positive, TimeUnit::Millisecond, false, 1),
+            (positive, TimeUnit::Second, true, 1),
+            (positive, TimeUnit::Second, false, 0),
+            (positive, TimeUnit::Microsecond, true, 1500),
+            (positive, TimeUnit::Nanosecond, true, 1_500_000),
+            (negative, TimeUnit::Millisecond, true, 0),
+            (negative, TimeUnit::Millisecond, false, -1),
+            (negative, TimeUnit::Nanosecond, true, -100_000),
+            (negative, TimeUnit::Nanosecond, false, -100_000),
+            (before, TimeUnit::Second, true, 0),
+            (before, TimeUnit::Second, false, -1),
+            (before, TimeUnit::Millisecond, false, -1),
+        ] {
+            assert_eq!(
+                time_bound(time, unit, round_up).unwrap().value(),
+                expected,
+                "{time:?} {unit:?} {round_up}"
+            );
+        }
     }
 
     #[test]
     fn time_bound_rejects_instants_outside_the_column_unit() {
         let late = UNIX_EPOCH + Duration::from_secs(10_000_000_000);
-        assert_eq!(
-            time_bound(late, TimeUnit::Second, false).unwrap().value(),
-            10_000_000_000
-        );
-        assert!(time_bound(late, TimeUnit::Nanosecond, false).is_err());
-
         let early = UNIX_EPOCH - Duration::from_secs(10_000_000_000);
-        assert_eq!(
-            time_bound(early, TimeUnit::Second, true).unwrap().value(),
-            -10_000_000_000
-        );
-        assert!(time_bound(early, TimeUnit::Nanosecond, true).is_err());
+        for (time, round_up, expected) in [
+            (late, false, 10_000_000_000),
+            (early, true, -10_000_000_000),
+        ] {
+            assert_eq!(
+                time_bound(time, TimeUnit::Second, round_up)
+                    .unwrap()
+                    .value(),
+                expected
+            );
+            assert!(time_bound(time, TimeUnit::Nanosecond, round_up).is_err());
+        }
     }
 
     fn metric_table(tag_names: &[&str], unit: TimeUnit) -> TableRef {
@@ -462,50 +408,27 @@ mod tests {
         let table = metric_table(&["host"], TimeUnit::Millisecond);
         let instant = UNIX_EPOCH + Duration::from_nanos(1_001_500_000);
 
-        let start_plan = rewrite_series_labels_query(
-            table.clone(),
-            scan_plan(&table),
-            vec![],
-            vec!["host".to_string()],
-            Some(instant),
-            None,
-        )
-        .unwrap();
-        let predicate = filter_below_distinct(&start_plan).expect("start bound adds a filter");
-        assert_eq!(
-            bound_literals(predicate, TimeUnit::Millisecond),
-            vec![(Operator::GtEq, 1002)]
-        );
-
-        let end_plan = rewrite_series_labels_query(
-            table.clone(),
-            scan_plan(&table),
-            vec![],
-            vec!["host".to_string()],
-            None,
-            Some(instant),
-        )
-        .unwrap();
-        let predicate = filter_below_distinct(&end_plan).expect("end bound adds a filter");
-        assert_eq!(
-            bound_literals(predicate, TimeUnit::Millisecond),
-            vec![(Operator::LtEq, 1001)]
-        );
-
-        let both_plan = rewrite_series_labels_query(
-            table,
-            scan_plan(&metric_table(&["host"], TimeUnit::Millisecond)),
-            vec![],
-            vec!["host".to_string()],
-            Some(instant),
-            Some(instant),
-        )
-        .unwrap();
-        let predicate = filter_below_distinct(&both_plan).expect("both bounds add a filter");
-        assert_eq!(
-            bound_literals(predicate, TimeUnit::Millisecond),
-            vec![(Operator::GtEq, 1002), (Operator::LtEq, 1001)]
-        );
+        for (start, end, expected) in [
+            (Some(instant), None, vec![(Operator::GtEq, 1002)]),
+            (None, Some(instant), vec![(Operator::LtEq, 1001)]),
+            (
+                Some(instant),
+                Some(instant),
+                vec![(Operator::GtEq, 1002), (Operator::LtEq, 1001)],
+            ),
+        ] {
+            let plan = rewrite_series_labels_query(
+                table.clone(),
+                scan_plan(&table),
+                vec![],
+                vec!["host".to_string()],
+                start,
+                end,
+            )
+            .unwrap();
+            let predicate = filter_below_distinct(&plan).expect("time bound adds a filter");
+            assert_eq!(bound_literals(predicate, TimeUnit::Millisecond), expected);
+        }
     }
 
     #[test]
@@ -513,35 +436,22 @@ mod tests {
         let table = metric_table(&["host"], TimeUnit::Second);
         let instant = UNIX_EPOCH - Duration::from_millis(1_500);
 
-        let start_plan = rewrite_series_labels_query(
-            table.clone(),
-            scan_plan(&table),
-            vec![],
-            vec!["host".to_string()],
-            Some(instant),
-            None,
-        )
-        .unwrap();
-        let predicate = filter_below_distinct(&start_plan).expect("start bound adds a filter");
-        assert_eq!(
-            bound_literals(predicate, TimeUnit::Second),
-            vec![(Operator::GtEq, -1)]
-        );
-
-        let end_plan = rewrite_series_labels_query(
-            table,
-            scan_plan(&metric_table(&["host"], TimeUnit::Second)),
-            vec![],
-            vec!["host".to_string()],
-            None,
-            Some(instant),
-        )
-        .unwrap();
-        let predicate = filter_below_distinct(&end_plan).expect("end bound adds a filter");
-        assert_eq!(
-            bound_literals(predicate, TimeUnit::Second),
-            vec![(Operator::LtEq, -2)]
-        );
+        for (start, end, expected) in [
+            (Some(instant), None, vec![(Operator::GtEq, -1)]),
+            (None, Some(instant), vec![(Operator::LtEq, -2)]),
+        ] {
+            let plan = rewrite_series_labels_query(
+                table.clone(),
+                scan_plan(&table),
+                vec![],
+                vec!["host".to_string()],
+                start,
+                end,
+            )
+            .unwrap();
+            let predicate = filter_below_distinct(&plan).expect("time bound adds a filter");
+            assert_eq!(bound_literals(predicate, TimeUnit::Second), expected);
+        }
     }
 
     #[test]

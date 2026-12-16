@@ -3791,20 +3791,7 @@ mod tests {
                 ("/v1/prometheus/api/v1/query_exemplars", true, false),
                 ("/v1/prometheus/api/v1/query", false, true),
             ] {
-                let handler = Arc::new(TestPrometheusHandler {
-                    fused_series_planner: false,
-                    catalog_manager: MemoryCatalogManager::new(),
-                    deny_operation: false,
-                    denied_table: None,
-                    metric_names: Vec::new(),
-                    label_metric_names: Vec::new(),
-                    label_lookups: Mutex::new(Vec::new()),
-                    label_value_metrics: Mutex::new(Vec::new()),
-                    queries: Mutex::new(Vec::new()),
-                    permission_batches: Mutex::new(Vec::new()),
-                    ordered_outputs: Mutex::new(Vec::new()),
-                    nocache: Mutex::new(Vec::new()),
-                });
+                let handler = test_prometheus_handler(MemoryCatalogManager::new(), false, None);
                 let app = axum::Router::new()
                     .route(
                         "/v1/prometheus/api/v1/query",
@@ -3923,20 +3910,7 @@ mod tests {
                 schema: "analytics".to_string(),
             })
             .unwrap();
-        let handler = Arc::new(TestPrometheusHandler {
-            fused_series_planner: false,
-            catalog_manager,
-            deny_operation: false,
-            denied_table: None,
-            metric_names: Vec::new(),
-            label_metric_names: Vec::new(),
-            label_lookups: Mutex::new(Vec::new()),
-            label_value_metrics: Mutex::new(Vec::new()),
-            queries: Mutex::new(Vec::new()),
-            permission_batches: Mutex::new(Vec::new()),
-            ordered_outputs: Mutex::new(Vec::new()),
-            nocache: Mutex::new(Vec::new()),
-        });
+        let handler = test_prometheus_handler(catalog_manager, false, None);
         let server = crate::http::HttpServerBuilder::new(crate::http::HttpOptions::default())
             .with_prometheus_handler(handler.clone())
             .with_user_provider(Arc::new(AnalyticsOnlyProvider))
@@ -4038,20 +4012,7 @@ mod tests {
     #[tokio::test]
     async fn test_exemplar_timeout_cancels_scan() {
         for explicit in [false, true] {
-            let handler = Arc::new(TestPrometheusHandler {
-                fused_series_planner: false,
-                catalog_manager: MemoryCatalogManager::new(),
-                deny_operation: false,
-                denied_table: None,
-                metric_names: Vec::new(),
-                label_metric_names: Vec::new(),
-                label_lookups: Mutex::new(Vec::new()),
-                label_value_metrics: Mutex::new(Vec::new()),
-                queries: Mutex::new(Vec::new()),
-                permission_batches: Mutex::new(Vec::new()),
-                ordered_outputs: Mutex::new(Vec::new()),
-                nocache: Mutex::new(Vec::new()),
-            });
+            let handler = test_prometheus_handler(MemoryCatalogManager::new(), false, None);
             let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
             if !explicit {
                 ctx.set_query_timeout(std::time::Duration::from_millis(1));
@@ -4077,20 +4038,7 @@ mod tests {
 
     #[tokio::test]
     async fn range_query_honors_nocache_from_the_url_and_from_the_post_form() {
-        let handler = Arc::new(TestPrometheusHandler {
-            fused_series_planner: false,
-            catalog_manager: MemoryCatalogManager::new(),
-            deny_operation: false,
-            denied_table: None,
-            metric_names: Vec::new(),
-            label_metric_names: Vec::new(),
-            label_lookups: Mutex::new(Vec::new()),
-            label_value_metrics: Mutex::new(Vec::new()),
-            queries: Mutex::new(Vec::new()),
-            permission_batches: Mutex::new(Vec::new()),
-            ordered_outputs: Mutex::new(Vec::new()),
-            nocache: Mutex::new(Vec::new()),
-        });
+        let handler = test_prometheus_handler(MemoryCatalogManager::new(), false, None);
         let state: PrometheusHandlerRef = handler.clone();
 
         // A client that fills the whole request as a form puts the flag in the body,
@@ -4382,20 +4330,7 @@ mod tests {
 
     #[tokio::test]
     async fn range_query_does_not_require_execution_output_ordering() {
-        let handler = Arc::new(TestPrometheusHandler {
-            fused_series_planner: false,
-            catalog_manager: MemoryCatalogManager::new(),
-            deny_operation: false,
-            denied_table: None,
-            metric_names: Vec::new(),
-            label_metric_names: Vec::new(),
-            label_lookups: Mutex::new(Vec::new()),
-            label_value_metrics: Mutex::new(Vec::new()),
-            queries: Mutex::new(Vec::new()),
-            permission_batches: Mutex::new(Vec::new()),
-            ordered_outputs: Mutex::new(Vec::new()),
-            nocache: Mutex::new(Vec::new()),
-        });
+        let handler = test_prometheus_handler(MemoryCatalogManager::new(), false, None);
         let state: PrometheusHandlerRef = handler.clone();
         instant_query(
             None,
@@ -4443,20 +4378,7 @@ mod tests {
 
     #[tokio::test]
     async fn range_query_rejects_range_vector_with_equal_endpoints() {
-        let handler = Arc::new(TestPrometheusHandler {
-            fused_series_planner: false,
-            catalog_manager: MemoryCatalogManager::new(),
-            deny_operation: false,
-            denied_table: None,
-            metric_names: Vec::new(),
-            label_metric_names: Vec::new(),
-            label_lookups: Mutex::new(Vec::new()),
-            label_value_metrics: Mutex::new(Vec::new()),
-            queries: Mutex::new(Vec::new()),
-            permission_batches: Mutex::new(Vec::new()),
-            ordered_outputs: Mutex::new(Vec::new()),
-            nocache: Mutex::new(Vec::new()),
-        });
+        let handler = test_prometheus_handler(MemoryCatalogManager::new(), false, None);
         let response = range_query(
             None,
             State(handler.clone() as PrometheusHandlerRef),
@@ -4486,20 +4408,7 @@ mod tests {
     }
 
     fn string_query_handler(deny_operation: bool) -> Arc<TestPrometheusHandler> {
-        Arc::new(TestPrometheusHandler {
-            fused_series_planner: false,
-            catalog_manager: MemoryCatalogManager::new(),
-            deny_operation,
-            denied_table: None,
-            metric_names: Vec::new(),
-            label_metric_names: Vec::new(),
-            label_lookups: Mutex::new(Vec::new()),
-            label_value_metrics: Mutex::new(Vec::new()),
-            queries: Mutex::new(Vec::new()),
-            permission_batches: Mutex::new(Vec::new()),
-            ordered_outputs: Mutex::new(Vec::new()),
-            nocache: Mutex::new(Vec::new()),
-        })
+        test_prometheus_handler(MemoryCatalogManager::new(), deny_operation, None)
     }
 
     async fn run_instant_string_query(
@@ -4630,20 +4539,7 @@ mod tests {
 
     #[tokio::test]
     async fn range_query_rejects_reversed_range() {
-        let handler = Arc::new(TestPrometheusHandler {
-            fused_series_planner: false,
-            catalog_manager: MemoryCatalogManager::new(),
-            deny_operation: false,
-            denied_table: None,
-            metric_names: Vec::new(),
-            label_metric_names: Vec::new(),
-            label_lookups: Mutex::new(Vec::new()),
-            label_value_metrics: Mutex::new(Vec::new()),
-            queries: Mutex::new(Vec::new()),
-            permission_batches: Mutex::new(Vec::new()),
-            ordered_outputs: Mutex::new(Vec::new()),
-            nocache: Mutex::new(Vec::new()),
-        });
+        let handler = test_prometheus_handler(MemoryCatalogManager::new(), false, None);
         let response = range_query(
             None,
             State(handler.clone() as PrometheusHandlerRef),
@@ -4938,20 +4834,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_promql_timer_records_parse_errors() {
-        let handler: PrometheusHandlerRef = Arc::new(TestPrometheusHandler {
-            fused_series_planner: false,
-            catalog_manager: MemoryCatalogManager::new(),
-            deny_operation: false,
-            denied_table: None,
-            metric_names: Vec::new(),
-            label_metric_names: Vec::new(),
-            label_lookups: Mutex::new(Vec::new()),
-            label_value_metrics: Mutex::new(Vec::new()),
-            queries: Mutex::new(Vec::new()),
-            permission_batches: Mutex::new(Vec::new()),
-            ordered_outputs: Mutex::new(Vec::new()),
-            nocache: Mutex::new(Vec::new()),
-        });
+        let handler: PrometheusHandlerRef =
+            test_prometheus_handler(MemoryCatalogManager::new(), false, None);
         let query_ctx = QueryContext::with("promql_timer_test", "parse_error");
         let db = query_ctx.get_db_string();
 
@@ -4994,20 +4878,7 @@ mod tests {
     }
 
     fn metadata_test_handler(manager: CatalogManagerRef) -> PrometheusHandlerRef {
-        Arc::new(TestPrometheusHandler {
-            fused_series_planner: false,
-            catalog_manager: manager,
-            deny_operation: false,
-            denied_table: Some("denied"),
-            metric_names: Vec::new(),
-            label_metric_names: Vec::new(),
-            label_lookups: Mutex::new(Vec::new()),
-            label_value_metrics: Mutex::new(Vec::new()),
-            queries: Mutex::new(Vec::new()),
-            permission_batches: Mutex::new(Vec::new()),
-            ordered_outputs: Mutex::new(Vec::new()),
-            nocache: Mutex::new(Vec::new()),
-        })
+        test_prometheus_handler(manager, false, Some("denied"))
     }
 
     #[tokio::test]
@@ -5322,6 +5193,7 @@ mod tests {
         denied_table: Option<&'static str>,
     ) -> Arc<TestPrometheusHandler> {
         Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
             catalog_manager,
             deny_operation,
             denied_table,
@@ -5330,6 +5202,7 @@ mod tests {
             label_lookups: Mutex::new(Vec::new()),
             label_value_metrics: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
         })
@@ -5469,38 +5342,26 @@ mod tests {
 
     #[tokio::test]
     async fn ordinary_label_values_discover_only_authorized_logical_metrics() {
-        let handler = selector_test_handler(false, None);
-        let response =
-            query_label_values_response(handler.clone(), "host", vec![r#"{job="demo"}"#]).await;
-        assert_eq!(
-            response.data,
-            PrometheusResponse::LabelValues(vec!["allowed".to_string()])
-        );
-        assert_eq!(
-            *handler.queries.lock().unwrap(),
-            vec!["allowed".to_string()]
-        );
-        assert_eq!(
-            *handler.label_lookups.lock().unwrap(),
-            vec![vec![Matcher::new(MatchOp::Equal, "job", "demo")]]
-        );
-        assert!(handler.ordered_outputs.lock().unwrap().is_empty());
-
-        handler.queries.lock().unwrap().clear();
-        handler.label_lookups.lock().unwrap().clear();
-        let response = query_label_values_response(handler.clone(), "host", vec![]).await;
-        assert_eq!(
-            response.data,
-            PrometheusResponse::LabelValues(vec!["allowed".to_string()])
-        );
-        assert_eq!(
-            *handler.queries.lock().unwrap(),
-            vec!["allowed".to_string()]
-        );
-        assert_eq!(
-            *handler.label_lookups.lock().unwrap(),
-            vec![Vec::<Matcher>::new()]
-        );
+        for (matches, lookups) in [
+            (
+                vec![r#"{job="demo"}"#],
+                vec![vec![Matcher::new(MatchOp::Equal, "job", "demo")]],
+            ),
+            (Vec::new(), vec![Vec::<Matcher>::new()]),
+        ] {
+            let handler = selector_test_handler(false, None);
+            let response = query_label_values_response(handler.clone(), "host", matches).await;
+            assert_eq!(
+                response.data,
+                PrometheusResponse::LabelValues(vec!["allowed".to_string()])
+            );
+            assert_eq!(
+                *handler.queries.lock().unwrap(),
+                vec!["allowed".to_string()]
+            );
+            assert_eq!(*handler.label_lookups.lock().unwrap(), lookups);
+            assert!(handler.ordered_outputs.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
@@ -6659,20 +6520,8 @@ mod tests {
                 .unwrap();
         }
         let manager: CatalogManagerRef = manager;
-        let handler: PrometheusHandlerRef = Arc::new(TestPrometheusHandler {
-            fused_series_planner: false,
-            catalog_manager: manager.clone(),
-            deny_operation: false,
-            denied_table: Some(METRICS_EXEMPLARS_TABLE),
-            metric_names: Vec::new(),
-            label_metric_names: Vec::new(),
-            label_lookups: Mutex::new(Vec::new()),
-            label_value_metrics: Mutex::new(Vec::new()),
-            queries: Mutex::new(Vec::new()),
-            permission_batches: Mutex::new(Vec::new()),
-            ordered_outputs: Mutex::new(Vec::new()),
-            nocache: Mutex::new(Vec::new()),
-        });
+        let handler: PrometheusHandlerRef =
+            test_prometheus_handler(manager.clone(), false, Some(METRICS_EXEMPLARS_TABLE));
         let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
         let response = labels_query(
             None,
@@ -7233,40 +7082,14 @@ mod tests {
 
         let response = metadata_query(
             None,
-            State(Arc::new(TestPrometheusHandler {
-                fused_series_planner: false,
-                catalog_manager: manager.clone(),
-                deny_operation: true,
-                denied_table: None,
-                metric_names: Vec::new(),
-                label_metric_names: Vec::new(),
-                label_lookups: Mutex::new(Vec::new()),
-                label_value_metrics: Mutex::new(Vec::new()),
-                queries: Mutex::new(Vec::new()),
-                permission_batches: Mutex::new(Vec::new()),
-                ordered_outputs: Mutex::new(Vec::new()),
-                nocache: Mutex::new(Vec::new()),
-            })),
+            State(test_prometheus_handler(manager.clone(), true, None)),
             Query(MetadataQuery::default()),
             Extension(query_ctx.clone()),
         )
         .await;
         assert_eq!(Some(StatusCode::PermissionDenied), response.status_code);
 
-        let handler: PrometheusHandlerRef = Arc::new(TestPrometheusHandler {
-            fused_series_planner: false,
-            catalog_manager: manager,
-            deny_operation: false,
-            denied_table: Some("denied"),
-            metric_names: Vec::new(),
-            label_metric_names: Vec::new(),
-            label_lookups: Mutex::new(Vec::new()),
-            label_value_metrics: Mutex::new(Vec::new()),
-            queries: Mutex::new(Vec::new()),
-            permission_batches: Mutex::new(Vec::new()),
-            ordered_outputs: Mutex::new(Vec::new()),
-            nocache: Mutex::new(Vec::new()),
-        });
+        let handler: PrometheusHandlerRef = test_prometheus_handler(manager, false, Some("denied"));
         let response = metadata_query(
             None,
             State(handler.clone()),
