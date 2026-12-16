@@ -152,6 +152,8 @@ pub struct MitoConfig {
     /// TTL for write cache.
     #[serde(with = "humantime_serde")]
     pub write_cache_ttl: Option<Duration>,
+    /// Preload newly ingested SSTs into the write cache when it is enabled.
+    pub preload_sst_on_ingest: bool,
     /// Preload index (puffin) files into cache on region open (default: true).
     pub preload_index_cache: bool,
     /// Percentage of write cache capacity allocated for index (puffin) files (default: 20).
@@ -258,6 +260,7 @@ impl Default for MitoConfig {
             write_cache_path: String::new(),
             write_cache_size: ReadableSize::gb(5),
             write_cache_ttl: None,
+            preload_sst_on_ingest: true,
             preload_index_cache: true,
             index_cache_percent: DEFAULT_INDEX_CACHE_PERCENT,
             enable_refill_cache_on_read: true,

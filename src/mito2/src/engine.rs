@@ -760,7 +760,8 @@ impl MitoEngine {
         );
 
         let (tx, rx) = oneshot::channel();
-        let mut request = RegionEditRequest::new(region_id, edit, true, tx);
+        let preload = should_preload_sst(kind, &self.inner.config);
+        let mut request = RegionEditRequest::new(region_id, edit, preload, tx);
         request.kind = kind;
         let request = WorkerRequest::EditRegion(request);
         self.inner
@@ -1106,6 +1107,13 @@ impl MitoEngine {
                     entry
                 })
             })
+    }
+}
+
+fn should_preload_sst(kind: RegionEditKind, config: &MitoConfig) -> bool {
+    match kind {
+        RegionEditKind::Ingest { .. } => config.preload_sst_on_ingest,
+        RegionEditKind::Import { .. } => true,
     }
 }
 
