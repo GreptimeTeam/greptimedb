@@ -36,86 +36,36 @@ const PROMQL_SCHEMA_MATCHERS: [&str; 2] = ["__database__", "__schema__"];
 
 pub type PrometheusHandlerRef = Arc<dyn PrometheusHandler + Send + Sync>;
 
-/// The table a label-values query targets.
-///
-/// [`Self::Exact`] names a table selected by an exact metric name that is not a
-/// Narthex logical metric table, and keeps its full schema. [`Self::Discovered`]
-/// names a logical metric table reached by a non-exact selector or an exact
-/// Narthex selector, whose projection and matchers are restricted to row key
-/// tags.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LabelValueMetric {
-    Exact(String),
-    Discovered(String),
-}
-
-impl LabelValueMetric {
-    /// Returns the target table name.
-    pub fn name(&self) -> &str {
-        match self {
-            Self::Exact(name) | Self::Discovered(name) => name,
-        }
-    }
-}
-
-/// What a batch metadata query is collecting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MetadataPurpose {
-    /// Distinct label names.
     Labels,
-    /// Distinct values of one label.
     LabelValues(String),
-    /// Distinct series label sets.
     Series,
 }
 
-/// A selector normalized by the HTTP layer for a batch metadata query.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MetadataSelector {
-    /// Original selector text, used for legacy PromQL execution.
     pub query: String,
-    /// Schema selected by the selector matchers.
     pub schema: String,
-    /// `__name__` matchers.
     pub name_matchers: Vec<Matcher>,
-    /// Matchers other than `__name__`.
     pub matchers: Vec<Matcher>,
-    /// Exact metric name when the selector names one.
     pub exact_metric: Option<String>,
-    /// Whether only the legacy PromQL path can answer the selector.
-    pub legacy_only: bool,
+    pub promql_fallback: bool,
 }
 
-/// A selector handed back for legacy PromQL execution.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LegacyQuery {
-    /// Selector expression.
     pub query: String,
-    /// Authorized metric names to expand the selector over; `None` keeps it as-is.
     pub metric_names: Option<Vec<String>>,
 }
 
-/// One series returned by metadata discovery.
-#[derive(Debug, Clone, PartialEq)]
-pub struct MetadataSeries {
-    /// Metric (table) name.
-    pub metric: String,
-    /// Tags carried by the series on this metric.
-    pub labels: BTreeMap<String, String>,
-}
-
-/// Result of a batch metadata query.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MetadataQueryResult {
-    /// Label names, label values, or metric names according to the purpose.
     pub values: Vec<String>,
-    /// Series label sets.
-    pub series: Vec<MetadataSeries>,
-    /// Selectors the caller executes on the legacy PromQL path.
+    pub series: Vec<(String, BTreeMap<String, String>)>,
     pub legacy_queries: Vec<LegacyQuery>,
 }
 
-/// Whether `table_name` satisfies every `__name__` matcher of one selector.
 pub fn metric_name_matches(table_name: &str, matchers: &[Matcher]) -> bool {
     matchers.iter().all(|matcher| match &matcher.op {
         MatchOp::Equal => table_name == matcher.value,
@@ -334,20 +284,6 @@ pub trait PrometheusHandler {
         schema: &str,
         start: SystemTime,
         end: SystemTime,
-        ctx: &QueryContextRef,
-    ) -> Result<Vec<String>>;
-
-    /// Queries the distinct values of `label_name` for `metric` matching `matchers`.
-    ///
-    /// `start` and `end` bound the time index inclusively; an absent bound leaves
-    /// that side unbounded.
-    async fn query_label_values(
-        &self,
-        metric: LabelValueMetric,
-        label_name: String,
-        matchers: Vec<Matcher>,
-        start: Option<SystemTime>,
-        end: Option<SystemTime>,
         ctx: &QueryContextRef,
     ) -> Result<Vec<String>>;
 

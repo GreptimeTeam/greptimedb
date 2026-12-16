@@ -42,7 +42,7 @@ mod tests {
     use crate::http::handler::tests::TestSqlQueryHandler;
     use crate::http::{HttpOptions, HttpServerBuilder};
     use crate::influxdb::InfluxdbRequest;
-    use crate::prometheus_handler::{LabelValueMetric, PrometheusHandler};
+    use crate::prometheus_handler::PrometheusHandler;
     use crate::query_handler::{InfluxdbLineProtocolHandler, PipelineHandler};
 
     #[tokio::test]
@@ -306,18 +306,6 @@ mod tests {
             _: &str,
             _: SystemTime,
             _: SystemTime,
-            _: &QueryContextRef,
-        ) -> Result<Vec<String>> {
-            unreachable!()
-        }
-
-        async fn query_label_values(
-            &self,
-            _: LabelValueMetric,
-            _: String,
-            _: Vec<Matcher>,
-            _: Option<SystemTime>,
-            _: Option<SystemTime>,
             _: &QueryContextRef,
         ) -> Result<Vec<String>> {
             unreachable!()
