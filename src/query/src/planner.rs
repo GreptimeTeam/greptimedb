@@ -1572,6 +1572,51 @@ mod tests {
                 table: EmptyTable::from_table_info(&hist_info),
             })
             .unwrap();
+        let mut pair_info = split_info.clone();
+        pair_info.ident.table_id = 1030;
+        pair_info.name = "pair_metric".to_string();
+        pair_info.meta.partition_key_indices = vec![0];
+        catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: pair_info.name.clone(),
+                table_id: pair_info.ident.table_id,
+                table: EmptyTable::from_table_info(&pair_info),
+            })
+            .unwrap();
+        let mut nullable_pair_info = split_info.clone();
+        nullable_pair_info.ident.table_id = 1031;
+        nullable_pair_info.name = "nullable_pair_metric".to_string();
+        nullable_pair_info.meta.partition_key_indices = vec![0];
+        nullable_pair_info.meta.schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new(
+                tags[0].to_string(),
+                ConcreteDataType::string_datatype(),
+                false,
+            ),
+            ColumnSchema::new(
+                tags[1].to_string(),
+                ConcreteDataType::string_datatype(),
+                true,
+            ),
+            ColumnSchema::new(
+                "timestamp",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            )
+            .with_time_index(true),
+            ColumnSchema::new("field_0", ConcreteDataType::float64_datatype(), true),
+        ]));
+        catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: nullable_pair_info.name.clone(),
+                table_id: nullable_pair_info.ident.table_id,
+                table: EmptyTable::from_table_info(&nullable_pair_info),
+            })
+            .unwrap();
 
         let region_query_handler = partition_rule_manager.as_ref().map(|_| {
             Arc::new(crate::region_query::tests::PlanningOnlyRegionQueryHandler)
@@ -1667,6 +1712,20 @@ mod tests {
                 TableRouteValue::physical(vec![
                     route(1028, 1, Some(col("timestamp").lt(Value::Int64(0)))),
                     route(1028, 2, Some(col("timestamp").gt_eq(Value::Int64(0)))),
+                ]),
+            ),
+            (
+                "pair_metric",
+                TableRouteValue::physical(vec![
+                    route(1030, 1, Some(col("tag_0").lt(Value::String("m".into())))),
+                    route(1030, 2, Some(col("tag_0").gt_eq(Value::String("m".into())))),
+                ]),
+            ),
+            (
+                "nullable_pair_metric",
+                TableRouteValue::physical(vec![
+                    route(1031, 1, Some(col("tag_0").lt(Value::String("m".into())))),
+                    route(1031, 2, Some(col("tag_0").gt_eq(Value::String("m".into())))),
                 ]),
             ),
         ] {
@@ -2166,6 +2225,146 @@ mod tests {
             .unwrap();
         routes
             .invalidate(&[CacheIdent::TableId(1029)])
+            .await
+            .unwrap();
+        let error = state.create_physical_plan(&plan).await.unwrap_err();
+        assert!(
+            error.to_string().contains("Partition rule manager error"),
+            "{error}"
+        );
+    }
+
+    /// The regional binary pair runs in the regions only when the retained matching key covers the
+    /// physical partition key; an ignored partition key and a nullable key stay on the frontend.
+    #[tokio::test]
+    async fn test_native_regional_binary_pair_admits_only_retained_key_routing() {
+        let (engine, _backend, _routes) =
+            create_routed_promql_test_engine(crate::options::QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            })
+            .await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+        let admitted = plan_remote_native_promql(
+            &engine,
+            &query_ctx,
+            r#"pair_metric{tag_1="a"} + ignoring(tag_1) pair_metric{tag_1="b"}"#,
+        )
+        .await;
+        let display = admitted.display_indent().to_string();
+        assert!(!display.contains("RawSeriesSource"), "{display}");
+        assert!(display.contains("FusedSeries"), "{display}");
+        let fields = admitted
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        assert!(fields.contains(&"tag_0"), "{fields:?}");
+        assert!(!fields.contains(&"tag_1"), "{fields:?}");
+        engine
+            .engine_state()
+            .session_state()
+            .create_physical_plan(&admitted)
+            .await
+            .unwrap();
+
+        // Ignoring the partition column leaves the retained key unable to co-locate the pair.
+        let ignored = plan_remote_native_promql(
+            &engine,
+            &query_ctx,
+            r#"pair_metric{tag_0="a"} + ignoring(tag_0) pair_metric{tag_0="b"}"#,
+        )
+        .await;
+        let display = ignored.display_indent().to_string();
+        assert!(display.contains("RawSeriesSource"), "{display}");
+
+        let nullable = plan_remote_native_promql(
+            &engine,
+            &query_ctx,
+            r#"nullable_pair_metric{tag_1="a"} + ignoring(tag_1) nullable_pair_metric{tag_1="b"}"#,
+        )
+        .await;
+        let display = nullable.display_indent().to_string();
+        assert!(display.contains("RawSeriesSource"), "{display}");
+    }
+
+    /// Physical planning revalidates the complete route by the retained key, even when the chosen
+    /// route has at most one region, and never falls back locally when the route is unavailable.
+    #[tokio::test]
+    async fn test_native_regional_binary_pair_rechecks_full_route_at_physical_planning() {
+        use common_error::ext::{ErrorExt, RetryHint};
+        use common_error::status_code::StatusCode;
+        use common_meta::instruction::CacheIdent;
+        use common_meta::key::table_route::{TableRouteKey, TableRouteValue};
+        use common_meta::key::{MetadataKey, MetadataValue};
+        use common_meta::kv_backend::KvBackend;
+        use common_meta::rpc::store::PutRequest;
+        use datatypes::value::Value;
+        use partition::expr::col;
+
+        let (engine, backend, routes) =
+            create_routed_promql_test_engine(crate::options::QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            })
+            .await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+        let plan = plan_remote_native_promql(
+            &engine,
+            &query_ctx,
+            r#"pair_metric{tag_1="a"} + ignoring(tag_1) pair_metric{tag_1="b"}"#,
+        )
+        .await;
+        assert!(
+            !plan
+                .display_indent()
+                .to_string()
+                .contains("RawSeriesSource"),
+            "{}",
+            plan.display_indent()
+        );
+        let state = engine.engine_state().session_state();
+        state.create_physical_plan(&plan).await.unwrap();
+
+        // A one-region route that splits by time cannot route the retained key, even though the
+        // selected-region disjointness check would accept one region.
+        let split_by_time = TableRouteValue::physical(vec![test_region_route(
+            1030,
+            1,
+            Some(col("timestamp").lt(Value::Int64(150_000))),
+        )]);
+        backend
+            .put(
+                PutRequest::new()
+                    .with_key(TableRouteKey::new(1030).to_bytes())
+                    .with_value(split_by_time.try_as_raw_value().unwrap()),
+            )
+            .await
+            .unwrap();
+        routes
+            .invalidate(&[CacheIdent::TableId(1030)])
+            .await
+            .unwrap();
+
+        let error = crate::error::Error::from(state.create_physical_plan(&plan).await.unwrap_err());
+        assert_eq!(error.status_code(), StatusCode::RequestOutdated, "{error}");
+        assert_eq!(error.retry_hint(), RetryHint::Retryable, "{error}");
+
+        backend
+            .delete(&TableRouteKey::new(1030).to_bytes(), false)
+            .await
+            .unwrap();
+        routes
+            .invalidate(&[CacheIdent::TableId(1030)])
             .await
             .unwrap();
         let error = state.create_physical_plan(&plan).await.unwrap_err();

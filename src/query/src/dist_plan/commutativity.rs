@@ -34,7 +34,7 @@ use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
 use crate::dist_plan::MergeScanLogicalPlan;
 use crate::dist_plan::analyzer::AliasMapping;
 use crate::dist_plan::merge_sort::{MergeSortLogicalPlan, merge_sort_transformer};
-use crate::promql::planner::native::{independent_scan_pair, same_table_scans};
+use crate::promql::planner::native::regional_binary_pair;
 
 /// generate the upper aggregation plan that will execute on the frontend.
 /// Basically a logical plan resembling the following:
@@ -254,16 +254,14 @@ impl Categorizer {
                     // describe what a node computes, not where the pieces of a label set are.
                     return Commutativity::NonCommutative;
                 }
-                // The raw-series reader supports one scan, or the narrow same-table multi-scan
-                // one-to-one case. This classification is for region-local execution only.
+                // The raw-series reader supports one scan, or the admitted regional binary pair
+                // over one table. This classification is for region-local execution only.
                 let children = fused.children();
                 if children.len() == 1 {
                     if !matches!(children[0], LogicalPlan::TableScan(_)) {
                         return Commutativity::NonCommutative;
                     }
-                } else if !(same_table_scans(children)
-                    && independent_scan_pair(fused.tree().root()))
-                {
+                } else if regional_binary_pair(fused).is_none() {
                     return Commutativity::NonCommutative;
                 }
                 let binding = fused.binding();
@@ -502,7 +500,7 @@ mod tests {
     fn fused_pair_plan(left: LogicalPlan, right: LogicalPlan) -> LogicalPlan {
         let mut stmt = native_statement();
         stmt.expr =
-            parser::parse("some_metric{host=\"left\"} + on(host) some_metric{host=\"right\"}")
+            parser::parse("some_metric{k0=\"left\"} + ignoring(k0) some_metric{k0=\"right\"}")
                 .unwrap();
         let series_schema = Arc::new(SeriesSchema {
             fields: Arc::from([FieldSpec { name: "v0".into() }]),
@@ -519,7 +517,7 @@ mod tests {
         let binding = FusedSeriesBinding {
             grid: statement_grid(&stmt).unwrap(),
             time_index: "ts".to_string(),
-            tags: vec!["host".to_string()],
+            tags: vec!["keep".to_string(), "k0".to_string()],
             metric_name: Some(Arc::from("some_metric")),
         };
         let output_schema: DFSchemaRef = Arc::new(
@@ -535,7 +533,7 @@ mod tests {
         LogicalPlan::Extension(Extension {
             node: Arc::new(
                 FusedSeries::try_new(
-                    Arc::from("some_metric{host=\"left\"} + on(host) some_metric{host=\"right\"}"),
+                    Arc::from("some_metric{k0=\"left\"} + ignoring(k0) some_metric{k0=\"right\"}"),
                     tree,
                     binding,
                     vec![left, right],
@@ -914,7 +912,10 @@ mod tests {
 
     #[test]
     fn same_table_two_scan_fused_pair_is_region_local_commutative() {
-        let pair = fused_pair_plan(table_scan_plan(), table_scan_plan());
+        let pair = fused_pair_plan(
+            table_scan_plan_with_filter("left"),
+            table_scan_plan_with_filter("right"),
+        );
         let LogicalPlan::Extension(extension) = pair else {
             unreachable!();
         };
@@ -933,7 +934,7 @@ mod tests {
         .unwrap()
         .build()
         .unwrap();
-        let pair = fused_pair_plan(table_scan_plan(), other_table);
+        let pair = fused_pair_plan(table_scan_plan_with_filter("left"), other_table);
         let LogicalPlan::Extension(extension) = pair else {
             unreachable!();
         };
@@ -941,6 +942,29 @@ mod tests {
             Categorizer::check_extension_plan(extension.node.as_ref(), &AliasMapping::default()),
             Commutativity::NonCommutative
         ));
+    }
+
+    #[test]
+    fn multiple_regional_pairs_are_rejected() {
+        let pair = fused_pair_plan(
+            table_scan_plan_with_filter("left"),
+            table_scan_plan_with_filter("right"),
+        );
+        let plan = LogicalPlan::Union(
+            datafusion_expr::logical_plan::Union::try_new(vec![
+                Arc::new(pair.clone()),
+                Arc::new(pair),
+            ])
+            .unwrap(),
+        );
+        let error =
+            crate::promql::planner::native::regional_binary_pair_on_plan(&plan).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("more than one regional PromQL pair"),
+            "{error}"
+        );
     }
 
     /// Two tables are two regions: the pair stays above them and each table's raw source rides
