@@ -43,7 +43,7 @@ fn is_resources_exhausted(error: &DataFusionError) -> bool {
 }
 
 use super::{
-    BinaryRuntime, HeldChunk, InputId, InputSlot, InstantRuntime, NativeChunk,
+    BinaryRuntime, HeldChunk, HeldInput, InputId, InputSlot, InstantRuntime, NativeChunk,
     NativeExecutionState, NativeExecutor, NodeState, PairKernel, Reader, RetainedInput,
     RuntimeNode, RuntimeOp, Side, SourceFacts, TreeBuilder, buffer_bytes, buffered_fields,
     buffered_time, evaluated_bytes, fields_descriptor_bytes, grid_chunk_bytes, grid_end_ms,
@@ -12114,9 +12114,11 @@ fn a_queued_raw_chunk_is_billed_its_slot_and_its_buffers_not_its_struct_again() 
     .expect("the fixture is a legal tree");
 
     // What the queue bills for the chunks it holds: one slot for each of the `SLOTS` the deque
-    // holds, and for each held chunk its labels, its field descriptors, the list of allocations
-    // it references, and each of those allocations with the identity slot it is remembered under.
+    // holds, one entry for each slot of the allocation map, and for each held chunk its labels,
+    // its field descriptors, the list of allocations it references, and each of those allocations
+    // once.
     let identity = std::mem::size_of::<usize>();
+    let entry = std::mem::size_of::<(usize, (usize, usize))>();
     let slot = std::mem::size_of::<HeldChunk>();
     let labels = metric_bytes(&metric());
     let sample_buffer = |chunk: &RawSeriesChunk| -> usize {
@@ -12139,9 +12141,18 @@ fn a_queued_raw_chunk_is_billed_its_slot_and_its_buffers_not_its_struct_again() 
             + buffer_bytes(&chunk.primary_key)
             + buffer_bytes(chunk.time.as_buffer().inner())
             + sample_buffer(chunk)
-            + ALLOCATIONS * identity
     };
-    let budget: usize = SLOTS * slot + chunks.iter().map(heap).sum::<usize>();
+    let map_slots = {
+        let mut allocations = std::collections::HashMap::new();
+        for chunk in 0..CHUNKS {
+            allocations.try_reserve(3).unwrap();
+            for allocation in 0..3 {
+                allocations.insert(chunk * 3 + allocation, (0usize, 0usize));
+            }
+        }
+        allocations.capacity()
+    };
+    let budget: usize = SLOTS * slot + map_slots * entry + chunks.iter().map(heap).sum::<usize>();
 
     // One chunk pushed and pulled at a time, so only the chunk the window is taking over stands
     // charged at the source beside the queue, and the queue's own charge reaches the budget on the
@@ -12178,9 +12189,15 @@ fn a_queued_raw_chunk_is_billed_its_slot_and_its_buffers_not_its_struct_again() 
             held.chunks.capacity()
         );
         assert_eq!(
+            held.allocations.capacity(),
+            map_slots,
+            "the allocation map grew to {} slots, not {map_slots}",
+            held.allocations.capacity()
+        );
+        assert_eq!(
             held.bytes, budget,
-            "the queue bills {} bytes, not the {budget} its {SLOTS} slots and its chunks' \
-             allocations hold",
+            "the queue bills {} bytes, not the {budget} its {SLOTS} slots, its {map_slots} map \
+             slots and its chunks' allocations hold",
             held.bytes
         );
     }
@@ -12228,6 +12245,77 @@ fn a_queued_raw_chunk_is_billed_its_slot_and_its_buffers_not_its_struct_again() 
     assert_eq!(decided(&output), expected);
     drop(execution);
     assert_eq!(pool.reserved(), 0, "a complete run kept its input");
+}
+
+/// A drain keeps the allocation map's capacity charged while it still holds chunks, and gives the
+/// map and the deque back with the last chunk.
+#[test]
+fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
+    let pool = pool();
+    let mut state = NodeState::new(
+        "native.window at root",
+        Arc::new(NodeMetrics::default()),
+        &pool,
+    );
+    let mut held = HeldInput::default();
+    let schema = raw_schema();
+    for timestamp in [0i64, 60_000] {
+        held.hold(
+            NativeChunk::Raw(raw_chunk(&schema, &[timestamp], &[1.0], true)),
+            &mut state.buffer,
+        )
+        .unwrap();
+    }
+    let entry = std::mem::size_of::<(usize, (usize, usize))>();
+    let map_capacity = held.allocations.capacity();
+    assert!(map_capacity > 0, "the queue billed no allocation map");
+    let (_, released) = held.pop().expect("the queue holds two chunks");
+    state.buffer.shrink(released).unwrap();
+    assert_eq!(
+        held.chunks.len(),
+        1,
+        "the partial drain left the wrong queue"
+    );
+    assert_eq!(
+        held.allocations.len(),
+        3,
+        "the popped chunk's allocations stayed in the map"
+    );
+    assert!(
+        held.allocations.len() < map_capacity,
+        "the allocation map has no spare capacity, so charging it is not what this checks"
+    );
+    assert_eq!(
+        held.allocations.capacity(),
+        map_capacity,
+        "the partial drain dropped the allocation map's capacity"
+    );
+    let expected = held.chunks.capacity() * std::mem::size_of::<HeldChunk>()
+        + map_capacity * entry
+        + held.chunks.iter().map(|chunk| chunk.beside).sum::<usize>()
+        + held
+            .allocations
+            .values()
+            .map(|entry| entry.0)
+            .sum::<usize>();
+    assert_eq!(
+        held.bytes, expected,
+        "the partial drain stopped billing the allocation map or the chunks it still holds"
+    );
+    assert_eq!(
+        state.buffer.reservation.size(),
+        expected,
+        "the node's reservation is not what the held queue still bills"
+    );
+    let owed = held.bytes;
+    let (_, released) = held.pop().expect("the queue holds one more chunk");
+    assert_eq!(
+        released, owed,
+        "the last drain did not release everything the queue held"
+    );
+    assert_eq!(held.bytes, 0, "the drained queue kept a charge");
+    state.buffer.shrink(released).unwrap();
+    assert_eq!(pool.reserved(), 0, "the drained queue kept its map");
 }
 
 /// A parameterized window over a map holds the complementary fragments of one label set while its

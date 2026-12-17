@@ -226,8 +226,8 @@ fn sample_slice_bytes(fields: &SeriesFields) -> usize {
 }
 
 /// Every Arrow allocation (values and validity bitmaps) `fields`' samples live in, once, with its
-/// bytes: full capacity plus one identity slot. A retained slice keeps its whole allocation
-/// resident, so it is billed in full.
+/// bytes: full capacity. A retained slice keeps its whole allocation resident, so it is billed in
+/// full.
 ///
 /// The identity is [`Buffer::data_ptr`], shared by every slice of one allocation; it stays unique
 /// while remembered because the retained chunk keeps the allocation alive.
@@ -278,12 +278,11 @@ fn buffer_allocation(buffer: &Buffer, allocations: &mut Vec<(usize, usize)>) {
     if allocations.iter().any(|(seen, _)| *seen == identity) {
         return;
     }
-    allocations.push((identity, held.saturating_add(std::mem::size_of::<usize>())));
+    allocations.push((identity, held));
 }
 
-/// Every histogram table `fields` references, once, with its [`table_bytes`] plus one identity
-/// slot. The identity is the `Arc`'s address, unique while the retained chunk keeps the table
-/// alive.
+/// Every histogram table `fields` references, once, with its [`table_bytes`]. The identity is the
+/// `Arc`'s address, unique while the retained chunk keeps the table alive.
 fn table_allocations(fields: &SeriesFields) -> Vec<(usize, usize)> {
     let mut tables: Vec<(usize, usize)> = Vec::new();
     for field in fields.iter() {
@@ -297,23 +296,23 @@ fn table_allocations(fields: &SeriesFields) -> Vec<(usize, usize)> {
             if tables.iter().any(|(seen, _)| *seen == identity) {
                 continue;
             }
-            tables.push((
-                identity,
-                table_bytes(table).saturating_add(std::mem::size_of::<usize>()),
-            ));
+            tables.push((identity, table_bytes(table)));
         }
     }
     tables
 }
 
-/// The entries of `allocations` not in `billed`, with their total bytes.
+/// The entries of `allocations` not in `billed`, with their total bytes plus one identity slot
+/// per entry for the set remembering it.
 fn unbilled(allocations: Vec<(usize, usize)>, billed: &HashSet<usize>) -> (Vec<usize>, usize) {
     let mut bytes = 0usize;
     let fresh = allocations
         .into_iter()
         .filter(|(identity, _)| !billed.contains(identity))
         .map(|(identity, held)| {
-            bytes = bytes.saturating_add(held);
+            bytes = bytes
+                .saturating_add(held)
+                .saturating_add(std::mem::size_of::<usize>());
             identity
         })
         .collect();
@@ -1085,14 +1084,16 @@ fn known_start(slot: &Option<GridSample>) -> Option<i64> {
 /// The chunks a streaming node pulls while a dynamic scalar it needs is still pending. Queued at
 /// the source, every slice would be billed its whole allocation; here each allocation — a raw
 /// chunk's key and timestamp buffers, a chunk's sample buffers and histogram tables — is billed
-/// once, and released when the last held chunk referencing it is handed on.
+/// once, and released when the last held chunk referencing it is handed on. The map remembering
+/// them is billed at its capacity, like the deque's slots.
 #[derive(Default)]
 struct HeldInput {
     /// In arrival order.
     chunks: VecDeque<HeldChunk>,
     /// Per sample allocation and histogram table: its bytes and how many held chunks reference it.
     allocations: HashMap<usize, (usize, usize)>,
-    /// The deque's slots plus what each held chunk and each referenced allocation is billed.
+    /// The deque's slots and the allocation map's capacity, plus what each held chunk and each
+    /// referenced allocation is billed.
     bytes: usize,
 }
 
@@ -1106,7 +1107,8 @@ struct HeldChunk {
 }
 
 impl HeldInput {
-    /// Holds `chunk`, growing `buffer` first so a refused chunk leaves nothing behind.
+    /// Holds `chunk`, reserving its charge before keeping it so a refused chunk leaves nothing
+    /// behind.
     fn hold(&mut self, chunk: NativeChunk, buffer: &mut NodeBuffer) -> Result<()> {
         let (allocations, beside) = match &chunk {
             NativeChunk::Evaluated(chunk) => {
@@ -1129,22 +1131,54 @@ impl HeldInput {
                 .len()
                 .saturating_mul(std::mem::size_of::<usize>()),
         );
-        let fresh = allocations
-            .iter()
-            .filter(|(identity, _)| !self.allocations.contains_key(identity))
-            .fold(0usize, |total, (_, held)| total.saturating_add(*held));
+        let mut fresh = 0usize;
+        let mut fresh_count = 0usize;
+        for (identity, held) in &allocations {
+            if !self.allocations.contains_key(identity) {
+                fresh = fresh.saturating_add(*held);
+                fresh_count += 1;
+            }
+        }
         let capacity = self.chunks.capacity();
         let target = if self.chunks.len() == capacity {
             capacity.saturating_mul(2).max(4)
         } else {
             capacity
         };
-        let bytes = beside.saturating_add(fresh).saturating_add(
-            target
-                .saturating_sub(capacity)
-                .saturating_mul(std::mem::size_of::<HeldChunk>()),
-        );
-        buffer.grow(bytes)?;
+        let entry = std::mem::size_of::<(usize, (usize, usize))>();
+        let map_capacity = self.allocations.capacity();
+        let map_growth = if self.allocations.len().saturating_add(fresh_count) > map_capacity {
+            self.allocations.try_reserve(fresh_count).map_err(|error| {
+                DataFusionError::Execution(format!("cannot hold a pending input chunk: {error}"))
+            })?;
+            self.allocations
+                .capacity()
+                .saturating_sub(map_capacity)
+                .saturating_mul(entry)
+        } else {
+            0
+        };
+        let bytes = beside
+            .saturating_add(fresh)
+            .saturating_add(map_growth)
+            .saturating_add(
+                target
+                    .saturating_sub(capacity)
+                    .saturating_mul(std::mem::size_of::<HeldChunk>()),
+            );
+        if let Err(error) = buffer.grow(bytes) {
+            if map_growth > 0 {
+                self.allocations.shrink_to_fit();
+                let refund = map_capacity
+                    .saturating_sub(self.allocations.capacity())
+                    .saturating_mul(entry);
+                if refund > 0 {
+                    buffer.shrink(refund)?;
+                    self.bytes = self.bytes.saturating_sub(refund);
+                }
+            }
+            return Err(error);
+        }
         self.chunks
             .try_reserve_exact(target.saturating_sub(self.chunks.len()))
             .map_err(|error| {
@@ -1165,8 +1199,9 @@ impl HeldInput {
     }
 
     /// Hands out the oldest held chunk and stops billing it, and every allocation no other held
-    /// chunk references. Returns the chunk and the bytes released from its charge; once the last
-    /// one is out, [`Self::bytes`] is zero.
+    /// chunk references. Returns the chunk and the bytes released from its charge, including the
+    /// deque's and map's backing when the last chunk goes; once the last one is out,
+    /// [`Self::bytes`] is zero.
     fn pop(&mut self) -> Option<(NativeChunk, usize)> {
         let held = self.chunks.pop_front()?;
         let mut released = held.beside;
@@ -1179,9 +1214,11 @@ impl HeldInput {
                 }
             }
         }
-        self.bytes = self.bytes.saturating_sub(released);
         if self.chunks.is_empty() {
+            released = self.bytes;
             *self = Self::default();
+        } else {
+            self.bytes = self.bytes.saturating_sub(released);
         }
         Some((held.chunk, released))
     }
