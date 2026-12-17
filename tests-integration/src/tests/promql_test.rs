@@ -11180,7 +11180,7 @@ async fn native_promql_discovery_shared_scan_scale(
         let inserts = chunk
             .iter()
             .map(|(table, index)| RowInsertRequest {
-                table_name: table.to_string(),
+                table_name: table.clone(),
                 rows: Some(Rows {
                     schema: schema.clone(),
                     rows: vec![
