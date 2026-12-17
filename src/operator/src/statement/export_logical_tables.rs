@@ -65,7 +65,7 @@ use crate::error::{self, InvalidLogicalTableExportSnafu, LogicalTableExportResou
 use crate::statement::StatementExecutor;
 use crate::statement::database_copy::DatabaseExportFile;
 use crate::statement::export_logical_tables::exporter::TableExporter;
-use crate::statement::export_logical_tables::spill::{SpillBuckets, spill_compression};
+use crate::statement::export_logical_tables::spill::spill_compression;
 use crate::statement::export_timing::{ExportJobStats, ExportJobTimer};
 
 /// Export preprocessing and per-file limits. Query memory remains governed by the
@@ -367,13 +367,10 @@ impl StatementExecutor {
                 unit.validate_table_routes(self.table_metadata_manager.table_route_manager()).await?;
                 let destination = LogicalExportDestination::new(directory, connection, &self.local_file_access, &self.remote_storage_access, packed, timer.written_bytes()).await?;
                 let state = self.query_engine.engine_state().session_state();
-                let spill = SpillBuckets::new(
-                    state.runtime_env().disk_manager.clone(),
-                    spill_compression(state.config_options().execution.spill_compression),
-                    unit.logical_tables.len(),
-                );
+                let disk = state.runtime_env().disk_manager.clone();
+                let compression = spill_compression(state.config_options().execution.spill_compression);
                 // Waits for other exports before the scan starts to hold resources.
-                let exporter = TableExporter::try_new(unit.logical_tables.clone(), destination, limits, self.export_memory.clone(), spill, cancellation).await?;
+                let exporter = TableExporter::try_new(unit.logical_tables.clone(), destination, limits, self.export_memory.clone(), disk, compression, cancellation).await?;
                 let output = timer.scan(self.query_engine.execute(unit.build_plan(time_range)?, with_bulk_once_scans(&query_ctx)))
                     .await.context(error::ExecLogicalPlanSnafu)?;
                 let stream = match output.data {

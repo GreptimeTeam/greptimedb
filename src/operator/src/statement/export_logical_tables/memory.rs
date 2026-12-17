@@ -23,7 +23,7 @@
 //!   is written. Only [`ExportMemory::reserve_encode`] waits for it.
 //! - The output pool reserves the most that each open file may retain, so writing a
 //!   row group never fails for lack of it. An export waits for its first file in
-//!   [`ExportMemory::reserve_output`] before it holds anything else, and opens more
+//!   [`ExportMemory::reserve_export`] before it holds anything else, and opens more
 //!   files only if [`ExportMemory::try_reserve_output`] succeeds. The statistics and
 //!   page indexes of written row groups are not charged. They need a few KiB for each
 //!   column of a row group, whatever its values are. A file that retains less from some
@@ -31,9 +31,10 @@
 //!   difference. Only the reservation that an export has waited for keeps its size, so
 //!   that the export can always open another file once that file is closed.
 //!
-//! Each output reservation also has one of a limited number of file slots, which bounds
-//! the file descriptors of small files. An export waits for a slot only together with
-//! its first file, and takes more slots only if one is left for another export.
+//! Output files and spill files also need file descriptors, whose number is limited. An
+//! export waits only for those of its first output file and its first spill file, at once
+//! and before anything else. It takes more only if another export could still start, and
+//! otherwise appends to the spill files that it already has.
 //!
 //! An export reserves encode memory for the row groups of a file in order. A row
 //! group that waits in its file for an earlier one thus never waits for memory, and
@@ -58,7 +59,7 @@ use common_datasource::parquet_row_group::{EncodedRowGroup, RowGroupEncoder, Row
 use datafusion_common::utils::memory::get_record_batch_memory_size;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
-use snafu::{ResultExt, ensure};
+use snafu::{OptionExt, ResultExt, ensure};
 use table::metadata::TableId;
 use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
@@ -77,8 +78,8 @@ pub(crate) struct ExportMemoryLimits {
     /// Encoded bytes retained by open files. At least one file always fits.
     pub(crate) output_bytes: usize,
     pub(crate) encode_workers: usize,
-    /// Files that are open at once. At least one file always fits.
-    pub(crate) max_open_files: usize,
+    /// File descriptors of output and spill files. At least one export always fits.
+    pub(crate) max_open_fds: usize,
 }
 
 impl Default for ExportMemoryLimits {
@@ -103,10 +104,15 @@ impl ExportMemoryLimits {
             output_bytes: share,
             encode_workers: cores.max(1),
             // Processes often start with a limit of 1024 file descriptors.
-            max_open_files: 128,
+            max_open_fds: 256,
         }
     }
 }
+
+/// One descriptor keeps a spill file open, and the other one is for a writer or a reader.
+const SPILL_FILE_FDS: u32 = 2;
+/// Descriptors of the first output file and the first spill file of an export.
+pub(crate) const EXPORT_FDS: u32 = 1 + SPILL_FILE_FDS;
 
 /// Admission ledger shared by all exports of a process.
 pub(crate) struct ExportMemory {
@@ -115,7 +121,7 @@ pub(crate) struct ExportMemory {
     output: Arc<ByteBudget>,
     workers: Arc<Semaphore>,
     encode_workers: usize,
-    open_files: Arc<Semaphore>,
+    fds: Arc<Semaphore>,
 }
 
 impl ExportMemory {
@@ -126,7 +132,7 @@ impl ExportMemory {
             output: ByteBudget::new(limits.output_bytes.max(MAX_RETAINED_BYTES)),
             workers: Arc::new(Semaphore::new(limits.encode_workers)),
             encode_workers: limits.encode_workers,
-            open_files: Arc::new(Semaphore::new(limits.max_open_files.max(1))),
+            fds: Arc::new(Semaphore::new(limits.max_open_fds.max(EXPORT_FDS as usize))),
         })
     }
 
@@ -233,35 +239,50 @@ impl ExportMemory {
     ) -> Result<EncodeLease> {
         Ok(EncodeLease {
             charge: reservation.0,
-            worker: acquire_permit(&self.workers, token).await?,
+            worker: acquire_permits(&self.workers, 1, token).await?,
         })
     }
 
-    /// Waits until a file that retains up to `bytes` may be opened, and returns the
-    /// [spare reservation](OutputBufferCharge::into_spare) of the export. An export that
-    /// waits for memory may hold a slot already, but exports with a file never wait for
-    /// either.
-    pub(crate) async fn reserve_output(
+    /// Waits until an export may open a file that retains up to `bytes`, and a spill
+    /// file. Returns the [spare reservation](OutputBufferCharge::into_spare) of the
+    /// export and the descriptors of the spill file. An export that waits for memory may
+    /// hold descriptors already, but an export that has started never waits for either.
+    pub(crate) async fn reserve_export(
         &self,
         bytes: usize,
         token: &CancellationToken,
-    ) -> Result<OutputBufferCharge> {
-        let file = acquire_permit(&self.open_files, token).await?;
+    ) -> Result<(OutputBufferCharge, OwnedSemaphorePermit)> {
+        let mut spill_file = acquire_permits(&self.fds, EXPORT_FDS, token).await?;
+        let file = spill_file.split(1).context(error::UnexpectedSnafu {
+            violated: "export has no file descriptor",
+        })?;
         let charge = self.output.acquire(bytes, token).await?;
-        Ok(OutputBufferCharge::new(charge, file).into_spare())
+        Ok((
+            OutputBufferCharge::new(charge, file).into_spare(),
+            spill_file,
+        ))
     }
 
-    /// Reserves a file that retains up to `bytes`, if room and a slot for one more file
-    /// are left after it. One export thus never keeps all others from starting.
+    /// Reserves a file that retains up to `bytes`, if another export can still start
+    /// after it. One export thus never keeps all others from starting.
     pub(crate) fn try_reserve_output(&self, bytes: usize) -> Option<OutputBufferCharge> {
-        let mut file = self.open_files.clone().try_acquire_many_owned(2).ok()?;
-        drop(file.split(1));
+        let fd = self.try_reserve_fds(1)?;
         let mut charge = ByteCharge::empty(&self.output);
         if !charge.try_resize(bytes.saturating_add(MAX_RETAINED_BYTES)) {
             return None;
         }
         charge.try_resize(bytes);
-        Some(OutputBufferCharge::new(charge, file))
+        Some(OutputBufferCharge::new(charge, fd))
+    }
+
+    /// Reserves the descriptors of a spill file like [`Self::try_reserve_output`].
+    pub(crate) fn try_reserve_spill_file(&self) -> Option<OwnedSemaphorePermit> {
+        self.try_reserve_fds(SPILL_FILE_FDS)
+    }
+
+    fn try_reserve_fds(&self, count: u32) -> Option<OwnedSemaphorePermit> {
+        let fds = self.fds.clone().try_acquire_many_owned(count + EXPORT_FDS);
+        fds.ok()?.split(count as usize)
     }
 
     #[cfg(test)]
@@ -273,21 +294,22 @@ impl ExportMemory {
         )
     }
 
-    /// Returns how many more files may be open.
+    /// Returns how many file descriptors are not reserved.
     #[cfg(test)]
-    pub(crate) fn available_files(&self) -> usize {
-        self.open_files.available_permits()
+    pub(crate) fn available_fds(&self) -> usize {
+        self.fds.available_permits()
     }
 }
 
-async fn acquire_permit(
+async fn acquire_permits(
     semaphore: &Arc<Semaphore>,
+    count: u32,
     token: &CancellationToken,
 ) -> Result<OwnedSemaphorePermit> {
     tokio::select! {
         biased;
         _ = token.cancelled() => error::LogicalTableExportCancelledSnafu.fail(),
-        permit = semaphore.clone().acquire_owned() => permit.map_err(|_| {
+        permits = semaphore.clone().acquire_many_owned(count) => permits.map_err(|_| {
             error::UnexpectedSnafu { violated: "export admission closed" }.build()
         }),
     }
@@ -393,17 +415,17 @@ pub(crate) struct OutputBufferCharge {
     charge: ByteCharge,
     /// Row groups that wait in the file for an earlier one, by ordinal.
     waiting: BTreeMap<usize, EncodedPermit>,
-    /// Slot of the file until it is closed.
-    _file: OwnedSemaphorePermit,
+    /// Descriptor of the file until it is closed.
+    _fd: OwnedSemaphorePermit,
     is_spare: bool,
 }
 
 impl OutputBufferCharge {
-    fn new(charge: ByteCharge, file: OwnedSemaphorePermit) -> Self {
+    fn new(charge: ByteCharge, fd: OwnedSemaphorePermit) -> Self {
         Self {
             charge,
             waiting: BTreeMap::new(),
-            _file: file,
+            _fd: fd,
             is_spare: false,
         }
     }
@@ -744,7 +766,7 @@ mod tests {
             encode_bytes,
             output_bytes: 1 << 30,
             encode_workers,
-            max_open_files: 4,
+            max_open_fds: 4,
         })
     }
 
@@ -1055,52 +1077,57 @@ mod tests {
             encode_bytes: 0,
             output_bytes: 3 * file,
             encode_workers: 1,
-            max_open_files: 10,
+            max_open_fds: 10,
         });
         let first = memory.try_reserve_output(file).unwrap();
         let second = memory.try_reserve_output(file).unwrap();
         // The last file is left for an export that has none.
         assert!(memory.try_reserve_output(file).is_none());
-        let third = memory.reserve_output(file, &token).await.unwrap();
-        let mut waiting = Box::pin(memory.reserve_output(file, &token));
+        let third = memory.reserve_export(file, &token).await.unwrap();
+        let mut waiting = Box::pin(memory.reserve_export(file, &token));
         assert!(futures::poll!(&mut waiting).is_pending());
         drop(first);
         let fourth = tokio::time::timeout(TIMEOUT, waiting).await.unwrap();
         drop((second, third, fourth));
         assert_eq!(memory.in_use().2, 0);
-        assert_eq!(memory.available_files(), 10);
+        assert_eq!(memory.available_fds(), 10);
     }
 
     #[tokio::test]
-    async fn files_are_admitted_up_to_their_number() {
+    async fn files_are_admitted_up_to_the_descriptor_limit() {
         let token = CancellationToken::new();
         let memory = ExportMemory::new(ExportMemoryLimits {
             batch_bytes: 0,
             encode_bytes: 0,
             output_bytes: 1 << 30,
             encode_workers: 1,
-            max_open_files: 3,
+            max_open_fds: 6,
         });
-        let first = memory.try_reserve_output(1).unwrap();
-        let second = memory.try_reserve_output(1).unwrap();
-        // The last slot is left for an export that has no file.
+        let output = memory.try_reserve_output(1).unwrap();
+        let spill_file = memory.try_reserve_spill_file().unwrap();
+        // The last descriptors are left for an export that has not started.
         assert!(memory.try_reserve_output(1).is_none());
-        assert_eq!(memory.available_files(), 1);
-        let third = memory.reserve_output(1, &token).await.unwrap();
+        assert!(memory.try_reserve_spill_file().is_none());
+        assert_eq!(memory.available_fds(), 3);
+        let first = memory.reserve_export(1, &token).await.unwrap();
+        assert_eq!(memory.available_fds(), 0);
 
         let cancelled = CancellationToken::new();
-        let mut waiting = Box::pin(memory.reserve_output(1, &cancelled));
+        let mut waiting = Box::pin(memory.reserve_export(1, &cancelled));
         assert!(futures::poll!(&mut waiting).is_pending());
-        let mut next = Box::pin(memory.reserve_output(1, &token));
+        let mut next = Box::pin(memory.reserve_export(1, &token));
         assert!(futures::poll!(&mut next).is_pending());
         cancelled.cancel();
         assert!(waiting.await.is_err());
-        drop(first);
-        let fourth = tokio::time::timeout(TIMEOUT, next).await.unwrap().unwrap();
-        assert_eq!(memory.in_use().2, 3);
-        drop((second, third, fourth));
+        // An export starts once it has all of its descriptors.
+        drop(spill_file);
+        assert!(futures::poll!(&mut next).is_pending());
+        drop(output);
+        let second = tokio::time::timeout(TIMEOUT, next).await.unwrap().unwrap();
+        assert_eq!(memory.in_use().2, 2);
+        drop((first, second));
         assert_eq!(memory.in_use().2, 0);
-        assert_eq!(memory.available_files(), 3);
+        assert_eq!(memory.available_fds(), 6);
     }
 
     #[tokio::test]
@@ -1109,7 +1136,7 @@ mod tests {
         let memory = memory(1 << 20, 1 << 20, 1);
         let store = memory_store();
         let (mut file, encoder) = open(&store, "t", 1).await;
-        let mut output = memory.reserve_output(1 << 20, &token).await.unwrap();
+        let (mut output, _) = memory.reserve_export(1 << 20, &token).await.unwrap();
         for (ordinal, waiting) in [(1, true), (0, false)] {
             let batch = int_batch(ordinal, 1000);
             let size = batch_memory_size(&batch);

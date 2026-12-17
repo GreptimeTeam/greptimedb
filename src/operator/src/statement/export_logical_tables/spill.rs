@@ -16,9 +16,10 @@
 //! open file.
 //!
 //! Tables share a bounded number of files, so that any number of tables needs few
-//! file descriptors. Each spilled buffer is one Arrow IPC stream with the columns of
-//! its table only, and an index in memory finds the streams of a table again. Rows
-//! are thus written and read once, however many tables share a file.
+//! file descriptors. All rows of a table go to the same file. Each spilled buffer is
+//! one Arrow IPC stream with the columns of its table only, and an index in memory
+//! finds the streams of a table again. Rows are thus written and read once, however
+//! many tables share a file.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -30,15 +31,18 @@ use arrow::error::ArrowError;
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::{IpcWriteOptions, StreamEncoder, StreamWriter};
 use arrow_select::dictionary::garbage_collect_any_dictionary;
-use datafusion::execution::{DiskManager, SpillFile, SpillWriter};
+use datafusion::execution::{DiskManager, SpillFile};
 use datafusion_common::config::SpillCompression;
 use parking_lot::Mutex;
 use snafu::{OptionExt, ResultExt};
 use table::metadata::TableId;
+use tokio::sync::OwnedSemaphorePermit;
 
 use crate::error::{self, Result};
 use crate::statement::export_logical_tables::demux::RowGroupSize;
-use crate::statement::export_logical_tables::memory::{ChargedBatch, batch_header_size};
+use crate::statement::export_logical_tables::memory::{
+    ChargedBatch, ExportMemory, batch_header_size,
+};
 
 const MAX_BUCKETS: usize = 64;
 
@@ -64,36 +68,31 @@ pub(crate) struct SpillExtent {
     pub(crate) size: RowGroupSize,
 }
 
-struct SpillBucket {
-    file: Arc<dyn SpillFile>,
-    writer: Box<dyn SpillWriter>,
-    length: u64,
-}
-
-/// Spill files of one export, created on first use. The disk manager of the query
-/// engine decides where they are, how large they may grow, and whether spilling is
-/// enabled at all.
-///
-/// Each bucket has its own lock, which is held only for file I/O. Tables of different
-/// buckets are thus written in parallel.
+/// Spill files of one export. The disk manager of the query engine decides where they
+/// are, how large they may grow, and whether spilling is enabled at all.
 pub(crate) struct SpillBuckets {
     disk: Arc<DiskManager>,
     compression: SpillCompression,
-    buckets: Vec<Mutex<Option<SpillBucket>>>,
+    memory: Arc<ExportMemory>,
+    /// Descriptors of the first bucket, which the export has whatever others hold.
+    first_fds: Option<OwnedSemaphorePermit>,
+    /// Buckets in use, or `None` once they are removed.
+    buckets: Vec<Option<Arc<SpillBucket>>>,
 }
 
 impl SpillBuckets {
     pub(crate) fn new(
         disk: Arc<DiskManager>,
         compression: SpillCompression,
-        tables: usize,
+        memory: Arc<ExportMemory>,
+        first_fds: OwnedSemaphorePermit,
     ) -> Self {
         Self {
             disk,
             compression,
-            buckets: std::iter::repeat_with(Mutex::default)
-                .take(tables.clamp(1, MAX_BUCKETS))
-                .collect(),
+            memory,
+            first_fds: Some(first_fds),
+            buckets: Vec::new(),
         }
     }
 
@@ -101,19 +100,62 @@ impl SpillBuckets {
         self.disk.tmp_files_enabled()
     }
 
-    pub(crate) fn bucket_of(&self, table_id: TableId) -> usize {
+    /// Returns the bucket for a table that has not spilled yet. This is a new one, unless
+    /// there are many already or no descriptors are left for it.
+    pub(crate) fn assign(&mut self, table_id: TableId) -> usize {
+        if self.buckets.len() < MAX_BUCKETS
+            && let Some(fds) = self
+                .first_fds
+                .take()
+                .or_else(|| self.memory.try_reserve_spill_file())
+        {
+            self.buckets.push(Some(Arc::new(SpillBucket {
+                disk: self.disk.clone(),
+                compression: self.compression,
+                file: Mutex::default(),
+                _fds: fds,
+            })));
+            return self.buckets.len() - 1;
+        }
         table_id as usize % self.buckets.len()
     }
 
-    /// Appends the rows of one table to its bucket and releases their memory. The
-    /// copies of the rows that are made on the way are not charged. This is CPU-bound
-    /// and blocks on file I/O.
-    pub(crate) fn write(
-        &self,
-        table_id: TableId,
-        rows: Vec<ChargedBatch>,
-        size: RowGroupSize,
-    ) -> Result<SpillExtent> {
+    pub(crate) fn bucket(&self, bucket: usize) -> Result<Arc<SpillBucket>> {
+        let bucket = self.buckets.get(bucket).cloned().flatten();
+        bucket.context(error::UnexpectedSnafu {
+            violated: "missing export spill file",
+        })
+    }
+
+    /// Gives up a bucket. Dropping the returned reference deletes the file unless a
+    /// reader still has it, so it must be dropped where file I/O may block. The same
+    /// holds for `self` while it has buckets.
+    pub(crate) fn remove(&mut self, bucket: usize) -> Option<Arc<SpillBucket>> {
+        self.buckets.get_mut(bucket)?.take()
+    }
+}
+
+/// A file for the rows of one or more tables.
+pub(crate) struct SpillBucket {
+    disk: Arc<DiskManager>,
+    compression: SpillCompression,
+    /// Created on first use. The lock is held only for file I/O, so that tables of
+    /// different buckets are written in parallel.
+    file: Mutex<Option<BucketFile>>,
+    /// Released after the file is closed, since fields are dropped in order.
+    _fds: OwnedSemaphorePermit,
+}
+
+struct BucketFile {
+    file: Arc<dyn SpillFile>,
+    length: u64,
+}
+
+impl SpillBucket {
+    /// Appends the rows of one table and releases their memory. The copies of the rows
+    /// that are made on the way are not charged. This is CPU-bound and blocks on file
+    /// I/O.
+    pub(crate) fn write(&self, rows: Vec<ChargedBatch>, size: RowGroupSize) -> Result<SpillExtent> {
         let batch = merge(&rows)?;
         // Arrow does not copy a single batch, so its charge has to outlast it.
         let shared_rows = (rows.len() == 1).then_some(rows);
@@ -129,32 +171,29 @@ impl SpillBuckets {
         drop(batch);
         drop(shared_rows);
 
-        let mut bucket = self.buckets[self.bucket_of(table_id)].lock();
-        let bucket = match &mut *bucket {
-            Some(bucket) => bucket,
-            bucket => {
-                let file = self
+        let mut file = self.file.lock();
+        let file = match &mut *file {
+            Some(file) => file,
+            file => file.insert(BucketFile {
+                file: self
                     .disk
                     .create_tmp_file("exporting logical tables")
-                    .map_err(spill_error)?;
-                let writer = file.open_writer().map_err(spill_error)?;
-                bucket.insert(SpillBucket {
-                    file,
-                    writer,
-                    length: 0,
-                })
-            }
+                    .map_err(spill_error)?,
+                length: 0,
+            }),
         };
-        bucket.writer.write_all(&stream).map_err(spill_error)?;
+        // The writer is closed again right away, since readers need its descriptor.
+        let mut writer = file.file.open_writer().map_err(spill_error)?;
+        writer.write_all(&stream).map_err(spill_error)?;
         let extent = SpillExtent {
-            offset: bucket.length,
+            offset: file.length,
             length: stream.len() as u64,
             size: RowGroupSize {
                 memory_bytes,
                 ..size
             },
         };
-        bucket.length += extent.length;
+        file.length += extent.length;
         Ok(extent)
     }
 
@@ -180,51 +219,30 @@ impl SpillBuckets {
         };
         Ok(buffers + batch_header_size(batch))
     }
-
-    /// Returns a reader of `extents`, which are in the bucket of `table_id`. It keeps
-    /// the file alive.
-    pub(crate) fn reader(
-        &self,
-        table_id: TableId,
-        extents: Vec<SpillExtent>,
-    ) -> Result<SpillReader> {
-        let bucket = self.buckets[self.bucket_of(table_id)].lock();
-        let bucket = bucket.as_ref().context(error::UnexpectedSnafu {
-            violated: "missing export spill file",
-        })?;
-        Ok(SpillReader {
-            file: bucket.file.clone(),
-            extents,
-        })
-    }
-
-    /// Deletes the file of `bucket` unless a reader still has it, which then deletes
-    /// it. This blocks on file I/O.
-    pub(crate) fn remove(&self, bucket: usize) {
-        *self.buckets[bucket].lock() = None;
-    }
-
-    /// Deletes all files like [`Self::remove`].
-    pub(crate) fn remove_all(&self) {
-        for bucket in 0..self.buckets.len() {
-            self.remove(bucket);
-        }
-    }
 }
 
 /// Reads spilled rows of one table. This may be the last owner of the file, so it must
 /// be dropped where file I/O may block, like [`Self::read`] does.
 pub(crate) struct SpillReader {
-    file: Arc<dyn SpillFile>,
-    extents: Vec<SpillExtent>,
+    pub(crate) bucket: Arc<SpillBucket>,
+    pub(crate) extents: Vec<SpillExtent>,
 }
 
 impl SpillReader {
     /// Reads one batch for each extent, in order. This blocks on file I/O.
     pub(crate) fn read(self) -> Result<Vec<RecordBatch>> {
-        let path = self.file.path().context(error::UnexpectedSnafu {
-            violated: "export spill file is not local",
-        })?;
+        let file = self
+            .bucket
+            .file
+            .lock()
+            .as_ref()
+            .map(|file| file.file.clone());
+        let path = file
+            .as_ref()
+            .and_then(|file| file.path())
+            .context(error::UnexpectedSnafu {
+                violated: "export spill file is missing or not local",
+            })?;
         let file = File::open(path)
             .map_err(ArrowError::from)
             .context(error::ComputeArrowSnafu)?;
@@ -301,17 +319,42 @@ mod tests {
     };
     use arrow::buffer::OffsetBuffer;
     use arrow::datatypes::{Field, UInt32Type};
+    use datafusion::execution::disk_manager::DiskManagerBuilder;
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::statement::export_logical_tables::memory::batch_memory_size;
-    use crate::statement::export_logical_tables::tests::TestResources;
+    use crate::statement::export_logical_tables::memory::{
+        EXPORT_FDS, ExportMemoryLimits, batch_memory_size,
+    };
+    use crate::statement::export_logical_tables::tests::{AMPLE, TestResources};
 
     const COMPRESSIONS: [SpillCompression; 3] = [
         SpillCompression::Uncompressed,
         SpillCompression::Lz4Frame,
         SpillCompression::Zstd,
     ];
+
+    /// Returns a bucket that has no other one next to it.
+    async fn bucket(resources: &TestResources, compression: SpillCompression) -> Arc<SpillBucket> {
+        let mut spill = buckets(resources, compression).await;
+        let bucket = spill.assign(1);
+        spill.remove(bucket).unwrap()
+    }
+
+    async fn buckets(resources: &TestResources, compression: SpillCompression) -> SpillBuckets {
+        let (memory, disk) = (resources.memory.clone(), resources.disk.clone());
+        let token = CancellationToken::new();
+        let (_, fds) = memory.reserve_export(0, &token).await.unwrap();
+        SpillBuckets::new(disk, compression, memory, fds)
+    }
+
+    fn read(bucket: &Arc<SpillBucket>, extent: SpillExtent) -> Result<Vec<RecordBatch>> {
+        let reader = SpillReader {
+            bucket: bucket.clone(),
+            extents: vec![extent],
+        };
+        reader.read()
+    }
 
     async fn charged(resources: &TestResources, batch: &RecordBatch) -> ChargedBatch {
         let bytes = batch_memory_size(batch);
@@ -343,12 +386,12 @@ mod tests {
         };
         let mut lengths = Vec::new();
         for compression in COMPRESSIONS {
-            let spill = SpillBuckets::new(resources.disk.clone(), compression, 1);
+            let bucket = bucket(&resources, compression).await;
             let rows = || async { vec![charged(&resources, &batch).await] };
-            let extent = spill.write(1, rows().await, size).unwrap();
-            let second = spill.write(1, rows().await, size).unwrap();
+            let extent = bucket.write(rows().await, size).unwrap();
+            let second = bucket.write(rows().await, size).unwrap();
             lengths.push(extent.length);
-            let read = |extent| spill.reader(1, vec![extent]).unwrap().read();
+            let read = |extent| read(&bucket, extent);
             assert_eq!(read(extent).unwrap(), std::slice::from_ref(&batch));
             assert_eq!(read(second).unwrap(), std::slice::from_ref(&batch));
 
@@ -369,10 +412,10 @@ mod tests {
 
             // Some of these lengths are right after the schema, the dictionary or the
             // rows, where Arrow reports the end of the stream and no error.
-            let path = spill.reader(1, Vec::new()).unwrap().file;
+            let file = bucket.file.lock().as_ref().unwrap().file.clone();
             let file = File::options()
                 .write(true)
-                .open(path.path().unwrap())
+                .open(file.path().unwrap())
                 .unwrap();
             for length in (0..extent.length).rev() {
                 file.set_len(length).unwrap();
@@ -417,7 +460,7 @@ mod tests {
         ])
         .unwrap();
         for compression in COMPRESSIONS {
-            let spill = SpillBuckets::new(resources.disk.clone(), compression, 1);
+            let bucket = bucket(&resources, compression).await;
             for parts in [1, 4] {
                 let mut rows = Vec::new();
                 for part in 0..parts {
@@ -428,9 +471,9 @@ mod tests {
                     rows: ROWS,
                     ..Default::default()
                 };
-                let extent = spill.write(1, rows, size).unwrap();
+                let extent = bucket.write(rows, size).unwrap();
                 assert_eq!(resources.memory.in_use().0, 0);
-                let read = spill.reader(1, vec![extent]).unwrap().read().unwrap();
+                let read = read(&bucket, extent).unwrap();
                 assert!(read[0] == batch);
                 let (used, reported) = (batch_memory_size(&read[0]), extent.size.memory_bytes);
                 assert!(used <= reported, "{compression}: {used} {reported}");
@@ -477,7 +520,7 @@ mod tests {
         let resources = TestResources::default();
         let batch = message(ROWS);
         for compression in COMPRESSIONS {
-            let spill = SpillBuckets::new(resources.disk.clone(), compression, 1);
+            let bucket = bucket(&resources, compression).await;
             for slices in [1, 3] {
                 let mut rows = Vec::new();
                 for slice in 0..slices {
@@ -491,8 +534,8 @@ mod tests {
                     rows: slices * 100,
                     ..Default::default()
                 };
-                let extent = spill.write(1, rows, size).unwrap();
-                let read = spill.reader(1, vec![extent]).unwrap().read().unwrap();
+                let extent = bucket.write(rows, size).unwrap();
+                let read = read(&bucket, extent).unwrap();
                 assert!(read[0] == expected);
                 let (used, reported) = (batch_memory_size(&read[0]), extent.size.memory_bytes);
                 assert!(used <= reported, "{compression}: {used} {reported}");
@@ -500,5 +543,30 @@ mod tests {
                 assert!(reported < limit, "{compression}: {reported} {limit}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn tables_share_buckets_once_no_descriptors_are_left() {
+        let resources = TestResources::new(
+            ExportMemoryLimits {
+                // Two exports may start, or one export may have two buckets.
+                max_open_fds: 2 * EXPORT_FDS as usize,
+                ..AMPLE
+            },
+            DiskManagerBuilder::default(),
+        );
+        let available = || resources.memory.available_fds();
+        let mut spill = buckets(&resources, SpillCompression::Lz4Frame).await;
+        assert_eq!(available(), 4);
+        // Another bucket would not leave enough for an export to start.
+        assert_eq!([7, 8, 9].map(|table_id| spill.assign(table_id)), [0, 0, 0]);
+        assert_eq!(available(), 4);
+
+        let memory = resources.memory.clone();
+        let token = CancellationToken::new();
+        let second = memory.reserve_export(0, &token).await.unwrap();
+        assert_eq!(spill.assign(10), 0);
+        drop((second, spill));
+        assert_eq!(available(), 6);
     }
 }

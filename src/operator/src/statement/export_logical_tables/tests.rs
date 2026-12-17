@@ -39,7 +39,7 @@ pub(crate) struct TestResources {
     pub(crate) memory: Arc<ExportMemory>,
     pub(crate) disk: Arc<DiskManager>,
     pub(crate) compression: SpillCompression,
-    max_open_files: usize,
+    max_open_fds: usize,
 }
 
 impl TestResources {
@@ -48,7 +48,7 @@ impl TestResources {
             memory: ExportMemory::new(limits),
             disk: Arc::new(disk.build().unwrap()),
             compression: SpillCompression::Uncompressed,
-            max_open_files: limits.max_open_files,
+            max_open_fds: limits.max_open_fds,
         }
     }
 
@@ -59,14 +59,13 @@ impl TestResources {
         limits: LogicalTableExportLimits,
         token: &CancellationToken,
     ) -> Result<TableExporter> {
-        let tables = unit.logical_tables.clone();
-        let spill = SpillBuckets::new(self.disk.clone(), self.compression, tables.len());
         TableExporter::try_new(
-            tables,
+            unit.logical_tables.clone(),
             destination,
             limits,
             self.memory.clone(),
-            spill,
+            self.disk.clone(),
+            self.compression,
             token,
         )
         .await
@@ -89,7 +88,7 @@ impl TestResources {
     /// Asserts that no export holds memory or files.
     pub(crate) fn assert_idle(&self) {
         assert_eq!(self.memory.in_use(), (0, 0, 0));
-        assert_eq!(self.memory.available_files(), self.max_open_files);
+        assert_eq!(self.memory.available_fds(), self.max_open_fds);
         assert_eq!(self.disk.used_disk_space(), 0);
         assert_eq!(self.disk.spilling_progress().active_files_count, 0);
     }
@@ -101,7 +100,7 @@ pub(crate) const AMPLE: ExportMemoryLimits = ExportMemoryLimits {
     encode_bytes: 256 * 1024 * 1024,
     output_bytes: 128 * 1024 * 1024,
     encode_workers: 4,
-    max_open_files: 128,
+    max_open_fds: 256,
 };
 
 impl Default for TestResources {
