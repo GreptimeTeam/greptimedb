@@ -34,7 +34,7 @@ use crate::compaction::find_dynamic_options;
 use crate::error::{Error, InvalidRequestSnafu, RegionBusySnafu, Result, WorkerStoppedSnafu};
 use crate::manifest::action::RegionEdit;
 use crate::metrics::SERIES_INDEX_FAILURES_TOTAL;
-use crate::region::{MitoRegion, MitoRegionRef, RegionLeaderState, RegionMapRef, RegionRoleState};
+use crate::region::{MitoRegion, MitoRegionRef, RegionMapRef};
 use crate::request::{
     BackgroundNotify, RegionEditOutcome, RegionEditResult, Waiters, WorkerRequest,
     WorkerRequestWithTime,
@@ -526,9 +526,13 @@ impl SeriesIndexTask {
 
     async fn maintain_region(&mut self, region: MitoRegionRef, periodic: bool) {
         let version = region.version();
+        // Ordinary edits append files or update samples independently of series indexes, so an
+        // Editing region still admits maintenance. Staged edits belong to another manifest and
+        // are excluded by the stored edit kind.
         if version.options.sst_format != Some(crate::sst::FormatType::Narthex)
             || version.has_pending_tails()
-            || region.state() != RegionRoleState::Leader(RegionLeaderState::Writable)
+            || !region.can_run_series_index_maintenance()
+            || region.manifest_ctx.awaits_leader_lease()
             || !self.state.is_running()
         {
             return;
