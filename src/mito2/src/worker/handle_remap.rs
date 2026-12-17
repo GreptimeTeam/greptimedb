@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common_error::ext::BoxedError;
-use common_telemetry::{info, warn};
+use common_telemetry::{debug, info, warn};
 use futures::StreamExt;
 use futures::future::try_join_all;
 use futures::stream::FuturesUnordered;
@@ -320,7 +320,7 @@ async fn stage_manifest(
         storage.put(&key, bytes).await?;
         (encode, start.elapsed())
     };
-    info!("Staged manifest, target: {region_id}, encode: {encode:?}, upload: {upload:?}");
+    debug!("Staged manifest, target: {region_id}, encode: {encode:?}, upload: {upload:?}");
     Ok((region_id, key))
 }
 
@@ -337,7 +337,7 @@ async fn stream_manifest(
     // Backpressure can park the encoder. Bound these blocking tasks with UPLOAD_SLOTS
     // rather than occupying the compaction pool while waiting for object storage.
     let encoder = common_runtime::spawn_blocking_global(move || {
-        let mut output = ManifestChunks::<CHUNK_SIZE> {
+        let mut output = ManifestChunkWriter::<CHUNK_SIZE> {
             sender,
             bytes: Vec::new(),
             blocked: Duration::ZERO,
@@ -389,13 +389,13 @@ async fn upload_manifest_chunks(
 }
 
 /// Splits serde's synchronous writes at chunk boundaries, including inside a JSON string.
-struct ManifestChunks<const SIZE: usize> {
+struct ManifestChunkWriter<const SIZE: usize> {
     sender: mpsc::Sender<Vec<u8>>,
     bytes: Vec<u8>,
     blocked: Duration,
 }
 
-impl<const SIZE: usize> Write for ManifestChunks<SIZE> {
+impl<const SIZE: usize> Write for ManifestChunkWriter<SIZE> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let len = bytes.len().min(SIZE - self.bytes.len());
         self.bytes.extend_from_slice(&bytes[..len]);
@@ -461,9 +461,9 @@ mod tests {
         assert_eq!(slots.available_permits(), 2);
     }
 
-    struct FailWriteWhenFull(Arc<Notify>);
+    struct FailWhenFullWriter(Arc<Notify>);
 
-    impl MockWrite for FailWriteWhenFull {
+    impl MockWrite for FailWhenFullWriter {
         async fn write(&mut self, _: Buffer) -> MockResult<()> {
             self.0.notified().await;
             Err(MockError::new(ErrorKind::Unexpected, "write failed"))
@@ -484,7 +484,7 @@ mod tests {
         let ready = full.clone();
         let layer = MockLayerBuilder::default()
             .writer_factory(Arc::new(move |_, _, _| {
-                Box::new(FailWriteWhenFull(ready.clone()))
+                Box::new(FailWhenFullWriter(ready.clone()))
             }))
             .build()
             .unwrap();
@@ -516,7 +516,7 @@ mod tests {
     #[test]
     fn test_remap_manifest_chunks_split_inside_json_string() {
         let (sender, mut chunks) = mpsc::channel(8);
-        let mut output = ManifestChunks::<5> {
+        let mut output = ManifestChunkWriter::<5> {
             sender,
             bytes: Vec::new(),
             blocked: Duration::ZERO,

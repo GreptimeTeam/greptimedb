@@ -660,13 +660,13 @@ async fn test_remap_manifests_success_with_format(flat_format: bool) {
     assert_eq!(new_manifest_2.files.len(), 3);
 }
 
-struct FailStagingClose {
+struct FailStagingCloseWriter {
     inner: Writer,
     gate: Arc<Gate>,
     aborted: Arc<AtomicBool>,
 }
 
-impl Write for FailStagingClose {
+impl Write for FailStagingCloseWriter {
     async fn write(&mut self, bytes: Buffer) -> MockResult<()> {
         self.inner.write(bytes).await
     }
@@ -697,7 +697,7 @@ async fn test_remap_manifests_retry_after_failed_upload() {
             let fail = AtomicBool::new(true);
             move |path, _, inner| {
                 if path.contains("/staging/blob/") && fail.swap(false, Ordering::Relaxed) {
-                    Box::new(FailStagingClose {
+                    Box::new(FailStagingCloseWriter {
                         inner,
                         gate: gate.clone(),
                         aborted: aborted.clone(),
