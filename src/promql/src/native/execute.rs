@@ -1107,8 +1107,8 @@ struct HeldChunk {
 }
 
 impl HeldInput {
-    /// Holds `chunk`, reserving its charge before keeping it so a refused chunk leaves nothing
-    /// behind.
+    /// Holds `chunk`, reserving its charge in `buffer` before keeping it. A failed hold is
+    /// terminal: the allocation map may have grown before the error returns.
     fn hold(&mut self, chunk: NativeChunk, buffer: &mut NodeBuffer) -> Result<()> {
         let (allocations, beside) = match &chunk {
             NativeChunk::Evaluated(chunk) => {
@@ -1147,17 +1147,14 @@ impl HeldInput {
         };
         let entry = std::mem::size_of::<(usize, (usize, usize))>();
         let map_capacity = self.allocations.capacity();
-        let map_growth = if self.allocations.len().saturating_add(fresh_count) > map_capacity {
-            self.allocations.try_reserve(fresh_count).map_err(|error| {
-                DataFusionError::Execution(format!("cannot hold a pending input chunk: {error}"))
-            })?;
-            self.allocations
-                .capacity()
-                .saturating_sub(map_capacity)
-                .saturating_mul(entry)
-        } else {
-            0
-        };
+        self.allocations.try_reserve(fresh_count).map_err(|error| {
+            DataFusionError::Execution(format!("cannot hold a pending input chunk: {error}"))
+        })?;
+        let map_growth = self
+            .allocations
+            .capacity()
+            .saturating_sub(map_capacity)
+            .saturating_mul(entry);
         let bytes = beside
             .saturating_add(fresh)
             .saturating_add(map_growth)
@@ -1166,19 +1163,7 @@ impl HeldInput {
                     .saturating_sub(capacity)
                     .saturating_mul(std::mem::size_of::<HeldChunk>()),
             );
-        if let Err(error) = buffer.grow(bytes) {
-            if map_growth > 0 {
-                self.allocations.shrink_to_fit();
-                let refund = map_capacity
-                    .saturating_sub(self.allocations.capacity())
-                    .saturating_mul(entry);
-                if refund > 0 {
-                    buffer.shrink(refund)?;
-                    self.bytes = self.bytes.saturating_sub(refund);
-                }
-            }
-            return Err(error);
-        }
+        buffer.grow(bytes)?;
         self.chunks
             .try_reserve_exact(target.saturating_sub(self.chunks.len()))
             .map_err(|error| {

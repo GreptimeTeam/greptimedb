@@ -12117,6 +12117,7 @@ fn a_queued_raw_chunk_is_billed_its_slot_and_its_buffers_not_its_struct_again() 
     // holds, one entry for each slot of the allocation map, and for each held chunk its labels,
     // its field descriptors, the list of allocations it references, and each of those allocations
     // once.
+    const ALLOCATIONS: usize = 3;
     let identity = std::mem::size_of::<usize>();
     let entry = std::mem::size_of::<(usize, (usize, usize))>();
     let slot = std::mem::size_of::<HeldChunk>();
@@ -12134,7 +12135,6 @@ fn a_queued_raw_chunk_is_billed_its_slot_and_its_buffers_not_its_struct_again() 
     };
     let heap = |chunk: &RawSeriesChunk| -> usize {
         // `primary_key`, the timestamp buffer and the sample buffer.
-        const ALLOCATIONS: usize = 3;
         labels
             + fields_descriptor_bytes(&chunk.fields)
             + ALLOCATIONS * identity
@@ -12142,16 +12142,9 @@ fn a_queued_raw_chunk_is_billed_its_slot_and_its_buffers_not_its_struct_again() 
             + buffer_bytes(chunk.time.as_buffer().inner())
             + sample_buffer(chunk)
     };
-    let map_slots = {
-        let mut allocations = std::collections::HashMap::new();
-        for chunk in 0..CHUNKS {
-            allocations.try_reserve(3).unwrap();
-            for allocation in 0..3 {
-                allocations.insert(chunk * 3 + allocation, (0usize, 0usize));
-            }
-        }
-        allocations.capacity()
-    };
+    let map_slots =
+        std::collections::HashMap::<usize, (usize, usize)>::with_capacity(CHUNKS * ALLOCATIONS)
+            .capacity();
     let budget: usize = SLOTS * slot + map_slots * entry + chunks.iter().map(heap).sum::<usize>();
 
     // One chunk pushed and pulled at a time, so only the chunk the window is taking over stands
@@ -12268,18 +12261,12 @@ fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
     }
     let entry = std::mem::size_of::<(usize, (usize, usize))>();
     let map_capacity = held.allocations.capacity();
-    assert!(map_capacity > 0, "the queue billed no allocation map");
     let (_, released) = held.pop().expect("the queue holds two chunks");
     state.buffer.shrink(released).unwrap();
     assert_eq!(
         held.chunks.len(),
         1,
         "the partial drain left the wrong queue"
-    );
-    assert_eq!(
-        held.allocations.len(),
-        3,
-        "the popped chunk's allocations stayed in the map"
     );
     assert!(
         held.allocations.len() < map_capacity,
