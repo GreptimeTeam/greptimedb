@@ -768,6 +768,7 @@ async fn test_direct_set_region_role_exits_staging_state_only() {
         .handle_request(
             region_id,
             RegionRequest::EnterStaging(EnterStagingRequest {
+                requirements: store_api::region_request::RegionRequirements::empty(),
                 partition_directive: StagingPartitionDirective::RejectAllWrites,
             }),
         )
@@ -848,6 +849,7 @@ async fn test_set_region_role_leader_clears_staging_partition_info() {
         .handle_request(
             region_id,
             RegionRequest::EnterStaging(EnterStagingRequest {
+                requirements: store_api::region_request::RegionRequirements::empty(),
                 partition_directive: StagingPartitionDirective::RejectAllWrites,
             }),
         )
@@ -883,6 +885,7 @@ async fn test_set_region_role_follower_clears_staging_partition_info() {
         .handle_request(
             region_id,
             RegionRequest::EnterStaging(EnterStagingRequest {
+                requirements: store_api::region_request::RegionRequirements::empty(),
                 partition_directive: StagingPartitionDirective::RejectAllWrites,
             }),
         )
@@ -918,6 +921,7 @@ async fn test_set_region_role_downgrading_leader_clears_staging_partition_info()
         .handle_request(
             region_id,
             RegionRequest::EnterStaging(EnterStagingRequest {
+                requirements: store_api::region_request::RegionRequirements::empty(),
                 partition_directive: StagingPartitionDirective::RejectAllWrites,
             }),
         )
@@ -953,6 +957,7 @@ async fn test_can_reenter_staging_after_direct_exit_cleanup() {
         .handle_request(
             region_id,
             RegionRequest::EnterStaging(EnterStagingRequest {
+                requirements: store_api::region_request::RegionRequirements::empty(),
                 partition_directive: StagingPartitionDirective::RejectAllWrites,
             }),
         )
@@ -969,6 +974,7 @@ async fn test_can_reenter_staging_after_direct_exit_cleanup() {
         .handle_request(
             region_id,
             RegionRequest::EnterStaging(EnterStagingRequest {
+                requirements: store_api::region_request::RegionRequirements::empty(),
                 partition_directive: StagingPartitionDirective::RejectAllWrites,
             }),
         )

@@ -429,6 +429,7 @@ async fn test_leader_grant_exits_staging() {
     // the staging entry below.
     let sent_before = Instant::now();
     let request = EnterStagingRequest {
+        requirements: store_api::region_request::RegionRequirements::empty(),
         partition_directive: StagingPartitionDirective::RejectAllWrites,
     };
     engine
@@ -445,6 +446,7 @@ async fn test_leader_grant_exits_staging() {
     // A rolled back repartition leaves the region staging, and the next one repeats the entry.
     let sent_before_repeat = Instant::now();
     let request = EnterStagingRequest {
+        requirements: store_api::region_request::RegionRequirements::empty(),
         partition_directive: StagingPartitionDirective::RejectAllWrites,
     };
     engine
@@ -482,6 +484,7 @@ async fn test_promotion_finalization_keeps_new_staging() {
         .unwrap();
     assert!(grant_at(&engine, RegionRole::Leader, Instant::now(), None));
     let request = EnterStagingRequest {
+        requirements: store_api::region_request::RegionRequirements::empty(),
         partition_directive: StagingPartitionDirective::RejectAllWrites,
     };
     engine
@@ -772,6 +775,7 @@ async fn test_ddl_flush_refused_awaiting_leader_lease(#[case] reason: FlushReaso
     let request = || match reason {
         FlushReason::Alter => add_field_request(),
         _ => RegionRequest::EnterStaging(EnterStagingRequest {
+            requirements: store_api::region_request::RegionRequirements::empty(),
             partition_directive: StagingPartitionDirective::RejectAllWrites,
         }),
     };
@@ -1194,6 +1198,7 @@ impl HeldChange {
         let request = match self {
             Self::Alter => add_field_request(),
             Self::FailedEnterStaging => RegionRequest::EnterStaging(EnterStagingRequest {
+                requirements: store_api::region_request::RegionRequirements::empty(),
                 partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
                     float_range_expr("field_0", 0., 100.).as_json_str().unwrap(),
                 ),
@@ -1285,6 +1290,7 @@ async fn test_lease_outside_writable_leader_defers_work(#[case] again: LeaderAga
     } else {
         // Staging with nothing staged, so it ends without a commit.
         let request = RegionRequest::EnterStaging(EnterStagingRequest {
+            requirements: store_api::region_request::RegionRequirements::empty(),
             partition_directive: StagingPartitionDirective::RejectAllWrites,
         });
         engine.handle_request(REGION_ID, request).await.unwrap();
@@ -1607,6 +1613,7 @@ async fn test_deferred_work_kept_across_role_change_while_it_runs() {
     promote_to_await_leader_lease(&engine, REGION_ID).await;
     submit_index_build_retry(&engine, files, Vec::new()).await;
     let request = RegionRequest::EnterStaging(EnterStagingRequest {
+        requirements: store_api::region_request::RegionRequirements::empty(),
         partition_directive: StagingPartitionDirective::RejectAllWrites,
     });
     engine.handle_request(REGION_ID, request).await.unwrap();
@@ -1754,6 +1761,7 @@ async fn test_refused_index_build_retry_is_kept(#[case] refusal: RetryRefusal) {
             .unwrap(),
         RetryRefusal::Staging => {
             let request = RegionRequest::EnterStaging(EnterStagingRequest {
+                requirements: store_api::region_request::RegionRequirements::empty(),
                 partition_directive: StagingPartitionDirective::RejectAllWrites,
             });
             engine.handle_request(REGION_ID, request).await.unwrap();

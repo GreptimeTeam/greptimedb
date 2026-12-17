@@ -2854,6 +2854,7 @@ async fn test_enter_staging_waits_for_picking_logical_cancellation_ack() {
             .handle_request(
                 region_id,
                 RegionRequest::EnterStaging(EnterStagingRequest {
+                    requirements: store_api::region_request::RegionRequirements::empty(),
                     partition_directive: StagingPartitionDirective::RejectAllWrites,
                 }),
             )
@@ -3868,6 +3869,7 @@ async fn test_local_compaction_cancellation_notifies_before_pending_ddl_dispatch
             .handle_request(
                 region_id,
                 RegionRequest::EnterStaging(EnterStagingRequest {
+                    requirements: store_api::region_request::RegionRequirements::empty(),
                     partition_directive: StagingPartitionDirective::RejectAllWrites,
                 }),
             )

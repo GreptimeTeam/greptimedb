@@ -2144,6 +2144,7 @@ async fn test_replayed_ssts_build_index_as_flushed(
         assert_eq!(region.listener.index_builds_stopped(), 0);
         let role = if staging {
             let request = RegionRequest::EnterStaging(EnterStagingRequest {
+                requirements: store_api::region_request::RegionRequirements::empty(),
                 partition_directive: StagingPartitionDirective::RejectAllWrites,
             });
             region

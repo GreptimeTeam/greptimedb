@@ -1036,6 +1036,7 @@ fn enter_staging_request() -> RegionRequest {
         .as_json_str()
         .unwrap();
     RegionRequest::EnterStaging(EnterStagingRequest {
+        requirements: store_api::region_request::RegionRequirements::empty(),
         partition_directive: StagingPartitionDirective::UpdatePartitionExpr(partition_expr),
     })
 }
