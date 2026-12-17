@@ -1990,8 +1990,7 @@ mod tests {
     fn nested_memory_pool_rejects_scoped_reservation_over_the_node_limit() {
         // Node pool of 100B and a looser 4KB flow budget: only the node pool can
         // reject, so a scoped query cannot spend more than the node allows.
-        let node: Arc<dyn MemoryPool> =
-            Arc::new(MetricsMemoryPool::new(100, QueryMemoryPoolPolicy::Greedy));
+        let node: Arc<dyn MemoryPool> = bounded_memory_pool(100, QueryMemoryPoolPolicy::Greedy);
         let flow = bounded_memory_pool(4096, QueryMemoryPoolPolicy::Fair);
         let pool: Arc<dyn MemoryPool> = Arc::new(NestedMemoryPool::new(node.clone(), flow.clone()));
 
@@ -2023,8 +2022,7 @@ mod tests {
     #[test]
     fn nested_memory_pools_share_the_node_budget_across_flows() {
         // One 100B node pool, two independent flows with 4KB budgets each.
-        let node: Arc<dyn MemoryPool> =
-            Arc::new(MetricsMemoryPool::new(100, QueryMemoryPoolPolicy::Greedy));
+        let node: Arc<dyn MemoryPool> = bounded_memory_pool(100, QueryMemoryPoolPolicy::Greedy);
         let flow_a = bounded_memory_pool(4096, QueryMemoryPoolPolicy::Fair);
         let flow_b = bounded_memory_pool(4096, QueryMemoryPoolPolicy::Fair);
         let scope_a: Arc<dyn MemoryPool> =
@@ -2060,8 +2058,7 @@ mod tests {
     fn nested_memory_pool_rolls_back_the_node_charge_when_the_flow_refuses() {
         // Node pool of 1KB and a tight 100B flow budget: the flow is the
         // binding limit, so the node charge must be undone on rejection.
-        let node: Arc<dyn MemoryPool> =
-            Arc::new(MetricsMemoryPool::new(1024, QueryMemoryPoolPolicy::Greedy));
+        let node: Arc<dyn MemoryPool> = bounded_memory_pool(1024, QueryMemoryPoolPolicy::Greedy);
         let flow = bounded_memory_pool(100, QueryMemoryPoolPolicy::Fair);
         let pool: Arc<dyn MemoryPool> = Arc::new(NestedMemoryPool::new(node.clone(), flow.clone()));
 
