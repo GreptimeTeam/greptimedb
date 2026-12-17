@@ -1,0 +1,491 @@
+.agents/skills/greptimedb-create-pr/SKILL.md
+  s_15b02f1dcfa7d3::t_53dee89326bf14 173
+.github/ci/scope-rules.toml
+  s_15b02f1dcfa7d3::t_1f7065d51dbc40 87,89,106
+.github/scripts/query-regression-run.py
+  s_15b02f1dcfa7d3::t_311938f33a637b 47
+AGENTS.md
+  s_15b02f1dcfa7d3::t_db176ba45d7f78 63
+Cargo.lock
+  s_15b02f1dcfa7d3::t_55696fcdf05090 1331-1350,1875,1877,1879,1882-1883,2112,2252,2257,2560,2975,4676,4688-4699,5860,5877-5909,8520,8551,8553,8555,8558,8561-8562,8566,8572,8574,8576,8584-8586,8588-8589,8592,8597,8599,8601,10744,11851,11853,14147,14179-14272,14609,15734,16788-16793,16906-16911,16918
+Cargo.toml
+  s_15b02f1dcfa7d3::t_e9690734ff63e5 49,54,74,183,194,217,222-223,242,247,275-276,288-289,304,378,383,402
+licenserc.toml
+  s_15b02f1dcfa7d3::t_9b2cd54ad82d77 27
+src/cli/Cargo.toml
+  s_15b02f1dcfa7d3::t_61c188a249f437 41
+src/cli/src/common/store.rs
+  s_15b02f1dcfa7d3::t_c0b05872ff314d 22,220-221
+src/cli/src/metadata/snapshot.rs
+  s_15b02f1dcfa7d3::t_30565b5b1e16ee 317-318,322,328-335,516-536,540,558,565,567,578,582,584,610
+src/cmd/Cargo.toml
+  s_15b02f1dcfa7d3::t_752b8ee972c555 84,88
+src/cmd/src/datanode/builder.rs
+  s_15b02f1dcfa7d3::t_469b9ea73d0d0c 23,137
+src/cmd/src/datanode/sst_replace.rs
+  s_15b02f1dcfa7d3::t_49926283b2b78c 295
+src/cmd/src/frontend.rs
+  s_15b02f1dcfa7d3::t_fb648c813b83c0 47,561
+src/cmd/src/standalone.rs
+  s_15b02f1dcfa7d3::t_2f9050451d8a5b 67,771
+src/common/error/src/lib.rs
+  s_15b02f1dcfa7d3::t_bd12a02fd9d35a 25
+src/common/function/src/handlers.rs
+  s_15b02f1dcfa7d3::t_cbe0581d721910 20,143-146
+src/common/meta/Cargo.toml
+  s_15b02f1dcfa7d3::t_a9699a723fa32f 78
+src/common/recordbatch/src/filter.rs
+  s_15b02f1dcfa7d3::t_1fc17461b1c2ff 213-214,216-229
+src/common/recordbatch/src/filter/predicate.rs
+  s_15b02f1dcfa7d3::t_32897b3a9402f6 17,29-30,33,35,56,120-132,213,307-493,713-715,717,763-766,807-1151,1205
+src/common/recordbatch/src/filter/timestamp.rs
+  s_15b02f1dcfa7d3::t_6df46401456651 21,23,73-77,81-84,89-97,138-160,404-417
+src/common/wal/Cargo.toml
+  s_15b02f1dcfa7d3::t_c9a47cd9c64bbc 25
+src/datanode-server/Cargo.toml
+  s_15b02f1dcfa7d3::t_50d18e84790f7f 1-19
+src/datanode-server/src/lib.rs
+  s_15b02f1dcfa7d3::t_259c0f6f27e6ec 26-28,30-31,37,108-110,120,140,143
+src/datanode/Cargo.toml
+  s_15b02f1dcfa7d3::t_a6d478e028cfd0 69
+src/datanode/src/config.rs
+  s_15b02f1dcfa7d3::t_fc14751f62057a 33-34
+src/datanode/src/datanode.rs
+  s_15b02f1dcfa7d3::t_c53f6e6945ca68 67
+src/datanode/src/error.rs
+  s_15b02f1dcfa7d3::t_fba28e6fcdd9b9 99,162
+src/datanode/src/heartbeat.rs
+  s_15b02f1dcfa7d3::t_7ddda8398006b9 44
+src/datanode/src/region_server.rs
+  s_15b02f1dcfa7d3::t_9a01f2270ae176 67,70-71,75,2660
+src/datanode/src/region_server/catalog/inspect.rs
+  s_15b02f1dcfa7d3::t_f65c7019cfcd8b 418-425
+src/datanode/src/region_server/catalog/tests/compaction.rs
+  s_15b02f1dcfa7d3::t_28e30c5a46104c 31
+src/datanode/src/region_server/catalog/tests/manifest.rs
+  s_15b02f1dcfa7d3::t_4466eb410e2aa5 70,182-190
+src/datanode/src/tests.rs
+  s_15b02f1dcfa7d3::t_0a3a7ae0fc45b1 33
+src/frontend-server/Cargo.toml
+  s_15b02f1dcfa7d3::t_743e0f8760d701 1-40
+src/frontend-server/src/lib.rs
+  s_15b02f1dcfa7d3::t_a6bb7016af8cfc 15-19,34-37,62-63,77,575,582,586,610-611,626,666,986,990,1028,1085,1092,1096,1100,1117-1118,1127-1129,1132,1140-1141,1159-1160,1172,1180,1184,1201,1234,1238,1255,1349
+src/frontend-server/src/lifecycle_tests.rs
+  s_15b02f1dcfa7d3::t_622ca05b156167 1-498
+src/frontend/AGENTS.md
+  s_15b02f1dcfa7d3::t_f132b524718e52 16-18,38,80,111,124,147
+src/frontend/Cargo.toml
+  s_15b02f1dcfa7d3::t_0b983091ab457a 8,74,96
+src/frontend/src/error.rs
+  s_15b02f1dcfa7d3::t_636e19db38257e 56,63,202,216,223
+src/frontend/src/frontend.rs
+  s_15b02f1dcfa7d3::t_e20c53ae0ba890 31-33,163,238-240
+src/frontend/src/heartbeat.rs
+  s_15b02f1dcfa7d3::t_c7798044fbe5f6 760-762
+src/frontend/src/instance.rs
+  s_15b02f1dcfa7d3::t_9d3d30a837e499 89-91,94,97-98,138-139,254-268,284-285,927,2010,2012,2131
+src/frontend/src/instance/builder.rs
+  s_15b02f1dcfa7d3::t_ace06923808f6e 56-58,128-130
+src/frontend/src/instance/copy_in.rs
+  s_15b02f1dcfa7d3::t_2c9a71b6a79b7d 24-25,101,122,128
+src/frontend/src/instance/dashboard.rs
+  s_15b02f1dcfa7d3::t_f27dece88521f4 45,49,184,254,305,389,416,467,473,485-488,521
+src/frontend/src/instance/entity_graph.rs
+  s_15b02f1dcfa7d3::t_9720137997e941 232
+src/frontend/src/instance/exemplar.rs
+  s_15b02f1dcfa7d3::t_ae3662b0507daf 40-43
+src/frontend/src/instance/grpc.rs
+  s_15b02f1dcfa7d3::t_d2f0e2ae2c8178 43-46,356,458
+src/frontend/src/instance/influxdb.rs
+  s_15b02f1dcfa7d3::t_17965bc798195d 26-29,59,97,112,178
+src/frontend/src/instance/jaeger.rs
+  s_15b02f1dcfa7d3::t_8fe177827a4538 44,47-48,53
+src/frontend/src/instance/log_handler.rs
+  s_15b02f1dcfa7d3::t_90044a28cdd251 27,30-31,85
+src/frontend/src/instance/logical_batcher.rs
+  s_15b02f1dcfa7d3::t_445025df8eb197 19-23,68-69
+src/frontend/src/instance/logs.rs
+  s_15b02f1dcfa7d3::t_d92bc58affd929 22-24
+src/frontend/src/instance/opentsdb.rs
+  s_15b02f1dcfa7d3::t_d7190f9cc49048 24-27
+src/frontend/src/instance/otlp.rs
+  s_15b02f1dcfa7d3::t_07a975fa20a091 40-47,50,114,185,205,240,407,445
+src/frontend/src/instance/otlp/README.md
+  s_15b02f1dcfa7d3::t_d38e7233beb2e0 68,86-88,105,263-264
+src/frontend/src/instance/otlp/trace_ingest.rs
+  s_15b02f1dcfa7d3::t_b8f88104ea437c 37-45,2209,2463
+src/frontend/src/instance/otlp/trace_types.rs
+  s_15b02f1dcfa7d3::t_2347f13ec2d4c1 17-18,97,265
+src/frontend/src/instance/prom_store.rs
+  s_15b02f1dcfa7d3::t_fa55adbc093204 49-57,528,563,640
+src/frontend/src/instance/promql.rs
+  s_15b02f1dcfa7d3::t_99028ac194c906 32
+src/frontend/src/instance/promql_rollup_cache.rs
+  s_15b02f1dcfa7d3::t_711687f0d3a05c 36
+src/frontend/src/promql_query_cache.rs
+  s_15b02f1dcfa7d3::t_24bf21a4088777 46
+src/frontend/src/service_config/mysql.rs
+  s_15b02f1dcfa7d3::t_4a075b0b75cfaa 16
+src/frontend/src/service_config/pending_rows_batcher.rs
+  s_15b02f1dcfa7d3::t_41237a1d891bbf 20,114,119
+src/frontend/src/service_config/postgres.rs
+  s_15b02f1dcfa7d3::t_90bebc16f645e1 17-18
+src/frontend/src/service_config/prom_store.rs
+  s_15b02f1dcfa7d3::t_eb7f85fca83e81 20
+src/log-store/Cargo.toml
+  s_15b02f1dcfa7d3::t_a702fa6ad29ac5 50
+src/log-store/src/error.rs
+  s_15b02f1dcfa7d3::t_ee08e70e748df8 18,28-65
+src/log-store/src/raft_engine/backend.rs
+  s_15b02f1dcfa7d3::t_aceab5166fe551 37,39-40,42-45,58-72,96-113,115-118
+src/meta-srv/src/gc/candidate.rs
+  s_15b02f1dcfa7d3::t_fe0b143917cebb 84-95
+src/meta-srv/src/gc/handler.rs
+  s_15b02f1dcfa7d3::t_fbeccbbf473882 404-407,517-643
+src/meta-srv/src/gc/mock/basic.rs
+  s_15b02f1dcfa7d3::t_e83ea3c2b8e124 15,29,75,140,232,270-341
+src/meta-srv/src/gc/mock/candidate_select.rs
+  s_15b02f1dcfa7d3::t_92576dc7482123 25,123,189-256
+src/meta-srv/src/gc/mock/concurrent.rs
+  s_15b02f1dcfa7d3::t_0d22b7cf0eb198 29,49,146,247,359,513
+src/meta-srv/src/gc/mock/full_list.rs
+  s_15b02f1dcfa7d3::t_e79f670c487764 43,118,222
+src/meta-srv/src/gc/mock/integration.rs
+  s_15b02f1dcfa7d3::t_5fc721006c69f7 15,55
+src/meta-srv/src/gc/mock/misc.rs
+  s_15b02f1dcfa7d3::t_5d35faa953502c 22,24,118-120
+src/meta-srv/src/gc/procedure.rs
+  s_15b02f1dcfa7d3::t_5a3555e7469c62 30,52-53,393-394,396-397,401-402,406-414,416-419,422-423,426,539-547,549,553-579,581,1045-1047,1049-1060,1122-1125,1135,1137-1138,1142,1145,1364,1379-1380,1388-1409,1419,1436-1437,1440,1442-1443,1447,1449-1450,1563-1852
+src/meta-srv/src/gc/scheduler.rs
+  s_15b02f1dcfa7d3::t_3a0b19c152761c 42,330-331,895,897
+src/meta-srv/src/gc/util.rs
+  s_15b02f1dcfa7d3::t_e4128c4ac9757f 15-16,20,22-23,26-62
+src/mito-codec/src/primary_key_filter.rs
+  s_15b02f1dcfa7d3::t_7d0f8ce583b61d 15,135-137,176-177,184,221,608-660
+src/mito-codec/src/row_converter/sparse.rs
+  s_15b02f1dcfa7d3::t_7b5462bf9c3cc3 157-173,1058-1061,1092-1095
+src/mito2/src/compaction/compactor.rs
+  s_15b02f1dcfa7d3::t_26f6de80dcb47b 568-569,640
+src/mito2/src/compaction/compactor/remote_publication.rs
+  s_15b02f1dcfa7d3::t_9a9fe3d1edfb03 140,158-162,249,253,290-291
+src/mito2/src/compaction/compactor/remote_publication/tests.rs
+  s_15b02f1dcfa7d3::t_9d2f462961f735 57,69
+src/mito2/src/compaction/scheduler/remote.rs
+  s_15b02f1dcfa7d3::t_78b029202ae12b 399,566
+src/mito2/src/compaction/scheduler_test.rs
+  s_15b02f1dcfa7d3::t_55f05eb39eadce 1157,1512,4021
+src/mito2/src/engine.rs
+  s_15b02f1dcfa7d3::t_05e40e8f0b16d2 692,722-723,2428,2444,2483,2496,2507,2518,2529
+src/mito2/src/engine/apply_staging_manifest_test.rs
+  s_15b02f1dcfa7d3::t_f5a5137f95f2f4 127-133,1776-1783
+src/mito2/src/engine/basic_test.rs
+  s_15b02f1dcfa7d3::t_e9a0f4de1dc1ce 2312
+src/mito2/src/engine/bump_committed_sequence_test.rs
+  s_15b02f1dcfa7d3::t_68335113c0a9ad 80
+src/mito2/src/engine/catchup_test.rs
+  s_15b02f1dcfa7d3::t_c5c6934bdaf979 269
+src/mito2/src/engine/compaction_test.rs
+  s_15b02f1dcfa7d3::t_87078f3b1ea3b1 2875-2882
+src/mito2/src/engine/copy_region_from_test.rs
+  s_15b02f1dcfa7d3::t_d38217fa4d5721 184,218,953,1197,1411-1418,1444-1451
+src/mito2/src/engine/edit_region_test.rs
+  s_15b02f1dcfa7d3::t_afe3bdcce502cd 110,162-169,275,406,520,532,809,875,984,1022,1099,1199-1207,1297,2027-2031,2257,2266-2267,2417-2418,2521-2524
+src/mito2/src/engine/file_ref_test.rs
+  s_15b02f1dcfa7d3::t_7fd818c2d23afd 110,216
+src/mito2/src/engine/flush_test.rs
+  s_15b02f1dcfa7d3::t_e4336c1e4afad6 946
+src/mito2/src/engine/index_build_test.rs
+  s_15b02f1dcfa7d3::t_26fa413839b406 922,3427-3429,3436,3440-3442,3456-3465,3474,3720,3801,3923,4079,4099
+src/mito2/src/engine/lease_test.rs
+  s_15b02f1dcfa7d3::t_93dd9df1db15c4 32,36-37,425-481,1610,1625
+src/mito2/src/engine/merge_mode_test.rs
+  s_15b02f1dcfa7d3::t_290ee9a7d5e946 123
+src/mito2/src/engine/metadata_aggr_test.rs
+  s_15b02f1dcfa7d3::t_b84f3a634d47f9 705,819,1060,1224,2817,3116
+src/mito2/src/engine/object_store_wal_test.rs
+  s_15b02f1dcfa7d3::t_014c3882bf3323 2334
+src/mito2/src/engine/remap_manifests_test.rs
+  s_15b02f1dcfa7d3::t_2d7af61aa9a352 314-321,383-493,515-522
+src/mito2/src/engine/scan_test.rs
+  s_15b02f1dcfa7d3::t_2be81c135dd782 3345-3369,3438-3462,4565
+src/mito2/src/engine/staging_test.rs
+  s_15b02f1dcfa7d3::t_5bfcc24d605956 36,62-63,864,872,892,906,919,1270-1274,1276-1288,1290-1312,1316-1318,1320-1322,1324-1325,1332,1334-1388,1390-1391,1394-1402,1668
+src/mito2/src/engine/sync_test.rs
+  s_15b02f1dcfa7d3::t_65e70dd04213b3 206
+src/mito2/src/flush.rs
+  s_15b02f1dcfa7d3::t_74572b8e5e31ad 70,522,536,891,920-932,1307-1308,1333-1334
+src/mito2/src/gc.rs
+  s_15b02f1dcfa7d3::t_5c59832f848a62 393,414-416,440-441,455-457,533,538-564,587-592,791
+src/mito2/src/gc/worker_test.rs
+  s_15b02f1dcfa7d3::t_674b297d7e9301 47,324,666,702-703,708-713,715-717,719-725,741-743,745-753,756-767,846,882,1472
+src/mito2/src/manifest/action.rs
+  s_15b02f1dcfa7d3::t_60ffac33ef9a97 18,97,105,517,793,795-802,1274,1307,1710-1711,1790-1797,1816,1822,1828,1863
+src/mito2/src/manifest/checkpointer.rs
+  s_15b02f1dcfa7d3::t_87f4d04fcd1912 16,22,29,34-36,52,62-88,92,99-105,107,111-126,152-168,187-188,268-269,273-278,280-288,336-340,362-389
+src/mito2/src/manifest/manager.rs
+  s_15b02f1dcfa7d3::t_7607fb02839be2 133,222-225,723-728,906-914,1162
+src/mito2/src/manifest/storage.rs
+  s_15b02f1dcfa7d3::t_5e7c5ece0f7d8b 489-490,496-500,649
+src/mito2/src/manifest/storage/checkpoint.rs
+  s_15b02f1dcfa7d3::t_541bd90cbc5071 31-33,62-68,125-126,173-179,313-314,317-318,320-342,344-351,363,366,372-373
+src/mito2/src/manifest/storage/delta.rs
+  s_15b02f1dcfa7d3::t_2d1dd0437fb9ec 34-35,216-221,314-331,333-335,348,354-355,364-370,381
+src/mito2/src/manifest/storage/staging.rs
+  s_15b02f1dcfa7d3::t_219c5505e711af 20,96-98
+src/mito2/src/manifest/storage/utils.rs
+  s_15b02f1dcfa7d3::t_cb0337bc4cec99 15-16,19,27-87,122-144,153,169-505
+src/mito2/src/manifest/tests/checkpoint.rs
+  s_15b02f1dcfa7d3::t_4c53a1d7b9e14a 314,381,768-798
+src/mito2/src/manifest/tests/compatibility.rs
+  s_15b02f1dcfa7d3::t_5832ea0f706544 74,94,124
+src/mito2/src/manifest/tests/conditional.rs
+  s_15b02f1dcfa7d3::t_6891a8c643d510 46,160-166,596-626
+src/mito2/src/region.rs
+  s_15b02f1dcfa7d3::t_6431b0b0b9f8a4 76-77,546,578,583-584,680-683,823,827-829,842-844,865,1866-1868,1918,1924,1942-1954,2295,2439,2717-2721,3235-3237,3885,3968-3982,4285-4293,4342,4400,4486,4685
+src/mito2/src/region/catchup.rs
+  s_15b02f1dcfa7d3::t_645996b88bdd52 275,279,640,801
+src/mito2/src/region/opener.rs
+  s_15b02f1dcfa7d3::t_8c3b19cf40d324 2061
+src/mito2/src/remap_manifest.rs
+  s_15b02f1dcfa7d3::t_abc41335accdf5 844,847
+src/mito2/src/request.rs
+  s_15b02f1dcfa7d3::t_acb4ffc76f5f40 70,1724
+src/mito2/src/series_index/columnar/codec.rs
+  s_15b02f1dcfa7d3::t_19a5dd61fbd517 318,328-336
+src/mito2/src/series_index/columnar/reader.rs
+  s_15b02f1dcfa7d3::t_37d74c3b571b36 41,388-420,422-446,453,456,494,499,521-522
+src/mito2/src/series_index/columnar/tests.rs
+  s_15b02f1dcfa7d3::t_ee8b7c8dddac6e 38,45,50,52,2320-2329,2334,2336,2378,2413-2565
+src/mito2/src/series_index/columnar/writer.rs
+  s_15b02f1dcfa7d3::t_30c87c456716b4 17-18,21-22,52,57-77,193,196,206,218,496-535,540
+src/mito2/src/series_index/columnar/writer/merge.rs
+  s_15b02f1dcfa7d3::t_cf3021f0f416a4 1-295
+src/mito2/src/series_index/samples/tests.rs
+  s_15b02f1dcfa7d3::t_0492b7b7cd29b4 2538-2539
+src/mito2/src/series_index/task.rs
+  s_15b02f1dcfa7d3::t_0f9775f31c9dc1 17,203-206,209,211,216-257,276,361-369,405,460,463,576-637,658-662,666,671-673,678-684
+src/mito2/src/sst/file_metadata.rs
+  s_15b02f1dcfa7d3::t_64ad5887c44144 72-85,207-212,221,223-227
+src/mito2/src/sst/index.rs
+  s_15b02f1dcfa7d3::t_56ec1b95c7aa14 1448,2018
+src/mito2/src/sst/narthex.rs
+  s_15b02f1dcfa7d3::t_f3840d4e0920b8 41,701-705,708-729,777,785,794
+src/mito2/src/sst/parquet/metadata.rs
+  s_15b02f1dcfa7d3::t_8dd5a0d2eddf82 15,60-67,112-119,121-127,137-141,147-148,337-338,342,345-349,353,358-362
+src/mito2/src/sst/parquet/reader.rs
+  s_15b02f1dcfa7d3::t_6c96c85eb6184e 86,451-454,460,465,580,585,590,598-599,804-821,851,881,897-899,2775-2872,3074
+src/mito2/src/sst/primary_key.rs
+  s_15b02f1dcfa7d3::t_e519a0de131920 737
+src/mito2/src/tail_replay.rs
+  s_15b02f1dcfa7d3::t_0e77023f922fc2 230,473,477-479,586
+src/mito2/src/test_util.rs
+  s_15b02f1dcfa7d3::t_ea1f86ffff2409 192-196,312
+src/mito2/src/test_util/version_util.rs
+  s_15b02f1dcfa7d3::t_ec7e6ec6fe16dd 219
+src/mito2/src/worker/handle_apply_staging.rs
+  s_15b02f1dcfa7d3::t_5aae1c5f0c2569 121-122
+src/mito2/src/worker/handle_compaction.rs
+  s_15b02f1dcfa7d3::t_6c50110a62d1ab 107,270
+src/mito2/src/worker/handle_copy_region.rs
+  s_15b02f1dcfa7d3::t_23f130e29dfa70 261,266,285,305,320
+src/mito2/src/worker/handle_enter_staging.rs
+  s_15b02f1dcfa7d3::t_3b2e805c1416fc 138-140
+src/mito2/src/worker/handle_flush.rs
+  s_15b02f1dcfa7d3::t_7347f6c94dbe69 587-588
+src/mito2/src/worker/handle_manifest.rs
+  s_15b02f1dcfa7d3::t_865300ddf7d594 492,1033-1034,1051,1060,1079-1082,1126,1226,1382,1384,1394-1395,1398,1401,1412-1415,1441,1448,1456
+src/mito2/src/worker/handle_rebuild_index.rs
+  s_15b02f1dcfa7d3::t_6d71b61072e933 535-539,542,557
+src/mito2/src/worker/handle_remap.rs
+  s_15b02f1dcfa7d3::t_d8778c4f609333 86-88,118,124-127,166-172,174-177,199,220
+src/object-store/src/test_util.rs
+  s_15b02f1dcfa7d3::t_03f722e3a413c8 46-53,87-88,93,96-97
+src/operator/src/procedure.rs
+  s_15b02f1dcfa7d3::t_36959f4f87d92c 18,22,59-63,145-149,185-186,297-325
+src/query/src/dummy_catalog.rs
+  s_15b02f1dcfa7d3::t_dc5470abd6f306 803
+src/servers-api/AGENTS.md
+  s_15b02f1dcfa7d3::t_b787eae01eb2c0 1-4
+src/servers-api/Cargo.toml
+  s_15b02f1dcfa7d3::t_7b30cb53a62f49 1-119
+src/servers-api/src/batcher.rs
+  s_15b02f1dcfa7d3::t_b5b8dc39ff72c4 22
+src/servers-api/src/batcher/logical_table.rs
+  s_15b02f1dcfa7d3::t_981de516d81f8d 20-21,181,222
+src/servers-api/src/batcher/logical_table/pending_worker.rs
+  s_15b02f1dcfa7d3::t_d3a366805fd5ec 60
+src/servers-api/src/batcher/logical_table/submission.rs
+  s_15b02f1dcfa7d3::t_b2b09bc775692f 1-119
+src/servers-api/src/batcher/logical_table/test_util.rs
+  s_15b02f1dcfa7d3::t_b9b2cbad0b9d78 31
+src/servers-api/src/error.rs
+  s_15b02f1dcfa7d3::t_513d6d887fde92 361,885
+src/servers-api/src/grpc.rs
+  s_15b02f1dcfa7d3::t_9aa79461b68423 1-255
+src/servers-api/src/grpc/database.rs
+  s_15b02f1dcfa7d3::t_3fb2577ce1c869 33,38
+src/servers-api/src/grpc/greptime_handler.rs
+  s_15b02f1dcfa7d3::t_54d6f2cdf5087a 272
+src/servers-api/src/hint_headers.rs
+  s_15b02f1dcfa7d3::t_b25cedac24121b 21,53,95
+src/servers-api/src/http.rs
+  s_15b02f1dcfa7d3::t_9a807614fe2410 1-81
+src/servers-api/src/http/authorize.rs
+  s_15b02f1dcfa7d3::t_cfd26ff3b0fe6d 1-73
+src/servers-api/src/http/event.rs
+  s_15b02f1dcfa7d3::t_297c881cb0fd20 1-25
+src/servers-api/src/http/header.rs
+  s_15b02f1dcfa7d3::t_c6086ee554f7b2 22
+src/servers-api/src/http/jaeger.rs
+  s_15b02f1dcfa7d3::t_12c644945489fe 1-66
+src/servers-api/src/http/prom_store.rs
+  s_15b02f1dcfa7d3::t_999c41e876ccb9 1-40
+src/servers-api/src/influxdb.rs
+  s_15b02f1dcfa7d3::t_8d1ece7e91c650 19,31,36,118
+src/servers-api/src/lib.rs
+  s_15b02f1dcfa7d3::t_12dac12f4bbddf 1-80
+src/servers-api/src/metrics.rs
+  s_15b02f1dcfa7d3::t_0a965da890684d 1-544
+src/servers-api/src/metrics/jemalloc.rs
+  s_15b02f1dcfa7d3::t_ef1636b9cb22ea 38,52,70
+src/servers-api/src/otlp/metrics.rs
+  s_15b02f1dcfa7d3::t_c28a23808fb3e5 63
+src/servers-api/src/otlp/metrics/translator.rs
+  s_15b02f1dcfa7d3::t_506a370c20871a 223
+src/servers-api/src/pipeline.rs
+  s_15b02f1dcfa7d3::t_232291364d38da 65
+src/servers-api/src/postgres.rs
+  s_15b02f1dcfa7d3::t_3b77432720d745 1-20
+src/servers-api/src/prom_remote_write/decode.rs
+  s_15b02f1dcfa7d3::t_89c26918e79b85 385,404-408,469
+src/servers-api/src/prom_remote_write/mod.rs
+  s_15b02f1dcfa7d3::t_de25df7cf9e8bd 36,147
+src/servers-api/src/prom_remote_write/row_builder.rs
+  s_15b02f1dcfa7d3::t_9edf745e6afb32 53,81
+src/servers-api/src/prom_remote_write/v2.rs
+  s_15b02f1dcfa7d3::t_641c599b905bd8 122,197
+src/servers-api/src/prom_store.rs
+  s_15b02f1dcfa7d3::t_64ed1db64bb8b4 717,740,745,751,762
+src/servers-api/src/prometheus_handler.rs
+  s_15b02f1dcfa7d3::t_503618d031083e 79,92
+src/servers-api/src/repeated_field.rs
+  s_15b02f1dcfa7d3::t_929d5d33bcf7f7 246
+src/servers-api/src/request_memory_limiter.rs
+  s_15b02f1dcfa7d3::t_538a68551e8976 69,76,81,133
+src/servers-api/src/server.rs
+  s_15b02f1dcfa7d3::t_ef0665ca593ea0 33,241,248,261,269,278,283
+src/servers/AGENTS.md
+  s_15b02f1dcfa7d3::t_0dcd9814e040a3 13-15,18-20,54,66
+src/servers/Cargo.toml
+  s_15b02f1dcfa7d3::t_7a32c03c8e1d6d 10-13,62,78,88,104,108,137,139,145-146,150-151,156,167
+src/servers/src/elasticsearch.rs
+  s_15b02f1dcfa7d3::t_9b714af2244eba 33-36
+src/servers/src/grpc.rs
+  s_15b02f1dcfa7d3::t_f96fec48d5daa5 17-22,25,34-36,45,268,279,397-493
+src/servers/src/http.rs
+  s_15b02f1dcfa7d3::t_47b6b7ce33829c 15-46,52,76-79,116
+src/servers/src/http/authorize.rs
+  s_15b02f1dcfa7d3::t_2f0b1150bbb20a 24,26,36-37,49-53
+src/servers/src/http/dashboard.rs
+  s_15b02f1dcfa7d3::t_e50556f65a320d 24
+src/servers/src/http/event.rs
+  s_15b02f1dcfa7d3::t_d623270dee7481 45-48,132
+src/servers/src/http/handler.rs
+  s_15b02f1dcfa7d3::t_59535471d10a0e 42-45
+src/servers/src/http/jaeger.rs
+  s_15b02f1dcfa7d3::t_3f4b6e7bb52242 36-38,56-58,293-295,510,1692
+src/servers/src/http/listener.rs
+  s_15b02f1dcfa7d3::t_151ec370b2e32f 22
+src/servers/src/http/loki.rs
+  s_15b02f1dcfa7d3::t_f4562c7e0aaec0 42-45
+src/servers/src/http/mem_prof.rs
+  s_15b02f1dcfa7d3::t_4a2cab4f1a642f 22-25
+src/servers/src/http/opentsdb.rs
+  s_15b02f1dcfa7d3::t_4c5d60b5487493 24
+src/servers/src/http/otlp.rs
+  s_15b02f1dcfa7d3::t_6dcc71855d6aee 39
+src/servers/src/http/pprof.rs
+  s_15b02f1dcfa7d3::t_20c2b9f96e8f95 26
+src/servers/src/http/prom_store.rs
+  s_15b02f1dcfa7d3::t_a8a55b22f7f3ce 25-27,54,60,66,320
+src/servers/src/http/prom_store/exemplar.rs
+  s_15b02f1dcfa7d3::t_424cc06763048c 787,905
+src/servers/src/http/prometheus.rs
+  s_15b02f1dcfa7d3::t_1090be9a3e0b2d 67-70
+src/servers/src/http/workload_scheduler.rs
+  s_15b02f1dcfa7d3::t_8b4b7049df693a 22
+src/servers/src/lib.rs
+  s_15b02f1dcfa7d3::t_0da3ae13b440c4 23-30,32-34
+src/servers/src/metrics.rs
+  s_15b02f1dcfa7d3::t_9f70574d3aeb04 15,37,48-94
+src/servers/src/mysql/handler.rs
+  s_15b02f1dcfa7d3::t_ee1523577bf77d 58-60
+src/servers/src/mysql/helper.rs
+  s_15b02f1dcfa7d3::t_0cf78c172a2eec 27
+src/servers/src/mysql/server.rs
+  s_15b02f1dcfa7d3::t_4e7d8a222e57ea 30
+src/servers/src/mysql/writer.rs
+  s_15b02f1dcfa7d3::t_6ffa0ee307c9e6 45-48
+src/servers/src/postgres/copy_in/mod.rs
+  s_15b02f1dcfa7d3::t_f0c07e9d93de06 100
+src/servers/src/postgres/handler.rs
+  s_15b02f1dcfa7d3::t_65dcbd9893d849 52
+src/servers/src/postgres/types.rs
+  s_15b02f1dcfa7d3::t_638330bf108e10 53
+src/servers/tests/mod.rs
+  s_15b02f1dcfa7d3::t_a7216c2fb1a479 50,52
+src/servers/tests/prom_remote_write/mod.rs
+  s_15b02f1dcfa7d3::t_2140a2bf7f49c4 1-92
+src/servers/tests/tls/mod.rs
+  s_15b02f1dcfa7d3::t_d013a7cc6049ec 1-79
+src/standalone/src/error.rs
+  s_15b02f1dcfa7d3::t_81806283d9b450 20,72-91
+src/standalone/src/metadata.rs
+  s_15b02f1dcfa7d3::t_21c3b56802eee0 21,23,42,44,47-61
+tests-integration/Cargo.toml
+  s_15b02f1dcfa7d3::t_878f1ea199bdcb 51
+tests-integration/src/cluster.rs
+  s_15b02f1dcfa7d3::t_bfff78d67fa383 58,766
+tests-integration/src/otlp.rs
+  s_15b02f1dcfa7d3::t_ed996e3f021aab 1124,1141-1142,1251,1273-1274,1360,1387-1388,3404
+tests-integration/src/prom_store.rs
+  s_15b02f1dcfa7d3::t_56eb6f7a8d23fe 844,858-859
+tests-integration/src/standalone.rs
+  s_15b02f1dcfa7d3::t_62f1444d86c1e1 56,416
+tests-integration/src/test_util.rs
+  s_15b02f1dcfa7d3::t_781eb2d310bf03 765,893,913
+tests-integration/src/tests/postgres_copy_in_test.rs
+  s_15b02f1dcfa7d3::t_7fe855c2067297 1844,1924,2807,2966-2968
+tests-integration/tests/sql.rs
+  s_15b02f1dcfa7d3::t_5b06c6fa40c063 2821,2859-2862,3006,3053-3056,3111,3123-3126
+tests-integration/tests/truncate.rs
+  s_15b02f1dcfa7d3::t_c4b87560199fff 306-312
+tests/cases/standalone/common/filter/in_list_tag.result
+  s_15b02f1dcfa7d3::t_f676fa03911068 1-83
+tests/cases/standalone/common/filter/in_list_tag.sql
+  s_15b02f1dcfa7d3::t_2a3a56ab3b69a0 1-42
+tests/compatibility/README.md
+  s_15b02f1dcfa7d3::t_eedf4f5c864b6e 35,76
+tests/compatibility/wire/native_histogram_remote_read/README.md
+  s_15b02f1dcfa7d3::t_ed96c047801996 32,64
+tests/perf/query_cases/sql_in_list_filter/case.toml
+  s_15b02f1dcfa7d3::t_d1b160343d8c48 1-83
+tests/perf/test_query_regression_case_selection.py
+  s_15b02f1dcfa7d3::t_3ddee574fbab2f 47,51-52
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "36357d4b6b8f2643b7c0a12fec42429e0fa4d510",
+  "prompts": {},
+  "sessions": {
+    "s_15b02f1dcfa7d3": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28387-ec5b-7810-b5d4-239c801898ff",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
