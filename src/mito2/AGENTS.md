@@ -47,6 +47,16 @@ of one request to several regions (one message per worker) → worker loop
 writes SSTs via `access_layer.rs` and appends a `RegionEdit` to the manifest
 (`manifest/manager.rs`).
 
+The worker keeps a submitted batch in flight (`InFlightWrites` in `worker/handle_write.rs`) until
+its WAL append completes, then writes the memtables in submission order and answers the waiters.
+Every region state or schema change the worker makes drains the writes in flight first
+(`drain_writes`). Of the worker's own changes, only a memtable freeze may happen while a write is in
+flight, so a write applies to the region's current mutable memtable. Ending staging runs outside the
+worker and may change the partition expression meanwhile, but not the columns. The Leader lease may
+expire while a write is in flight; applying the write checks it. Until it is applied, a write's
+estimated size counts toward the engine's rejection limit, its region's stall and rejection limits
+and, for a staging region, the staging limit.
+
 When reconstructing primary key bytes, follow the writer's ordering. Mito encodes
 raw tags in declared primary key order. Metric-engine sparse keys encode table ID
 and TSID first, then non-null labels in label-name order.

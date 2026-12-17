@@ -210,17 +210,23 @@ impl SimpleFilterEvaluator {
         Value::try_from(ScalarValue::try_from_array(literal.get().0, 0).ok()?).ok()
     }
 
-    /// Returns equality-OR literals, or None for other predicates or unsupported values.
+    /// Returns the literals of an equality `OR` chain or a standalone `IN` list, and none for a
+    /// mixed disjunction or any other predicate.
     pub fn literal_list_values(&self) -> Option<Vec<Value>> {
-        let SimplePredicate::OrEqChain { literals } = &self.predicate else {
-            return None;
-        };
-        literals
-            .iter()
-            .map(|literal| {
-                Value::try_from(ScalarValue::try_from_array(literal.get().0, 0).ok()?).ok()
-            })
-            .collect()
+        match &self.predicate {
+            SimplePredicate::OrEqChain { literals } => literals
+                .iter()
+                .map(|literal| {
+                    Value::try_from(ScalarValue::try_from_array(literal.get().0, 0).ok()?).ok()
+                })
+                .collect(),
+            SimplePredicate::InList(in_list) => in_list
+                .literals()
+                .iter()
+                .map(|literal| Value::try_from(literal.clone()).ok())
+                .collect(),
+            _ => None,
+        }
     }
 
     pub fn evaluate_scalar(&self, input: &ScalarValue) -> Result<bool> {
