@@ -32,6 +32,7 @@ use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
 use arrow_select::dictionary::garbage_collect_any_dictionary;
 use datafusion::execution::{DiskManager, SpillFile, SpillWriter};
 use datafusion_common::config::SpillCompression;
+use parking_lot::Mutex;
 use snafu::{OptionExt, ResultExt};
 use table::metadata::TableId;
 
@@ -40,6 +41,16 @@ use crate::statement::export_logical_tables::demux::RowGroupSize;
 use crate::statement::export_logical_tables::memory::{ChargedBatch, batch_memory_size};
 
 const MAX_BUCKETS: usize = 64;
+
+/// Returns the compression of export spill files if the query engine is configured with
+/// `configured`. It does not compress by default, but uncompressed rows take several
+/// times the space of the exported files.
+pub(crate) fn spill_compression(configured: SpillCompression) -> SpillCompression {
+    match configured {
+        SpillCompression::Uncompressed => SpillCompression::Lz4Frame,
+        SpillCompression::Lz4Frame | SpillCompression::Zstd => configured,
+    }
+}
 
 /// The last bytes of every stream that [`StreamWriter`] finishes.
 const END_OF_STREAM: [u8; 8] = [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0];
@@ -62,10 +73,13 @@ struct SpillBucket {
 /// Spill files of one export, created on first use. The disk manager of the query
 /// engine decides where they are, how large they may grow, and whether spilling is
 /// enabled at all.
+///
+/// Each bucket has its own lock, which is held only for file I/O. Tables of different
+/// buckets are thus written in parallel.
 pub(crate) struct SpillBuckets {
     disk: Arc<DiskManager>,
     compression: SpillCompression,
-    buckets: Vec<Option<SpillBucket>>,
+    buckets: Vec<Mutex<Option<SpillBucket>>>,
 }
 
 impl SpillBuckets {
@@ -77,7 +91,7 @@ impl SpillBuckets {
         Self {
             disk,
             compression,
-            buckets: std::iter::repeat_with(|| None)
+            buckets: std::iter::repeat_with(Mutex::default)
                 .take(tables.clamp(1, MAX_BUCKETS))
                 .collect(),
         }
@@ -92,16 +106,17 @@ impl SpillBuckets {
     }
 
     /// Appends the rows of one table to its bucket and releases their memory. The
-    /// copies of the rows that are made on the way are not charged. This blocks on
-    /// file I/O.
+    /// copies of the rows that are made on the way are not charged. This is CPU-bound
+    /// and blocks on file I/O.
     pub(crate) fn write(
-        &mut self,
+        &self,
         table_id: TableId,
         rows: Vec<ChargedBatch>,
         size: RowGroupSize,
     ) -> Result<SpillExtent> {
         let batch = merge(&rows)?;
-        drop(rows);
+        // Arrow does not copy a single batch, so its charge has to outlast it.
+        let shared_rows = (rows.len() == 1).then_some(rows);
         let options = IpcWriteOptions::default()
             .try_with_compression(self.compression.into())
             .context(error::ComputeArrowSnafu)?;
@@ -110,9 +125,12 @@ impl SpillBuckets {
                 .context(error::ComputeArrowSnafu)?;
         stream.write(&batch).context(error::ComputeArrowSnafu)?;
         let stream = stream.into_inner().context(error::ComputeArrowSnafu)?;
+        let memory_bytes = self.read_memory_size(&batch, stream.len());
+        drop(batch);
+        drop(shared_rows);
 
-        let index = self.bucket_of(table_id);
-        let bucket = match &mut self.buckets[index] {
+        let mut bucket = self.buckets[self.bucket_of(table_id)].lock();
+        let bucket = match &mut *bucket {
             Some(bucket) => bucket,
             bucket => {
                 let file = self
@@ -132,12 +150,25 @@ impl SpillBuckets {
             offset: bucket.length,
             length: stream.len() as u64,
             size: RowGroupSize {
-                memory_bytes: batch_memory_size(&batch).max(stream.len()),
+                memory_bytes,
                 ..size
             },
         };
         bucket.length += extent.length;
         Ok(extent)
+    }
+
+    /// Returns the most memory that `batch` uses once it is read back from a stream of
+    /// `stream_bytes`.
+    fn read_memory_size(&self, batch: &RecordBatch, stream_bytes: usize) -> usize {
+        let batch_bytes = batch_memory_size(batch);
+        match self.compression {
+            // All columns share the memory of the stream.
+            SpillCompression::Uncompressed => batch_bytes.max(stream_bytes),
+            // Arrow does not compress buffers that would grow. They share the memory of
+            // the stream, and the others are decompressed next to it.
+            SpillCompression::Lz4Frame | SpillCompression::Zstd => batch_bytes + stream_bytes,
+        }
     }
 
     /// Returns a reader of `extents`, which are in the bucket of `table_id`. It keeps
@@ -147,12 +178,10 @@ impl SpillBuckets {
         table_id: TableId,
         extents: Vec<SpillExtent>,
     ) -> Result<SpillReader> {
-        let bucket =
-            self.buckets[self.bucket_of(table_id)]
-                .as_ref()
-                .context(error::UnexpectedSnafu {
-                    violated: "missing export spill file",
-                })?;
+        let bucket = self.buckets[self.bucket_of(table_id)].lock();
+        let bucket = bucket.as_ref().context(error::UnexpectedSnafu {
+            violated: "missing export spill file",
+        })?;
         Ok(SpillReader {
             file: bucket.file.clone(),
             extents,
@@ -161,13 +190,15 @@ impl SpillBuckets {
 
     /// Deletes the file of `bucket` unless a reader still has it, which then deletes
     /// it. This blocks on file I/O.
-    pub(crate) fn remove(&mut self, bucket: usize) {
-        self.buckets[bucket] = None;
+    pub(crate) fn remove(&self, bucket: usize) {
+        *self.buckets[bucket].lock() = None;
     }
 
     /// Deletes all files like [`Self::remove`].
-    pub(crate) fn remove_all(&mut self) {
-        self.buckets.fill_with(|| None);
+    pub(crate) fn remove_all(&self) {
+        for bucket in 0..self.buckets.len() {
+            self.remove(bucket);
+        }
     }
 }
 
@@ -255,68 +286,141 @@ fn merge(rows: &[ChargedBatch]) -> Result<RecordBatch> {
 
 #[cfg(test)]
 mod tests {
-    use arrow::array::{ArrayRef, DictionaryArray};
+    use arrow::array::{ArrayRef, DictionaryArray, Int64Array};
     use arrow::datatypes::UInt32Type;
     use tokio_util::sync::CancellationToken;
 
     use super::*;
     use crate::statement::export_logical_tables::tests::TestResources;
 
+    const COMPRESSIONS: [SpillCompression; 3] = [
+        SpillCompression::Uncompressed,
+        SpillCompression::Lz4Frame,
+        SpillCompression::Zstd,
+    ];
+
+    async fn charged(resources: &TestResources, batch: &RecordBatch) -> ChargedBatch {
+        let bytes = batch_memory_size(batch);
+        let token = CancellationToken::new();
+        let permit = resources.memory.admit_batch(bytes, &token).await.unwrap();
+        ChargedBatch::new(batch.clone(), permit)
+    }
+
+    #[test]
+    fn spill_files_are_always_compressed() {
+        for (configured, expected) in [
+            (SpillCompression::Uncompressed, SpillCompression::Lz4Frame),
+            (SpillCompression::Lz4Frame, SpillCompression::Lz4Frame),
+            (SpillCompression::Zstd, SpillCompression::Zstd),
+        ] {
+            assert_eq!(spill_compression(configured), expected);
+        }
+    }
+
     #[tokio::test]
     async fn damaged_files_are_rejected() {
         let resources = TestResources::default();
-        let tags = ["a", "b", "a"].into_iter();
+        let tags = ["a", "b", "a"].into_iter().cycle().take(300);
         let tags = tags.collect::<DictionaryArray<UInt32Type>>();
         let batch = RecordBatch::try_from_iter([("tag", Arc::new(tags) as ArrayRef)]).unwrap();
-        let bytes = batch_memory_size(&batch);
-        let permit = resources
-            .memory
-            .admit_batch(bytes, &CancellationToken::new())
-            .await
-            .unwrap();
-        let rows = || vec![ChargedBatch::new(batch.clone(), permit.clone())];
         let size = RowGroupSize {
-            rows: 3,
+            rows: 300,
             ..Default::default()
         };
-        let compression = SpillCompression::Uncompressed;
-        let mut spill = SpillBuckets::new(resources.disk.clone(), compression, 1);
-        let extent = spill.write(1, rows(), size).unwrap();
-        let second = spill.write(1, rows(), size).unwrap();
-        let read = |extent| spill.reader(1, vec![extent]).unwrap().read();
-        assert_eq!(read(extent).unwrap(), std::slice::from_ref(&batch));
-        assert_eq!(read(second).unwrap(), std::slice::from_ref(&batch));
+        let mut lengths = Vec::new();
+        for compression in COMPRESSIONS {
+            let spill = SpillBuckets::new(resources.disk.clone(), compression, 1);
+            let rows = || async { vec![charged(&resources, &batch).await] };
+            let extent = spill.write(1, rows().await, size).unwrap();
+            let second = spill.write(1, rows().await, size).unwrap();
+            lengths.push(extent.length);
+            let read = |extent| spill.reader(1, vec![extent]).unwrap().read();
+            assert_eq!(read(extent).unwrap(), std::slice::from_ref(&batch));
+            assert_eq!(read(second).unwrap(), std::slice::from_ref(&batch));
 
-        // The bytes after the first stream are the start of the second one.
-        for trailing in [1, 4, 8, second.length] {
-            let mut longer = extent;
-            longer.length += trailing;
-            assert!(read(longer).is_err(), "{trailing} trailing bytes");
-        }
+            // The bytes after the first stream are the start of the second one.
+            for trailing in [1, 4, 8, second.length] {
+                let mut longer = extent;
+                longer.length += trailing;
+                assert!(read(longer).is_err(), "{trailing} trailing bytes");
+            }
 
-        let mut more_rows = extent;
-        more_rows.size.rows += 1;
-        let error = read(more_rows).unwrap_err().to_string();
-        assert!(
-            error.contains("damaged, expected one batch of 4 rows"),
-            "{error}"
-        );
-
-        // Some of these lengths are right after the schema, the dictionary or the rows,
-        // where Arrow reports the end of the stream and no error.
-        let path = spill.buckets[0].as_ref().unwrap().file.path().unwrap();
-        let file = File::options().write(true).open(path).unwrap();
-        for length in (0..extent.length).rev() {
-            file.set_len(length).unwrap();
-            assert!(read(extent).is_err(), "{length} of {} bytes", extent.length);
-            // This fills the rest with zeros. Arrow takes four of them for the end of
-            // the stream. They are also the last four bytes of an intact one.
-            file.set_len(extent.length).unwrap();
+            let mut more_rows = extent;
+            more_rows.size.rows += 1;
+            let error = read(more_rows).unwrap_err().to_string();
             assert!(
-                read(extent).is_err() || length >= extent.length - 4,
-                "zeros after {length} of {} bytes",
-                extent.length
+                error.contains("damaged, expected one batch of 301 rows"),
+                "{error}"
             );
+
+            // Some of these lengths are right after the schema, the dictionary or the
+            // rows, where Arrow reports the end of the stream and no error.
+            let path = spill.reader(1, Vec::new()).unwrap().file;
+            let file = File::options()
+                .write(true)
+                .open(path.path().unwrap())
+                .unwrap();
+            for length in (0..extent.length).rev() {
+                file.set_len(length).unwrap();
+                assert!(read(extent).is_err(), "{length} of {} bytes", extent.length);
+                // This fills the rest with zeros. Arrow takes four of them for the end of
+                // the stream. They are also the last four bytes of an intact one.
+                file.set_len(extent.length).unwrap();
+                assert!(
+                    read(extent).is_err() || length >= extent.length - 4,
+                    "zeros after {length} of {} bytes",
+                    extent.length
+                );
+            }
+        }
+        // The dictionary keys are compressed, so the loop has covered compressed buffers.
+        assert!(
+            lengths[1] < lengths[0] && lengths[2] < lengths[0],
+            "{lengths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rows_read_back_use_no_more_memory_than_reported() {
+        const ROWS: usize = 20_000;
+        let resources = TestResources::default();
+        let mut state = 17u64;
+        let random = (0..ROWS).map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as i64
+        });
+        // Arrow stores the random column as it is, and compresses the other one by little.
+        let random = random.collect::<Vec<_>>();
+        let sparse = random.iter().map(|value| value & 0xffff_ffff);
+        let batch = RecordBatch::try_from_iter([
+            (
+                "random",
+                Arc::new(Int64Array::from(random.clone())) as ArrayRef,
+            ),
+            ("sparse", Arc::new(Int64Array::from_iter_values(sparse))),
+        ])
+        .unwrap();
+        for compression in COMPRESSIONS {
+            let spill = SpillBuckets::new(resources.disk.clone(), compression, 1);
+            for parts in [1, 4] {
+                let mut rows = Vec::new();
+                for part in 0..parts {
+                    let part = batch.slice(part * ROWS / parts, ROWS / parts);
+                    rows.push(charged(&resources, &part).await);
+                }
+                let size = RowGroupSize {
+                    rows: ROWS,
+                    ..Default::default()
+                };
+                let extent = spill.write(1, rows, size).unwrap();
+                assert_eq!(resources.memory.in_use().0, 0);
+                let read = spill.reader(1, vec![extent]).unwrap().read().unwrap();
+                assert!(read[0] == batch);
+                let (used, reported) = (batch_memory_size(&read[0]), extent.size.memory_bytes);
+                assert!(used <= reported, "{compression}: {used} {reported}");
+            }
         }
     }
 }

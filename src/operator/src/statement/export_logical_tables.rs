@@ -65,7 +65,7 @@ use crate::error::{self, InvalidLogicalTableExportSnafu, LogicalTableExportResou
 use crate::statement::StatementExecutor;
 use crate::statement::database_copy::DatabaseExportFile;
 use crate::statement::export_logical_tables::exporter::TableExporter;
-use crate::statement::export_logical_tables::spill::SpillBuckets;
+use crate::statement::export_logical_tables::spill::{SpillBuckets, spill_compression};
 use crate::statement::export_timing::{ExportJobStats, ExportJobTimer};
 
 /// Export preprocessing and per-file limits. Query memory remains governed by the
@@ -369,7 +369,7 @@ impl StatementExecutor {
                 let state = self.query_engine.engine_state().session_state();
                 let spill = SpillBuckets::new(
                     state.runtime_env().disk_manager.clone(),
-                    state.config_options().execution.spill_compression,
+                    spill_compression(state.config_options().execution.spill_compression),
                     unit.logical_tables.len(),
                 );
                 // Waits for other exports before the scan starts to hold resources.

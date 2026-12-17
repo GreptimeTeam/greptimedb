@@ -38,6 +38,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::task::Poll;
+use std::vec;
 
 use arrow::array::RecordBatch;
 use common_datasource::parquet_row_group::{RowGroupEncoder, RowGroupFile};
@@ -158,7 +159,7 @@ pub(crate) struct TableExporter {
     row_group: RowGroupSize,
     memory: Arc<ExportMemory>,
     demuxer: Arc<PartitionDemuxer>,
-    spill: Arc<Mutex<SpillBuckets>>,
+    spill: Arc<SpillBuckets>,
     /// Tables that have rows and whose file is not being closed yet.
     progress: HashMap<TableId, TableProgress>,
     encoders: RowGroupEncoderPool,
@@ -207,7 +208,7 @@ impl TableExporter {
             input_batch_bytes: limits.input_batch_bytes,
             writer_limits: limits.writer,
             row_group,
-            spill: Arc::new(Mutex::new(spill)),
+            spill: Arc::new(spill),
             progress: HashMap::new(),
             encoders: RowGroupEncoderPool::new(memory.clone(), memory.encode_workers(), &token),
             writes: FuturesUnordered::new(),
@@ -447,7 +448,9 @@ impl TableExporter {
         Ok(())
     }
 
-    /// Moves the buffers of tables to disk.
+    /// Moves the buffers of tables to disk, on as many threads as there are encode
+    /// workers. Each thread holds a copy of one buffer that is not charged. Returns
+    /// once all threads are done, also after an error.
     async fn spill_buffers(&mut self, tables: Vec<TableId>) -> Result<()> {
         let buffers = tables
             .into_iter()
@@ -456,17 +459,31 @@ impl TableExporter {
                 Some((table_id, std::mem::take(&mut table.buffer)))
             })
             .collect::<Vec<_>>();
-        let (spill, token) = (self.spill.clone(), self.token.clone());
+        let workers = buffers.len().min(self.memory.encode_workers());
+        let queue = Arc::new(Mutex::new(buffers.into_iter()));
+        let workers = (0..workers).map(|_| {
+            let (spill, queue, token) = (self.spill.clone(), queue.clone(), self.token.clone());
+            common_runtime::spawn_blocking_global(move || {
+                let spilled = spill_queue(&spill, &queue, &token);
+                if spilled.is_err() {
+                    // The other workers end with the buffer they are writing.
+                    queue.lock().by_ref().for_each(drop);
+                }
+                spilled
+            })
+        });
+        let workers = futures::future::join_all(workers.collect::<Vec<_>>());
         let extents = self
-            .run_blocking(move || {
-                let mut spill = spill.lock();
-                buffers
-                    .into_iter()
-                    .map(|(table_id, buffer)| {
-                        check_cancelled(&token)?;
-                        Ok((table_id, spill.write(table_id, buffer.rows, buffer.size)?))
-                    })
-                    .collect::<Result<Vec<_>>>()
+            .finish_while(async move {
+                let mut extents = Vec::new();
+                let mut first_error = None;
+                for spilled in workers.await {
+                    match spilled.context(error::JoinTaskSnafu).flatten() {
+                        Ok(spilled) => extents.extend(spilled),
+                        Err(error) => retain_error(&mut first_error, error),
+                    }
+                }
+                first_error.map_or(Ok(extents), Err)
             })
             .await?;
         for (table_id, extent) in extents {
@@ -510,7 +527,7 @@ impl TableExporter {
             .filter(|table| !matches!(table.state, TableState::Streaming(_)))
             .map(|table| table.buffer.size.memory_bytes)
             .sum::<usize>();
-        buffered > self.memory.batch_capacity() / 2 && self.spill.lock().is_enabled()
+        buffered > self.memory.batch_capacity() / 2 && self.spill.is_enabled()
     }
 
     /// Releases at least `bytes` of buffers if there are that many. Returns whether
@@ -582,7 +599,7 @@ impl TableExporter {
         let mut buckets = BTreeMap::<usize, Vec<TableId>>::new();
         for (&table_id, table) in &self.progress {
             if matches!(table.state, TableState::Spilled(_)) {
-                let bucket = self.spill.lock().bucket_of(table_id);
+                let bucket = self.spill.bucket_of(table_id);
                 buckets.entry(bucket).or_default().push(table_id);
             }
         }
@@ -592,7 +609,7 @@ impl TableExporter {
             }
             let spill = self.spill.clone();
             self.run_blocking(move || {
-                spill.lock().remove(bucket);
+                spill.remove(bucket);
                 Ok(())
             })
             .await?;
@@ -612,7 +629,7 @@ impl TableExporter {
                 }
             };
             let extents = self.take_extents(table_id)?;
-            let reader = self.spill.lock().reader(table_id, extents)?;
+            let reader = self.spill.reader(table_id, extents)?;
             let spilled = SpilledRows {
                 reader,
                 permit,
@@ -628,8 +645,10 @@ impl TableExporter {
         let extents = self.take_extents(table_id)?;
         self.start_streaming(table_id, output).await?;
         for extent in extents {
-            let permit = self.admit(extent.size.memory_bytes).await?;
-            let reader = self.spill.lock().reader(table_id, vec![extent])?;
+            // Rows that need more than the whole pool are read back alone.
+            let bytes = extent.size.memory_bytes.min(self.memory.batch_capacity());
+            let permit = self.admit(bytes).await?;
+            let reader = self.spill.reader(table_id, vec![extent])?;
             let batches = self.run_blocking(move || reader.read()).await?;
             for batch in batches {
                 self.append(TableRows {
@@ -844,7 +863,7 @@ impl TableExporter {
             }
         }
         let spill = self.spill;
-        let removed = common_runtime::spawn_blocking_global(move || spill.lock().remove_all());
+        let removed = common_runtime::spawn_blocking_global(move || spill.remove_all());
         if let Err(error) = removed.await.context(error::JoinTaskSnafu) {
             retain_error(&mut first_error, error);
         }
@@ -870,6 +889,21 @@ impl TableExporter {
             .fail(),
         }
     }
+}
+
+/// Writes buffers from `queue` until it is empty, and returns where they are.
+fn spill_queue(
+    spill: &SpillBuckets,
+    queue: &Mutex<vec::IntoIter<(TableId, RowBuffer)>>,
+    token: &CancellationToken,
+) -> Result<Vec<(TableId, SpillExtent)>> {
+    // The queue is locked only for the call of the closure.
+    std::iter::from_fn(|| queue.lock().next())
+        .map(|(table_id, buffer)| {
+            check_cancelled(token)?;
+            Ok((table_id, spill.write(table_id, buffer.rows, buffer.size)?))
+        })
+        .collect()
 }
 
 impl StreamingTable {
@@ -995,6 +1029,7 @@ mod tests {
 
     use super::*;
     use crate::statement::export_logical_tables::memory::ExportMemoryLimits;
+    use crate::statement::export_logical_tables::spill::spill_compression;
     use crate::statement::export_logical_tables::tests::{AMPLE, TestResources, stream, table};
     use crate::statement::export_logical_tables::{LogicalTableExport, expand_export_batch};
 
@@ -1328,16 +1363,18 @@ mod tests {
     }
 
     /// Creates spill files that count their deletions on threads that must not block.
-    struct TrackedSpillFiles {
+    struct TrackedSpillFiles<F> {
         disk: Arc<DiskManager>,
+        on_create: F,
         async_deletions: Arc<AtomicUsize>,
     }
 
-    impl TempFileFactory for TrackedSpillFiles {
+    impl<F: Fn() + Send + Sync> TempFileFactory for TrackedSpillFiles<F> {
         fn create_temp_file(
             &self,
             description: &str,
         ) -> datafusion::error::Result<Arc<dyn SpillFile>> {
+            (self.on_create)();
             Ok(Arc::new(TrackedSpillFile {
                 file: self.disk.create_tmp_file(description)?,
                 async_deletions: self.async_deletions.clone(),
@@ -1383,14 +1420,18 @@ mod tests {
         }
     }
 
-    /// Returns a disk that spills to `directory`, and the count of spill files that it
-    /// deleted on threads that must not block.
-    fn tracked_disk(directory: &Path) -> (DiskManagerBuilder, Arc<AtomicUsize>) {
+    /// Returns a disk that spills to `directory` and calls `on_create` for each new
+    /// file, and the count of files that it deleted on threads that must not block.
+    fn tracked_disk(
+        directory: &Path,
+        on_create: impl Fn() + Send + Sync + 'static,
+    ) -> (DiskManagerBuilder, Arc<AtomicUsize>) {
         let disk = DiskManagerBuilder::default()
             .with_mode(DiskManagerMode::Directories(vec![directory.to_path_buf()]));
         let async_deletions = Arc::new(AtomicUsize::new(0));
         let files = TrackedSpillFiles {
             disk: Arc::new(disk.build().unwrap()),
+            on_create,
             async_deletions: async_deletions.clone(),
         };
         let disk = DiskManagerBuilder::default().with_temp_file_factory(Arc::new(files));
@@ -1467,7 +1508,7 @@ mod tests {
             .collect::<Vec<_>>();
         for packed in [false, true] {
             let directory = common_test_util::temp_dir::create_temp_dir("export_spill");
-            let (disk, async_deletions) = tracked_disk(directory.path());
+            let (disk, async_deletions) = tracked_disk(directory.path(), || {});
             let resources = TestResources::new(tight(&scan[0]), disk);
             let output = Output::in_memory(packed);
             let limits = LogicalTableExportLimits::default();
@@ -1649,6 +1690,133 @@ mod tests {
         assert_eq!(temp_files(directory.path()), 0);
     }
 
+    /// Returns an export that has all rows of `scan` in memory, and its tables.
+    async fn buffered(
+        resources: &TestResources,
+        unit: &LogicalTableExport,
+        output: &Output,
+        scan: &[RecordBatch],
+        token: &CancellationToken,
+    ) -> (TableExporter, Vec<TableId>) {
+        let limits = LogicalTableExportLimits::default();
+        let mut exporter = resources
+            .exporter(unit, output.destination(), limits, token)
+            .await
+            .unwrap();
+        exporter.scan(stream(scan.to_vec())).await.unwrap();
+        let tables = exporter.progress.keys().copied().collect::<Vec<_>>();
+        assert_eq!(tables.len(), unit.logical_tables.len());
+        (exporter, tables)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn compressed_rows_fit_on_a_disk_that_uncompressed_rows_exceed() {
+        let unit = unit(40);
+        let scan = interleaved(47, 60, 1000, 40);
+        let (buffered_scan, rest) = scan.split_at(59);
+        let token = CancellationToken::new();
+        let mut spilled_bytes = Vec::new();
+        for compression in [
+            SpillCompression::Uncompressed,
+            spill_compression(SpillCompression::Uncompressed),
+        ] {
+            let mut resources = TestResources::default();
+            resources.compression = compression;
+            let output = Output::in_memory(false);
+            let (mut exporter, tables) =
+                buffered(&resources, &unit, &output, buffered_scan, &token).await;
+            exporter.spill_buffers(tables).await.unwrap();
+            spilled_bytes.push(resources.disk.used_disk_space());
+            exporter.export(stream(rest.to_vec())).await.unwrap();
+        }
+        let [uncompressed, compressed] = spilled_bytes[..] else {
+            unreachable!()
+        };
+        assert!(
+            compressed * 3 / 2 < uncompressed,
+            "{compressed} {uncompressed}"
+        );
+
+        for compression in [SpillCompression::Uncompressed, SpillCompression::Lz4Frame] {
+            let directory = common_test_util::temp_dir::create_temp_dir("export_spill_codec");
+            let disk = DiskManagerBuilder::default()
+                .with_mode(DiskManagerMode::Directories(vec![
+                    directory.path().to_path_buf(),
+                ]))
+                .with_max_temp_directory_size(compressed);
+            let mut resources = TestResources::new(AMPLE, disk);
+            resources.compression = compression;
+            let output = Output::in_memory(false);
+            let (mut exporter, tables) =
+                buffered(&resources, &unit, &output, buffered_scan, &token).await;
+            let spilled = exporter.spill_buffers(tables).await;
+            if compression == SpillCompression::Lz4Frame {
+                spilled.unwrap();
+                assert_eq!(resources.memory.in_use().0, 0);
+                exporter.export(stream(rest.to_vec())).await.unwrap();
+                output.assert_tables(&unit, &scan).await;
+            } else {
+                let error = exporter.abort(spilled.unwrap_err()).await;
+                assert!(matches!(
+                    error,
+                    error::Error::LogicalTableExportResource { .. }
+                ));
+            }
+            resources.assert_idle();
+            assert_eq!(temp_files(directory.path()), 0);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn buffers_spill_on_all_workers_until_cancelled() {
+        const WORKERS: usize = AMPLE.encode_workers;
+        // Each table has its own spill file, and the last round needs all workers too.
+        const TABLES: usize = 10 * WORKERS;
+        let unit = unit(TABLES as u32);
+        let scan = interleaved(53, 60, 1000, TABLES);
+        let (buffered_scan, rest) = scan.split_at(59);
+        for cancel in [false, true] {
+            let directory = common_test_util::temp_dir::create_temp_dir("export_spill_parallel");
+            let token = CancellationToken::new();
+            // No worker gets past the first file it creates until all of them create one.
+            let barrier = Barrier::new(WORKERS);
+            let (disk, async_deletions) = tracked_disk(directory.path(), {
+                let token = token.clone();
+                move || {
+                    if barrier.wait().is_leader() && cancel {
+                        token.cancel();
+                    }
+                }
+            });
+            let mut resources = TestResources::new(AMPLE, disk);
+            resources.compression = SpillCompression::Lz4Frame;
+            let output = Output::in_memory(false);
+            let (mut exporter, tables) =
+                buffered(&resources, &unit, &output, buffered_scan, &token).await;
+
+            let spilled = tokio::time::timeout(TIMEOUT, exporter.spill_buffers(tables)).await;
+            let spilled = spilled.expect("buffers do not spill in parallel");
+            assert_eq!(resources.memory.in_use().0, 0);
+            if cancel {
+                // Every worker ends after the table it was writing.
+                assert_eq!(temp_files(directory.path()), WORKERS);
+                let error = exporter.abort(spilled.unwrap_err()).await;
+                assert!(matches!(
+                    error,
+                    error::Error::LogicalTableExportCancelled { .. }
+                ));
+            } else {
+                spilled.unwrap();
+                assert_eq!(temp_files(directory.path()), TABLES);
+                exporter.export(stream(rest.to_vec())).await.unwrap();
+                output.assert_tables(&unit, &scan).await;
+            }
+            resources.assert_idle();
+            assert_eq!(temp_files(directory.path()), 0);
+            assert_eq!(async_deletions.load(Ordering::SeqCst), 0);
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn many_tiny_tables_need_few_open_files() {
         const TABLES: usize = 2000;
@@ -1688,7 +1856,7 @@ mod tests {
         for (batches, files) in [(1, 99), (30, 99), (60, 99), (99, 1), (99, 10), (99, 38)] {
             for packed in [false, true] {
                 let directory = common_test_util::temp_dir::create_temp_dir("export_cancel");
-                let (disk, async_deletions) = tracked_disk(directory.path());
+                let (disk, async_deletions) = tracked_disk(directory.path(), || {});
                 let resources = TestResources::new(tight(&scan[0]), disk);
                 let token = CancellationToken::new();
                 let opened = AtomicUsize::new(0);
@@ -1741,7 +1909,7 @@ mod tests {
         let table_id = PHYSICAL_TABLE + 1;
         let batch = scan_batch(&mut Random(43), vec![table_id; 10]);
         let directory = common_test_util::temp_dir::create_temp_dir("export_small_table");
-        let (disk, async_deletions) = tracked_disk(directory.path());
+        let (disk, async_deletions) = tracked_disk(directory.path(), || {});
         let resources = TestResources::new(AMPLE, disk);
         let destination = Output::in_memory(false).destination();
         let limits = LogicalTableExportLimits::default();
@@ -1757,8 +1925,8 @@ mod tests {
         let extents = exporter.take_extents(table_id).unwrap();
         let size = extents[0].size;
         let permit = exporter.admit(size.memory_bytes).await.unwrap();
-        let reader = exporter.spill.lock().reader(table_id, extents).unwrap();
-        exporter.spill.lock().remove_all();
+        let reader = exporter.spill.reader(table_id, extents).unwrap();
+        exporter.spill.remove_all();
         assert_eq!(temp_files(directory.path()), 1);
         let task = SmallTable {
             table_id,
