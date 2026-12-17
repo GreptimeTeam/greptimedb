@@ -3580,8 +3580,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_rebuild_attributed_unchanged_bulk_insert_rejects_attribution_row_count_mismatch()
-    {
+    async fn test_rebuild_attributed_bulk_insert_rejects_row_count_mismatch() {
         let (manager, cache) = create_fixture().await;
         let table_info = cache.get(1).await.unwrap().unwrap();
         let (_, versions) = manager
@@ -3592,8 +3591,8 @@ mod tests {
             .await
             .unwrap();
         let progress = Arc::new(WriteProgress::default());
-        // Region 1 at its current partition-expression version takes the
-        // unchanged-route branch.
+        // The tracked attribution row-count check rejects the mismatch before
+        // bulk-insert route rebuilding runs.
         let request = build_bulk_request(1, versions[&1], vec![70, 70, 70]);
 
         let error = partitioner
