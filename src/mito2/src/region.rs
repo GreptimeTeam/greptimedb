@@ -204,16 +204,6 @@ impl RegionRoleState {
     }
 }
 
-/// Which kind of edit put the region into the transient
-/// [RegionLeaderState::Editing] state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EditingKind {
-    /// A normal edit, such as direct ingestion, that publishes to the normal manifest.
-    Ordinary,
-    /// An edit published into the staging manifest of a staging session.
-    Staging,
-}
-
 /// The atomic runtime state of a region, including the kind of edit in progress.
 ///
 /// The kind is stored with the role state so checks cannot observe an `Editing`
@@ -248,13 +238,6 @@ impl ManifestState {
             RegionRoleState::Leader(RegionLeaderState::Truncating) => Self::Truncating,
             RegionRoleState::Leader(RegionLeaderState::Downgrading) => Self::Downgrading,
             RegionRoleState::Leader(RegionLeaderState::Editing) => Self::EditingOrdinary,
-        }
-    }
-
-    fn editing(kind: EditingKind) -> Self {
-        match kind {
-            EditingKind::Ordinary => Self::EditingOrdinary,
-            EditingKind::Staging => Self::EditingStaged,
         }
     }
 
@@ -2210,16 +2193,13 @@ impl ManifestContext {
     /// Enters [RegionLeaderState::Editing]. The source state records whether the edit
     /// publishes into staging or the normal manifest; the two change atomically.
     pub(crate) fn set_editing(&self, expect: RegionLeaderState, region_id: RegionId) -> Result<()> {
-        let kind = if expect == RegionLeaderState::Staging {
-            EditingKind::Staging
+        let editing = if expect == RegionLeaderState::Staging {
+            ManifestState::EditingStaged
         } else {
-            EditingKind::Ordinary
+            ManifestState::EditingOrdinary
         };
         self.state
-            .compare_exchange(
-                ManifestState::new(RegionRoleState::Leader(expect)),
-                ManifestState::editing(kind),
-            )
+            .compare_exchange(ManifestState::new(RegionRoleState::Leader(expect)), editing)
             .map_err(|actual| {
                 RegionStateSnafu {
                     region_id,
