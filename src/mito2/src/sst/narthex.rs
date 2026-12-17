@@ -183,10 +183,16 @@ pub(crate) async fn series_indexer(
     layer: &AccessLayer,
     metadata: RegionMetadataRef,
     index_options: crate::region::options::IndexOptions,
-    plan: crate::sst::index::registry::IndexBuildPlan,
+    mut plan: crate::sst::index::registry::IndexBuildPlan,
     sources: &[FileHandle],
     output: RegionFileId,
 ) -> Indexer {
+    if sources.is_empty() {
+        plan.retain_series_updates();
+    }
+    if plan.is_empty() {
+        return Indexer::default();
+    }
     let inputs = IndexBuildInputs {
         plan: Arc::new(plan),
         inputs: Arc::from(sources),
@@ -646,60 +652,6 @@ fn batch_time_bounds(batch: &RecordBatch) -> Result<(Timestamp, Timestamp)> {
     Ok((Timestamp::new(min, unit), Timestamp::new(max, unit)))
 }
 
-/// Rebuild the series rows and their sketches from the same partition-filtered batches.
-pub(crate) async fn rebuild_series(
-    layer: &AccessLayer,
-    cache: Option<&WriteCacheRef>,
-    metadata: RegionMetadataRef,
-    id: FileId,
-    mut samples: FlatSource,
-    indexer: &mut Indexer,
-) -> Result<Option<FileMeta>> {
-    let mut index = SeriesSstWriter::new(
-        NarthexTarget {
-            store: layer.object_store(),
-            region_dir: &layer.build_region_dir(metadata.region_id),
-            cache,
-        },
-        id,
-        metadata.clone(),
-        Default::default(),
-        OperationType::Compact,
-        None,
-    )
-    .await?;
-    let mut lower = i64::MAX;
-    let mut upper = i64::MIN;
-    let result: Result<()> = async {
-        while let Some(batch) = samples.next_batch().await? {
-            if batch.num_rows() == 0 {
-                continue;
-            }
-            let (values, _) = timestamp_values(batch.column(
-                crate::sst::parquet::flat_format::time_index_column_index(batch.num_columns()),
-            ))?;
-            lower = lower.min(min(&values).unwrap_or(lower));
-            upper = upper.max(max(&values).unwrap_or(upper));
-            index.writer.write(&batch).await?;
-            indexer.update_flat(&batch).await;
-        }
-        Ok(())
-    }
-    .await;
-    if let Err(error) = result {
-        return Err(abort_narthex_write(index.writer, error).await);
-    }
-    if lower > upper {
-        index.writer.abort().await?;
-        return Ok(None);
-    }
-    let unit = metadata.time_index_type().unit();
-    index
-        .finish((Timestamp::new(lower, unit), Timestamp::new(upper, unit)))
-        .await
-        .map(Some)
-}
-
 /// Merges sorted sample keys or index rows into one series index.
 #[cfg(test)]
 pub(crate) async fn write_series(
@@ -708,7 +660,19 @@ pub(crate) async fn write_series(
     metadata: store_api::metadata::RegionMetadataRef,
     sources: &[FileHandle],
 ) -> Result<FileMeta> {
-    merge_series(layer, cache, metadata, sources, FileId::random()).await
+    let scope =
+        crate::region::parse_partition_expr(metadata.partition_expr.as_deref())?.map(Into::into);
+    merge_series(
+        layer,
+        cache,
+        metadata,
+        sources,
+        FileId::random(),
+        scope.as_ref(),
+        &mut Indexer::default(),
+    )
+    .await?
+    .ok_or_else(|| invalid("empty series output"))
 }
 
 pub(crate) async fn merge_series(
@@ -717,7 +681,9 @@ pub(crate) async fn merge_series(
     metadata: store_api::metadata::RegionMetadataRef,
     sources: &[FileHandle],
     id: FileId,
-) -> Result<FileMeta> {
+    scope: Option<&crate::sst::file::PartitionExprRef>,
+    indexer: &mut Indexer,
+) -> Result<Option<FileMeta>> {
     require(!sources.is_empty(), "narthex series index requires inputs")?;
     let operation = if matches!(
         sources[0].meta_ref().format,
@@ -750,11 +716,20 @@ pub(crate) async fn merge_series(
             .with_label_values(&[operation, stage])
             .observe(started.elapsed().as_secs_f64());
     };
+    let filter = scope.filter(|rule| {
+        sources
+            .iter()
+            .any(|file| file.meta_ref().partition_expr.as_ref() != Some(*rule))
+    });
+    let scan = indexer.requires_series_scan();
+    let mut retained: Option<FileTimeRange> = None;
     let write_result: Result<()> = async {
         let open_sources = Instant::now();
-        if sources
-            .iter()
-            .all(|source| matches!(source.meta_ref().format, FileFormat::NarthexSeriesIndex(_)))
+        if filter.is_none()
+            && !scan
+            && sources
+                .iter()
+                .all(|source| matches!(source.meta_ref().format, FileFormat::NarthexSeriesIndex(_)))
         {
             let schema = &metadata;
             let cursors = futures::future::try_join_all(sources.iter().map(|source| async move {
@@ -772,16 +747,21 @@ pub(crate) async fn merge_series(
             return Ok(());
         }
 
-        // Sample rebuilds and mixed inputs already have encoded keys. Only index-only
-        // merges can compare and write labels directly from the decoded dictionaries.
+        // Filtering and weighted sketch updates use the same ordered key stream
+        // as initial construction. Maintenance supplies series files exclusively.
         let opened = futures::future::try_join_all(sources.iter().map(|source| {
             let metadata = metadata.clone();
             async move {
                 let mut stream = match &source.meta_ref().format {
                     FileFormat::NarthexSeriesIndex(_) => {
-                        open_series(layer, cache, source, &metadata)
-                            .await?
-                            .read_full_keys(source.time_range())
+                        let reader = open_series(layer, cache, source, &metadata).await?;
+                        if let Some(rule) = filter
+                            .filter(|rule| source.meta_ref().partition_expr.as_ref() != Some(*rule))
+                        {
+                            reader.read_partition_keys(source.time_range(), Some(rule.clone()))
+                        } else {
+                            reader.read_full_keys(source.time_range())
+                        }
                     }
                     FileFormat::NarthexSamples(_) => SamplesReader::open_cached(
                         layer.object_store().clone(),
@@ -825,6 +805,19 @@ pub(crate) async fn merge_series(
         let merge_and_write = Instant::now();
         while let Some(Reverse((key, source_index, rows, min, max))) = heads.pop() {
             index.writer.append_key(key.bytes(), rows, min, max).await?;
+            if scan {
+                indexer.update_series(key.bytes(), rows).await?;
+            }
+            if filter.is_some() {
+                // Series bounds are rounded out to minutes. The original file
+                // range is a tighter bound at the edges.
+                let range = sources[source_index].time_range();
+                let lo = min.max(range.0);
+                let hi = max.min(range.1);
+                let bounds = retained.get_or_insert((lo, hi));
+                bounds.0 = bounds.0.min(lo);
+                bounds.1 = bounds.1.max(hi);
+            }
             if let Some((key, rows, min, max)) = streams[source_index].try_next().await? {
                 heads.push(Reverse((key, source_index, rows, min, max)));
             }
@@ -837,9 +830,13 @@ pub(crate) async fn merge_series(
         return Err(abort_narthex_write(index.writer, error).await);
     }
     let finish = Instant::now();
-    let file = index.finish(time_range).await?;
+    if filter.is_some() && retained.is_none() {
+        index.writer.abort().await?;
+        return Ok(None);
+    }
+    let file = index.finish(retained.unwrap_or(time_range)).await?;
     record("finish", finish);
-    Ok(file)
+    Ok(Some(file))
 }
 
 /// Complete cleanup before reporting a failed write. Drop cleanup remains a fallback

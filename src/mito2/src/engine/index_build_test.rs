@@ -2853,6 +2853,7 @@ async fn test_truncate_while_indexing_encoded_bulk_part_removes_uploaded_sst() {
 
 #[derive(Debug, Default, Clone)]
 struct RebuildSketchProvider {
+    series_updates: bool,
     fail_manual_plan: bool,
     build_on_flush: Arc<AtomicBool>,
     memory_limit: Option<usize>,
@@ -2936,6 +2937,11 @@ impl PlannedIndex for RebuildSketchProvider {
             format_version: 1,
         }]
     }
+
+    fn supports_series_updates(&self) -> bool {
+        self.series_updates
+    }
+
     fn is_current(&self, file: &FileMeta, _: &PlanContext<'_>) -> bool {
         (matches!(
             file.format,
@@ -3021,6 +3027,12 @@ struct RebuildSketchCreator {
 impl IndexCreator for RebuildSketchCreator {
     fn requires_row_scan(&self) -> bool {
         !self.imported
+    }
+
+    fn update_series(&mut self, key: &[u8], count: u64) -> Result<(), BoxedError> {
+        assert!(!self.imported && !key.is_empty());
+        self.rows += count as usize;
+        Ok(())
     }
 
     async fn update(&mut self, batch: &mut Batch) -> Result<(), BoxedError> {
@@ -3245,12 +3257,13 @@ async fn assert_sketch_rows(
     assert_eq!(bytes.as_ref(), expected_rows.to_le_bytes().as_slice());
 }
 
-fn narthex_sketch_setup() -> (RegionCreateRequest, Plugins, Arc<AtomicBool>) {
+fn narthex_sketch_setup(series_updates: bool) -> (RegionCreateRequest, Plugins, Arc<AtomicBool>) {
     use crate::test_util::sparse_metric_create_request;
 
     let plugins = Plugins::new();
     let build_on_flush = Arc::new(AtomicBool::new(true));
     plugins.insert::<IndexKindProviderRef>(Arc::new(RebuildSketchProvider {
+        series_updates,
         build_on_flush: build_on_flush.clone(),
         ..Default::default()
     }));
@@ -3275,7 +3288,7 @@ async fn test_narthex_flush_builds_series_sketch(#[case] direct: bool) {
     use crate::test_util::sst_util::new_sparse_primary_key;
 
     let mut env = TestEnv::new().await;
-    let (mut request, plugins, _) = narthex_sketch_setup();
+    let (mut request, plugins, _) = narthex_sketch_setup(true);
     let engine = env
         .create_engine_with_plugins(MitoConfig::default(), plugins)
         .await;
@@ -3359,7 +3372,7 @@ async fn test_narthex_sample_compaction_preserves_series_sketches() {
 
     let mut env = TestEnv::new().await;
     let config = async_build_mode_config(false);
-    let (mut request, plugins, _) = narthex_sketch_setup();
+    let (mut request, plugins, _) = narthex_sketch_setup(true);
     request.column_metadatas[0]
         .column_schema
         .set_inverted_index(true);
@@ -3422,7 +3435,7 @@ async fn test_narthex_series_merge_sketch_coverage(#[case] first_indexed: bool) 
     use crate::test_util::sparse_metric_put;
     use crate::test_util::sst_util::new_sparse_primary_key;
     let mut env = TestEnv::new().await;
-    let (request, plugins, build_on_flush) = narthex_sketch_setup();
+    let (request, plugins, build_on_flush) = narthex_sketch_setup(true);
     let engine = env
         .create_engine_with_plugins(MitoConfig::default(), plugins)
         .await;
@@ -3499,11 +3512,16 @@ async fn test_narthex_series_merge_sketch_coverage(#[case] first_indexed: bool) 
 }
 
 #[rstest::rstest]
-#[case::tag("api", vec![60_000, 120_000, 180_000])]
-#[case::peer("peer", vec![120_000])]
-#[case::empty("absent", vec![])]
+#[case::tag("api", vec![60_000, 120_000, 180_000], true)]
+#[case::peer("peer", vec![120_000], true)]
+#[case::import_only("peer", vec![120_000], false)]
+#[case::empty("absent", vec![], true)]
 #[tokio::test]
-async fn test_narthex_rebuild_inherited_series(#[case] tag: &str, #[case] expected: Vec<i64>) {
+async fn test_narthex_rebuild_inherited_series(
+    #[case] tag: &str,
+    #[case] expected: Vec<i64>,
+    #[case] series_updates: bool,
+) {
     use crate::manifest::action::{
         RegionMetaAction, RegionMetaActionList, RegionPartitionExprChange,
     };
@@ -3516,7 +3534,12 @@ async fn test_narthex_rebuild_inherited_series(#[case] tag: &str, #[case] expect
     use partition::expr::col;
 
     let mut env = TestEnv::new().await;
-    let (request, plugins, _) = narthex_sketch_setup();
+    let (mut request, plugins, _) = narthex_sketch_setup(series_updates);
+    // Keep all writes in one bulk part so the flush produces one parent index.
+    request.options.remove("memtable.bulk.encode_row_threshold");
+    request
+        .options
+        .remove("memtable.bulk.encode_bytes_threshold");
     let engine = env
         .create_engine_with_plugins(MitoConfig::default(), plugins)
         .await;
@@ -3528,19 +3551,19 @@ async fn test_narthex_rebuild_inherited_series(#[case] tag: &str, #[case] expect
     let region = engine.get_region(id).unwrap();
     let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
     let peer = new_sparse_primary_key(&["peer"], &region.metadata(), 42, 8);
-    for batch in [
-        [(&key, 60_000), (&key, 180_000)],
-        [(&peer, 120_000), (&key, 120_000)],
+    for (pk, ts) in [
+        (&key, 60_000),
+        (&key, 180_000),
+        (&peer, 120_000),
+        (&key, 120_000),
     ] {
-        for (pk, ts) in batch {
-            engine
-                .handle_request(id, sparse_metric_put(pk.clone(), ts, Some(1.0)))
-                .await
-                .unwrap();
-        }
-        flush_region(&engine, id, None).await;
+        engine
+            .handle_request(id, sparse_metric_put(pk.clone(), ts, Some(1.0)))
+            .await
+            .unwrap();
     }
-    // Keep both overlapping parent files when installing the child's partition rule.
+    flush_region(&engine, id, None).await;
+    // Install the child's rule while retaining a single parent index.
     let rule = col("tag_0").eq(Value::String(tag.into()));
     let change = RegionMetaAction::PartitionExprChange(RegionPartitionExprChange {
         partition_expr: Some(rule.as_json_str().unwrap()),
@@ -3590,7 +3613,12 @@ async fn test_narthex_rebuild_inherited_series(#[case] tag: &str, #[case] expect
             (*min, *max),
             (ms(expected[0]), ms(*expected.last().unwrap()))
         );
-        assert_sketch_rows(&region.access_layer, file.index_id(), expected.len()).await;
+        assert_eq!(file.time_range(), (*min, *max));
+        if series_updates {
+            assert_sketch_rows(&region.access_layer, file.index_id(), expected.len()).await;
+        } else {
+            assert!(!file.meta_ref().exists_index());
+        }
     }
     engine.stop().await.unwrap();
 }

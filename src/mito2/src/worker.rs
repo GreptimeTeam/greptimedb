@@ -813,7 +813,7 @@ impl<S: LogStore> WorkerStarter<S> {
         let series_index_task_state = Arc::new(state);
         let series_index_handle = spawn_series_index_tasks(
             self.id,
-            self.cache_manager.clone(),
+            self.cache_manager.write_cache().cloned(),
             regions.clone(),
             self.schema_metadata_manager.clone(),
             series_index_task_state.clone(),
