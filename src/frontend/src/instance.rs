@@ -86,16 +86,16 @@ use query::metrics::OnDone;
 use query::parser::{PromQuery, QueryStatement};
 use query::query_engine::DescribeResult;
 use query::query_engine::options::{QueryOptions, validate_catalog_and_schema};
-use servers::batcher::logical_table::LogicalTablePendingRowsBatcher;
-use servers::error::{self as server_error, AuthSnafu, ExecuteQuerySnafu};
-use servers::interceptor::{
+use servers_api::batcher::logical_table::LogicalTablePendingRowsBatcher;
+use servers_api::error::{self as server_error, AuthSnafu, ExecuteQuerySnafu};
+use servers_api::interceptor::{
     PromQueryInterceptor, PromQueryInterceptorRef, SqlQueryInterceptor, SqlQueryInterceptorRef,
 };
-use servers::prometheus_handler::{
+use servers_api::prometheus_handler::{
     ParsedPromQuery, PrometheusHandler, resolve_schema_from_matchers,
 };
-use servers::query_handler::sql::SqlQueryHandler;
-use servers::request_memory_limiter::ServerMemoryLimiter;
+use servers_api::query_handler::sql::SqlQueryHandler;
+use servers_api::request_memory_limiter::ServerMemoryLimiter;
 use session::context::{Channel, MetricDiscoveryScope, QueryContextRef};
 use session::table_name::table_idents_to_full_name;
 use snafu::prelude::*;
@@ -135,8 +135,8 @@ fn deduplicate_permission_targets(targets: PermissionTableTargets) -> Permission
 }
 
 /// The frontend instance contains necessary components, and implements many
-/// traits, like [`servers::query_handler::grpc::GrpcQueryHandler`],
-/// [`servers::query_handler::sql::SqlQueryHandler`], etc.
+/// traits, like [`servers_api::query_handler::grpc::GrpcQueryHandler`],
+/// [`servers_api::query_handler::sql::SqlQueryHandler`], etc.
 #[derive(Clone)]
 pub struct Instance {
     server_memory_limiter: ServerMemoryLimiter,
@@ -251,6 +251,21 @@ impl Instance {
         self.promql_rollup_cache.as_ref()
     }
 
+    /// Adds one span to an enabled rollup cache for tests of the reset endpoint.
+    #[cfg(feature = "testing")]
+    pub fn seed_promql_rollup_cache(&self) {
+        use common_recordbatch::RecordBatches;
+
+        use crate::promql_query_cache::Fill;
+        use crate::promql_query_cache::test_support::{identity, span};
+
+        let cache = self.promql_rollup_cache().expect("rollup cache is enabled");
+        cache.publish(
+            &Arc::new(identity()),
+            Fill::new(span(0, 5), RecordBatches::empty()),
+        );
+    }
+
     /// Empties this frontend's local rollup cache.
     ///
     /// The cache is process-local. This does not affect other frontends, source
@@ -266,7 +281,8 @@ impl Instance {
         self.suspend.clone()
     }
 
-    pub(crate) fn is_suspended(&self) -> bool {
+    /// Returns whether the frontend has suspended request handling.
+    pub fn is_suspended(&self) -> bool {
         self.suspend.load(atomic::Ordering::Relaxed)
     }
 }
@@ -908,7 +924,7 @@ impl Instance {
         query: &str,
         query_ctx: QueryContextRef,
     ) -> Result<Vec<Output>> {
-        use servers::query_handler::sql::{
+        use servers_api::query_handler::sql::{
             MAX_LOGICAL_TABLE_DDL_BYTES, MAX_LOGICAL_TABLE_DDL_STATEMENTS,
         };
         ensure!(!self.is_suspended(), error::SuspendedSnafu);
@@ -1991,9 +2007,9 @@ impl Instance {
 impl PrometheusHandler for Instance {
     async fn query_exemplars(
         &self,
-        query: servers::exemplar::query::Query,
+        query: servers_api::exemplar::query::Query,
         ctx: QueryContextRef,
-    ) -> server_error::Result<Vec<servers::exemplar::query::Series>> {
+    ) -> server_error::Result<Vec<servers_api::exemplar::query::Series>> {
         self.query_exemplars_inner(query, ctx).await
     }
 
@@ -2112,7 +2128,7 @@ impl PrometheusHandler for Instance {
 
                 let output = CancellableFuture::new(query_fut, ticket.cancellation_handle.clone())
                     .await
-                    .map_err(|_| servers::error::CancelledSnafu.build())?
+                    .map_err(|_| servers_api::error::CancelledSnafu.build())?
                     .map_err(BoxedError::new)
                     .context(ExecuteQuerySnafu)?;
                 map_query_output(output)

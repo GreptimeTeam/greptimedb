@@ -46,10 +46,12 @@ members = [
     "src/common/wal",
     "src/common/workload",
     "src/datanode",
+    "src/datanode-server",
     "src/datatypes",
     "src/file-engine",
     "src/flow",
     "src/frontend",
+    "src/frontend-server",
     "src/index",
     "src/log-query",
     "src/log-store",
@@ -69,6 +71,7 @@ members = [
     "src/relational-engine",
     "src/standalone",
     "src/servers",
+    "src/servers-api",
     "src/session",
     "src/sql",
     "src/store-api",
@@ -176,6 +179,8 @@ futures = "0.3"
 futures-util = "0.3"
 fxhash = "0.2"
 greptime-proto = { git = "https://github.com/GreptimeTeam/greptime-proto.git", rev = "7d53b92f646416695132dcbad384746da8013da5" }
+h2 = "0.4"
+headers = "0.4"
 hex = "0.4"
 hostname = "0.4.0"
 http = "1"
@@ -186,6 +191,7 @@ hyper-util = "0.1"
 hyperloglogplus = "0.4"
 icu_properties = "2.0.1"
 indicatif = "0.17"
+influxdb_line_protocol = { git = "https://github.com/evenyag/influxdb_iox", branch = "feat/line-protocol" }
 intern-arc = "0.6.2"
 itertools = "0.14"
 jsonb = { git = "https://github.com/GreptimeTeam/jsonb", rev = "ae1ca9a26c65902dac9b53864bf502843c312ea5", default-features = false, features = [
@@ -208,10 +214,13 @@ num_cpus = "1.16"
 # TODO(#9240): Switch back to the official bridge after the DataFusion/Arrow/Parquet
 # upgrade aligns object_store versions. Keep the bridge and OpenDAL releases compatible.
 # https://github.com/GreptimeTeam/greptimedb/issues/9240
+object-pool = "0.5"
 object_store_opendal = { git = "https://github.com/GreptimeTeam/opendal.git", rev = "052842496c2a907367e1017f07464a8291a488a7" }
 once_cell = "1.18"
 # Same version as `opendal` in src/object-store/Cargo.toml.
 opendal-service-azure-common = "0.60.0"
+# Wait for https://github.com/databendlabs/opensrv/pull/81
+opensrv-mysql = { git = "https://github.com/GreptimeTeam/opensrv", rev = "1f3d88ccaafb5721be6cfcc3ccbca48642426119" }
 opentelemetry-proto = { version = "0.32", features = [
     "gen-tonic",
     "metrics",
@@ -230,11 +239,12 @@ parquet-variant-compute = "=59.2.0"
 parquet-variant-json = "=59.2.0"
 paste = "1.0"
 percent-encoding = "2.3"
+permutation = "0.4"
 pin-project = "1.0"
 postcard = { version = "1.1.3", default-features = false, features = ["alloc", "use-std"] }
 pretty_assertions = "1.4.0"
 prometheus = { version = "0.14", features = ["process"] }
-promql-parser = { version = "0.10.0", features = ["ser"] }
+promql-parser = { version = "0.11.2", features = ["ser"] }
 prost = { version = "0.14", features = ["no-recursion-limit"] }
 prost-build = "0.14"
 prost-types = "0.14"
@@ -262,6 +272,8 @@ rstest = "0.25"
 rstest_reuse = "0.7"
 rust_decimal = "1.33"
 rustls = { version = "0.23.46", default-features = false }
+rustls-pemfile = "2.1"
+rustls-pki-types = "1.0"
 ryu = "1.0"
 sea-query = "0.32"
 serde = { version = "1.0", features = ["derive"] }
@@ -273,6 +285,8 @@ simd-json = "0.19"
 similar-asserts = "1.6.0"
 smallvec = { version = "1", features = ["serde"] }
 snafu = "0.8"
+snap = "1"
+socket2 = "0.5"
 sqlparser = { version = "0.62.0", default-features = false, features = ["std", "visitor", "serde"] }
 sqlx = { version = "0.9", default-features = false, features = [
     "any",
@@ -287,6 +301,7 @@ strum = { version = "0.27", features = ["derive"] }
 sysinfo = "0.33"
 temp-env = "0.3"
 tempfile = "3"
+tikv-jemalloc-ctl = { version = "0.7", features = ["use_std", "stats"] }
 tokio = { version = "1.47", features = ["full"] }
 tokio-postgres = "0.7.18"
 tokio-rustls = { version = "0.26.2", default-features = false }
@@ -360,10 +375,12 @@ common-version = { path = "src/common/version" }
 common-wal = { path = "src/common/wal" }
 common-workload = { path = "src/common/workload" }
 datanode = { path = "src/datanode" }
+datanode-server = { path = "src/datanode-server" }
 datatypes = { path = "src/datatypes" }
 file-engine = { path = "src/file-engine" }
 flow = { path = "src/flow" }
 frontend = { path = "src/frontend", default-features = false }
+frontend-server = { path = "src/frontend-server" }
 index = { path = "src/index" }
 log-query = { path = "src/log-query" }
 log-store = { path = "src/log-store" }
@@ -382,6 +399,7 @@ puffin = { path = "src/puffin" }
 query = { path = "src/query" }
 relational-engine = { path = "src/relational-engine" }
 servers = { path = "src/servers" }
+servers-api = { path = "src/servers-api" }
 session = { path = "src/session" }
 sql = { path = "src/sql" }
 standalone = { path = "src/standalone" }

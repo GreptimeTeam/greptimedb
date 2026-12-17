@@ -34,13 +34,15 @@ use moka::sync::Cache;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use pipeline::PipelineWay;
 use prometheus::IntCounter;
-use servers::error::{self, Result as ServerResult};
-use servers::otlp;
-use servers::otlp::coerce::{coerce_value_data, is_supported_trace_coercion, trace_value_datatype};
-use servers::otlp::trace::span::{TraceSpan, TraceSpanGroup};
-use servers::otlp::trace::v1::{TraceBatchSchema, TraceBinaryType, TraceRetryColumns};
-use servers::otlp::trace::{SERVICE_NAME_COLUMN, TraceAuxData};
-use servers::query_handler::TraceIngestOutcome;
+use servers_api::error::{self, Result as ServerResult};
+use servers_api::otlp;
+use servers_api::otlp::coerce::{
+    coerce_value_data, is_supported_trace_coercion, trace_value_datatype,
+};
+use servers_api::otlp::trace::span::{TraceSpan, TraceSpanGroup};
+use servers_api::otlp::trace::v1::{TraceBatchSchema, TraceBinaryType, TraceRetryColumns};
+use servers_api::otlp::trace::{SERVICE_NAME_COLUMN, TraceAuxData};
+use servers_api::query_handler::TraceIngestOutcome;
 use session::context::QueryContextRef;
 use snafu::{IntoError, ResultExt};
 use table::requests::{
@@ -2204,7 +2206,7 @@ impl Instance {
                 .catalog_manager
                 .table(&catalog_name, &schema_name, table_name, None)
                 .await
-                .map_err(servers::error::Error::from)?;
+                .map_err(servers_api::error::Error::from)?;
             let alter_already_applied = table
                 .map(|table| {
                     let table_schema = table.schema();
@@ -2458,7 +2460,7 @@ fn chunk_owned<T>(items: Vec<T>, chunk_size: usize) -> Vec<Vec<T>> {
 }
 
 /// Preserve the original alter failure status so chunk retry behavior stays correct.
-fn wrap_trace_alter_failure<E>(err: E) -> servers::error::Error
+fn wrap_trace_alter_failure<E>(err: E) -> servers_api::error::Error
 where
     E: ErrorExt + Send + Sync + 'static,
 {

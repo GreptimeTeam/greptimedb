@@ -52,13 +52,15 @@ pub(crate) struct StagingRegions {
 pub(crate) type StagingRegionsRef = Arc<StagingRegions>;
 
 impl StagingRegions {
-    /// Records `region` and returns the memtable usage of the regions still in staging.
-    fn record_and_memtable_usage(&self, region: &MitoRegionRef) -> usize {
+    /// Records `region` and returns the memtable usage of the regions still in staging and the
+    /// size of their writes in flight.
+    fn record_and_staging_usage(&self, region: &MitoRegionRef) -> usize {
         let mut regions = self.regions.lock().unwrap();
         regions.insert(region.region_id, Arc::downgrade(region));
         let mut usage = 0;
         regions.retain(|_, region| match region.upgrade() {
             Some(region) if region.in_staging_session() => {
+                usage += region.region_stats.inflight_write_bytes();
                 usage += region_memtable_usage(&region.version());
                 true
             }
@@ -227,6 +229,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let status = region_write_buffer_status(
                 &region.version(),
                 self.config.default_region_write_buffer_size,
+                region.region_stats.inflight_write_bytes(),
                 self.stalled_requests.estimated_size(&region_id),
             );
 
@@ -234,7 +237,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 // Staging regions don't flush, so waiting would not release their memory. Writes
                 // are rejected at twice the region limit or at half of the engine's flush limit,
                 // which reserves memory headroom for other regions.
-                let staging_usage = self.staging_regions.record_and_memtable_usage(&region);
+                let staging_usage = self.staging_regions.record_and_staging_usage(&region);
                 if status.should_reject
                     || staging_usage >= self.write_buffer_manager.flush_limit() / 2
                 {
@@ -324,10 +327,12 @@ pub(crate) fn region_write_buffer_size(
     (size.as_bytes() > 0).then_some(size.as_bytes() as usize)
 }
 
-/// Returns the pressure state of a region's write buffer.
+/// Returns the pressure state of a region's write buffer. Writes in flight add to the pressure
+/// that stalls and rejects writes. They do not trigger a flush, which cannot release them yet.
 fn region_write_buffer_status(
     version: &VersionRef,
     default_region_write_buffer_size: ReadableSize,
+    inflight_size: usize,
     stalled_request_size: usize,
 ) -> RegionWriteBufferStatus {
     let Some(write_buffer_size) =
@@ -342,6 +347,7 @@ fn region_write_buffer_status(
         write_buffer_size,
         mutable_usage,
         memory_usage,
+        inflight_size,
         stalled_request_size,
     )
 }
@@ -350,15 +356,17 @@ fn region_write_buffer_status_from_usage(
     write_buffer_size: usize,
     mutable_usage: usize,
     memory_usage: usize,
+    inflight_size: usize,
     stalled_request_size: usize,
 ) -> RegionWriteBufferStatus {
     let mutable_limit = std::cmp::max(1, write_buffer_size / 2);
-    let should_stall = memory_usage >= write_buffer_size;
+    let admitted_usage = memory_usage.saturating_add(inflight_size);
+    let should_stall = admitted_usage >= write_buffer_size;
     let reject_limit = write_buffer_size.saturating_mul(2);
-    let should_reject = memory_usage.saturating_add(stalled_request_size) >= reject_limit;
+    let should_reject = admitted_usage.saturating_add(stalled_request_size) >= reject_limit;
 
     RegionWriteBufferStatus {
-        should_flush: mutable_usage >= mutable_limit || should_stall,
+        should_flush: mutable_usage >= mutable_limit || memory_usage >= write_buffer_size,
         should_stall,
         should_reject,
     }
@@ -648,7 +656,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// Updates the latest entry id since flush of the region.
     /// **This is only used for remote WAL pruning.**
     pub(crate) fn update_topic_latest_entry_id(&mut self, region: &MitoRegionRef) {
-        if region.provider.is_remote_wal() && region.version().memtables.is_empty() {
+        // The WAL's latest entry may be a write in flight.
+        if region.provider.is_remote_wal()
+            && region.region_stats.inflight_write_bytes() == 0
+            && region.version().memtables.is_empty()
+        {
             let latest_offset = self
                 .wal
                 .store()
@@ -707,7 +719,7 @@ mod tests {
     fn test_region_write_buffer_status_boundaries() {
         assert_eq!(
             RegionWriteBufferStatus::default(),
-            region_write_buffer_status_from_usage(100, 49, 99, 0)
+            region_write_buffer_status_from_usage(100, 49, 99, 0, 0)
         );
         assert_eq!(
             RegionWriteBufferStatus {
@@ -715,7 +727,7 @@ mod tests {
                 should_stall: false,
                 should_reject: false,
             },
-            region_write_buffer_status_from_usage(100, 50, 99, 0)
+            region_write_buffer_status_from_usage(100, 50, 99, 0, 0)
         );
         assert_eq!(
             RegionWriteBufferStatus {
@@ -723,7 +735,7 @@ mod tests {
                 should_stall: true,
                 should_reject: false,
             },
-            region_write_buffer_status_from_usage(100, 50, 100, 99)
+            region_write_buffer_status_from_usage(100, 50, 100, 0, 99)
         );
         assert_eq!(
             RegionWriteBufferStatus {
@@ -731,7 +743,27 @@ mod tests {
                 should_stall: true,
                 should_reject: true,
             },
-            region_write_buffer_status_from_usage(100, 50, 100, 100)
+            region_write_buffer_status_from_usage(100, 50, 100, 0, 100)
+        );
+    }
+
+    #[test]
+    fn test_region_write_buffer_status_counts_writes_in_flight() {
+        assert_eq!(
+            RegionWriteBufferStatus {
+                should_flush: false,
+                should_stall: true,
+                should_reject: false,
+            },
+            region_write_buffer_status_from_usage(100, 10, 10, 90, 99)
+        );
+        assert_eq!(
+            RegionWriteBufferStatus {
+                should_flush: false,
+                should_stall: true,
+                should_reject: true,
+            },
+            region_write_buffer_status_from_usage(100, 10, 10, 90, 100)
         );
     }
 
@@ -743,7 +775,13 @@ mod tests {
                 should_stall: true,
                 should_reject: true,
             },
-            region_write_buffer_status_from_usage(usize::MAX, usize::MAX, usize::MAX, usize::MAX,)
+            region_write_buffer_status_from_usage(
+                usize::MAX,
+                usize::MAX,
+                usize::MAX,
+                usize::MAX,
+                usize::MAX,
+            )
         );
     }
 }
