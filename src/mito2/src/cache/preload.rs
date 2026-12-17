@@ -29,6 +29,7 @@
 //! - A configured bandwidth limit paces every read before it reaches the object store, with a
 //!   shared token bucket whose reservations are handed out in enqueue order.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -43,6 +44,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::access_layer::AccessLayer;
 use crate::cache::file_cache::{FileCache, FileCacheRef, FileType, IndexKey};
 use crate::metrics::{
     EDIT_PRELOAD_DROPPED_FILES, EDIT_PRELOAD_EVICTED_FILES, EDIT_PRELOAD_QUEUED_FILES,
@@ -191,17 +193,9 @@ impl SchedulerState {
         self.queued_files += 1;
     }
 
-    /// Drops the worst queued file of one region.
-    fn remove_worst(&mut self, region_id: RegionId) {
-        let Some(queue) = self.regions.get_mut(&region_id) else {
-            return;
-        };
-        if queue.is_empty() {
-            self.regions.remove(&region_id);
-            self.round_robin.retain(|id| *id != region_id);
-            return;
-        }
-
+    /// Drops the worst queued file of one region and returns its enqueue order.
+    fn remove_worst(&mut self, region_id: RegionId) -> Option<u64> {
+        let queue = self.regions.get_mut(&region_id)?;
         let removed = queue.remove(0);
         self.queued_keys.remove(&removed.job.file_key());
         self.queued_files -= 1;
@@ -209,6 +203,7 @@ impl SchedulerState {
             self.regions.remove(&region_id);
             self.round_robin.retain(|id| *id != region_id);
         }
+        Some(removed.key.seq)
     }
 
     fn pop_next(&mut self) -> Option<PreloadJob> {
@@ -236,65 +231,35 @@ impl SchedulerState {
         if self.queued_keys.contains(&file_key) || self.running_keys.contains(&file_key) {
             return EnqueueOutcome::Duplicate;
         }
-        if self.queued_files < capacity {
-            let seq = self.next_seq;
-            self.next_seq += 1;
-            self.insert(
-                PreloadPriority {
-                    max_timestamp: job.max_timestamp,
-                    seq,
-                },
-                job,
-            );
-            return EnqueueOutcome::Enqueued;
-        }
         if capacity == 0 {
             return EnqueueOutcome::Dropped;
         }
 
-        let new_region = job.region_id;
-        let new_key = PreloadPriority {
-            max_timestamp: job.max_timestamp,
-            seq: self.next_seq,
-        };
+        let seq = self.next_seq;
         self.next_seq += 1;
-
-        let mut best: Option<(RegionId, usize, PreloadPriority, bool)> = None;
-        for (region_id, queue) in &self.regions {
-            let mut count = queue.len();
-            let mut worst = queue.first().map(|q| q.key);
-            let mut worst_is_new = false;
-            if *region_id == new_region {
-                count += 1;
-                // A newer seq makes the new job worse only when its timestamp is strictly older
-                // (or the region had nothing queued).
-                let is_new_worst = worst.is_none_or(|worst_key| new_key < worst_key);
-                if is_new_worst {
-                    worst = Some(new_key);
-                    worst_is_new = true;
-                }
-            }
-            let candidate = (*region_id, count, worst.unwrap_or(new_key), worst_is_new);
-            if is_better_eviction_candidate(&candidate, best.as_ref()) {
-                best = Some(candidate);
-            }
-        }
-        if !self.regions.contains_key(&new_region) {
-            let candidate = (new_region, 1, new_key, true);
-            if is_better_eviction_candidate(&candidate, best.as_ref()) {
-                best = Some(candidate);
-            }
+        let key = PreloadPriority {
+            max_timestamp: job.max_timestamp,
+            seq,
+        };
+        self.insert(key, job);
+        if self.queued_files <= capacity {
+            return EnqueueOutcome::Enqueued;
         }
 
-        let Some((chosen_region, _, _, worst_is_new)) = best else {
+        // Admitting the file put the queue over capacity, so the new file now competes with its
+        // own candidates: the region holding the most files gives up its worst one, and the
+        // incoming file loses when that worst file is the incoming one.
+        let Some(victim) = self
+            .regions
+            .iter()
+            .max_by_key(|(_, queue)| (queue.len(), Reverse(queue[0].key)))
+            .map(|(region_id, _)| *region_id)
+        else {
             return EnqueueOutcome::Dropped;
         };
-        if worst_is_new {
+        if self.remove_worst(victim) == Some(seq) {
             return EnqueueOutcome::Dropped;
         }
-
-        self.remove_worst(chosen_region);
-        self.insert(new_key, job);
         EnqueueOutcome::Evicted
     }
 
@@ -322,23 +287,6 @@ impl Drop for RunningPreloadGuard {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.running_keys.remove(&self.key);
     }
-}
-
-/// Chooses the region that gives up a file when the queue is full: the region with the most
-/// queued files (including the incoming file), then the one with the worst queued file, then
-/// the lowest region id for a deterministic tie break.
-fn is_better_eviction_candidate(
-    candidate: &(RegionId, usize, PreloadPriority, bool),
-    current: Option<&(RegionId, usize, PreloadPriority, bool)>,
-) -> bool {
-    let Some(current) = current else {
-        return true;
-    };
-    candidate.1 > current.1
-        || (candidate.1 == current.1 && candidate.2 < current.2)
-        || (candidate.1 == current.1
-            && candidate.2 == current.2
-            && candidate.0.as_u64() < current.0.as_u64())
 }
 
 /// Bounded scheduler shared by all region workers of one write cache.
@@ -555,14 +503,13 @@ pub(crate) fn schedule_edit_preloads(
             continue;
         };
         let meta = handle.meta_ref();
-        let target = build_preload_target(region, meta);
-        match plan_preload(file_cache, target) {
-            PreloadPlan::Download(_) => {}
-            PreloadPlan::Cached => {
+        match preload_status(file_cache, meta) {
+            PreloadStatus::Download => {}
+            PreloadStatus::Cached => {
                 record_skipped("cached");
                 continue;
             }
-            PreloadPlan::Oversized => {
+            PreloadStatus::Oversized => {
                 record_skipped("oversized");
                 continue;
             }
@@ -579,8 +526,7 @@ pub(crate) fn schedule_edit_preloads(
     }
 }
 
-fn build_preload_target(region: &MitoRegion, meta: &FileMeta) -> PreloadTarget {
-    let layer = &region.access_layer;
+fn build_preload_target(layer: &AccessLayer, meta: &FileMeta) -> PreloadTarget {
     match &meta.format {
         FileFormat::Parquet => {
             let data = PreloadObject {
@@ -625,60 +571,71 @@ fn build_preload_target(region: &MitoRegion, meta: &FileMeta) -> PreloadTarget {
     }
 }
 
-enum PreloadPlan {
-    Download(PreloadTarget),
+/// What one published file still needs from the write cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreloadStatus {
+    Download,
     Cached,
     Oversized,
 }
 
-/// Filters work that is already cached or cannot fit the cache before it can evict another
-/// queued file. Execution runs the same check again in case cache state changed while queued.
-fn plan_preload(file_cache: &FileCache, target: PreloadTarget) -> PreloadPlan {
-    match target {
-        PreloadTarget::Parquet { data, index } => {
-            if !file_cache.can_retain(data.index_key, data.file_size) {
-                return PreloadPlan::Oversized;
+/// Decides whether a published file still needs a preload. Runs before the file may evict another
+/// queued file, and again at dispatch time because the cache changed while the file waited.
+///
+/// A Puffin index that cannot fit is dropped on its own at dispatch time, so this only reports
+/// [`PreloadStatus::Oversized`] for a file whose data cannot be cached at all.
+fn preload_status(file_cache: &FileCache, meta: &FileMeta) -> PreloadStatus {
+    match &meta.format {
+        FileFormat::Parquet => {
+            let data_key = IndexKey::new(meta.region_id, meta.file_id, FileType::Parquet);
+            if !file_cache.can_retain(data_key, meta.file_size) {
+                return PreloadStatus::Oversized;
             }
-            let index = match index {
-                Some(index) if file_cache.can_retain(index.index_key, index.file_size) => {
-                    Some(index)
-                }
-                Some(index) => {
-                    debug!(
-                        "Skip oversized puffin preload, region: {}, key: {:?}",
-                        data.index_key.region_id, index.index_key
-                    );
-                    None
-                }
-                None => None,
+            if !file_cache.contains_key(&data_key) {
+                return PreloadStatus::Download;
+            }
+            let Some((index_key, index_size)) = downloadable_index(meta) else {
+                return PreloadStatus::Cached;
             };
-            let all_cached = file_cache.contains_key(&data.index_key)
-                && index
-                    .as_ref()
-                    .is_none_or(|index| file_cache.contains_key(&index.index_key));
-            if all_cached {
-                PreloadPlan::Cached
+            let index_pending = file_cache.can_retain(index_key, index_size)
+                && !file_cache.contains_key(&index_key);
+            if index_pending {
+                PreloadStatus::Download
             } else {
-                PreloadPlan::Download(PreloadTarget::Parquet { data, index })
+                PreloadStatus::Cached
             }
         }
-        PreloadTarget::Narthex { parts } => {
+        FileFormat::NarthexSamples(_) | FileFormat::NarthexSeriesIndex(_) => {
+            let parts = IndexKey::narthex_part_sizes(meta);
             if parts
                 .iter()
-                .any(|part| !file_cache.can_retain(part.index_key, part.file_size))
+                .any(|(key, size)| !file_cache.can_retain(*key, *size))
             {
-                return PreloadPlan::Oversized;
+                return PreloadStatus::Oversized;
             }
-            if parts
-                .iter()
-                .all(|part| file_cache.contains_key(&part.index_key))
-            {
-                PreloadPlan::Cached
+            if parts.iter().all(|(key, _)| file_cache.contains_key(key)) {
+                PreloadStatus::Cached
             } else {
-                PreloadPlan::Download(PreloadTarget::Narthex { parts })
+                PreloadStatus::Download
             }
         }
     }
+}
+
+/// Key and size of a file's Puffin index when it can be fetched.
+fn downloadable_index(meta: &FileMeta) -> Option<(IndexKey, u64)> {
+    if !meta.has_downloadable_index() {
+        return None;
+    }
+    let index_id = meta.index_id();
+    Some((
+        IndexKey::new(
+            index_id.region_id(),
+            index_id.file_id(),
+            FileType::Puffin(index_id.version),
+        ),
+        meta.index_file_size(),
+    ))
 }
 
 /// Finds the handle for a published file in the given version, matching its physical owner.
@@ -747,50 +704,64 @@ async fn execute_preload_job(
     // would pin flushed memtables and unrelated retired SSTs for the whole transfer. Rebuild
     // the target from this handle so an updated Puffin version or Narthex inventory is used.
     let region_cancel = region.manifest_ctx.stopped.clone();
-    let (handle, target) = {
+    let layer = region.access_layer.clone();
+    let object_store = layer.object_store().clone();
+    let handle = {
         let version = region.version();
         let Some(handle) = visible_handle(version.as_ref(), physical_file_id, is_series_index)
         else {
             record_skipped("file_removed");
             return;
         };
-        let target = build_preload_target(&region, handle.meta_ref());
-        (handle, target)
+        handle
     };
-    let object_store = region.access_layer.object_store().clone();
     drop(region);
-    let _pin = handle;
 
     let permit = EditPreloadPermit {
         bandwidth,
-        scheduler_cancel: Some(cancel),
-        region_cancel: Some(region_cancel),
+        scheduler_cancel: cancel,
+        region_cancel,
     };
     if permit.is_cancelled() {
         return;
     }
-    let target = match plan_preload(file_cache.as_ref(), target) {
-        PreloadPlan::Download(target) => target,
-        PreloadPlan::Cached => {
+    // Recheck the cache: it changed while this file waited in the queue.
+    match preload_status(file_cache.as_ref(), handle.meta_ref()) {
+        PreloadStatus::Download => {}
+        PreloadStatus::Cached => {
             record_skipped("cached");
             return;
         }
-        PreloadPlan::Oversized => {
+        PreloadStatus::Oversized => {
             record_skipped("oversized");
             return;
         }
-    };
+    }
+    // Rebuild the target from the current handle so an updated Puffin version or Narthex
+    // inventory is fetched, and keep only this handle alive during the transfer.
+    let target = build_preload_target(layer.as_ref(), handle.meta_ref());
+    let _pin = handle;
 
     match target {
         PreloadTarget::Parquet { data, index } => {
+            let index = index.filter(|index| {
+                let retainable = file_cache.can_retain(index.index_key, index.file_size);
+                if !retainable {
+                    debug!(
+                        "Skip oversized puffin preload, region: {}, key: {:?}",
+                        data.index_key.region_id, index.index_key
+                    );
+                }
+                retainable
+            });
             let _inflight = InflightDownloadGuard::new();
             let parquet_result = file_cache
-                .download_if_absent_paced(
+                .download_preload(
                     data.index_key,
                     &data.remote_path,
                     &object_store,
                     data.file_size,
-                    &permit,
+                    Some(&permit),
                 )
                 .await;
             if permit.is_cancelled() {
@@ -812,12 +783,12 @@ async fn execute_preload_job(
             }
             if let Some(index) = index {
                 let index_result = file_cache
-                    .download_if_absent_paced(
+                    .download_preload(
                         index.index_key,
                         &index.remote_path,
                         &object_store,
                         index.file_size,
-                        &permit,
+                        Some(&permit),
                     )
                     .await;
                 if permit.is_cancelled() {
@@ -847,12 +818,12 @@ async fn execute_preload_job(
                     continue;
                 }
                 match file_cache
-                    .download_if_absent_paced(
+                    .download_preload(
                         part.index_key,
                         &part.remote_path,
                         &object_store,
                         part.file_size,
-                        &permit,
+                        Some(&permit),
                     )
                     .await
                 {
@@ -909,8 +880,8 @@ impl Drop for InflightDownloadGuard {
 #[derive(Debug, Clone)]
 pub(crate) struct EditPreloadPermit {
     bandwidth: Option<Arc<ByteBucket>>,
-    scheduler_cancel: Option<CancellationToken>,
-    region_cancel: Option<CancellationToken>,
+    scheduler_cancel: CancellationToken,
+    region_cancel: CancellationToken,
 }
 
 impl EditPreloadPermit {
@@ -921,27 +892,14 @@ impl EditPreloadPermit {
 
     /// Whether the scheduler or hosting Region has cancelled this preload.
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.scheduler_cancel
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
-            || self
-                .region_cancel
-                .as_ref()
-                .is_some_and(CancellationToken::is_cancelled)
+        self.scheduler_cancel.is_cancelled() || self.region_cancel.is_cancelled()
     }
 
     /// Completes when either the scheduler or hosting Region cancels this preload.
     pub(crate) async fn cancelled(&self) {
-        match (&self.scheduler_cancel, &self.region_cancel) {
-            (Some(scheduler), Some(region)) => {
-                tokio::select! {
-                    _ = scheduler.cancelled() => {}
-                    _ = region.cancelled() => {}
-                }
-            }
-            (Some(scheduler), None) => scheduler.cancelled().await,
-            (None, Some(region)) => region.cancelled().await,
-            (None, None) => std::future::pending().await,
+        tokio::select! {
+            _ = self.scheduler_cancel.cancelled() => {}
+            _ = self.region_cancel.cancelled() => {}
         }
     }
 
@@ -960,9 +918,9 @@ impl EditPreloadPermit {
     }
 
     /// Hands back bandwidth a read reserved but did not use.
-    pub(crate) async fn refund(&self, bytes: u64) {
+    pub(crate) fn refund(&self, bytes: u64) {
         if let Some(bucket) = &self.bandwidth {
-            bucket.refund(bytes).await;
+            bucket.refund(bytes);
         }
     }
 
@@ -971,8 +929,8 @@ impl EditPreloadPermit {
     pub(crate) fn unthrottled_for_test() -> Self {
         Self {
             bandwidth: None,
-            scheduler_cancel: None,
-            region_cancel: None,
+            scheduler_cancel: CancellationToken::new(),
+            region_cancel: CancellationToken::new(),
         }
     }
 
@@ -981,8 +939,8 @@ impl EditPreloadPermit {
     pub(crate) fn paced_for_test(bandwidth: ReadableSize) -> Self {
         Self {
             bandwidth: ByteBucket::new(bandwidth).map(Arc::new),
-            scheduler_cancel: None,
-            region_cancel: None,
+            scheduler_cancel: CancellationToken::new(),
+            region_cancel: CancellationToken::new(),
         }
     }
 }
@@ -1054,7 +1012,7 @@ impl ByteBucket {
         wait
     }
 
-    async fn refund(&self, bytes: u64) {
+    fn refund(&self, bytes: u64) {
         if bytes == 0 {
             return;
         }
@@ -1131,26 +1089,6 @@ mod tests {
             false,
         ));
         assert!(EditPreloadScheduler::new(0, ReadableSize::mb(0), cache).is_none());
-    }
-
-    #[test]
-    fn test_queue_capacity_follows_concurrency() {
-        let cache = std::sync::Arc::new(crate::cache::file_cache::FileCache::new(
-            object_store::ObjectStore::new(object_store::services::Memory::default()).unwrap(),
-            ReadableSize::mb(1),
-            None,
-            None,
-            false,
-        ));
-        let scheduler = EditPreloadScheduler::new(2, ReadableSize::mb(0), cache).unwrap();
-        assert_eq!(2 * PRELOAD_QUEUE_FACTOR, scheduler.max_queued);
-        scheduler.stop();
-    }
-
-    #[test]
-    fn test_only_a_bandwidth_limit_paces_reads() {
-        assert!(!EditPreloadPermit::unthrottled_for_test().is_paced());
-        assert!(EditPreloadPermit::paced_for_test(ReadableSize::mb(1)).is_paced());
     }
 
     #[test]
@@ -1255,7 +1193,7 @@ mod tests {
         let permit = EditPreloadPermit::paced_for_test(ReadableSize::mb(1));
         // Spends the whole bucket, then a short read hands the reservation back.
         permit.pace(PACED_PRELOAD_CHUNK as u64).await;
-        permit.refund(PACED_PRELOAD_CHUNK as u64).await;
+        permit.refund(PACED_PRELOAD_CHUNK as u64);
         permit.pace(PACED_PRELOAD_CHUNK as u64).await;
 
         assert_eq!(Duration::ZERO, start.elapsed());

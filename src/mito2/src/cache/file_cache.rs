@@ -14,7 +14,7 @@
 
 //! A cache for files.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -87,49 +87,21 @@ struct FileCacheInner {
     /// Index to track cached Puffin files.
     puffin_index: FileCacheIndex,
     /// Downloads currently running, shared by every download path.
-    downloads: Arc<Mutex<InFlightDownloads>>,
-}
-
-#[derive(Debug, Default)]
-struct InFlightDownloads {
-    next_id: u64,
-    entries: HashMap<IndexKey, u64>,
+    downloads: Arc<Mutex<HashSet<IndexKey>>>,
 }
 
 /// Keeps a download registered until it finishes or is cancelled.
 struct DownloadGuard {
-    downloads: Arc<Mutex<InFlightDownloads>>,
+    downloads: Arc<Mutex<HashSet<IndexKey>>>,
     key: IndexKey,
-    id: u64,
-    finished: bool,
-}
-
-impl DownloadGuard {
-    fn finish(mut self) {
-        self.finished = true;
-        self.complete();
-    }
-
-    fn complete(&self) {
-        let mut downloads = self
-            .downloads
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if downloads
-            .entries
-            .get(&self.key)
-            .is_some_and(|id| *id == self.id)
-        {
-            downloads.entries.remove(&self.key);
-        }
-    }
 }
 
 impl Drop for DownloadGuard {
     fn drop(&mut self) {
-        if !self.finished {
-            self.complete();
-        }
+        self.downloads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.key);
     }
 }
 
@@ -350,13 +322,12 @@ impl FileCacheInner {
             return Ok(false);
         }
 
-        let Some(guard) = self.begin_download(index_key) else {
+        let Some(_guard) = self.begin_download(index_key) else {
             return Ok(false);
         };
         // A download that finished between the caller's check and this registration left the
         // file in the cache, so a new leader must not fetch it again.
         if self.contains_key(&index_key) {
-            guard.finish();
             return Ok(false);
         }
 
@@ -387,33 +358,22 @@ impl FileCacheInner {
 
             let filename = index_key.to_string();
             TempFileCleaner::clean_atomic_dir_files(&self.local_store, &[&filename]).await;
-            guard.finish();
             return Err(e);
         }
 
-        guard.finish();
         Ok(true)
     }
 
     /// Registers this download or returns `None` when another caller owns the key.
     fn begin_download(&self, key: IndexKey) -> Option<DownloadGuard> {
-        let mut downloads = self
-            .downloads
+        self.downloads
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if downloads.entries.contains_key(&key) {
-            return None;
-        }
-
-        let id = downloads.next_id;
-        downloads.next_id += 1;
-        downloads.entries.insert(key, id);
-        Some(DownloadGuard {
-            downloads: self.downloads.clone(),
-            key,
-            id,
-            finished: false,
-        })
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key)
+            .then(|| DownloadGuard {
+                downloads: self.downloads.clone(),
+                key,
+            })
     }
 
     /// Checks if the key is in the file cache.
@@ -480,7 +440,7 @@ impl FileCache {
             local_store,
             parquet_index,
             puffin_index,
-            downloads: Arc::new(Mutex::new(InFlightDownloads::default())),
+            downloads: Arc::new(Mutex::new(HashSet::new())),
         });
 
         // Only create channel and spawn worker if background download is enabled
@@ -859,32 +819,41 @@ impl FileCache {
         index.can_fit(size, index.cache.weighted_size())
     }
 
-    /// Downloads the target file into write cache only when it is not cached, pacing the
-    /// transfer with an edit preload permit.
+    /// Downloads a file into the write cache as a preload.
     ///
-    /// Returns whether the download ran. Cached and oversized files are skipped.
-    pub(crate) async fn download_if_absent_paced(
+    /// Reads one 8 MiB range at a time so many regions opening at once do not multiply their
+    /// in-flight object store requests. A permit adds bandwidth pacing and cancellation, which
+    /// switches to one 1 MiB paced read at a time; without one the transfer is unpaced. Cached,
+    /// oversized and already in-flight files are skipped so a best-effort preload never waits.
+    ///
+    /// Returns whether this call performed the download.
+    pub(crate) async fn download_preload(
         &self,
         index_key: IndexKey,
         remote_path: &str,
         remote_store: &ObjectStore,
         file_size: u64,
-        permit: &EditPreloadPermit,
+        permit: Option<&EditPreloadPermit>,
     ) -> Result<bool> {
         if self.contains_key(&index_key) {
-            debug!(
-                "Skip downloading file already in write cache, region: {}, file: {}",
-                index_key.region_id, index_key.file_id
-            );
             return Ok(false);
         }
 
-        self.download_paced(index_key, remote_path, remote_store, file_size, permit)
+        self.inner
+            .download(DownloadRequest {
+                index_key,
+                remote_path,
+                remote_store,
+                file_size,
+                concurrency: PRELOAD_READ_CONCURRENCY,
+                pace: permit,
+            })
             .await
     }
 
     /// Downloads a file in `remote_path` from the remote object store to the local cache
-    /// (specified by `index_key`). Returns false if the file exceeds the cache budget.
+    /// (specified by `index_key`) the way a foreground read does. Returns false if the file
+    /// exceeds the cache budget.
     #[cfg(test)]
     pub(crate) async fn download(
         &self,
@@ -901,58 +870,6 @@ impl FileCache {
                 file_size,
                 concurrency: 8,
                 pace: None,
-            })
-            .await
-    }
-
-    /// Downloads a file for a background preload.
-    ///
-    /// Keeps the large range chunks of [Self::download] but reads one range at a time, so many
-    /// regions opening at once do not multiply their in-flight object store requests. A file
-    /// already downloading through another path is skipped rather than awaited, so this serial
-    /// consumer does not block behind another preload's waiter.
-    pub(crate) async fn download_preload(
-        &self,
-        index_key: IndexKey,
-        remote_path: &str,
-        remote_store: &ObjectStore,
-        file_size: u64,
-    ) -> Result<bool> {
-        self.inner
-            .download(DownloadRequest {
-                index_key,
-                remote_path,
-                remote_store,
-                file_size,
-                concurrency: PRELOAD_READ_CONCURRENCY,
-                pace: None,
-            })
-            .await
-    }
-
-    /// Downloads a file, charging the transfer to an edit preload permit.
-    ///
-    /// A permit with a bandwidth limit paces the transfer; one without keeps the larger range
-    /// chunks while reading one range at a time per file. A file already downloading through
-    /// another path is skipped so a best-effort preload worker never waits on its result.
-    ///
-    /// Returns false if the file exceeds the cache budget or is already downloading.
-    pub(crate) async fn download_paced(
-        &self,
-        index_key: IndexKey,
-        remote_path: &str,
-        remote_store: &ObjectStore,
-        file_size: u64,
-        permit: &EditPreloadPermit,
-    ) -> Result<bool> {
-        self.inner
-            .download(DownloadRequest {
-                index_key,
-                remote_path,
-                remote_store,
-                file_size,
-                concurrency: PRELOAD_READ_CONCURRENCY,
-                pace: Some(permit),
             })
             .await
     }
@@ -1065,7 +982,7 @@ where
             read = reader.read(&mut buffer[..want]) => read?,
         };
         if read < want {
-            permit.refund((want - read) as u64).await;
+            permit.refund((want - read) as u64);
         }
         if permit.is_cancelled() {
             return Err(cancelled_download_io_error());
@@ -1090,6 +1007,38 @@ pub struct IndexKey {
 }
 
 impl IndexKey {
+    /// File type of one Narthex part; Parquet files have none.
+    fn narthex_part_type(format: &crate::sst::file::FileFormat, part: usize) -> FileType {
+        match format {
+            crate::sst::file::FileFormat::NarthexSamples(_) => FileType::Samples(part as u32),
+            crate::sst::file::FileFormat::NarthexSeriesIndex(_) => FileType::Series(part as u32),
+            crate::sst::file::FileFormat::Parquet => {
+                unreachable!("a Parquet file has no Narthex parts")
+            }
+        }
+    }
+
+    /// Narthex part keys and sizes in part-ID order, without building object paths.
+    pub(crate) fn narthex_part_sizes(file: &crate::sst::file::FileMeta) -> Vec<(Self, u64)> {
+        let sizes: Vec<u64> = match &file.format {
+            crate::sst::file::FileFormat::NarthexSamples(meta) => {
+                meta.parts.iter().map(|part| part.file_size).collect()
+            }
+            crate::sst::file::FileFormat::NarthexSeriesIndex(meta) => {
+                meta.parts.iter().map(|part| part.file_size).collect()
+            }
+            crate::sst::file::FileFormat::Parquet => return Vec::new(),
+        };
+        sizes
+            .into_iter()
+            .enumerate()
+            .map(|(part, size)| {
+                let file_type = Self::narthex_part_type(&file.format, part);
+                (Self::new(file.region_id, file.file_id, file_type), size)
+            })
+            .collect()
+    }
+
     /// Narthex objects are in part-ID order.
     pub(crate) fn narthex_objects(
         file: &crate::sst::file::FileMeta,
@@ -1101,14 +1050,13 @@ impl IndexKey {
         objects
             .into_iter()
             .enumerate()
-            .map(|(i, (path, size))| {
-                let part = i as u32;
-                let kind = match &file.format {
-                    crate::sst::file::FileFormat::NarthexSamples(_) => FileType::Samples(part),
-                    crate::sst::file::FileFormat::NarthexSeriesIndex(_) => FileType::Series(part),
-                    _ => unreachable!(),
-                };
-                (Self::new(file.region_id, file.file_id, kind), path, size)
+            .map(|(part, (path, size))| {
+                let file_type = Self::narthex_part_type(&file.format, part);
+                (
+                    Self::new(file.region_id, file.file_id, file_type),
+                    path,
+                    size,
+                )
             })
             .collect()
     }
@@ -1506,7 +1454,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         assert!(
             cache
-                .download_paced(key, path, &remote, data.len() as u64, &permit)
+                .download_preload(key, path, &remote, data.len() as u64, Some(&permit))
                 .await
                 .unwrap()
         );
@@ -1553,7 +1501,7 @@ mod tests {
             let data_len = data.len() as u64;
             tokio::spawn(async move {
                 cache
-                    .download_paced(key, path, &remote, data_len, &permit)
+                    .download_preload(key, path, &remote, data_len, Some(&permit))
                     .await
             })
         };

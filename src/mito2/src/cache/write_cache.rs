@@ -786,7 +786,7 @@ mod tests {
         let permit = EditPreloadPermit::unthrottled_for_test();
         write_cache
             .file_cache()
-            .download_if_absent_paced(key, remote_path, remote_store, file_size, &permit)
+            .download_preload(key, remote_path, remote_store, file_size, Some(&permit))
             .await
     }
 

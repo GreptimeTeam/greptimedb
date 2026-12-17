@@ -1311,7 +1311,7 @@ impl RegionLoadCacheTask {
             }
 
             match file_cache
-                .download_preload(index_key, &path, object_store, file_size)
+                .download_preload(index_key, &path, object_store, file_size, None)
                 .await
             {
                 Ok(true) => {
