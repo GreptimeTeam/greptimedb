@@ -443,7 +443,7 @@ impl InList {
     fn evaluate(&self, input: &impl Datum, len: usize) -> Result<BooleanArray> {
         let array = input.get().0;
         if len == 1 {
-            // One value: a membership probe is O(1), with no one-row batch to build.
+            // One value: probe the scalar directly, avoiding a one-row batch.
             let value = ScalarValue::try_from_array(array, 0)
                 .map_err(datafusion_error_to_arrow)
                 .context(ArrowComputeSnafu)?;
