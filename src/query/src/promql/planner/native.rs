@@ -60,8 +60,8 @@ use promql::native::plan::{
 };
 use promql::native::segment::{
     self, NATIVE_ORDERING, canonical_boundary_stages, canonical_local_prefix,
-    contains_canonical_merge, contains_global_consumer, region_local_segment, segment_tree,
-    with_row_name_column,
+    contains_canonical_merge, contains_global_consumer, independent_scan_pair,
+    region_local_segment, segment_tree, with_row_name_column,
 };
 // Re-exported for the dist planner's commutativity check, `crate::planner` and tests.
 pub(crate) use promql::native::segment::{is_empty_discovered_input, pointwise_operand};
@@ -345,33 +345,72 @@ pub(crate) fn regional_binary_pair(fused: &FusedSeries) -> Option<RegionalBinary
     Some(pair)
 }
 
+/// What the native region-local nodes of a plan require of the physical route.
+#[derive(Default)]
+pub(crate) struct RegionalRoute {
+    pair: Option<RegionalBinaryPair>,
+    single_region: bool,
+}
+
+impl RegionalRoute {
+    /// The admitted regional binary pair, if the plan holds one.
+    pub(crate) fn pair(&self) -> Option<&RegionalBinaryPair> {
+        self.pair.as_ref()
+    }
+
+    /// Whether a bare multi-scan node that no matching key routes together
+    /// requires the complete physical route to have one region.
+    pub(crate) fn requires_single_region(&self) -> bool {
+        self.single_region
+    }
+}
+
+/// The regional route requirements anywhere in `plan`.
+///
+/// Errors when `plan` holds more than one admitted pair.
+pub(crate) fn regional_route_on_plan(
+    plan: &LogicalPlan,
+) -> datafusion::common::Result<RegionalRoute> {
+    fn walk(plan: &LogicalPlan, route: &mut RegionalRoute, multiple: &mut bool) {
+        if let LogicalPlan::Extension(extension) = plan
+            && let Some(fused) = extension.node.as_any().downcast_ref::<FusedSeries>()
+        {
+            if let Some(pair) = regional_binary_pair(fused) {
+                if route.pair.replace(pair).is_some() {
+                    *multiple = true;
+                }
+            } else if bare_multi_scan_fused(fused) {
+                route.single_region = true;
+            }
+        }
+        for input in plan.inputs() {
+            walk(input, route, multiple);
+        }
+    }
+    let mut route = RegionalRoute::default();
+    let mut multiple = false;
+    walk(plan, &mut route, &mut multiple);
+    if multiple {
+        return Err(DataFusionError::Plan(
+            "a plan cannot hold more than one regional PromQL pair".to_string(),
+        ));
+    }
+    Ok(route)
+}
+
+/// A multi-scan [`FusedSeries`] over bare scans of one table that is not routed by a matching key.
+fn bare_multi_scan_fused(fused: &FusedSeries) -> bool {
+    let children = fused.children();
+    children.len() > 1 && same_table_scans(children) && independent_scan_pair(fused.tree().root())
+}
+
 /// The regional pair anywhere in `plan`, if it holds one admitted pair.
 ///
 /// Errors when `plan` holds more than one admitted pair.
 pub(crate) fn regional_binary_pair_on_plan(
     plan: &LogicalPlan,
 ) -> datafusion::common::Result<Option<RegionalBinaryPair>> {
-    fn walk(plan: &LogicalPlan, found: &mut Option<RegionalBinaryPair>, multiple: &mut bool) {
-        if let LogicalPlan::Extension(extension) = plan
-            && let Some(fused) = extension.node.as_any().downcast_ref::<FusedSeries>()
-            && let Some(pair) = regional_binary_pair(fused)
-            && found.replace(pair).is_some()
-        {
-            *multiple = true;
-        }
-        for input in plan.inputs() {
-            walk(input, found, multiple);
-        }
-    }
-    let mut found = None;
-    let mut multiple = false;
-    walk(plan, &mut found, &mut multiple);
-    if multiple {
-        return Err(DataFusionError::Plan(
-            "a plan cannot hold more than one regional PromQL pair".to_string(),
-        ));
-    }
-    Ok(found)
+    regional_route_on_plan(plan).map(|route| route.pair)
 }
 
 /// Whether a resolved physical table matches an admitted pair's exact primary-key tags,

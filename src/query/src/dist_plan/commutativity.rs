@@ -36,7 +36,7 @@ use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
 use crate::dist_plan::MergeScanLogicalPlan;
 use crate::dist_plan::analyzer::AliasMapping;
 use crate::dist_plan::merge_sort::{MergeSortLogicalPlan, merge_sort_transformer};
-use crate::promql::planner::native::{regional_binary_pair, same_table_scans};
+use crate::promql::planner::native::same_table_scans;
 
 /// generate the upper aggregation plan that will execute on the frontend.
 /// Basically a logical plan resembling the following:
@@ -256,20 +256,15 @@ impl Categorizer {
                     // describe what a node computes, not where the pieces of a label set are.
                     return Commutativity::NonCommutative;
                 }
-                // The raw-series reader supports one scan, the admitted regional binary pair
-                // over one table, or an independent Info pair over one table. This classification
-                // is for region-local execution only.
+                // The raw-series reader supports one scan or an independent pair of scans over
+                // one table. This classification is for region-local execution only.
                 let root = fused.tree().root();
                 let children = fused.children();
-                let info_pair = matches!(root.expr, NativeExpr::Info { .. })
-                    && children.len() == 2
-                    && same_table_scans(children)
-                    && independent_scan_pair(root);
                 if children.len() == 1 {
                     if !matches!(children[0], LogicalPlan::TableScan(_)) {
                         return Commutativity::NonCommutative;
                     }
-                } else if regional_binary_pair(fused).is_none() && !info_pair {
+                } else if !same_table_scans(children) || !independent_scan_pair(root) {
                     return Commutativity::NonCommutative;
                 }
                 let binding = fused.binding();

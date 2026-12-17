@@ -328,10 +328,10 @@ impl ExtensionPlanner for DistExtensionPlanner {
                     "a materialized broadcast join has no region route table".to_string(),
                 ));
             };
-            let regional_pair =
-                crate::promql::planner::native::regional_binary_pair_on_plan(routing_plan)?;
+            let regional_route =
+                crate::promql::planner::native::regional_route_on_plan(routing_plan)?;
             let route_plan = self
-                .get_region_plan(&table_name, routing_plan, regional_pair.as_ref())
+                .get_region_plan(&table_name, routing_plan, &regional_route)
                 .await?;
             let regions = route_plan.regions;
             let series_disjoint = route_plan.series_disjoint;
@@ -393,21 +393,21 @@ impl ExtensionPlanner for DistExtensionPlanner {
         };
 
         let optimized_plan = input_plan;
-        // A raw source, a plan that requires whole-series routes, or an admitted regional pair
-        // only answers correctly on the regions, so a routing failure is returned rather than
-        // replaced by a local plan.
-        let regional_pair =
-            crate::promql::planner::native::regional_binary_pair_on_plan(input_plan)?;
+        // A raw source, a plan that requires whole-series routes, an admitted regional pair or a
+        // bare multi-scan pair only answers correctly on the regions, so a routing failure is
+        // returned rather than replaced by a local plan.
+        let regional_route = crate::promql::planner::native::regional_route_on_plan(input_plan)?;
         let requires_regions = matches!(input_plan, LogicalPlan::Extension(extension)
             if extension.node.as_any().is::<promql::extension_plan::RawSeriesSource>())
             || requires_whole_series_routes(input_plan)?
-            || regional_pair.is_some();
+            || regional_route.pair().is_some()
+            || regional_route.requires_single_region();
 
         if merge_scan.is_placeholder() || Self::requires_frontend_scan(input_plan)? {
             // Region plans resolve table names again and would lose a visibility-checked provider.
-            if regional_pair.is_some() {
+            if regional_route.pair().is_some() || regional_route.requires_single_region() {
                 return Err(DataFusionError::Plan(
-                    "a regional PromQL pair cannot execute on the frontend".into(),
+                    "a region-local PromQL plan cannot execute on the frontend".into(),
                 ));
             }
             if requires_single_region_route(input_plan)? {
@@ -428,7 +428,7 @@ impl ExtensionPlanner for DistExtensionPlanner {
         };
 
         let route_plan = match self
-            .get_region_plan(&table_name, input_plan, regional_pair.as_ref())
+            .get_region_plan(&table_name, input_plan, &regional_route)
             .await
         {
             Ok(route_plan) => route_plan,
@@ -535,9 +535,8 @@ impl DistExtensionPlanner {
         table_name: &TableName,
         logical_plan: &LogicalPlan,
     ) -> Result<(Vec<RegionId>, bool)> {
-        let regional_pair =
-            crate::promql::planner::native::regional_binary_pair_on_plan(logical_plan)?;
-        self.get_region_plan(table_name, logical_plan, regional_pair.as_ref())
+        let regional_route = crate::promql::planner::native::regional_route_on_plan(logical_plan)?;
+        self.get_region_plan(table_name, logical_plan, &regional_route)
             .await
             .map(|plan| (plan.regions, plan.series_disjoint))
     }
@@ -548,8 +547,9 @@ impl DistExtensionPlanner {
         &self,
         table_name: &TableName,
         logical_plan: &LogicalPlan,
-        regional_pair: Option<&crate::promql::planner::native::RegionalBinaryPair>,
+        regional_route: &crate::promql::planner::native::RegionalRoute,
     ) -> Result<RegionReadPlan> {
+        let regional_pair = regional_route.pair();
         let mut extractor = TableScanExtractor::default();
         let _ = logical_plan.visit(&mut extractor)?;
         // Resolving by name again could bind an authorized scan to a replacement table.
@@ -599,6 +599,11 @@ impl DistExtensionPlanner {
                     &physical_table_route.region_routes,
                     pair.retained_key(),
                 ))
+        {
+            return Err(routes_changed_error(table_name));
+        }
+        if regional_route.requires_single_region()
+            && !physical_route_single_region(physical_table_id, &physical_table_route.region_routes)
         {
             return Err(routes_changed_error(table_name));
         }
@@ -939,9 +944,8 @@ impl DistExtensionPlanner {
         table_name: &TableName,
         logical_plan: &LogicalPlan,
     ) -> Result<(Vec<RegionId>, bool)> {
-        let regional_pair =
-            crate::promql::planner::native::regional_binary_pair_on_plan(logical_plan)?;
-        self.get_region_plan(table_name, logical_plan, regional_pair.as_ref())
+        let regional_route = crate::promql::planner::native::regional_route_on_plan(logical_plan)?;
+        self.get_region_plan(table_name, logical_plan, &regional_route)
             .await
             .map(|plan| (plan.regions, plan.series_disjoint))
     }
@@ -1682,7 +1686,12 @@ mod tests {
             let plan = LogicalPlan::Extension(datafusion_expr::Extension {
                 node: Arc::new(raw),
             });
-            let route = planner.get_region_plan(&name, &plan, None).await.unwrap();
+            let regional_route =
+                crate::promql::planner::native::regional_route_on_plan(&plan).unwrap();
+            let route = planner
+                .get_region_plan(&name, &plan, &regional_route)
+                .await
+                .unwrap();
             assert_eq!(route.raw_identity, Some(expected));
         }
     }
