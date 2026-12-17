@@ -773,7 +773,7 @@ mod tests {
         };
         assert_eq!(aggregate.aggr_expr.len(), 3);
         for expr in &aggregate.aggr_expr[..2] {
-            let Expr::AggregateFunction(function) = expr else {
+            let Expr::AggregateFunction(function) = expr.clone().unalias() else {
                 panic!("expected aggregate function, got {expr:?}");
             };
             let filter = function
@@ -817,7 +817,7 @@ mod tests {
             panic!("expected aggregate, got {plan:?}");
         };
         assert_eq!(aggregate.aggr_expr.len(), 1);
-        let Expr::AggregateFunction(function) = &aggregate.aggr_expr[0] else {
+        let Expr::AggregateFunction(function) = aggregate.aggr_expr[0].clone().unalias() else {
             panic!(
                 "expected aggregate function, got {:?}",
                 aggregate.aggr_expr[0]
@@ -879,7 +879,7 @@ mod tests {
         let LogicalPlan::Aggregate(aggregate) = &plan else {
             panic!("expected aggregate, got {plan:?}");
         };
-        let Expr::AggregateFunction(presence) = &aggregate.aggr_expr[0] else {
+        let Expr::AggregateFunction(presence) = aggregate.aggr_expr[0].clone().unalias() else {
             panic!(
                 "expected presence aggregate, got {:?}",
                 aggregate.aggr_expr[0]
@@ -893,7 +893,7 @@ mod tests {
         let text = filter.to_string();
         assert!(text.contains("host"), "{text}");
         assert!(text.contains(DATA_SCHEMA_TABLE_ID_COLUMN_NAME), "{text}");
-        let Expr::AggregateFunction(existence) = &aggregate.aggr_expr[1] else {
+        let Expr::AggregateFunction(existence) = aggregate.aggr_expr[1].clone().unalias() else {
             panic!(
                 "expected existence aggregate, got {:?}",
                 aggregate.aggr_expr[1]
