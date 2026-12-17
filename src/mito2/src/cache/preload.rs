@@ -43,7 +43,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::cache::file_cache::{FileCacheRef, FileType, IndexKey};
+use crate::cache::file_cache::{FileCache, FileCacheRef, FileType, IndexKey};
 use crate::metrics::{
     EDIT_PRELOAD_DROPPED_FILES, EDIT_PRELOAD_EVICTED_FILES, EDIT_PRELOAD_QUEUED_FILES,
     EDIT_PRELOAD_RATE_LIMIT_WAIT_SECONDS, EDIT_PRELOAD_SKIPPED_FILES,
@@ -114,12 +114,14 @@ pub(crate) enum PreloadTarget {
 }
 
 /// A logical file waiting to be preloaded.
+///
+/// The download target is rebuilt from the current version when the job runs, so a queued job
+/// never pins an outdated Puffin index version or Narthex inventory.
 pub(crate) struct PreloadJob {
     pub(crate) region_id: RegionId,
     pub(crate) physical_file_id: RegionFileId,
     pub(crate) is_series_index: bool,
     pub(crate) max_timestamp: Timestamp,
-    pub(crate) target: PreloadTarget,
     pub(crate) listener: WorkerListener,
     /// Weak reference so a queued preload never keeps a closed region alive.
     pub(crate) region: Weak<MitoRegion>,
@@ -168,6 +170,7 @@ struct SchedulerState {
     regions: HashMap<RegionId, Vec<QueuedPreloadJob>>,
     round_robin: VecDeque<RegionId>,
     queued_keys: HashSet<PreloadFileKey>,
+    running_keys: HashSet<PreloadFileKey>,
     queued_files: usize,
     next_seq: u64,
     stopped: bool,
@@ -214,7 +217,9 @@ impl SchedulerState {
                 self.regions.remove(&region_id);
                 continue;
             };
-            self.queued_keys.remove(&entry.job.file_key());
+            let file_key = entry.job.file_key();
+            self.queued_keys.remove(&file_key);
+            self.running_keys.insert(file_key);
             self.queued_files -= 1;
             if self.regions.get(&region_id).is_some_and(|q| !q.is_empty()) {
                 self.round_robin.push_back(region_id);
@@ -228,7 +233,7 @@ impl SchedulerState {
 
     fn admit(&mut self, job: PreloadJob, capacity: usize) -> EnqueueOutcome {
         let file_key = job.file_key();
-        if self.queued_keys.contains(&file_key) {
+        if self.queued_keys.contains(&file_key) || self.running_keys.contains(&file_key) {
             return EnqueueOutcome::Duplicate;
         }
         if self.queued_files < capacity {
@@ -303,6 +308,22 @@ impl SchedulerState {
     }
 }
 
+/// Releases a running file identity after its preload worker finishes or is cancelled.
+struct RunningPreloadGuard {
+    state: Arc<Mutex<SchedulerState>>,
+    key: PreloadFileKey,
+}
+
+impl Drop for RunningPreloadGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.running_keys.remove(&self.key);
+    }
+}
+
 /// Chooses the region that gives up a file when the queue is full: the region with the most
 /// queued files (including the incoming file), then the one with the worst queued file, then
 /// the lowest region id for a deterministic tie break.
@@ -326,6 +347,7 @@ pub(crate) struct EditPreloadScheduler {
     notify: Arc<Notify>,
     cancel: CancellationToken,
     max_queued: usize,
+    file_cache: FileCacheRef,
     workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -368,6 +390,7 @@ impl EditPreloadScheduler {
             notify,
             cancel,
             max_queued,
+            file_cache,
             workers: Mutex::new(workers),
         }
     }
@@ -466,8 +489,9 @@ async fn run_preload_worker(
     file_cache: FileCacheRef,
     bandwidth: Option<Arc<ByteBucket>>,
 ) {
-    while let Some(job) = next_preload_job(&state, &notify, &cancel).await {
+    while let Some((job, running)) = next_preload_job(&state, &notify, &cancel).await {
         execute_preload_job(&file_cache, bandwidth.clone(), cancel.clone(), job).await;
+        drop(running);
     }
 }
 
@@ -475,7 +499,7 @@ async fn next_preload_job(
     state: &Arc<Mutex<SchedulerState>>,
     notify: &Arc<Notify>,
     cancel: &CancellationToken,
-) -> Option<PreloadJob> {
+) -> Option<(PreloadJob, RunningPreloadGuard)> {
     loop {
         if cancel.is_cancelled() {
             return None;
@@ -485,15 +509,22 @@ async fn next_preload_job(
         tokio::pin!(notified);
         notified.as_mut().enable();
         {
-            let mut state = state
+            let mut scheduler = state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if state.stopped {
+            if scheduler.stopped {
                 return None;
             }
-            if let Some(job) = state.pop_next() {
+            if let Some(job) = scheduler.pop_next() {
                 EDIT_PRELOAD_QUEUED_FILES.sub(1);
-                return Some(job);
+                let key = job.file_key();
+                return Some((
+                    job,
+                    RunningPreloadGuard {
+                        state: Arc::clone(state),
+                        key,
+                    },
+                ));
             }
         }
 
@@ -513,7 +544,7 @@ pub(crate) fn schedule_edit_preloads(
     added: &[AddedPreloadFile],
 ) {
     let version = region.version();
-    let layer = &region.access_layer;
+    let file_cache = scheduler.file_cache.as_ref();
     for added in added {
         let Some(handle) = visible_handle(
             version.as_ref(),
@@ -524,58 +555,129 @@ pub(crate) fn schedule_edit_preloads(
             continue;
         };
         let meta = handle.meta_ref();
-        let target = match &meta.format {
-            FileFormat::Parquet => {
-                let data = PreloadObject {
-                    index_key: IndexKey::new(meta.region_id, meta.file_id, FileType::Parquet),
-                    remote_path: location::sst_file_path(
-                        layer.table_dir(),
-                        meta.file_id(),
-                        layer.path_type(),
-                    ),
-                    file_size: meta.file_size,
-                };
-                let index = meta.has_downloadable_index().then(|| {
-                    let index_id = meta.index_id();
-                    PreloadObject {
-                        index_key: IndexKey::new(
-                            index_id.region_id(),
-                            index_id.file_id(),
-                            FileType::Puffin(meta.index_version),
-                        ),
-                        remote_path: location::index_file_path(
-                            layer.table_dir(),
-                            index_id,
-                            layer.path_type(),
-                        ),
-                        file_size: meta.index_file_size(),
-                    }
-                });
-                PreloadTarget::Parquet { data, index }
+        let target = build_preload_target(region, meta);
+        match plan_preload(file_cache, target) {
+            PreloadPlan::Download(_) => {}
+            PreloadPlan::Cached => {
+                record_skipped("cached");
+                continue;
             }
-            FileFormat::NarthexSamples(_) | FileFormat::NarthexSeriesIndex(_) => {
-                let region_dir = layer.build_region_dir(meta.region_id);
-                let parts = IndexKey::narthex_objects(meta, &region_dir)
-                    .into_iter()
-                    .map(|(index_key, remote_path, file_size)| PreloadObject {
-                        index_key,
-                        remote_path,
-                        file_size,
-                    })
-                    .collect();
-                PreloadTarget::Narthex { parts }
+            PreloadPlan::Oversized => {
+                record_skipped("oversized");
+                continue;
             }
-        };
+        }
 
         scheduler.enqueue(PreloadJob {
             region_id: region.region_id,
             physical_file_id: added.physical_file_id,
             is_series_index: added.is_series_index,
             max_timestamp: meta.time_range.1,
-            target,
             listener: listener.clone(),
             region: Arc::downgrade(region),
         });
+    }
+}
+
+fn build_preload_target(region: &MitoRegion, meta: &FileMeta) -> PreloadTarget {
+    let layer = &region.access_layer;
+    match &meta.format {
+        FileFormat::Parquet => {
+            let data = PreloadObject {
+                index_key: IndexKey::new(meta.region_id, meta.file_id, FileType::Parquet),
+                remote_path: location::sst_file_path(
+                    layer.table_dir(),
+                    meta.file_id(),
+                    layer.path_type(),
+                ),
+                file_size: meta.file_size,
+            };
+            let index = meta.has_downloadable_index().then(|| {
+                let index_id = meta.index_id();
+                PreloadObject {
+                    index_key: IndexKey::new(
+                        index_id.region_id(),
+                        index_id.file_id(),
+                        FileType::Puffin(meta.index_version),
+                    ),
+                    remote_path: location::index_file_path(
+                        layer.table_dir(),
+                        index_id,
+                        layer.path_type(),
+                    ),
+                    file_size: meta.index_file_size(),
+                }
+            });
+            PreloadTarget::Parquet { data, index }
+        }
+        FileFormat::NarthexSamples(_) | FileFormat::NarthexSeriesIndex(_) => {
+            let region_dir = layer.build_region_dir(meta.region_id);
+            let parts = IndexKey::narthex_objects(meta, &region_dir)
+                .into_iter()
+                .map(|(index_key, remote_path, file_size)| PreloadObject {
+                    index_key,
+                    remote_path,
+                    file_size,
+                })
+                .collect();
+            PreloadTarget::Narthex { parts }
+        }
+    }
+}
+
+enum PreloadPlan {
+    Download(PreloadTarget),
+    Cached,
+    Oversized,
+}
+
+/// Filters work that is already cached or cannot fit the cache before it can evict another
+/// queued file. Execution runs the same check again in case cache state changed while queued.
+fn plan_preload(file_cache: &FileCache, target: PreloadTarget) -> PreloadPlan {
+    match target {
+        PreloadTarget::Parquet { data, index } => {
+            if !file_cache.can_retain(data.index_key, data.file_size) {
+                return PreloadPlan::Oversized;
+            }
+            let index = match index {
+                Some(index) if file_cache.can_retain(index.index_key, index.file_size) => {
+                    Some(index)
+                }
+                Some(index) => {
+                    debug!(
+                        "Skip oversized puffin preload, region: {}, key: {:?}",
+                        data.index_key.region_id, index.index_key
+                    );
+                    None
+                }
+                None => None,
+            };
+            let all_cached = file_cache.contains_key(&data.index_key)
+                && index
+                    .as_ref()
+                    .is_none_or(|index| file_cache.contains_key(&index.index_key));
+            if all_cached {
+                PreloadPlan::Cached
+            } else {
+                PreloadPlan::Download(PreloadTarget::Parquet { data, index })
+            }
+        }
+        PreloadTarget::Narthex { parts } => {
+            if parts
+                .iter()
+                .any(|part| !file_cache.can_retain(part.index_key, part.file_size))
+            {
+                return PreloadPlan::Oversized;
+            }
+            if parts
+                .iter()
+                .all(|part| file_cache.contains_key(&part.index_key))
+            {
+                PreloadPlan::Cached
+            } else {
+                PreloadPlan::Download(PreloadTarget::Narthex { parts })
+            }
+        }
     }
 }
 
@@ -628,7 +730,6 @@ async fn execute_preload_job(
     let PreloadJob {
         physical_file_id,
         is_series_index,
-        target,
         listener,
         region,
         ..
@@ -643,18 +744,21 @@ async fn execute_preload_job(
         return;
     }
     // Keep only the target file handle alive while downloading. Holding the full Version
-    // would pin flushed memtables and unrelated retired SSTs for the whole transfer.
-    let _pin = {
+    // would pin flushed memtables and unrelated retired SSTs for the whole transfer. Rebuild
+    // the target from this handle so an updated Puffin version or Narthex inventory is used.
+    let (handle, target) = {
         let version = region.version();
         let Some(handle) = visible_handle(version.as_ref(), physical_file_id, is_series_index)
         else {
             record_skipped("file_removed");
             return;
         };
-        handle
+        let target = build_preload_target(&region, handle.meta_ref());
+        (handle, target)
     };
     let object_store = region.access_layer.object_store().clone();
     drop(region);
+    let _pin = handle;
 
     let permit = EditPreloadPermit {
         bandwidth,
@@ -663,33 +767,20 @@ async fn execute_preload_job(
     if permit.is_cancelled() {
         return;
     }
+    let target = match plan_preload(file_cache.as_ref(), target) {
+        PreloadPlan::Download(target) => target,
+        PreloadPlan::Cached => {
+            record_skipped("cached");
+            return;
+        }
+        PreloadPlan::Oversized => {
+            record_skipped("oversized");
+            return;
+        }
+    };
 
     match target {
         PreloadTarget::Parquet { data, index } => {
-            if !file_cache.can_retain(data.index_key, data.file_size) {
-                record_skipped("oversized");
-                return;
-            }
-            let index = index.filter(|index| {
-                if file_cache.can_retain(index.index_key, index.file_size) {
-                    true
-                } else {
-                    debug!(
-                        "Skip oversized puffin preload, region: {}, key: {:?}",
-                        data.index_key.region_id, index.index_key
-                    );
-                    false
-                }
-            });
-            let all_cached = file_cache.contains_key(&data.index_key)
-                && index
-                    .as_ref()
-                    .is_none_or(|index| file_cache.contains_key(&index.index_key));
-            if all_cached {
-                record_skipped("cached");
-                return;
-            }
-
             let _inflight = InflightDownloadGuard::new();
             let parquet_result = file_cache
                 .download_if_absent_paced(
@@ -742,21 +833,6 @@ async fn execute_preload_job(
             }
         }
         PreloadTarget::Narthex { parts } => {
-            if parts
-                .iter()
-                .any(|part| !file_cache.can_retain(part.index_key, part.file_size))
-            {
-                record_skipped("oversized");
-                return;
-            }
-            if parts
-                .iter()
-                .all(|part| file_cache.contains_key(&part.index_key))
-            {
-                record_skipped("cached");
-                return;
-            }
-
             let _inflight = InflightDownloadGuard::new();
             let mut downloaded = false;
             let mut failed = false;
@@ -836,11 +912,6 @@ impl EditPreloadPermit {
     /// Whether reads under this permit are charged to a byte rate.
     pub(crate) fn is_paced(&self) -> bool {
         self.bandwidth.is_some()
-    }
-
-    /// Returns the cancellation token shared with the scheduler, if any.
-    pub(crate) fn cancellation(&self) -> Option<&CancellationToken> {
-        self.cancel.as_ref()
     }
 
     /// Whether the scheduler has cancelled this preload.
@@ -1016,18 +1087,6 @@ mod tests {
             physical_file_id: RegionFileId::new(region, FileId::from_bytes([file_byte; 16])),
             is_series_index: false,
             max_timestamp: Timestamp::new_millisecond(max_ts_millis),
-            target: PreloadTarget::Parquet {
-                data: PreloadObject {
-                    index_key: IndexKey::new(
-                        region,
-                        FileId::from_bytes([file_byte; 16]),
-                        FileType::Parquet,
-                    ),
-                    remote_path: format!("test/{file_byte}.parquet"),
-                    file_size: 1,
-                },
-                index: None,
-            },
             listener: WorkerListener::default(),
             region: Weak::new(),
         }

@@ -34,9 +34,7 @@ use object_store::{ErrorKind, ObjectStore, Reader};
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use snafu::ResultExt;
 use store_api::storage::{FileId, RegionId};
-use tokio::sync::Notify;
 use tokio::sync::mpsc::{Sender, UnboundedReceiver};
-use tokio_util::sync::CancellationToken;
 
 use crate::access_layer::TempFileCleaner;
 use crate::cache::cache_size::{
@@ -95,20 +93,7 @@ struct FileCacheInner {
 #[derive(Debug, Default)]
 struct InFlightDownloads {
     next_id: u64,
-    entries: HashMap<IndexKey, InFlightDownload>,
-}
-
-#[derive(Clone, Debug)]
-struct InFlightDownload {
-    id: u64,
-    outcome: Arc<Mutex<Option<DownloadOutcome>>>,
-    notify: Arc<Notify>,
-}
-
-#[derive(Clone, Debug)]
-enum DownloadOutcome {
-    Finished,
-    Failed(String),
+    entries: HashMap<IndexKey, u64>,
 }
 
 /// Keeps a download registered until it finishes or is cancelled.
@@ -116,59 +101,36 @@ struct DownloadGuard {
     downloads: Arc<Mutex<InFlightDownloads>>,
     key: IndexKey,
     id: u64,
-    outcome: Arc<Mutex<Option<DownloadOutcome>>>,
-    notify: Arc<Notify>,
     finished: bool,
 }
 
 impl DownloadGuard {
-    fn finish(mut self, outcome: DownloadOutcome) {
+    fn finish(mut self) {
         self.finished = true;
-        self.complete(outcome);
+        self.complete();
     }
 
-    fn complete(&self, outcome: DownloadOutcome) {
+    fn complete(&self) {
+        let mut downloads = self
+            .downloads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if downloads
+            .entries
+            .get(&self.key)
+            .is_some_and(|id| *id == self.id)
         {
-            let mut value = self
-                .outcome
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *value = Some(outcome);
+            downloads.entries.remove(&self.key);
         }
-        {
-            let mut downloads = self
-                .downloads
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if downloads
-                .entries
-                .get(&self.key)
-                .is_some_and(|entry| entry.id == self.id)
-            {
-                downloads.entries.remove(&self.key);
-            }
-        }
-        self.notify.notify_waiters();
     }
 }
 
 impl Drop for DownloadGuard {
     fn drop(&mut self) {
         if !self.finished {
-            self.complete(DownloadOutcome::Failed("download cancelled".to_string()));
+            self.complete();
         }
     }
-}
-
-enum DownloadStart {
-    Leader(DownloadGuard),
-    Waiter(InFlightDownload),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum InflightDownloadPolicy {
-    Wait,
-    Skip,
 }
 
 struct DownloadRequest<'a> {
@@ -178,7 +140,6 @@ struct DownloadRequest<'a> {
     file_size: u64,
     concurrency: usize,
     pace: Option<&'a EditPreloadPermit>,
-    inflight: InflightDownloadPolicy,
 }
 
 #[derive(Debug)]
@@ -384,26 +345,18 @@ impl FileCacheInner {
             file_size,
             concurrency,
             pace,
-            inflight,
         } = request;
         if !self.index(index_key.file_type).can_fit(file_size, 0) {
             return Ok(false);
         }
 
-        let guard = match self.begin_download(index_key) {
-            DownloadStart::Leader(guard) => guard,
-            DownloadStart::Waiter(waiter) => match inflight {
-                InflightDownloadPolicy::Skip => return Ok(false),
-                InflightDownloadPolicy::Wait => {
-                    let cancel = pace.and_then(EditPreloadPermit::cancellation);
-                    return wait_for_download(waiter, index_key, cancel).await;
-                }
-            },
+        let Some(guard) = self.begin_download(index_key) else {
+            return Ok(false);
         };
         // A download that finished between the caller's check and this registration left the
         // file in the cache, so a new leader must not fetch it again.
         if self.contains_key(&index_key) {
-            guard.finish(DownloadOutcome::Finished);
+            guard.finish();
             return Ok(false);
         }
 
@@ -434,40 +387,31 @@ impl FileCacheInner {
 
             let filename = index_key.to_string();
             TempFileCleaner::clean_atomic_dir_files(&self.local_store, &[&filename]).await;
-            guard.finish(DownloadOutcome::Failed(e.to_string()));
+            guard.finish();
             return Err(e);
         }
 
-        guard.finish(DownloadOutcome::Finished);
+        guard.finish();
         Ok(true)
     }
 
-    /// Registers this download or returns the one already running for `key`.
-    fn begin_download(&self, key: IndexKey) -> DownloadStart {
+    /// Registers this download or returns `None` when another caller owns the key.
+    fn begin_download(&self, key: IndexKey) -> Option<DownloadGuard> {
         let mut downloads = self
             .downloads
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = downloads.entries.get(&key) {
-            return DownloadStart::Waiter(entry.clone());
+        if downloads.entries.contains_key(&key) {
+            return None;
         }
 
         let id = downloads.next_id;
         downloads.next_id += 1;
-        let outcome = Arc::new(Mutex::new(None));
-        let notify = Arc::new(Notify::new());
-        let entry = InFlightDownload {
-            id,
-            outcome: outcome.clone(),
-            notify: notify.clone(),
-        };
-        downloads.entries.insert(key, entry);
-        DownloadStart::Leader(DownloadGuard {
+        downloads.entries.insert(key, id);
+        Some(DownloadGuard {
             downloads: self.downloads.clone(),
             key,
             id,
-            outcome,
-            notify,
             finished: false,
         })
     }
@@ -581,7 +525,6 @@ impl FileCache {
                         file_size: task.file_size,
                         concurrency: 1,
                         pace: None,
-                        inflight: InflightDownloadPolicy::Skip,
                     })
                     .await;
             }
@@ -958,7 +901,6 @@ impl FileCache {
                 file_size,
                 concurrency: 8,
                 pace: None,
-                inflight: InflightDownloadPolicy::Wait,
             })
             .await
     }
@@ -984,7 +926,6 @@ impl FileCache {
                 file_size,
                 concurrency: PRELOAD_READ_CONCURRENCY,
                 pace: None,
-                inflight: InflightDownloadPolicy::Skip,
             })
             .await
     }
@@ -992,9 +933,10 @@ impl FileCache {
     /// Downloads a file, charging the transfer to an edit preload permit.
     ///
     /// A permit with a bandwidth limit paces the transfer; one without keeps the larger range
-    /// chunks while reading one range at a time per file.
+    /// chunks while reading one range at a time per file. A file already downloading through
+    /// another path is skipped so a best-effort preload worker never waits on its result.
     ///
-    /// Returns false if the file exceeds the cache budget.
+    /// Returns false if the file exceeds the cache budget or is already downloading.
     pub(crate) async fn download_paced(
         &self,
         index_key: IndexKey,
@@ -1011,7 +953,6 @@ impl FileCache {
                 file_size,
                 concurrency: PRELOAD_READ_CONCURRENCY,
                 pace: Some(permit),
-                inflight: InflightDownloadPolicy::Wait,
             })
             .await
     }
@@ -1082,55 +1023,6 @@ fn download_reader_settings(concurrency: usize, paced: bool) -> (usize, usize) {
     match paced {
         true => (1, PACED_PRELOAD_CHUNK),
         false => (concurrency, UNPACED_READER_CHUNK_SIZE.as_bytes() as usize),
-    }
-}
-
-async fn wait_for_cancel(cancel: Option<&CancellationToken>) {
-    match cancel {
-        Some(cancel) => cancel.cancelled().await,
-        None => std::future::pending().await,
-    }
-}
-
-/// Waits for the download another caller started for `key`.
-async fn wait_for_download(
-    entry: InFlightDownload,
-    key: IndexKey,
-    cancel: Option<&CancellationToken>,
-) -> Result<bool> {
-    loop {
-        let notified = entry.notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-
-        let outcome = {
-            let value = entry
-                .outcome
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            value.clone()
-        };
-        if let Some(outcome) = outcome {
-            return match outcome {
-                // Another caller performed the download; this call did not run it.
-                DownloadOutcome::Finished => Ok(false),
-                DownloadOutcome::Failed(reason) => Err(error::UnexpectedSnafu {
-                    reason: format!("Concurrent download of {key} failed: {reason}"),
-                }
-                .build()),
-            };
-        }
-
-        tokio::select! {
-            biased;
-            _ = wait_for_cancel(cancel) => {
-                return error::UnexpectedSnafu {
-                    reason: format!("Concurrent download of {key} was cancelled"),
-                }
-                .fail();
-            }
-            _ = &mut notified => {}
-        }
     }
 }
 
