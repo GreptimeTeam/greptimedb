@@ -31,7 +31,7 @@ use common_wal::options::{KafkaWalOptions, WAL_OPTIONS_KEY, WalOptions};
 use datafusion_expr::{col, lit};
 use datatypes::arrow::array::AsArray;
 use datatypes::arrow::datatypes::UInt64Type;
-use futures::TryStreamExt;
+use futures::{FutureExt, TryStreamExt};
 use parquet::basic::{Encoding, Type as PhysicalType};
 use rstest::rstest;
 use rstest_reuse::{self, apply};
@@ -45,7 +45,7 @@ use store_api::region_request::{
     SetRegionOption, UnsetRegionOption,
 };
 use store_api::storage::{RegionId, ScanRequest, consts};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, RwLock};
 
 use crate::access_layer::AccessLayerRef;
 use crate::config::MitoConfig;
@@ -609,7 +609,8 @@ struct RegionFlushGate {
     blocked_region_id: RegionId,
     observed_region_id: RegionId,
     blocked_flush_started: Notify,
-    resume_blocked_flush: Notify,
+    // Dropping the test's write guard lets the flush proceed, even on panic or timeout.
+    flush_gate: RwLock<()>,
     observed_flush_finished: Notify,
 }
 
@@ -619,7 +620,7 @@ impl RegionFlushGate {
             blocked_region_id,
             observed_region_id,
             blocked_flush_started: Notify::new(),
-            resume_blocked_flush: Notify::new(),
+            flush_gate: RwLock::new(()),
             observed_flush_finished: Notify::new(),
         }
     }
@@ -628,13 +629,16 @@ impl RegionFlushGate {
         self.blocked_flush_started.notified().await;
     }
 
-    fn resume_blocked_flush(&self) {
-        self.resume_blocked_flush.notify_one();
-    }
-
     async fn wait_observed_flush_finished(&self) {
         self.observed_flush_finished.notified().await;
     }
+}
+
+async fn stop_after_flush(engine: &MitoEngine) {
+    tokio::time::timeout(Duration::from_secs(10), engine.stop())
+        .await
+        .expect("the engine should stop after the blocked flush resumes")
+        .unwrap();
 }
 
 #[async_trait]
@@ -648,7 +652,7 @@ impl EventListener for RegionFlushGate {
     async fn on_flush_begin(&self, region_id: RegionId) {
         if region_id == self.blocked_region_id {
             self.blocked_flush_started.notify_one();
-            self.resume_blocked_flush.notified().await;
+            let _open = self.flush_gate.read().await;
         }
     }
 }
@@ -1110,10 +1114,15 @@ async fn test_write_stall_with_format(flat_format: bool) {
     write_buffer_manager.set_should_stall(true);
 
     let engine_cloned = engine.clone();
+    let pressure = write_buffer_manager.clone();
     // Spawns a task to flush the engine on stall.
     tokio::spawn(async move {
         listener.wait().await;
 
+        // The queued write resumes once its pressure is gone: a finished flush retries the
+        // stalled queue against the pressure it reads, so releasing it first is what lets the
+        // write through.
+        pressure.set_should_stall(false);
         flush_region(&engine_cloned, region_id, None).await;
     });
 
@@ -1140,6 +1149,291 @@ async fn test_write_stall_with_format(flat_format: bool) {
 | b     | 1.0     | 1970-01-01T00:00:01 |
 +-------+---------+---------------------+";
     assert_eq!(expected, batches.pretty_print().unwrap());
+}
+
+/// Signals the first write stall and every finished flush.
+///
+/// A worker reports a finished flush only after it retried the stalled requests that flush
+/// released, so a test can wait for that retry instead of racing it with a sleep.
+#[derive(Default)]
+struct StallAndFlushListener {
+    stalled: Notify,
+    flushed: Notify,
+}
+
+impl StallAndFlushListener {
+    async fn wait_stall(&self) {
+        self.stalled.notified().await;
+    }
+
+    async fn wait_flush(&self) {
+        self.flushed.notified().await;
+    }
+}
+
+#[async_trait]
+impl EventListener for StallAndFlushListener {
+    fn on_write_stall(&self) {
+        self.stalled.notify_one();
+    }
+
+    fn on_flush_success(&self, _region_id: RegionId) {
+        self.flushed.notify_one();
+    }
+}
+
+#[tokio::test]
+async fn test_write_stall_waits_while_pressure_persists() {
+    let mut env = TestEnv::new().await;
+    let write_buffer_manager = Arc::new(MockWriteBufferManager::default());
+    let listener = Arc::new(StallAndFlushListener::default());
+    let engine = env
+        .create_engine_with(
+            MitoConfig::default(),
+            Some(write_buffer_manager.clone()),
+            Some(listener.clone()),
+            None,
+        )
+        .await;
+
+    let region_id = RegionId::new(1, 1);
+    let peer_region_id = RegionId::new(2, 1);
+    env.get_schema_metadata_manager()
+        .register_region_table_info(
+            region_id.table_id(),
+            "test_table",
+            "test_catalog",
+            "test_schema",
+            None,
+            env.get_kv_backend(),
+        )
+        .await;
+    env.get_schema_metadata_manager()
+        .register_region_table_info(
+            peer_region_id.table_id(),
+            "peer_table",
+            "test_catalog",
+            "test_schema",
+            None,
+            env.get_kv_backend(),
+        )
+        .await;
+
+    let request = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let peer_request = CreateRequestBuilder::new().table_dir("peer").build();
+    let peer_schema = rows_schema(&peer_request);
+    engine
+        .handle_request(peer_region_id, RegionRequest::Create(peer_request))
+        .await
+        .unwrap();
+
+    // Seeds both regions so a later flush of either one finishes and retries the stalled queue.
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: schema.clone(),
+            rows: build_rows_for_key("a", 0, 2, 0),
+        },
+    )
+    .await;
+    put_rows(
+        &engine,
+        peer_region_id,
+        Rows {
+            schema: peer_schema,
+            rows: build_rows_for_key("p", 0, 2, 0),
+        },
+    )
+    .await;
+
+    write_buffer_manager.set_should_stall(true);
+    let stalled_engine = engine.clone();
+    let mut stalled_write = tokio::spawn(async move {
+        put_rows(
+            &stalled_engine,
+            region_id,
+            Rows {
+                schema,
+                rows: build_rows_for_key("b", 0, 2, 0),
+            },
+        )
+        .await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), listener.wait_stall())
+        .await
+        .expect("the write should stall while the engine is over its write buffer limit");
+    assert_eq!(1, engine.stalling_count(region_id));
+
+    // A finished flush retries the stalled queue, but the write must keep waiting while the
+    // engine is still over its write buffer limit. The flush reports its success after that retry,
+    // so the assertions below observe a retry that already ran.
+    flush_region(&engine, region_id, None).await;
+    tokio::time::timeout(Duration::from_secs(5), listener.wait_flush())
+        .await
+        .expect("the flushed region should report its success");
+    assert_eq!(
+        1,
+        engine.stalling_count(region_id),
+        "the stalled write should stay queued while the engine is over its write buffer limit"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), &mut stalled_write)
+            .await
+            .is_err(),
+        "a write resumed while the engine was still over its write buffer limit"
+    );
+
+    // Once the pressure is released, the next finished flush resumes the write.
+    write_buffer_manager.set_should_stall(false);
+    flush_region(&engine, peer_region_id, None).await;
+    tokio::time::timeout(Duration::from_secs(10), stalled_write)
+        .await
+        .expect("the stalled write should resume after the pressure is gone")
+        .unwrap();
+
+    let scanner = engine
+        .scanner(region_id, ScanRequest::default())
+        .await
+        .unwrap();
+    let batches = RecordBatches::try_collect(scanner.scan().await.unwrap())
+        .await
+        .unwrap();
+    let expected = "\
++-------+---------+---------------------+
+| tag_0 | field_0 | ts                  |
++-------+---------+---------------------+
+| a     | 0.0     | 1970-01-01T00:00:00 |
+| a     | 1.0     | 1970-01-01T00:00:01 |
+| b     | 0.0     | 1970-01-01T00:00:00 |
+| b     | 1.0     | 1970-01-01T00:00:01 |
++-------+---------+---------------------+";
+    assert_eq!(expected, batches.pretty_print().unwrap());
+}
+
+#[tokio::test]
+async fn test_engine_full_flush_reaches_idle_worker() {
+    let mut env = TestEnv::new().await;
+    // These region IDs are routed to different workers when num_workers is 2.
+    let idle_region_id = RegionId::new(1, 1);
+    let busy_region_id = RegionId::new(2, 1);
+    // The busy region holds its flush at `on_flush_begin`, so the memory it occupies stays in the
+    // write buffer while the idle worker decides. Otherwise a busy flush that finished first could
+    // free that memory, and skipping the idle flush would then be correct.
+    let listener = Arc::new(RegionFlushGate::new(busy_region_id, idle_region_id));
+    let engine = env
+        .create_engine_with(
+            MitoConfig {
+                num_workers: 2,
+                // A few rows fit, a thousand rows cross the limit.
+                global_write_buffer_size: ReadableSize(8 * 1024),
+                // The held busy flush and the idle flush run at the same time.
+                max_background_flushes: 2,
+                ..Default::default()
+            },
+            None,
+            Some(listener.clone()),
+            None,
+        )
+        .await;
+    env.get_schema_metadata_manager()
+        .register_region_table_info(
+            idle_region_id.table_id(),
+            "idle_table",
+            "test_catalog",
+            "test_schema",
+            None,
+            env.get_kv_backend(),
+        )
+        .await;
+    env.get_schema_metadata_manager()
+        .register_region_table_info(
+            busy_region_id.table_id(),
+            "busy_table",
+            "test_catalog",
+            "test_schema",
+            None,
+            env.get_kv_backend(),
+        )
+        .await;
+
+    let idle_request = CreateRequestBuilder::new().build();
+    let idle_schema = rows_schema(&idle_request);
+    engine
+        .handle_request(idle_region_id, RegionRequest::Create(idle_request))
+        .await
+        .unwrap();
+    let busy_request = CreateRequestBuilder::new().table_dir("busy").build();
+    let busy_schema = rows_schema(&busy_request);
+    engine
+        .handle_request(busy_region_id, RegionRequest::Create(busy_request))
+        .await
+        .unwrap();
+
+    // The idle worker keeps this memtable and receives no further write.
+    put_rows(
+        &engine,
+        idle_region_id,
+        Rows {
+            schema: idle_schema,
+            rows: build_rows(0, 3),
+        },
+    )
+    .await;
+    let scanner = engine
+        .scanner(idle_region_id, ScanRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(0, scanner.num_files());
+    drop(scanner);
+
+    // The write on the other worker crosses the global write buffer limit.
+    let flush_guard = listener.flush_gate.write().await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        put_rows(
+            &engine,
+            busy_region_id,
+            Rows {
+                schema: busy_schema,
+                rows: build_rows(0, 1000),
+            },
+        )
+        .await;
+        listener.wait_blocked_flush_started().await;
+    })
+    .await
+    .expect("the busy region should flush once the write buffer fills up");
+
+    // The idle worker flushes the memtable it still holds: without monitoring the limit it would
+    // keep that memory until the auto flush interval expires, which stalls the writes elsewhere.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        listener.wait_observed_flush_finished(),
+    )
+    .await
+    .expect("the idle worker should flush its memtable once the write buffer fills up");
+
+    drop(flush_guard);
+
+    let scanner = engine
+        .scanner(idle_region_id, ScanRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(0, scanner.num_memtables());
+    assert_eq!(1, scanner.num_files());
+    let batches = RecordBatches::try_collect(scanner.scan().await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        3,
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>()
+    );
+    stop_after_flush(&engine).await;
 }
 
 #[tokio::test]
@@ -1491,6 +1785,7 @@ async fn test_unrelated_flush_does_not_resume_region_stalled_write() {
         },
     )
     .await;
+    let flush_guard = listener.flush_gate.write().await;
     set_write_buffer_size_to_current_usage(&engine, stalled_region_id).await;
     put_rows(
         &engine,
@@ -1526,11 +1821,124 @@ async fn test_unrelated_flush_does_not_resume_region_stalled_write() {
         "an unrelated region flush resumed the region-stalled write"
     );
 
-    listener.resume_blocked_flush();
+    drop(flush_guard);
     tokio::time::timeout(Duration::from_secs(10), &mut stalled_write)
         .await
         .expect("the stalled write should resume after its region flushes")
         .unwrap();
+    stop_after_flush(&engine).await;
+}
+
+#[rstest]
+#[case::put(false)]
+#[case::bulk(true)]
+#[tokio::test]
+async fn test_edit_rejects_pressure_stalled_write_requeued_by_peer_flush(#[case] bulk: bool) {
+    use store_api::storage::FileId;
+
+    use crate::engine::basic_test::build_bulk_insert_request;
+    use crate::engine::edit_region_test::{test_region_edit, wait_until_region_is_in_editing};
+
+    let mut env = TestEnv::new().await;
+    let region_id = RegionId::new(1, 1);
+    let peer_id = RegionId::new(1, 2);
+    let gate = Arc::new(RegionFlushGate::new(region_id, peer_id));
+    let engine = env
+        .create_engine_with(
+            MitoConfig {
+                num_workers: 1,
+                max_background_flushes: 2,
+                schedule_compaction_after_edit: false,
+                ..Default::default()
+            },
+            None,
+            Some(gate.clone()),
+            None,
+        )
+        .await;
+    let create = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&create);
+    for id in [region_id, peer_id] {
+        engine
+            .handle_request(id, RegionRequest::Create(create.clone()))
+            .await
+            .unwrap();
+        put_rows(
+            &engine,
+            id,
+            Rows {
+                schema: schema.clone(),
+                rows: build_rows(0, 128),
+            },
+        )
+        .await;
+    }
+    let flush_guard = gate.flush_gate.write().await;
+    set_write_buffer_size_to_current_usage(&engine, region_id).await;
+    let rejected_before = crate::metrics::WRITE_REJECT_TOTAL.get();
+    let region = engine.get_region(region_id).unwrap();
+    let last_entry_id = region.version_control.current().last_entry_id;
+    let request = if bulk {
+        RegionRequest::BulkInserts(build_bulk_insert_request(region_id, 1))
+    } else {
+        RegionRequest::Put(RegionPutRequest {
+            rows: Rows {
+                schema,
+                rows: build_rows(128, 129),
+            },
+            hint: None,
+            skip_wal: false,
+            partition_expr_version: None,
+        })
+    };
+
+    // Hold the region's flush so its write buffer stays full throughout the edit.
+    let err = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut write = engine.handle_request(region_id, request);
+        tokio::select! {
+            result = &mut write => panic!("write completed before its flush started: {result:?}"),
+            () = gate.wait_blocked_flush_started() => {}
+        }
+        let guard = region.manifest_ctx.manifest_manager.write().await;
+        let editor = engine.clone();
+        let edit = tokio::spawn(async move {
+            editor
+                .edit_region(region_id, test_region_edit(region_id, FileId::random()))
+                .await
+        });
+        wait_until_region_is_in_editing(&region).await;
+        assert_eq!(1, engine.stalling_count(region_id));
+
+        // The shared worker reports flush success after retrying the stalled queue.
+        flush_region(&engine, peer_id, None).await;
+        gate.wait_observed_flush_finished().await;
+        assert!(
+            write.as_mut().now_or_never().is_none(),
+            "the peer flush settled the write while the edit was still blocked"
+        );
+        // The worker can also be processing its own notification and requeuing the write.
+        crate::engine::object_store_wal_test::wait_until(|| engine.stalling_count(region_id) == 1)
+            .await;
+
+        drop(guard);
+        edit.await.unwrap().unwrap();
+        write.await.unwrap_err()
+    })
+    .await
+    .expect("edit completion should settle the write before its region flushes");
+    assert_eq!(err.retry_hint(), RetryHint::Retryable);
+    assert_matches!(
+        err.into_inner().as_any().downcast_ref::<Error>().unwrap(),
+        Error::RejectWrite { .. }
+    );
+    assert_eq!(
+        last_entry_id,
+        region.version_control.current().last_entry_id
+    );
+    assert_eq!(0, engine.stalling_count(region_id));
+    assert!(crate::metrics::WRITE_REJECT_TOTAL.get() > rejected_before);
+    drop(flush_guard);
+    stop_after_flush(&engine).await;
 }
 
 #[tokio::test]
@@ -1594,6 +2002,7 @@ async fn test_region_write_buffer_rejects_only_full_region_queue() {
         },
     )
     .await;
+    let flush_guard = listener.flush_gate.write().await;
     set_write_buffer_size_to_current_usage(&engine, hot_region_id).await;
 
     let engine_cloned = engine.clone();
@@ -1627,7 +2036,7 @@ async fn test_region_write_buffer_rejects_only_full_region_queue() {
     )
     .await;
 
-    listener.resume_blocked_flush();
+    drop(flush_guard);
     listener.wait_observed_flush_finished().await;
 
     let err = tokio::time::timeout(Duration::from_secs(1), stalled_write)
@@ -1640,6 +2049,193 @@ async fn test_region_write_buffer_rejects_only_full_region_queue() {
         err.into_inner().as_any().downcast_ref::<Error>().unwrap(),
         Error::RejectWrite { .. }
     );
+    stop_after_flush(&engine).await;
+}
+
+#[tokio::test]
+async fn test_region_write_buffer_rejects_queued_write_while_engine_stalls() {
+    let mut env = TestEnv::new().await;
+    let manager = Arc::new(MockWriteBufferManager::default());
+    let listener = Arc::new(StallAndFlushListener::default());
+    let engine = env
+        .create_engine_with(
+            MitoConfig {
+                num_workers: 1,
+                default_region_write_buffer_size: ReadableSize(64 * 1024),
+                ..Default::default()
+            },
+            Some(manager.clone()),
+            Some(listener.clone()),
+            None,
+        )
+        .await;
+
+    let a = RegionId::new(1, 0);
+    let b = RegionId::new(1, 1);
+    let wakeup = RegionId::new(1, 2);
+    env.get_schema_metadata_manager()
+        .register_region_table_info(
+            a.table_id(),
+            "test_table",
+            "test_catalog",
+            "test_schema",
+            None,
+            env.get_kv_backend(),
+        )
+        .await;
+    let request = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&request);
+    let put = |count: usize| RegionPutRequest {
+        rows: Rows {
+            schema: schema.clone(),
+            rows: build_rows_for_key("queued", 1, count + 1, 1),
+        },
+        hint: None,
+        skip_wal: false,
+        partition_expr_version: None,
+    };
+    // Each manual flush needs a nonempty memtable to trigger a retry.
+    for id in [a, b, wakeup] {
+        engine
+            .handle_request(id, RegionRequest::Create(request.clone()))
+            .await
+            .unwrap();
+        put_rows(&engine, id, put(1).rows).await;
+    }
+
+    manager.set_should_stall(true);
+    let mut pending = None;
+    // Swap the full and waiting regions so the test doesn't assume which key is visited first.
+    // The large write alone exceeds the region's 128 KiB hard limit even after its flush.
+    for (full, waiting) in [(a, b), (b, a)] {
+        let mut responses = Arc::new(engine.clone())
+            .handle_batch_put_requests(vec![(full, put(8192)), (waiting, put(1))]);
+        let (_, mut small) = responses.pop().unwrap();
+        let (_, large) = responses.pop().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), listener.wait_stall())
+            .await
+            .expect("both regions should stall in the same batch");
+        flush_region(&engine, full, None).await;
+        tokio::time::timeout(Duration::from_secs(5), listener.wait_flush())
+            .await
+            .expect("the worker should finish retrying the stalled queue");
+
+        // The second round must reject the first round's small write as well.
+        for response in std::iter::once(large).chain(pending) {
+            let err = response
+                .now_or_never()
+                .expect("the region hard limit should reject all its queued writes")
+                .unwrap_err();
+            assert_eq!(err.retry_hint(), RetryHint::Retryable);
+            assert_matches!(
+                err.into_inner().as_any().downcast_ref::<Error>().unwrap(),
+                Error::RejectWrite { .. }
+            );
+        }
+        assert!(small.as_mut().now_or_never().is_none());
+        assert_eq!(1, engine.stalling_count(waiting));
+        pending = Some(small);
+    }
+
+    manager.set_should_stall(false);
+    flush_region(&engine, wakeup, None).await;
+    let output = tokio::time::timeout(Duration::from_secs(5), pending.unwrap())
+        .await
+        .expect("the remaining write should resume once global pressure clears")
+        .unwrap();
+    assert_eq!(1, output.affected_rows);
+    assert_eq!(0, engine.stalling_count(a));
+}
+
+/// A flush on another worker releases the buffer this worker stalled on, so it must recheck the
+/// region limits then even while the engine is still over its global limit. That release is the
+/// last event a region over its own hard limit gets before the queue waits for pressure that no
+/// other path reports to this worker.
+#[tokio::test]
+async fn test_peer_flush_rechecks_region_hard_limit_under_global_stall() {
+    use crate::engine::object_store_wal_test::wait_until;
+
+    let mut env = TestEnv::new().await;
+    let manager = Arc::new(MockWriteBufferManager::default());
+    // These region IDs are routed to different workers when num_workers is 2.
+    let queued = RegionId::new(1, 1);
+    let flushing = RegionId::new(1, 2);
+    let engine = env
+        .create_engine_with(
+            MitoConfig {
+                num_workers: 2,
+                // The queued write alone exceeds twice this region limit.
+                default_region_write_buffer_size: ReadableSize(64 * 1024),
+                ..Default::default()
+            },
+            Some(manager.clone()),
+            None,
+            None,
+        )
+        .await;
+
+    let mut schemas = Vec::new();
+    for (region_id, table_dir) in [(queued, "queued"), (flushing, "flushing")] {
+        let request = CreateRequestBuilder::new().table_dir(table_dir).build();
+        let schema = rows_schema(&request);
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        // Both regions need rows: the peer flush reports its release only after flushing one,
+        // and the queued region keeps a memtable that must not flush while it holds the queue.
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: schema.clone(),
+                rows: build_rows_for_key("seed", 0, 1, 0),
+            },
+        )
+        .await;
+        schemas.push((region_id, schema));
+    }
+    let queued_schema = schemas
+        .into_iter()
+        .find_map(|(region_id, schema)| (region_id == queued).then_some(schema))
+        .unwrap();
+
+    // The engine is over its global limit but below the rejection threshold there, so the write
+    // waits in the queue with its own region still the only limit it can exceed.
+    manager.set_should_stall(true);
+    let writer = engine.clone();
+    let mut stalled = tokio::spawn(async move {
+        writer
+            .handle_request(
+                queued,
+                RegionRequest::Put(RegionPutRequest {
+                    rows: Rows {
+                        schema: queued_schema,
+                        rows: build_rows_for_key("queued", 1, 8193, 1),
+                    },
+                    hint: None,
+                    skip_wal: false,
+                    partition_expr_version: None,
+                }),
+            )
+            .await
+    });
+    wait_until(|| engine.stalling_count(queued) == 1).await;
+
+    flush_region(&engine, flushing, None).await;
+
+    let err = tokio::time::timeout(Duration::from_secs(5), &mut stalled)
+        .await
+        .expect("the peer flush should recheck the queued region's hard limit")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.retry_hint(), RetryHint::Retryable);
+    assert_matches!(
+        err.into_inner().as_any().downcast_ref::<Error>().unwrap(),
+        Error::RejectWrite { .. }
+    );
+    assert_eq!(0, engine.stalling_count(queued));
+    engine.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -2967,6 +3563,107 @@ async fn test_empty_wal_notifications_do_not_defer_auto_flush() {
         .unwrap();
     assert_eq!(0, scanner.num_memtables());
     assert_eq!(1, scanner.num_files());
+    engine.stop().await.unwrap();
+}
+
+/// Counts the periodical checks of each worker.
+#[derive(Default)]
+struct PeriodicalCheckListener {
+    checks: std::sync::Mutex<HashMap<u32, usize>>,
+}
+
+impl PeriodicalCheckListener {
+    fn count(&self, worker_id: u32) -> usize {
+        *self.checks.lock().unwrap().get(&worker_id).unwrap_or(&0)
+    }
+}
+
+#[async_trait]
+impl EventListener for PeriodicalCheckListener {
+    fn on_periodical_tasks(&self, worker_id: u32) {
+        *self.checks.lock().unwrap().entry(worker_id).or_default() += 1;
+    }
+}
+
+/// A worker that only receives the group's flush notifications must still check its periodical
+/// tasks: every notification resets the loop's sleep, so skipping the check there would postpone
+/// its own auto flush until the next request arrives.
+#[tokio::test]
+async fn test_flush_notification_checks_periodical_tasks() {
+    let mut env = TestEnv::new().await;
+    let now = current_time_millis();
+    let clock = Arc::new(PeriodicFlushClock {
+        now: AtomicI64::new(now),
+    });
+    let listener = Arc::new(PeriodicalCheckListener::default());
+    // Region A maps to worker 0 and region B to worker 1. Only B receives requests after both
+    // have written, so worker 0 learns about the group's flushes through notifications alone.
+    let engine = env
+        .create_engine_with_time(
+            MitoConfig {
+                num_workers: 2,
+                auto_flush_interval: Duration::from_secs(60),
+                ..Default::default()
+            },
+            None,
+            Some(listener.clone()),
+            clock.clone(),
+        )
+        .await;
+    let idle_id = RegionId::new(1, 1);
+    let active_id = RegionId::new(1, 2);
+    let idle_worker = 0;
+    let mut schema = Vec::new();
+    for region_id in [idle_id, active_id] {
+        let request = CreateRequestBuilder::new().build();
+        schema = rows_schema(&request);
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: schema.clone(),
+                rows: build_rows_for_key("a", 0, 2, 0),
+            },
+        )
+        .await;
+    }
+
+    // Make every worker due. This flush reaches the idle worker through the shared WAL candidate
+    // snapshot as well, which runs its periodical tasks once.
+    clock.now.store(now + 600_000, Ordering::Relaxed);
+    flush_region(&engine, active_id, None).await;
+    // Real time stays well below the loop's 60-second sleep, so only the notifications below can
+    // wake the idle worker again.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let checks = listener.count(idle_worker);
+    assert!(
+        checks > 0,
+        "the idle worker should check its periodical tasks"
+    );
+
+    // The clock did not move, so no WAL snapshot is republished: this flush only sends the
+    // group's flush notification.
+    put_rows(
+        &engine,
+        active_id,
+        Rows {
+            schema,
+            rows: build_rows_for_key("b", 0, 2, 0),
+        },
+    )
+    .await;
+    flush_region(&engine, active_id, None).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while listener.count(idle_worker) == checks {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a flush notification must also check the worker's periodical tasks");
     engine.stop().await.unwrap();
 }
 

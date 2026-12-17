@@ -14,7 +14,6 @@
 
 //! Handling catchup request and the end of a region's wait for its Leader lease.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use common_telemetry::{debug, error, info, warn};
@@ -809,7 +808,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         };
         // As for any flush, the completion of these handles the stalled writes.
         self.maybe_flush_worker();
-        self.maybe_flush_write_regions(HashSet::from([region_id]));
+        self.maybe_flush_write_region(region_id);
         if region.state() == RegionRoleState::Leader(RegionLeaderState::Writable) {
             self.schedule_compaction(&region).await;
         } else {

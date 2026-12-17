@@ -110,6 +110,9 @@ pub trait EventListener: Send + Sync {
     /// Observes scheduler admission after a worker handles a WAL pressure snapshot.
     fn on_wal_pressure_checked(&self, _region_id: RegionId, _flush_requested: bool) {}
 
+    /// Notifies the listener that the worker checked its periodical tasks.
+    fn on_periodical_tasks(&self, _worker_id: u32) {}
+
     /// Notifies the listener after a flush becomes non-cancellable and before commit.
     async fn on_flush_commit_begin(&self, _region_id: RegionId) {}
 

@@ -17,7 +17,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use api::v1::{ArrowIpc, Rows};
-use common_error::ext::{ErrorExt, RetryHint, WhateverResult};
+use common_base::readable_size::ReadableSize;
+use common_error::ext::{BoxedError, ErrorExt, RetryHint, WhateverResult};
 use common_error::status_code::StatusCode;
 use common_recordbatch::DfRecordBatch;
 use common_test_util::flight::encode_to_flight_data;
@@ -36,13 +37,18 @@ use tokio::sync::{Barrier, mpsc, oneshot};
 use crate::cache::file_cache::{FileType, IndexKey};
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
-use crate::engine::listener::EventListener;
+use crate::engine::listener::{EventListener, FlushListener, StallListener};
+use crate::engine::object_store_wal_test::wait_until;
+use crate::error::Error;
+use crate::flush::WriteBufferManager;
 use crate::manifest::action::RegionEdit;
 use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
 use crate::request::{RegionEditRequest, WorkerRequest};
 use crate::sst::file::{ColumnIndexMetadata, FileMeta, IndexType};
 use crate::sst::location;
-use crate::test_util::{CreateRequestBuilder, TestEnv, build_rows, put_rows, rows_schema};
+use crate::test_util::{
+    CreateRequestBuilder, MockWriteBufferManager, TestEnv, build_rows, put_rows, rows_schema,
+};
 use crate::time_provider::mock::MockTimeProvider;
 
 #[test]
@@ -665,6 +671,196 @@ async fn test_bulk_insert_during_region_editing_is_queued() {
     assert_eq!(Some(3), second_file_sequence);
 }
 
+#[rstest::rstest]
+#[case::pressure_persists(true)]
+#[case::pressure_clears(false)]
+#[tokio::test]
+async fn test_region_edit_rechecks_write_buffer_pressure(#[case] pressure_persists: bool) {
+    let mut env = TestEnv::new().await;
+    let write_buffer_manager = Arc::new(MockWriteBufferManager::default());
+    let stall_listener = Arc::new(StallListener::default());
+    let engine = env
+        .create_engine_with(
+            MitoConfig::default(),
+            Some(write_buffer_manager.clone()),
+            Some(stall_listener.clone()),
+            None,
+        )
+        .await;
+
+    let region_id = RegionId::new(1, 1);
+    let put = create_region_and_build_put(&engine, region_id, 1).await;
+    let rows = put.rows.clone();
+
+    // The write waits on the engine write buffer, not on the edit below.
+    write_buffer_manager.set_should_stall(true);
+    let write_engine = engine.clone();
+    let request = RegionRequest::Put(put);
+    let parked_write =
+        tokio::spawn(async move { write_engine.handle_request(region_id, request).await });
+    tokio::time::timeout(Duration::from_secs(5), stall_listener.wait())
+        .await
+        .expect("the write should stall while the engine is over its write buffer limit");
+
+    // The mock does not notify on a pressure change, so edit completion retries the original write.
+    write_buffer_manager.set_should_stall(pressure_persists);
+    engine
+        .edit_region(region_id, test_region_edit(region_id, FileId::random()))
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), parked_write)
+        .await
+        .expect("the parked write should be settled when the edit completes")
+        .unwrap();
+    assert_eq!(0, engine.stalling_count(region_id));
+    if !pressure_persists {
+        assert_eq!(1, result.unwrap().affected_rows);
+        return;
+    }
+
+    assert_retryable_reject_write(result.unwrap_err());
+    // The caller's retry goes through once the pressure is gone.
+    write_buffer_manager.set_should_stall(false);
+    put_rows(&engine, region_id, rows).await;
+}
+
+#[tokio::test]
+async fn test_region_edit_flushes_after_rejecting_all_stalled_writes() {
+    let mut env = TestEnv::new().await;
+    let mut manager = MockWriteBufferManager::default();
+    manager.set_flush_limit(1);
+    let manager = Arc::new(manager);
+    let flushed = Arc::new(FlushListener::default());
+    // Freeze periodic checks so only the return to Writable can trigger the engine flush.
+    let engine = env
+        .create_engine_with_time(
+            MitoConfig {
+                schedule_compaction_after_edit: false,
+                ..Default::default()
+            },
+            Some(manager.clone()),
+            Some(flushed.clone()),
+            Arc::new(MockTimeProvider::new(current_time_millis())),
+        )
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let put = create_region_and_build_put(&engine, region_id, 1).await;
+    put_rows(&engine, region_id, put.rows.clone()).await;
+    assert!(manager.memory_usage() >= manager.flush_limit());
+
+    assert_edit_rejects_queued_write(&engine, region_id, put, Some(&manager)).await;
+    tokio::time::timeout(Duration::from_secs(10), flushed.wait())
+        .await
+        .expect("edit completion should flush the memtable without another write");
+    let region = engine.get_region(region_id).unwrap();
+    assert!(region.version().memtables.is_empty());
+    engine.stop().await.unwrap();
+}
+
+#[rstest::rstest]
+#[case::global(ReadableSize::kb(1), ReadableSize(0))]
+#[case::region(ReadableSize::mb(1), ReadableSize::kb(1))]
+#[tokio::test]
+async fn test_region_edit_counts_queued_bytes_toward_hard_limit(
+    #[case] global_buffer: ReadableSize,
+    #[case] region_buffer: ReadableSize,
+) {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            global_write_buffer_size: global_buffer,
+            global_write_buffer_reject_size: global_buffer * 2,
+            default_region_write_buffer_size: region_buffer,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    // The empty memtable exerts no soft pressure. Only the queued put exceeds 2 KiB,
+    // so checking the hard limit after removing it from the queue would admit it.
+    let put = create_region_and_build_put(&engine, region_id, 256).await;
+    assert_edit_rejects_queued_write(&engine, region_id, put, None).await;
+    engine.stop().await.unwrap();
+}
+
+async fn create_region_and_build_put(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    row_count: usize,
+) -> RegionPutRequest {
+    let create = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&create);
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    RegionPutRequest {
+        skip_wal: false,
+        rows: Rows {
+            schema,
+            rows: build_rows(0, row_count),
+        },
+        hint: None,
+        partition_expr_version: None,
+    }
+}
+
+async fn assert_edit_rejects_queued_write(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    put: RegionPutRequest,
+    global_stall: Option<&MockWriteBufferManager>,
+) {
+    let region = engine.get_region(region_id).unwrap();
+    let last_entry_id = region.version_control.current().last_entry_id;
+    let guard = region.manifest_ctx.manifest_manager.write().await;
+    let editor = engine.clone();
+    let edit = tokio::spawn(async move {
+        editor
+            .edit_region(region_id, test_region_edit(region_id, FileId::random()))
+            .await
+    });
+    wait_until_region_is_in_editing(&region).await;
+
+    if let Some(manager) = global_stall {
+        manager.set_should_flush(true);
+        manager.set_should_stall(true);
+    }
+    let writer = engine.clone();
+    let write = tokio::spawn(async move {
+        writer
+            .handle_request(region_id, RegionRequest::Put(put))
+            .await
+    });
+    // Edit-only waits do not fire the pressure stall listener.
+    wait_until(|| engine.stalling_count(region_id) == 1).await;
+    drop(guard);
+
+    let err = tokio::time::timeout(Duration::from_secs(5), async {
+        edit.await.unwrap().unwrap();
+        write.await.unwrap().unwrap_err()
+    })
+    .await
+    .expect("edit completion should settle the queued write");
+    assert_retryable_reject_write(err);
+    assert_eq!(0, engine.stalling_count(region_id));
+    assert_eq!(
+        last_entry_id,
+        region.version_control.current().last_entry_id
+    );
+}
+
+fn assert_retryable_reject_write(err: BoxedError) {
+    assert_eq!(RetryHint::Retryable, err.retry_hint());
+    assert!(
+        matches!(
+            err.into_inner().as_any().downcast_ref::<Error>(),
+            Some(Error::RejectWrite { .. })
+        ),
+        "the parked write should be rejected with RejectWrite"
+    );
+}
+
 #[tokio::test]
 async fn test_stalled_write_fails_fast_if_region_closed_during_editing() {
     let mut env = TestEnv::new().await;
@@ -1135,7 +1331,8 @@ async fn test_reimport_of_own_l0_meta_keeps_the_visible_proof() {
     );
 }
 
-async fn wait_until_region_is_in_editing(region: &MitoRegionRef) {
+/// Waits for the worker to start an edit held at the manifest lock.
+pub(crate) async fn wait_until_region_is_in_editing(region: &MitoRegionRef) {
     tokio::time::timeout(Duration::from_secs(3), async {
         while region.state() != RegionRoleState::Leader(RegionLeaderState::Editing) {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1190,7 +1387,8 @@ async fn wait_worker_recv_event(rx: &mut mpsc::UnboundedReceiver<usize>) {
         .unwrap();
 }
 
-fn test_region_edit(region_id: RegionId, file_id: FileId) -> RegionEdit {
+/// Builds an edit that adds a single level-zero file.
+pub(crate) fn test_region_edit(region_id: RegionId, file_id: FileId) -> RegionEdit {
     RegionEdit {
         files_to_add: vec![FileMeta {
             region_id,
