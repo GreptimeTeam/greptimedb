@@ -14,7 +14,7 @@
 
 //! Worker-owned background maintenance for series indexes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -202,12 +202,55 @@ struct MergeRank {
 
 fn pick_index_merge<'a>(
     files: impl Iterator<Item = &'a FileHandle>,
+    scope: Option<&str>,
     after: Option<MergeRank>,
-) -> Option<(MergeRank, [FileHandle; MERGE_FAN_IN])> {
+) -> Result<Option<(MergeRank, [FileHandle; MERGE_FAN_IN])>> {
     let mut files = files
         .filter_map(|file| index_bucket(file).map(|bucket| (bucket, file)))
         .collect::<Vec<_>>();
     files.sort_unstable_by_key(|(bucket, file)| (*bucket, file.size(), file.meta_ref().file_id));
+    let Some((rank, inputs)) = pick_group(&files, after) else {
+        return Ok(None);
+    };
+    // Only compare the winning files unless retry rotation needs the full
+    // set of groups, including those interleaved in size order.
+    let first = inputs[0].meta_ref();
+    if after.is_none()
+        && inputs[1..].iter().all(|file| {
+            let meta = file.meta_ref();
+            meta.partition_expr == first.partition_expr
+                && meta.available_indexes == first.available_indexes
+                && meta.indexes == first.indexes
+        })
+    {
+        return Ok(Some((rank, inputs.map(Clone::clone))));
+    }
+
+    // A single inherited or unindexed input can strip all sidecars from the
+    // output. Keep those files mergeable, but apart from current indexes.
+    // Each group retains the original bucket, size and file ID order.
+    let scope = crate::region::parse_partition_expr(scope)?;
+    let mut groups = BTreeMap::new();
+    for (bucket, file) in files {
+        let meta = file.meta_ref();
+        let coverage = (meta.exists_index() && meta.partition_expr.as_deref() == scope.as_ref())
+            .then_some((&meta.available_indexes, &meta.indexes));
+        groups
+            .entry(coverage)
+            .or_insert_with(Vec::new)
+            .push((bucket, file));
+    }
+    Ok(groups
+        .values()
+        .filter_map(|group| pick_group(group, after))
+        .min_by_key(|(rank, _)| (after.is_some_and(|last| *rank <= last), *rank))
+        .map(|(rank, inputs)| (rank, inputs.map(Clone::clone))))
+}
+
+fn pick_group<'a>(
+    files: &[(i64, &'a FileHandle)],
+    after: Option<MergeRank>,
+) -> Option<(MergeRank, [&'a FileHandle; MERGE_FAN_IN])> {
     files
         .windows(MERGE_FAN_IN)
         .filter_map(|inputs| {
@@ -226,7 +269,7 @@ fn pick_index_merge<'a>(
             Some((rank, inputs))
         })
         .min_by_key(|(rank, _)| (after.is_some_and(|last| *rank <= last), *rank))
-        .map(|(rank, inputs)| (rank, std::array::from_fn(|i| inputs[i].1.clone())))
+        .map(|(rank, inputs)| (rank, std::array::from_fn(|i| inputs[i].1)))
 }
 
 impl SeriesIndexTask {
@@ -311,7 +354,15 @@ impl SeriesIndexTask {
     async fn merge_indexes(&mut self, region: &MitoRegionRef) -> Result<()> {
         let version = region.version();
         let after = self.failed_merge.remove(&region.region_id);
-        let Some((rank, inputs)) = pick_index_merge(version.ssts.series_indexes().values(), after)
+        let indexes = version.ssts.series_indexes();
+        if indexes.len() < MERGE_FAN_IN {
+            return Ok(());
+        }
+        let Some((rank, inputs)) = pick_index_merge(
+            indexes.values(),
+            version.metadata.partition_expr.as_deref(),
+            after,
+        )?
         else {
             return Ok(());
         };
@@ -518,6 +569,58 @@ mod tests {
     }
 
     #[test]
+    fn test_pick_index_merge_preserves_current_coverage() {
+        use datatypes::value::Value;
+        use partition::expr::col;
+
+        use crate::sst::file::{ColumnIndexMetadata, FileMeta, IndexType};
+
+        let scope = col("shard").lt(Value::UInt32(1));
+        let json = scope.as_json_str().unwrap();
+        let file = |id, current: bool, columns: u32| {
+            let meta = FileMeta {
+                file_id: FileId::from_bytes([id; 16]),
+                file_size: 1024,
+                partition_expr: current.then(|| scope.clone().into()),
+                indexes: (0..columns)
+                    .map(|column_id| ColumnIndexMetadata {
+                        column_id,
+                        created_indexes: smallvec::smallvec![IndexType::KllIndex],
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            FileHandle::new(meta, crate::test_util::new_noop_file_purger())
+        };
+        let mut files = vec![file(1, true, 2), file(3, true, 2), file(5, true, 2)];
+        for other in [file(2, false, 2), file(4, true, 0), file(6, true, 1)] {
+            assert!(
+                pick_index_merge(files.iter().chain([&other]), Some(&json), None)
+                    .unwrap()
+                    .is_none()
+            );
+            files.push(other);
+        }
+        files.push(file(7, true, 2));
+        let (first, inputs) = pick_index_merge(files.iter(), Some(&json), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            inputs.map(|file| file.meta_ref().file_id.as_bytes()[0]),
+            [1, 3, 5, 7]
+        );
+        files.extend([file(8, false, 2), file(9, true, 0)]);
+        let (_, inputs) = pick_index_merge(files.iter(), Some(&json), Some(first))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            inputs.map(|file| file.meta_ref().file_id.as_bytes()[0]),
+            [2, 4, 8, 9]
+        );
+    }
+
+    #[test]
     fn test_pick_index_merge_rotates_between_buckets() {
         use common_time::Timestamp;
 
@@ -537,21 +640,33 @@ mod tests {
             file(3, 0, 0),
             file(4, -1, 0),
         ];
-        assert!(pick_index_merge(mixed.iter(), None).is_none());
+        assert!(
+            pick_index_merge(mixed.iter(), None, None)
+                .unwrap()
+                .is_none()
+        );
         let mut files = (1..=4).map(|id| file(id, -1, -1)).collect::<Vec<_>>();
         files.extend((5..=8).map(|id| file(id, bucket, bucket + 1)));
         files.push(file(0, -1, bucket));
-        let (first, inputs) = pick_index_merge(files.iter(), None).unwrap();
+        let (first, inputs) = pick_index_merge(files.iter(), None, None).unwrap().unwrap();
         assert_eq!(
             inputs.map(|file| file.meta_ref().file_id.as_bytes()[0]),
             [1, 2, 3, 4]
         );
-        let (second, inputs) = pick_index_merge(files.iter(), Some(first)).unwrap();
+        let (second, inputs) = pick_index_merge(files.iter(), None, Some(first))
+            .unwrap()
+            .unwrap();
         assert_eq!(
             inputs.map(|file| file.meta_ref().file_id.as_bytes()[0]),
             [5, 6, 7, 8]
         );
-        assert!(pick_index_merge(files.iter(), Some(second)).unwrap().0 == first);
+        assert!(
+            pick_index_merge(files.iter(), None, Some(second))
+                .unwrap()
+                .unwrap()
+                .0
+                == first
+        );
     }
 
     #[tokio::test]
