@@ -200,41 +200,45 @@ struct MergeRank {
     file_ids: [FileId; MERGE_FAN_IN],
 }
 
+/// Picks the lowest-ranked mergeable window, wrapping around after a failed rank.
+/// `partition_expr` is the region's current partition expression as JSON.
+/// Current indexed files must share index coverage; inherited and unindexed
+/// files form a separate group.
 fn pick_index_merge<'a>(
     files: impl Iterator<Item = &'a FileHandle>,
-    scope: Option<&str>,
+    partition_expr: Option<&str>,
     after: Option<MergeRank>,
 ) -> Result<Option<(MergeRank, [FileHandle; MERGE_FAN_IN])>> {
     let mut files = files
         .filter_map(|file| index_bucket(file).map(|bucket| (bucket, file)))
         .collect::<Vec<_>>();
     files.sort_unstable_by_key(|(bucket, file)| (*bucket, file.size(), file.meta_ref().file_id));
-    let Some((rank, inputs)) = pick_group(&files, after) else {
-        return Ok(None);
-    };
-    // Only compare the winning files unless retry rotation needs the full
-    // set of groups, including those interleaved in size order.
-    let first = inputs[0].meta_ref();
-    if after.is_none()
-        && inputs[1..].iter().all(|file| {
+    // Retries need all groups, including those interleaved in size order.
+    if after.is_none() {
+        let Some((rank, inputs)) = pick_group(&files, None) else {
+            return Ok(None);
+        };
+        let first = inputs[0].meta_ref();
+        if inputs[1..].iter().all(|file| {
             let meta = file.meta_ref();
             meta.partition_expr == first.partition_expr
                 && meta.available_indexes == first.available_indexes
                 && meta.indexes == first.indexes
-        })
-    {
-        return Ok(Some((rank, inputs.map(Clone::clone))));
+        }) {
+            return Ok(Some((rank, inputs.map(Clone::clone))));
+        }
     }
 
     // A single inherited or unindexed input can strip all sidecars from the
     // output. Keep those files mergeable, but apart from current indexes.
     // Each group retains the original bucket, size and file ID order.
-    let scope = crate::region::parse_partition_expr(scope)?;
+    let expected_partition_expr = crate::region::parse_partition_expr(partition_expr)?;
     let mut groups = BTreeMap::new();
     for (bucket, file) in files {
         let meta = file.meta_ref();
-        let coverage = (meta.exists_index() && meta.partition_expr.as_deref() == scope.as_ref())
-            .then_some((&meta.available_indexes, &meta.indexes));
+        let coverage = (meta.exists_index()
+            && meta.partition_expr.as_deref() == expected_partition_expr.as_ref())
+        .then_some((&meta.available_indexes, &meta.indexes));
         groups
             .entry(coverage)
             .or_insert_with(Vec::new)
