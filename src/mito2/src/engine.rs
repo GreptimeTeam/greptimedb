@@ -1201,13 +1201,11 @@ type RegionOpenRequests = Vec<(RegionId, RegionOpenRequest)>;
 struct BatchOpenRequests {
     /// Requests of regions that use the Kafka WAL, by topic.
     topic_regions: HashMap<String, RegionOpenRequests>,
-    /// Requests of regions that use the object store WAL.
     object_store_regions: RegionOpenRequests,
     /// Requests of regions that each read their own WAL, or have none.
     remaining_regions: RegionOpenRequests,
 }
 
-/// Groups `requests` by the WAL of their regions.
 fn prepare_batch_open_requests(requests: RegionOpenRequests) -> Result<BatchOpenRequests> {
     let mut batch = BatchOpenRequests::default();
     for (region_id, request) in requests {

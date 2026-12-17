@@ -1162,9 +1162,12 @@ impl LogStore for ObjectStoreLogStore {
     }
 
     /// Gives every region the entries, and every segment the handling, that
-    /// [`read`](LogStore::read) gives it, with one request for the segments of
-    /// an object unless a gap over [`prefetch::MAX_UNUSED_GAP_BYTES`] splits them. A
-    /// failed request fails every region with a segment in it.
+    /// [`read`](LogStore::read) gives it. The segments of an object are
+    /// fetched with one request unless a gap over
+    /// [`prefetch::MAX_UNUSED_GAP_BYTES`] splits them, and a segment that does
+    /// not decode is fetched once more on its own. A failed request fails every
+    /// region with a segment in it, unless the object was collected after the
+    /// read listed it.
     async fn read_regions(
         &self,
         regions: Vec<(RegionId, Provider, EntryId)>,
