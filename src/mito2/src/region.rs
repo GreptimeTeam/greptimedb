@@ -1901,6 +1901,14 @@ pub(crate) struct ManifestContext {
     pub(crate) writable_notifications: std::sync::atomic::AtomicUsize,
 }
 
+/// Distinguishes a pre-commit refusal from a failure after the manifest
+/// publication boundary. Only the latter requires the worker to run recovery or
+/// installation handling.
+pub(crate) enum SeriesIndexPublishFailure {
+    Rejected(Error),
+    Committed(Error),
+}
+
 impl ManifestContext {
     pub(crate) fn new(
         manager: RegionManifestManager,
@@ -2332,7 +2340,7 @@ impl ManifestContext {
         active_region: Option<(&RegionMapRef, &MitoRegionRef)>,
         deadline: Option<tokio::time::Instant>,
         task: Option<&crate::schedule::CancellableTaskState>,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), SeriesIndexPublishFailure> {
         let region_id = metadata.region_id;
         let mut manager = if let Some(task) = task {
             let cancel = task.cancel_token();
@@ -2340,9 +2348,11 @@ impl ManifestContext {
                 let cancelled = cancel.cancelled();
                 tokio::select! {
                     biased;
-                    _ = cancelled => return CompactionCancelledSnafu.fail(),
+                    _ = cancelled => return Err(SeriesIndexPublishFailure::Rejected(CompactionCancelledSnafu.build())),
                     _ = tokio::time::sleep_until(deadline) => {
-                        return SeriesIndexMergeExpiredSnafu { region_id }.fail();
+                        return Err(SeriesIndexPublishFailure::Rejected(
+                            SeriesIndexMergeExpiredSnafu { region_id }.build(),
+                        ));
                     }
                     guard = self.manifest_manager.write() => guard,
                 }
@@ -2350,7 +2360,7 @@ impl ManifestContext {
                 let cancelled = cancel.cancelled();
                 tokio::select! {
                     biased;
-                    _ = cancelled => return CompactionCancelledSnafu.fail(),
+                    _ = cancelled => return Err(SeriesIndexPublishFailure::Rejected(CompactionCancelledSnafu.build())),
                     guard = self.manifest_manager.write() => guard,
                 }
             }
@@ -2358,7 +2368,9 @@ impl ManifestContext {
             tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(deadline) => {
-                    return SeriesIndexMergeExpiredSnafu { region_id }.fail();
+                    return Err(SeriesIndexPublishFailure::Rejected(
+                        SeriesIndexMergeExpiredSnafu { region_id }.build(),
+                    ));
                 }
                 guard = self.manifest_manager.write() => guard,
             }
@@ -2366,85 +2378,91 @@ impl ManifestContext {
             self.manifest_manager.write().await
         };
         let manifest = manager.manifest();
-        ensure!(
-            !manager.is_stopped()
-                && self.state.load() == RegionRoleState::Leader(RegionLeaderState::Writable)
-                && manifest.truncated_entry_id == truncated
-                && manifest.pending_tails.is_empty()
-                && manifest.metadata == *metadata,
-            RegionBusySnafu { region_id }
-        );
-        let input_ids: HashSet<_> = inputs.iter().map(FileHandle::file_id).collect();
-        ensure!(
-            input_ids.len() == inputs.len(),
-            InvalidRequestSnafu {
-                region_id,
-                reason: "Duplicate series-index publication input",
-            }
-        );
-        let mut removed_ids = HashSet::new();
-        ensure!(
-            edit.series_indexes_to_remove.len() == inputs.len()
-                && edit
-                    .series_indexes_to_remove
-                    .iter()
-                    .all(|id| removed_ids.insert(*id))
-                && removed_ids == input_ids,
-            InvalidRequestSnafu {
-                region_id,
-                reason: "Series-index publication must remove exactly its pinned inputs",
-            }
-        );
-        for input in inputs {
+        let validation = (|| -> Result<()> {
             ensure!(
-                manifest
-                    .series_indexes
-                    .get(&input.file_id().file_id())
-                    .map(AsRef::as_ref)
-                    == Some(input.meta_ref()),
+                !manager.is_stopped()
+                    && self.state.load() == RegionRoleState::Leader(RegionLeaderState::Writable)
+                    && manifest.truncated_entry_id == truncated
+                    && manifest.pending_tails.is_empty()
+                    && manifest.metadata == *metadata,
                 RegionBusySnafu { region_id }
             );
-        }
-        if !edit.series_indexes_to_add.is_empty() {
-            let input_metas: Vec<_> = inputs
-                .iter()
-                .map(|input| input.meta_ref().clone())
-                .collect();
-            let mut added_ids = HashSet::new();
-            for file in &edit.series_indexes_to_add {
+            let input_ids: HashSet<_> = inputs.iter().map(FileHandle::file_id).collect();
+            ensure!(
+                input_ids.len() == inputs.len(),
+                InvalidRequestSnafu {
+                    region_id,
+                    reason: "Duplicate series-index publication input",
+                }
+            );
+            let mut removed_ids = HashSet::new();
+            ensure!(
+                edit.series_indexes_to_remove.len() == inputs.len()
+                    && edit
+                        .series_indexes_to_remove
+                        .iter()
+                        .all(|id| removed_ids.insert(*id))
+                    && removed_ids == input_ids,
+                InvalidRequestSnafu {
+                    region_id,
+                    reason: "Series-index publication must remove exactly its pinned inputs",
+                }
+            );
+            for input in inputs {
                 ensure!(
-                    added_ids.insert(file.file_id)
-                        && !manifest.files.contains_key(&file.file_id)
-                        && !manifest.series_indexes.contains_key(&file.file_id),
-                    InvalidRequestSnafu {
-                        region_id,
-                        reason: "Series-index merge output file id conflicts with the manifest",
-                    }
+                    manifest
+                        .series_indexes
+                        .get(&input.file_id().file_id())
+                        .map(AsRef::as_ref)
+                        == Some(input.meta_ref()),
+                    RegionBusySnafu { region_id }
                 );
-                crate::series_index::validate_merged_series_index(
-                    &manifest,
-                    file,
-                    None,
-                    &input_metas,
-                )?;
             }
-        }
-        if let Some((regions, expected)) = active_region {
-            ensure!(
-                regions
-                    .get_region(region_id)
-                    .is_some_and(|current| Arc::ptr_eq(&current, expected)),
-                RegionBusySnafu { region_id }
-            );
-        }
-        if let Some(deadline) = deadline {
-            ensure!(
-                tokio::time::Instant::now() < deadline,
-                SeriesIndexMergeExpiredSnafu { region_id }
-            );
-        }
-        if let Some(task) = task {
-            ensure!(task.mark_commit_started(), CompactionCancelledSnafu);
+            if !edit.series_indexes_to_add.is_empty() {
+                let input_metas: Vec<_> = inputs
+                    .iter()
+                    .map(|input| input.meta_ref().clone())
+                    .collect();
+                let mut added_ids = HashSet::new();
+                for file in &edit.series_indexes_to_add {
+                    ensure!(
+                        added_ids.insert(file.file_id)
+                            && !manifest.files.contains_key(&file.file_id)
+                            && !manifest.series_indexes.contains_key(&file.file_id),
+                        InvalidRequestSnafu {
+                            region_id,
+                            reason: "Series-index merge output file id conflicts with the manifest",
+                        }
+                    );
+                    crate::series_index::validate_merged_series_index(
+                        &manifest,
+                        file,
+                        None,
+                        &input_metas,
+                    )?;
+                }
+            }
+            if let Some((regions, expected)) = active_region {
+                ensure!(
+                    regions
+                        .get_region(region_id)
+                        .is_some_and(|current| Arc::ptr_eq(&current, expected)),
+                    RegionBusySnafu { region_id }
+                );
+            }
+            if let Some(deadline) = deadline {
+                ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    SeriesIndexMergeExpiredSnafu { region_id }
+                );
+            }
+            if let Some(task) = task {
+                ensure!(task.mark_commit_started(), CompactionCancelledSnafu);
+            }
+            Ok(())
+        })();
+        if let Err(error) = validation {
+            return Err(SeriesIndexPublishFailure::Rejected(error));
         }
         let actions = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         match self.update_locked(&mut manager, actions, false).await {
@@ -2455,7 +2473,7 @@ impl ManifestContext {
                 if error.may_have_persisted_manifest_update() {
                     manager.stop().await;
                 }
-                return Err(error);
+                return Err(SeriesIndexPublishFailure::Committed(error));
             }
         }
         Ok(())

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use api::v1::helper::row;
@@ -2967,4 +2967,243 @@ fn candidate_runs_match_a_set_across_many_readers() {
             .collect();
         assert_eq!(collect_candidates(&readers), expected, "round {round}");
     }
+}
+
+struct HoldSeriesScheduler;
+
+#[async_trait::async_trait]
+impl crate::schedule::remote_job_scheduler::RemoteJobScheduler for HoldSeriesScheduler {
+    async fn schedule(
+        &self,
+        _job: crate::schedule::remote_job_scheduler::RemoteJob,
+        _notifier: Box<dyn crate::schedule::remote_job_scheduler::Notifier>,
+    ) -> std::result::Result<
+        crate::schedule::remote_job_scheduler::JobId,
+        crate::schedule::remote_job_scheduler::RemoteJobSchedulerError,
+    > {
+        Err(
+            crate::schedule::remote_job_scheduler::RemoteJobSchedulerError {
+                location: Default::default(),
+                reason: "sample compaction is unused in this test".to_string(),
+                waiters: Vec::new(),
+            },
+        )
+    }
+
+    fn series_index_merger(
+        &self,
+    ) -> Option<&dyn crate::schedule::remote_job_scheduler::RemoteSeriesIndexMerger> {
+        Some(self)
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::schedule::remote_job_scheduler::RemoteSeriesIndexMerger for HoldSeriesScheduler {
+    async fn merge_series_indexes(
+        &self,
+        _job: crate::series_index::SeriesIndexMergeJob,
+    ) -> std::result::Result<
+        crate::series_index::SeriesIndexMergeOutput,
+        crate::schedule::remote_job_scheduler::SeriesIndexMergeError,
+    > {
+        std::future::pending().await
+    }
+}
+
+async fn scan_selected_timestamps(
+    region: &MitoRegionRef,
+    files: Vec<crate::sst::file::FileHandle>,
+    indexes: Vec<crate::sst::file::FileHandle>,
+) -> Vec<i64> {
+    let version = region.version();
+    let mapper = FlatProjectionMapper::new(
+        &version.metadata,
+        0..version.metadata.column_metadatas.len(),
+    )
+    .unwrap();
+    let input = ScanInput::builder(region.access_layer.clone(), mapper)
+        .with_files(files)
+        .with_merge_mode(version.options.merge_mode())
+        .with_narthex_format(true)
+        .with_narthex_series_indexes(indexes)
+        .build();
+    let stream = SeriesScan::new(input)
+        .scan_partition(
+            &QueryScanContext::default(),
+            &ExecutionPlanMetricsSet::new(),
+            0,
+        )
+        .unwrap();
+    let batches = common_recordbatch::RecordBatches::try_collect(stream)
+        .await
+        .unwrap();
+    let mut timestamps = batches
+        .iter()
+        .flat_map(|batch| {
+            let times = batch
+                .column_by_name("ts")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<datatypes::arrow::array::TimestampMillisecondArray>()
+                .unwrap();
+            times.values().iter().copied().collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    timestamps.sort_unstable();
+    timestamps
+}
+
+async fn engine_scan_timestamps(
+    engine: &MitoEngine,
+    region_id: store_api::storage::RegionId,
+) -> Vec<i64> {
+    let stream = engine
+        .scan_to_stream(region_id, ScanRequest::default())
+        .await
+        .unwrap();
+    let batches = common_recordbatch::RecordBatches::try_collect(stream)
+        .await
+        .unwrap();
+    let mut timestamps = batches
+        .iter()
+        .flat_map(|batch| {
+            let times = batch
+                .column_by_name("ts")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<datatypes::arrow::array::TimestampMillisecondArray>()
+                .unwrap();
+            times.values().iter().copied().collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    timestamps.sort_unstable();
+    timestamps
+}
+
+#[tokio::test]
+async fn merged_index_range_keeps_sample_only_series_visible() {
+    use common_base::Plugins;
+    use store_api::storage::FileId;
+
+    let mut env = TestEnv::with_prefix("series-merge-coverage").await;
+    let plugins = Plugins::new();
+    plugins.insert::<crate::schedule::remote_job_scheduler::RemoteJobSchedulerRef>(Arc::new(
+        HoldSeriesScheduler,
+    ));
+    let config = MitoConfig {
+        schedule_compaction_after_edit: false,
+        experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+        min_compaction_interval: Duration::from_secs(3600),
+        ..Default::default()
+    };
+    let engine = env
+        .create_engine_with_plugins(config.clone(), plugins)
+        .await;
+    let mut metadata = sst_region_metadata_with_encoding(PrimaryKeyEncoding::Sparse);
+    metadata
+        .column_metadatas
+        .iter_mut()
+        .find(|c| c.column_id == 2)
+        .unwrap()
+        .column_schema
+        .data_type = ConcreteDataType::float64_datatype();
+    let mut create = crate::test_util::CreateRequestBuilder::new()
+        .insert_option("primary_key_encoding", "sparse")
+        .insert_option("sst_format", "narthex")
+        .insert_option("merge_mode", "last_row")
+        .insert_option("compaction.type", "twcs")
+        .insert_option("compaction.twcs.remote_compaction", "true")
+        .insert_option("compaction.twcs.fallback_to_local", "false")
+        .build();
+    create.column_metadatas = metadata.column_metadatas;
+    create.primary_key = metadata.primary_key;
+    let reopen_options = create.options.clone();
+    let id = store_api::storage::RegionId::new(47, 0);
+    engine
+        .handle_request(id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    let region = engine.get_region(id).unwrap();
+
+    // Four sample files produce four tightly ranged index files for series `a`.
+    for ts in [1, 2, 4, 5] {
+        write_with_tags(&engine, &region, 0, ts, Some(1.0), &["a", "x"]).await;
+        flush_region(&engine, id, None).await;
+    }
+    // A fifth file holds series `b` at a timestamp inside the eventual merged range.
+    write_with_tags(&engine, &region, 0, 3, Some(2.0), &["b", "x"]).await;
+    flush_region(&engine, id, None).await;
+
+    let version = region.version();
+    let all_indexes: Vec<_> = version.ssts.series_indexes().values().cloned().collect();
+    assert_eq!(all_indexes.len(), 5);
+    let (merged_inputs, b_indexes): (Vec<_>, Vec<_>) = all_indexes
+        .into_iter()
+        .partition(|index| index.meta_ref().time_range.0.value() != 3);
+    assert_eq!(merged_inputs.len(), 4);
+    assert_eq!(b_indexes.len(), 1);
+    let sample_files: Vec<_> = version
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files())
+        .cloned()
+        .collect();
+    let metadata = version.metadata.clone();
+    let index_options = version.options.index_options.clone();
+    drop(version);
+
+    let registry = crate::sst::index::registry::IndexRegistry::from_config(&config, None).unwrap();
+    let output_file_id = FileId::random();
+    let merged_meta = crate::series_index::write_merged_series_index(
+        region.access_layer().as_ref(),
+        None,
+        metadata,
+        index_options,
+        &registry,
+        &merged_inputs,
+        output_file_id,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(merged_meta.time_range.0.value(), 1);
+    assert_eq!(merged_meta.time_range.1.value(), 5);
+    let merged_handle = crate::sst::file::FileHandle::new(
+        merged_meta.clone(),
+        crate::test_util::new_noop_file_purger(),
+    );
+
+    // The merged range overlaps every sample file, including the sample-only series `b`.
+    assert_eq!(
+        scan_selected_timestamps(&region, sample_files.clone(), vec![merged_handle]).await,
+        vec![1, 2, 3, 4, 5]
+    );
+
+    let mut remove_ids: Vec<_> = merged_inputs.iter().map(|index| index.file_id()).collect();
+    remove_ids.push(b_indexes[0].file_id());
+    engine
+        .edit_region(
+            id,
+            crate::manifest::action::RegionEdit {
+                series_indexes_to_add: vec![merged_meta],
+                series_indexes_to_remove: remove_ids,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        engine_scan_timestamps(&engine, id).await,
+        vec![1, 2, 3, 4, 5]
+    );
+
+    let table_dir = region.table_dir().to_string();
+    drop(region);
+    crate::test_util::reopen_region(&engine, id, table_dir, true, reopen_options).await;
+    assert_eq!(
+        engine_scan_timestamps(&engine, id).await,
+        vec![1, 2, 3, 4, 5]
+    );
+    engine.stop().await.unwrap();
 }

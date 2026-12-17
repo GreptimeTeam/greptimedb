@@ -324,7 +324,6 @@ pub(crate) struct PreparedSamplesSource {
 #[derive(Default)]
 pub(crate) struct SeriesDiscovery {
     readers: VecDeque<(Box<dyn FormatReader>, Option<FileTimeRange>)>,
-    covered_samples: Vec<(FileTimeRange, usize)>,
 }
 
 impl ColumnarPreparedSource {
@@ -525,8 +524,11 @@ impl ColumnarPreparedSource {
             let (tags, filters, mut batches, elapsed) = match (prepared, index_range) {
                 (Ok(prepared), _) => prepared,
                 (Err(error), Some(range)) => {
-                    common_telemetry::warn!(?error, ?range, "Failed to prepare series index");
-                    series.fallback_to_samples(range, &samples, metadata, &scan_pool)?;
+                    common_telemetry::warn!(
+                        ?error,
+                        ?range,
+                        "Failed to prepare series index; samples still discover keys"
+                    );
                     continue;
                 }
                 (Err(error), None) => return Err(error),
@@ -577,9 +579,8 @@ impl ColumnarPreparedSource {
                         common_telemetry::warn!(
                             ?error,
                             ?range,
-                            "Series index read failed, discovering keys from samples"
+                            "Series index read failed; samples still discover keys"
                         );
-                        series.fallback_to_samples(range, &samples, metadata, &scan_pool)?;
                         break;
                     }
                     (Err(error), None) => return Err(error),

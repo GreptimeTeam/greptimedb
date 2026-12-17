@@ -39,7 +39,7 @@ use crate::series_index::format::{
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::reader::SamplesReader;
-use crate::sst::file::{FileTimeRange, overlaps};
+use crate::sst::file::overlaps;
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME as TABLE_ID_COLUMN,
     DATA_SCHEMA_TSID_COLUMN_NAME as TSID_COLUMN,
@@ -75,30 +75,6 @@ fn file_indices(context: &StreamContext, ranges: &[PartitionRange]) -> Result<BT
     Ok(files)
 }
 
-impl SeriesDiscovery {
-    pub(crate) fn fallback_to_samples(
-        &mut self,
-        failed_range: FileTimeRange,
-        samples: &[PreparedSamplesSource],
-        metadata: &RegionMetadataRef,
-        pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-    ) -> Result<()> {
-        // Several broken indexes can intersect the same samples file.
-        for (_, i) in self
-            .covered_samples
-            .extract_if(.., |(range, _)| overlaps(&failed_range, range))
-        {
-            let reader = NarthexSeriesReader::new(
-                metadata.clone(),
-                samples[i].reader.clone(),
-                pool.clone(),
-            )?;
-            self.readers.push_back((Box::new(reader), None));
-        }
-        Ok(())
-    }
-}
-
 pub(crate) async fn open_sources(
     context: &StreamContext,
     ranges: &[PartitionRange],
@@ -107,8 +83,6 @@ pub(crate) async fn open_sources(
     let mut samples = Vec::new();
     let mut series = SeriesDiscovery::default();
     let indices = file_indices(context, ranges)?;
-    let mut opened_ranges = Vec::new();
-    let mut failed_ranges = Vec::new();
     for file in &context.input.narthex_series_indexes {
         let index_range = file.time_range();
         if !indices
@@ -134,7 +108,6 @@ pub(crate) async fn open_sources(
         .await;
         match opened {
             Ok(reader) => {
-                opened_ranges.push(index_range);
                 series
                     .readers
                     .push_back((Box::new(reader), Some(index_range)));
@@ -143,9 +116,8 @@ pub(crate) async fn open_sources(
                 common_telemetry::warn!(
                     ?error,
                     index = ?file.file_id(),
-                    "Failed to open series index, discovering keys from samples"
+                    "Failed to open series index; samples still discover keys"
                 );
-                failed_ranges.push(index_range);
             }
         }
     }
@@ -164,23 +136,19 @@ pub(crate) async fn open_sources(
         let sequence = reader.sequence_override(context.input.region_metadata().region_id);
         let reader: Arc<dyn SamplesFormatReader> =
             Arc::new(NarthexSamplesReader { reader, sequence });
-        let range = file.time_range();
-        if !opened_ranges.iter().any(|index| overlaps(index, &range))
-            || failed_ranges.iter().any(|index| overlaps(index, &range))
-        {
-            series.readers.push_back((
-                Box::new(NarthexSeriesReader::new(
-                    context.input.region_metadata().clone(),
-                    reader.clone(),
-                    pool.clone(),
-                )?),
-                None,
-            ));
-        } else {
-            series
-                .covered_samples
-                .push((file.time_range(), samples.len()));
-        }
+        // Time-range overlap does not prove that a series index covers every key in
+        // a sample file. In particular, a merged index spans the union of its inputs
+        // and may overlap a sample whose series keys were never in the merged set.
+        // Keep sample key discovery for every sample; the discovery loop filters
+        // keys already found by the index readers.
+        series.readers.push_back((
+            Box::new(NarthexSeriesReader::new(
+                context.input.region_metadata().clone(),
+                reader.clone(),
+                pool.clone(),
+            )?),
+            None,
+        ));
         samples.push(PreparedSamplesSource {
             reader,
             clips_time_range: true,

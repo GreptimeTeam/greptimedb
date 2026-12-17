@@ -46,7 +46,7 @@ use crate::series_index::samples::ColumnarSamplesFormat;
 use crate::series_index::samples::bulk::NarthexBulkPart;
 use crate::series_index::samples::reader::SamplesReader;
 use crate::sst::file::{
-    FileFormat, FileHandle, FileMeta, FileTimeRange, NarthexFileKind, RegionFileId,
+    FileFormat, FileHandle, FileMeta, FileTimeRange, NarthexFileKind, RegionFileId, RegionIndexId,
 };
 use crate::sst::index::build::IndexBuildInputs;
 use crate::sst::index::{IndexBuildType, IndexOutput, Indexer, IndexerBuilder};
@@ -188,6 +188,8 @@ pub(crate) async fn merge_series_sidecars(
     sources: &[FileHandle],
     output: &mut FileMeta,
 ) -> Result<()> {
+    let region_id = metadata.region_id;
+    let target_file_id = output.file_id();
     let scope =
         crate::region::parse_partition_expr(metadata.partition_expr.as_deref())?.map(Into::into);
     // A sketch covering only some inputs cannot describe the merged series index.
@@ -228,11 +230,28 @@ pub(crate) async fn merge_series_sidecars(
         layer,
         params,
         inputs,
-        output.file_id(),
+        target_file_id,
         IndexBuildType::Compact,
     )
     .await;
-    indexer.finish().await.apply_to(output)?;
+    let index_output = indexer.finish().await;
+    if index_output.entries.is_empty() {
+        // Incompatible algorithms or window metadata can produce a completed Puffin
+        // with no index entries. Do not publish descriptors for an empty file, and
+        // remove the empty object when one was finalized.
+        if index_output.file_size > 0 {
+            let index_id = RegionIndexId::new(target_file_id, index_output.version);
+            if let Err(error) = layer.delete_index(index_id).await {
+                warn!(
+                    error;
+                    "Failed to delete empty merged series-index sidecar for region {region_id}, file_id {}",
+                    target_file_id.file_id()
+                );
+            }
+        }
+        return Ok(());
+    }
+    index_output.apply_to(output)?;
     output.partition_expr = scope;
     Ok(())
 }
@@ -853,5 +872,218 @@ mod key_count_tests {
         assert_eq!(count_series(&first, &mut previous).unwrap(), 2);
         assert_eq!(count_series(&second, &mut previous).unwrap(), 1);
         assert_eq!(previous, b"c");
+    }
+}
+
+#[cfg(test)]
+mod sidecar_tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use common_error::ext::BoxedError;
+    use datatypes::arrow::record_batch::RecordBatch;
+    use futures::io::Cursor;
+    use object_store::ObjectStore;
+    use object_store::services::Memory;
+    use puffin::puffin_manager::{PuffinWriter, PutOptions};
+    use store_api::region_request::PathType;
+
+    use super::*;
+    use crate::access_layer::AccessLayer;
+    use crate::config::MitoConfig;
+    use crate::read::Batch;
+    use crate::sst::file::{
+        FileFormat, FileHandle, FileMeta, IndexType, NarthexSeriesIndexMeta, RegionFileId,
+        RegionIndexId,
+    };
+    use crate::sst::index::handler::{
+        BuildContext, IndexCreator, IndexKindHandler, IndexKindProvider, PlanContext, PlanEntry,
+        PlannedIndex,
+    };
+    use crate::sst::index::kind::{ExtensionIndexKind, IndexKind};
+    use crate::sst::index::registry::IndexRegistry;
+    use crate::sst::index::{CompletedEntry, IndexBuildType};
+    use crate::sst::location;
+    use crate::test_util::TestEnv;
+
+    #[derive(Debug)]
+    struct EmptySidecarProvider;
+
+    #[derive(Debug)]
+    struct EmptySidecarHandler;
+
+    #[derive(Debug)]
+    struct EmptySidecarPlan {
+        entries: [PlanEntry; 1],
+        kinds: [IndexKind; 1],
+    }
+
+    #[derive(Debug)]
+    struct EmptySidecarCreator;
+
+    impl IndexKindProvider for EmptySidecarProvider {
+        fn handlers(&self) -> Vec<Arc<dyn IndexKindHandler>> {
+            vec![Arc::new(EmptySidecarHandler)]
+        }
+    }
+
+    impl IndexKindHandler for EmptySidecarHandler {
+        fn kinds(&self) -> &[IndexKind] {
+            const KINDS: [IndexKind; 1] = [IndexKind::Extension(ExtensionIndexKind::Hll)];
+            &KINDS
+        }
+
+        fn validate(&self, _context: &PlanContext<'_>) -> Result<(), BoxedError> {
+            Ok(())
+        }
+
+        fn plan(
+            &self,
+            _context: &PlanContext<'_>,
+        ) -> Result<Option<Arc<dyn PlannedIndex>>, BoxedError> {
+            Ok(Some(Arc::new(EmptySidecarPlan {
+                entries: [PlanEntry {
+                    column_id: 0,
+                    kind: IndexKind::Extension(ExtensionIndexKind::Hll),
+                    format_version: 1,
+                }],
+                kinds: [IndexKind::Extension(ExtensionIndexKind::Hll)],
+            })))
+        }
+    }
+
+    #[async_trait]
+    impl PlannedIndex for EmptySidecarPlan {
+        fn kinds(&self) -> &[IndexKind] {
+            &self.kinds
+        }
+
+        fn entries(&self) -> &[PlanEntry] {
+            &self.entries
+        }
+
+        async fn build(
+            &self,
+            _context: &BuildContext<'_>,
+        ) -> Result<Option<Box<dyn IndexCreator>>, BoxedError> {
+            Ok(Some(Box::new(EmptySidecarCreator)))
+        }
+
+        fn is_current(&self, _file: &FileMeta, _context: &PlanContext<'_>) -> bool {
+            false
+        }
+    }
+
+    #[async_trait]
+    impl IndexCreator for EmptySidecarCreator {
+        async fn update(&mut self, _batch: &mut Batch) -> Result<(), BoxedError> {
+            Ok(())
+        }
+
+        async fn update_flat(&mut self, _batch: &RecordBatch) -> Result<(), BoxedError> {
+            Ok(())
+        }
+
+        async fn finish(
+            &mut self,
+            writer: &mut crate::sst::index::puffin_manager::SstPuffinWriter,
+        ) -> Result<Vec<CompletedEntry>, BoxedError> {
+            // Finalizing a writer with no entries leaves a non-empty Puffin file.
+            writer
+                .put_blob(
+                    "empty",
+                    Cursor::new(vec![1u8]),
+                    PutOptions::default(),
+                    HashMap::new(),
+                )
+                .await
+                .map_err(BoxedError::new)?;
+            Ok(Vec::new())
+        }
+
+        async fn abort(&mut self) -> Result<(), BoxedError> {
+            Ok(())
+        }
+
+        fn memory_usage(&self) -> usize {
+            0
+        }
+
+        fn requires_row_scan(&self) -> bool {
+            false
+        }
+    }
+
+    fn input_meta(region_id: store_api::storage::RegionId) -> FileMeta {
+        FileMeta {
+            region_id,
+            file_id: store_api::storage::FileId::random(),
+            available_indexes: smallvec::smallvec![IndexType::HllIndex],
+            format: FileFormat::NarthexSeriesIndex(Box::new(NarthexSeriesIndexMeta {
+                catalog_tail_size: 1,
+                parts: Default::default(),
+            })),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_sketch_output_is_degraded_without_publishing_descriptors() {
+        let env = TestEnv::new().await;
+        let layer = AccessLayer::new(
+            "test/",
+            PathType::Bare,
+            ObjectStore::new(Memory::default()).unwrap(),
+            env.get_puffin_manager(),
+            env.get_intermediate_manager(),
+        );
+        let metadata = crate::test_util::memtable_util::metadata_for_test();
+        let registry = IndexRegistry::from_config(
+            &MitoConfig::default(),
+            Some(Arc::new(EmptySidecarProvider)),
+        )
+        .unwrap();
+        let plan = registry.plan_series_indexes(
+            &metadata,
+            &crate::region::options::IndexOptions::default(),
+            IndexBuildType::Compact,
+        );
+        assert!(!plan.is_empty());
+        let mut sources: Vec<_> = (0..4)
+            .map(|_| {
+                FileHandle::new(
+                    input_meta(metadata.region_id),
+                    crate::test_util::new_noop_file_purger(),
+                )
+            })
+            .collect();
+        let output_file_id = store_api::storage::FileId::random();
+        let mut output = FileMeta {
+            region_id: metadata.region_id,
+            file_id: output_file_id,
+            ..Default::default()
+        };
+        merge_series_sidecars(
+            &layer,
+            metadata,
+            crate::region::options::IndexOptions::default(),
+            plan,
+            &sources,
+            &mut output,
+        )
+        .await
+        .unwrap();
+        assert!(!output.exists_index());
+        assert_eq!(output.index_file_size, 0);
+        assert!(output.partition_expr.is_none());
+        let output_id = RegionFileId::new(output.region_id, output.file_id);
+        let object_path = location::index_file_path(
+            layer.table_dir(),
+            RegionIndexId::new(output_id, 0),
+            layer.path_type(),
+        );
+        assert!(!layer.object_store().exists(&object_path).await.unwrap());
+        sources.clear();
     }
 }

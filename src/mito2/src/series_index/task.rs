@@ -46,7 +46,10 @@ use crate::error::{
 use crate::manifest::action::RegionEdit;
 use crate::metrics::SERIES_INDEX_FAILURES_TOTAL;
 use crate::region::options::RegionOptions;
-use crate::region::{MitoRegion, MitoRegionRef, RegionLeaderState, RegionMapRef, RegionRoleState};
+use crate::region::{
+    MitoRegion, MitoRegionRef, RegionLeaderState, RegionMapRef, RegionRoleState,
+    SeriesIndexPublishFailure,
+};
 use crate::request::{
     BackgroundNotify, RegionEditOutcome, RegionEditResult, Waiters, WorkerRequest,
     WorkerRequestWithTime,
@@ -1312,14 +1315,18 @@ async fn publish_series_index_edit(
             task_state,
         )
         .await;
-    if let Err(error) = &result
-        && (matches!(error, Error::RegionBusy { .. })
-            || !error.may_have_persisted_manifest_update())
-    {
-        for handle in cleanup_handles {
-            handle.mark_deleted();
+    let result = match result {
+        Ok(()) => Ok(()),
+        Err(SeriesIndexPublishFailure::Rejected(error)) => {
+            // Nothing entered the manifest. Release local outputs directly and
+            // never ask the worker to acquire the manifest lock for this failure.
+            for handle in cleanup_handles {
+                handle.mark_deleted();
+            }
+            return Err(error);
         }
-    }
+        Err(SeriesIndexPublishFailure::Committed(error)) => Err(error),
+    };
     let (tx, rx) = oneshot::channel();
     let notify = BackgroundNotify::RegionEdit(RegionEditResult {
         region_id,
@@ -1420,8 +1427,9 @@ fn classify_live_error(error: Error) -> AttemptOutcome {
     }
 }
 
-fn classify_publish_error(error: Error) -> AttemptOutcome {
+fn is_skippable_publish_error(error: &Error) -> bool {
     match error {
+        Error::EditRegion { source, .. } => is_skippable_publish_error(source),
         Error::CompactionCancelled { .. }
         | Error::SeriesIndexMergeExpired { .. }
         | Error::RegionBusy { .. }
@@ -1432,8 +1440,16 @@ fn classify_publish_error(error: Error) -> AttemptOutcome {
         | Error::RegionDropped { .. }
         | Error::RegionTruncated { .. }
         | Error::RegionStopped { .. }
-        | Error::StaleCompactionExecution { .. } => AttemptOutcome::Skipped(error),
-        error => AttemptOutcome::Failed(error),
+        | Error::StaleCompactionExecution { .. } => true,
+        _ => false,
+    }
+}
+
+fn classify_publish_error(error: Error) -> AttemptOutcome {
+    if is_skippable_publish_error(&error) {
+        AttemptOutcome::Skipped(error)
+    } else {
+        AttemptOutcome::Failed(error)
     }
 }
 
@@ -2050,10 +2066,118 @@ mod tests {
             )
             .await;
         drop(guard);
-        assert!(matches!(result, Err(Error::SeriesIndexMergeExpired { .. })));
+        assert!(matches!(
+            result,
+            Err(SeriesIndexPublishFailure::Rejected(
+                Error::SeriesIndexMergeExpired { .. }
+            ))
+        ));
         assert_eq!(region.version().ssts.series_indexes().len(), 2);
         let manifest = region.manifest_ctx.manifest().await;
         assert_eq!(manifest.series_indexes.len(), 2);
+        engine.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_rejected_publish_does_not_block_worker_on_manifest_lock() {
+        let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        let plugins = remote_plugins(Arc::new(HoldingMerger {
+            jobs: job_tx,
+            result: std::sync::Mutex::new(Some(result_rx)),
+        }));
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine_with_plugins(
+                MitoConfig {
+                    num_workers: 1,
+                    schedule_compaction_after_edit: false,
+                    experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                    gc: crate::gc::GcConfig {
+                        unknown_file_lingering_time: Duration::from_secs(61),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                plugins,
+            )
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        let other_region_id = RegionId::new(1024, 1);
+        create_series_region(&engine, region_id, Some(false)).await;
+        create_series_region(&engine, other_region_id, None).await;
+        let region = engine.get_region(region_id).unwrap();
+        for timestamp in [1_000, 2_000, 3_000, 4_000] {
+            flush_sample(&engine, &region, "x", timestamp).await;
+        }
+        let job = tokio::time::timeout(Duration::from_secs(10), job_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let old_inputs: Vec<_> = region
+            .version()
+            .ssts
+            .series_indexes()
+            .values()
+            .cloned()
+            .collect();
+        assert_eq!(old_inputs.len(), 4);
+
+        let guard = region.manifest_ctx.manifest_manager.write().await;
+        let output = SeriesIndexMergeOutput {
+            new_index: crate::sst::file::FileMeta {
+                region_id,
+                file_id: job.merge_input.output_file_id,
+                ..Default::default()
+            },
+            removed_file_ids: job
+                .merge_input
+                .inputs
+                .iter()
+                .map(|input| input.file_id())
+                .collect(),
+        };
+        result_tx.send(Ok(output)).unwrap();
+        // Wait until the one-second publish budget expires while the manifest lock is held.
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let response = tokio::time::timeout(
+            Duration::from_millis(500),
+            engine.handle_request(other_region_id, build_series_index_request()),
+        )
+        .await;
+        assert!(
+            response.is_ok(),
+            "rejected publication blocked the shared region worker on the manifest lock"
+        );
+        response.unwrap().unwrap();
+        assert_eq!(region.version().ssts.series_indexes().len(), 4);
+        drop(guard);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match engine
+                .handle_request(region_id, build_series_index_request())
+                .await
+                .map_err(classify_error)
+            {
+                Err(TestErrorKind::RegionBusy) => {
+                    assert!(Instant::now() < deadline);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(TestErrorKind::RemoteCompaction) => break,
+                other => panic!(
+                    "unexpected manual result after rejected publish: {}",
+                    match other {
+                        Ok(_) => "ok".to_string(),
+                        Err(TestErrorKind::RegionBusy) => "busy".to_string(),
+                        Err(TestErrorKind::RemoteCompaction) => "remote".to_string(),
+                        Err(TestErrorKind::InvalidRequest) => "invalid".to_string(),
+                        Err(TestErrorKind::Other(reason)) => reason,
+                    }
+                ),
+            }
+        }
+        assert_eq!(region.version().ssts.series_indexes().len(), 4);
         engine.stop().await.unwrap();
     }
 
