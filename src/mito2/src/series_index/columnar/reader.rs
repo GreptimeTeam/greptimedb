@@ -666,7 +666,7 @@ impl ColumnarReader {
                     }
                     yield (area.clone(), page);
                 }
-                if request.ids.is_none() && request.table_unrestricted() {
+                if request.ids.is_none() && request.table_id.is_none() {
                     require(observed_rows == part.num_series, "series part row count mismatch")?;
                 }
             }
@@ -676,7 +676,7 @@ impl ColumnarReader {
 
 fn matches_range(first: MetricSeriesId, last: MetricSeriesId, request: &SeriesReadRequest) -> bool {
     let (mut first, mut last) = (first, last);
-    if let Some(table) = request.table_ids.as_singleton() {
+    if let Some(table) = request.table_id {
         first = first.max(MetricSeriesId {
             table_id: table,
             tsid: 0,
@@ -688,9 +688,6 @@ fn matches_range(first: MetricSeriesId, last: MetricSeriesId, request: &SeriesRe
         if first > last {
             return false;
         }
-    }
-    if !request.table_ids.intersects(first.table_id, last.table_id) {
-        return false;
     }
     request
         .ids
