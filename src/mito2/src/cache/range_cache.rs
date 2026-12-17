@@ -37,7 +37,7 @@ use crate::cache::{RANGE_RESULT_TYPE, RangeResultMemoryLimiter, range_result_cac
 use crate::error::{ComputeArrowSnafu, Result};
 use crate::metrics::{CACHE_BYTES, CACHE_EVICTION, RANGE_CACHE_WORKER_EVENTS};
 use crate::read::BoxedRecordBatchStream;
-use crate::read::range_cache::RangeScanCacheKey;
+use crate::read::range_cache::{RangeScanCacheKey, RangeSource};
 use crate::sst::file::FileHandle;
 use crate::sst::parquet::DEFAULT_READ_BATCH_SIZE;
 
@@ -133,17 +133,17 @@ impl RangeResultCache {
         part_metrics: Arc<dyn RangeCacheMetricsReport>,
         files: Vec<FileHandle>,
         build: F,
-    ) -> Result<(BoxedRecordBatchStream, usize)>
+    ) -> Result<RangeSource>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<(BoxedRecordBatchStream, usize)>>,
+        Fut: Future<Output = Result<RangeSource>>,
     {
         let cache = self;
         let load = match cache.get_or_register(key, files) {
             RangeCacheLookup::Hit(value) => {
                 part_metrics.inc_range_cache_hit();
                 let batch_size = value.value().estimated_batch_size;
-                return Ok((cached_flat_range_stream(value), batch_size));
+                return Ok((Some(cached_flat_range_stream(value)), batch_size));
             }
             RangeCacheLookup::Loading(load) => load,
             RangeCacheLookup::Bypass => {
@@ -166,13 +166,18 @@ impl RangeResultCache {
                     .build()
                 })?;
                 let (source, batch_size) = Box::pin(builder()).await?;
+                let Some(source) = source else {
+                    return Ok((None, batch_size));
+                };
                 let shared = SharedRange::new(source, limiter.clone());
                 owner_cursor = shared.subscribe().await;
-                Ok::<_, crate::error::Error>((shared, batch_size))
+                Ok::<_, crate::error::Error>((Some(shared), batch_size))
             })
             .await?;
-        let shared = shared.clone();
         let batch_size = *batch_size;
+        let Some(shared) = shared.clone() else {
+            return Ok((None, batch_size));
+        };
         let cursor = match owner_cursor {
             Some(cursor) => Some(cursor),
             None => shared.subscribe().await,
@@ -189,7 +194,7 @@ impl RangeResultCache {
             return builder().await;
         };
         let metrics = part_metrics;
-        let stream = Box::pin(try_stream! {
+        let stream: BoxedRecordBatchStream = Box::pin(try_stream! {
             // Keep the weak registry entry alive until this reader finishes.
             let load = load;
             loop {
@@ -209,7 +214,7 @@ impl RangeResultCache {
                 }
             }
         });
-        Ok((stream, batch_size))
+        Ok((Some(stream), batch_size))
     }
 
     /// Creates independent retention and compaction budgets with the cache capacity.
@@ -288,6 +293,12 @@ impl RangeResultCache {
                 }
             }
         }
+    }
+
+    /// Counts the scans registered on a miss plus the results published.
+    #[cfg(test)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.state.lock().unwrap().generation
     }
 
     #[cfg(test)]
@@ -514,7 +525,8 @@ impl Entry {
 
 /// Readers own the scan; the coordinator only retains a weak registration.
 struct RangeLoad {
-    shared_range: OnceCell<(Arc<SharedRange>, usize)>,
+    /// The scan is `None` if pruning left nothing to read. See [RangeSource].
+    shared_range: OnceCell<(Option<Arc<SharedRange>>, usize)>,
     key: RangeScanCacheKey,
     generation: u64,
     files: Vec<FileHandle>,

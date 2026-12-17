@@ -160,13 +160,15 @@ impl UnorderedScan {
                     {
                         continue;
                     }
-                    let stream = scan_flat_file_ranges(
+                    let Some(stream) = scan_flat_file_ranges(
                         stream_ctx.clone(),
                         part_metrics.clone(),
                         *index,
                         "unordered_scan_files",
                         partition_pruner.clone(),
-                    ).await?;
+                    ).await? else {
+                        continue;
+                    };
                     for await record_batch in stream {
                         yield record_batch?;
                     }

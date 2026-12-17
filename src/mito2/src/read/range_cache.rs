@@ -328,6 +328,12 @@ pub(crate) fn build_range_cache_key(
     })
 }
 
+/// The rows of a partition range and their estimated batch size.
+///
+/// The stream is `None` if pruning left nothing to read. The range result cache does not
+/// store such a range, since a hit would save no read.
+pub(crate) type RangeSource = (Option<BoxedRecordBatchStream>, usize);
+
 /// Cache access for one range, including the SST handles that guard publication.
 pub(crate) struct CachedRangeReader<'a> {
     pub(crate) stream_ctx: &'a StreamContext,
@@ -337,10 +343,10 @@ pub(crate) struct CachedRangeReader<'a> {
 }
 
 impl CachedRangeReader<'_> {
-    pub(crate) async fn build<F, Fut>(self, build: F) -> Result<(BoxedRecordBatchStream, usize)>
+    pub(crate) async fn build<F, Fut>(self, build: F) -> Result<RangeSource>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<(BoxedRecordBatchStream, usize)>>,
+        Fut: Future<Output = Result<RangeSource>>,
     {
         let Some(key) = self.key else {
             return build().await;
@@ -373,7 +379,13 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<(BoxedRecordBatchStream, usize)>>,
 {
-    load_shared_range(strategy, key, part_metrics, Vec::new(), build).await
+    let (stream, batch_size) =
+        load_shared_range(strategy, key, part_metrics, Vec::new(), || async {
+            let (stream, batch_size) = build().await?;
+            Ok((Some(stream), batch_size))
+        })
+        .await?;
+    Ok((stream.unwrap(), batch_size))
 }
 
 async fn load_shared_range<F, Fut>(
@@ -382,10 +394,10 @@ async fn load_shared_range<F, Fut>(
     part_metrics: &PartitionMetrics,
     files: Vec<crate::sst::file::FileHandle>,
     build: F,
-) -> Result<(BoxedRecordBatchStream, usize)>
+) -> Result<RangeSource>
 where
     F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<(BoxedRecordBatchStream, usize)>>,
+    Fut: Future<Output = Result<RangeSource>>,
 {
     let Some(cache) = strategy.range_result_cache() else {
         return build().await;
@@ -625,14 +637,14 @@ mod tests {
         .build(move || async move {
             count.fetch_add(1, Ordering::Relaxed);
             Ok((
-                Box::pin(futures::stream::iter(batches.into_iter().map(Ok)))
-                    as BoxedRecordBatchStream,
+                Some(Box::pin(futures::stream::iter(batches.into_iter().map(Ok)))
+                    as BoxedRecordBatchStream),
                 DEFAULT_READ_BATCH_SIZE,
             ))
         })
         .await
         .unwrap();
-        let actual: Vec<_> = stream.try_collect().await.unwrap();
+        let actual: Vec<_> = stream.unwrap().try_collect().await.unwrap();
         assert_eq!(actual, expected);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         if cached {
@@ -692,10 +704,10 @@ mod tests {
         let build = move || async move {
             count.fetch_add(1, Ordering::Relaxed);
             Ok((
-                Box::pin(try_stream! {
+                Some(Box::pin(try_stream! {
                     let _permit = loader_gate.acquire().await.unwrap();
                     yield make_batch(&[1, 2, 3]);
-                }) as BoxedRecordBatchStream,
+                }) as BoxedRecordBatchStream),
                 DEFAULT_READ_BATCH_SIZE,
             ))
         };
@@ -718,12 +730,14 @@ mod tests {
         .await
         .unwrap();
         gate.add_permits(1);
-        let second_batches: Vec<_> =
-            tokio::time::timeout(std::time::Duration::from_secs(5), second.try_collect())
-                .await
-                .expect("a follower must not depend on polling the first query")
-                .unwrap();
-        let first_batches: Vec<_> = first.try_collect().await.unwrap();
+        let second_batches: Vec<_> = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            second.unwrap().try_collect(),
+        )
+        .await
+        .expect("a follower must not depend on polling the first query")
+        .unwrap();
+        let first_batches: Vec<_> = first.unwrap().try_collect().await.unwrap();
         assert_eq!(first_batches, second_batches);
         assert_eq!(second_batches, vec![make_batch(&[1, 2, 3])]);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
@@ -1549,6 +1563,90 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_pruned_row_groups_stay_out_of_range_cache() {
+        // Reads the ranges in order with a new pruner, as one query does. Returns the
+        // number of rows, range cache hits, range cache misses and file ranges.
+        async fn scan(context: &Arc<StreamContext>, ranges: &[PartitionRange]) -> [u64; 4] {
+            let pruner = Arc::new(Pruner::new(context.clone(), 1));
+            pruner.add_partition_ranges(ranges);
+            let partition = Arc::new(PartitionPruner::new(pruner.clone(), ranges));
+            let (_, metrics) = test_cache_context(&test_cache_strategy());
+            let mut rows = 0;
+            for range in ranges {
+                let batches: Vec<_> =
+                    sst_range_stream(context, range, &metrics, partition.clone(), None)
+                        .await
+                        .try_collect()
+                        .await
+                        .unwrap();
+                rows += batches.iter().map(|batch| batch.num_rows()).sum::<usize>();
+            }
+            let metrics: serde_json::Value = serde_json::from_str(&format!("{metrics:?}")).unwrap();
+            let metric = |name: &str| metrics["metrics"][name].as_u64().unwrap_or(0);
+            if metric("range_cache_hit") == 0 {
+                // Every range released its file, whether it was read or skipped.
+                assert_eq!(0, pruner.test_remaining_ranges(0));
+            }
+            [
+                rows as u64,
+                metric("range_cache_hit"),
+                metric("range_cache_miss"),
+                metric("num_file_ranges"),
+            ]
+        }
+
+        let env = SchedulerEnv::new().await;
+        let (metadata, mut files) = write_overlapping_sst_files(&env).await;
+        files.truncate(1);
+        // Returns a scan of the two row groups, which cover [0, 1] and [2, 3].
+        let new_context = |min_ts: i64| {
+            let mapper =
+                FlatProjectionMapper::new(&metadata, 0..metadata.column_metadatas.len()).unwrap();
+            let filters = [col("tag_0").eq(lit("a")), col("ts").gt_eq(ts_lit(min_ts))];
+            let input = ScanInput::builder(env.access_layer.clone(), mapper)
+                .with_files(files.clone())
+                .with_cache(test_cache_strategy())
+                .with_predicate(PredicateGroup::new(&metadata, &filters).unwrap())
+                .build();
+            let context = Arc::new(StreamContext::seq_scan_ctx(input));
+            let ranges = context.partition_ranges();
+            assert_eq!(2, ranges.len());
+            (context, ranges)
+        };
+        let generation = |context: &Arc<StreamContext>| {
+            let strategy = &context.input.cache_strategy;
+            strategy.range_result_cache().unwrap().generation()
+        };
+
+        // The first row group is pruned, but only its miss builds the file builder that
+        // tells so. The miss registers a scan and publishes nothing.
+        let (context, ranges) = new_context(2);
+        let [pruned, kept] = [ranges[0], ranges[1]];
+        assert_eq!([2, 0, 2, 1], scan(&context, &[pruned, kept]).await);
+        let kept_key = build_range_cache_key(&context, &kept, None).unwrap();
+        let pruned_key = build_range_cache_key(&context, &pruned, None).unwrap();
+        let strategy = &context.input.cache_strategy;
+        wait_cached(strategy, &kept_key).await;
+        assert!(strategy.get_range_result(&pruned_key).is_none());
+        assert_eq!(3, generation(&context));
+
+        // A cached range is replayed without a file builder.
+        assert_eq!([2, 1, 0, 0], scan(&context, &[kept]).await);
+        assert_eq!(3, generation(&context));
+
+        // Once the builder is ready, the pruned row group skips the lookup.
+        let (context, ranges) = new_context(2);
+        assert_eq!([2, 0, 1, 1], scan(&context, &[ranges[1], ranges[0]]).await);
+        wait_cached(&context.input.cache_strategy, &kept_key).await;
+        assert_eq!(2, generation(&context));
+
+        // The manifest prunes the whole file, so no row group looks up the cache.
+        let (context, ranges) = new_context(100);
+        assert_eq!([0, 0, 0, 0], scan(&context, &ranges).await);
+        assert_eq!(0, generation(&context));
     }
 
     fn range_cache_strategy(capacity: u64) -> CacheStrategy {

@@ -1488,7 +1488,7 @@ pub(crate) async fn scan_flat_file_ranges(
     index: RowGroupIndex,
     read_type: &'static str,
     partition_pruner: Arc<PartitionPruner>,
-) -> Result<BoxedRecordBatchStream> {
+) -> Result<Option<BoxedRecordBatchStream>> {
     let mut reader_metrics = ReaderMetrics {
         filter_metrics: new_filter_metrics(part_metrics.explain_verbose()),
         ..Default::default()
@@ -1517,13 +1517,19 @@ pub(crate) async fn scan_flat_file_ranges(
         None
     };
 
-    Ok(Box::pin(build_flat_file_range_scan_stream(
+    if ranges.is_empty() {
+        part_metrics
+            .merge_reader_metrics(&ReaderMetrics::default(), init_per_file_metrics.as_ref());
+        return Ok(None);
+    }
+
+    Ok(Some(Box::pin(build_flat_file_range_scan_stream(
         stream_ctx,
         part_metrics,
         read_type,
         ranges,
         init_per_file_metrics,
-    )))
+    ))))
 }
 
 /// Filters a flat-format record batch by the exact sequence range.

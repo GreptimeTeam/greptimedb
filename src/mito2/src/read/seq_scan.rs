@@ -43,7 +43,9 @@ use crate::read::flat_merge::FlatMergeReader;
 use crate::read::last_row::FlatLastRowReader;
 use crate::read::pruner::{PartitionPruner, Pruner};
 use crate::read::range::RangeMeta;
-use crate::read::range_cache::{CachedRangeReader, build_range_cache_key, may_cache_range_results};
+use crate::read::range_cache::{
+    CachedRangeReader, RangeSource, build_range_cache_key, may_cache_range_results,
+};
 use crate::read::read_ahead::read_ahead_enabled;
 use crate::read::scan_region::{ScanInput, StatisticsSplitPlan, StreamContext};
 use crate::read::scan_util::{
@@ -387,6 +389,11 @@ impl SeqScan {
         file_scan_semaphore: Option<Arc<Semaphore>>,
         merge_semaphore: Option<Arc<Semaphore>>,
     ) -> Result<(BoxedRecordBatchStream, usize)> {
+        if may_cache_range_results(stream_ctx)
+            && partition_pruner.try_skip_pruned_partition_range(part_range, part_metrics)
+        {
+            return Ok((Box::pin(futures::stream::empty()), DEFAULT_READ_BATCH_SIZE));
+        }
         let cache_key =
             build_range_cache_key(stream_ctx, part_range, Some(&partition_pruner)).map(|key| {
                 if read_mode == FlatReadMode::CrossRangeMerge {
@@ -398,7 +405,7 @@ impl SeqScan {
         let ctx = stream_ctx.clone();
         let range = *part_range;
         let metrics = part_metrics.clone();
-        CachedRangeReader {
+        let (stream, batch_size) = CachedRangeReader {
             stream_ctx,
             part_range,
             key: cache_key,
@@ -416,7 +423,9 @@ impl SeqScan {
             )
             .await
         })
-        .await
+        .await?;
+        let stream = stream.unwrap_or_else(|| Box::pin(futures::stream::empty()));
+        Ok((stream, batch_size))
     }
 
     async fn build_uncached_partition_range(
@@ -427,7 +436,7 @@ impl SeqScan {
         partition_pruner: Arc<PartitionPruner>,
         file_scan_semaphore: Option<Arc<Semaphore>>,
         merge_semaphore: Option<Arc<Semaphore>>,
-    ) -> Result<(BoxedRecordBatchStream, usize)> {
+    ) -> Result<RangeSource> {
         let mut sources = Vec::new();
         let split_batch_size = build_flat_sources(
             stream_ctx,
@@ -440,6 +449,9 @@ impl SeqScan {
         )
         .await?;
         let estimated_rows_per_batch = split_batch_size.unwrap_or(DEFAULT_READ_BATCH_SIZE);
+        if sources.is_empty() {
+            return Ok((None, estimated_rows_per_batch));
+        }
         let channel_size = compute_parallel_channel_size(estimated_rows_per_batch);
         let stream = Self::build_flat_reader_from_sources(
             stream_ctx,
@@ -451,7 +463,7 @@ impl SeqScan {
         )
         .await?;
 
-        Ok((stream, estimated_rows_per_batch))
+        Ok((Some(stream), estimated_rows_per_batch))
     }
 
     /// Scans the given partition when the part list is set properly.
@@ -912,7 +924,7 @@ pub(crate) async fn build_flat_sources(
                         partition_pruner,
                     )
                     .await?;
-                    Ok((position, Box::pin(stream) as _))
+                    Ok((position, stream))
                 });
             } else {
                 // no semaphore, run sequentially
@@ -924,7 +936,7 @@ pub(crate) async fn build_flat_sources(
                     partition_pruner.clone(),
                 )
                 .await?;
-                ordered_sources[position] = Some(Box::pin(stream) as _);
+                ordered_sources[position] = stream;
             }
         } else {
             let stream = scan_util::maybe_scan_flat_other_ranges(
@@ -941,7 +953,7 @@ pub(crate) async fn build_flat_sources(
     if !file_scan_tasks.is_empty() {
         let results = futures::future::try_join_all(file_scan_tasks).await?;
         for (position, stream) in results {
-            ordered_sources[position] = Some(stream);
+            ordered_sources[position] = stream;
         }
     }
 
