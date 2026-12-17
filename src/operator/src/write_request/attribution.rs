@@ -41,9 +41,9 @@ impl WriteAttribution {
 
     /// Returns the total number of rows this attribution covers.
     ///
-    /// This is the unchecked convenience accessor. Overflow behavior follows
-    /// the build's overflow-checks configuration: the sum panics when overflow
-    /// checks are enabled and wraps when they are disabled. Use
+    /// This is a convenience accessor that does not report overflow. If the
+    /// span counts exceed `usize`, the result depends on the build's
+    /// overflow-checks configuration and is not guaranteed by this API. Use
     /// [`Self::try_row_count`] on paths that must reject such an attribution.
     pub fn row_count(&self) -> usize {
         self.spans.iter().map(|(rows, _)| rows).sum()
@@ -125,13 +125,14 @@ impl WriteAttribution {
         Ok(())
     }
 
-    /// Rebuilds the attribution for `rows` when the source spans have a single
-    /// consistent owner.
+    /// Rebuilds the attribution for `rows` payload rows when the source spans
+    /// have a single consistent owner.
     ///
-    /// Direct row writes have one owner even when a refreshed route splits them.
-    /// Zero-row spans do not participate in owner selection. Non-empty spans may
-    /// share the same [`WriteProgress`] owner; untracked attributions rebuild as
-    /// untracked.
+    /// The rebuilt attribution covers `rows` rows. Direct row writes have one
+    /// owner even when a refreshed route splits them. Zero-row spans do not
+    /// participate in owner selection. Untracked attributions and those with no
+    /// non-empty tracked span rebuild as untracked. Non-empty tracked spans may
+    /// share the same [`WriteProgress`] owner.
     ///
     /// Returns an error when non-empty spans have different owners, mix tracked
     /// and untracked ownership, or the tracked row count overflows.
@@ -341,6 +342,10 @@ mod tests {
 
     #[test]
     fn test_for_rows_with_only_zero_length_spans_rebuilds_untracked() {
+        // Defensive boundary: the source attribution has no payload rows, so
+        // rebuilding it for new rows must not attribute them to an owner
+        // carried only by empty spans. Normal routing does not turn zero-row
+        // input into a non-zero-row request.
         let owner = Arc::new(WriteProgress::default());
         let mut attribution = WriteAttribution::new(0, Some(Arc::clone(&owner)));
         attribution.extend(WriteAttribution::new(0, None));
