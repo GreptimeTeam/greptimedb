@@ -23,13 +23,6 @@ use crate::sketch::invalid;
 use crate::sketch::scalar::{decode_value, encode_value};
 use crate::storage::RegionId;
 
-/// Maximum number of quantile operations in a request.
-pub const MAX_QUANTILES: u32 = 256;
-/// Maximum number of retained MG candidates per operation.
-pub const MAX_FREQUENT_VALUES: u32 = 1024;
-/// File sample limit for interactive SQL queries. Other callers may set their own limit.
-pub const MAX_SAMPLE_FILES: u32 = 65_536;
-
 /// Bounded, half-open event-time range. Endpoints retain their timestamp precision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SketchTimeRange {
@@ -56,7 +49,7 @@ pub enum RankPopulation {
     AllRowsNullsFirst,
 }
 
-/// Statistics requested for each named column.
+/// Statistic requested for one column.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SketchQuery {
     /// Estimates the number of distinct non-null values.
@@ -88,6 +81,15 @@ pub struct SketchSamplingOptions {
     pub seed: u64,
 }
 
+/// One operation on a column resolved against the selected region's schema.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnSketchQuery {
+    /// Name of the column to read in the region schema.
+    pub column_name: String,
+    /// Operation to evaluate on this column.
+    pub op: SketchQuery,
+}
+
 /// Selects whole time buckets inside a half-open window. Every column and operation within
 /// one call uses the same snapshot and the same file selection. A bucket inside the window
 /// can still have missing files, reported separately in its coverage.
@@ -95,10 +97,8 @@ pub struct SketchSamplingOptions {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SketchRequest {
     pub time_range: SketchTimeRange,
-    /// Column names resolved against the selected Region schema.
-    pub columns: Vec<String>,
-    /// Operations applied to each selected column.
-    pub queries: Vec<SketchQuery>,
+    /// Operations in result order. Repeated items produce repeated results.
+    pub items: Vec<ColumnSketchQuery>,
     /// Absent means inspect all candidate files. Missing sampled files are never replaced.
     pub sampling: Option<SketchSamplingOptions>,
 }
@@ -108,32 +108,26 @@ impl SketchRequest {
     /// Implementations separately enforce resource limits and column/type compatibility.
     pub fn validate(&self) -> Result<(), BoxedError> {
         TimestampRange::try_from(self.time_range)?;
-        let reason = if self
+        if self
             .sampling
             .is_some_and(|sampling| sampling.max_files == 0)
         {
-            Some("sketch sample file limit must be positive")
-        } else if self.columns.is_empty() {
-            Some("sketch request must select at least one column")
-        } else if self.queries.is_empty() {
-            Some("sketch request must select at least one query")
-        } else if self.columns.iter().any(String::is_empty) {
-            Some("missing sketch column name")
-        } else if self
-            .queries
-            .iter()
-            .filter(|q| matches!(q, SketchQuery::Quantile { .. }))
-            .count()
-            > MAX_QUANTILES as usize
-        {
-            Some("too many sketch quantiles")
-        } else {
-            self.queries.iter().find_map(SketchQuery::invalid_reason)
-        };
-        match reason {
-            Some(reason) => Err(invalid(reason)),
-            None => Ok(()),
+            return Err(invalid("sketch sample file limit must be positive"));
         }
+        if self.items.is_empty() {
+            return Err(invalid(
+                "sketch request must contain at least one column query",
+            ));
+        }
+        for item in &self.items {
+            if item.column_name.is_empty() {
+                return Err(invalid("missing sketch column name"));
+            }
+            if let Some(reason) = item.op.invalid_reason() {
+                return Err(invalid(reason));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -149,8 +143,8 @@ impl SketchQuery {
             Self::Quantile { fraction, .. } if !(0.0..=1.0).contains(fraction) => {
                 Some("sketch quantile fraction must be finite and in [0, 1]")
             }
-            Self::FrequentValues { limit } if !(1..=MAX_FREQUENT_VALUES).contains(limit) => {
-                Some("sketch frequent value limit is outside supported range")
+            Self::FrequentValues { limit: 0 } => {
+                Some("sketch frequent value limit must be positive")
             }
             _ => None,
         }
@@ -299,12 +293,19 @@ impl TryFrom<pb::SketchRequest> for SketchRequest {
                 max_files: sampling.max_files,
                 seed: sampling.seed,
             }),
-            columns: request.columns,
-            queries: request
-                .queries
+            items: request
+                .items
                 .into_iter()
-                .map(TryInto::try_into)
-                .collect::<Result<_, _>>()?,
+                .map(|item| {
+                    Ok(ColumnSketchQuery {
+                        column_name: item.column,
+                        op: item
+                            .op
+                            .ok_or_else(|| invalid("missing sketch operation"))?
+                            .try_into()?,
+                    })
+                })
+                .collect::<Result<_, BoxedError>>()?,
         };
         request.validate()?;
         Ok(request)
@@ -322,12 +323,16 @@ impl SketchRequest {
                 max_files: sampling.max_files,
                 seed: sampling.seed,
             }),
-            columns: self.columns,
-            queries: self
-                .queries
+            items: self
+                .items
                 .into_iter()
-                .map(TryInto::try_into)
-                .collect::<Result<_, _>>()?,
+                .map(|item| {
+                    Ok(pb::ColumnSketchQuery {
+                        column: item.column_name,
+                        op: Some(item.op.try_into()?),
+                    })
+                })
+                .collect::<Result<_, BoxedError>>()?,
         })
     }
 }
@@ -345,8 +350,10 @@ mod tests {
                 start: Timestamp::new_microsecond(1001),
                 end: Timestamp::new_microsecond(1002),
             },
-            columns: vec!["value".to_string()],
-            queries: vec![SketchQuery::DistinctCount],
+            items: vec![ColumnSketchQuery {
+                column_name: "value".to_string(),
+                op: SketchQuery::DistinctCount,
+            }],
             sampling: None,
         }
     }
@@ -367,15 +374,15 @@ mod tests {
     fn test_validate_request() {
         let valid = request();
         assert!(valid.validate().is_ok());
-        let mut empty_columns = valid.clone();
-        empty_columns.columns.clear();
-        let mut empty_queries = valid.clone();
-        empty_queries.queries.clear();
+        let mut empty_column = valid.clone();
+        empty_column.items[0].column_name.clear();
+        let mut empty_items = valid.clone();
+        empty_items.items.clear();
         let mut empty_range = valid.clone();
         empty_range.time_range.end = empty_range.time_range.start;
         let mut reversed_range = valid.clone();
         reversed_range.time_range.end = Timestamp::new_nanosecond(1_000_999);
-        for invalid in [empty_columns, empty_queries, empty_range, reversed_range] {
+        for invalid in [empty_column, empty_items, empty_range, reversed_range] {
             assert_eq!(
                 invalid.validate().unwrap_err().status_code(),
                 StatusCode::InvalidArguments
@@ -383,20 +390,20 @@ mod tests {
         }
         for fraction in [0.0, 0.5, 1.0] {
             let mut request = valid.clone();
-            request.queries = vec![SketchQuery::Quantile {
+            request.items[0].op = SketchQuery::Quantile {
                 fraction,
                 population: RankPopulation::NonNull,
                 with_rank_bounds: false,
-            }];
+            };
             assert!(request.validate().is_ok());
         }
         for fraction in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY, -0.1, 1.1] {
             let mut request = valid.clone();
-            request.queries = vec![SketchQuery::Quantile {
+            request.items[0].op = SketchQuery::Quantile {
                 fraction,
                 population: RankPopulation::NonNull,
                 with_rank_bounds: false,
-            }];
+            };
             assert_eq!(
                 request.validate().unwrap_err().status_code(),
                 StatusCode::InvalidArguments
@@ -492,20 +499,49 @@ mod tests {
                 start: Timestamp::new_microsecond(1001),
                 end: Timestamp::new_microsecond(2003),
             },
-            columns: vec!["__table_id".to_string(), "value".to_string()],
-            queries: vec![
-                SketchQuery::DistinctCount,
-                SketchQuery::Quantile {
-                    fraction: 0.95,
-                    population: RankPopulation::AllRowsNullsFirst,
-                    with_rank_bounds: true,
+            items: vec![
+                ColumnSketchQuery {
+                    column_name: "__table_id".to_string(),
+                    op: SketchQuery::DistinctCount,
                 },
-                SketchQuery::Frequency {
-                    value: Value::UInt32(42),
+                ColumnSketchQuery {
+                    column_name: "value".to_string(),
+                    op: SketchQuery::Quantile {
+                        fraction: 0.95,
+                        population: RankPopulation::AllRowsNullsFirst,
+                        with_rank_bounds: true,
+                    },
                 },
-                SketchQuery::Rank {
-                    value: Value::UInt32(42),
-                    population: RankPopulation::NonNull,
+                ColumnSketchQuery {
+                    column_name: "__table_id".to_string(),
+                    op: SketchQuery::Frequency {
+                        value: Value::UInt32(42),
+                    },
+                },
+                ColumnSketchQuery {
+                    column_name: "__table_id".to_string(),
+                    op: SketchQuery::DistinctCount,
+                },
+                ColumnSketchQuery {
+                    column_name: "host".to_string(),
+                    op: SketchQuery::Rank {
+                        value: "m".into(),
+                        population: RankPopulation::NonNull,
+                    },
+                },
+                ColumnSketchQuery {
+                    column_name: "cpu".to_string(),
+                    op: SketchQuery::Rank {
+                        value: Value::UInt32(70),
+                        population: RankPopulation::NonNull,
+                    },
+                },
+                ColumnSketchQuery {
+                    column_name: "host".to_string(),
+                    op: SketchQuery::Rank {
+                        value: "z".into(),
+                        population: RankPopulation::NonNull,
+                    },
                 },
             ],
         };
@@ -519,13 +555,16 @@ mod tests {
                 time_unit: v1::TimeUnit::Microsecond as i32,
             })
         );
+        let mut missing_op = wire.clone();
+        missing_op.items[1].op = None;
+        assert!(SketchRequest::try_from(missing_op).is_err());
         assert_eq!(SketchRequest::try_from(wire).unwrap(), request);
 
         let mut invalid = request;
-        invalid.queries = vec![SketchQuery::Rank {
+        invalid.items[0].op = SketchQuery::Rank {
             value: Value::Null,
             population: RankPopulation::NonNull,
-        }];
+        };
         assert!(invalid.into_proto(region_id).is_err());
     }
 }

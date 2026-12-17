@@ -159,13 +159,40 @@ const ALLOWED_FLOW_OPTIONS: [&str; 2] = [
     FLOW_EXPERIMENTAL_ENABLE_INCREMENTAL_READ_KEY,
 ];
 
+/// Schema of the single row a DDL statement submitted with `wait = false`
+/// returns in place of waiting for its procedure.
+fn procedure_id_schema() -> Schema {
+    Schema::new(vec![ColumnSchema::new(
+        "Procedure ID",
+        ConcreteDataType::string_datatype(),
+        false,
+    )])
+}
+
+/// Output schema of a DDL statement that returns its procedure ID instead of
+/// waiting: `TRUNCATE` or a repartitioning `ALTER TABLE` with `wait = false`.
+/// `None` for any other statement, or when the options don't parse; execution
+/// will then surface the error.
+pub fn ddl_procedure_id_schema(stmt: &Statement) -> Option<Schema> {
+    let options = match stmt {
+        Statement::TruncateTable(truncate) => truncate.options(),
+        Statement::AlterTable(alter)
+            if matches!(
+                alter.alter_operation(),
+                AlterTableOperation::Repartition { .. } | AlterTableOperation::Partition { .. }
+            ) =>
+        {
+            alter.options()
+        }
+        _ => return None,
+    };
+    let wait = parse_ddl_options(options).ok()?.wait;
+    (!wait).then(procedure_id_schema)
+}
+
 fn build_procedure_id_output(procedure_id: &str) -> Result<Output> {
     let vector: VectorRef = Arc::new(StringVector::from(vec![procedure_id]));
-    let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
-        "Procedure ID",
-        vector.data_type(),
-        false,
-    )]));
+    let schema = Arc::new(procedure_id_schema());
     let batch =
         RecordBatch::new(schema.clone(), vec![vector]).context(error::BuildRecordBatchSnafu)?;
     let batches =
@@ -3602,6 +3629,35 @@ mod test {
                 parse_ddl_options(&options),
                 Err(error::Error::InvalidSql { .. })
             ));
+        }
+    }
+
+    #[test]
+    fn test_ddl_procedure_id_schema() {
+        let repartition = "ALTER TABLE t REPARTITION (device_id < 100) \
+                           INTO (device_id < 50, device_id >= 50 AND device_id < 100)";
+        let cases = [
+            ("TRUNCATE TABLE t WITH (wait = false)".to_string(), true),
+            ("TRUNCATE TABLE t WITH (wait = true)".to_string(), false),
+            ("TRUNCATE TABLE t".to_string(), false),
+            (format!("{repartition} WITH (wait = false)"), true),
+            (repartition.to_string(), false),
+            ("ALTER TABLE t ADD COLUMN c INT".to_string(), false),
+            ("TRUNCATE TABLE t WITH (wait = 'maybe')".to_string(), false),
+        ];
+        for (sql, returns_procedure_id) in cases {
+            let stmt = ParserContext::create_with_dialect(
+                &sql,
+                &GreptimeDbDialect {},
+                ParseOptions::default(),
+            )
+            .unwrap()
+            .remove(0);
+            let schema = ddl_procedure_id_schema(&stmt);
+            assert_eq!(schema.is_some(), returns_procedure_id, "{sql}");
+            if let Some(schema) = schema {
+                assert_eq!(schema, procedure_id_schema(), "{sql}");
+            }
         }
     }
 

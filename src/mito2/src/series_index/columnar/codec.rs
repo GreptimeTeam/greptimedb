@@ -212,28 +212,33 @@ pub(crate) fn put_varint(out: &mut Vec<u8>, mut value: u64) {
 
 pub(crate) struct Cursor<'a> {
     bytes: &'a [u8],
+    offset: usize,
 }
 impl<'a> Cursor<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes }
+        Self { bytes, offset: 0 }
     }
     pub(crate) fn remaining(&self) -> usize {
-        self.bytes.len()
+        self.bytes.len() - self.offset
     }
     pub(crate) fn take(&mut self, count: usize) -> Result<&'a [u8]> {
-        let (result, rest) = self
+        let end = self
+            .offset
+            .checked_add(count)
+            .ok_or_else(|| invalid("series length overflow"))?;
+        let result = self
             .bytes
-            .split_at_checked(count)
+            .get(self.offset..end)
             .ok_or_else(|| invalid("truncated series payload"))?;
-        self.bytes = rest;
+        self.offset = end;
         Ok(result)
     }
     #[inline(always)]
     pub(crate) fn u8(&mut self) -> Result<u8> {
-        let Some((&byte, rest)) = self.bytes.split_first() else {
+        let Some(&byte) = self.bytes.get(self.offset) else {
             return Err(invalid("truncated series payload"));
         };
-        self.bytes = rest;
+        self.offset += 1;
         Ok(byte)
     }
     pub(crate) fn u16(&mut self) -> Result<u16> {
@@ -260,23 +265,16 @@ impl<'a> Cursor<'a> {
             .map_err(|_| invalid("invalid series UTF-8"))
     }
     pub(crate) fn varint(&mut self) -> Result<u64> {
-        let first = self.u8()?;
-        if first < 128 {
-            return Ok(u64::from(first));
-        }
-        let mut value = u64::from(first & 127);
-        for (index, &byte) in self.bytes.iter().take(9).enumerate() {
-            // At the tenth byte, only the top bit of a u64 can still be set.
-            if index == 8 && byte > 1 {
-                return Err(invalid("series varint overflow"));
-            }
-            value |= u64::from(byte & 127) << (7 * (index + 1));
-            if byte < 128 {
-                self.bytes = &self.bytes[index + 1..];
+        let mut value = 0;
+        for shift in (0..70).step_by(7) {
+            let byte = self.u8()?;
+            require(shift != 63 || byte <= 1, "series varint overflow")?;
+            value |= u64::from(byte & 127) << shift;
+            if byte & 128 == 0 {
                 return Ok(value);
             }
         }
-        Err(invalid("truncated series payload"))
+        Err(invalid("series varint overflow"))
     }
     pub(crate) fn end(self) -> Result<()> {
         require(self.remaining() == 0, "trailing series payload bytes")
@@ -315,39 +313,92 @@ pub(crate) struct Dictionary {
     pub(crate) codes: Vec<u32>,
 }
 
-pub(crate) fn encode_dictionary(values: &[Option<&str>]) -> Result<Vec<u8>> {
-    let mut lookup: HashMap<&str, u32> = HashMap::new();
-    let mut dictionary = Vec::new();
-    put_u64(&mut dictionary, 0); // patched with the entry count below
-    dictionary.push(0); // slot zero is always null
-    let mut codes = Vec::new();
-    for value in values {
-        let code = match value {
-            None => 0,
-            Some(value) => {
-                if let Some(code) = lookup.get(value) {
-                    *code
-                } else {
-                    let code = u32::try_from(lookup.len() + 1)
-                        .map_err(|_| invalid("too many dictionary entries"))?;
-                    lookup.insert(value, code);
-                    dictionary.push(1);
-                    put_string(&mut dictionary, value);
-                    code
-                }
-            }
+/// A tag dictionary for one series block. Codes are emitted in row order.
+/// Missing values consume a single zero byte and need no per-row lookup.
+#[derive(Default)]
+pub(super) struct DictionaryBuilder {
+    lookup: HashMap<Box<str>, u32>,
+    entries: Vec<u8>,
+    codes: Vec<u8>,
+    rows: usize,
+    present: usize,
+}
+
+impl DictionaryBuilder {
+    /// The writer visits each tag at most once per row. The block row limit
+    /// bounds both the number of dictionary entries and the code width.
+    pub(super) fn append(&mut self, row: usize, value: &str) {
+        debug_assert!(row >= self.rows);
+        self.codes.resize(self.codes.len() + row - self.rows, 0);
+        let code = if let Some(&code) = self.lookup.get(value) {
+            code
+        } else {
+            let code = self.lookup.len() as u32 + 1;
+            self.lookup.insert(value.into(), code);
+            self.entries.push(1);
+            put_string(&mut self.entries, value);
+            code
         };
-        put_varint(&mut codes, u64::from(code));
+        put_varint(&mut self.codes, u64::from(code));
+        self.rows = row + 1;
+        self.present += 1;
+    }
+
+    pub(super) fn null_count(&self, rows: usize) -> usize {
+        rows - self.present
+    }
+
+    pub(super) fn bounds(&self) -> Option<(&str, &str)> {
+        let mut values = self.lookup.keys().map(Box::as_ref);
+        let first = values.next()?;
+        Some(values.fold((first, first), |(min, max), value| {
+            (min.min(value), max.max(value))
+        }))
+    }
+
+    pub(super) fn encode(&self, rows: usize, out: &mut Vec<u8>) -> Result<()> {
+        // Entry count and the mandatory null entry precede the non-null entries.
+        let len = size_of::<u64>() + 1 + self.entries.len();
+        let trailing = rows - self.rows;
         require(
-            dictionary.len() + codes.len() <= COLUMN_LIMIT,
+            len + self.codes.len() + trailing <= COLUMN_LIMIT,
             "series dictionary exceeds chunk limit",
         )?;
+        out.clear();
+        put_varint(out, len as u64);
+        put_u64(out, self.lookup.len() as u64 + 1);
+        out.push(0);
+        out.extend_from_slice(&self.entries);
+        out.extend_from_slice(&self.codes);
+        out.resize(out.len() + trailing, 0);
+        Ok(())
     }
-    dictionary[..8].copy_from_slice(&((lookup.len() + 1) as u64).to_le_bytes());
+
+    pub(super) fn clear(&mut self) {
+        self.lookup.clear();
+        self.entries.clear();
+        self.codes.clear();
+        self.rows = 0;
+        self.present = 0;
+    }
+
+    pub(super) fn capacity_bytes(&self) -> usize {
+        self.entries.capacity()
+            + self.codes.capacity()
+            + self.lookup.capacity() * size_of::<(Box<str>, u32)>()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn encode_dictionary(values: &[Option<&str>]) -> Result<Vec<u8>> {
+    let mut builder = DictionaryBuilder::default();
+    for (row, value) in values.iter().enumerate() {
+        if let Some(value) = value {
+            builder.append(row, value);
+        }
+    }
     let mut out = Vec::new();
-    put_varint(&mut out, dictionary.len() as u64);
-    out.extend(dictionary);
-    out.extend(codes);
+    builder.encode(values.len(), &mut out)?;
     Ok(out)
 }
 

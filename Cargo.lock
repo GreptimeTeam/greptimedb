@@ -6200,7 +6200,7 @@ dependencies = [
 [[package]]
 name = "greptime-proto"
 version = "0.1.0"
-source = "git+https://github.com/GreptimeTeam/greptime-proto.git?rev=5272d03d7a429773576a3f8508f885bf9926e773#5272d03d7a429773576a3f8508f885bf9926e773"
+source = "git+https://github.com/GreptimeTeam/greptime-proto.git?rev=7d53b92f646416695132dcbad384746da8013da5#7d53b92f646416695132dcbad384746da8013da5"
 dependencies = [
  "prost 0.14.1",
  "prost-types 0.14.1",
@@ -8629,6 +8629,7 @@ dependencies = [
  "async-trait",
  "auth",
  "axum 0.8.4",
+ "backon",
  "chrono",
  "clap",
  "client",
@@ -8746,7 +8747,6 @@ dependencies = [
  "mito-codec",
  "mito2",
  "moka",
- "mur3",
  "object-store",
  "partition",
  "prometheus",
@@ -8837,6 +8837,7 @@ dependencies = [
  "serde",
  "snafu 0.8.6",
  "store-api",
+ "twox-hash",
 ]
 
 [[package]]
@@ -8995,12 +8996,6 @@ name = "multimap"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
-
-[[package]]
-name = "mur3"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97af489e1e21b68de4c390ecca6703318bc1aa16e9733bcb62c089b73c6fbb1b"
 
 [[package]]
 name = "murmurhash32"
@@ -10292,6 +10287,7 @@ dependencies = [
  "moka",
  "mysql_async",
  "object-store",
+ "parking_lot 0.12.4",
  "partition",
  "path-slash",
  "percent-encoding",
@@ -15777,9 +15773,9 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.52.3"
+version = "1.53.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fc7f01b389ac15039e4dc9531aa973a135d7a4135281b12d7c1bc79fd57fffe"
+checksum = "ce3335fa71841cda333a58d7615b03901380ecf09d59b3296d21f8bbac0dde4e"
 dependencies = [
  "bytes",
  "libc",
