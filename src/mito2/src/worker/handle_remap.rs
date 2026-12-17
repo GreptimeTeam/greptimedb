@@ -19,13 +19,11 @@ use std::time::{Duration, Instant};
 
 use common_error::ext::BoxedError;
 use common_telemetry::{debug, info, warn};
-use futures::StreamExt;
-use futures::future::try_join_all;
-use futures::stream::FuturesUnordered;
+use futures::future::{join_all, try_join_all};
 use partition::expr::PartitionExpr;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::storage::RegionId;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
 
 use crate::error::{self, FetchManifestsSnafu, InvalidRequestSnafu, MissingManifestSnafu, Result};
 use crate::manifest::action::RegionManifest;
@@ -36,12 +34,6 @@ use crate::remap_manifest::RemapManifest;
 use crate::request::RemapManifestsRequest;
 use crate::sst::location::region_dir_from_table_dir;
 use crate::worker::RegionWorkerLoop;
-
-const MAX_PARALLEL_TARGETS: usize = 4;
-
-// Each streaming target holds at most two chunks outside the writer (one being
-// encoded and one queued). Single-write stores need a whole object and run exclusively.
-static UPLOAD_SLOTS: Semaphore = Semaphore::const_new(MAX_PARALLEL_TARGETS);
 
 impl<S> RegionWorkerLoop<S> {
     pub(crate) fn handle_remap_manifests_request(&mut self, request: RemapManifestsRequest) {
@@ -234,49 +226,11 @@ async fn local_remap_manifest(
     (region.staging_session() == Some(session)).then_some(snapshot)
 }
 
-/// Stops admitting targets on the first error. Drains only admitted work so that a
-/// retry never overlaps an unfinished staging write.
-async fn run_remap_targets<T, V, F>(
-    mut targets: impl ExactSizeIterator<Item = T>,
-    slots: &Semaphore,
-    permits: u32,
-    run: impl Fn(T) -> F,
-) -> Result<HashMap<RegionId, V>>
-where
-    F: Future<Output = Result<(RegionId, V)>>,
-{
-    let mut active = FuturesUnordered::new();
-    let result = async {
-        let mut results = HashMap::with_capacity(targets.len());
-        while targets.len() > 0 || !active.is_empty() {
-            tokio::select! {
-                biased;
-                Some(result) = active.next() => {
-                    let (id, value) = result?;
-                    results.insert(id, value);
-                }
-                permit = slots.acquire_many(permits), if targets.len() > 0 => {
-                    let permit = permit.map_err(|_| {
-                        error::UnexpectedSnafu {
-                            reason: "Manifest remap semaphore closed",
-                        }
-                        .build()
-                    })?;
-                    if let Some(target) = targets.next() {
-                        let task = run(target);
-                        active.push(async move {
-                            let _permit = permit;
-                            task.await
-                        });
-                    }
-                }
-            }
-        }
-        Ok(results)
-    }
-    .await;
-    while active.next().await.is_some() {}
-    result
+/// Wait for every upload even on error so a retry cannot overlap an unfinished write.
+async fn run_remap_targets<V>(
+    uploads: impl IntoIterator<Item = impl Future<Output = Result<(RegionId, V)>>>,
+) -> Result<HashMap<RegionId, V>> {
+    join_all(uploads).await.into_iter().collect()
 }
 
 async fn stage_manifests(
@@ -284,18 +238,10 @@ async fn stage_manifests(
     manifests: HashMap<RegionId, RegionManifest>,
 ) -> Result<HashMap<RegionId, String>> {
     let can_stream = storage.object_store().info().capability().write_can_multi();
-    let slots = if can_stream {
-        1
-    } else {
-        MAX_PARALLEL_TARGETS as u32
-    };
-    run_remap_targets(
-        manifests.into_iter(),
-        &UPLOAD_SLOTS,
-        slots,
-        |(region_id, manifest)| stage_manifest(storage, region_id, manifest, can_stream),
-    )
-    .await
+    let uploads = manifests
+        .into_iter()
+        .map(|(region_id, manifest)| stage_manifest(storage, region_id, manifest, can_stream));
+    run_remap_targets(uploads).await
 }
 
 async fn stage_manifest(
@@ -334,8 +280,7 @@ async fn stream_manifest(
     let writer = storage.writer(key).await?;
     let upload = start.elapsed();
     let (sender, chunks) = mpsc::channel(1);
-    // Backpressure can park the encoder. Bound these blocking tasks with UPLOAD_SLOTS
-    // rather than occupying the compaction pool while waiting for object storage.
+    // Backpressure can park the encoder, so keep it off the compaction pool.
     let encoder = common_runtime::spawn_blocking_global(move || {
         let mut output = ManifestChunkWriter::<CHUNK_SIZE> {
             sender,
@@ -433,32 +378,30 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_remap_failure_drains_started_targets_without_admitting_waiters() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+    async fn test_remap_failure_drains_concurrent_uploads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let slots = Semaphore::new(2);
-        let release = &tokio::sync::Notify::new();
-        let finished = &AtomicBool::new(false);
-        let mut remap = std::pin::pin!(run_remap_targets(0..3, &slots, 1, |i| async move {
-            match i {
-                0 => {
-                    release.notified().await;
-                    finished.store(true, Ordering::Relaxed);
-                    Ok((RegionId::new(1, 1), ()))
-                }
-                1 => error::NoOldManifestsSnafu.fail(),
-                _ => panic!("admitted a target after failure"),
+        let release = &Notify::new();
+        let started = &AtomicUsize::new(0);
+        let finished = &AtomicUsize::new(0);
+        let uploads = (0..8).map(|i| async move {
+            started.fetch_add(1, Ordering::Relaxed);
+            release.notified().await;
+            if i == 0 {
+                return error::NoOldManifestsSnafu.fail();
             }
-        }));
+            finished.fetch_add(1, Ordering::Relaxed);
+            Ok((RegionId::new(1, i), ()))
+        });
+        let mut remap = std::pin::pin!(run_remap_targets(uploads));
         assert!(futures::poll!(&mut remap).is_pending());
-        assert_eq!(slots.available_permits(), 1);
-        release.notify_one();
+        assert_eq!(started.load(Ordering::Relaxed), 8);
+        release.notify_waiters();
         assert!(matches!(
             remap.await,
             Err(error::Error::NoOldManifests { .. })
         ));
-        assert!(finished.load(Ordering::Relaxed));
-        assert_eq!(slots.available_permits(), 2);
+        assert_eq!(finished.load(Ordering::Relaxed), 7);
     }
 
     struct FailWhenFullWriter(Arc<Notify>);
