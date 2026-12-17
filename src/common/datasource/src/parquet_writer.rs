@@ -28,9 +28,10 @@ use parquet::schema::types::ColumnPath;
 use snafu::{IntoError, ResultExt, ensure};
 use tokio_util::sync::CancellationToken;
 
-use crate::DEFAULT_WRITE_BUFFER_SIZE;
 use crate::error::{self, Result};
-use crate::packed_writer::{PackedTableWriter, upload_retained_bytes};
+use crate::packed_writer::{
+    PackedTableWriter, max_retained_bytes, split_chunks, upload_chunk_bytes, upload_retained_bytes,
+};
 
 /// Destination creation policy; conditional failures never authorize path deletion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,7 +230,7 @@ impl ParquetOutput {
         let writer = store
             .writer_with(path)
             .concurrent(concurrency)
-            .chunk(DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize)
+            .chunk(upload_chunk_bytes(&store))
             .if_not_exists(creation == ParquetCreationPolicy::IfNotExists)
             .await
             .context(error::WriteObjectSnafu { path })?;
@@ -265,8 +266,16 @@ impl ParquetOutput {
                 store,
                 self.creation == ParquetCreationPolicy::IfNotExists,
                 self.written,
-                DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize,
+                upload_chunk_bytes(store),
             ),
+        }
+    }
+
+    /// Returns the most bytes that [`Self::buffered_bytes`] reports from now on.
+    pub(crate) fn max_retained_bytes(&self) -> usize {
+        match &self.sink {
+            ParquetSink::Packed(packed) => packed.max_retained_bytes(),
+            ParquetSink::Object { store, .. } => max_retained_bytes(store),
         }
     }
 
@@ -274,12 +283,10 @@ impl ParquetOutput {
         let len = bytes.len() as u64;
         match &mut self.sink {
             ParquetSink::Packed(packed) => packed.write(bytes).await?,
-            ParquetSink::Object { writer, .. } => {
-                let chunk = DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize;
-                // Slices retain the complete encoded allocation until its last submission.
-                for offset in (0..bytes.len()).step_by(chunk) {
+            ParquetSink::Object { writer, store } => {
+                for chunk in split_chunks(bytes, self.written, upload_chunk_bytes(store)) {
                     writer
-                        .write(bytes.slice(offset..(offset + chunk).min(bytes.len())))
+                        .write(chunk)
                         .await
                         .context(error::WriteObjectSnafu { path: &self.path })?;
                 }
@@ -429,6 +436,7 @@ mod tests {
 
     use super::*;
     use crate::file_format::parquet::stream_to_parquet;
+    use crate::packed_writer::FS_WRITE_BYTES;
 
     fn batch() -> RecordBatch {
         RecordBatch::try_from_iter([
@@ -617,7 +625,7 @@ mod tests {
         writer.write(batch.clone(), None).await.unwrap();
         writer.finish(None).await.unwrap();
         let sizes = observations.lock().unwrap().write_sizes.clone();
-        let limit = DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize;
+        let limit = FS_WRITE_BYTES;
         assert!(sizes.iter().sum::<usize>() > limit);
         assert!(sizes.iter().all(|size| *size <= limit), "{sizes:?}");
         let actual = read(&store, "large.parquet")

@@ -27,6 +27,8 @@ use crate::error::{self, Result};
 use crate::packed_snapshot::{ObjectKind, PACK_INDEX_FILE, PackIndex, PackObject, PackTable};
 
 pub const WRITE_BYTES: usize = 8 * 1024 * 1024;
+/// Upload chunk of local files, where a small chunk does not cost a request.
+pub const FS_WRITE_BYTES: usize = 256 * 1024;
 /// Upper bound of [`max_retained_bytes`] for every store.
 pub const MAX_RETAINED_BYTES: usize = 3 * WRITE_BYTES;
 
@@ -47,7 +49,7 @@ impl UploadLimits {
         let part = caps
             .write_multi_max_size()
             .unwrap_or(u64::MAX)
-            .min(WRITE_BYTES as u64);
+            .min(upload_chunk_bytes(store) as u64);
         ensure!(
             part > 0 && caps.write_multi_min_size().unwrap_or(0) <= part,
             error::ParquetWriterResourceSnafu {
@@ -66,7 +68,7 @@ impl UploadLimits {
             .unwrap_or(u64::MAX)
             .min(parts.saturating_mul(part));
         Ok(Self {
-            part: part as usize, // Bounded by WRITE_BYTES above.
+            part: part as usize, // Bounded by upload_chunk_bytes above.
             object,
         })
     }
@@ -121,13 +123,14 @@ impl Upload {
                 reason: "packed export object or multipart part-count limit exceeded"
             }
         );
-        for offset in (0..bytes.len()).step_by(self.limits.part) {
+        let length = self.length + bytes.len() as u64;
+        for chunk in split_chunks(bytes, self.length, self.limits.part) {
             self.writer
-                .write(bytes.slice(offset..(offset + self.limits.part).min(bytes.len())))
+                .write(chunk)
                 .await
                 .context(error::WriteObjectSnafu { path: &self.path })?;
         }
-        self.length += bytes.len() as u64;
+        self.length = length;
         Ok(())
     }
 
@@ -317,9 +320,10 @@ impl PackedWriter {
             .collect())
     }
 
-    /// Returns the most encoded bytes that one open table of this pack retains.
+    /// Returns the most encoded bytes that one open table of this pack retains, in its
+    /// buffer or in the upload of a standalone object.
     pub fn max_retained_bytes(&self) -> usize {
-        max_retained_bytes(&self.store)
+        WRITE_BYTES.max(max_retained_bytes(&self.store))
     }
 
     /// Call only after all tables are finished or aborted.
@@ -378,6 +382,15 @@ impl PackedTableWriter {
                 upload.limits.part,
             ),
             None => self.buffer.capacity(),
+        }
+    }
+
+    /// Returns the most encoded bytes this stream retains from now on. Once it has an
+    /// object of its own, this is only what the upload holds back.
+    pub(crate) fn max_retained_bytes(&self) -> usize {
+        match &self.standalone {
+            Some(upload) => max_retained_bytes(&upload.store),
+            None => self.shared.max_retained_bytes(),
         }
     }
 
@@ -451,12 +464,53 @@ impl PackedTableWriter {
     }
 }
 
+/// Returns the size of the chunks in which a file is uploaded to `store`, unless the
+/// store limits its parts to less.
+pub(crate) fn upload_chunk_bytes(store: &ObjectStore) -> usize {
+    let info = store.info();
+    let min_part = info.capability().write_multi_min_size().unwrap_or(0);
+    if info.scheme() == "fs" && min_part <= FS_WRITE_BYTES as u64 {
+        FS_WRITE_BYTES
+    } else {
+        WRITE_BYTES
+    }
+}
+
+/// Splits the `bytes` after the first `written` bytes of an upload at its chunk
+/// boundaries.
+///
+/// Each chunk keeps all of `bytes` in memory. Callers that bound their memory pass at
+/// most [`WRITE_BYTES`] at once, so this only matters if the chunks are smaller. The last
+/// two, which the upload may hold back, are then copied.
+pub(crate) fn split_chunks(
+    bytes: Bytes,
+    written: u64,
+    chunk_bytes: usize,
+) -> impl Iterator<Item = Bytes> {
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        if start == bytes.len() {
+            return None;
+        }
+        let filled = ((written + start as u64) % chunk_bytes as u64) as usize;
+        let end = bytes.len().min(start + chunk_bytes - filled);
+        let chunk = bytes.slice(start..end);
+        start = end;
+        let is_held_back = end + 2 * chunk_bytes > bytes.len();
+        if chunk_bytes < WRITE_BYTES && chunk.len() < bytes.len() && is_held_back {
+            Some(Bytes::copy_from_slice(&chunk))
+        } else {
+            Some(chunk)
+        }
+    })
+}
+
 /// Returns the most encoded bytes that one open file retains on `store`, if it is
 /// created conditionally where the store supports that.
 pub fn max_retained_bytes(store: &ObjectStore) -> usize {
     let conditional = store.info().capability().write_with_if_not_exists();
     let long_upload = 2 * MAX_RETAINED_BYTES as u64;
-    upload_retained_bytes(store, conditional, long_upload, WRITE_BYTES)
+    upload_retained_bytes(store, conditional, long_upload, upload_chunk_bytes(store))
 }
 
 /// Returns the bytes OpenDAL retains for an open upload of `length` bytes that
@@ -725,30 +779,38 @@ mod tests {
         .unwrap();
         let fs = ObjectStore::new(services::Fs::default().root(directory.path().to_str().unwrap()))
             .unwrap();
+        let secure_directory = common_test_util::temp_dir::create_temp_dir("secure-retention");
+        let secure_fs = object_store::secure_fs::SecureFsRoot::open(secure_directory.path())
+            .unwrap()
+            .build_operator();
 
         // Retained parts after 1, 2, 3, 4 and 5 written parts.
-        for (name, store, creation, retained_parts) in [
+        for (name, store, part, creation, retained_parts) in [
             (
                 "conditional gcs",
                 &gcs,
+                WRITE_BYTES,
                 ParquetCreationPolicy::IfNotExists,
                 [1, 2, 3, 3, 3],
             ),
             (
                 "gcs",
                 &gcs,
+                WRITE_BYTES,
                 ParquetCreationPolicy::Overwrite,
                 [1, 2, 2, 2, 2],
             ),
             (
                 "conditional s3",
                 &s3,
+                WRITE_BYTES,
                 ParquetCreationPolicy::IfNotExists,
                 [1, 2, 2, 2, 2],
             ),
             (
                 "conditional fs",
                 &fs,
+                FS_WRITE_BYTES,
                 ParquetCreationPolicy::IfNotExists,
                 [1, 2, 2, 2, 2],
             ),
@@ -759,10 +821,10 @@ mod tests {
                 .unwrap();
             for parts in retained_parts {
                 output
-                    .write(LiveBytes::allocate(WRITE_BYTES, &live))
+                    .write(LiveBytes::allocate(part, &live))
                     .await
                     .unwrap();
-                let expected = parts * WRITE_BYTES;
+                let expected = parts * part;
                 assert_eq!(output.buffered_bytes(), expected, "{name}");
                 assert!(expected <= max_retained_bytes(store), "{name}");
                 // The HTTP client may release a sent body after its response arrives.
@@ -775,8 +837,76 @@ mod tests {
                 .unwrap_or_else(|_| panic!("{name} retains {live:?}, not {expected}"));
             }
         }
-        assert_eq!(max_retained_bytes(&gcs), MAX_RETAINED_BYTES);
-        assert_eq!(max_retained_bytes(&s3), 2 * WRITE_BYTES);
+
+        // Local files do not keep a larger allocation than the chunks they hold back.
+        for (name, store) in [("fs", &fs), ("secure fs", &secure_fs)] {
+            let live = Arc::new(AtomicU64::new(0));
+            let creation = ParquetCreationPolicy::IfNotExists;
+            let mut output = ParquetOutput::open(store.clone(), "large", 1, creation)
+                .await
+                .unwrap();
+            for bytes in [100, WRITE_BYTES, WRITE_BYTES - 100, 1] {
+                output
+                    .write(LiveBytes::allocate(bytes, &live))
+                    .await
+                    .unwrap();
+                assert!(output.buffered_bytes() <= 2 * FS_WRITE_BYTES, "{name}");
+                let live = live.load(Ordering::SeqCst);
+                assert!(live <= 100, "{name} retains {live} of {bytes}");
+            }
+            output.close(0, None).await.unwrap();
+            let written = store.stat("large").await.unwrap().content_length();
+            assert_eq!(written, 2 * WRITE_BYTES as u64 + 1);
+        }
+
+        for (store, object, packed) in [
+            (&gcs, MAX_RETAINED_BYTES, MAX_RETAINED_BYTES),
+            (&s3, 2 * WRITE_BYTES, 2 * WRITE_BYTES),
+            (&fs, 2 * FS_WRITE_BYTES, WRITE_BYTES),
+            (&secure_fs, 2 * FS_WRITE_BYTES, WRITE_BYTES),
+        ] {
+            assert_eq!(max_retained_bytes(store), object);
+            let pack = PackedWriter::new(store.clone()).unwrap();
+            assert_eq!(pack.max_retained_bytes(), packed);
+        }
+    }
+
+    #[test]
+    fn chunks_end_at_the_boundaries_of_the_upload() {
+        let bytes = Bytes::from_iter(0..100u8);
+        for (written, expected) in [
+            (0, vec![32, 32, 32, 4]),
+            (40, vec![24, 32, 32, 12]),
+            (28, vec![4, 32, 32, 32]),
+        ] {
+            let chunks = split_chunks(bytes.clone(), written, 32).collect::<Vec<_>>();
+            let lengths = chunks.iter().map(Bytes::len).collect::<Vec<_>>();
+            assert_eq!(lengths, expected);
+            assert_eq!(chunks.concat(), bytes);
+        }
+        assert_eq!(split_chunks(Bytes::new(), 7, 32).count(), 0);
+    }
+
+    #[tokio::test]
+    async fn local_tables_retain_less_once_they_outgrow_the_pack() {
+        let directory = common_test_util::temp_dir::create_temp_dir("packed-local");
+        let store = object_store::secure_fs::SecureFsRoot::open(directory.path())
+            .unwrap()
+            .build_operator();
+        let shared = PackedWriter::new(store.clone()).unwrap();
+        let mut table = PackedTableWriter::new(shared, "t".into(), 0, false);
+        // A table moves to an object of its own at the same size as on every store.
+        table.write(vec![1; WRITE_BYTES].into()).await.unwrap();
+        assert_eq!(table.buffered_bytes(), WRITE_BYTES);
+        assert_eq!(table.max_retained_bytes(), WRITE_BYTES);
+        assert!(!store.exists("table-0.parquet").await.unwrap());
+
+        table.write(Bytes::from_static(b"x")).await.unwrap();
+        assert_eq!(table.buffered_bytes(), FS_WRITE_BYTES + 1);
+        assert_eq!(table.max_retained_bytes(), 2 * FS_WRITE_BYTES);
+        table.finish(1, None).await.unwrap();
+        let written = store.stat("table-0.parquet").await.unwrap();
+        assert_eq!(written.content_length(), WRITE_BYTES as u64 + 1);
     }
 
     #[tokio::test]

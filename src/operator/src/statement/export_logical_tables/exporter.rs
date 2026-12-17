@@ -167,7 +167,8 @@ pub(crate) struct TableExporter {
     writes: FuturesUnordered<JoinHandle<Result<(TableId, usize)>>>,
     /// Tasks that end with a published file.
     closes: FuturesUnordered<JoinHandle<Result<OutputBufferCharge>>>,
-    /// Keeps one file available to this export whatever other exports hold.
+    /// Keeps one file available to this export whatever other exports hold. It is empty
+    /// only while an open file has a spare reservation, which it returns when closed.
     spare_output: Option<OutputBufferCharge>,
     /// Bytes that a file of unknown size may retain.
     file_bytes: usize,
@@ -795,7 +796,7 @@ impl TableExporter {
                 let output = closed.context(error::JoinTaskSnafu)??;
                 self.summary.files += 1;
                 if self.spare_output.is_none() && output.bytes() >= self.file_bytes {
-                    self.spare_output = Some(output);
+                    self.spare_output = Some(output.into_spare());
                 }
             }
             encoded = self.encoders.next_completed(), if !self.encoders.is_empty() => {
@@ -1017,7 +1018,9 @@ mod tests {
     use arrow::row::{RowConverter, SortField};
     use bytes::Bytes;
     use common_datasource::packed_snapshot::{PACK_INDEX_FILE, PackIndex};
-    use common_datasource::packed_writer::{MAX_RETAINED_BYTES, PackedWriter, PackedWriterRef};
+    use common_datasource::packed_writer::{
+        FS_WRITE_BYTES, MAX_RETAINED_BYTES, PackedWriter, PackedWriterRef, WRITE_BYTES,
+    };
     use common_recordbatch::adapter::RecordBatchStreamAdapter;
     use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
     use datafusion::execution::{DiskManager, SpillFile, SpillWriter, TempFileFactory};
@@ -1691,8 +1694,9 @@ mod tests {
         assert_eq!(temp_files(directory.path()), 0);
     }
 
-    /// Returns an export that has all rows of `scan` in memory, and its tables.
-    async fn buffered(
+    /// Returns an export of `scan`, whose rows fit in memory, and the tables with rows.
+    /// Full row groups are already written.
+    async fn scanned(
         resources: &TestResources,
         unit: &LogicalTableExport,
         output: &Output,
@@ -1705,9 +1709,102 @@ mod tests {
             .await
             .unwrap();
         exporter.scan(stream(scan.to_vec())).await.unwrap();
+        while exporter.finish_one().await.unwrap() {}
         let tables = exporter.progress.keys().copied().collect::<Vec<_>>();
         assert_eq!(tables.len(), unit.logical_tables.len());
         (exporter, tables)
+    }
+
+    /// Returns four tables and their rows. Only the first one outgrows a pack.
+    fn one_large_table() -> (LogicalTableExport, Vec<RecordBatch>) {
+        let id = Field::new(TABLE_ID, DataType::UInt32, false);
+        let value = Field::new("value", DataType::Int64, true);
+        let tables = (1..=4).map(|id| {
+            let name = format!("t{id}");
+            table(PHYSICAL_TABLE + id, &name, vec![value.clone()], false)
+        });
+        let unit = LogicalTableExport::try_new(
+            table(PHYSICAL_TABLE, "physical", vec![id, value.clone()], true),
+            &tables.collect::<Vec<_>>(),
+        );
+        let mut random = Random(67);
+        // Two of the large batches are a row group of 8 MiB, which does not compress.
+        let rows = [(1, 512 * KIB); 4]
+            .into_iter()
+            .chain([(2, 9), (3, 9), (4, 9)]);
+        let scan = rows.map(|(id, rows)| {
+            let ids = UInt32Array::from(vec![PHYSICAL_TABLE + id; rows]);
+            let values = (0..rows).map(|_| random.below(usize::MAX) as i64);
+            let values = Int64Array::from_iter_values(values);
+            RecordBatch::try_from_iter_with_nullable([
+                (TABLE_ID, Arc::new(ids) as ArrayRef, false),
+                ("value", Arc::new(values), true),
+            ])
+            .unwrap()
+        });
+        (unit.unwrap(), scan.collect())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn local_table_that_outgrows_its_pack_makes_room_for_others() {
+        let (unit, mut scan) = one_large_table();
+        let directory = common_test_util::temp_dir::create_temp_dir("export_outgrown");
+        let secure_fs = object_store::secure_fs::SecureFsRoot::open(directory.path());
+        let output = Output::new(secure_fs.unwrap().build_operator(), true);
+        // Next to the spare reservation and the memory that is left for other exports, the
+        // pool has room for two tables in the pack, but not for three.
+        let limits = ExportMemoryLimits {
+            output_bytes: MAX_RETAINED_BYTES + 3 * WRITE_BYTES + 2 * FS_WRITE_BYTES,
+            ..AMPLE
+        };
+        let resources = TestResources::new(limits, DiskManagerBuilder::default());
+        let token = CancellationToken::new();
+        let (mut exporter, _) = scanned(&resources, &unit, &output, &scan, &token).await;
+        assert_eq!(exporter.file_bytes, WRITE_BYTES);
+        let in_use = || {
+            let files = limits.max_open_files - resources.memory.available_files();
+            (files, resources.memory.in_use().2)
+        };
+        let outgrown = 2 * FS_WRITE_BYTES;
+        assert_eq!(in_use(), (2, WRITE_BYTES + outgrown));
+        for files in [3, 4] {
+            let table_id = PHYSICAL_TABLE + files as u32 - 1;
+            assert!(exporter.try_stream(table_id).await.unwrap());
+            assert!(exporter.spare_output.is_some());
+            assert_eq!(in_use(), (files, (files - 1) * WRITE_BYTES + outgrown));
+        }
+
+        let last = scan[6].clone();
+        scan.push(last.clone());
+        exporter.export(stream(vec![last])).await.unwrap();
+        resources.assert_idle();
+        output.assert_tables(&unit, &scan).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn spare_reservation_keeps_its_size() {
+        let (unit, mut scan) = one_large_table();
+        let directory = common_test_util::temp_dir::create_temp_dir("export_spare");
+        let secure_fs = object_store::secure_fs::SecureFsRoot::open(directory.path());
+        let output = Output::new(secure_fs.unwrap().build_operator(), true);
+        // The pool is never free enough for another file than the spare one.
+        let limits = ExportMemoryLimits {
+            output_bytes: MAX_RETAINED_BYTES,
+            ..AMPLE
+        };
+        let resources = TestResources::new(limits, DiskManagerBuilder::default());
+        let token = CancellationToken::new();
+        let (mut exporter, _) = scanned(&resources, &unit, &output, &scan, &token).await;
+        assert!(exporter.spare_output.is_none());
+        assert_eq!(resources.memory.in_use().2, WRITE_BYTES);
+        assert!(!exporter.try_stream(PHYSICAL_TABLE + 2).await.unwrap());
+
+        // The other tables need the reservation of the first one.
+        let last = scan[6].clone();
+        scan.push(last.clone());
+        exporter.export(stream(vec![last])).await.unwrap();
+        resources.assert_idle();
+        output.assert_tables(&unit, &scan).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1725,7 +1822,7 @@ mod tests {
             resources.compression = compression;
             let output = Output::in_memory(false);
             let (mut exporter, tables) =
-                buffered(&resources, &unit, &output, buffered_scan, &token).await;
+                scanned(&resources, &unit, &output, buffered_scan, &token).await;
             exporter.spill_buffers(tables).await.unwrap();
             spilled_bytes.push(resources.disk.used_disk_space());
             exporter.export(stream(rest.to_vec())).await.unwrap();
@@ -1749,7 +1846,7 @@ mod tests {
             resources.compression = compression;
             let output = Output::in_memory(false);
             let (mut exporter, tables) =
-                buffered(&resources, &unit, &output, buffered_scan, &token).await;
+                scanned(&resources, &unit, &output, buffered_scan, &token).await;
             let spilled = exporter.spill_buffers(tables).await;
             if compression == SpillCompression::Lz4Frame {
                 spilled.unwrap();
@@ -1793,7 +1890,7 @@ mod tests {
             resources.compression = SpillCompression::Lz4Frame;
             let output = Output::in_memory(false);
             let (mut exporter, tables) =
-                buffered(&resources, &unit, &output, buffered_scan, &token).await;
+                scanned(&resources, &unit, &output, buffered_scan, &token).await;
 
             let spilled = tokio::time::timeout(TIMEOUT, exporter.spill_buffers(tables)).await;
             let spilled = spilled.expect("buffers do not spill in parallel");

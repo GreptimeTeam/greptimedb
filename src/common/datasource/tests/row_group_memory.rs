@@ -20,9 +20,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow::array::{ArrayRef, BinaryArray, Int64Array, StringArray};
 use arrow::record_batch::RecordBatch;
-use common_datasource::packed_writer::WRITE_BYTES;
+use common_datasource::packed_writer::{
+    FS_WRITE_BYTES, PackedTableWriter, PackedWriter, WRITE_BYTES,
+};
 use common_datasource::parquet_row_group::{RowGroupEncoder, RowGroupFile};
 use common_datasource::parquet_writer::{ParquetCreationPolicy, ParquetWriterLimits};
+use object_store::ObjectStore;
+use object_store::secure_fs::SecureFsRoot;
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
@@ -46,17 +50,18 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
+fn local_store(directory: &str) -> ObjectStore {
+    SecureFsRoot::open(directory).unwrap().build_operator()
+}
+
 async fn open(
     batch: &RecordBatch,
     directory: &str,
     limits: Option<ParquetWriterLimits>,
 ) -> (RowGroupFile, RowGroupEncoder) {
-    let store = object_store::secure_fs::SecureFsRoot::open(directory)
-        .unwrap()
-        .build_operator();
     RowGroupFile::open_with_creation(
         batch.schema(),
-        store,
+        local_store(directory),
         "file.parquet",
         limits,
         0,
@@ -94,7 +99,7 @@ async fn encoded_row_groups_use_the_memory_they_report() {
 
     // Appending a row group of several parts moves its memory instead of copying it.
     let mut state = 17u64;
-    let values = (0..4 * WRITE_BYTES / size_of::<i64>()).map(|_| {
+    let values = (0..7 * WRITE_BYTES / 2 / size_of::<i64>()).map(|_| {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
@@ -102,15 +107,26 @@ async fn encoded_row_groups_use_the_memory_they_report() {
     });
     let values = Arc::new(Int64Array::from_iter_values(values)) as ArrayRef;
     let batch = RecordBatch::try_from_iter([("value", values)]).unwrap();
-    let (mut file, encoder) = open(&batch, directory, None).await;
-    let group = encoder.encode(0, vec![batch], None).unwrap();
-    assert!(group.encoded_bytes > 3 * WRITE_BYTES);
-    let before = LIVE.load(Ordering::SeqCst);
-    PEAK.store(before, Ordering::SeqCst);
-    file.push_encoded(group, None).await.unwrap();
-    let extra = PEAK.load(Ordering::SeqCst) - before;
-    assert!(extra < 2 * WRITE_BYTES, "{extra}");
-    file.abort().await.unwrap();
+    let (object, object_encoder) = open(&batch, directory, None).await;
+    let pack = PackedWriter::new(local_store(directory)).unwrap();
+    let table = PackedTableWriter::new(pack, "t".into(), 0, false);
+    let (packed, packed_encoder) =
+        RowGroupFile::open_packed(batch.schema(), None, 0, table).unwrap();
+    for (mut file, encoder) in [(object, object_encoder), (packed, packed_encoder)] {
+        let opened = LIVE.load(Ordering::SeqCst);
+        let group = encoder.encode(0, vec![batch.clone()], None).unwrap();
+        assert!(group.encoded_bytes > 3 * WRITE_BYTES);
+        let before = LIVE.load(Ordering::SeqCst);
+        PEAK.store(before, Ordering::SeqCst);
+        file.push_encoded(group, None).await.unwrap();
+        let extra = PEAK.load(Ordering::SeqCst) - before;
+        assert!(extra < 2 * WRITE_BYTES, "{extra}");
+        // The chunks that a local file holds back do not keep the row group in memory.
+        let retained = LIVE.load(Ordering::SeqCst) - opened;
+        assert_eq!(file.max_retained_bytes(), 2 * FS_WRITE_BYTES);
+        assert!(retained < 3 * FS_WRITE_BYTES, "{retained}");
+        file.abort().await.unwrap();
+    }
 
     // What a file keeps for its footer does not depend on the values. Parquet cannot
     // shorten the largest value of a column if its prefix repeats 0x7f or 0xff.

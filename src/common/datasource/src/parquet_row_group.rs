@@ -213,6 +213,12 @@ impl RowGroupFile {
         self.next_ordinal
     }
 
+    /// Returns the most encoded bytes the file retains from now on, without pending row
+    /// groups. This shrinks once a packed file outgrows its pack, and never grows.
+    pub fn max_retained_bytes(&self) -> usize {
+        self.output.max_retained_bytes()
+    }
+
     /// Appends `group` and any pending successors, or holds it until its
     /// predecessors arrive. Returns the encoded bytes the file now retains in
     /// memory, including pending row groups and unfinished upload parts.

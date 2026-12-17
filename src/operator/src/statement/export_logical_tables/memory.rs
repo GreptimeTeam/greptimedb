@@ -26,7 +26,10 @@
 //!   [`ExportMemory::reserve_output`] before it holds anything else, and opens more
 //!   files only if [`ExportMemory::try_reserve_output`] succeeds. The statistics and
 //!   page indexes of written row groups are not charged. They need a few KiB for each
-//!   column of a row group, whatever its values are.
+//!   column of a row group, whatever its values are. A file that retains less from some
+//!   point on, such as a local one that has outgrown its pack, gives back the
+//!   difference. Only the reservation that an export has waited for keeps its size, so
+//!   that the export can always open another file once that file is closed.
 //!
 //! Each output reservation also has one of a limited number of file slots, which bounds
 //! the file descriptors of small files. An export waits for a slot only together with
@@ -90,7 +93,8 @@ impl Default for ExportMemoryLimits {
 
 impl ExportMemoryLimits {
     /// More output memory lets more tables stream to open files instead of spilling:
-    /// 128 MiB holds 5 files of up to 24 MiB, and 512 MiB holds 21.
+    /// 128 MiB holds 5 files of up to 24 MiB, and 512 MiB holds 21. A local file needs
+    /// 512 KiB, or 8 MiB while it fits in a pack.
     fn for_host(memory_bytes: usize, cores: usize) -> Self {
         let share = (memory_bytes / 32).clamp(128 * 1024 * 1024, 512 * 1024 * 1024);
         Self {
@@ -233,8 +237,10 @@ impl ExportMemory {
         })
     }
 
-    /// Waits until a file that retains up to `bytes` may be opened. An export that waits
-    /// for memory may hold a slot already, but exports with a file never wait for either.
+    /// Waits until a file that retains up to `bytes` may be opened, and returns the
+    /// [spare reservation](OutputBufferCharge::into_spare) of the export. An export that
+    /// waits for memory may hold a slot already, but exports with a file never wait for
+    /// either.
     pub(crate) async fn reserve_output(
         &self,
         bytes: usize,
@@ -242,7 +248,7 @@ impl ExportMemory {
     ) -> Result<OutputBufferCharge> {
         let file = acquire_permit(&self.open_files, token).await?;
         let charge = self.output.acquire(bytes, token).await?;
-        Ok(OutputBufferCharge::new(charge, file))
+        Ok(OutputBufferCharge::new(charge, file).into_spare())
     }
 
     /// Reserves a file that retains up to `bytes`, if room and a slot for one more file
@@ -385,6 +391,7 @@ pub(crate) struct OutputBufferCharge {
     waiting: BTreeMap<usize, EncodedPermit>,
     /// Slot of the file until it is closed.
     _file: OwnedSemaphorePermit,
+    is_spare: bool,
 }
 
 impl OutputBufferCharge {
@@ -393,7 +400,15 @@ impl OutputBufferCharge {
             charge,
             waiting: BTreeMap::new(),
             _file: file,
+            is_spare: false,
         }
+    }
+
+    /// Makes this the spare reservation of an export. It never shrinks, so it has room
+    /// for any other file of the export once its current file is closed.
+    pub(crate) fn into_spare(mut self) -> Self {
+        self.is_spare = true;
+        self
     }
 
     /// Returns the bytes the file may retain.
@@ -401,18 +416,18 @@ impl OutputBufferCharge {
         self.charge.bytes
     }
 
-    /// Accounts for the row group at `ordinal`, after pushing it left the file at
-    /// `next_ordinal` with `retained_bytes`. Only waiting row groups keep their
-    /// encode memory.
+    /// Accounts for the row group at `ordinal`, after pushing it left `file` with
+    /// `retained_bytes`. Only waiting row groups keep their encode memory. Releases what
+    /// the file does not need anymore, unless this is the spare reservation.
     fn take_over(
         &mut self,
         ordinal: usize,
         permit: EncodedPermit,
-        next_ordinal: usize,
+        file: &RowGroupFile,
         retained_bytes: usize,
     ) -> Result<()> {
         self.waiting.insert(ordinal, permit);
-        self.waiting = self.waiting.split_off(&next_ordinal);
+        self.waiting = self.waiting.split_off(&file.next_ordinal());
         let waiting_bytes = self
             .waiting
             .values()
@@ -428,6 +443,10 @@ impl OutputBufferCharge {
                 )
             }
         );
+        let needed_bytes = file.max_retained_bytes().max(buffered_bytes);
+        if !self.is_spare && needed_bytes < self.charge.bytes {
+            self.charge.try_resize(needed_bytes);
+        }
         Ok(())
     }
 }
@@ -620,7 +639,7 @@ impl CompletedRowGroup {
             .push_encoded(self.group, Some(token))
             .await
             .map_err(|error| map_writer_error(error, &self.path))?;
-        output.take_over(ordinal, self.permit, file.next_ordinal(), retained_bytes)
+        output.take_over(ordinal, self.permit, file, retained_bytes)
     }
 }
 
