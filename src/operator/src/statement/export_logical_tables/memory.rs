@@ -26,7 +26,7 @@
 //!   [`ExportMemory::reserve_output`] before it holds anything else, and opens more
 //!   files only if [`ExportMemory::try_reserve_output`] succeeds. The statistics and
 //!   page indexes of written row groups are not charged. They need a few KiB for each
-//!   column of a row group, however long its values are.
+//!   column of a row group, whatever its values are.
 //!
 //! An export reserves encode memory for the row groups of a file in order. A row
 //! group that waits in its file for an earlier one thus never waits for memory, and

@@ -18,7 +18,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use arrow::array::{ArrayRef, Int64Array, StringArray};
+use arrow::array::{ArrayRef, BinaryArray, Int64Array, StringArray};
 use arrow::record_batch::RecordBatch;
 use common_datasource::packed_writer::WRITE_BYTES;
 use common_datasource::parquet_row_group::{RowGroupEncoder, RowGroupFile};
@@ -112,30 +112,39 @@ async fn encoded_row_groups_use_the_memory_they_report() {
     assert!(extra < 2 * WRITE_BYTES, "{extra}");
     file.abort().await.unwrap();
 
-    // A file keeps the statistics and page indexes of its row groups, but not the long
-    // values in them.
+    // What a file keeps for its footer does not depend on the values. Parquet cannot
+    // shorten the largest value of a column if its prefix repeats 0x7f or 0xff.
     const ROW_GROUPS: usize = 100;
     const ROWS: usize = 40;
-    let padding = "a".repeat(64 * 1024);
-    let batch = |ordinal: usize| {
-        let values = (0..ROWS).map(|row| format!("{padding}{:08}", ordinal * ROWS + row));
-        let values = Arc::new(StringArray::from_iter_values(values)) as ArrayRef;
-        RecordBatch::try_from_iter([("tag", values)]).unwrap()
-    };
     let limits = ParquetWriterLimits {
         row_group_rows: ROWS,
         flush_threshold_bytes: usize::MAX,
         max_row_groups: ROW_GROUPS,
     };
-    let (mut file, encoder) = open(&batch(0), directory, Some(limits)).await;
-    let before = LIVE.load(Ordering::SeqCst);
-    let mut encoded_bytes = 0;
-    for ordinal in 0..ROW_GROUPS {
-        let group = encoder.encode(ordinal, vec![batch(ordinal)], None).unwrap();
-        encoded_bytes += group.encoded_bytes;
-        file.push_encoded(group, None).await.unwrap();
+    for (byte, is_utf8) in [(b'a', true), (0x7f, true), (0xff, false)] {
+        let batch = |ordinal: usize| {
+            let values = (0..ROWS).map(|row| {
+                let mut value = vec![byte; 64 * 1024];
+                value.extend(format!("{:08}", ordinal * ROWS + row).bytes());
+                value
+            });
+            let values = BinaryArray::from_iter_values(values);
+            let values = if is_utf8 {
+                Arc::new(StringArray::try_from_binary(values).unwrap()) as ArrayRef
+            } else {
+                Arc::new(values)
+            };
+            RecordBatch::try_from_iter([("tag", values)]).unwrap()
+        };
+        let (mut file, encoder) = open(&batch(0), directory, Some(limits)).await;
+        let before = LIVE.load(Ordering::SeqCst);
+        let mut reported = 0;
+        for ordinal in 0..ROW_GROUPS {
+            let group = encoder.encode(ordinal, vec![batch(ordinal)], None).unwrap();
+            reported = file.push_encoded(group, None).await.unwrap();
+        }
+        let metadata = (LIVE.load(Ordering::SeqCst) - before).saturating_sub(reported);
+        assert!(metadata < ROW_GROUPS * 4096, "{byte:#x}: {metadata}");
+        file.finish(None).await.unwrap();
     }
-    let metadata = (LIVE.load(Ordering::SeqCst) - before).saturating_sub(encoded_bytes);
-    assert!(metadata < ROW_GROUPS * 4096, "{metadata} {encoded_bytes}");
-    file.finish(None).await.unwrap();
 }

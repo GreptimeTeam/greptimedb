@@ -23,9 +23,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::arrow::async_writer::AsyncFileWriter;
 use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::errors::ParquetError;
-use parquet::file::properties::{
-    DEFAULT_COLUMN_INDEX_TRUNCATE_LENGTH, DEFAULT_STATISTICS_TRUNCATE_LENGTH, WriterProperties,
-};
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 use snafu::{IntoError, ResultExt, ensure};
 use tokio_util::sync::CancellationToken;
@@ -44,8 +42,9 @@ pub enum ParquetCreationPolicy {
 /// Limits for one Parquet file. Flush thresholds are not hard memory caps.
 ///
 /// The writer keeps the statistics and page indexes of all row groups until the file is
-/// finished. A file with limits stores only prefixes of long values there, so that this
-/// memory depends on the number of pages and not on the length of the values.
+/// finished. A file with limits has statistics only for numbers and times, so that this
+/// memory depends on the number of pages and not on the values. Truncated statistics do
+/// not ensure that, since Parquet keeps a largest value that it cannot shorten.
 #[derive(Clone, Copy, Debug)]
 pub struct ParquetWriterLimits {
     /// Maximum rows in a row group.
@@ -356,8 +355,13 @@ pub(crate) fn build_encoder<W: Write + Send + Default>(
         props = props
             .set_max_row_group_row_count(Some(limits.row_group_rows))
             .set_max_row_group_bytes(None)
-            .set_statistics_truncate_length(DEFAULT_STATISTICS_TRUNCATE_LENGTH)
-            .set_column_index_truncate_length(DEFAULT_COLUMN_INDEX_TRUNCATE_LENGTH);
+            .set_statistics_enabled(EnabledStatistics::None);
+        for field in schema.fields() {
+            if field.data_type().is_primitive() {
+                let column = ColumnPath::new(vec![field.name().clone()]);
+                props = props.set_column_statistics_enabled(column, EnabledStatistics::Page);
+            }
+        }
     }
     for field in schema.fields() {
         if matches!(field.data_type(), DataType::Timestamp(_, _)) {
@@ -656,6 +660,12 @@ mod tests {
             assert_eq!(reader.metadata().num_row_groups(), 2);
             for group in reader.metadata().row_groups() {
                 assert_eq!(group.num_rows(), 2);
+                assert!(
+                    group
+                        .columns()
+                        .iter()
+                        .all(|column| column.statistics().is_some())
+                );
                 let encodings = group.column(1).encodings().collect::<Vec<_>>();
                 assert!(encodings.contains(&Encoding::DELTA_BINARY_PACKED));
                 assert!(!encodings.contains(&Encoding::RLE_DICTIONARY));
