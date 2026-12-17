@@ -3750,6 +3750,7 @@ mod tests {
     use object_store::ObjectStore;
     use object_store::services::Fs;
     use store_api::logstore::provider::Provider;
+    use store_api::metadata::RegionMetadataRef;
     use store_api::region_engine::RegionRole;
     use store_api::region_request::{PathType, StagingPartitionDirective};
     use store_api::storage::{FileId, RegionId};
@@ -3762,7 +3763,6 @@ mod tests {
     use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
     use crate::manifest::storage::delta_file;
     use crate::manifest::storage::staging::staging_manifest_path;
-    use store_api::metadata::RegionMetadataRef;
 
     use crate::region::{
         IndexBuildSource, IndexPublication, IndexPublicationStale, ManifestContext, ManifestState,
