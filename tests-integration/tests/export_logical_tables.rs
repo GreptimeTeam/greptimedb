@@ -296,27 +296,29 @@ async fn multi_region_export_returns_current_rows() {
     // rows of older files.
     let mut expected_rows = 0;
     for index in 0..TABLES - 1 {
-        for (round, value) in [(0, "1.5"), (1, "NULL"), (2, "'NaN'::DOUBLE")] {
+        let columns = format!("host, tag_{index}, val, ts");
+        for (value, step) in [("1.5", 1), ("NULL", 2)] {
             let rows = (0..HOSTS)
-                .filter(|host| host % (round + 1) == 0)
+                .step_by(step)
                 .flat_map(|host| {
-                    (0..5).map(move |ts| {
-                        format!("SELECT 'h{host:02}', 'tag-{ts}', {value}, {ts}::TIMESTAMP")
-                    })
+                    (0..5).map(move |ts| format!("('h{host:02}', 'tag-{ts}', {value}, {ts})"))
                 })
                 .collect::<Vec<_>>();
+            let rows = rows.join(", ");
             sql(
                 instance,
-                &format!(
-                    "INSERT INTO t{index} (host, tag_{index}, val, ts) {}",
-                    rows.join(" UNION ALL ")
-                ),
+                &format!("INSERT INTO t{index} ({columns}) VALUES {rows}"),
             )
             .await;
-            if round < 2 {
-                sql(instance, "ADMIN flush_table('phy')").await;
-            }
+            sql(instance, "ADMIN flush_table('phy')").await;
         }
+        sql(
+            instance,
+            &format!(
+                "INSERT INTO t{index} ({columns}) SELECT host, tag_{index}, 'NaN'::DOUBLE, ts FROM t{index} WHERE ts = 3"
+            ),
+        )
+        .await;
         sql(
             instance,
             &format!("DELETE FROM t{index} WHERE host = 'h{index:02}'"),
