@@ -3285,7 +3285,9 @@ impl ManifestContext {
                 match next_state(current.role(), next_role) {
                     RoleTransition::Refuse => warn!(
                         "Failed to convert region {} to {}, current role state: {:?}",
-                        region_id, next_role, current
+                        region_id,
+                        next_role,
+                        current.role()
                     ),
                     RoleTransition::Keep if next_role == RegionRole::StagingLeader => info!(
                         "Ignore direct conversion of region {} to staging leader; staging requires the dedicated workflow",
