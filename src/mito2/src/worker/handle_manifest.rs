@@ -1223,7 +1223,7 @@ async fn edit_region(
         region_id, is_staging
     );
 
-    region.manifest_ctx.intern_edit_expressions(edit);
+    region.manifest_ctx.intern_edit_partition_exprs(edit);
     let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
     let result = region
         .manifest_ctx

@@ -73,7 +73,7 @@ use crate::memtable::version::MemtableVersion;
 use crate::metrics::manifest_size::RegionManifestSizeMetric;
 use crate::region::version::{VersionControlRef, VersionRef};
 use crate::request::{OnFailure, OptionOutputTx};
-use crate::sst::file::{FileHandle, FileMeta, FileTimeRange, RegionFileId, overlaps};
+use crate::sst::file::{FileHandle, FileMeta, FileMetaRef, FileTimeRange, RegionFileId, overlaps};
 use crate::sst::file_metadata::FileMetadataInternerRef;
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::location::index_file_path;
@@ -543,7 +543,7 @@ impl MitoRegion {
         let ssts = self.version().ssts.clone();
         // A slot is keyed by bare `FileId`, but a handle names one physical object, so a
         // different creator under the same `FileId` is not a newer view of the current handle.
-        let disagrees_with_visible = |file: &crate::sst::file::FileMetaRef| {
+        let disagrees_with_visible = |file: &FileMetaRef| {
             ssts.levels()
                 .iter()
                 .filter_map(|level| level.files.get(&file.file_id))
@@ -1855,6 +1855,8 @@ pub(crate) struct ManifestContext {
     /// commits through [`commit_staged_locked`](Self::commit_staged_locked)) so they produce a
     /// [`PendingManifestHook`].
     pub(crate) manifest_manager: tokio::sync::RwLock<RegionManifestManager>,
+    /// Edit producers share the manager's interner without locking the manifest.
+    /// The manager and its interner are fixed at open for the region's lifetime.
     file_metadata_interner: FileMetadataInternerRef,
     /// Whether [`Self::manifest_manager`] publishes the manifest by conditional create, which is
     /// fixed when the manager is opened.
@@ -1930,13 +1932,14 @@ impl ManifestContext {
 
     /// The worker retains the original edit for version control. Share partition expressions
     /// before cloning, while freshly written or decoded files can still be normalized in place.
-    pub(crate) fn intern_edit_expressions(&self, edit: &mut RegionEdit) {
+    pub(crate) fn intern_edit_partition_exprs(&self, edit: &mut RegionEdit) {
         for file in edit
             .files_to_add
             .iter_mut()
             .chain(&mut edit.series_indexes_to_add)
         {
-            self.file_metadata_interner.intern_partition_expr(file);
+            self.file_metadata_interner
+                .intern_partition_expr_in_place(file);
         }
     }
 
@@ -2280,7 +2283,7 @@ impl ManifestContext {
         let mut manager = self.manifest_manager.write().await;
         let manifest = self.remote_compaction_manifest(&manager)?;
         check(&manifest, &mut edit)?;
-        self.intern_edit_expressions(&mut edit);
+        self.intern_edit_partition_exprs(&mut edit);
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         Self::validate_edit_actions(&manifest, &action_list)?;
         let pending = match self.update_locked(&mut manager, action_list, false).await {

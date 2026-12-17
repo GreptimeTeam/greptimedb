@@ -56,7 +56,7 @@ pub(crate) struct IndexBuildSnapshot {
 
 /// Returns whether a background build may replace the index of `file`: a file that already has
 /// an extension index was indexed whole by its writer, and a replacement would erase those blobs.
-pub(crate) fn needs_background_indexes(file: &FileMetaRef) -> bool {
+pub(crate) fn needs_background_indexes(file: &FileMeta) -> bool {
     !ExtensionIndexKind::ALL.iter().any(|kind| {
         let index_type = IndexKind::Extension(*kind).index_type();
         file.available_indexes.contains(&index_type)

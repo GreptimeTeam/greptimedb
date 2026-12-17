@@ -405,7 +405,7 @@ impl SeriesIndexTask {
         mut edit: RegionEdit,
         inputs: &[FileHandle],
     ) -> Result<()> {
-        region.manifest_ctx.intern_edit_expressions(&mut edit);
+        region.manifest_ctx.intern_edit_partition_exprs(&mut edit);
         let handles: Vec<_> = edit
             .series_indexes_to_add
             .iter()

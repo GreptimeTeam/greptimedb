@@ -206,7 +206,7 @@ impl FileMetadataInterner {
 
     /// Normalizes the expression while the file is still exclusively owned. Shared inputs
     /// stay immutable: deduplication must not copy indexes to replace an equal expression.
-    pub(crate) fn intern_partition_expr(&self, meta: &mut FileMetaRef) {
+    pub(crate) fn intern_partition_expr_in_place(&self, meta: &mut FileMetaRef) {
         if let Some(meta) = meta.get_mut()
             && let Some(expr) = &meta.partition_expr
         {
@@ -224,7 +224,7 @@ impl FileMetadataInterner {
 
     /// Interns the file metadata after normalizing any exclusively owned partition expression.
     pub(crate) fn intern_in_place(&self, meta: &mut FileMetaRef) {
-        self.intern_partition_expr(meta);
+        self.intern_partition_expr_in_place(meta);
         let key = RegionFileId::new(meta.region_id, meta.file_id);
         let shard = self.inner.hasher.hash_one(key) as usize % SHARD_COUNT;
         *meta = MetadataRef(MetadataRefInner::Interned(

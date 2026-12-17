@@ -566,7 +566,7 @@ impl CompactionContext {
         merge_output: MergeOutput,
     ) -> Result<(RegionEdit, ManifestVersion)> {
         let mut edit = merge_output.into_region_edit();
-        self.manifest_ctx.intern_edit_expressions(&mut edit);
+        self.manifest_ctx.intern_edit_partition_exprs(&mut edit);
         let actions = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         let version = self
             .manifest_ctx

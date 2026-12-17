@@ -45,7 +45,7 @@ use crate::region::version::{VersionBuilder, VersionControl, VersionControlRef};
 use crate::region::{MitoRegion, MitoRegionRef, TailPublication, TailsEditor};
 use crate::request::{BackgroundNotify, WorkerRequest, WorkerRequestWithTime};
 use crate::schedule::CancellableTaskState;
-use crate::sst::file::{FileMetaRef, UncommittedSsts};
+use crate::sst::file::{FileMeta, UncommittedSsts};
 use crate::wal::{EntryId, Wal, WalEntryStream};
 use crate::worker::WorkerListener;
 
@@ -227,7 +227,7 @@ impl<S: LogStore> TailReplayTask<S> {
             .collect::<Vec<_>>();
         if !files.samples.is_empty() || remaining != tails {
             let last_entry_id = last_entry_ids.into_iter().flatten().max().unwrap_or(0);
-            let flushed_sequence = max_sequence(&files.samples);
+            let flushed_sequence = max_sequence(files.samples.iter().map(AsRef::as_ref));
             let edit = RegionEdit {
                 flushed_sequence,
                 files_to_add: files.samples,
@@ -474,7 +474,9 @@ impl<S: LogStore> TailReplayTask<S> {
         uncommitted: &UncommittedSsts,
     ) -> Result<bool> {
         let region_id = self.region.region_id;
-        self.region.manifest_ctx.intern_edit_expressions(&mut edit);
+        self.region
+            .manifest_ctx
+            .intern_edit_partition_exprs(&mut edit);
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         let mut backoff = MIN_BACKOFF;
         // Whether an attempt may have persisted the edit, which only the same content confirms.
@@ -581,9 +583,8 @@ pub(crate) struct ReplayedSource {
 }
 
 /// Returns the largest sequence of `files`, which replayed rows take.
-pub(crate) fn max_sequence(files: &[FileMetaRef]) -> Option<u64> {
+pub(crate) fn max_sequence<'a>(files: impl Iterator<Item = &'a FileMeta>) -> Option<u64> {
     files
-        .iter()
         .filter_map(|file| file.sequence)
         .map(NonZeroU64::get)
         .max()

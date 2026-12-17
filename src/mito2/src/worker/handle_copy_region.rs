@@ -317,7 +317,7 @@ impl<S> RegionWorkerLoop<S> {
             "Applying {:?} to region {target_region_id}, reason: CopyRegionFrom",
             edit
         );
-        region.manifest_ctx.intern_edit_expressions(&mut edit);
+        region.manifest_ctx.intern_edit_partition_exprs(&mut edit);
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         let version = region
             .manifest_ctx
