@@ -2327,6 +2327,82 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dropped_request_keeps_its_pack_permit_until_its_tasks_end() {
+        struct GatedWriter {
+            inner: oio::Writer,
+            blocked: tokio::sync::mpsc::UnboundedSender<()>,
+            gate: Arc<tokio::sync::Semaphore>,
+        }
+        impl oio::Write for GatedWriter {
+            async fn write(&mut self, bytes: object_store::Buffer) -> object_store::Result<()> {
+                self.blocked.send(()).unwrap();
+                self.gate.acquire().await.unwrap().forget();
+                self.inner.write(bytes).await
+            }
+            async fn close(&mut self) -> object_store::Result<Metadata> {
+                self.inner.close().await
+            }
+            async fn abort(&mut self) -> object_store::Result<()> {
+                self.inner.abort().await
+            }
+        }
+        let (blocked, mut wait) = tokio::sync::mpsc::unbounded_channel();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let factory: MockWriterFactory = Arc::new({
+            let gate = gate.clone();
+            move |_, _, inner| {
+                Box::new(GatedWriter {
+                    inner,
+                    blocked: blocked.clone(),
+                    gate: gate.clone(),
+                })
+            }
+        });
+        let layer = MockLayerBuilder::default().writer_factory(factory).build();
+        let directory = common_test_util::temp_dir::create_temp_dir("export_dropped_pack");
+        let root = object_store::secure_fs::SecureFsRoot::open(directory.path()).unwrap();
+        let writers = Arc::new(OpenWriters::default());
+        let store = root.build_operator().layer(layer.unwrap());
+        let store = count_writers(store, &writers, || {});
+
+        // The table fits in the pack, but not in the upload buffer of a local file.
+        let (unit, scan) = one_large_table();
+        let resources = TestResources::new(
+            ExportMemoryLimits {
+                pack_files: 1,
+                ..AMPLE
+            },
+            DiskManagerBuilder::default(),
+        );
+        let token = CancellationToken::new();
+        let mut request = Box::pin(async {
+            let file = resources.memory.reserve_pack(&token).await?;
+            let pack = RequestPack::try_new(store.clone(), file, "")?;
+            let output = Output {
+                store: store.clone(),
+                pack: Some(pack.writer.clone()),
+            };
+            let scan = stream(vec![scan[0].clone()]);
+            let jobs = export(&resources, &unit, &output, scan, &token).await;
+            pack.finish(jobs, "", &token).await
+        });
+        tokio::select! {
+            _ = &mut request => panic!("request ended before its pack was written"),
+            blocked = tokio::time::timeout(TIMEOUT, wait.recv()) => blocked.unwrap().unwrap(),
+        }
+        drop(request);
+        assert_eq!(writers.open.load(Ordering::SeqCst), 1);
+        assert_eq!(resources.memory.available_pack_files(), 0);
+
+        gate.add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+        let next = resources.memory.reserve_pack(&token);
+        let next = tokio::time::timeout(TIMEOUT, next).await.unwrap().unwrap();
+        assert_eq!(writers.open.load(Ordering::SeqCst), 0);
+        drop(next);
+        assert_eq!(resources.memory.available_pack_files(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn storage_error_ends_the_export_during_the_scan() {
         fn failure() -> object_store::Error {
             object_store::Error::new(object_store::ErrorKind::Unexpected, "disk is gone")
@@ -2551,7 +2627,9 @@ mod tests {
                     token.cancelled().await;
                 }
                 pack.finish(jobs, "", token).await?;
-                Ok::<_, error::Error>(output)
+                // The result only reads the pack back. It must not share the writer, which
+                // would hold the permit that other requests wait for.
+                Ok::<_, error::Error>(Output::new(output.store.clone(), true))
             }
         });
         let others = async {

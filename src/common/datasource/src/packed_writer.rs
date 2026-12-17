@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use object_store::{ObjectStore, Writer};
 use snafu::{ResultExt, ensure};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedSemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{self, Result};
@@ -200,15 +200,33 @@ pub struct PackedWriter {
     /// When both locks are needed, [`Self::pack`] is always acquired before [`Self::index`].
     pack: Mutex<PackState>,
     index: Mutex<PackIndex>,
+    /// Reserves the descriptor of the file in [`Self::pack`]. Fields drop in order, so it
+    /// is released last.
+    _file: Option<OwnedSemaphorePermit>,
 }
 
 impl PackedWriter {
     pub fn new(store: ObjectStore) -> Result<PackedWriterRef> {
         let limits = UploadLimits::for_store(&store)?;
-        Ok(Self::with_limits(store, limits))
+        Ok(Self::with_limits(store, limits, None))
     }
 
-    fn with_limits(store: ObjectStore, limits: UploadLimits) -> PackedWriterRef {
+    /// Like [`Self::new`], and holds `file` until the last reference to the pack is
+    /// dropped. Tasks that outlive their request thus keep the permit for the file that
+    /// they may still have open.
+    pub fn with_file_permit(
+        store: ObjectStore,
+        file: OwnedSemaphorePermit,
+    ) -> Result<PackedWriterRef> {
+        let limits = UploadLimits::for_store(&store)?;
+        Ok(Self::with_limits(store, limits, Some(file)))
+    }
+
+    fn with_limits(
+        store: ObjectStore,
+        limits: UploadLimits,
+        file: Option<OwnedSemaphorePermit>,
+    ) -> PackedWriterRef {
         Arc::new(Self {
             store,
             limits,
@@ -221,6 +239,7 @@ impl PackedWriter {
                 objects: vec![],
                 tables: vec![],
             }),
+            _file: file,
         })
     }
 
@@ -951,6 +970,7 @@ mod tests {
                 part: 512,
                 object: 1024,
             },
+            None,
         );
         for id in 0..3 {
             let mut table = PackedTableWriter::new(shared.clone(), format!("t{id}"), id, false);
@@ -1157,7 +1177,7 @@ mod tests {
                 part: 1,
                 object: 1024,
             };
-            let shared = PackedWriter::with_limits(store.clone(), limits);
+            let shared = PackedWriter::with_limits(store.clone(), limits, None);
             let mut table = PackedTableWriter::new(shared.clone(), "t".into(), 0, false);
             table.write(Bytes::from_static(&[7; 12])).await.unwrap();
             table.finish(1, None).await.unwrap();
@@ -1282,6 +1302,7 @@ mod tests {
                 part: 512,
                 object: 1024,
             },
+            None,
         );
 
         let mut t0 = PackedTableWriter::new(shared.clone(), "t0".into(), 0, false);

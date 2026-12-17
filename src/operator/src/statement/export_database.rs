@@ -324,10 +324,9 @@ impl StatementExecutor {
 
 /// The pack that all jobs of a request share.
 pub(super) struct RequestPack {
+    /// Holds the permit for its open file, since tasks that share the writer may outlive
+    /// the request.
     pub(super) writer: PackedWriterRef,
-    /// Reserves the descriptor of the file that the writer has open. Fields drop in
-    /// order, so it is released last.
-    _file: OwnedSemaphorePermit,
 }
 
 impl RequestPack {
@@ -339,12 +338,9 @@ impl RequestPack {
         file: OwnedSemaphorePermit,
         location: &str,
     ) -> Result<Self> {
-        let writer =
-            PackedWriter::new(store).context(error::WriteStreamToFileSnafu { path: location })?;
-        Ok(Self {
-            writer,
-            _file: file,
-        })
+        let writer = PackedWriter::with_file_permit(store, file)
+            .context(error::WriteStreamToFileSnafu { path: location })?;
+        Ok(Self { writer })
     }
 
     /// Publishes the pack if all `jobs` have succeeded, and aborts it otherwise. Returns

@@ -310,8 +310,9 @@ impl ExportMemory {
     }
 
     /// Waits until a request may open a pack. The caller must not hold anything else,
-    /// and keeps the permit until the pack is finished or aborted. A pack has one open
-    /// file at a time, because its index is written after its last object is closed.
+    /// and hands the permit to the pack, which holds it until no task shares the pack. A
+    /// pack has one open file at a time, because its index is written after its last
+    /// object is closed.
     ///
     /// The upload of that file retains up to [`max_retained_bytes`] of the store, which
     /// is 512 KiB for local files and at most [`MAX_RETAINED_BYTES`]. No pool is charged
