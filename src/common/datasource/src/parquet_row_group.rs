@@ -21,13 +21,17 @@
 //! row groups.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
 use object_store::ObjectStore;
-use parquet::arrow::arrow_writer::{ArrowColumnChunk, ArrowRowGroupWriterFactory, compute_leaves};
+use parquet::arrow::arrow_writer::{
+    ArrowColumnChunk, ArrowRowGroupWriterFactory, InMemoryPageStore, PageKey, PageStore,
+    PageStoreArgs, PageStoreFactory, compute_leaves,
+};
 use parquet::errors::ParquetError;
 use parquet::file::writer::SerializedFileWriter;
 use snafu::{IntoError, ResultExt, ensure};
@@ -46,7 +50,7 @@ pub struct EncodedRowGroup {
     pub rows: u64,
     /// Column chunks in leaf order.
     pub chunks: Vec<ArrowColumnChunk>,
-    /// Encoded size of all column chunks.
+    /// Encoded size of all column chunks, which is also the memory their pages use.
     pub encoded_bytes: usize,
 }
 
@@ -134,7 +138,7 @@ impl RowGroupEncoder {
 /// file can only be aborted.
 pub struct RowGroupFile {
     /// Taken while bytes are in flight, so an interrupted write cannot be published.
-    file_writer: Option<SerializedFileWriter<Vec<u8>>>,
+    file_writer: Option<SerializedFileWriter<PartBuffer>>,
     output: ParquetOutput,
     limits: Option<ParquetWriterLimits>,
     next_ordinal: usize,
@@ -179,7 +183,7 @@ impl RowGroupFile {
     }
 
     fn new(
-        file_writer: SerializedFileWriter<Vec<u8>>,
+        file_writer: SerializedFileWriter<PartBuffer>,
         output: ParquetOutput,
         limits: Option<ParquetWriterLimits>,
         max_pending_reorders: usize,
@@ -215,23 +219,14 @@ impl RowGroupFile {
         check_cancelled(cancellation)?;
         self.validate_ordinal(group.ordinal)?;
         self.pending.insert(group.ordinal, group);
-        while self.pending.contains_key(&self.next_ordinal) {
+        while let Some(group) = self.pending.remove(&self.next_ordinal) {
+            let rows = group.rows;
+            self.write_with(move |file_writer| append_row_group(file_writer, group))
+                .await?;
+            self.rows += rows;
+            self.next_ordinal += 1;
             check_cancelled(cancellation)?;
-            let mut file_writer = self.take_file_writer()?;
-            if let Some(group) = self.pending.remove(&self.next_ordinal) {
-                let rows = group.rows;
-                let bytes = append_row_group(&mut file_writer, group).context(
-                    error::WriteParquetSnafu {
-                        path: self.output.path(),
-                    },
-                )?;
-                self.write_parts(&bytes).await?;
-                self.rows += rows;
-                self.next_ordinal += 1;
-            }
-            self.file_writer = Some(file_writer);
         }
-        check_cancelled(cancellation)?;
         let pending = self
             .pending
             .values()
@@ -251,17 +246,9 @@ impl RowGroupFile {
                 reason: format!("row group {} is missing", self.next_ordinal),
             }
         );
-        let mut file_writer = self.take_file_writer()?;
-        let path = self.output.path().to_owned();
-        let bytes = common_runtime::spawn_blocking_global(move || {
-            file_writer
-                .finish()
-                .context(error::WriteParquetSnafu { path })?;
-            Ok::<_, error::Error>(std::mem::take(file_writer.inner_mut()))
-        })
-        .await
-        .context(error::JoinHandleSnafu)??;
-        self.write_parts(&bytes).await?;
+        self.write_with(|file_writer| file_writer.finish().map(drop))
+            .await?;
+        self.file_writer = None;
         check_cancelled(cancellation)?;
         self.output.close(self.rows, cancellation).await
     }
@@ -296,25 +283,105 @@ impl RowGroupFile {
         Ok(())
     }
 
-    fn take_file_writer(&mut self) -> Result<SerializedFileWriter<Vec<u8>>> {
-        self.file_writer.take().ok_or_else(|| {
+    /// Runs `splice` on the blocking runtime, then writes the parts it produced.
+    async fn write_with(
+        &mut self,
+        splice: impl FnOnce(&mut SerializedFileWriter<PartBuffer>) -> parquet::errors::Result<()>
+        + Send
+        + 'static,
+    ) -> Result<()> {
+        let mut file_writer = self.file_writer.take().ok_or_else(|| {
             error::WriteParquetSnafu {
                 path: self.output.path(),
             }
             .into_error(ParquetError::General("Parquet writer is closed".into()))
+        })?;
+        let (file_writer, parts) = common_runtime::spawn_blocking_global(move || {
+            splice(&mut file_writer)?;
+            let parts = file_writer.inner_mut().take_parts();
+            Ok((file_writer, parts))
         })
+        .await
+        .context(error::JoinHandleSnafu)?
+        .context(error::WriteParquetSnafu {
+            path: self.output.path(),
+        })?;
+        for part in parts {
+            self.output.write(part).await?;
+        }
+        self.file_writer = Some(file_writer);
+        Ok(())
+    }
+}
+
+/// Collects a Parquet stream split at upload part boundaries. Each piece owns its
+/// allocation, so a part the upload retains never pins a whole row group.
+#[derive(Default)]
+struct PartBuffer {
+    parts: Vec<Vec<u8>>,
+    /// Length of the stream, including parts already taken.
+    written: usize,
+}
+
+impl PartBuffer {
+    fn take_parts(&mut self) -> Vec<Bytes> {
+        std::mem::take(&mut self.parts)
+            .into_iter()
+            .map(|part| part.into_boxed_slice().into())
+            .collect()
+    }
+}
+
+impl Write for PartBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let filled = self.written % WRITE_BYTES;
+        let room = WRITE_BYTES - filled;
+        let bytes = &bytes[..bytes.len().min(room)];
+        match self.parts.last_mut() {
+            Some(part) if filled > 0 => {
+                if part.capacity() - part.len() < bytes.len() {
+                    // Plain amortized growth could almost double a full part.
+                    part.reserve_exact(part.len().max(bytes.len()).min(room));
+                }
+                part.extend_from_slice(bytes);
+            }
+            _ => self.parts.push(bytes.to_vec()),
+        }
+        self.written += bytes.len();
+        Ok(bytes.len())
     }
 
-    /// Writes `bytes` split at upload part boundaries. Each piece owns its
-    /// allocation, so a part the upload retains never pins a whole row group.
-    async fn write_parts(&mut self, mut bytes: &[u8]) -> Result<()> {
-        while !bytes.is_empty() {
-            let room = WRITE_BYTES - (self.output.written() % WRITE_BYTES as u64) as usize;
-            let (part, rest) = bytes.split_at(room.min(bytes.len()));
-            self.output.write(Bytes::copy_from_slice(part)).await?;
-            bytes = rest;
-        }
+    fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+/// Stores each page in an allocation of its own size. Parquet allocates a
+/// compressed dictionary page for its uncompressed size, and a page header for
+/// 1 KiB, and would retain the unused capacity.
+#[derive(Debug, Default)]
+struct CompactPageStore(InMemoryPageStore);
+
+impl PageStore for CompactPageStore {
+    fn put(&mut self, page: Bytes) -> parquet::errors::Result<PageKey> {
+        self.0.put(Bytes::copy_from_slice(&page))
+    }
+
+    fn take(&mut self, key: PageKey) -> parquet::errors::Result<Bytes> {
+        self.0.take(key)
+    }
+
+    fn memory_size(&self) -> usize {
+        self.0.memory_size()
+    }
+}
+
+#[derive(Debug)]
+struct CompactPageStoreFactory;
+
+impl PageStoreFactory for CompactPageStoreFactory {
+    fn create(&self, _args: &PageStoreArgs<'_>) -> parquet::errors::Result<Box<dyn PageStore>> {
+        Ok(Box::<CompactPageStore>::default())
     }
 }
 
@@ -322,12 +389,12 @@ fn build_row_group_encoder(
     schema: SchemaRef,
     limits: Option<ParquetWriterLimits>,
     path: &str,
-) -> Result<(SerializedFileWriter<Vec<u8>>, RowGroupEncoder)> {
+) -> Result<(SerializedFileWriter<PartBuffer>, RowGroupEncoder)> {
     let (file_writer, factory) = build_encoder(schema.clone(), limits, path)?
         .into_serialized_writer()
         .context(error::WriteParquetSnafu { path })?;
     let encoder = RowGroupEncoder {
-        factory: Arc::new(factory),
+        factory: Arc::new(factory.with_page_store_factory(Arc::new(CompactPageStoreFactory))),
         schema,
         path: path.into(),
         limits,
@@ -335,11 +402,11 @@ fn build_row_group_encoder(
     Ok((file_writer, encoder))
 }
 
-/// Splices `group` into the file and returns the new file bytes.
+/// Splices `group` into the file, releasing each page once it is copied.
 fn append_row_group(
-    file_writer: &mut SerializedFileWriter<Vec<u8>>,
+    file_writer: &mut SerializedFileWriter<PartBuffer>,
     group: EncodedRowGroup,
-) -> parquet::errors::Result<Vec<u8>> {
+) -> parquet::errors::Result<()> {
     let mut row_group = file_writer.next_row_group()?;
     for chunk in group.chunks {
         chunk.append_to_row_group(&mut row_group)?;
@@ -347,7 +414,7 @@ fn append_row_group(
     row_group.close()?;
     // The writer buffers small writes, which would hide them from the caller.
     file_writer.flush()?;
-    Ok(std::mem::take(file_writer.inner_mut()))
+    Ok(())
 }
 
 #[cfg(test)]

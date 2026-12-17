@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::io::Write;
+
 use arrow::datatypes::{DataType, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
@@ -249,11 +251,6 @@ impl ParquetOutput {
         &self.path
     }
 
-    /// Returns the bytes written to the destination, buffered or uploaded.
-    pub(crate) fn written(&self) -> u64 {
-        self.written
-    }
-
     /// Returns the bytes retained in memory before [`Self::close`], for a
     /// destination opened with an upload concurrency of one.
     pub(crate) fn buffered_bytes(&self) -> usize {
@@ -334,11 +331,11 @@ impl ParquetOutput {
 }
 
 /// Builds the encoder that defines the Parquet encoding of every export file.
-pub(crate) fn build_encoder(
+pub(crate) fn build_encoder<W: Write + Send + Default>(
     schema: SchemaRef,
     limits: Option<ParquetWriterLimits>,
     path: &str,
-) -> Result<ArrowWriter<Vec<u8>>> {
+) -> Result<ArrowWriter<W>> {
     let mut props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(ZstdLevel::default()))
         .set_statistics_truncate_length(None)
@@ -362,7 +359,7 @@ pub(crate) fn build_encoder(
                 .set_column_encoding(column, Encoding::DELTA_BINARY_PACKED);
         }
     }
-    let encoder = ArrowWriter::try_new(Vec::new(), schema, Some(props.build()))
+    let encoder = ArrowWriter::try_new(W::default(), schema, Some(props.build()))
         .context(error::WriteParquetSnafu { path })?;
     Ok(encoder)
 }
