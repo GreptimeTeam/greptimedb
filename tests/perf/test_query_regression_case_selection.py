@@ -52,6 +52,25 @@ class QueryRegressionCaseSelectionTest(unittest.TestCase):
         self.assertEqual(len(runner.DEFAULT_CASES), 10)
         self.assertEqual(runner.split_cases([]), runner.DEFAULT_CASES)
 
+    def test_nightly_group_adds_the_narthex_case_to_routine_cases(self) -> None:
+        narthex = "tests/perf/query_cases/promql_discovery_shared_narthex/case.toml"
+        self.assertNotIn(narthex, runner.DEFAULT_CASES)
+        self.assertEqual(
+            runner.split_cases(["nightly"]),
+            [
+                "tests/perf/query_cases/smoke_direct_sst/case.toml",
+                "tests/perf/query_cases/sst_float_bss/case.toml",
+                "tests/perf/query_cases/prom_remote_write_seeded_random/case.toml",
+                "tests/perf/query_cases/prom_remote_write_run_heavy/case.toml",
+                "tests/perf/query_cases/prom_remote_write_mixed_every/case.toml",
+                "tests/perf/query_cases/prom_remote_write_integer_counter/case.toml",
+                "tests/perf/query_cases/promql_range_boundary/case.toml",
+                "tests/perf/query_cases/promql_instant_last_row_9034/case.toml",
+                "tests/perf/query_cases/mito_prefilter_all_match/case.toml",
+                "tests/perf/query_cases/promql_discovery_shared_narthex/case.toml",
+            ],
+        )
+
     def test_heavy_selects_the_heavy_case_set(self) -> None:
         self.assertEqual(
             runner.split_cases(["heavy"]),
@@ -67,6 +86,17 @@ class QueryRegressionCaseSelectionTest(unittest.TestCase):
     def test_explicit_paths_remain_selectable(self) -> None:
         case = "tests/perf/query_cases/sql_topk_order_by/case.toml"
         self.assertEqual(runner.split_cases([case]), [case])
+
+    def test_narthex_case_keeps_native_narrow_and_literal_queries(self) -> None:
+        case_path = Path(__file__).parent / "query_cases/promql_discovery_shared_narthex/case.toml"
+        text = case_path.read_text()
+        self.assertIn(
+            "TQL ANALYZE VERBOSE FORMAT JSON (1704067200, 1704067245, '15s') "
+            "{__name__=~'^promql_discovery_metric_(000|016|031)$'}",
+            text,
+        )
+        self.assertIn("promql_discovery_metric_000", text)
+        self.assertEqual(text.count("\nrequire_native = true\n"), 4)
 
     def test_sst_float_bss_omits_base_encoding_for_older_binaries(self) -> None:
         case_path = Path(__file__).parent / "query_cases/sst_float_bss/case.toml"

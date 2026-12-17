@@ -286,6 +286,18 @@ The routine default set also includes
 Mito prefilter all-match path, a mixed integer/float filter, and integer and
 float selective controls over a 262144-row direct SST fixture.
 
+The automated nightly set also includes
+`tests/perf/query_cases/promql_discovery_shared_narthex/case.toml`. It places
+32 logical metric tables on one explicit Narthex physical metric table and
+compares broad regex discovery, grouped discovery, narrow three-of-32 regex
+discovery, and a literal-selector control on the native fused-series route.
+`prepare-remote` runs the setup SQL, the remote write, and
+`ADMIN FLUSH_TABLE('<physical_table>')` before `measure`, so every timed query
+reads flushed Narthex SSTs and their series index. The case is selected by the
+automated `nightly` group rather than `all`. Manual `/query-regression` and
+release validation keep the nine routine cases. Release validation compares
+against the previous release, which may predate the native PromQL route.
+
 ### Rollup cache case
 
 `tests/perf/query_cases/prom_rollup_cache_warm_range/case.toml` measures the
@@ -749,12 +761,14 @@ The workflow runs when an allowlisted repository admin comments
 `/query-regression` on a non-draft PR. It does not rerun on pushes,
 ready-for-review, or reopen events. `/query-regression` runs the nine routine
 default cases, including `sst_float_bss`, `promql_instant_last_row_9034`, and
-`mito_prefilter_all_match`; `/query-regression heavy` runs the heavy set: the
+`mito_prefilter_all_match`; the automated Query Regression Nightly selects the
+`nightly` group, which adds `promql_discovery_shared_narthex` to those nine
+cases. `/query-regression heavy` runs the heavy set: the
 high-cardinality remote-write #7913 case, the two constant-tag concat cases, and
 `many_short_series`. PR runs build base/candidate once and
 use `--allow-large-fixture`. Manual `workflow_dispatch` runs can pass `all`,
-`heavy`, one case path, or a comma/whitespace-separated list of case paths, and
-can override refs.
+`nightly`, `heavy`, one case path, or a comma/whitespace-separated list of case
+paths, and can override refs.
 
 Comment admission is two workflows. `slash-command-dispatch.yml` uses
 [peter-evans/slash-command-dispatch](https://github.com/peter-evans/slash-command-dispatch)

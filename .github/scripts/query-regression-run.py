@@ -47,6 +47,14 @@ DEFAULT_CASES = [
     "tests/perf/query_cases/sql_in_list_filter/case.toml",
 ]
 
+# The automated Query Regression Nightly compares two builds that both carry the
+# native PromQL route. Release validation still runs `all` against the previous
+# release, which may predate it, so this case stays out of `all`.
+NIGHTLY_CASES = [
+    *DEFAULT_CASES,
+    "tests/perf/query_cases/promql_discovery_shared_narthex/case.toml",
+]
+
 HEAVY_CASES = [
     "tests/perf/query_cases/prom_remote_write_7913/case.toml",
     # The rollup cache case compares a candidate-only frontend feature against
@@ -66,6 +74,7 @@ HEAVY_CASES = [
 
 CASE_GROUPS = {
     "all": DEFAULT_CASES,
+    "nightly": NIGHTLY_CASES,
     "heavy": HEAVY_CASES,
 }
 
