@@ -13,18 +13,27 @@
 // limitations under the License.
 
 use std::assert_matches;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use api::v1::Rows;
 use datatypes::value::Value;
+use object_store::layers::mock::MockLayerBuilder;
 use partition::expr::{PartitionExpr, col};
 use store_api::region_engine::{RegionEngine, RemapManifestsRequest, SettableRegionRoleState};
-use store_api::region_request::{RegionFlushRequest, RegionRequest};
-use store_api::storage::RegionId;
+use store_api::region_request::{
+    EnterStagingRequest, RegionFlushRequest, RegionRequest, StagingPartitionDirective,
+};
+use store_api::storage::{FileId, RegionId};
 
 use crate::config::MitoConfig;
 use crate::error::Error;
-use crate::manifest::action::RegionManifest;
-use crate::test_util::{CreateRequestBuilder, TestEnv, build_rows, put_rows, rows_schema};
+use crate::manifest::action::{RegionEdit, RegionManifest, RegionMetaAction, RegionMetaActionList};
+use crate::sst::file::FileMeta;
+use crate::test_util::{
+    CreateRequestBuilder, DeltaFaults, TestEnv, build_rows, encode_delta, publish_delta, put_rows,
+    rows_schema,
+};
 
 #[tokio::test]
 async fn test_remap_manifests_invalid_partition_expr() {
@@ -235,6 +244,321 @@ async fn test_validate_only_checks_without_staging_with_format(flat_format: bool
         err.into_inner().as_any().downcast_ref::<Error>().unwrap(),
         Error::RegionState { .. }
     );
+}
+
+#[tokio::test]
+async fn test_split_reuses_only_current_committed_manifest() {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let observed = reads.clone();
+    let exit_on_list = Arc::new(Mutex::new(None::<crate::region::MitoRegionRef>));
+    let exit = exit_on_list.clone();
+    let layer = MockLayerBuilder::default()
+        .lister_factory(Arc::new(move |path, _, lister| {
+            if path.contains("/manifest/")
+                && let Some(region) = exit.lock().unwrap().take()
+            {
+                region.exit_staging().unwrap();
+            }
+            lister
+        }))
+        .reader_factory(Arc::new(move |path, _, reader| {
+            if path.contains("/manifest/") {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+            reader
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(layer);
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let source = RegionId::new(1, 1);
+    let target = RegionId::new(1, 2);
+    let create = CreateRequestBuilder::new()
+        .partition_expr_json(Some(range_expr("tag_0", 0, 100).as_json_str().unwrap()))
+        .build();
+    let schema = rows_schema(&create);
+    engine
+        .handle_request(source, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    super::compaction_test::put_and_flush(&engine, source, &schema, 0..3).await;
+    let region = engine.get_region(source).unwrap();
+    let committed = region.manifest_ctx.manifest().await;
+    let left = range_expr("tag_0", 0, 50).as_json_str().unwrap();
+    let right = range_expr("tag_0", 50, 100).as_json_str().unwrap();
+    let request = RemapManifestsRequest {
+        validate_only: false,
+        region_id: source,
+        input_regions: vec![source],
+        region_mapping: [(source, vec![source, target])].into(),
+        new_partition_exprs: [(source, left.clone()), (target, right)].into(),
+    };
+    engine
+        .handle_request(
+            source,
+            RegionRequest::EnterStaging(EnterStagingRequest {
+                partition_directive: StagingPartitionDirective::UpdatePartitionExpr(left),
+            }),
+        )
+        .await
+        .unwrap();
+
+    // A previous Apply can already have changed the staging view on a retry.
+    let add_file = |file_id| {
+        RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
+            files_to_add: vec![
+                FileMeta {
+                    region_id: source,
+                    file_id,
+                    ..Default::default()
+                }
+                .into(),
+            ],
+            ..Default::default()
+        }))
+    };
+    region
+        .manifest_ctx
+        .manifest_manager
+        .write()
+        .await
+        .update(add_file(FileId::random()), true)
+        .await
+        .unwrap();
+
+    reads.store(0, Ordering::Relaxed);
+    let result = engine.remap_manifests(request.clone()).await.unwrap();
+    assert_eq!(0, reads.load(Ordering::Relaxed));
+    let store = region.manifest_ctx.manifest_manager.read().await.store();
+    let blobs = store.staging_storage().blob_storage();
+    for id in [source, target] {
+        let bytes = blobs.get(&result.manifest_paths[&id]).await.unwrap();
+        let manifest = RegionManifest::decode(&bytes).unwrap();
+        assert_eq!(committed.files, manifest.files);
+        assert_eq!(
+            manifest.metadata.partition_expr.as_ref(),
+            Some(&request.new_partition_exprs[&id])
+        );
+    }
+
+    // A different staging directive cannot authorize reuse of this snapshot.
+    let mut other = request.clone();
+    other
+        .new_partition_exprs
+        .insert(source, range_expr("tag_0", 0, 40).as_json_str().unwrap());
+    reads.store(0, Ordering::Relaxed);
+    engine.remap_manifests(other).await.unwrap();
+    assert!(reads.load(Ordering::Relaxed) > 0);
+
+    // A retried remap must see a commit that landed without updating the local view.
+    let file_id = FileId::random();
+    let version = committed.manifest_version + 1;
+    publish_delta(
+        &env.get_object_store().unwrap(),
+        &region.access_layer().build_region_dir(source),
+        version,
+        encode_delta(add_file(file_id)).await,
+    )
+    .await;
+    let result = engine.remap_manifests(request.clone()).await.unwrap();
+    let bytes = blobs.get(&result.manifest_paths[&source]).await.unwrap();
+    let manifest = RegionManifest::decode(&bytes).unwrap();
+    assert_eq!(version, manifest.manifest_version);
+    assert!(manifest.files.contains_key(&file_id));
+
+    // Falling back to storage must not publish into an abandoned staging session.
+    *exit_on_list.lock().unwrap() = Some(region);
+    let err = engine.remap_manifests(request).await.unwrap_err();
+    assert_matches!(
+        err.into_inner().as_any().downcast_ref::<Error>().unwrap(),
+        Error::RegionBusy { .. }
+    );
+}
+
+#[rstest::rstest]
+#[case::enter_staging(false)]
+#[case::direct_promotion(true)]
+#[tokio::test]
+async fn test_merge_replay_cannot_overwrite_new_staging_session(#[case] direct: bool) {
+    use object_store::layers::mock;
+
+    use crate::test_util::Gate;
+
+    struct HeldLister {
+        inner: mock::Lister,
+        gate: Arc<Gate>,
+    }
+
+    impl mock::List for HeldLister {
+        async fn next(&mut self) -> mock::Result<Option<mock::Entry>> {
+            self.gate.pass().await;
+            self.inner.next().await
+        }
+    }
+
+    let gate = Arc::new(Gate::default());
+    let replay = gate.clone();
+    let layer = MockLayerBuilder::default()
+        .lister_factory(Arc::new(move |path, _, inner| {
+            if path.contains("/manifest/") {
+                Box::new(HeldLister {
+                    inner,
+                    gate: replay.clone(),
+                })
+            } else {
+                inner
+            }
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(layer);
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let source = RegionId::new(1, 1);
+    let other = RegionId::new(1, 2);
+    let target = RegionId::new(1, 3);
+    for id in [source, other] {
+        engine
+            .handle_request(
+                id,
+                RegionRequest::Create(CreateRequestBuilder::new().build()),
+            )
+            .await
+            .unwrap();
+    }
+    let enter = async || {
+        if direct {
+            engine
+                .set_region_role_state_gracefully(source, SettableRegionRoleState::StagingLeader)
+                .await
+                .unwrap();
+        } else {
+            engine
+                .handle_request(
+                    source,
+                    RegionRequest::EnterStaging(EnterStagingRequest {
+                        partition_directive: StagingPartitionDirective::RejectAllWrites,
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+    };
+    let request = |end| RemapManifestsRequest {
+        validate_only: false,
+        region_id: source,
+        input_regions: vec![source, other],
+        region_mapping: [(source, vec![target]), (other, vec![target])].into(),
+        new_partition_exprs: [(target, range_expr("tag_0", 0, end).as_json_str().unwrap())].into(),
+    };
+    enter().await;
+    gate.arm();
+    let old = request(50);
+    let old_engine = engine.clone();
+    let stale = tokio::spawn(async move { old_engine.remap_manifests(old).await });
+    gate.wait_entered().await;
+
+    // Publish a different expression at the same key before the old replay resumes.
+    engine
+        .set_region_role_state_gracefully(source, SettableRegionRoleState::Leader)
+        .await
+        .unwrap();
+    let region = engine.get_region(source).unwrap();
+    assert!(!region.is_staging());
+    enter().await;
+    let current = engine.remap_manifests(request(100)).await.unwrap();
+    gate.release();
+    let err = stale.await.unwrap().unwrap_err();
+    assert_matches!(
+        err.into_inner().as_any().downcast_ref::<Error>().unwrap(),
+        Error::RegionBusy { .. }
+    );
+    let store = region.manifest_ctx.manifest_manager.read().await.store();
+    let bytes = store
+        .staging_storage()
+        .blob_storage()
+        .get(&current.manifest_paths[&target])
+        .await
+        .unwrap();
+    let manifest = RegionManifest::decode(&bytes).unwrap();
+    assert_eq!(
+        manifest.metadata.partition_expr,
+        Some(range_expr("tag_0", 0, 100).as_json_str().unwrap())
+    );
+}
+
+#[tokio::test]
+async fn test_remap_replays_lost_response_before_later_commit() {
+    let faults = DeltaFaults::default();
+    let mut env = TestEnv::new().await.with_mock_layer(faults.layer());
+    let engine = env
+        .create_engine(MitoConfig {
+            manifest_checkpoint_distance: 0,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    let file_id = FileId::random();
+    let edit = RegionEdit {
+        files_to_add: vec![
+            FileMeta {
+                region_id,
+                file_id,
+                ..Default::default()
+            }
+            .into(),
+        ],
+        ..Default::default()
+    };
+    let (version, store) = {
+        let mut manager = region.manifest_ctx.manifest_manager.write().await;
+        faults.lose_next_response();
+        let action = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit));
+        manager.update(action, false).await.unwrap_err();
+        let version = manager
+            .update(crate::test_util::nop_action(), false)
+            .await
+            .unwrap();
+        assert_eq!(manager.manifest().manifest_version, version);
+        assert!(!manager.manifest().files.contains_key(&file_id));
+        (version, manager.store())
+    };
+    let expr = range_expr("tag_0", 0, 50).as_json_str().unwrap();
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::EnterStaging(EnterStagingRequest {
+                partition_directive: StagingPartitionDirective::UpdatePartitionExpr(expr.clone()),
+            }),
+        )
+        .await
+        .unwrap();
+    let result = engine
+        .remap_manifests(RemapManifestsRequest {
+            region_id,
+            input_regions: vec![region_id],
+            region_mapping: [(region_id, vec![region_id])].into(),
+            new_partition_exprs: [(region_id, expr)].into(),
+            validate_only: false,
+        })
+        .await
+        .unwrap();
+    let bytes = store
+        .staging_storage()
+        .blob_storage()
+        .get(&result.manifest_paths[&region_id])
+        .await
+        .unwrap();
+    let manifest = RegionManifest::decode(&bytes).unwrap();
+    assert_eq!(version, manifest.manifest_version);
+    assert!(manifest.files.contains_key(&file_id));
 }
 
 #[tokio::test]
