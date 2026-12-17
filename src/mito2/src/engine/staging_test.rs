@@ -1268,11 +1268,11 @@ async fn test_demotion_before_enter_staging_result_clears_partition_info() {
 
 #[rstest::rstest]
 #[case::before_publication(None)]
-#[case::checkpoint_object(Some(CheckpointTaskBlocker::block_checkpoint_write()))]
+#[case::checkpoint_object(Some(CheckpointTaskBlocker::block_checkpoint_object_write()))]
 #[case::checkpoint_pointer(Some(CheckpointTaskBlocker::block_last_checkpoint_write()))]
 #[case::cleanup(Some(CheckpointTaskBlocker::block_cleanup()))]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_enter_staging_waits_for_pending_checkpoint(
+async fn test_enter_staging_handles_pending_checkpoint(
     #[case] block_io: Option<(CheckpointTaskBlocker, MockLayer)>,
 ) {
     let env = TestEnv::new().await;

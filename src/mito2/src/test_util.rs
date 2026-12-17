@@ -190,7 +190,7 @@ impl CheckpointTaskBlocker {
     }
 
     /// Blocks the first write to a checkpoint object.
-    pub(crate) fn block_checkpoint_write() -> (Self, MockLayer) {
+    pub(crate) fn block_checkpoint_object_write() -> (Self, MockLayer) {
         Self::block_write(".checkpoint".to_string(), false)
     }
 

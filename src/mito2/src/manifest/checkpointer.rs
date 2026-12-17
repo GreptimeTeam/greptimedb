@@ -63,20 +63,22 @@ struct Inner {
     before_publish: Arc<Gate>,
 }
 
-/// Checks cancellation between chunks of JSON rather than locking the token on every field.
+/// Poll every 64 KiB to stop long encodes promptly without locking the token on every field.
+const CANCEL_CHECK_INTERVAL: usize = 64 * 1024;
+
 struct CheckpointWriter<'a> {
     bytes: Vec<u8>,
-    next_check: usize,
+    next_cancel_check_at: usize,
     state: &'a CancellableTaskState,
 }
 
 impl Write for CheckpointWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.bytes.len() >= self.next_check {
+        if self.bytes.len() >= self.next_cancel_check_at {
             if self.state.is_cancelled() {
                 return Err(io::Error::other("checkpoint cancelled"));
             }
-            self.next_check = self.bytes.len() + 64 * 1024;
+            self.next_cancel_check_at = self.bytes.len() + CANCEL_CHECK_INTERVAL;
         }
         self.bytes.write(buf)
     }
@@ -154,7 +156,7 @@ impl Inner {
         common_runtime::spawn_blocking_global(move || {
             let mut writer = CheckpointWriter {
                 bytes: Vec::new(),
-                next_check: 0,
+                next_cancel_check_at: 0,
                 state: &state,
             };
             checkpoint.encode_to(&mut writer)?;
@@ -280,7 +282,7 @@ impl Checkpointer {
     /// Returns true if cancellation fenced off publication and cleanup.
     ///
     /// Keep the handle: a stop or the next checkpoint still needs to reap the task.
-    pub(crate) fn cancel_before_publication(&self) -> bool {
+    pub(crate) fn try_cancel_before_publication(&self) -> bool {
         self.checkpoint_task
             .as_ref()
             .is_some_and(|task| task.state.request_cancel() != RequestCancelResult::TooLateToCancel)
@@ -355,5 +357,33 @@ impl Checkpointer {
     #[cfg(test)]
     pub(crate) fn pending_checkpoint_wait_started(&self) -> Arc<Notify> {
         self.pending_checkpoint_wait_started.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_checkpoint_writer_cancels_at_next_interval() {
+        let state = CancellableTaskState::new();
+        let mut writer = CheckpointWriter {
+            bytes: Vec::new(),
+            next_cancel_check_at: 0,
+            state: &state,
+        };
+        // Start the encode with JSON whitespace so the next poll falls inside the object.
+        writer
+            .write_all(&[b' '; CANCEL_CHECK_INTERVAL - 1])
+            .unwrap();
+        assert_eq!(RequestCancelResult::CancelIssued, state.request_cancel());
+        let checkpoint = RegionCheckpoint {
+            last_version: 1,
+            compacted_actions: 1,
+            checkpoint: None,
+        };
+        assert!(checkpoint.encode_to(&mut writer).is_err());
+        assert_eq!(CANCEL_CHECK_INTERVAL, writer.bytes.len());
+        assert!(!state.mark_commit_started());
     }
 }

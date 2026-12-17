@@ -889,7 +889,7 @@ impl RegionManifestManager {
     pub(crate) async fn cancel_pending_checkpoint(&mut self) {
         // A cancelled encoder can finish in the background. It can no longer write or
         // delete any object, so remap does not need to wait for it.
-        if !self.checkpointer.cancel_before_publication() {
+        if !self.checkpointer.try_cancel_before_publication() {
             self.wait_for_pending_checkpoint().await;
         }
     }
