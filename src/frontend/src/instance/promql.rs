@@ -53,8 +53,8 @@ use crate::error::{
 };
 use crate::instance::Instance;
 use crate::instance::promql::discovery::{
-    MetadataScanCandidate, PhysicalMetricMember, is_logical_metric_table,
-    logical_metric_label_scan, metric_tag_names, physical_metric_required_tags,
+    MetadataScanCandidate, PhysicalMetricMember, logical_metric_label_scan,
+    physical_metric_required_tags,
 };
 use crate::instance::promql::permission::check_metadata_permissions;
 
@@ -73,34 +73,18 @@ pub(super) fn remove_output_sort(plan: LogicalPlan) -> LogicalPlan {
     }
 }
 
-/// Returns the execution context for one Prometheus metadata label query.
+/// Returns the execution context for one native Prometheus metadata scan.
 ///
-/// Eligible metadata tag scans carry the intent; the caller's context stays
+/// Every native metadata scan carries the private marker, including zero-tag
+/// existence and `__name__`-filtered scans; the caller's context stays
 /// unmarked.
-fn metadata_label_query_context(ctx: &QueryContextRef, tag_scan: bool) -> QueryContextRef {
-    if !tag_scan {
-        return ctx.clone();
-    }
+fn metadata_label_query_context(ctx: &QueryContextRef) -> QueryContextRef {
     let mut execution_ctx = ctx.fork();
     execution_ctx.set_extension(
         PROMETHEUS_METADATA_LABEL_QUERY,
         PROMETHEUS_METADATA_LABEL_QUERY_VALUE,
     );
     Arc::new(execution_ctx)
-}
-
-/// Returns whether scanning `columns` on `table` is an ordinary logical metric
-/// tag scan eligible for the metadata distinct optimizer.
-///
-/// An empty column list is the zero-tag constant projection.
-fn is_metadata_distinct_tag_scan<C: AsRef<str>>(table: &TableRef, columns: &[C]) -> bool {
-    if columns.is_empty() || !is_logical_metric_table(table) {
-        return false;
-    }
-    let tag_names = metric_tag_names(table);
-    columns
-        .iter()
-        .all(|column| tag_names.iter().any(|tag| tag.as_str() == column.as_ref()))
 }
 
 impl Instance {
@@ -715,8 +699,7 @@ impl Instance {
         end: Option<SystemTime>,
         ctx: &QueryContextRef,
     ) -> Result<Vec<RecordBatch>> {
-        let execution_ctx =
-            metadata_label_query_context(ctx, is_metadata_distinct_tag_scan(&table, &tag_names));
+        let execution_ctx = metadata_label_query_context(ctx);
         let (scan_plan, conditions) = self.distinct_scan_input(&table, matchers)?;
         let logical_plan = promql::label_values::rewrite_series_labels_query(
             table, scan_plan, conditions, tag_names, start, end,
@@ -742,15 +725,9 @@ impl Instance {
         let scan_plan = self.table_scan_plan(&physical)?;
         let conditions = physical_metric_conditions(members, tag_matchers, scan_plan.schema())
             .context(PrometheusLabelValuesQueryPlanSnafu)?;
-        let tag_scan = !columns.is_empty()
-            && columns.iter().all(|column| {
-                members
-                    .iter()
-                    .any(|member| member.tag_names.contains(column))
-            });
         let mut columns = columns.to_vec();
         columns.insert(0, DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string());
-        let execution_ctx = metadata_label_query_context(ctx, tag_scan);
+        let execution_ctx = metadata_label_query_context(ctx);
         let logical_plan = promql::label_values::rewrite_series_labels_query(
             physical, scan_plan, conditions, columns, start, end,
         )
@@ -880,8 +857,6 @@ impl Instance {
         else {
             return Ok(Vec::new());
         };
-        let execution_ctx =
-            metadata_label_query_context(ctx, is_metadata_distinct_tag_scan(table, &[label_name]));
         let batches = self
             .scan_distinct_series_labels(
                 table.clone(),
@@ -889,7 +864,7 @@ impl Instance {
                 vec![label_name.to_string()],
                 start,
                 end,
-                &execution_ctx,
+                ctx,
             )
             .await?;
 
@@ -1248,29 +1223,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn metadata_label_query_context_marks_only_logical_metric_tag_scans() {
+    fn metadata_label_query_context_marks_every_native_metadata_scan() {
         let ctx: QueryContextRef = Arc::new(QueryContext::with("greptime", "public"));
-        let logical = metric_table_with_format(false, None);
-        let physical = metric_table_with_format(true, None);
-        let marked = |table: &TableRef, columns: &[String]| {
-            metadata_label_query_context(&ctx, is_metadata_distinct_tag_scan(table, columns))
-                .extension(PROMETHEUS_METADATA_LABEL_QUERY)
-                == Some(PROMETHEUS_METADATA_LABEL_QUERY_VALUE)
-        };
-
-        assert!(marked(&logical, &["host".to_string()]));
-        assert!(marked(&logical, &["host".to_string(), "zone".to_string()]));
-        assert!(!marked(&logical, &[]));
-        assert!(!marked(&logical, &["value".to_string()]));
-        assert!(!marked(
-            &logical,
-            &[DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string()]
-        ));
-        assert!(!marked(&physical, &["host".to_string()]));
-        assert!(!marked(
-            &physical,
-            &[DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string()]
-        ));
+        let marked = metadata_label_query_context(&ctx);
+        assert_eq!(
+            marked.extension(PROMETHEUS_METADATA_LABEL_QUERY),
+            Some(PROMETHEUS_METADATA_LABEL_QUERY_VALUE)
+        );
         assert_eq!(ctx.extension(PROMETHEUS_METADATA_LABEL_QUERY), None);
     }
 
