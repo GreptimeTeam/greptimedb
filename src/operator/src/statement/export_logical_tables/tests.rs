@@ -14,19 +14,116 @@
 
 use arrow::array::{
     ArrayRef, DictionaryArray, Float64Array, Int32Array, ListArray, StringArray, StructArray,
+    UInt32Array,
 };
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{Field, Schema, UInt32Type};
 use bytes::Bytes;
 use common_error::status_code::StatusCode;
-use common_recordbatch::{RecordBatch as GreptimeRecordBatch, RecordBatches};
+use common_recordbatch::{
+    RecordBatch as GreptimeRecordBatch, RecordBatches, SendableRecordBatchStream,
+};
+use datafusion::execution::DiskManager;
+use datafusion::execution::disk_manager::DiskManagerBuilder;
 use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use datafusion_common::config::SpillCompression;
 use table::test_util::EmptyTable;
 use table::test_util::table_info::test_table_info;
 
 use super::*;
+use crate::statement::export_logical_tables::memory::{ExportMemory, ExportMemoryLimits};
+use crate::statement::export_logical_tables::writers::ExportWriteBudget;
 
-fn table(id: u32, name: &str, fields: Vec<Field>, physical: bool) -> TableRef {
+/// Resources that exports of a process share.
+pub(crate) struct TestResources {
+    pub(crate) memory: Arc<ExportMemory>,
+    pub(crate) disk: Arc<DiskManager>,
+    pub(crate) compression: SpillCompression,
+}
+
+impl TestResources {
+    pub(crate) fn new(limits: ExportMemoryLimits, disk: DiskManagerBuilder) -> Self {
+        Self {
+            memory: ExportMemory::new(limits),
+            disk: Arc::new(disk.build().unwrap()),
+            compression: SpillCompression::Uncompressed,
+        }
+    }
+
+    pub(crate) async fn exporter(
+        &self,
+        unit: &LogicalTableExport,
+        destination: LogicalExportDestination,
+        limits: LogicalTableExportLimits,
+        token: &CancellationToken,
+    ) -> Result<TableExporter> {
+        let tables = unit.logical_tables.clone();
+        let spill = SpillBuckets::new(self.disk.clone(), self.compression, tables.len());
+        TableExporter::try_new(
+            tables,
+            destination,
+            limits,
+            self.memory.clone(),
+            spill,
+            token,
+        )
+        .await
+    }
+
+    pub(crate) async fn export(
+        &self,
+        unit: &LogicalTableExport,
+        stream: SendableRecordBatchStream,
+        destination: LogicalExportDestination,
+        limits: LogicalTableExportLimits,
+        token: &CancellationToken,
+    ) -> Result<LogicalTableExportSummary> {
+        self.exporter(unit, destination, limits, token)
+            .await?
+            .export(stream)
+            .await
+    }
+
+    /// Asserts that no export holds memory or temporary files.
+    pub(crate) fn assert_idle(&self) {
+        assert_eq!(self.memory.in_use(), (0, 0, 0));
+        assert_eq!(self.disk.used_disk_space(), 0);
+        assert_eq!(self.disk.spilling_progress().active_files_count, 0);
+    }
+}
+
+/// Limits that small exports do not reach.
+pub(crate) const AMPLE: ExportMemoryLimits = ExportMemoryLimits {
+    batch_bytes: 128 * 1024 * 1024,
+    encode_bytes: 256 * 1024 * 1024,
+    output_bytes: 128 * 1024 * 1024,
+    encode_workers: 4,
+};
+
+impl Default for TestResources {
+    fn default() -> Self {
+        Self::new(AMPLE, DiskManagerBuilder::default())
+    }
+}
+
+/// Exports to one file per table, and checks that all resources are released.
+async fn export_stream(
+    unit: &LogicalTableExport,
+    stream: SendableRecordBatchStream,
+    store: &ObjectStore,
+    limits: LogicalTableExportLimits,
+    token: &CancellationToken,
+) -> Result<LogicalTableExportSummary> {
+    let destination = LogicalExportDestination::Object(store.clone());
+    let resources = TestResources::default();
+    let result = resources
+        .export(unit, stream, destination, limits, token)
+        .await;
+    resources.assert_idle();
+    result
+}
+
+pub(crate) fn table(id: u32, name: &str, fields: Vec<Field>, physical: bool) -> TableRef {
     let schema = Arc::new(datatypes::schema::Schema::try_from(Schema::new(fields)).unwrap());
     let mut info = test_table_info(id, name, "public", "greptime", schema);
     info.meta.engine = METRIC_ENGINE_NAME.into();
@@ -104,7 +201,7 @@ fn batch(ids: Vec<Option<u32>>, hosts: Vec<Option<&str>>) -> RecordBatch {
     .unwrap()
 }
 
-fn stream(batches: Vec<RecordBatch>) -> SendableRecordBatchStream {
+pub(crate) fn stream(batches: Vec<RecordBatch>) -> SendableRecordBatchStream {
     let schema = Arc::new(datatypes::schema::Schema::try_from(batches[0].schema()).unwrap());
     let batches = batches
         .into_iter()
@@ -113,7 +210,7 @@ fn stream(batches: Vec<RecordBatch>) -> SendableRecordBatchStream {
     RecordBatches::try_new(schema, batches).unwrap().as_stream()
 }
 
-async fn read(store: &ObjectStore, path: &str) -> (SchemaRef, Vec<RecordBatch>) {
+pub(crate) async fn read(store: &ObjectStore, path: &str) -> (SchemaRef, Vec<RecordBatch>) {
     let bytes = store.read(path).await.unwrap().to_bytes();
     let builder = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
     let schema = builder.schema().clone();
@@ -130,7 +227,9 @@ async fn read(store: &ObjectStore, path: &str) -> (SchemaRef, Vec<RecordBatch>) 
 #[tokio::test]
 async fn single_table_plan_filters_other_routing_ids_before_export() {
     let mut unit = unit();
-    unit.logical_tables.retain(|id, _| *id == 1025);
+    Arc::get_mut(&mut unit.logical_tables)
+        .unwrap()
+        .retain(|id, _| *id == 1025);
     let schema = unit.physical_table.schema();
     let input = expand_export_batch(
         &batch(
@@ -213,54 +312,19 @@ async fn dictionary_null_values_write_the_logical_parquet_schema() {
     assert_eq!(hosts, vec![Some("host"), None, None, Some("host")]);
 }
 
-#[tokio::test]
-async fn dictionary_slices_share_backing_and_respect_budget() {
-    let input = batch(vec![Some(1025); 8192], vec![Some("host"); 8192])
+#[test]
+fn conversion_keeps_dictionaries_that_parquet_accepts() {
+    let input = batch(vec![Some(1025); 8], vec![Some("host"); 8])
         .project(&[2, 3, 1])
         .unwrap();
     let schema = unit().logical_tables[&1025].schema.clone();
-    let budget = ExportWriteBudget::new(1);
-    let token = CancellationToken::new();
-    let conversion = expand_bounded_slice(
-        input.clone(),
-        schema.clone(),
-        7,
-        8192,
-        1024 * 1024,
-        &budget,
-        &token,
-    );
-    tokio::pin!(conversion);
-    // Sharing an admitted batch completes without waiting for a conversion worker.
-    let std::task::Poll::Ready(result) = futures::poll!(&mut conversion) else {
-        panic!("compatible slice dispatched a conversion worker");
+    let output = convert_rows(&input.slice(1, 7), &schema).unwrap();
+    assert_eq!(output.num_rows(), 7);
+    let values = |batch: &RecordBatch| {
+        let dictionary = batch.column(0).as_dictionary::<UInt32Type>();
+        dictionary.values().clone()
     };
-    let (payload, rows) = result.unwrap();
-    assert_eq!(rows, 8185);
-    let input_values = input.column(0).as_dictionary::<UInt32Type>().values();
-    let output_values = payload
-        .batch
-        .column(0)
-        .as_dictionary::<UInt32Type>()
-        .values();
-    assert!(Arc::ptr_eq(input_values, output_values));
-    assert!(64 * 1024 * 1024 - budget.available().1 >= input.get_array_memory_size());
-    drop(payload);
-    assert_eq!(budget.available(), (1, 64 * 1024 * 1024));
-
-    // A batch which does not fit still takes the bounded conversion path.
-    let (payload, rows) =
-        expand_bounded_slice(input.clone(), schema.clone(), 7, 8192, 128, &budget, &token)
-            .await
-            .unwrap();
-    assert_eq!(rows, 1);
-    drop(payload);
-    assert!(
-        expand_bounded_slice(input, schema, 7, 8192, 1, &budget, &token)
-            .await
-            .is_err()
-    );
-    assert_eq!(budget.available(), (1, 64 * 1024 * 1024));
+    assert!(Arc::ptr_eq(&values(&input), &values(&output)));
 }
 
 #[test]
@@ -351,16 +415,16 @@ async fn packed_destination_reuses_backend_with_local_access_disabled() {
     .await
     .unwrap();
     let token = CancellationToken::new();
-    let summary = export_stream_managed(
-        &unit(),
-        stream(vec![batch(vec![Some(1025)], vec![Some("a")])]),
-        destination,
-        export_limits(),
-        &token,
-        ExportWriteBudget::new(1),
-    )
-    .await
-    .unwrap();
+    let summary = TestResources::default()
+        .export(
+            &unit(),
+            stream(vec![batch(vec![Some(1025)], vec![Some("a")])]),
+            destination,
+            export_limits(),
+            &token,
+        )
+        .await
+        .unwrap();
     assert_eq!(summary.rows, 1);
     assert_eq!(summary.files, 3);
     packed.finish(&token).await.unwrap();
@@ -387,14 +451,12 @@ async fn routes_across_batches_and_writes_empty_files() {
             vec![Some("a"), Some("b"), Some("unselected")],
         ),
     ];
-    let budget = ExportWriteBudget::new(4);
-    let result = export_stream_managed(
+    let result = export_stream(
         &unit,
         stream(batches),
-        LogicalExportDestination::Object(store.clone()),
+        &store,
         export_limits(),
         &CancellationToken::new(),
-        budget.clone(),
     )
     .await
     .unwrap();
@@ -425,21 +487,12 @@ async fn routes_across_batches_and_writes_empty_files() {
     let (schema, requests) = read(&store, "requests.parquet").await;
     assert_eq!(schema.fields(), unit.logical_tables[&1027].schema.fields());
     assert_eq!(requests[0].column(1).null_count(), 1);
-    assert_eq!(budget.available(), (4, 64 * 1024 * 1024));
 }
 
 #[tokio::test]
-async fn rejects_invalid_order_ids_and_resource_exhaustion() {
+async fn rejects_invalid_ids_and_resource_exhaustion() {
     let unit = unit();
     for (batches, limits, message) in [
-        (
-            vec![
-                batch(vec![Some(1027)], vec![Some("a")]),
-                batch(vec![Some(1025)], vec![Some("b")]),
-            ],
-            LogicalTableExportLimits::default(),
-            "not ordered",
-        ),
         (
             vec![batch(vec![None], vec![None])],
             LogicalTableExportLimits::default(),
@@ -569,7 +622,7 @@ fn validates_selected_schemas_and_projects_only_selected_columns() {
     ));
     assert!(matches!(
         unit.build_plan(None).unwrap(),
-        LogicalPlan::Sort(_)
+        LogicalPlan::TableScan(_)
     ));
     assert!(
         LogicalTableExport::try_new(unit.physical_table.clone(), &[selected.clone(), selected])
@@ -682,22 +735,23 @@ async fn supported_metric_types_parquet_roundtrip() {
             for packed in [false, true] {
                 let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
                 let writer = packed.then(|| PackedWriter::new(store.clone()).unwrap());
-                let summary = export_stream_managed(
-                    &unit,
-                    stream(vec![input.clone()]),
-                    match &writer {
-                        Some(writer) => LogicalExportDestination::Packed {
-                            writer: writer.clone(),
-                            written: Arc::default(),
-                        },
-                        None => LogicalExportDestination::Object(store.clone()),
+                let destination = match &writer {
+                    Some(writer) => LogicalExportDestination::Packed {
+                        writer: writer.clone(),
+                        written: Arc::default(),
                     },
-                    export_limits(),
-                    &CancellationToken::new(),
-                    ExportWriteBudget::new(1),
-                )
-                .await
-                .unwrap();
+                    None => LogicalExportDestination::Object(store.clone()),
+                };
+                let summary = TestResources::default()
+                    .export(
+                        &unit,
+                        stream(vec![input.clone()]),
+                        destination,
+                        export_limits(),
+                        &CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap();
                 assert_eq!(summary.rows, 2);
                 let batches = if let Some(writer) = writer {
                     writer.finish(&CancellationToken::new()).await.unwrap();
@@ -865,10 +919,13 @@ async fn cancellation_drains_storage_and_preserves_committed_files() {
         } else {
             (unit(), batch(vec![Some(1025)], vec![Some("a")]))
         };
-        let budget = ExportWriteBudget::new(1);
-        let mut limits = LogicalTableExportLimits::default();
-        limits.writer.flush_threshold_bytes = 1024 * 1024;
-        let export = export_stream_managed(
+        // One worker writes one small file at a time, so that one file is paused.
+        let limits = ExportMemoryLimits {
+            encode_workers: 1,
+            ..AMPLE
+        };
+        let resources = TestResources::new(limits, DiskManagerBuilder::default());
+        let export = resources.export(
             &unit,
             stream(vec![input]),
             match &packed {
@@ -878,28 +935,19 @@ async fn cancellation_drains_storage_and_preserves_committed_files() {
                 },
                 None => LogicalExportDestination::Object(store.clone()),
             },
-            limits,
+            LogicalTableExportLimits::default(),
             &cancellation,
-            budget.clone(),
         );
         tokio::pin!(export);
         tokio::select! {
             result = &mut export => panic!("export completed before the file open: {result:?}"),
             _ = started.notified() => {},
         }
-        if large {
-            assert!(budget.available().1 < 64 * 1024 * 1024);
-        }
-        let held = budget.available();
-        assert_eq!(held.0, 0);
         cancellation.cancel();
-        assert!(futures::poll!(&mut export).is_pending());
-        assert_eq!(budget.available().0, held.0);
-        if large {
-            // Cancelled admission releases its pending reservation; the worker
-            // still owns payload capacity while the storage operation is paused.
-            assert!(budget.available().1 < 64 * 1024 * 1024);
-        }
+        // The export owns its file until the paused storage operation has ended.
+        let paused = std::time::Duration::from_millis(100);
+        assert!(tokio::time::timeout(paused, &mut export).await.is_err());
+        assert!(resources.memory.in_use().2 > 0);
         release.notify_one();
         let result = export.await;
         assert!(matches!(
@@ -919,7 +967,7 @@ async fn cancellation_drains_storage_and_preserves_committed_files() {
             let (_, batches) = read(&store, "cpu.v1.parquet").await;
             assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
         }
-        assert_eq!(budget.available(), (1, 64 * 1024 * 1024));
+        resources.assert_idle();
     }
 }
 
@@ -968,9 +1016,13 @@ async fn metric_fallback_and_ordinary_preserve_ambiguous_commits() {
         );
     assert!(!store.info().capability().write_with_if_not_exists());
     let rows = || stream(vec![batch(vec![Some(1025)], vec![Some("a")])]);
+    let mut unit = unit();
+    Arc::get_mut(&mut unit.logical_tables)
+        .unwrap()
+        .retain(|id, _| *id == 1025);
     assert!(
         export_stream(
-            &unit(),
+            &unit,
             rows(),
             &store,
             export_limits(),
@@ -1076,35 +1128,7 @@ async fn validates_membership_by_table_route() {
 }
 
 #[tokio::test]
-async fn retained_backing_is_reserved_before_conversion_and_until_payload_drop() {
-    let input = batch(vec![Some(1025); 8192], vec![Some("shared"); 8192]);
-    let tiny = input.slice(0, 1);
-    let schema = Arc::new(Schema::new(vec![Field::new("host", DataType::Utf8, true)]));
-    let projected = tiny.project(&[2]).unwrap();
-    let full = input.project(&[2]).unwrap().get_array_memory_size();
-    assert_eq!(projected.get_array_memory_size(), full);
-    let budget = ExportWriteBudget::new(1);
-    let token = CancellationToken::new();
-    let blocker = budget.reserve(64 * 1024 * 1024, &token).await.unwrap();
-    let convert = expand_bounded_slice(projected, schema, 0, 1, 1024, &budget, &token);
-    tokio::pin!(convert);
-    assert!(futures::poll!(&mut convert).is_pending());
-    drop(blocker);
-    let (payload, rows) = convert.await.unwrap();
-    assert_eq!(rows, 1);
-    assert!(matches!(
-        payload.batch.column(0).data_type(),
-        DataType::Dictionary(_, _)
-    ));
-    // The retained dictionary shares its input buffers, so they are charged once.
-    assert!(64 * 1024 * 1024 - budget.available().1 >= full);
-    drop(payload);
-    assert_eq!(budget.available(), (1, 64 * 1024 * 1024));
-    assert!(budget.reserve(64 * 1024 * 1024 + 1, &token).await.is_err());
-}
-
-#[tokio::test]
-async fn groups_and_ordinary_files_share_writer_admission_and_drain() {
+async fn groups_and_ordinary_files_bound_open_files_and_drain() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use object_store::layers::mock::{Metadata, MockLayerBuilder, MockWriterFactory, oio};
@@ -1136,7 +1160,7 @@ async fn groups_and_ordinary_files_share_writer_admission_and_drain() {
             self.inner.abort().await
         }
     }
-    for parallelism in [1, 4] {
+    for encode_workers in [1, 4] {
         for cancel in [false, true] {
             let active = Arc::new(AtomicUsize::new(0));
             let peak = Arc::new(AtomicUsize::new(0));
@@ -1169,12 +1193,18 @@ async fn groups_and_ordinary_files_share_writer_admission_and_drain() {
                         .build()
                         .unwrap(),
                 );
-            let budget = ExportWriteBudget::new(parallelism);
+            let limits = ExportMemoryLimits {
+                batch_bytes: 1024 * 1024,
+                encode_bytes: 1024 * 1024,
+                output_bytes: 128 * 1024 * 1024,
+                encode_workers,
+            };
+            let resources = TestResources::new(limits, DiskManagerBuilder::default());
             let token = CancellationToken::new();
             let mut a = unit();
             let mut b = unit();
             for (group, unit) in [("a", &mut a), ("b", &mut b)] {
-                for table in unit.logical_tables.values_mut() {
+                for table in Arc::get_mut(&mut unit.logical_tables).unwrap().values_mut() {
                     table.output.path = format!("{group}/{}", table.output.path);
                 }
             }
@@ -1184,6 +1214,16 @@ async fn groups_and_ordinary_files_share_writer_admission_and_drain() {
                     vec![Some("a"), Some("b")],
                 )])
             };
+            let export = |unit| {
+                resources.export(
+                    unit,
+                    rows(),
+                    LogicalExportDestination::Object(store.clone()),
+                    export_limits(),
+                    &token,
+                )
+            };
+            let budget = ExportWriteBudget::new(1);
             let ordinary = async {
                 let _permit = budget.writer(&token).await?;
                 stream_to_managed_parquet(
@@ -1195,52 +1235,33 @@ async fn groups_and_ordinary_files_share_writer_admission_and_drain() {
                 )
                 .await
             };
-            let work = async {
-                tokio::join!(
-                    export_stream_managed(
-                        &a,
-                        rows(),
-                        LogicalExportDestination::Object(store.clone()),
-                        export_limits(),
-                        &token,
-                        budget.clone(),
-                    ),
-                    export_stream_managed(
-                        &b,
-                        rows(),
-                        LogicalExportDestination::Object(store.clone()),
-                        export_limits(),
-                        &token,
-                        budget.clone(),
-                    ),
-                    ordinary,
-                )
-            };
+            let work = async { tokio::join!(export(&a), export(&b), ordinary) };
             tokio::pin!(work);
             tokio::select! {
-                _ = started.acquire_many(parallelism as u32) => {},
+                _ = started.acquire_many(3) => {},
                 result = &mut work => panic!("completed while close paused: {result:?}"),
             }
-            assert_eq!(budget.available().0, 0);
-            assert_eq!(peak.load(Ordering::SeqCst), parallelism);
             if cancel {
                 token.cancel();
             }
-            assert!(futures::poll!(&mut work).is_pending());
-            release.add_permits(10);
+            let paused = std::time::Duration::from_millis(50);
+            assert!(tokio::time::timeout(paused, &mut work).await.is_err());
+            release.add_permits(7);
             let (a, b, ordinary) = work.await;
             assert_eq!(a.is_err(), cancel);
             assert_eq!(b.is_err(), cancel);
             assert_eq!(ordinary.is_err(), cancel);
             assert_eq!(active.load(Ordering::SeqCst), 0);
-            assert!(peak.load(Ordering::SeqCst) <= parallelism);
-            assert_eq!(budget.available(), (parallelism, 64 * 1024 * 1024));
+            // A full buffer of each of the two tables with rows may stream to a file.
+            assert!(peak.load(Ordering::SeqCst) <= 2 * (encode_workers + 2) + 1);
+            resources.assert_idle();
+            assert_eq!(budget.available(), (1, 64 * 1024 * 1024));
         }
     }
 }
 
-#[tokio::test]
-async fn nested_dictionary_conversion_limits_child_ranges_and_charges_null_parents() {
+#[test]
+fn nested_dictionary_conversion_limits_child_ranges_and_charges_null_parents() {
     let values = Arc::new(DictionaryArray::<UInt32Type>::new(
         UInt32Array::from(vec![0; 1024]),
         Arc::new(StringArray::from(vec!["x".repeat(4096)])),
@@ -1257,25 +1278,11 @@ async fn nested_dictionary_conversion_limits_child_ranges_and_charges_null_paren
         DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
         true,
     )]));
-    let budget = ExportWriteBudget::new(1);
-    let (payload, rows) = expand_bounded_slice(
-        input,
-        schema,
-        1,
-        2,
-        8192,
-        &budget,
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(rows, 1);
-    assert!(payload.batch.get_array_memory_size() < 16384);
-    let list = payload.batch.column(0).as_list::<i32>();
+    let output = convert_rows(&input.slice(1, 1), &schema).unwrap();
+    assert!(output.get_array_memory_size() < 16384);
+    let list = output.column(0).as_list::<i32>();
     assert_eq!(list.value_offsets(), &[0, 1]);
     assert_eq!(list.values().as_string::<i32>().value(0), "x".repeat(4096));
-    drop(payload);
-    assert_eq!(budget.available(), (1, 64 * 1024 * 1024));
 
     let values = Arc::new(DictionaryArray::<UInt32Type>::new(
         UInt32Array::from(vec![0]),
@@ -1293,33 +1300,4 @@ async fn nested_dictionary_conversion_limits_child_ranges_and_charges_null_paren
     );
     let input = RecordBatch::try_from_iter([("struct", Arc::new(structure) as ArrayRef)]).unwrap();
     assert!(rows_within_budget(&input, 0, 1, 128, &[]).is_err());
-}
-
-#[tokio::test]
-async fn completed_table_workers_are_reaped_during_admission() {
-    for parallelism in [1, 4] {
-        let mut unit = unit();
-        let file = unit.logical_tables.get_mut(&1025).unwrap();
-        let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
-        let budget = ExportWriteBudget::new(parallelism);
-        let token = CancellationToken::new();
-        let mut writers = TableWriters::new(budget.clone());
-        for id in 0..64 {
-            file.output.path = format!("empty-{id}.parquet");
-            writers
-                .open(
-                    id,
-                    file,
-                    &LogicalExportDestination::Object(store.clone()),
-                    export_limits(),
-                    &token,
-                )
-                .await
-                .unwrap();
-            assert!(writers.pending_tasks() <= parallelism + 1);
-        }
-        writers.drain(Ok(()), &token).await.unwrap();
-        assert_eq!(writers.pending_tasks(), 0);
-        assert_eq!(budget.available(), (parallelism, 64 * 1024 * 1024));
-    }
 }

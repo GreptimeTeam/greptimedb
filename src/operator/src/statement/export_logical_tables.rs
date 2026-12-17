@@ -19,34 +19,34 @@
 //! exclusively by the export attempt. Completion and cleanup of closed files
 //! belong to the caller's chunk protocol, not individual file completion.
 
+mod demux;
+mod exporter;
 pub(crate) mod memory;
+mod spill;
 pub(crate) mod writers;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use arrow::array::{Array, ArrayRef, AsArray, ListArray, StructArray, UInt32Array};
+use arrow::array::{Array, ArrayRef, AsArray, ListArray, StructArray};
 use arrow::buffer::OffsetBuffer;
 use arrow::compute::{cast, take};
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow::downcast_dictionary_array;
 use arrow::record_batch::RecordBatch;
 use common_datasource::object_store::{
     LocalFileAccess, RemoteStorageAccess, build_backend_for_write,
 };
-use common_datasource::packed_writer::{PackedTableWriter, PackedWriterRef};
-use common_datasource::parquet_writer::{
-    ParquetCreationPolicy, ParquetFileWriter, ParquetWriterLimits,
-};
+use common_datasource::packed_writer::{self, PackedTableWriter, PackedWriterRef};
+use common_datasource::parquet_row_group::{RowGroupEncoder, RowGroupFile};
+use common_datasource::parquet_writer::{ParquetCreationPolicy, ParquetWriterLimits};
 use common_meta::key::table_route::{TableRouteManager, TableRouteValue};
 use common_query::OutputData;
-use common_recordbatch::SendableRecordBatchStream;
 use common_time::range::TimestampRange;
 use datafusion::datasource::DefaultTableSource;
 use datafusion_common::TableReference as DfTableReference;
 use datafusion_expr::{LogicalPlan, LogicalPlanBuilder, col, lit};
-use futures::StreamExt;
 use object_store::ObjectStore;
 use object_store::layers::WrittenBytesLayer;
 use query::options::with_bulk_once_scans;
@@ -59,25 +59,26 @@ use store_api::metric_engine_consts::{
 use table::TableRef;
 use table::metadata::TableId;
 use table::table::adapter::DfTableProviderAdapter;
-use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{self, InvalidLogicalTableExportSnafu, LogicalTableExportResourceSnafu, Result};
 use crate::statement::StatementExecutor;
 use crate::statement::database_copy::DatabaseExportFile;
-use crate::statement::export_logical_tables::writers::{ExportWriteBudget, Payload, TableWriters};
+use crate::statement::export_logical_tables::exporter::TableExporter;
+use crate::statement::export_logical_tables::spill::SpillBuckets;
 use crate::statement::export_timing::{ExportJobStats, ExportJobTimer};
 
-/// Export preprocessing and per-file limits. Query memory and spill remain
-/// governed by the query engine.
+/// Export preprocessing and per-file limits. Query memory remains governed by the
+/// query engine.
 /// Batch checks happen after allocation; flush thresholds are not hard RSS caps.
 #[derive(Clone, Copy, Debug)]
 pub struct LogicalTableExportLimits {
     /// Maximum retained scan batch before routing.
     pub input_batch_bytes: usize,
-    /// Maximum estimated expanded logical values in one conversion slice.
+    /// Maximum estimated expanded logical values in one row group.
     pub conversion_bytes: usize,
-    /// Limits owned by the single-file Parquet writer.
+    /// Limits of one Parquet file. A row group is encoded once its buffered scan
+    /// rows reach the flush threshold.
     pub writer: ParquetWriterLimits,
 }
 
@@ -85,11 +86,13 @@ impl Default for LogicalTableExportLimits {
     fn default() -> Self {
         Self {
             input_batch_bytes: 64 * 1024 * 1024,
-            conversion_bytes: 1024 * 1024,
+            conversion_bytes: 64 * 1024 * 1024,
             writer: ParquetWriterLimits {
                 row_group_rows: 1024 * 1024,
                 flush_threshold_bytes: 8 * 1024 * 1024,
-                max_row_groups: 4096,
+                // Row groups of narrow tables reach the threshold after about 300,000
+                // rows, so this allows files of over 4 billion rows.
+                max_row_groups: 16384,
             },
         }
     }
@@ -113,7 +116,7 @@ impl LogicalTableExportLimits {
 pub struct LogicalTableExport {
     physical_table: TableRef,
     scan_projection: Vec<usize>,
-    logical_tables: BTreeMap<TableId, LogicalTableProjection>,
+    logical_tables: Arc<BTreeMap<TableId, LogicalTableProjection>>,
 }
 
 pub(crate) struct LogicalTableProjection {
@@ -232,7 +235,7 @@ impl LogicalTableExport {
         Ok(Self {
             physical_table: physical,
             scan_projection,
-            logical_tables,
+            logical_tables: Arc::new(logical_tables),
         })
     }
 
@@ -296,12 +299,6 @@ impl LogicalTableExport {
                 .filter(filter)
                 .context(error::BuildDfLogicalPlanSnafu)?;
         }
-        // A single selected table has a constant routing key after filtering.
-        if self.logical_tables.len() > 1 {
-            builder = builder
-                .sort(vec![col(TABLE_ID).sort(true, false)])
-                .context(error::BuildDfLogicalPlanSnafu)?;
-        }
         builder.build().context(error::BuildDfLogicalPlanSnafu)
     }
 }
@@ -317,7 +314,7 @@ pub struct LogicalTableExportSummary {
 impl StatementExecutor {
     /// Export selected logical tables to a fresh directory using one physical query.
     /// The caller bounds concurrent units and owns retry/cleanup of this directory.
-    /// Cancellation waits for in-flight I/O before aborting the active upload.
+    /// Cancellation waits for in-flight I/O before aborting the open files.
     /// Closed files remain an incomplete chunk until the caller publishes its
     /// completion state.
     #[allow(clippy::too_many_arguments)]
@@ -339,7 +336,6 @@ impl StatementExecutor {
             limits,
             &cancellation.child_token(),
             query_ctx,
-            ExportWriteBudget::new(1),
             None,
         )
         .await
@@ -356,17 +352,24 @@ impl StatementExecutor {
         limits: LogicalTableExportLimits,
         cancellation: &CancellationToken,
         query_ctx: QueryContextRef,
-        budget: Arc<ExportWriteBudget>,
         packed: Option<PackedWriterRef>,
     ) -> Result<(LogicalTableExportSummary, ExportJobStats)> {
         let timer = ExportJobTimer::start();
         limits.validate()?;
-        let (destination, stream) = tokio::select! {
+        let (exporter, stream) = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return error::LogicalTableExportCancelledSnafu.fail(),
             result = async {
                 unit.validate_table_routes(self.table_metadata_manager.table_route_manager()).await?;
                 let destination = LogicalExportDestination::new(directory, connection, &self.local_file_access, &self.remote_storage_access, packed, timer.written_bytes()).await?;
+                let state = self.query_engine.engine_state().session_state();
+                let spill = SpillBuckets::new(
+                    state.runtime_env().disk_manager.clone(),
+                    state.config_options().execution.spill_compression,
+                    unit.logical_tables.len(),
+                );
+                // Waits for other exports before the scan starts to hold resources.
+                let exporter = TableExporter::try_new(unit.logical_tables.clone(), destination, limits, self.export_memory.clone(), spill, cancellation).await?;
                 let output = timer.scan(self.query_engine.execute(unit.build_plan(time_range)?, with_bulk_once_scans(&query_ctx)))
                     .await.context(error::ExecLogicalPlanSnafu)?;
                 let stream = match output.data {
@@ -374,11 +377,10 @@ impl StatementExecutor {
                     OutputData::RecordBatches(batches) => batches.as_stream(),
                     _ => return error::UnexpectedSnafu { violated: "expected physical query rows" }.fail(),
                 };
-                Ok((destination, timer.wrap(stream)))
+                Ok((exporter, timer.wrap(stream)))
             } => result?,
         };
-        let summary =
-            export_stream_managed(unit, stream, destination, limits, cancellation, budget).await?;
+        let summary = exporter.export(stream).await?;
         let name = format!(
             "{} ({} logical tables)",
             unit.physical_table.table_info().name,
@@ -391,6 +393,7 @@ impl StatementExecutor {
 
 /// Uses a per-unit backend for files or the request-owned packed destination.
 /// `written` receives the bytes this unit's streams hand to the pack.
+#[derive(Clone)]
 pub(crate) enum LogicalExportDestination {
     Object(ObjectStore),
     Packed {
@@ -427,52 +430,67 @@ impl LogicalExportDestination {
             store.layer(WrittenBytesLayer::new(written.clone())),
         ))
     }
-}
+    /// Returns the most encoded bytes that one open file retains.
+    fn max_retained_bytes(&self) -> usize {
+        match self {
+            Self::Object(store) => packed_writer::max_retained_bytes(store),
+            Self::Packed { writer, .. } => writer.max_retained_bytes(),
+        }
+    }
 
-#[cfg(test)]
-async fn export_stream(
-    unit: &LogicalTableExport,
-    stream: SendableRecordBatchStream,
-    store: &ObjectStore,
-    limits: LogicalTableExportLimits,
-    cancellation: &CancellationToken,
-) -> Result<LogicalTableExportSummary> {
-    export_stream_managed(
-        unit,
-        stream,
-        LogicalExportDestination::Object(store.clone()),
-        limits,
-        &cancellation.child_token(),
-        ExportWriteBudget::new(1),
-    )
-    .await
-}
-
-async fn export_stream_managed(
-    unit: &LogicalTableExport,
-    stream: SendableRecordBatchStream,
-    destination: LogicalExportDestination,
-    limits: LogicalTableExportLimits,
-    cancellation: &CancellationToken,
-    budget: Arc<ExportWriteBudget>,
-) -> Result<LogicalTableExportSummary> {
-    let mut writers = TableWriters::new(budget.clone());
-    let result = write_tables(
-        unit,
-        stream,
-        &destination,
-        limits,
-        cancellation,
-        &mut writers,
-        &budget,
-    )
-    .await;
-    let (summary, result) = match result {
-        Ok(summary) => (summary, Ok(())),
-        Err(error) => (LogicalTableExportSummary::default(), Err(error)),
-    };
-    writers.drain(result, cancellation).await?;
-    Ok(summary)
+    /// Opens the file of a table. An existing object is never overwritten.
+    async fn open(
+        &self,
+        table_id: TableId,
+        table: &LogicalTableProjection,
+        limits: ParquetWriterLimits,
+        max_pending_reorders: usize,
+    ) -> Result<(RowGroupFile, RowGroupEncoder)> {
+        let schema = table.schema.clone();
+        let store = match self {
+            Self::Object(store) => store,
+            Self::Packed { writer, written } => {
+                let packed =
+                    PackedTableWriter::new(writer.clone(), table.name.clone(), table_id, false)
+                        .with_written_bytes(written.clone());
+                let path = packed.path().to_owned();
+                return RowGroupFile::open_packed(
+                    schema,
+                    Some(limits),
+                    max_pending_reorders,
+                    packed,
+                )
+                .map_err(|error| map_writer_error(error, &path));
+            }
+        };
+        let path = &table.output.path;
+        let conditional = store.info().capability().write_with_if_not_exists();
+        if !conditional {
+            ensure!(
+                !store
+                    .exists(path)
+                    .await
+                    .context(error::ReadObjectSnafu { path })?,
+                InvalidLogicalTableExportSnafu {
+                    reason: format!("output already exists: {path}")
+                }
+            );
+        }
+        RowGroupFile::open_with_creation(
+            schema,
+            store.clone(),
+            path,
+            Some(limits),
+            max_pending_reorders,
+            if conditional {
+                ParquetCreationPolicy::IfNotExists
+            } else {
+                ParquetCreationPolicy::Overwrite
+            },
+        )
+        .await
+        .map_err(|error| map_writer_error(error, path))
+    }
 }
 
 fn check_cancelled(cancellation: &CancellationToken) -> Result<()> {
@@ -483,274 +501,35 @@ fn check_cancelled(cancellation: &CancellationToken) -> Result<()> {
     Ok(())
 }
 
-async fn write_tables(
-    unit: &LogicalTableExport,
-    mut stream: SendableRecordBatchStream,
-    destination: &LogicalExportDestination,
-    limits: LogicalTableExportLimits,
-    cancellation: &CancellationToken,
-    writers: &mut TableWriters,
-    budget: &ExportWriteBudget,
-) -> Result<LogicalTableExportSummary> {
-    let id_index =
-        stream
-            .schema()
-            .column_index_by_name(TABLE_ID)
-            .context(error::UnexpectedSnafu {
-                violated: "physical query omitted __table_id",
-            })?;
-    let mut summary = LogicalTableExportSummary::default();
-    let mut previous = None;
-    let mut written = BTreeSet::new();
-    loop {
-        let batch = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => return error::LogicalTableExportCancelledSnafu.fail(),
-            batch = stream.next() => batch,
-        };
-        let Some(batch) = batch else {
-            break;
-        };
-        let batch = batch
-            .context(error::BuildRecordBatchSnafu)?
-            .into_df_record_batch();
-        ensure!(
-            batch.get_array_memory_size() <= limits.input_batch_bytes,
-            LogicalTableExportResourceSnafu {
-                reason: "scan batch exceeds input byte budget"
-            }
-        );
-        let ids = batch
-            .column(id_index)
-            .as_any()
-            .downcast_ref::<UInt32Array>()
-            .context(error::UnexpectedSnafu {
-                violated: "__table_id must be UInt32",
-            })?;
-        ensure!(
-            ids.null_count() == 0,
-            error::UnexpectedSnafu {
-                violated: "null __table_id"
-            }
-        );
-        let mut start = 0;
-        while start < batch.num_rows() {
-            check_cancelled(cancellation)?;
-            let id = ids.value(start);
-            ensure!(
-                previous.is_none_or(|last| last <= id),
-                error::UnexpectedSnafu {
-                    violated: "physical query is not ordered by __table_id"
-                }
-            );
-            previous = Some(id);
-            let mut end = start + 1;
-            while end < batch.num_rows() && ids.value(end) == id {
-                end += 1;
-            }
-            if writers.table_id().is_some_and(|last| last != id) {
-                writers.close_input();
-            }
-            check_cancelled(cancellation)?;
-            if let Some(file) = unit.logical_tables.get(&id) {
-                if writers.table_id().is_none() {
-                    writers
-                        .open(id, file, destination, limits, cancellation)
-                        .await?;
-                    written.insert(id);
-                    summary.files += 1;
-                }
-                let projected = batch
-                    .project(&file.projection)
-                    .context(error::ProjectSchemaSnafu)?;
-                let mut offset = start;
-                while offset < end {
-                    let (expanded, consumed) = expand_bounded_slice(
-                        projected.clone(),
-                        file.schema.clone(),
-                        offset,
-                        end,
-                        limits.conversion_bytes,
-                        budget,
-                        cancellation,
-                    )
-                    .await?;
-                    check_cancelled(cancellation)?;
-                    writers.send(expanded, cancellation).await?;
-                    check_cancelled(cancellation)?;
-                    offset += consumed;
-                    summary.rows += consumed;
-                }
-            } else {
-                summary.skipped_rows += end - start;
-            }
-            start = end;
+/// Returns whether Parquet accepts `array` as a `target` column without expanding its
+/// dictionary.
+fn is_writable(array: &ArrayRef, target: &DataType) -> bool {
+    match array.data_type() {
+        DataType::Dictionary(_, value) => {
+            value.as_ref() == target && matches!(target, DataType::Utf8 | DataType::LargeUtf8)
         }
-    }
-    writers.close_input();
-    for (&id, file) in &unit.logical_tables {
-        if !written.contains(&id) {
-            check_cancelled(cancellation)?;
-            writers
-                .open(id, file, destination, limits, cancellation)
-                .await?;
-            writers.close_input();
-            summary.files += 1;
-        }
-    }
-    check_cancelled(cancellation)?;
-    Ok(summary)
-}
-
-struct ActiveWriter {
-    path: String,
-    writer: ParquetFileWriter,
-}
-
-impl ActiveWriter {
-    fn open_packed(
-        table: &LogicalTableProjection,
-        id: u32,
-        limits: LogicalTableExportLimits,
-        shared: PackedWriterRef,
-        written: Arc<AtomicU64>,
-    ) -> Result<Self> {
-        let packed = PackedTableWriter::new(shared, table.name.clone(), id, false)
-            .with_written_bytes(written);
-        let path = packed.path().to_owned();
-        let writer =
-            ParquetFileWriter::open_packed(table.schema.clone(), Some(limits.writer), packed)
-                .map_err(|e| map_writer_error(e, &path))?;
-        Ok(Self { path, writer })
-    }
-
-    async fn open(
-        table: &LogicalTableProjection,
-        store: &ObjectStore,
-        limits: LogicalTableExportLimits,
-    ) -> Result<Self> {
-        let path = table.output.path.clone();
-        let conditional = store.info().capability().write_with_if_not_exists();
-        if !conditional {
-            ensure!(
-                !store
-                    .exists(&path)
-                    .await
-                    .context(error::ReadObjectSnafu { path: &path })?,
-                InvalidLogicalTableExportSnafu {
-                    reason: format!("output already exists: {path}")
-                }
-            );
-        }
-        let writer = ParquetFileWriter::open_with_creation(
-            table.schema.clone(),
-            store.clone(),
-            &path,
-            1,
-            Some(limits.writer),
-            if conditional {
-                ParquetCreationPolicy::IfNotExists
-            } else {
-                ParquetCreationPolicy::Overwrite
-            },
-        )
-        .await
-        .map_err(|error| map_writer_error(error, &path))?;
-        Ok(Self { path, writer })
+        data_type => data_type == target,
     }
 }
 
-async fn expand_bounded_slice(
-    batch: RecordBatch,
-    schema: SchemaRef,
-    start: usize,
-    end: usize,
-    requested: usize,
-    budget: &ExportWriteBudget,
-    cancellation: &CancellationToken,
-) -> Result<(Payload, usize)> {
-    let (conversion, retained) = ExportWriteBudget::conversion_budget(
-        batch.get_array_memory_size(),
-        batch.num_columns(),
-        requested,
-    )?;
-    // Parquet accepts compatible string dictionaries without expanding their values.
+/// Converts projected scan rows to a logical `schema`, except for dictionaries that
+/// Parquet accepts as they are.
+fn convert_rows(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     let fields = schema
         .fields()
         .iter()
         .zip(batch.columns())
         .map(|(field, array)| {
-            if let DataType::Dictionary(_, value) = array.data_type()
-                && value.as_ref() == field.data_type()
-                && matches!(value.as_ref(), DataType::Utf8 | DataType::LargeUtf8)
-            {
-                Arc::new(
-                    field
-                        .as_ref()
-                        .clone()
-                        .with_data_type(array.data_type().clone()),
-                )
+            if is_writable(array, field.data_type()) {
+                let data_type = array.data_type().clone();
+                Arc::new(field.as_ref().clone().with_data_type(data_type))
             } else {
                 field.clone()
             }
         })
         .collect::<Vec<_>>();
-    let schema = Arc::new(arrow::datatypes::Schema::new_with_metadata(
-        fields,
-        schema.metadata().clone(),
-    ));
-    // Sharing compatible arrays needs no CPU conversion. Keep the size check on
-    // this task only when its dictionary inspection is bounded.
-    if start < end
-        && batch
-            .columns()
-            .iter()
-            .zip(schema.fields())
-            .all(|(array, field)| array.data_type() == field.data_type())
-        && let Some(estimated) = estimate_batch_bytes_upper_bound(&batch, end - start, &[])?
-        && estimated <= conversion
-    {
-        let reservation = retained.saturating_add(estimated.saturating_mul(4));
-        let permit = budget.reserve(reservation, cancellation).await?;
-        return convert_slice_payload(batch, schema, start, end - start, reservation, permit);
-    }
-    let input = batch.clone();
-    let (len, estimated) = common_runtime::spawn_blocking_global(move || {
-        rows_within_budget(&input, start, end, conversion, &[])
-    })
-    .await
-    .context(error::JoinTaskSnafu)??;
-    let reservation = retained.saturating_add(estimated.saturating_mul(4));
-    let permit = budget.reserve(reservation, cancellation).await?;
-    common_runtime::spawn_blocking_global(move || {
-        convert_slice_payload(batch, schema, start, len, reservation, permit)
-    })
-    .await
-    .context(error::JoinTaskSnafu)?
-}
-
-fn convert_slice_payload(
-    batch: RecordBatch,
-    schema: SchemaRef,
-    start: usize,
-    len: usize,
-    reservation: usize,
-    permit: OwnedSemaphorePermit,
-) -> Result<(Payload, usize)> {
-    let expanded = expand_export_batch(&batch.slice(start, len), schema)?;
-    ensure!(
-        expanded.get_array_memory_size() <= reservation,
-        LogicalTableExportResourceSnafu {
-            reason: "converted backing buffers exceed reservation"
-        }
-    );
-    Ok((
-        Payload {
-            batch: expanded,
-            permit,
-        },
-        len,
-    ))
+    let schema = Schema::new_with_metadata(fields, schema.metadata().clone());
+    expand_export_batch(batch, Arc::new(schema))
 }
 
 /// Limits nested casts to selected children: Arrow's List cast otherwise expands

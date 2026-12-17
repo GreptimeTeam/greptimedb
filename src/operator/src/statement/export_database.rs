@@ -250,12 +250,11 @@ impl StatementExecutor {
                                 LogicalTableExportLimits::default(),
                                 &token,
                                 ctx,
-                                budget,
                                 packed,
                             )
                             .await?;
                         info!(
-                            "Export job finished: {stats} (Metric group: write includes demux, conversion and write-budget waits)"
+                            "Export job finished: {stats} (Metric group: write includes demux, conversion and export memory waits)"
                         );
                         Ok(stats)
                     }
