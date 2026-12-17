@@ -1,0 +1,154 @@
+src/meta-srv/src/gc/mock/misc.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 22,24,118-120
+src/meta-client/src/client/metrics.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 1-24
+src/mito2/src/worker/handle_catchup.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 51,212-213,368-370,845-848
+src/meta-client/src/client/load_balance.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 15-16,18-101,119-127,130-236
+  s_65c3d8db9d2f8f::t_5900e60c38af48 237
+src/mito2/src/gc/worker_test.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 47,666,702-703,708-713,715-717,719-725,741-743,745-753,756-767
+src/common/recordbatch/src/filter/predicate.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 17,29-30,33,35,56,120-132,213,307-493,713-715,717,763-766,807-1151,1205
+src/mito2/src/series_index/columnar/writer/merge.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 1-295
+src/mito2/src/region.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 26,403-404,414,418-421,2727-2732
+  s_65c3d8db9d2f8f::t_ced6249589bb58 2733
+src/meta-srv/src/gc/handler.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 404-407,517-642
+  s_65c3d8db9d2f8f::t_3c15241024d19d 643
+src/mito-codec/src/row_converter/sparse.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 157-173,1058-1061,1092-1095
+src/mito2/src/series_index/columnar/tests.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 38,45,50,52,2320-2329,2334,2336,2378,2413-2564
+  s_65c3d8db9d2f8f::t_fc25c919119c55 2565
+src/sql/src/statements/statement.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 241
+src/query/src/sql.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 1339-1342
+src/sql/src/statements/query.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 54-55,57-62,64,91-103
+  s_65c3d8db9d2f8f::t_14379f723359f9 104-106
+src/mito2/src/engine/write_pipeline_test.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 1-1241
+.agents/skills/greptimedb-create-pr/SKILL.md
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 173
+src/mito2/src/metrics.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 31-32,116-118,127-140
+  s_65c3d8db9d2f8f::t_4b86e97af06006 141-142
+src/mito2/src/worker.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 40-41,45,80,107-108,281,317,605,646,796-797,839-843,950-955,1301-1302,1433-1442,1488,1513-1519,1524,1533,1580,1583,1624-1635,1734-1741,1839,1848-1860,1870,2047-2048
+src/meta-srv/src/gc/mock/full_list.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 43,118,222
+src/meta-srv/src/gc/mock/integration.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 15,55
+src/query/src/dummy_catalog.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 803
+tests/cases/standalone/common/filter/in_list_tag.result
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 1-83
+src/sql/src/statements/tql.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 18,47-55,57
+src/meta-client/src/client.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 20
+src/mito2/src/series_index/columnar/codec.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 318,328-336
+Cargo.toml
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 182
+tests/narthex-native-results/standalone/flow-tql/flow_tql_cte.result
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 81-108
+src/common/recordbatch/src/filter.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 213-214,216-229
+tests/perf/test_query_regression_case_selection.py
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 47,51-52
+src/common/grpc/src/channel_manager.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 36-37,123-137,156,164,182,543,572,576,590-594,843-855,882-884
+src/common/recordbatch/src/filter/timestamp.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 21,23,73-77,81-84,89-97,138-160,404-414
+  s_65c3d8db9d2f8f::t_18489d3bc8cd8c 415-417
+src/mito2/src/worker/handle_flush.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 55-57,63,232,240,330-331,335,350,359,363-364,366,369,659-663,722,730,738,746-766,778-784
+src/meta-client/src/client/store.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 26,154-159,182-187,253-258,272-273,284-292,295-357
+  s_65c3d8db9d2f8f::t_7028ccadbc6d74 358
+src/sql/src/statements/alter.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 29,73-74,342-343,373-374,511-564,724
+src/mito2/src/gc.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 393,414-416,440-441,455-457,533,538-564,587-592,791
+src/catalog/src/system_schema/information_schema/flows.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 137,457-458
+src/common/grpc/Cargo.toml
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 25
+src/mito2/AGENTS.md
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 50-59
+tests/cases/standalone/flow-tql/flow_tql_cte.result
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 81-108
+src/mito2/src/engine/object_store_wal_test.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 946,1088
+src/mito2/src/series_index/columnar/writer.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 17-18,21-22,52,57-77,193,196,206,218,496-535,540
+src/mito2/src/region_write_ctx.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 239-255,482
+tests/cases/distributed/flow-tql/flow_tql_cte.result
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 81-108
+tests/cases/standalone/common/filter/in_list_tag.sql
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 1-42
+src/mito2/src/sst/narthex.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 41,701-705,708-729,777,785,794
+src/sql/src/statements/create.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 27,35-36,217-218,223-224,234-269,722-734,1490-1502
+  s_65c3d8db9d2f8f::t_edbaa3a129aa3d 1503
+src/sql/src/statements/truncate.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 113
+src/meta-srv/src/gc/mock/concurrent.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 29,49,146,247,359,513
+src/meta-srv/src/gc/mock/basic.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 15,29,75,140,232
+src/meta-client/Cargo.toml
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 23-24,37
+src/mito-codec/src/primary_key_filter.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 15,135-137,176-177,184,221,608-658
+  s_65c3d8db9d2f8f::t_1c7a2f7f68a84e 659-660
+src/mito2/src/series_index/columnar/reader.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 41,388-420,422-446,453,456,494,499,521-522
+src/sql/src/statements/option_map.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 144-154
+src/mito2/src/worker/handle_write.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 17,19-20,24-25,34,38-39,41,48,51-52,58-141,196,202-206,208-242,247-252,299-300,302-308,331-334,395-403,405,408,440-441,446-449,452,455-457,463,640-646,648,664,805-807,838-841,874-1035,1056-1057,1186-1314,1316,1371,1375-1376,1378,1380-1386,1414-1417,1425-1427,1819-1846
+  s_65c3d8db9d2f8f::t_41d30f84586d2e 1847
+src/mito2/src/engine/flush_test.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 586-589
+src/meta-client/src/client/util.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 21-39
+src/mito2/src/engine.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 98-99
+tests/perf/query_cases/sql_in_list_filter/case.toml
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 1-83
+.github/scripts/query-regression-run.py
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 47
+src/common/grpc/src/error.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 22,26-64,173-223
+tests/cases/standalone/flow-tql/flow_tql_cte.sql
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 61-64
+src/mito2/src/worker/handle_reload.rs
+  s_65c3d8db9d2f8f::t_4244920b2e9a5a 30-38,40-48,56,60,63-65
+Cargo.lock
+  s_65c3d8db9d2f8f::t_896b5dcd569b43 2627,8831,8833
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8c68aeb20d90e467311c464ef240c314f6e87341",
+  "prompts": {},
+  "sessions": {
+    "s_65c3d8db9d2f8f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a62-47be-7b83-b16c-0214dccc49a8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
