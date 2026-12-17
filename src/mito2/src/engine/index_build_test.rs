@@ -3433,20 +3433,45 @@ async fn test_narthex_series_merge_sketch_coverage(#[case] first_indexed: bool) 
         .unwrap();
     let region = engine.get_region(id).unwrap();
     let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
-    for ts in 0..4 {
+    let mut unindexed = None;
+    let flushes = if first_indexed { 4 } else { 5 };
+    for ts in 0..flushes {
         build_on_flush.store(ts > 0 || first_indexed, Ordering::Relaxed);
         engine
             .handle_request(id, sparse_metric_put(key.clone(), ts, Some(1.0)))
             .await
             .unwrap();
         flush_region(&engine, id, None).await;
+        if ts + 1 < flushes {
+            let version = region.version();
+            let files = version.ssts.series_indexes();
+            assert_eq!(files.len(), ts as usize + 1);
+            if ts == 0 && !first_indexed {
+                unindexed = Some(files.values().next().unwrap().file_id());
+            }
+            assert_eq!(
+                files
+                    .values()
+                    .filter(|file| file.meta_ref().exists_index())
+                    .count(),
+                ts as usize + usize::from(first_indexed)
+            );
+        }
     }
     let index = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let version = region.version();
             let indexes = version.ssts.series_indexes();
-            if indexes.len() == 1 {
-                break indexes.values().next().unwrap().clone();
+            if indexes.len() == 1 + usize::from(unindexed.is_some()) {
+                if let Some(id) = unindexed {
+                    let original = indexes.values().find(|file| file.file_id() == id).unwrap();
+                    assert_eq!(original.meta_ref().index_version(), None);
+                }
+                break indexes
+                    .values()
+                    .find(|file| file.meta_ref().exists_index())
+                    .unwrap()
+                    .clone();
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -3456,15 +3481,29 @@ async fn test_narthex_series_merge_sketch_coverage(#[case] first_indexed: bool) 
     assert_eq!(index.meta_ref().num_rows, 1);
     assert_eq!(index.meta_ref().num_series, 1);
     assert_sketch_rows(&region.access_layer, index.index_id(), 4).await;
+    if unindexed.is_some() {
+        engine
+            .handle_request(id, crate::test_util::build_series_index_request())
+            .await
+            .unwrap();
+        let version = region.version();
+        let repaired = version
+            .ssts
+            .series_indexes()
+            .values()
+            .find(|file| file.file_id() != index.file_id())
+            .unwrap();
+        assert_sketch_rows(&region.access_layer, repaired.index_id(), 1).await;
+    }
     engine.stop().await.unwrap();
 }
 
 #[rstest::rstest]
 #[case::tag("api", vec![60_000, 120_000, 180_000])]
-#[case::time("ts", vec![120_000, 180_000])]
+#[case::peer("peer", vec![120_000])]
 #[case::empty("absent", vec![])]
 #[tokio::test]
-async fn test_narthex_rebuild_inherited_series(#[case] split: &str, #[case] expected: Vec<i64>) {
+async fn test_narthex_rebuild_inherited_series(#[case] tag: &str, #[case] expected: Vec<i64>) {
     use crate::manifest::action::{
         RegionMetaAction, RegionMetaActionList, RegionPartitionExprChange,
     };
@@ -3489,26 +3528,20 @@ async fn test_narthex_rebuild_inherited_series(#[case] split: &str, #[case] expe
     let region = engine.get_region(id).unwrap();
     let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
     let peer = new_sparse_primary_key(&["peer"], &region.metadata(), 42, 8);
-    for (pk, ts) in [
-        (&key, 60_000),
-        (&key, 180_000),
-        (&peer, 90_000),
-        (&key, 120_000),
+    for batch in [
+        [(&key, 60_000), (&key, 180_000)],
+        [(&peer, 120_000), (&key, 120_000)],
     ] {
-        engine
-            .handle_request(id, sparse_metric_put(pk.clone(), ts, Some(1.0)))
-            .await
-            .unwrap();
-        if ts == 180_000 || ts == 120_000 {
-            flush_region(&engine, id, None).await;
+        for (pk, ts) in batch {
+            engine
+                .handle_request(id, sparse_metric_put(pk.clone(), ts, Some(1.0)))
+                .await
+                .unwrap();
         }
+        flush_region(&engine, id, None).await;
     }
     // Keep both overlapping parent files when installing the child's partition rule.
-    let ms = Timestamp::new_millisecond;
-    let rule = match split {
-        "ts" => col("ts").gt_eq(Value::Timestamp(ms(120_000))),
-        tag => col("tag_0").eq(Value::String(tag.into())),
-    };
+    let rule = col("tag_0").eq(Value::String(tag.into()));
     let change = RegionMetaAction::PartitionExprChange(RegionPartitionExprChange {
         partition_expr: Some(rule.as_json_str().unwrap()),
     });
@@ -3549,9 +3582,14 @@ async fn test_narthex_rebuild_inherited_series(#[case] split: &str, #[case] expe
                 .unwrap();
         assert_eq!(rows.len(), 1);
         let (actual, count, min, max) = &rows[0];
-        assert_eq!(actual.bytes(), key.as_slice());
+        let expected_key = if tag == "peer" { &peer } else { &key };
+        assert_eq!(actual.bytes(), expected_key.as_slice());
         assert_eq!(*count, expected.len() as u64);
-        assert_eq!((*min, *max), (ms(expected[0]), ms(180_000)));
+        let ms = Timestamp::new_millisecond;
+        assert_eq!(
+            (*min, *max),
+            (ms(expected[0]), ms(*expected.last().unwrap()))
+        );
         assert_sketch_rows(&region.access_layer, file.index_id(), expected.len()).await;
     }
     engine.stop().await.unwrap();

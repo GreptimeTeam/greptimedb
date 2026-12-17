@@ -382,12 +382,13 @@ impl SeriesIndexTask {
     async fn reconcile_manual(&mut self, region: MitoRegionRef) -> Result<()> {
         self.validate_manual_region(&region)?;
         region.version().ensure_no_pending_tails()?;
-        self.merge_indexes(&region).await?;
+        self.merge_indexes(&region, true).await?;
         self.validate_manual_region(&region)
     }
 
-    /// Repair stale coverage even when there are too few files for a regular merge.
-    async fn merge_indexes(&mut self, region: &MitoRegionRef) -> Result<()> {
+    /// Flush wakes only run regular merges. Periodic and manual maintenance
+    /// can also repair stale files when no group is eligible.
+    async fn merge_indexes(&mut self, region: &MitoRegionRef, repair_idle: bool) -> Result<()> {
         let version = region.version();
         let ssts = version.ssts.clone();
         let metadata = version.metadata.clone();
@@ -395,7 +396,13 @@ impl SeriesIndexTask {
         let index_options = version.options.index_options.clone();
         drop(version);
         let files = ssts.series_indexes();
-        if files.is_empty() {
+        let after = self.failed_merge.remove(&region.region_id);
+        let picked = if files.len() >= MERGE_FAN_IN {
+            pick_index_merge(files.values(), metadata.partition_expr.as_deref(), after)?
+        } else {
+            None
+        };
+        if picked.is_none() && (!repair_idle || files.is_empty()) {
             return Ok(());
         }
         let region_id = region.region_id;
@@ -418,19 +425,13 @@ impl SeriesIndexTask {
                     },
                 )
         };
-        let after = self.failed_merge.remove(&region_id);
-        let (mut inputs, rank) =
-            if let Some(stale) = files.values().find(|file| !current(file.meta_ref())) {
-                (vec![stale.clone()], None)
-            } else if files.len() < MERGE_FAN_IN {
-                return Ok(());
-            } else if let Some((rank, group)) =
-                pick_index_merge(files.values(), metadata.partition_expr.as_deref(), after)?
-            {
-                (Vec::from(group), Some(rank))
-            } else {
-                return Ok(());
-            };
+        let (mut inputs, rank) = if let Some((rank, group)) = picked {
+            (Vec::from(group), Some(rank))
+        } else if let Some(stale) = files.values().find(|file| !current(file.meta_ref())) {
+            (vec![stale.clone()], None)
+        } else {
+            return Ok(());
+        };
         self.registry
             .validate_required_kinds(&metadata, inputs.iter().map(FileHandle::meta_ref))
             .context(crate::error::ExternalSnafu {
@@ -451,11 +452,12 @@ impl SeriesIndexTask {
             .await
         };
         let mut samples = Vec::new();
-        let mut indexer = build(if rank.is_some() { &inputs } else { &[] }).await;
-        let result = if rank.is_none() || indexer.requires_row_scan() {
+        let can_reuse = inputs.iter().all(|file| current(file.meta_ref()));
+        let mut indexer = build(if can_reuse { &inputs } else { &[] }).await;
+        let result = if !can_reuse || indexer.requires_row_scan() {
             // A provider can decline import after inspecting the stored sketches.
             // Rebuild all entries together so imported rows are never counted twice.
-            if rank.is_some() {
+            if can_reuse {
                 indexer.abort().await;
                 indexer = build(&[]).await;
             }
@@ -710,7 +712,7 @@ impl SeriesIndexTask {
                 warn!(error; "Failed to expire series indexes in region {region_id}");
             }
         }
-        if let Err(error) = self.merge_indexes(&region).await {
+        if let Err(error) = self.merge_indexes(&region, periodic).await {
             warn!(error; "Failed to compact series indexes in region {region_id}");
         }
     }
