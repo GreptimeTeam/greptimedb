@@ -8471,6 +8471,7 @@ dependencies = [
  "store-api",
  "tokio",
  "tokio-util",
+ "url",
  "uuid",
 ]
 
