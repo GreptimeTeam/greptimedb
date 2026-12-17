@@ -1,0 +1,267 @@
+# Native PromQL regex discovery over 32 logical metrics sharing one explicit
+# Narthex physical metric table (PR #11331).
+#
+# A native selector that names no single metric (`{__name__=~'...'}`) discovers
+# the schema's logical metric tables. Every discovered metric here is a logical
+# table over one physical table, so the base plans one scan per metric and unions
+# them, while the candidate reads them through one physical series scan. The gate
+# is the regression threshold only: a nightly compares two builds that both carry
+# the change, where a speedup gate would fail.
+#
+# Fixture (the same setup SQL on both targets):
+#   * `promql_discovery_phys` - one metric-engine physical table with `sst_format = 'narthex'`.
+#   * `promql_discovery_metric_000` .. `promql_discovery_metric_031` - 32 logical metric tables on it, each a
+#     copy of `promql_discovery_seed` (4 hosts x 2 instances x 4 samples 15s apart from
+#     2024-01-01T00:00:00Z), so every metric holds the same series under its own
+#     `__name__`.
+#   * `promql_discovery_control` - the metric the remote write fills. It is on the same
+#     physical table and matches none of the query regexes, the excluded control
+#     the PR's own discovery tests use.
+#   * `promql_discovery_seed` - an ordinary mito table, which metric discovery, enumerating only
+#     logical metric tables, never reads.
+#
+# 32 discovered metrics stay under the planner's 1024-scan limit, so the base
+# can answer the same queries. Grid `(1704067200, 1704067245, '15s')` covers every
+# sample instant. Each query is `TQL ANALYZE VERBOSE FORMAT JSON` with
+# `require_native = true`, so the runner sends the
+# `query.experimental_native_promql` hint and proves the `FusedSeries` node before
+# timing; the plan's `Instant` node reports the rows that reached it
+# (1024 samples broad, 96 narrow), which is what shows the
+# queries are not vacuous.
+
+[case]
+name = "promql_discovery_shared_narthex"
+description = "Native PromQL regex discovery over 32 logical metrics on one Narthex physical table"
+issue = "https://github.com/GreptimeTeam/greptimedb/pull/11331"
+
+[scenario]
+kind = "prom_remote_write_then_query"
+
+[scenario.remote_write]
+database = "public"
+# The remote write supplies the excluded control metric only; every discovered
+# metric comes from the setup SQL.
+metric = "promql_discovery_control"
+physical_table = "promql_discovery_phys"
+series_count = 16
+samples_per_series = 4
+start_unix_millis = 1704067200000
+step_millis = 15000
+chunk_series_count = 16
+timeout_seconds = 300
+visibility_timeout_seconds = 300
+
+base_setup_sql = [
+  "CREATE TABLE promql_discovery_phys (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
+  "CREATE TABLE promql_discovery_control (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_seed (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance))",
+  """
+INSERT INTO promql_discovery_seed (greptime_timestamp, host, instance, greptime_value) VALUES
+  (1704067200000, 'host0000', 'instance000000', 0), (1704067215000, 'host0000', 'instance000000', 1), (1704067230000, 'host0000', 'instance000000', 2), (1704067245000, 'host0000', 'instance000000', 3),
+  (1704067200000, 'host0000', 'instance000001', 10), (1704067215000, 'host0000', 'instance000001', 11), (1704067230000, 'host0000', 'instance000001', 12), (1704067245000, 'host0000', 'instance000001', 13),
+  (1704067200000, 'host0001', 'instance000000', 100), (1704067215000, 'host0001', 'instance000000', 101), (1704067230000, 'host0001', 'instance000000', 102), (1704067245000, 'host0001', 'instance000000', 103),
+  (1704067200000, 'host0001', 'instance000001', 110), (1704067215000, 'host0001', 'instance000001', 111), (1704067230000, 'host0001', 'instance000001', 112), (1704067245000, 'host0001', 'instance000001', 113),
+  (1704067200000, 'host0002', 'instance000000', 200), (1704067215000, 'host0002', 'instance000000', 201), (1704067230000, 'host0002', 'instance000000', 202), (1704067245000, 'host0002', 'instance000000', 203),
+  (1704067200000, 'host0002', 'instance000001', 210), (1704067215000, 'host0002', 'instance000001', 211), (1704067230000, 'host0002', 'instance000001', 212), (1704067245000, 'host0002', 'instance000001', 213),
+  (1704067200000, 'host0003', 'instance000000', 300), (1704067215000, 'host0003', 'instance000000', 301), (1704067230000, 'host0003', 'instance000000', 302), (1704067245000, 'host0003', 'instance000000', 303),
+  (1704067200000, 'host0003', 'instance000001', 310), (1704067215000, 'host0003', 'instance000001', 311), (1704067230000, 'host0003', 'instance000001', 312), (1704067245000, 'host0003', 'instance000001', 313)
+""",
+  "CREATE TABLE promql_discovery_metric_000 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_001 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_002 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_003 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_004 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_005 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_006 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_007 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_008 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_009 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_010 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_011 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_012 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_013 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_014 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_015 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_016 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_017 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_018 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_019 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_020 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_021 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_022 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_023 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_024 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_025 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_026 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_027 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_028 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_029 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_030 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_031 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "INSERT INTO promql_discovery_metric_000 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_001 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_002 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_003 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_004 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_005 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_006 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_007 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_008 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_009 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_010 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_011 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_012 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_013 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_014 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_015 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_016 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_017 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_018 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_019 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_020 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_021 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_022 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_023 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_024 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_025 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_026 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_027 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_028 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_029 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_030 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_031 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+]
+candidate_setup_sql = [
+  "CREATE TABLE promql_discovery_phys (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
+  "CREATE TABLE promql_discovery_control (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_seed (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance))",
+  """
+INSERT INTO promql_discovery_seed (greptime_timestamp, host, instance, greptime_value) VALUES
+  (1704067200000, 'host0000', 'instance000000', 0), (1704067215000, 'host0000', 'instance000000', 1), (1704067230000, 'host0000', 'instance000000', 2), (1704067245000, 'host0000', 'instance000000', 3),
+  (1704067200000, 'host0000', 'instance000001', 10), (1704067215000, 'host0000', 'instance000001', 11), (1704067230000, 'host0000', 'instance000001', 12), (1704067245000, 'host0000', 'instance000001', 13),
+  (1704067200000, 'host0001', 'instance000000', 100), (1704067215000, 'host0001', 'instance000000', 101), (1704067230000, 'host0001', 'instance000000', 102), (1704067245000, 'host0001', 'instance000000', 103),
+  (1704067200000, 'host0001', 'instance000001', 110), (1704067215000, 'host0001', 'instance000001', 111), (1704067230000, 'host0001', 'instance000001', 112), (1704067245000, 'host0001', 'instance000001', 113),
+  (1704067200000, 'host0002', 'instance000000', 200), (1704067215000, 'host0002', 'instance000000', 201), (1704067230000, 'host0002', 'instance000000', 202), (1704067245000, 'host0002', 'instance000000', 203),
+  (1704067200000, 'host0002', 'instance000001', 210), (1704067215000, 'host0002', 'instance000001', 211), (1704067230000, 'host0002', 'instance000001', 212), (1704067245000, 'host0002', 'instance000001', 213),
+  (1704067200000, 'host0003', 'instance000000', 300), (1704067215000, 'host0003', 'instance000000', 301), (1704067230000, 'host0003', 'instance000000', 302), (1704067245000, 'host0003', 'instance000000', 303),
+  (1704067200000, 'host0003', 'instance000001', 310), (1704067215000, 'host0003', 'instance000001', 311), (1704067230000, 'host0003', 'instance000001', 312), (1704067245000, 'host0003', 'instance000001', 313)
+""",
+  "CREATE TABLE promql_discovery_metric_000 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_001 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_002 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_003 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_004 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_005 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_006 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_007 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_008 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_009 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_010 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_011 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_012 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_013 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_014 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_015 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_016 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_017 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_018 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_019 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_020 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_021 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_022 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_023 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_024 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_025 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_026 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_027 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_028 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_029 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_030 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "CREATE TABLE promql_discovery_metric_031 (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, instance STRING, greptime_value DOUBLE, PRIMARY KEY (host, instance)) ENGINE=metric WITH ('on_physical_table'='promql_discovery_phys')",
+  "INSERT INTO promql_discovery_metric_000 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_001 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_002 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_003 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_004 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_005 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_006 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_007 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_008 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_009 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_010 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_011 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_012 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_013 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_014 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_015 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_016 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_017 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_018 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_019 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_020 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_021 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_022 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_023 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_024 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_025 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_026 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_027 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_028 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_029 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_030 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+  "INSERT INTO promql_discovery_metric_031 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
+]
+
+# Every one of the 32 logical metrics is discovered: on the base that is
+# 32 scans of the one physical table, on the candidate one scan.
+[[scenario.queries]]
+name = "broad_regex_discovery_all_metrics"
+kind = "tql"
+query = "TQL ANALYZE VERBOSE FORMAT JSON (1704067200, 1704067245, '15s') {__name__=~'^promql_discovery_metric_[0-9]{3}$'}"
+require_native = true
+warmup = 2
+iterations = 5
+
+[scenario.queries.thresholds]
+max_candidate_latency_regression_pct = 20
+
+# Same discovery under an aggregate: 32 output groups, one per metric name,
+# so the merged scan still has to restore each series' own name.
+[[scenario.queries]]
+name = "broad_regex_discovery_sum_by_name"
+kind = "tql"
+query = "TQL ANALYZE VERBOSE FORMAT JSON (1704067200, 1704067245, '15s') sum by (__name__) ({__name__=~'^promql_discovery_metric_[0-9]{3}$'})"
+require_native = true
+warmup = 2
+iterations = 5
+
+[scenario.queries.thresholds]
+max_candidate_latency_regression_pct = 20
+
+# A 3-metric regex keeps the discovery path but not the breadth:
+# the base plans three scans here and the candidate one, so this query shows
+# the per-metric scan overhead without the whole fixture behind it.
+[[scenario.queries]]
+name = "narrow_regex_discovery_three_metrics"
+kind = "tql"
+query = "TQL ANALYZE VERBOSE FORMAT JSON (1704067200, 1704067245, '15s') {__name__=~'^promql_discovery_metric_(000|016|031)$'}"
+require_native = true
+warmup = 3
+iterations = 9
+
+[scenario.queries.thresholds]
+max_candidate_latency_regression_pct = 20
+
+# A selector that names one metric does not discover anything and plans the
+# same scan on both targets; it keeps the comparison honest if the whole
+# run gets slower.
+[[scenario.queries]]
+name = "literal_selector_control"
+kind = "tql"
+query = "TQL ANALYZE VERBOSE FORMAT JSON (1704067200, 1704067245, '15s') promql_discovery_metric_000"
+require_native = true
+warmup = 3
+iterations = 9
+
+[scenario.queries.thresholds]
+max_candidate_latency_regression_pct = 20
