@@ -101,7 +101,11 @@ impl Default for LogicalTableExportLimits {
 impl LogicalTableExportLimits {
     fn validate(self) -> Result<()> {
         ensure!(
-            self.input_batch_bytes > 0 && self.conversion_bytes > 0,
+            self.input_batch_bytes > 0
+                && self.conversion_bytes > 0
+                && self.writer.row_group_rows > 0
+                && self.writer.flush_threshold_bytes > 0
+                && self.writer.max_row_groups > 0,
             InvalidLogicalTableExportSnafu {
                 reason: "export limits must be positive"
             }

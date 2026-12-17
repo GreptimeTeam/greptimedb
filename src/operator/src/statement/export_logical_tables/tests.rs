@@ -520,6 +520,27 @@ async fn routes_across_batches_and_writes_empty_files() {
     assert_eq!(requests[0].column(1).null_count(), 1);
 }
 
+#[test]
+fn zero_limits_are_rejected() {
+    LogicalTableExportLimits::default().validate().unwrap();
+    let clear: [fn(&mut LogicalTableExportLimits); 5] = [
+        |limits| limits.input_batch_bytes = 0,
+        |limits| limits.conversion_bytes = 0,
+        |limits| limits.writer.row_group_rows = 0,
+        |limits| limits.writer.flush_threshold_bytes = 0,
+        |limits| limits.writer.max_row_groups = 0,
+    ];
+    for clear in clear {
+        let mut limits = LogicalTableExportLimits::default();
+        clear(&mut limits);
+        let result = limits.validate();
+        assert!(
+            matches!(result, Err(error::Error::InvalidLogicalTableExport { .. })),
+            "{limits:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn rejects_invalid_ids_and_resource_exhaustion() {
     let unit = unit();
