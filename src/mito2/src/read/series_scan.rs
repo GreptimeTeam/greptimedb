@@ -32,7 +32,6 @@ use common_recordbatch::util::ChainedRecordBatchStream;
 use common_recordbatch::{RecordBatchStreamWrapper, SendableRecordBatchStream};
 use common_telemetry::tracing::{self, Instrument};
 use common_telemetry::{debug, warn};
-use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, PhysicalExpr};
 use datafusion_common::tree_node::TreeNode;
@@ -44,18 +43,16 @@ use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::SchemaRef;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
-use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use smallvec::SmallVec;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::RegionMetadataRef;
 use store_api::metric_engine_consts::is_metric_engine_internal_column;
 use store_api::region_engine::{
-    LiveSeriesTagBatches, PartitionRange, PrepareRequest, QueryScanContext, RawLabelSource,
-    RegionScanner, ScannerProperties, SendableRawSeriesStream,
+    PartitionRange, PrepareRequest, QueryScanContext, RawLabelSource, RegionScanner,
+    ScannerProperties, SendableRawSeriesStream,
 };
 use store_api::storage::consts::{ReservedColumnId, is_internal_column};
-use store_api::storage::{ColumnId, TableId};
 use table::predicate::Predicate;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::error::TrySendError;
@@ -223,6 +220,10 @@ impl SeriesScan {
         &self,
         label_source: &RawLabelSource,
     ) -> Result<Option<RawScanPreparation>, BoxedError> {
+        self.stream_ctx
+            .input
+            .reject_metadata_tag_scan()
+            .map_err(BoxedError::new)?;
         if let Some(cached) = self.cached_preflight(label_source) {
             return Ok(cached);
         }
@@ -500,6 +501,38 @@ impl SeriesScan {
             &self.metrics_list,
         );
 
+        if let Some(hint) = self.stream_ctx.input.metadata_tag_scan.as_ref() {
+            ensure!(
+                partition < self.properties.num_partitions(),
+                PartitionOutOfRangeSnafu {
+                    given: partition,
+                    all: self.properties.num_partitions(),
+                }
+            );
+            let ranges = self
+                .properties
+                .partitions
+                .get(partition)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let output_schema = self.stream_ctx.input.mapper.output_schema();
+            let stream = prepared::scan_metadata_tags(
+                self.stream_ctx.clone(),
+                hint,
+                ranges,
+                partition,
+                self.properties.num_partitions(),
+                self.ranges_narrowed,
+                self.properties.is_logical_region(),
+                ctx.memory_pool.clone(),
+                metrics,
+            )?;
+            return Ok(Box::pin(RecordBatchStreamWrapper::new(
+                output_schema,
+                stream,
+            )));
+        }
+
         let batch_stream =
             self.scan_batch_in_partition(ctx, partition, metrics.clone(), metrics_set)?;
 
@@ -661,6 +694,7 @@ impl SeriesScan {
 
     /// Scan [`Batch`] in all partitions one by one.
     pub(crate) fn scan_all_partitions(&self) -> Result<ScanBatchStream> {
+        self.stream_ctx.input.reject_metadata_tag_scan()?;
         let metrics_set = ExecutionPlanMetricsSet::new();
 
         let ctx = QueryScanContext::default();
@@ -714,43 +748,6 @@ impl SeriesScan {
         }
 
         Ok(())
-    }
-
-    fn read_live_series_tags_guarded(
-        &self,
-        tag_ids: &[ColumnId],
-        memory_pool: &Arc<dyn MemoryPool>,
-        max_bytes: usize,
-        guard: impl FnOnce(&StreamContext) -> bool + Send + 'static,
-    ) -> BoxFuture<'static, std::result::Result<Option<LiveSeriesTagBatches>, BoxedError>> {
-        let tag_ids = tag_ids.to_vec();
-        let stream_ctx = self.stream_ctx.clone();
-        let memory_pool = memory_pool.clone();
-        let ranges = self
-            .properties
-            .partitions
-            .iter()
-            .flatten()
-            .copied()
-            .collect::<Vec<_>>();
-        let ranges_narrowed = self.ranges_narrowed;
-        Box::pin(async move {
-            if ranges_narrowed || !guard(&stream_ctx) {
-                return Ok(None);
-            }
-            match prepared::read_live_series_tags(
-                &stream_ctx,
-                &ranges,
-                &tag_ids,
-                &memory_pool,
-                max_bytes,
-            )
-            .await
-            {
-                Ok(batches) => Ok(batches),
-                Err(error) => Err(BoxedError::new(error)),
-            }
-        })
     }
 }
 
@@ -806,6 +803,10 @@ impl RegionScanner for SeriesScan {
     }
 
     fn raw_series_ordering(&self) -> Result<SeriesOrdering, BoxedError> {
+        self.stream_ctx
+            .input
+            .reject_metadata_tag_scan()
+            .map_err(BoxedError::new)?;
         // Both prepared-columnar and ordinary scans guarantee key/time order.
         Ok(SeriesOrdering::KeyThenTime)
     }
@@ -906,7 +907,9 @@ impl RegionScanner for SeriesScan {
         'static,
         Result<Option<Arc<dyn store_api::region_engine::PreparedSeriesSource>>, BoxedError>,
     > {
-        if !self.stream_ctx.input.requires_narthex_preparation() {
+        if !self.stream_ctx.input.requires_narthex_preparation()
+            && self.stream_ctx.input.metadata_tag_scan.is_none()
+        {
             return Box::pin(async { Ok(None) });
         }
         let preparation = self
@@ -914,32 +917,6 @@ impl RegionScanner for SeriesScan {
             .map_err(BoxedError::new)
             .and_then(|_| self.prepare_raw_scan(label_source));
         self.prepare_series_with_raw(ctx, metrics_set, label_source, preparation)
-    }
-
-    fn read_live_series_tags(
-        &self,
-        tag_ids: &[ColumnId],
-        table_id: TableId,
-        memory_pool: &Arc<dyn MemoryPool>,
-        max_bytes: usize,
-    ) -> BoxFuture<'static, std::result::Result<Option<LiveSeriesTagBatches>, BoxedError>> {
-        let logical_region = self.properties.is_logical_region();
-        self.read_live_series_tags_guarded(tag_ids, memory_pool, max_bytes, move |stream_ctx| {
-            logical_region && prepared::has_exact_table_id_filter(stream_ctx, table_id)
-        })
-    }
-
-    fn read_live_series_tags_by_table_ids(
-        &self,
-        tag_ids: &[ColumnId],
-        allowed_table_ids: &[TableId],
-        memory_pool: &Arc<dyn MemoryPool>,
-        max_bytes: usize,
-    ) -> BoxFuture<'static, std::result::Result<Option<LiveSeriesTagBatches>, BoxedError>> {
-        let allowed_table_ids = allowed_table_ids.to_vec();
-        self.read_live_series_tags_guarded(tag_ids, memory_pool, max_bytes, move |stream_ctx| {
-            prepared::has_allowed_table_id_filter(stream_ctx, &allowed_table_ids)
-        })
     }
 
     fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {

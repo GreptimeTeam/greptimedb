@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use api::v1::SemanticType;
 use common_recordbatch::filter::SimpleFilterEvaluator;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion_expr::Expr;
 use datatypes::arrow::array::{ArrayRef, StringBuilder, UInt32Array, UInt64Array};
 use datatypes::arrow::compute::filter_record_batch;
@@ -30,15 +31,17 @@ use futures::{StreamExt, TryStreamExt, stream, stream::BoxStream};
 use mito_codec::row_converter::{CompositeValues, PrimaryKeyCodec, SparsePrimaryKeyCodec};
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
-use store_api::region_engine::{
-    LiveSeriesTagBatch, LiveSeriesTagBatches, LiveSeriesTagReservation, PartitionRange,
-};
-use store_api::storage::consts::{ReservedColumnId, SEQUENCE_COLUMN_NAME};
-use store_api::storage::{ColumnId, TableId};
+use store_api::region_engine::PartitionRange;
+use store_api::storage::consts::{ReservedColumnId, SEQUENCE_COLUMN_NAME, is_internal_column};
+use store_api::storage::{ColumnId, MetadataTagScan, TableId};
 
-use crate::error::{ComputeArrowSnafu, DecodeSnafu, NewRecordBatchSnafu, RecordBatchSnafu, Result};
+use crate::error::{
+    ComputeArrowSnafu, DecodeSnafu, NewRecordBatchSnafu, RecordBatchSnafu, Result,
+    ScanMemoryExhaustedSnafu,
+};
 use crate::read::range::RowGroupIndex;
 use crate::read::scan_region::StreamContext;
+use crate::read::scan_util::PartitionMetrics;
 use crate::read::series_scan::prepared::{PreparedSamplesSource, SeriesDiscovery, invalid};
 use crate::series_index::ROW_COUNT_COLUMN;
 use crate::series_index::columnar::reader::ColumnarReader;
@@ -51,7 +54,7 @@ use crate::series_index::samples::reader::SamplesReader;
 use crate::sst::file::overlaps;
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME as TABLE_ID_COLUMN,
-    DATA_SCHEMA_TSID_COLUMN_NAME as TSID_COLUMN,
+    DATA_SCHEMA_TSID_COLUMN_NAME as TSID_COLUMN, is_metric_engine_internal_column,
 };
 
 /// Returns the non-empty allowed table ids of an exact `__table_id` equality,
@@ -112,10 +115,7 @@ pub(crate) fn has_allowed_table_id_filter(
     context: &StreamContext,
     allowed_table_ids: &[TableId],
 ) -> bool {
-    let mut expected = allowed_table_ids.to_vec();
-    expected.sort_unstable();
-    expected.dedup();
-    if expected.is_empty() {
+    if allowed_table_ids.is_empty() {
         return false;
     }
     let Some(mut ids) = predicate_table_id_restriction(context) else {
@@ -123,7 +123,11 @@ pub(crate) fn has_allowed_table_id_filter(
     };
     ids.sort_unstable();
     ids.dedup();
-    ids == expected
+    !ids.is_empty()
+        && allowed_table_ids
+            .iter()
+            .all(|id| ids.binary_search(id).is_ok())
+        && ids.iter().all(|id| allowed_table_ids.contains(id))
 }
 
 /// Validates every assignment before opening authoritative objects. Missing support is an
@@ -159,277 +163,470 @@ pub(crate) fn file_indices(
     Ok(files)
 }
 
-/// Reads a metadata-only tag projection from the live Narthex series indexes and
-/// selected memtable key metadata assigned to `ranges`, without opening sample
-/// readers or reading memtable sample rows.
+/// Validated per-partition projection of live Narthex series indexes and selected
+/// memtable keys without opening sample readers or reading memtable sample rows.
 ///
-/// Returns `None` when the sources cannot answer the scan completely and exactly:
-/// missing or unreadable coverage, partial file assignments, unsupported memtable
-/// key metadata, unmodeled predicates, or requested tags outside the primary-key
-/// strings. Time-only conjuncts are accepted only when the scan's proven
-/// `input.time_range` implies them; intersecting index windows and memtable
-/// key metadata then act as the Prometheus-compatible approximate superset.
-/// Accepted tag and `__table_id` predicates are evaluated exactly by the index
-/// reader and decoded memtable keys. Every returned batch contains the actual
-/// `__table_id` followed by `tag_ids` in request order; an empty batch list is a
-/// proven empty result. A caller that replays residual predicates itself must keep
-/// `__table_id` and request the predicate's tag columns in `tag_ids`. Accepting the
-/// index-window superset for time-only conjuncts requires the caller's trusted
-/// opt-in; ordinary SQL and PromQL must not call this path.
-pub(crate) async fn read_live_series_tags(
-    context: &StreamContext,
-    ranges: &[PartitionRange],
-    tag_ids: &[ColumnId],
-    memory_pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-    max_bytes: usize,
-) -> Result<Option<LiveSeriesTagBatches>> {
-    let input = &context.input;
-    if !input.narthex_format || input.compaction {
-        return Ok(None);
-    }
-    if input.snapshot_sequence.is_some()
-        || input.sequence_range.is_some()
-        || input.has_extension_ranges()
-        || !input.filter_deleted
-        || input.series_row_selector.is_some()
-        || input.predicate_group().region_partition_expr().is_some()
-        || input
-            .predicate_group()
-            .predicate()
-            .is_some_and(|predicate| !predicate.dyn_filters().is_empty())
-    {
-        return Ok(None);
-    }
-    let metadata = input.region_metadata();
-    let mut names = Vec::with_capacity(tag_ids.len());
-    let mut seen = BTreeSet::new();
-    let mut fields = vec![Field::new(TABLE_ID_COLUMN, DataType::UInt32, false)];
-    for &id in tag_ids {
-        if !seen.insert(id) || ReservedColumnId::is_reserved(id) {
-            return Ok(None);
-        }
-        let Some(column) = metadata.column_by_id(id) else {
-            return Ok(None);
-        };
-        if column.semantic_type != SemanticType::Tag
-            || column.column_schema.data_type != ConcreteDataType::string_datatype()
-            || !metadata.primary_key.contains(&id)
-        {
-            return Ok(None);
-        }
-        names.push(column.column_schema.name.clone());
-        fields.push(crate::sst::with_field_id(
-            Field::new(&column.column_schema.name, DataType::Utf8, true),
-            id,
-        ));
-    }
-    let expected_schema = Arc::new(Schema::new(fields));
-    let mut projection = Vec::with_capacity(names.len() + 1);
-    projection.push(TABLE_ID_COLUMN.to_string());
-    projection.extend(names);
+/// The output schema follows the scan's transformed physical projection. Missing
+/// or unreadable coverage, partial file assignments, unsupported memtable key
+/// metadata, unmodeled predicates, or unsupported projection columns are errors;
+/// this path never falls back to sample reads. Time-only conjuncts are accepted
+/// only when the scan's proven `input.time_range` implies them; intersecting index
+/// windows and memtable key metadata then act as the Prometheus-compatible
+/// approximate superset. Accepted tag and `__table_id` predicates are evaluated
+/// exactly by the index reader and decoded memtable keys. Each live index file and
+/// memtable source is streamed by exactly one partition.
+/// Validated per-partition plan for a hinted metadata tag scan.
+pub(crate) struct MetadataTagPlan {
+    context: Arc<StreamContext>,
+    output_schema: datatypes::schema::SchemaRef,
+    raw_schema: SchemaRef,
+    request: SeriesReadRequest,
+    output_columns: Vec<usize>,
+    index_files: Vec<usize>,
+    mem_ranges: Vec<crate::memtable::MemtableRange>,
+    meta_schema: SchemaRef,
+    metadata_tags: Vec<(ColumnId, String)>,
+}
 
-    let mut indices = BTreeSet::new();
-    let mut mem_indices = BTreeSet::new();
-    for range in ranges {
-        let range = context
-            .ranges
-            .get(range.identifier)
-            .ok_or_else(|| invalid("invalid narthex metadata scan range"))?;
-        for index in &range.row_group_indices {
-            if context.is_mem_range_index(*index) {
-                mem_indices.insert(index.index);
-                continue;
-            }
-            if !context.is_file_range_index(*index) {
+fn source_slice(len: usize, partition: usize, num_partitions: usize) -> std::ops::Range<usize> {
+    let num_partitions = num_partitions.max(1) as u128;
+    let start = (len as u128 * partition as u128 / num_partitions) as usize;
+    let end = (len as u128 * (partition as u128 + 1) / num_partitions) as usize;
+    start.min(len)..end.min(len)
+}
+
+impl MetadataTagPlan {
+    pub(crate) fn new(
+        context: Arc<StreamContext>,
+        hint: &MetadataTagScan,
+        ranges: &[PartitionRange],
+        partition: usize,
+        num_partitions: usize,
+        ranges_narrowed: bool,
+        logical_region: bool,
+    ) -> Result<Self> {
+        let input = &context.input;
+        if !input.narthex_format || input.compaction {
+            return Err(invalid(
+                "metadata tag scans require a non-compaction Narthex region",
+            ));
+        }
+        if input.snapshot_sequence.is_some()
+            || input.sequence_range.is_some()
+            || input.has_extension_ranges()
+            || !input.filter_deleted
+            || input.series_row_selector.is_some()
+            || input.distribution.is_some()
+            || input.predicate_group().region_partition_expr().is_some()
+            || input
+                .predicate_group()
+                .predicate()
+                .is_some_and(|predicate| !predicate.dyn_filters().is_empty())
+        {
+            return Err(invalid(
+                "metadata tag scans cannot carry snapshot, sequence, row selector, distribution, partition, deletion, or dynamic filter semantics",
+            ));
+        }
+        if ranges_narrowed {
+            return Err(invalid(
+                "metadata tag scans require unchanged partition ranges",
+            ));
+        }
+
+        let metadata = input.region_metadata();
+        let output_schema = input.mapper.output_schema();
+        let mut output_columns = Vec::with_capacity(output_schema.num_columns());
+        let mut tag_ids = Vec::new();
+        let mut tag_names = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut table_id_columns = 0usize;
+        for column in output_schema.column_schemas() {
+            let Some(metadata_column) = metadata.column_by_name(&column.name) else {
                 return Err(invalid(
-                    "Narthex metadata scans support only SST and memtable ranges",
+                    "metadata tag scan projection column is missing from the region metadata",
+                ));
+            };
+            if !seen.insert(metadata_column.column_id) {
+                return Err(invalid(
+                    "metadata tag scan projection contains duplicate columns",
                 ));
             }
-            if index.row_group_index != -1 {
-                return Ok(None);
-            }
-            indices.insert(index.index - input.num_memtables());
-        }
-    }
-    let reservation = LiveSeriesTagReservation::new(memory_pool, max_bytes);
-    if indices.is_empty() && mem_indices.is_empty() {
-        return Ok(Some(LiveSeriesTagBatches {
-            batches: Vec::new(),
-            reservation,
-        }));
-    }
-    // Prepared scans assume live series files contain all live sample keys and read the
-    // union of series files whose time bounds overlap the assigned sample SSTs. Open every
-    // live index overlapping a selected SST, then require each selected SST to be covered
-    // by at least one opened index; a gap in any window must fall back.
-    let mut readers = Vec::new();
-    for file in &input.narthex_series_indexes {
-        let index_range = file.time_range();
-        if !indices
-            .iter()
-            .any(|i| overlaps(&index_range, &input.files[*i].time_range()))
-        {
-            continue;
-        }
-        let opened = ColumnarReader::open_cached(
-            input.access_layer.object_store().clone(),
-            file.clone(),
-            &input.access_layer.build_region_dir(file.region_id()),
-            input.cache_strategy.columnar_metadata(),
-        )
-        .await
-        .and_then(|mut reader| {
-            reader.adapt_tags(metadata)?;
-            Ok(reader)
-        });
-        match opened {
-            Ok(reader) => readers.push((index_range, reader)),
-            Err(error) => {
-                common_telemetry::warn!(
-                    ?error,
-                    index = ?file.file_id(),
-                    "Failed to open live series index for metadata-only scan"
-                );
-                return Ok(None);
-            }
-        }
-    }
-    for i in &indices {
-        let sample_range = input.files[*i].time_range();
-        if !readers
-            .iter()
-            .any(|(index_range, _)| overlaps(index_range, &sample_range))
-        {
-            return Ok(None);
-        }
-    }
-
-    let metadata_tags = metadata
-        .primary_key_columns()
-        .filter(|column| {
-            ![ReservedColumnId::table_id(), ReservedColumnId::tsid()].contains(&column.column_id)
-        })
-        .map(|column| (column.column_id, column.column_schema.name.clone()))
-        .collect::<Vec<_>>();
-    let mut meta_fields = vec![
-        Field::new(TABLE_ID_COLUMN, DataType::UInt32, false),
-        Field::new(TSID_COLUMN, DataType::UInt64, false),
-        Field::new(ROW_COUNT_COLUMN, DataType::UInt64, false),
-    ];
-    meta_fields.extend(
-        metadata_tags.iter().map(|(id, name)| {
-            crate::sst::with_field_id(Field::new(name, DataType::Utf8, true), *id)
-        }),
-    );
-    let meta_schema = Arc::new(Schema::new(meta_fields));
-    let conjuncts = super::predicate_conjuncts(input.predicate_group().predicate());
-    let time_index_name = metadata.time_index_column().column_schema.name.clone();
-    let (mut request, accepted) = super::series_read_request(&meta_schema, &conjuncts);
-    let mut time_only = Vec::new();
-    for (expr, accepted) in conjuncts.iter().zip(&accepted) {
-        if *accepted {
-            continue;
-        }
-        let columns = expr.column_refs();
-        if columns.is_empty() || !columns.iter().all(|column| column.name == time_index_name) {
-            return Ok(None);
-        }
-        time_only.push(*expr);
-    }
-    if !time_only.is_empty() && !super::scan_range_implies_time_conjuncts(context, &time_only) {
-        return Ok(None);
-    }
-    request.projection = projection.clone();
-    let mut batches = Vec::new();
-    let mem_ranges = mem_indices
-        .into_iter()
-        .flat_map(|index| {
-            input.build_mem_ranges(RowGroupIndex {
-                index,
-                row_group_index: -1,
-            })
-        })
-        .collect::<Vec<_>>();
-    let mut mem_keys = Vec::with_capacity(mem_ranges.len());
-    for range in &mem_ranges {
-        let Some(keys) = range.primary_keys() else {
-            return Ok(None);
-        };
-        mem_keys.push(keys);
-    }
-    for (_, reader) in &readers {
-        let reader_schema = reader.schema();
-        let mut projection_indices = Vec::with_capacity(projection.len());
-        for name in &projection {
-            let Ok(index) = reader_schema.index_of(name) else {
-                return Ok(None);
-            };
-            projection_indices.push(index);
-        }
-        let Ok(projected) = reader_schema.project(&projection_indices) else {
-            return Ok(None);
-        };
-        if &projected != expected_schema.as_ref() {
-            return Ok(None);
-        }
-        let mut stream = reader.read(request.clone())?;
-        while let Some(batch) = stream.try_next().await? {
-            let charged_bytes = batch.get_array_memory_size();
-            if !reservation.try_charge(charged_bytes) {
-                return Ok(None);
-            }
-            batches.push(LiveSeriesTagBatch {
-                batch,
-                charged_bytes,
-            });
-        }
-    }
-    for keys_iter in mem_keys {
-        let mut offsets = mito_codec::row_converter::SparseOffsetsCache::new();
-        let mut keys = Vec::with_capacity(1024);
-        for bytes in keys_iter {
-            let key = ExactSeriesKey::from_sparse_key(&bytes, &mut offsets)?;
-            if request
-                .table_id
-                .is_some_and(|table_id| key.id().table_id != table_id)
-            {
+            if metadata_column.column_id == ReservedColumnId::table_id() {
+                if column.name.as_str() != TABLE_ID_COLUMN
+                    || metadata_column.semantic_type != SemanticType::Tag
+                    || metadata_column.column_schema.data_type
+                        != ConcreteDataType::uint32_datatype()
+                    || metadata_column.column_schema.is_nullable()
+                    || column.data_type != ConcreteDataType::uint32_datatype()
+                    || column.is_nullable()
+                {
+                    return Err(invalid(
+                        "metadata tag scan has an unsupported __table_id projection column",
+                    ));
+                }
+                table_id_columns += 1;
+                output_columns.push(0);
                 continue;
             }
-            keys.push(key);
-            if keys.len() == 1024 {
-                let batch = series_batch(&meta_schema, &metadata_tags, &keys, &request)?;
-                keys.clear();
-                if batch.num_rows() == 0 {
+            let supported_tag_type = column.data_type == ConcreteDataType::string_datatype()
+                || column.data_type
+                    == ConcreteDataType::dictionary_datatype(
+                        ConcreteDataType::uint32_datatype(),
+                        ConcreteDataType::string_datatype(),
+                    );
+            if metadata_column.semantic_type != SemanticType::Tag
+                || ReservedColumnId::is_reserved(metadata_column.column_id)
+                || is_internal_column(column.name.as_str())
+                || is_metric_engine_internal_column(column.name.as_str())
+                || !metadata.primary_key.contains(&metadata_column.column_id)
+                || metadata_column.column_schema.data_type != ConcreteDataType::string_datatype()
+                || !supported_tag_type
+                || column.is_nullable() != metadata_column.column_schema.is_nullable()
+            {
+                return Err(invalid(
+                    "metadata tag scan has an unsupported projection column",
+                ));
+            }
+            let raw_index = tag_ids.len();
+            tag_ids.push(metadata_column.column_id);
+            tag_names.push(metadata_column.column_schema.name.clone());
+            output_columns.push(1 + raw_index);
+        }
+
+        match hint {
+            MetadataTagScan::Logical(table_id) => {
+                if table_id_columns != 0 {
+                    return Err(invalid(
+                        "logical metadata tag scans cannot project __table_id",
+                    ));
+                }
+                if !logical_region || !has_exact_table_id_filter(context.as_ref(), *table_id) {
+                    return Err(invalid(
+                        "logical metadata tag scan requires a logical region with an exact table id restriction",
+                    ));
+                }
+            }
+            MetadataTagScan::Physical(allowed_table_ids) => {
+                if table_id_columns != 1 {
+                    return Err(invalid(
+                        "physical metadata tag scans must project __table_id exactly once",
+                    ));
+                }
+                if !has_allowed_table_id_filter(context.as_ref(), allowed_table_ids.as_slice()) {
+                    return Err(invalid(
+                        "physical metadata tag scan requires the exact allowed table id restriction",
+                    ));
+                }
+            }
+        }
+
+        let mut raw_fields = Vec::with_capacity(tag_ids.len() + 1);
+        raw_fields.push(Field::new(TABLE_ID_COLUMN, DataType::UInt32, false));
+        for (id, name) in tag_ids.iter().zip(&tag_names) {
+            raw_fields.push(crate::sst::with_field_id(
+                Field::new(name, DataType::Utf8, true),
+                *id,
+            ));
+        }
+        let raw_schema = Arc::new(Schema::new(raw_fields));
+
+        let metadata_tags = metadata
+            .primary_key_columns()
+            .filter(|column| {
+                ![ReservedColumnId::table_id(), ReservedColumnId::tsid()]
+                    .contains(&column.column_id)
+            })
+            .map(|column| (column.column_id, column.column_schema.name.clone()))
+            .collect::<Vec<_>>();
+        let mut meta_fields = vec![
+            Field::new(TABLE_ID_COLUMN, DataType::UInt32, false),
+            Field::new(TSID_COLUMN, DataType::UInt64, false),
+            Field::new(ROW_COUNT_COLUMN, DataType::UInt64, false),
+        ];
+        meta_fields.extend(metadata_tags.iter().map(|(id, name)| {
+            crate::sst::with_field_id(Field::new(name, DataType::Utf8, true), *id)
+        }));
+        let meta_schema = Arc::new(Schema::new(meta_fields));
+
+        let conjuncts = super::predicate_conjuncts(input.predicate_group().predicate());
+        let time_index_name = metadata.time_index_column().column_schema.name.clone();
+        let (mut request, accepted) = super::series_read_request(&meta_schema, &conjuncts);
+        let mut time_only = Vec::new();
+        for (expr, accepted) in conjuncts.iter().zip(&accepted) {
+            if *accepted {
+                continue;
+            }
+            let columns = expr.column_refs();
+            if columns.is_empty() || !columns.iter().all(|column| column.name == time_index_name) {
+                return Err(invalid(
+                    "metadata tag scan cannot evaluate an unsupported predicate",
+                ));
+            }
+            time_only.push(*expr);
+        }
+        if !time_only.is_empty()
+            && !super::scan_range_implies_time_conjuncts(context.as_ref(), &time_only)
+        {
+            return Err(invalid(
+                "metadata tag scan time predicate is not implied by the scan range",
+            ));
+        }
+        let mut projection = Vec::with_capacity(tag_names.len() + 1);
+        projection.push(TABLE_ID_COLUMN.to_string());
+        projection.extend(tag_names.iter().cloned());
+        request.projection = projection;
+
+        let mut selected_files = BTreeSet::new();
+        for range in ranges {
+            let range = context
+                .ranges
+                .get(range.identifier)
+                .ok_or_else(|| invalid("invalid Narthex metadata scan range"))?;
+            for index in &range.row_group_indices {
+                if context.is_mem_range_index(*index) {
                     continue;
                 }
-                let charged_bytes = batch.get_array_memory_size();
-                if !reservation.try_charge(charged_bytes) {
-                    return Ok(None);
+                if !context.is_file_range_index(*index) {
+                    return Err(invalid(
+                        "Narthex metadata scans support only SST and memtable ranges",
+                    ));
                 }
-                batches.push(LiveSeriesTagBatch {
-                    batch,
-                    charged_bytes,
-                });
+                if index.row_group_index != -1 {
+                    return Err(invalid(
+                        "Narthex metadata scans require complete SST assignments",
+                    ));
+                }
+                selected_files.insert(index.index - input.num_memtables());
             }
         }
-        if !keys.is_empty() {
-            let batch = series_batch(&meta_schema, &metadata_tags, &keys, &request)?;
-            if batch.num_rows() > 0 {
-                let charged_bytes = batch.get_array_memory_size();
-                if !reservation.try_charge(charged_bytes) {
-                    return Ok(None);
-                }
-                batches.push(LiveSeriesTagBatch {
-                    batch,
-                    charged_bytes,
-                });
+
+        // Scan-wide sources are split across output partitions by ordinal,
+        // matching prepared series scans without per-partition ownership
+        // reconstruction.
+        let index_files = source_slice(
+            input.narthex_series_indexes.len(),
+            partition,
+            num_partitions,
+        )
+        .filter_map(|index_file| {
+            let file = &input.narthex_series_indexes[index_file];
+            let range = file.time_range();
+            input
+                .files
+                .iter()
+                .any(|sample| overlaps(&range, &sample.time_range()))
+                .then_some(index_file)
+        })
+        .collect::<Vec<_>>();
+        for i in &selected_files {
+            let sample_range = input.files[*i].time_range();
+            if !input
+                .narthex_series_indexes
+                .iter()
+                .any(|file| overlaps(&file.time_range(), &sample_range))
+            {
+                return Err(invalid(
+                    "Narthex metadata scan lacks live series index coverage for a selected sample file",
+                ));
             }
         }
+
+        let mut mem_ranges = Vec::new();
+        for index in source_slice(input.num_memtables(), partition, num_partitions) {
+            if input.memtables[index].stats().time_range().is_none() {
+                continue;
+            }
+            for range in input.build_mem_ranges(RowGroupIndex {
+                index,
+                row_group_index: -1,
+            }) {
+                if range.primary_keys().is_none() {
+                    return Err(invalid(
+                        "Narthex metadata scan requires memtable key metadata",
+                    ));
+                }
+                mem_ranges.push(range);
+            }
+        }
+
+        Ok(Self {
+            context,
+            output_schema,
+            raw_schema,
+            request,
+            output_columns,
+            index_files,
+            mem_ranges,
+            meta_schema,
+            metadata_tags,
+        })
     }
-    Ok(Some(LiveSeriesTagBatches {
-        batches,
-        reservation,
-    }))
+
+    pub(crate) fn into_stream(
+        self,
+        memory_pool: Arc<dyn MemoryPool>,
+        metrics: PartitionMetrics,
+    ) -> BoxStream<'static, Result<common_recordbatch::RecordBatch>> {
+        let Self {
+            context,
+            output_schema,
+            raw_schema,
+            request,
+            output_columns,
+            index_files,
+            mem_ranges,
+            meta_schema,
+            metadata_tags,
+        } = self;
+        Box::pin(async_stream::try_stream! {
+            metrics.on_first_poll();
+            let reservation = MemoryConsumer::new("NarthexMetadataTags").register(&memory_pool);
+            for index_file in index_files {
+                let input = &context.input;
+                let file = &input.narthex_series_indexes[index_file];
+                let mut reader = ColumnarReader::open_cached(
+                    input.access_layer.object_store().clone(),
+                    file.clone(),
+                    &input.access_layer.build_region_dir(file.region_id()),
+                    input.cache_strategy.columnar_metadata(),
+                )
+                .await?;
+                reader.adapt_tags(input.region_metadata())?;
+                let reader_schema = reader.schema();
+                let mut projection_indices = Vec::with_capacity(request.projection.len());
+                for name in &request.projection {
+                    let index = reader_schema
+                        .index_of(name)
+                        .map_err(|error| invalid(error.to_string()))?;
+                    projection_indices.push(index);
+                }
+                let projected = reader_schema
+                    .project(&projection_indices)
+                    .map_err(|error| invalid(error.to_string()))?;
+                if &projected != raw_schema.as_ref() {
+                    Err(invalid(
+                        "live Narthex series index schema does not match the metadata tag projection",
+                    ))?;
+                }
+                let mut stream = reader.read(request.clone())?;
+                while let Some(raw) = stream.try_next().await? {
+                    let (output, bytes) = convert_metadata_batch(
+                        &output_schema,
+                        &output_columns,
+                        &raw,
+                        &reservation,
+                    )?;
+                    if output.num_rows() == 0 {
+                        reservation.shrink(bytes);
+                        continue;
+                    }
+                    yield output;
+                    reservation.shrink(bytes);
+                }
+            }
+            for range in &mem_ranges {
+                let mut keys_iter = range.primary_keys().ok_or_else(|| {
+                    invalid("Narthex metadata scan requires memtable key metadata")
+                })?;
+                let mut offsets = mito_codec::row_converter::SparseOffsetsCache::new();
+                let mut exhausted = false;
+                while !exhausted {
+                    let mut keys = Vec::with_capacity(1024);
+                    let mut consumed = 0usize;
+                    for bytes in keys_iter.by_ref().take(1024) {
+                        consumed += 1;
+                        let key = ExactSeriesKey::from_sparse_key(&bytes, &mut offsets)?;
+                        if request
+                            .table_id
+                            .is_some_and(|table_id| key.id().table_id != table_id)
+                        {
+                            continue;
+                        }
+                        keys.push(key);
+                    }
+                    exhausted = consumed < 1024;
+                    if keys.is_empty() {
+                        continue;
+                    }
+                    let raw = series_batch(&meta_schema, &metadata_tags, &keys, &request)?;
+                    if raw.num_rows() == 0 {
+                        continue;
+                    }
+                    let (output, bytes) = convert_metadata_batch(
+                        &output_schema,
+                        &output_columns,
+                        &raw,
+                        &reservation,
+                    )?;
+                    if output.num_rows() == 0 {
+                        reservation.shrink(bytes);
+                        continue;
+                    }
+                    yield output;
+                    reservation.shrink(bytes);
+                }
+            }
+            metrics.on_finish();
+        })
+    }
+}
+
+fn convert_metadata_batch(
+    output_schema: &datatypes::schema::SchemaRef,
+    output_columns: &[usize],
+    raw: &RecordBatch,
+    reservation: &MemoryReservation,
+) -> Result<(common_recordbatch::RecordBatch, usize)> {
+    let raw_bytes = raw.get_array_memory_size();
+    reservation
+        .try_grow(raw_bytes)
+        .context(ScanMemoryExhaustedSnafu)?;
+    let output = convert_batch(output_schema, output_columns, raw)?;
+    let output_bytes = output.logical_slice_memory_size();
+    reservation
+        .try_grow(output_bytes)
+        .context(ScanMemoryExhaustedSnafu)?;
+    reservation.shrink(raw_bytes);
+    Ok((output, output_bytes))
+}
+
+fn convert_batch(
+    output_schema: &datatypes::schema::SchemaRef,
+    output_columns: &[usize],
+    raw: &RecordBatch,
+) -> Result<common_recordbatch::RecordBatch> {
+    let num_rows = raw.num_rows();
+    let arrow_schema = output_schema.arrow_schema();
+    let mut columns = Vec::with_capacity(output_columns.len());
+    for (field, &raw_index) in arrow_schema.fields().iter().zip(output_columns) {
+        let source = raw.column(raw_index);
+        let array: ArrayRef = if source.data_type() == field.data_type() {
+            ArrayRef::clone(source)
+        } else if matches!(field.data_type(), DataType::Dictionary(_, _)) {
+            datatypes::arrow::compute::cast(source.as_ref(), field.data_type())
+                .context(ComputeArrowSnafu)?
+        } else {
+            return Err(invalid(
+                "metadata tag scan batch column type does not match the output schema",
+            ));
+        };
+        if array.data_type() != field.data_type() {
+            return Err(invalid(
+                "metadata tag scan batch column type does not match the output schema",
+            ));
+        }
+        columns.push(array);
+    }
+    let df_batch = RecordBatch::try_new_with_options(
+        arrow_schema.clone(),
+        columns,
+        &datatypes::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(num_rows)),
+    )
+    .context(NewRecordBatchSnafu)?;
+    Ok(common_recordbatch::RecordBatch::from_df_record_batch(
+        output_schema.clone(),
+        df_batch,
+    ))
 }
 
 pub(crate) async fn open_sources(
@@ -883,8 +1080,8 @@ mod tests {
 
     use api::v1::value::ValueData;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-    use datatypes::arrow::array::AsArray;
-    use datatypes::arrow::datatypes::UInt64Type;
+    use datatypes::arrow::array::{Array, AsArray, DictionaryArray, StringArray, UInt32Array};
+    use datatypes::arrow::datatypes::{UInt32Type, UInt64Type};
     use object_store::layers::mock::{self, MockLayerBuilder, oio};
     use store_api::region_engine::RegionEngine;
     use store_api::region_request::RegionRequest;
@@ -943,6 +1140,115 @@ mod tests {
         assert_eq!(batch.num_columns(), 2);
         assert_eq!(batch.num_rows(), 1);
         assert_eq!(batch.column(1).as_primitive::<UInt64Type>().value(0), 1);
+    }
+
+    async fn collect_metadata_tags(
+        context: Arc<StreamContext>,
+        hint: &MetadataTagScan,
+        ranges: Vec<PartitionRange>,
+        partition: usize,
+        num_partitions: usize,
+        logical_region: bool,
+        pool: Arc<dyn MemoryPool>,
+    ) -> Result<Vec<common_recordbatch::RecordBatch>> {
+        let metrics_set = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::default();
+        let metrics = PartitionMetrics::new(
+            context.input.region_metadata().region_id,
+            partition,
+            "SeriesScan",
+            std::time::Instant::now(),
+            false,
+            &metrics_set,
+        );
+        let plan = MetadataTagPlan::new(
+            context,
+            hint,
+            &ranges,
+            partition,
+            num_partitions,
+            false,
+            logical_region,
+        )?;
+        let mut stream = plan.into_stream(pool, metrics);
+        let mut batches = Vec::new();
+        while let Some(batch) = stream.try_next().await? {
+            batches.push(batch);
+        }
+        Ok(batches)
+    }
+
+    async fn collect_single_partition(
+        context: Arc<StreamContext>,
+        hint: MetadataTagScan,
+        logical_region: bool,
+        pool: Arc<dyn MemoryPool>,
+    ) -> Result<Vec<common_recordbatch::RecordBatch>> {
+        let ranges = context.partition_ranges();
+        collect_metadata_tags(context, &hint, ranges, 0, 1, logical_region, pool).await
+    }
+
+    fn physical_tag_rows(
+        batches: &[common_recordbatch::RecordBatch],
+    ) -> Vec<(u32, Option<String>)> {
+        let mut rows = Vec::new();
+        for batch in batches {
+            let tables = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .unwrap();
+            let tags = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                rows.push((
+                    tables.value(row),
+                    (!tags.is_null(row)).then(|| tags.value(row).to_string()),
+                ));
+            }
+        }
+        rows
+    }
+
+    fn logical_tag_rows(batches: &[common_recordbatch::RecordBatch]) -> Vec<Option<String>> {
+        let mut rows = Vec::new();
+        for batch in batches {
+            let tags = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                rows.push((!tags.is_null(row)).then(|| tags.value(row).to_string()));
+            }
+        }
+        rows
+    }
+
+    async fn scan_metadata_partitions(
+        scanner: &dyn store_api::region_engine::RegionScanner,
+        pool: Arc<dyn MemoryPool>,
+    ) -> Vec<common_recordbatch::RecordBatch> {
+        use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+        use store_api::region_engine::QueryScanContext;
+
+        let metrics_set = ExecutionPlanMetricsSet::default();
+        let ctx = QueryScanContext {
+            explain_verbose: false,
+            memory_pool: pool,
+        };
+        let mut batches = Vec::new();
+        for partition in 0..scanner.properties().num_partitions() {
+            let mut stream = scanner
+                .scan_partition(&ctx, &metrics_set, partition)
+                .unwrap();
+            while let Some(batch) = stream.try_next().await.unwrap() {
+                batches.push(batch);
+            }
+        }
+        batches
     }
 
     #[tokio::test]
@@ -1042,13 +1348,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn metadata_only_tags_evaluate_live_indexes_and_fall_back_incompletely() {
+    async fn metadata_only_tags_stream_live_indexes_and_reject_uncovered_or_unsupported() {
         use common_time::Timestamp;
         use common_time::range::TimestampRange;
         use datafusion_common::ScalarValue;
         use datafusion_expr::{Operator, binary_expr, col, lit};
-        use datatypes::arrow::array::StringArray;
-        use store_api::storage::ColumnId;
+        use store_api::storage::MetadataTagScan;
 
         use crate::read::flat_projection::FlatProjectionMapper;
         use crate::read::scan_region::{PredicateGroup, ScanInput};
@@ -1144,10 +1449,12 @@ mod tests {
             Some(Timestamp::new_millisecond(1000)),
             Some(Timestamp::new_millisecond(5000)),
         );
-        let tag_id: ColumnId = metadata.column_by_name("tag_0").unwrap().column_id;
+        let table_index = metadata.column_index_by_name(TABLE_ID_COLUMN).unwrap();
+        let tag_index = metadata.column_index_by_name("tag_0").unwrap();
         let make_context = |predicates: Vec<datafusion_expr::Expr>,
-                            indexes: Vec<crate::sst::file::FileHandle>| {
-            let mapper = FlatProjectionMapper::new(&metadata, vec![]).unwrap();
+                            indexes: Vec<crate::sst::file::FileHandle>,
+                            projection: Vec<usize>| {
+            let mapper = FlatProjectionMapper::new(&metadata, projection).unwrap();
             let input = ScanInput::builder(region.access_layer.clone(), mapper)
                 .with_files(files.clone())
                 .with_merge_mode(version.options.merge_mode())
@@ -1156,350 +1463,305 @@ mod tests {
                 .with_time_range(Some(time_range))
                 .with_predicate(PredicateGroup::new(&metadata, &predicates).unwrap())
                 .build();
-            StreamContext::seq_scan_ctx(input)
-        };
-        let tag_rows = |batches: &[LiveSeriesTagBatch]| {
-            let mut rows = Vec::new();
-            for materialized in batches {
-                let batch = &materialized.batch;
-                let tables = batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<UInt32Array>()
-                    .unwrap();
-                let tags = batch
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                for row in 0..batch.num_rows() {
-                    rows.push((tables.value(row), tags.value(row).to_string()));
-                }
-            }
-            rows
+            Arc::new(StreamContext::seq_scan_ctx(input))
         };
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
-        let max_bytes = 1024 * 1024;
-
-        let context = make_context(
+        let time_filters = || {
             vec![
                 col(time_name.as_str()).gt_eq(time_lit(1000)),
                 col(time_name.as_str()).lt_eq(time_lit(5000)),
-                col("tag_0").eq(lit("a")),
-            ],
-            indexes.clone(),
-        );
-        let ranges = context.partition_ranges();
-        let materialized = read_live_series_tags(&context, &ranges, &[tag_id], &pool, max_bytes)
-            .await
-            .unwrap()
-            .expect("both windows are covered by live indexes");
-        assert_eq!(pool.reserved(), materialized.reservation.size());
-        assert!(materialized.reservation.size() > 0);
-        let LiveSeriesTagBatches {
-            batches,
-            reservation,
-        } = materialized;
-        assert_eq!(vec![(10, "a".to_string())], tag_rows(&batches));
-        drop(batches);
-        drop(reservation);
-        assert_eq!(0, pool.reserved());
-        assert!(
-            read_live_series_tags(&context, &ranges, &[tag_id], &pool, 1)
+            ]
+        };
+
+        let mut predicates = time_filters();
+        predicates.push(col(TABLE_ID_COLUMN).eq(lit(10u32)));
+        predicates.push(col("tag_0").eq(lit("a")));
+        let context = make_context(predicates, indexes.clone(), vec![tag_index]);
+        let batches =
+            collect_single_partition(context, MetadataTagScan::Logical(10), true, pool.clone())
                 .await
-                .unwrap()
-                .is_none(),
-            "the materialization cap must refuse before retaining"
-        );
-        assert_eq!(0, pool.reserved());
-        let tiny: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
-        assert!(
-            read_live_series_tags(&context, &ranges, &[tag_id], &tiny, max_bytes)
-                .await
-                .unwrap()
-                .is_none(),
-            "a bounded pool must refuse before retaining"
-        );
-        assert_eq!(0, tiny.reserved());
-
-        let context = make_context(
-            vec![
-                col(time_name.as_str()).gt_eq(time_lit(1000)),
-                col(time_name.as_str()).lt_eq(time_lit(5000)),
-                col(TABLE_ID_COLUMN).eq(lit(10u32)),
-            ],
-            indexes.clone(),
-        );
-        let ranges = context.partition_ranges();
-        let materialized = read_live_series_tags(&context, &ranges, &[tag_id], &pool, max_bytes)
-            .await
-            .unwrap()
-            .expect("table filter is evaluated from the index");
-        let LiveSeriesTagBatches {
-            batches,
-            reservation,
-        } = materialized;
-        assert_eq!(pool.reserved(), reservation.size());
-        let mut rows = tag_rows(&batches);
-        rows.sort_unstable();
-        assert_eq!(vec![(10, "a".to_string()), (10, "c".to_string())], rows);
-        drop(batches);
-        drop(reservation);
+                .unwrap();
+        assert_eq!(vec![Some("a".to_string())], logical_tag_rows(&batches));
         assert_eq!(0, pool.reserved());
 
-        let context = make_context(
-            vec![
-                col(time_name.as_str()).gt_eq(time_lit(1000)),
-                col(time_name.as_str()).lt_eq(time_lit(5000)),
-                col(TABLE_ID_COLUMN)
-                    .eq(lit(10u32))
-                    .or(col(TABLE_ID_COLUMN).eq(lit(11u32))),
-            ],
-            indexes.clone(),
+        let mut predicates = time_filters();
+        predicates.push(
+            col(TABLE_ID_COLUMN)
+                .eq(lit(10u32))
+                .or(col(TABLE_ID_COLUMN).eq(lit(11u32))),
         );
-        assert!(has_allowed_table_id_filter(&context, &[10, 11]));
-        assert!(!has_allowed_table_id_filter(&context, &[10]));
-        assert!(!has_allowed_table_id_filter(&context, &[]));
-        assert!(!has_allowed_table_id_filter(&context, &[10, 11, 12]));
-        assert!(!has_exact_table_id_filter(&context, 10));
-        let ranges = context.partition_ranges();
-        let materialized = read_live_series_tags(&context, &ranges, &[tag_id], &pool, max_bytes)
-            .await
-            .unwrap()
-            .expect("allowed table ids are evaluated from the index");
-        let LiveSeriesTagBatches {
-            batches,
-            reservation,
-        } = materialized;
-        assert_eq!(pool.reserved(), reservation.size());
-        let mut rows = tag_rows(&batches);
-        rows.sort_unstable();
+        let context = make_context(predicates, indexes.clone(), vec![table_index, tag_index]);
+        let batches = collect_single_partition(
+            context,
+            MetadataTagScan::Physical(vec![10, 11]),
+            false,
+            pool.clone(),
+        )
+        .await
+        .unwrap();
+        let mut rows = physical_tag_rows(&batches);
+        rows.sort();
         assert_eq!(
             vec![
-                (10, "a".to_string()),
-                (10, "c".to_string()),
-                (11, "b".to_string())
+                (10, Some("a".to_string())),
+                (10, Some("c".to_string())),
+                (11, Some("b".to_string()))
             ],
-            rows,
-            "the excluded third table must not leave the index read"
+            rows
         );
-        drop(batches);
-        drop(reservation);
         assert_eq!(0, pool.reserved());
 
-        let context = make_context(
-            vec![
-                col(time_name.as_str()).gt_eq(time_lit(1000)),
-                col(time_name.as_str()).lt_eq(time_lit(5000)),
-                col(TABLE_ID_COLUMN).in_list(
-                    vec![lit(10u32), lit(11u32), lit(12u32), lit(14u32), lit(15u32)],
-                    false,
-                ),
-            ],
-            indexes.clone(),
-        );
-        assert!(has_allowed_table_id_filter(&context, &[10, 11, 12, 14, 15]));
-        assert!(!has_allowed_table_id_filter(&context, &[10, 11, 12]));
-        assert!(!has_allowed_table_id_filter(&context, &[]));
-        assert!(!has_allowed_table_id_filter(
-            &context,
-            &[10, 11, 12, 13, 14, 15]
+        let mut predicates = time_filters();
+        predicates.push(col(TABLE_ID_COLUMN).in_list(
+            vec![lit(10u32), lit(11u32), lit(12u32), lit(14u32), lit(15u32)],
+            false,
         ));
-        assert!(!has_exact_table_id_filter(&context, 10));
-        let ranges = context.partition_ranges();
-        let materialized = read_live_series_tags(&context, &ranges, &[tag_id], &pool, max_bytes)
-            .await
+        predicates.push(col("tag_0").eq(lit("c")));
+        let context = make_context(predicates, indexes.clone(), vec![table_index, tag_index]);
+        let batches = collect_single_partition(
+            context,
+            MetadataTagScan::Physical(vec![10, 11, 12, 14, 15]),
+            false,
+            pool.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            vec![(10, Some("c".to_string()))],
+            physical_tag_rows(&batches)
+        );
+        assert_eq!(0, pool.reserved());
+
+        let mut predicates = time_filters();
+        predicates.push(col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11u32)], false));
+        predicates.push(binary_expr(
+            col("tag_0"),
+            Operator::RegexMatch,
+            lit("^(a|b)$"),
+        ));
+        let context = make_context(predicates, indexes.clone(), vec![table_index, tag_index]);
+        let batches = collect_single_partition(
+            context,
+            MetadataTagScan::Physical(vec![10, 11]),
+            false,
+            pool.clone(),
+        )
+        .await
+        .unwrap();
+        let mut rows = physical_tag_rows(&batches);
+        rows.sort();
+        assert_eq!(
+            vec![(10, Some("a".to_string())), (11, Some("b".to_string()))],
+            rows
+        );
+        assert_eq!(0, pool.reserved());
+
+        let mut predicates = time_filters();
+        predicates.push(col(TABLE_ID_COLUMN).eq(lit(10u32)));
+        predicates.push(col("tag_0").eq(lit("a")));
+        let mapper = FlatProjectionMapper::new(&metadata, vec![tag_index])
             .unwrap()
-            .expect("native IN lists are evaluated from the index");
-        let LiveSeriesTagBatches {
-            batches,
-            reservation,
-        } = materialized;
-        assert_eq!(pool.reserved(), reservation.size());
-        let mut rows = tag_rows(&batches);
-        rows.sort_unstable();
+            .with_pk_dictionary_encoding();
+        let input = ScanInput::builder(region.access_layer.clone(), mapper)
+            .with_files(files.clone())
+            .with_merge_mode(version.options.merge_mode())
+            .with_narthex_format(true)
+            .with_narthex_series_indexes(indexes.clone())
+            .with_time_range(Some(time_range))
+            .with_predicate(PredicateGroup::new(&metadata, &predicates).unwrap())
+            .build();
+        let context = Arc::new(StreamContext::seq_scan_ctx(input));
+        let batches =
+            collect_single_partition(context, MetadataTagScan::Logical(10), true, pool.clone())
+                .await
+                .unwrap();
+        let mut rows = Vec::new();
+        for batch in &batches {
+            let dictionary = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<DictionaryArray<UInt32Type>>()
+                .unwrap();
+            let values = dictionary
+                .values()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                rows.push(
+                    values
+                        .value(dictionary.keys().value(row) as usize)
+                        .to_string(),
+                );
+            }
+        }
+        assert_eq!(vec!["a".to_string()], rows);
+        assert_eq!(0, pool.reserved());
+
+        let mut predicates = time_filters();
+        predicates.push(col(TABLE_ID_COLUMN).eq(lit(10u32)));
+        let context = make_context(predicates, indexes.clone(), vec![tag_index, table_index]);
+        let batches = collect_single_partition(
+            context,
+            MetadataTagScan::Physical(vec![10]),
+            false,
+            pool.clone(),
+        )
+        .await
+        .unwrap();
+        let mut rows = Vec::new();
+        for batch in &batches {
+            let tags = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let tables = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                rows.push((tags.value(row).to_string(), tables.value(row)));
+            }
+        }
+        rows.sort();
+        assert_eq!(
+            vec![("a".to_string(), 10u32), ("c".to_string(), 10u32)],
+            rows
+        );
+        assert_eq!(0, pool.reserved());
+
+        let mut predicates = time_filters();
+        predicates.push(col(TABLE_ID_COLUMN).eq(lit(10u32)));
+        let context = make_context(predicates, indexes.clone(), vec![]);
+        let batches =
+            collect_single_partition(context, MetadataTagScan::Logical(10), true, pool.clone())
+                .await
+                .unwrap();
+        assert!(
+            batches
+                .iter()
+                .all(|batch| batch.schema.arrow_schema().fields().is_empty())
+        );
+        assert_eq!(
+            2,
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>()
+        );
+        assert_eq!(0, pool.reserved());
+
+        let mut predicates = time_filters();
+        predicates.push(col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11u32)], false));
+        let context = make_context(predicates, indexes.clone(), vec![table_index, tag_index]);
+        let single = collect_single_partition(
+            context.clone(),
+            MetadataTagScan::Physical(vec![10, 11]),
+            false,
+            pool.clone(),
+        )
+        .await
+        .unwrap();
+        let ranges = context.partition_ranges();
+        assert_eq!(2, ranges.len());
+        let partitions = vec![vec![ranges[0]], vec![ranges[1]]];
+        let hint = MetadataTagScan::Physical(vec![10, 11]);
+        let mut combined = Vec::new();
+        for partition in 0..2 {
+            combined.extend(
+                collect_metadata_tags(
+                    context.clone(),
+                    &hint,
+                    partitions[partition].clone(),
+                    partition,
+                    partitions.len(),
+                    false,
+                    pool.clone(),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        let mut single_rows = physical_tag_rows(&single);
+        single_rows.sort();
+        let mut combined_rows = physical_tag_rows(&combined);
+        combined_rows.sort();
+        assert_eq!(single_rows, combined_rows);
         assert_eq!(
             vec![
-                (10, "a".to_string()),
-                (10, "c".to_string()),
-                (11, "b".to_string()),
-                (12, "d".to_string())
+                (10, Some("a".to_string())),
+                (10, Some("c".to_string())),
+                (11, Some("b".to_string()))
             ],
-            rows,
-            "the excluded same-tag third table must not leave the index read"
+            combined_rows
         );
-        drop(batches);
-        drop(reservation);
         assert_eq!(0, pool.reserved());
 
-        let context = make_context(
-            vec![
-                col(time_name.as_str()).gt_eq(time_lit(1000)),
-                col(time_name.as_str()).lt_eq(time_lit(5000)),
-                col("tag_0").eq(lit("c")),
-                col(TABLE_ID_COLUMN).in_list(
-                    vec![lit(10u32), lit(11u32), lit(12u32), lit(14u32), lit(15u32)],
-                    false,
-                ),
-            ],
-            indexes.clone(),
-        );
-        assert!(has_allowed_table_id_filter(&context, &[10, 11, 12, 14, 15]));
-        let ranges = context.partition_ranges();
-        let materialized = read_live_series_tags(&context, &ranges, &[tag_id], &pool, max_bytes)
-            .await
-            .unwrap()
-            .expect("native IN lists share the label filter on the index");
-        let LiveSeriesTagBatches {
-            batches,
-            reservation,
-        } = materialized;
-        assert_eq!(pool.reserved(), reservation.size());
-        assert_eq!(vec![(10, "c".to_string())], tag_rows(&batches));
-        drop(batches);
-        drop(reservation);
-        assert_eq!(0, pool.reserved());
-
-        let context = make_context(
-            vec![
-                col(time_name.as_str()).gt_eq(time_lit(1000)),
-                col(time_name.as_str()).lt_eq(time_lit(5000)),
-                col(TABLE_ID_COLUMN).in_list(vec![lit(10u32)], false),
-            ],
-            indexes.clone(),
-        );
-        assert!(has_exact_table_id_filter(&context, 10));
-        assert!(!has_exact_table_id_filter(&context, 11));
-
-        for filters in [
-            vec![col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11u32)], true)],
-            vec![col(TABLE_ID_COLUMN).in_list(Vec::<Expr>::new(), false)],
-            vec![
-                col(TABLE_ID_COLUMN)
-                    .in_list(vec![lit(10u32), lit(ScalarValue::UInt32(None))], false),
-            ],
-            vec![col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11i64)], false)],
-            vec![col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), col("tag_0")], false)],
-            vec![
-                col(TABLE_ID_COLUMN)
-                    .in_list(vec![lit(10u32), lit(11u32)], false)
-                    .or(col("tag_0").eq(lit("a"))),
-            ],
-        ] {
-            let mut predicates = vec![
-                col(time_name.as_str()).gt_eq(time_lit(1000)),
-                col(time_name.as_str()).lt_eq(time_lit(5000)),
-            ];
-            predicates.extend(filters.clone());
-            let context = make_context(predicates, indexes.clone());
-            assert!(
-                !has_allowed_table_id_filter(&context, &[10, 11]),
-                "{filters:?}"
-            );
-            assert!(!has_exact_table_id_filter(&context, 10), "{filters:?}");
-            let ranges = context.partition_ranges();
-            assert!(
-                read_live_series_tags(&context, &ranges, &[tag_id], &pool, max_bytes)
-                    .await
-                    .unwrap()
-                    .is_none(),
-                "unsupported native IN shapes must fall back to the ordinary scan: {filters:?}"
-            );
-        }
-        for filters in [
-            vec![
-                col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11u32)], false),
-                col(TABLE_ID_COLUMN).eq(lit(12u32)),
-            ],
-            vec![
-                col(TABLE_ID_COLUMN)
-                    .in_list(vec![lit(10u32), lit(11u32)], false)
-                    .or(col(TABLE_ID_COLUMN).eq(lit(12u32))),
-            ],
-        ] {
-            let mut predicates = vec![
-                col(time_name.as_str()).gt_eq(time_lit(1000)),
-                col(time_name.as_str()).lt_eq(time_lit(5000)),
-            ];
-            predicates.extend(filters.clone());
-            let context = make_context(predicates, indexes.clone());
-            assert!(
-                !has_allowed_table_id_filter(&context, &[10, 11]),
-                "{filters:?}"
-            );
-            assert!(!has_exact_table_id_filter(&context, 10), "{filters:?}");
-        }
-        assert_eq!(0, pool.reserved());
-
-        let context = make_context(
-            vec![
-                col(time_name.as_str()).gt_eq(time_lit(1000)),
-                col(time_name.as_str()).lt_eq(time_lit(5000)),
-                col(TABLE_ID_COLUMN).eq(lit(10u32)),
-                col(TABLE_ID_COLUMN).eq(lit(10u32)),
-            ],
-            indexes.clone(),
-        );
-        assert!(!has_exact_table_id_filter(&context, 10));
-        assert!(!has_allowed_table_id_filter(&context, &[10]));
-
-        let context = make_context(
-            vec![
-                col(time_name.as_str()).gt_eq(time_lit(1000)),
-                col(time_name.as_str()).lt_eq(time_lit(5000)),
-                binary_expr(col("tag_0"), Operator::RegexMatch, lit("^(a|b)$")),
-            ],
-            indexes.clone(),
-        );
-        let ranges = context.partition_ranges();
-        let materialized = read_live_series_tags(&context, &ranges, &[tag_id], &pool, max_bytes)
-            .await
-            .unwrap()
-            .expect("one tag predicate matches both logical tables from the index");
-        let LiveSeriesTagBatches {
-            batches,
-            reservation,
-        } = materialized;
-        assert_eq!(pool.reserved(), reservation.size());
-        assert!(reservation.size() > 0);
-        let mut rows = tag_rows(&batches);
-        rows.sort_unstable();
-        assert_eq!(vec![(10, "a".to_string()), (11, "b".to_string())], rows);
-        drop(batches);
-        drop(reservation);
-        assert_eq!(0, pool.reserved());
-
-        let context = make_context(
-            vec![
-                col(time_name.as_str()).gt_eq(time_lit(1000)),
-                col(time_name.as_str()).lt_eq(time_lit(5000)),
-                col("field_0").gt(lit(0.0)),
-            ],
-            indexes.clone(),
-        );
-        let ranges = context.partition_ranges();
+        let mut predicates = time_filters();
+        predicates.push(col(TABLE_ID_COLUMN).eq(lit(10u32)));
+        predicates.push(col("tag_0").eq(lit("a")));
+        let context = make_context(predicates, indexes.clone(), vec![tag_index]);
         assert!(
-            read_live_series_tags(&context, &ranges, &[tag_id], &pool, max_bytes)
+            collect_single_partition(context, MetadataTagScan::Logical(11), true, pool.clone())
                 .await
-                .unwrap()
-                .is_none()
+                .is_err(),
+            "a mismatched logical table id must be rejected"
         );
-        assert_eq!(0, pool.reserved());
 
+        let mut predicates = time_filters();
+        predicates.push(col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11u32)], false));
+        let context = make_context(predicates, indexes.clone(), vec![table_index, tag_index]);
+        assert!(
+            collect_single_partition(
+                context,
+                MetadataTagScan::Physical(vec![10]),
+                false,
+                pool.clone()
+            )
+            .await
+            .is_err(),
+            "a mismatched allowed table id set must be rejected"
+        );
+
+        let mut predicates = time_filters();
+        predicates.push(col(TABLE_ID_COLUMN).eq(lit(10u32)));
+        predicates.push(col("field_0").gt(lit(0.0)));
+        let context = make_context(predicates, indexes.clone(), vec![tag_index]);
+        assert!(
+            collect_single_partition(context, MetadataTagScan::Logical(10), true, pool.clone())
+                .await
+                .is_err(),
+            "a field predicate must be rejected instead of falling back"
+        );
+
+        let predicates = vec![
+            col(time_name.as_str()).gt_eq(time_lit(6000)),
+            col(TABLE_ID_COLUMN).eq(lit(10u32)),
+        ];
+        let context = make_context(predicates, indexes.clone(), vec![tag_index]);
+        assert!(
+            collect_single_partition(context, MetadataTagScan::Logical(10), true, pool.clone())
+                .await
+                .is_err(),
+            "an unimplied time conjunct must be rejected"
+        );
+
+        let mut predicates = time_filters();
+        predicates.push(col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11u32)], false));
         let context = make_context(
-            vec![
-                col(time_name.as_str()).gt_eq(time_lit(1000)),
-                col(time_name.as_str()).lt_eq(time_lit(5000)),
-            ],
+            predicates,
             vec![indexes[0].clone()],
+            vec![table_index, tag_index],
         );
-        let ranges = context.partition_ranges();
         assert!(
-            read_live_series_tags(&context, &ranges, &[tag_id], &pool, max_bytes)
-                .await
-                .unwrap()
-                .is_none(),
-            "an uncovered sample window must fall back"
+            collect_single_partition(
+                context,
+                MetadataTagScan::Physical(vec![10, 11]),
+                false,
+                pool.clone()
+            )
+            .await
+            .is_err(),
+            "an uncovered sample window must be rejected"
         );
         assert_eq!(0, pool.reserved());
 
@@ -1547,9 +1809,8 @@ mod tests {
     async fn metadata_only_tags_read_selected_memtable_keys_without_samples() {
         use datafusion_common::ScalarValue;
         use datafusion_expr::{Operator, binary_expr, col, lit};
-        use datatypes::arrow::array::{Array, StringArray, UInt32Array};
-        use store_api::region_engine::RegionScanner;
-        use store_api::storage::ScanRequest;
+        use store_api::region_engine::QueryScanContext;
+        use store_api::storage::{MetadataTagScan, ScanRequest};
 
         let reads = Arc::new(Mutex::new(Vec::new()));
         let deny_samples = Arc::new(AtomicBool::new(false));
@@ -1622,235 +1883,148 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let tag_id: ColumnId = metadata.column_by_name("tag_0").unwrap().column_id;
+        let table_index = metadata.column_index_by_name(TABLE_ID_COLUMN).unwrap();
+        let tag_index = metadata.column_index_by_name("tag_0").unwrap();
         let time_name = metadata.time_index_column().column_schema.name.clone();
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
-        let max_bytes = 1024 * 1024;
-        let tag_rows = |batches: &[LiveSeriesTagBatch]| {
-            let mut rows = Vec::new();
-            for materialized in batches {
-                let batch = &materialized.batch;
-                let tables = batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<UInt32Array>()
-                    .unwrap();
-                let tags = batch
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                for row in 0..batch.num_rows() {
-                    rows.push((
-                        tables.value(row),
-                        (!tags.is_null(row)).then(|| tags.value(row).to_string()),
-                    ));
-                }
-            }
-            rows
-        };
 
         let mut scanner = engine
             .handle_query(
                 region_id,
                 ScanRequest {
+                    projection: Some(vec![tag_index]),
                     filters: vec![col(TABLE_ID_COLUMN).eq(lit(10u32))],
+                    metadata_tag_scan: Some(MetadataTagScan::Logical(10)),
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
         scanner.set_logical_region(true);
-        let materialized = scanner
-            .read_live_series_tags(&[tag_id], 10, &pool, max_bytes)
-            .await
-            .unwrap()
-            .expect("flushed indexes and unflushed memtable keys answer the metadata scan");
-        let LiveSeriesTagBatches {
-            batches,
-            reservation,
-        } = materialized;
-        assert_eq!(pool.reserved(), reservation.size());
-        let mut rows = tag_rows(&batches);
+        let batches = scan_metadata_partitions(scanner.as_ref(), pool.clone()).await;
+        let mut rows = logical_tag_rows(&batches);
         rows.sort();
         assert_eq!(
-            vec![
-                (10u32, None),
-                (10, Some("a".to_string())),
-                (10, Some("c".to_string()))
-            ],
+            vec![None, Some("a".to_string()), Some("c".to_string())],
             rows,
-            "unflushed keys and the flushed index answer together; the other table is not selected"
+            "unflushed keys and the flushed index answer together"
         );
-        drop(batches);
-        drop(reservation);
         assert_eq!(0, pool.reserved());
 
         let mut scanner = engine
             .handle_query(
                 region_id,
                 ScanRequest {
+                    projection: Some(vec![tag_index]),
                     filters: vec![
                         col(TABLE_ID_COLUMN).eq(lit(10u32)),
                         col("tag_0").is_null().or(col("tag_0").not_eq(lit("a"))),
                     ],
+                    metadata_tag_scan: Some(MetadataTagScan::Logical(10)),
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
         scanner.set_logical_region(true);
-        let materialized = scanner
-            .read_live_series_tags(&[tag_id], 10, &pool, max_bytes)
-            .await
-            .unwrap()
-            .expect("the matcher accepts the missing tag");
-        let LiveSeriesTagBatches {
-            batches,
-            reservation,
-        } = materialized;
-        assert_eq!(pool.reserved(), reservation.size());
-        let mut rows = tag_rows(&batches);
+        let batches = scan_metadata_partitions(scanner.as_ref(), pool.clone()).await;
+        let mut rows = logical_tag_rows(&batches);
         rows.sort();
-        assert_eq!(vec![(10u32, None), (10, Some("c".to_string()))], rows);
-        drop(batches);
-        drop(reservation);
+        assert_eq!(vec![None, Some("c".to_string())], rows);
         assert_eq!(0, pool.reserved());
 
         let mut scanner = engine
             .handle_query(
                 region_id,
                 ScanRequest {
+                    projection: Some(vec![tag_index]),
                     filters: vec![
                         col(TABLE_ID_COLUMN).eq(lit(10u32)),
                         col("tag_0").not_eq(lit("a")),
                     ],
+                    metadata_tag_scan: Some(MetadataTagScan::Logical(10)),
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
         scanner.set_logical_region(true);
-        let materialized = scanner
-            .read_live_series_tags(&[tag_id], 10, &pool, max_bytes)
-            .await
-            .unwrap()
-            .expect("a bare inequality keeps SQL null semantics for the missing tag");
-        let LiveSeriesTagBatches {
-            batches,
-            reservation,
-        } = materialized;
-        let rows = tag_rows(&batches);
-        assert_eq!(vec![(10u32, Some("c".to_string()))], rows);
-        drop(batches);
-        drop(reservation);
+        let batches = scan_metadata_partitions(scanner.as_ref(), pool.clone()).await;
+        assert_eq!(vec![Some("c".to_string())], logical_tag_rows(&batches));
         assert_eq!(0, pool.reserved());
 
         let mut scanner = engine
             .handle_query(
                 region_id,
                 ScanRequest {
+                    projection: Some(vec![tag_index]),
                     filters: vec![
                         col(TABLE_ID_COLUMN).eq(lit(10u32)),
                         binary_expr(col("tag_0"), Operator::RegexMatch, lit("^(a|c)$")),
                     ],
+                    metadata_tag_scan: Some(MetadataTagScan::Logical(10)),
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
         scanner.set_logical_region(true);
-        let materialized = scanner
-            .read_live_series_tags(&[tag_id], 10, &pool, max_bytes)
-            .await
-            .unwrap()
-            .expect("the regex matcher evaluates the decoded memtable tags");
-        let LiveSeriesTagBatches {
-            batches,
-            reservation,
-        } = materialized;
-        let mut rows = tag_rows(&batches);
+        let batches = scan_metadata_partitions(scanner.as_ref(), pool.clone()).await;
+        let mut rows = logical_tag_rows(&batches);
         rows.sort();
-        assert_eq!(
-            vec![(10u32, Some("a".to_string())), (10, Some("c".to_string()))],
-            rows
-        );
-        drop(batches);
-        drop(reservation);
+        assert_eq!(vec![Some("a".to_string()), Some("c".to_string())], rows);
         assert_eq!(0, pool.reserved());
 
         let mut scanner = engine
             .handle_query(
                 region_id,
                 ScanRequest {
+                    projection: Some(vec![]),
                     filters: vec![col(TABLE_ID_COLUMN).eq(lit(10u32))],
+                    metadata_tag_scan: Some(MetadataTagScan::Logical(10)),
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
         scanner.set_logical_region(true);
-        let materialized = scanner
-            .read_live_series_tags(&[], 10, &pool, max_bytes)
-            .await
-            .unwrap()
-            .expect("zero tags project the table id from both sources");
-        let LiveSeriesTagBatches {
-            batches,
-            reservation,
-        } = materialized;
+        let batches = scan_metadata_partitions(scanner.as_ref(), pool.clone()).await;
         assert!(
             batches
                 .iter()
-                .all(|batch| batch.batch.schema().fields().len() == 1)
+                .all(|batch| batch.schema.arrow_schema().fields().is_empty())
         );
-        let mut count = 0;
-        for materialized in &batches {
-            let batch = &materialized.batch;
-            let tables = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<UInt32Array>()
-                .unwrap();
-            for row in 0..batch.num_rows() {
-                assert_eq!(tables.value(row), 10);
-                count += 1;
-            }
-        }
-        assert_eq!(3, count);
-        drop(batches);
-        drop(reservation);
+        assert_eq!(
+            3,
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>()
+        );
         assert_eq!(0, pool.reserved());
 
+        let tiny: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
         let mut scanner = engine
             .handle_query(
                 region_id,
                 ScanRequest {
+                    projection: Some(vec![tag_index]),
                     filters: vec![col(TABLE_ID_COLUMN).eq(lit(10u32))],
+                    metadata_tag_scan: Some(MetadataTagScan::Logical(10)),
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
         scanner.set_logical_region(true);
+        let metrics_set = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::default();
+        let ctx = QueryScanContext {
+            explain_verbose: false,
+            memory_pool: tiny.clone(),
+        };
+        let mut stream = scanner.scan_partition(&ctx, &metrics_set, 0).unwrap();
         assert!(
-            scanner
-                .read_live_series_tags(&[tag_id], 10, &pool, 1)
-                .await
-                .unwrap()
-                .is_none(),
-            "the cap must refuse retained memtable tag batches"
+            stream.try_next().await.is_err(),
+            "a bounded pool must refuse metadata tag batches"
         );
-        assert_eq!(0, pool.reserved());
-        let tiny: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
-        assert!(
-            scanner
-                .read_live_series_tags(&[tag_id], 10, &tiny, max_bytes)
-                .await
-                .unwrap()
-                .is_none(),
-            "a bounded pool must refuse before retaining memtable tag batches"
-        );
+        drop(stream);
         assert_eq!(0, tiny.reserved());
 
         let time_filter =
@@ -1859,47 +2033,39 @@ mod tests {
             .handle_query(
                 region_id,
                 ScanRequest {
+                    projection: Some(vec![tag_index]),
                     filters: vec![col(TABLE_ID_COLUMN).eq(lit(10u32)), time_filter],
+                    metadata_tag_scan: Some(MetadataTagScan::Logical(10)),
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
         scanner.set_logical_region(true);
+        let metrics_set = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::default();
+        let ctx = QueryScanContext::default();
         assert!(
-            scanner
-                .read_live_series_tags(&[tag_id], 10, &pool, max_bytes)
-                .await
-                .unwrap()
-                .is_none(),
-            "an unproven time-only conjunct must refuse even with memtable sources"
+            scanner.scan_partition(&ctx, &metrics_set, 0).is_err(),
+            "an unproven time-only conjunct must be rejected even with memtable sources"
         );
         assert_eq!(0, pool.reserved());
 
-        let mut scanner = engine
+        let scanner = engine
             .handle_query(
                 region_id,
                 ScanRequest {
+                    projection: Some(vec![table_index, tag_index]),
                     filters: vec![
                         col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11u32)], false),
                     ],
+                    metadata_tag_scan: Some(MetadataTagScan::Physical(vec![10, 11])),
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
-        scanner.set_logical_region(true);
-        let materialized = scanner
-            .read_live_series_tags_by_table_ids(&[tag_id], &[10u32, 11u32], &pool, max_bytes)
-            .await
-            .unwrap()
-            .expect("native UInt32 IN answer from indexes and memtable keys");
-        let LiveSeriesTagBatches {
-            batches,
-            reservation,
-        } = materialized;
-        assert_eq!(pool.reserved(), reservation.size());
-        let mut rows = tag_rows(&batches);
+        let batches = scan_metadata_partitions(scanner.as_ref(), pool.clone()).await;
+        let mut rows = physical_tag_rows(&batches);
         rows.sort();
         assert_eq!(
             vec![
@@ -1911,16 +2077,27 @@ mod tests {
             ],
             rows
         );
-        drop(batches);
-        drop(reservation);
         assert_eq!(0, pool.reserved());
+
+        let scanner = engine
+            .handle_query(
+                region_id,
+                ScanRequest {
+                    projection: Some(vec![table_index, tag_index]),
+                    filters: vec![
+                        col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11u32)], false),
+                    ],
+                    metadata_tag_scan: Some(MetadataTagScan::Physical(vec![10])),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let metrics_set = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::default();
+        let ctx = QueryScanContext::default();
         assert!(
-            scanner
-                .read_live_series_tags_by_table_ids(&[tag_id], &[10u32], &pool, max_bytes)
-                .await
-                .unwrap()
-                .is_none(),
-            "an allowed table id set that does not match the IN restriction must refuse"
+            scanner.scan_partition(&ctx, &metrics_set, 0).is_err(),
+            "an allowed table id set that does not match the IN restriction must be rejected"
         );
         assert_eq!(0, pool.reserved());
 
