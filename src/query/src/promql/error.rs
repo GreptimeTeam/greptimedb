@@ -250,6 +250,17 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display(
+        "Legacy PromQL uniqueness check requires {actual} labels, exceeding the {limit}-label limit; \
+         use the Native PromQL route or reduce labels"
+    ))]
+    UniqueMatchGroupLabelLimit {
+        actual: usize,
+        limit: usize,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Native PromQL route declined this expression: {}", reason))]
     NativeDeclined {
         reason: String,
@@ -283,7 +294,8 @@ impl ErrorExt for Error {
             | AtModifierTimestampOutOfRange { .. }
             | InvalidRegularExpression { .. }
             | InvalidDestinationLabelName { .. }
-            | InvalidLabelName { .. } => StatusCode::InvalidArguments,
+            | InvalidLabelName { .. }
+            | UniqueMatchGroupLabelLimit { .. } => StatusCode::InvalidArguments,
 
             UnknownTable { .. } => StatusCode::Internal,
 

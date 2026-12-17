@@ -620,6 +620,7 @@ impl PromPlanner {
         // that it does not answer itself.
         let native_ctx = std::mem::replace(&mut self.ctx, statement_ctx.clone());
         let native_fused = std::mem::replace(&mut self.native_fused, false);
+        self.ctx.legacy_layout_only = true;
         let existing = self
             .prom_expr_to_plan(&alias.expr, query_engine_state)
             .await

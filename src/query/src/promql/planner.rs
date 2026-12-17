@@ -118,9 +118,9 @@ use crate::promql::error::{
     InvalidRegularExpressionSnafu, InvalidTimeRangeSnafu, MultiFieldsNotSupportedSnafu,
     MultipleMetricMatchersSnafu, MultipleVectorSnafu, NoMetricMatcherSnafu,
     RangeVectorInRangeQuerySnafu, Result, SubqueryTimestampOutOfRangeSnafu, TableNameNotFoundSnafu,
-    TimeIndexNotFoundSnafu, UnexpectedPlanExprSnafu, UnexpectedTokenSnafu, UnknownTableSnafu,
-    UnsupportedExprSnafu, UnsupportedMatcherOpSnafu, ValueNotFoundSnafu, ZeroRangeSelectorSnafu,
-    ZeroSubqueryStepSnafu,
+    TimeIndexNotFoundSnafu, UnexpectedPlanExprSnafu, UnexpectedTokenSnafu,
+    UniqueMatchGroupLabelLimitSnafu, UnknownTableSnafu, UnsupportedExprSnafu,
+    UnsupportedMatcherOpSnafu, ValueNotFoundSnafu, ZeroRangeSelectorSnafu, ZeroSubqueryStepSnafu,
 };
 use crate::promql::label_values::signed_millis_since_epoch;
 use crate::query_engine::QueryEngineState;
@@ -165,6 +165,9 @@ const OR_HISTOGRAM_FIELD_PREFIX: &str = "__promql_or_histogram_";
 const TIMESTAMP_VALUE_PREFIX: &str = "__promql_timestamp_value_";
 /// Per-match-group row count the vector matching cardinality check is built on.
 const MATCH_GROUP_COUNT_COLUMN: &str = "__promql_match_group_count";
+/// Label columns a legacy uniqueness window may partition by, excluding the time index.
+/// The window's planning cost grows steeply with the label count.
+const MAX_UNIQUE_MATCH_GROUP_LABELS: usize = 128;
 
 /// Threshold for scatter scan mode
 const MAX_SCATTER_POINTS: i64 = 400;
@@ -223,6 +226,8 @@ struct PromPlannerContext {
     /// offset cannot leak from one input to another; see
     /// [`PromPlanner::create_function_expr`].
     range_fold_offset: Option<Millisecond>,
+    /// Whether the caller only reads the columns the plan publishes and discards the plan.
+    legacy_layout_only: bool,
 }
 
 /// Stack one planning descent level needs below it before the recursion grows its stack.
@@ -386,9 +391,33 @@ impl PromPlanner {
         promql_annotations: Option<PromqlAnnotationCollector>,
         native_fused: bool,
     ) -> Result<LogicalPlan> {
+        Self::stmt_to_plan_with_annotations_and_guard(
+            table_provider,
+            stmt,
+            query_engine_state,
+            promql_annotations,
+            native_fused,
+            false,
+        )
+        .await
+    }
+
+    /// [`Self::stmt_to_plan_with_annotations`], with `legacy_layout_only` stating that the caller
+    /// only reads the columns the plan publishes and discards it, so the uniqueness window label
+    /// limit is not applied.
+    pub(crate) async fn stmt_to_plan_with_annotations_and_guard(
+        table_provider: DfTableSourceProvider,
+        stmt: &EvalStmt,
+        query_engine_state: &QueryEngineState,
+        promql_annotations: Option<PromqlAnnotationCollector>,
+        native_fused: bool,
+        legacy_layout_only: bool,
+    ) -> Result<LogicalPlan> {
+        let mut ctx = PromPlannerContext::from_eval_stmt(stmt)?;
+        ctx.legacy_layout_only = legacy_layout_only;
         let mut planner = Self {
             table_provider,
-            ctx: PromPlannerContext::from_eval_stmt(stmt)?,
+            ctx,
             promql_annotations,
             native_fused,
             // The statement's own expression is offered below before anything else is planned, so
@@ -2591,7 +2620,7 @@ impl PromPlanner {
         let mut plan = builder.build().context(DataFusionPlanningSnafu)?;
         if may_duplicate_label_sets {
             let labels = self.ctx.tag_columns.clone();
-            plan = Self::assert_unique_match_group(
+            plan = self.assert_unique_match_group(
                 plan,
                 labels
                     .iter()
@@ -6164,12 +6193,20 @@ impl PromPlanner {
     /// Wrap `plan` in a check that fails the query when a match group holds more than one row at
     /// a timestamp. `group_exprs` are the label columns of the group, resolved against `plan`.
     fn assert_unique_match_group(
+        &self,
         plan: LogicalPlan,
         group_exprs: Vec<DfExpr>,
         group_labels: Vec<String>,
         time_index_expr: DfExpr,
         violation: MatchGroupViolation,
     ) -> Result<LogicalPlan> {
+        if !self.ctx.legacy_layout_only && group_labels.len() > MAX_UNIQUE_MATCH_GROUP_LABELS {
+            return UniqueMatchGroupLabelLimitSnafu {
+                actual: group_labels.len(),
+                limit: MAX_UNIQUE_MATCH_GROUP_LABELS,
+            }
+            .fail();
+        }
         let mut partition_by = group_exprs.clone();
         partition_by.push(time_index_expr);
         // A label may carry the generated name, and the count column has to stay unambiguous
@@ -6349,7 +6386,7 @@ impl PromPlanner {
             (left, right)
         } else if one_side_is_left {
             (
-                Self::assert_unique_one_side(
+                self.assert_unique_one_side(
                     left,
                     &left_tag_columns,
                     &left_matched_tags,
@@ -6361,7 +6398,7 @@ impl PromPlanner {
         } else {
             (
                 left,
-                Self::assert_unique_one_side(
+                self.assert_unique_one_side(
                     right,
                     &right_tag_columns,
                     &right_matched_tags,
@@ -6456,7 +6493,7 @@ impl PromPlanner {
         } else {
             MatchGroupViolation::AmbiguousGroupLabels
         };
-        Self::assert_unique_match_group(
+        self.assert_unique_match_group(
             join_plan,
             group_exprs,
             labels.into_iter().map(|(_, label)| label).collect(),
@@ -6467,6 +6504,7 @@ impl PromPlanner {
 
     /// Guard the side of a vector matching that must hold one series per match group.
     fn assert_unique_one_side(
+        &self,
         plan: LogicalPlan,
         join_keys: &BTreeSet<String>,
         tag_columns: &[String],
@@ -6485,7 +6523,7 @@ impl PromPlanner {
             .iter()
             .map(|label| DfExpr::Column(Column::from_name(label)))
             .collect();
-        Self::assert_unique_match_group(
+        self.assert_unique_match_group(
             plan,
             group_exprs,
             group_labels,

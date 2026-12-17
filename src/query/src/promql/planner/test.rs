@@ -53,6 +53,7 @@ use promql::extension_plan::FieldKind;
 use promql::extension_plan::{
     FusedSeries, HistogramFold, InputLocality, RawSeriesSource, input_locality,
 };
+use promql::functions::UniqueMatchGroup;
 use promql::native::plan::{
     AggregateKind, AggregateStage, BoundVectorOp, Grouping, NativeExpr, NativeNode, NativeType,
     ParameterizedOp, unifies_its_own_contributions,
@@ -20019,6 +20020,125 @@ async fn native_scalar_broadcast_of_a_match_stays_in_its_segment() {
     assert!(
         matches!(left.expr, NativeExpr::Binary { .. }),
         "`{query}` broadcasts a scalar over the match in the segment that matches: {}",
+        plan.display_indent()
+    );
+}
+
+#[tokio::test]
+async fn legacy_uniqueness_window_limits_labels_to_128() {
+    let state = build_query_engine_state();
+    for (query, admitted_tags, refused_tags) in [
+        (
+            r#"label_replace(some_metric, "tag_0", "same", "tag_0", ".*")"#,
+            128,
+            129,
+        ),
+        ("some_metric / ignoring(tag_0) some_metric", 129, 130),
+    ] {
+        let provider = build_test_table_provider(
+            &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
+            admitted_tags,
+            1,
+        )
+        .await;
+        let plan = PromPlanner::stmt_to_plan(provider, &build_eval_stmt(query), &state)
+            .await
+            .unwrap_or_else(|error| panic!("`{query}` at 128 labels: {error}"));
+        assert!(
+            plan.display_indent()
+                .to_string()
+                .contains(UniqueMatchGroup::name()),
+            "`{query}` still builds its uniqueness window at the limit"
+        );
+
+        let provider = build_test_table_provider(
+            &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
+            refused_tags,
+            1,
+        )
+        .await;
+        let error = PromPlanner::stmt_to_plan(provider, &build_eval_stmt(query), &state)
+            .await
+            .expect_err("129 window labels must be refused");
+        assert!(
+            matches!(
+                &error,
+                crate::promql::error::Error::UniqueMatchGroupLabelLimit {
+                    actual: 129,
+                    limit: 128,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+        let message = error.to_string();
+        assert!(
+            message.contains("129")
+                && message.contains("128")
+                && message.contains("Native")
+                && message.contains("reduce labels"),
+            "{message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_wide_table_query_and_new_label_are_not_limited() {
+    let state = build_query_engine_state();
+    for query in [
+        "some_metric",
+        r#"label_replace(some_metric, "added", "$1", "tag_0", "(.*)")"#,
+        r#"label_join(some_metric, "added", "-", "tag_0", "tag_1")"#,
+    ] {
+        let provider = build_test_table_provider(
+            &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
+            129,
+            1,
+        )
+        .await;
+        let plan = PromPlanner::stmt_to_plan(provider, &build_eval_stmt(query), &state)
+            .await
+            .unwrap_or_else(|error| panic!("`{query}` has no uniqueness check to limit: {error}"));
+        assert!(
+            !plan
+                .display_indent()
+                .to_string()
+                .contains(UniqueMatchGroup::name()),
+            "`{query}` must not gain a uniqueness check"
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_alias_layout_ignores_the_legacy_label_limit() {
+    let stmt = QueryLanguageParser::apply_alias_extension(
+        build_eval_stmt(r#"label_replace(some_metric, "tag_0", "same", "tag_0", ".*")"#),
+        "aliased",
+    );
+    let provider = build_test_table_provider_with_options(
+        &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
+        129,
+        1,
+        vec![],
+        ConcreteDataType::timestamp_millisecond_datatype(),
+        false,
+        ConcreteDataType::float64_datatype(),
+        NATIVE_ENGINE,
+    )
+    .await;
+    let plan = PromPlanner::stmt_to_plan_with_annotations(
+        provider,
+        &stmt,
+        &build_query_engine_state(),
+        None,
+        true,
+    )
+    .await
+    .expect("the native alias layout must not apply the legacy uniqueness label limit");
+    assert!(
+        find_fused_series(&plan).is_some(),
+        "{}",
         plan.display_indent()
     );
 }
