@@ -2014,7 +2014,6 @@ mod tests {
         }
     }
 
-    /// Runs `f` and returns what it logs.
     fn capture_logs(f: impl FnOnce()) -> String {
         #[derive(Clone, Default)]
         struct Buffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
