@@ -39,6 +39,7 @@ pub(crate) struct TestResources {
     pub(crate) memory: Arc<ExportMemory>,
     pub(crate) disk: Arc<DiskManager>,
     pub(crate) compression: SpillCompression,
+    max_open_files: usize,
 }
 
 impl TestResources {
@@ -47,6 +48,7 @@ impl TestResources {
             memory: ExportMemory::new(limits),
             disk: Arc::new(disk.build().unwrap()),
             compression: SpillCompression::Uncompressed,
+            max_open_files: limits.max_open_files,
         }
     }
 
@@ -84,9 +86,10 @@ impl TestResources {
             .await
     }
 
-    /// Asserts that no export holds memory or temporary files.
+    /// Asserts that no export holds memory or files.
     pub(crate) fn assert_idle(&self) {
         assert_eq!(self.memory.in_use(), (0, 0, 0));
+        assert_eq!(self.memory.available_files(), self.max_open_files);
         assert_eq!(self.disk.used_disk_space(), 0);
         assert_eq!(self.disk.spilling_progress().active_files_count, 0);
     }
@@ -98,6 +101,7 @@ pub(crate) const AMPLE: ExportMemoryLimits = ExportMemoryLimits {
     encode_bytes: 256 * 1024 * 1024,
     output_bytes: 128 * 1024 * 1024,
     encode_workers: 4,
+    max_open_files: 128,
 };
 
 impl Default for TestResources {
@@ -1248,8 +1252,8 @@ async fn groups_and_ordinary_files_bound_open_files_and_drain() {
             let limits = ExportMemoryLimits {
                 batch_bytes: 1024 * 1024,
                 encode_bytes: 1024 * 1024,
-                output_bytes: 128 * 1024 * 1024,
                 encode_workers,
+                ..AMPLE
             };
             let resources = TestResources::new(limits, DiskManagerBuilder::default());
             let token = CancellationToken::new();

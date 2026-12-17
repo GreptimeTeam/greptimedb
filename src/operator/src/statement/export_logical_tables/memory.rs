@@ -28,6 +28,10 @@
 //!   page indexes of written row groups are not charged. They need a few KiB for each
 //!   column of a row group, whatever its values are.
 //!
+//! Each output reservation also has one of a limited number of file slots, which bounds
+//! the file descriptors of small files. An export waits for a slot only together with
+//! its first file, and takes more slots only if one is left for another export.
+//!
 //! An export reserves encode memory for the row groups of a file in order. A row
 //! group that waits in its file for an earlier one thus never waits for memory, and
 //! the encode pool always drains.
@@ -70,6 +74,8 @@ pub(crate) struct ExportMemoryLimits {
     /// Encoded bytes retained by open files. At least one file always fits.
     pub(crate) output_bytes: usize,
     pub(crate) encode_workers: usize,
+    /// Files that are open at once. At least one file always fits.
+    pub(crate) max_open_files: usize,
 }
 
 impl Default for ExportMemoryLimits {
@@ -92,6 +98,8 @@ impl ExportMemoryLimits {
             encode_bytes: 2 * share,
             output_bytes: share,
             encode_workers: cores.max(1),
+            // Processes often start with a limit of 1024 file descriptors.
+            max_open_files: 128,
         }
     }
 }
@@ -103,6 +111,7 @@ pub(crate) struct ExportMemory {
     output: Arc<ByteBudget>,
     workers: Arc<Semaphore>,
     encode_workers: usize,
+    open_files: Arc<Semaphore>,
 }
 
 impl ExportMemory {
@@ -113,6 +122,7 @@ impl ExportMemory {
             output: ByteBudget::new(limits.output_bytes.max(MAX_RETAINED_BYTES)),
             workers: Arc::new(Semaphore::new(limits.encode_workers)),
             encode_workers: limits.encode_workers,
+            open_files: Arc::new(Semaphore::new(limits.max_open_files.max(1))),
         })
     }
 
@@ -217,38 +227,35 @@ impl ExportMemory {
         reservation: EncodeReservation,
         token: &CancellationToken,
     ) -> Result<EncodeLease> {
-        let worker = tokio::select! {
-            biased;
-            _ = token.cancelled() => return error::LogicalTableExportCancelledSnafu.fail(),
-            permit = self.workers.clone().acquire_owned() => permit.map_err(|_| {
-                error::UnexpectedSnafu { violated: "export encode workers closed" }.build()
-            })?,
-        };
         Ok(EncodeLease {
             charge: reservation.0,
-            worker,
+            worker: acquire_permit(&self.workers, token).await?,
         })
     }
 
-    /// Waits until a file that retains up to `bytes` may be opened.
+    /// Waits until a file that retains up to `bytes` may be opened. An export that waits
+    /// for memory may hold a slot already, but exports with a file never wait for either.
     pub(crate) async fn reserve_output(
         &self,
         bytes: usize,
         token: &CancellationToken,
     ) -> Result<OutputBufferCharge> {
+        let file = acquire_permit(&self.open_files, token).await?;
         let charge = self.output.acquire(bytes, token).await?;
-        Ok(OutputBufferCharge::new(charge))
+        Ok(OutputBufferCharge::new(charge, file))
     }
 
-    /// Reserves a file that retains up to `bytes`, if room for one more file is left
-    /// after it. One export thus never keeps all others from starting.
+    /// Reserves a file that retains up to `bytes`, if room and a slot for one more file
+    /// are left after it. One export thus never keeps all others from starting.
     pub(crate) fn try_reserve_output(&self, bytes: usize) -> Option<OutputBufferCharge> {
+        let mut file = self.open_files.clone().try_acquire_many_owned(2).ok()?;
+        drop(file.split(1));
         let mut charge = ByteCharge::empty(&self.output);
         if !charge.try_resize(bytes.saturating_add(MAX_RETAINED_BYTES)) {
             return None;
         }
         charge.try_resize(bytes);
-        Some(OutputBufferCharge::new(charge))
+        Some(OutputBufferCharge::new(charge, file))
     }
 
     #[cfg(test)]
@@ -258,6 +265,25 @@ impl ExportMemory {
             self.encode.in_use(),
             self.output.in_use(),
         )
+    }
+
+    /// Returns how many more files may be open.
+    #[cfg(test)]
+    pub(crate) fn available_files(&self) -> usize {
+        self.open_files.available_permits()
+    }
+}
+
+async fn acquire_permit(
+    semaphore: &Arc<Semaphore>,
+    token: &CancellationToken,
+) -> Result<OwnedSemaphorePermit> {
+    tokio::select! {
+        biased;
+        _ = token.cancelled() => error::LogicalTableExportCancelledSnafu.fail(),
+        permit = semaphore.clone().acquire_owned() => permit.map_err(|_| {
+            error::UnexpectedSnafu { violated: "export admission closed" }.build()
+        }),
     }
 }
 
@@ -357,13 +383,16 @@ pub(crate) struct OutputBufferCharge {
     charge: ByteCharge,
     /// Row groups that wait in the file for an earlier one, by ordinal.
     waiting: BTreeMap<usize, EncodedPermit>,
+    /// Slot of the file until it is closed.
+    _file: OwnedSemaphorePermit,
 }
 
 impl OutputBufferCharge {
-    fn new(charge: ByteCharge) -> Self {
+    fn new(charge: ByteCharge, file: OwnedSemaphorePermit) -> Self {
         Self {
             charge,
             waiting: BTreeMap::new(),
+            _file: file,
         }
     }
 
@@ -692,6 +721,7 @@ mod tests {
             encode_bytes,
             output_bytes: 1 << 30,
             encode_workers,
+            max_open_files: 4,
         })
     }
 
@@ -1002,6 +1032,7 @@ mod tests {
             encode_bytes: 0,
             output_bytes: 3 * file,
             encode_workers: 1,
+            max_open_files: 10,
         });
         let first = memory.try_reserve_output(file).unwrap();
         let second = memory.try_reserve_output(file).unwrap();
@@ -1014,6 +1045,39 @@ mod tests {
         let fourth = tokio::time::timeout(TIMEOUT, waiting).await.unwrap();
         drop((second, third, fourth));
         assert_eq!(memory.in_use().2, 0);
+        assert_eq!(memory.available_files(), 10);
+    }
+
+    #[tokio::test]
+    async fn files_are_admitted_up_to_their_number() {
+        let token = CancellationToken::new();
+        let memory = ExportMemory::new(ExportMemoryLimits {
+            batch_bytes: 0,
+            encode_bytes: 0,
+            output_bytes: 1 << 30,
+            encode_workers: 1,
+            max_open_files: 3,
+        });
+        let first = memory.try_reserve_output(1).unwrap();
+        let second = memory.try_reserve_output(1).unwrap();
+        // The last slot is left for an export that has no file.
+        assert!(memory.try_reserve_output(1).is_none());
+        assert_eq!(memory.available_files(), 1);
+        let third = memory.reserve_output(1, &token).await.unwrap();
+
+        let cancelled = CancellationToken::new();
+        let mut waiting = Box::pin(memory.reserve_output(1, &cancelled));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        let mut next = Box::pin(memory.reserve_output(1, &token));
+        assert!(futures::poll!(&mut next).is_pending());
+        cancelled.cancel();
+        assert!(waiting.await.is_err());
+        drop(first);
+        let fourth = tokio::time::timeout(TIMEOUT, next).await.unwrap().unwrap();
+        assert_eq!(memory.in_use().2, 3);
+        drop((second, third, fourth));
+        assert_eq!(memory.in_use().2, 0);
+        assert_eq!(memory.available_files(), 3);
     }
 
     #[tokio::test]

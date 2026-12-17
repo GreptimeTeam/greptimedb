@@ -1359,6 +1359,7 @@ mod tests {
             encode_bytes: 16 * batch,
             output_bytes: 2 * MAX_RETAINED_BYTES,
             encode_workers: 3,
+            max_open_files: AMPLE.max_open_files,
         }
     }
 
@@ -2044,6 +2045,63 @@ mod tests {
             Err(error::Error::WriteStreamToFile { .. })
         ));
         resources.assert_idle();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_exports_share_few_file_slots() {
+        const EXPORTS: usize = 6;
+        let exports = (0..EXPORTS).map(|export| {
+            let mut unit = unit(30);
+            let tables = Arc::get_mut(&mut unit.logical_tables).unwrap();
+            for table in tables.values_mut() {
+                table.output.path = format!("{export}/{}", table.output.path);
+            }
+            (unit, interleaved(61 + export as u64, 30, 500, 28))
+        });
+        let exports = exports.collect::<Vec<_>>();
+        let mut row_groups = LogicalTableExportLimits::default();
+        row_groups.writer.row_group_rows = 100;
+        for max_open_files in [1, 2, 3, 8] {
+            // Memory holds all rows, and a file for every table of every export.
+            let limits = ExportMemoryLimits {
+                output_bytes: 1 << 40,
+                max_open_files,
+                ..AMPLE
+            };
+            let resources = TestResources::new(limits, DiskManagerBuilder::default());
+            let (store, writers) = counted_store(|| {});
+            let token = CancellationToken::new();
+            // An export leaves a slot for others, so none ends its scan until another
+            // one has ended its scan too.
+            let running = max_open_files.min(2);
+            let barrier = Arc::new(tokio::sync::Barrier::new(running));
+            let results = exports.iter().map(|(unit, scan)| {
+                let (batches, barrier) = (scan.clone(), barrier.clone());
+                let input = async_stream::stream! {
+                    for batch in batches {
+                        yield batch;
+                    }
+                    barrier.wait().await;
+                };
+                let input = lazy_stream(input, scan[0].schema());
+                let destination = LogicalExportDestination::Object(store.clone());
+                resources.export(unit, input, destination, row_groups, &token)
+            });
+            let results = futures::future::try_join_all(results);
+            let results = tokio::time::timeout(TIMEOUT, results).await;
+            results.expect("exports wait for each other").unwrap();
+            resources.assert_idle();
+            assert_eq!(writers.open.load(Ordering::SeqCst), 0);
+            let peak = writers.peak.load(Ordering::SeqCst);
+            assert!(
+                (running..=max_open_files).contains(&peak),
+                "{peak} of {max_open_files}"
+            );
+            let output = Output::new(store, false);
+            for (unit, scan) in &exports {
+                output.assert_tables(unit, scan).await;
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
