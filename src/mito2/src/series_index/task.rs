@@ -301,8 +301,7 @@ impl SeriesIndexTask {
             } else {
                 for id in pending {
                     if let Some(region) = self.regions.get_region(id) {
-                        self.maintain_region(region, MaintenanceTrigger::Flush)
-                            .await;
+                        self.maintain_region(region, false).await;
                     }
                 }
             }
@@ -614,12 +613,11 @@ impl SeriesIndexTask {
             if !self.state.is_running() {
                 break;
             }
-            self.maintain_region(region, MaintenanceTrigger::Periodic)
-                .await;
+            self.maintain_region(region, true).await;
         }
     }
 
-    async fn maintain_region(&mut self, region: MitoRegionRef, trigger: MaintenanceTrigger) {
+    async fn maintain_region(&mut self, region: MitoRegionRef, periodic: bool) {
         let version = region.version();
         if version.options.sst_format != Some(crate::sst::FormatType::Narthex)
             || version.has_pending_tails()
@@ -630,12 +628,15 @@ impl SeriesIndexTask {
         }
         drop(version);
         let region_id = region.region_id;
-        if trigger == MaintenanceTrigger::Periodic {
+        let trigger = if periodic {
             let ttl = self.region_ttl(&region).await;
             if let Err(error) = self.expire_indexes(&region, ttl).await {
                 warn!(error; "Failed to expire series indexes in region {region_id}");
             }
-        }
+            MaintenanceTrigger::Periodic
+        } else {
+            MaintenanceTrigger::Flush
+        };
         if let Err(error) = self.merge_indexes(&region, trigger).await {
             warn!(error; "Failed to compact series indexes in region {region_id}");
         }
