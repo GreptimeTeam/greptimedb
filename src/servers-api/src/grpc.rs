@@ -12,6 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod cancellation;
+pub mod context_auth;
+pub mod database;
+pub mod flight;
+pub mod frontend_grpc_handler;
+pub mod greptime_handler;
+pub mod memory_limit;
+pub mod region_server;
+
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -24,15 +33,6 @@ use serde::{Deserialize, Serialize};
 use tonic::Status;
 
 use crate::tls::TlsOption;
-
-mod cancellation;
-pub mod context_auth;
-pub mod database;
-pub mod flight;
-pub mod frontend_grpc_handler;
-pub mod greptime_handler;
-pub mod memory_limit;
-pub mod region_server;
 
 pub type TonicResult<T> = std::result::Result<T, Status>;
 

@@ -15,18 +15,11 @@
 //! Protocol handlers, request types and resource accounting shared by the
 //! database and network listeners. Listener construction lives in `servers`.
 
-use datafusion_expr::LogicalPlan;
-use sql::statements::statement::Statement;
-// Re-export for use in add_service! macro
-#[doc(hidden)]
-pub use tower;
-
 pub mod addrs;
 pub mod batcher;
 pub mod error;
 pub mod exemplar;
 pub mod grpc;
-
 pub mod hint_headers;
 pub mod http;
 pub mod influxdb;
@@ -51,6 +44,9 @@ mod row_writer;
 pub mod semantic;
 pub mod server;
 pub mod tls;
+
+use datafusion_expr::LogicalPlan;
+use sql::statements::statement::Statement;
 
 /// Cached sql plan or statement for database interfaces
 #[derive(Clone, Debug)]

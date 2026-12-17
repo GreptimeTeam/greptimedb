@@ -137,7 +137,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_service_builder_without_grpc_server_does_not_expose_grpc_address() {
+    async fn test_datanode_server_builder_without_grpc_server_does_not_expose_grpc_address() {
         // Arrange
         let opts = DatanodeOptions::default();
         let mut services = DatanodeServerBuilder::new(&opts).build().unwrap();

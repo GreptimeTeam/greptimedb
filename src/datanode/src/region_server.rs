@@ -2657,7 +2657,7 @@ mod tests {
     use object_store::ObjectStore;
     use object_store::services::Memory;
     use query::options::FLOW_RETURN_REGION_SEQ;
-    use servers::grpc::region_server::RegionServerRequestHandler;
+    use servers_api::grpc::region_server::RegionServerRequestHandler;
     use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataBuilder};
     use store_api::region_engine::RegionEngine;
     use store_api::region_request::{

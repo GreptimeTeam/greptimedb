@@ -66,7 +66,7 @@ meter-core.workspace = true
 meter-macros.workspace = true
 mito-codec.workspace = true
 moka = { workspace = true, optional = true }
-object-pool = "0.5"
+object-pool.workspace = true
 once_cell.workspace = true
 opensrv-mysql.workspace = true
 opentelemetry-proto.workspace = true
@@ -81,8 +81,8 @@ prost.workspace = true
 query.workspace = true
 regex.workspace = true
 rustls = { workspace = true, default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
-rustls-pemfile = "2.0"
-rustls-pki-types = "1.0"
+rustls-pemfile.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 session.workspace = true
@@ -114,7 +114,6 @@ common-meta = { workspace = true, features = ["testing"] }
 common-query = { workspace = true, features = ["testing"] }
 moka.workspace = true
 operator = { workspace = true, features = ["testing"] }
-permutation.workspace = true
-tempfile = "3.0.0"
+tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true, features = ["util"] }

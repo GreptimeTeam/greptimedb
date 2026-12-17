@@ -85,5 +85,4 @@ common-test-util.workspace = true
 datafusion-common.workspace = true
 log-store = { workspace = true, features = ["testing"] }
 mito2 = { workspace = true, features = ["test"] }
-servers.workspace = true
 session.workspace = true

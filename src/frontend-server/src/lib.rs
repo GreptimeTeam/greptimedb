@@ -1169,7 +1169,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_services_builder_health_check_is_reachable() {
+    async fn test_frontend_server_builder_health_check_is_reachable() {
         // Arrange
         let options = FrontendOptions {
             http: HttpOptions {

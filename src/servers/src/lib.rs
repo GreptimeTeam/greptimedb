@@ -12,15 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Preserve the public paths used by protocol consumers.
-pub use servers_api::{
-    SqlPlan, addrs, batcher, error, exemplar, influxdb, install_default_crypto_provider,
-    interceptor, metrics_handler, opentsdb, otel_arrow, otlp, prom_remote_write, prom_store,
-    prometheus, prometheus_handler, query_handler, repeated_field, request_memory_limiter,
-    request_memory_metrics, semantic, server, tls, tower,
-};
-use servers_api::{hint_headers, pipeline};
-
 pub mod configurator;
 pub(crate) mod elasticsearch;
 pub mod grpc;
@@ -28,3 +19,16 @@ pub mod http;
 pub mod metrics;
 pub mod mysql;
 pub mod postgres;
+
+// Preserve the public paths used by protocol consumers.
+pub use servers_api::{
+    SqlPlan, addrs, batcher, error, exemplar, influxdb, install_default_crypto_provider,
+    interceptor, metrics_handler, opentsdb, otel_arrow, otlp, prom_remote_write, prom_store,
+    prometheus, prometheus_handler, query_handler, repeated_field, request_memory_limiter,
+    request_memory_metrics, semantic, server, tls,
+};
+use servers_api::{hint_headers, pipeline};
+
+// Used by the exported add_service! macro through $crate::tower.
+#[doc(hidden)]
+pub use tower;

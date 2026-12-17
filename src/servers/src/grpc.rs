@@ -12,14 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod builder;
+pub mod prom_query_gateway;
+
 pub use servers_api::grpc::{
     FlightCompression, GrpcOptions, GrpcServerConfig, context_auth, flight, frontend_grpc_handler,
     greptime_handler, memory_limit, region_server,
 };
 use servers_api::grpc::{TonicResult, database};
 
-pub mod builder;
-pub mod prom_query_gateway;
 use std::any::Any;
 use std::net::SocketAddr;
 

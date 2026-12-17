@@ -12,6 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod authorize;
+pub mod event;
+pub mod header;
+pub mod jaeger;
+pub mod prom_store;
+
 use std::time::Duration;
 
 use common_base::readable_size::ReadableSize;
@@ -19,15 +25,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::tls::TlsOption;
 
-pub mod authorize;
-pub mod event;
-pub mod header;
-pub mod jaeger;
-pub mod prom_store;
-
+/// Default HTTP request body limit (64 MiB).
 const DEFAULT_BODY_LIMIT: ReadableSize = ReadableSize::mb(64);
 /// Default address port for the public HTTP API server.
 const DEFAULT_HTTP_API_ADDR_PORT: u16 = 4006;
+/// Header carrying GreptimeDB authorization credentials.
 pub const AUTHORIZATION_HEADER: &str = "x-greptime-auth";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

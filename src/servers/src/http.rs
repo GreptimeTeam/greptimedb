@@ -12,6 +12,38 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod authorize;
+mod client_ip;
+#[cfg(feature = "dashboard")]
+mod dashboard;
+pub mod dyn_log;
+pub mod dyn_trace;
+pub mod event;
+pub mod extractor;
+pub mod handler;
+mod hints;
+pub mod influxdb;
+pub mod jaeger;
+mod listener;
+pub mod logs;
+pub mod loki;
+pub mod mem_prof;
+mod memory_limit;
+pub mod opentsdb;
+pub mod otlp;
+pub mod pprof;
+pub mod prom_store;
+pub mod prometheus;
+mod read_preference;
+pub mod result;
+mod skip_wal;
+pub mod splunk;
+#[cfg(any(test, feature = "testing"))]
+pub mod test_helpers;
+mod timeout;
+pub mod utils;
+mod workload_scheduler;
+
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fmt::Display;
@@ -44,6 +76,7 @@ use serde_json::Value;
 use servers_api::error::{
     AlreadyStartedSnafu, Error, InternalIoSnafu, InvalidHeaderValueSnafu, Result,
 };
+pub use servers_api::http::{AUTHORIZATION_HEADER, HttpOptions, header};
 use session::context::QueryContext;
 use snafu::{ResultExt, ensure};
 use tokio::sync::Mutex;
@@ -80,6 +113,7 @@ use crate::http::utils::router::{RouterConfigurator, scope_v1_routes};
 use crate::interceptor::LogIngestInterceptorRef;
 use crate::metrics::http_metrics_layer;
 use crate::metrics_handler::MetricsHandler;
+use crate::prom_remote_write::validation::PromValidationMode;
 use crate::prometheus_handler::PrometheusHandlerRef;
 use crate::query_handler::sql::ServerSqlQueryHandlerRef;
 use crate::query_handler::{
@@ -89,46 +123,10 @@ use crate::query_handler::{
 };
 use crate::request_memory_limiter::ServerMemoryLimiter;
 use crate::server::Server;
-
-pub mod authorize;
-#[cfg(feature = "dashboard")]
-mod dashboard;
-pub mod dyn_log;
-pub mod dyn_trace;
-pub mod event;
-pub mod extractor;
-pub mod handler;
-pub use servers_api::http::{AUTHORIZATION_HEADER, HttpOptions, header};
-pub mod influxdb;
-pub mod jaeger;
-mod listener;
-pub mod logs;
-pub mod loki;
-pub mod mem_prof;
-mod memory_limit;
-pub mod opentsdb;
-pub mod otlp;
-pub mod pprof;
-pub mod prom_store;
-pub mod prometheus;
-pub mod result;
-pub mod splunk;
-mod timeout;
-pub mod utils;
-mod workload_scheduler;
-
 pub use memory_limit::decoded_body_accounting_middleware;
 pub(crate) use memory_limit::memory_limit_middleware;
 use result::HttpOutputWriter;
 pub(crate) use timeout::DynamicTimeoutLayer;
-
-mod client_ip;
-use crate::prom_remote_write::validation::PromValidationMode;
-mod hints;
-mod read_preference;
-mod skip_wal;
-#[cfg(any(test, feature = "testing"))]
-pub mod test_helpers;
 
 pub const HTTP_API_VERSION: &str = "v1";
 pub const HTTP_API_PREFIX: &str = "/v1/";

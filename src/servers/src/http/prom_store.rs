@@ -54,10 +54,10 @@ use crate::http::extractor::PipelineInfo;
 use crate::http::header::{CONTENT_TYPE_PROTOBUF_STR, write_cost_header_map};
 use crate::http::memory_limit::BodyMemoryAccounting;
 use crate::prom_remote_write::decode::PromSeriesProcessor;
-use crate::prom_remote_write::v2::decode_remote_write_v2;
 use crate::prom_remote_write::validation::PromValidationMode;
 use crate::prom_remote_write::{
     self, REMOTE_WRITE_V1_VERSION, REMOTE_WRITE_V2_VERSION, decode_remote_write_request,
+    decode_remote_write_v2,
 };
 use crate::prom_store::{MAX_DECOMPRESSED_REQUEST_SIZE, snappy_decompress_limited};
 use crate::query_handler::{PipelineHandlerRef, PromStoreProtocolHandlerRef, PromStoreResponse};
@@ -317,7 +317,7 @@ async fn ingest_remote_write_v1_inner(
     // references the buffer, so it need not span the write — the same goes for
     // the decode guards charged against the aggregate memory quota.
     let exemplars = std::mem::take(&mut decoded.exemplars);
-    let req = if processor.use_pipeline {
+    let req = if processor.use_pipeline() {
         drop(decoded);
         processor.exec_pipeline().await.map_err(no_progress)?
     } else {

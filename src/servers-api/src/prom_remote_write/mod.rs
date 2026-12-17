@@ -20,7 +20,10 @@
 pub mod decode;
 pub(crate) mod row_builder;
 pub(crate) mod types;
+#[cfg(any(test, feature = "testing"))]
 pub mod v2;
+#[cfg(not(any(test, feature = "testing")))]
+pub(crate) mod v2;
 pub mod validation;
 
 use bytes::Bytes;
@@ -30,6 +33,7 @@ use lazy_static::lazy_static;
 use object_pool::Pool;
 use snafu::{IntoError, ResultExt};
 
+pub use self::v2::{RemoteWriteV2WriteRequests, decode_remote_write_v2};
 use crate::error;
 use crate::prom_remote_write::decode::{PromSeriesProcessor, PromWriteRequest};
 use crate::prom_remote_write::row_builder::TablesBuilder;
