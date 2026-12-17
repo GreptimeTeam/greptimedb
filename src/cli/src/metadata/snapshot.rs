@@ -325,6 +325,14 @@ mod tests {
     use super::*;
     use crate::metadata::snapshot::RestoreCommand;
 
+    fn raft_engine_test_dir() -> (tempfile::TempDir, String) {
+        // Url::path() preserves percent escapes, so keep the parent path out of the URL.
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let name = dir.path().file_name().unwrap().to_str().unwrap();
+        let url = format!("raftengine:{name}/metadata");
+        (dir, url)
+    }
+
     fn create_raftengine_url(path: &std::path::Path) -> String {
         let mut path = path.to_string_lossy().replace('\\', "/");
         if !path.starts_with('/') {
@@ -507,8 +515,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_raft_engine_store_errors() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let file_url = create_raftengine_url(file.path());
+        let (dir, file_url) = raft_engine_test_dir();
+        std::fs::write(dir.path().join("metadata"), b"").unwrap();
         for (url, status) in [
             ("not a URL", StatusCode::InvalidArguments),
             ("http://localhost/metadata", StatusCode::InvalidArguments),
@@ -529,7 +537,7 @@ mod tests {
     #[tokio::test]
     async fn test_restore_raft_engine_store() {
         common_telemetry::init_default_ut_logging();
-        let temp_dir = tempfile::tempdir().unwrap();
+        let (temp_dir, metadata_url) = raft_engine_test_dir();
         let root = temp_dir.path().display().to_string();
         let object_store = new_fs_object_store(&root).unwrap();
         setup_backup_file(object_store, "/backup/metadata_snapshot.metadata.fb").await;
@@ -547,7 +555,7 @@ mod tests {
                 "--backend",
                 "raft-engine-store",
                 "--store-addrs",
-                &create_raftengine_url(&metadata_path),
+                &metadata_url,
             ]);
             let tool = cmd.build().await.unwrap();
             tool.do_work().await.unwrap();
@@ -567,7 +575,7 @@ mod tests {
     #[tokio::test]
     async fn test_save_raft_engine_store() {
         common_telemetry::init_default_ut_logging();
-        let temp_dir = tempfile::tempdir().unwrap();
+        let (temp_dir, metadata_url) = raft_engine_test_dir();
         let root = temp_dir.path().display().to_string();
         let metadata_path = temp_dir.path().join("metadata");
         {
@@ -599,7 +607,7 @@ mod tests {
                 "--backend",
                 "raft-engine-store",
                 "--store-addrs",
-                &create_raftengine_url(&metadata_path),
+                &metadata_url,
             ]);
             let tool = cmd.build().await.unwrap();
             tool.do_work().await.unwrap();
