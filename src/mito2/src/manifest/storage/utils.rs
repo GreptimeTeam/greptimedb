@@ -353,6 +353,21 @@ mod tests {
                 .filter(|head| head.contains("?uploads"))
                 .count()
         );
+        let aborted = heads
+            .iter()
+            .filter(|head| head.starts_with("DELETE "))
+            .map(|head| {
+                let (_, query) = head.split_once("?uploadId=").unwrap();
+                query.split_once(' ').unwrap().0.parse::<usize>().unwrap()
+            })
+            .collect::<Vec<_>>();
+        let failed = completions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &status)| (status != 200).then_some(i + 1))
+            .collect::<Vec<_>>();
+        assert_eq!(failed, aborted);
+
         for id in 1..=completions.len() {
             for part in 1..=2 {
                 let query = format!("?partNumber={part}&uploadId={id} ");
