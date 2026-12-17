@@ -3001,7 +3001,7 @@ mod tests {
         attribution
     }
 
-    fn assert_external_unexpected_attribution_error(error: &Error) {
+    fn assert_external_unexpected_attribution_error(error: &Error) -> &common_meta::error::Error {
         assert!(
             matches!(error, Error::External { .. }),
             "unexpected error: {error}"
@@ -3020,6 +3020,7 @@ mod tests {
             matches!(violation, common_meta::error::Error::Unexpected { .. }),
             "unexpected error: {violation}"
         );
+        violation
     }
 
     fn bulk_payload_values(request: &BulkInsertRequest) -> Vec<i32> {
@@ -3553,6 +3554,39 @@ mod tests {
             "unexpected error: {error}"
         );
         assert_eq!(progress.written(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_attributed_write_rejects_overflowing_attribution() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+
+        for insert in [true, false] {
+            let progress = Arc::new(WriteProgress::default());
+            let mut attribution = WriteAttribution::new(usize::MAX, Some(Arc::clone(&progress)));
+            attribution.extend(WriteAttribution::new(1, Some(Arc::clone(&progress))));
+            let request = build_row_request(build_rows(&[1, 20, 70]), insert, 99, Some(0));
+
+            let error = match partitioner.rebuild_attributed_write_with_notification(
+                request,
+                &table_info,
+                attribution,
+                None,
+            ) {
+                Ok(_) => panic!("expected rebuild to reject overflowing attribution"),
+                Err(error) => error,
+            };
+
+            let violation = assert_external_unexpected_attribution_error(&error);
+            assert!(
+                violation.to_string().contains("overflows"),
+                "expected attribution overflow error, got: {violation}"
+            );
+            assert_eq!(progress.written(), 0);
+        }
     }
 
     /// Rebuilds a stale six-row insert or delete through the real partitioner
