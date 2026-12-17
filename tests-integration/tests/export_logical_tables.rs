@@ -359,19 +359,26 @@ async fn multi_region_export_returns_current_rows() {
                 token.cancel();
             };
             let (result, ()) = tokio::join!(export, cancel);
-            if result.is_err() {
-                assert!(
-                    matches!(
-                        result,
-                        Err(frontend::error::Error::TableOperation {
-                            source: operator::error::Error::DatabaseExportCancelled { .. },
+            match result {
+                // The export ended first.
+                Ok(summary) => assert_eq!(summary.rows, expected_rows),
+                Err(frontend::error::Error::TableOperation {
+                    source: operator::error::Error::DatabaseExportCancelled { .. },
+                    ..
+                }) => {
+                    let index = common_datasource::packed_snapshot::PACK_INDEX_FILE;
+                    assert!(!destination.path().join(name).join(index).exists());
+                }
+                // All tables were exported, and the index may be published already.
+                Err(frontend::error::Error::TableOperation {
+                    source:
+                        operator::error::Error::WriteStreamToFile {
+                            source: common_datasource::error::Error::ParquetWriteCancelled {},
                             ..
-                        })
-                    ),
-                    "{name}: {result:?}"
-                );
-                let index = common_datasource::packed_snapshot::PACK_INDEX_FILE;
-                assert!(!destination.path().join(name).join(index).exists());
+                        },
+                    ..
+                }) => assert!(packed),
+                Err(error) => panic!("{name}: {error:?}"),
             }
         }
     }

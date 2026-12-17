@@ -80,15 +80,12 @@ impl RowBuffer {
     }
 }
 
-/// Where the full buffers of a table go.
+/// Where the full buffers of a table go, see the module documentation.
 #[derive(Default)]
 enum TableState {
-    /// The table has no full buffer yet.
     #[default]
     Accumulating,
-    /// Row groups are encoded and written to an open file.
     Streaming(StreamingTable),
-    /// Rows are in the spill bucket of the table until the scan ends.
     Spilled(Vec<SpillExtent>),
 }
 
@@ -1586,26 +1583,41 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn disabled_spill_fails_only_if_rows_do_not_fit() {
+    async fn disabled_spill_fails_if_rows_or_files_do_not_fit() {
         let unit = unit(40);
         let scan = interleaved(17, 60, 1000, 40);
         let disabled = || DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled);
+        // All rows fit in this memory, but only two tables with a full row group do.
+        let few_files = ExportMemoryLimits {
+            output_bytes: tight(&scan[0]).output_bytes,
+            ..AMPLE
+        };
+        assert!(scan.iter().map(batch_memory_size).sum::<usize>() < few_files.batch_bytes);
+        let mut small_row_groups = LogicalTableExportLimits::default();
+        small_row_groups.writer.row_group_rows = 100;
         for packed in [false, true] {
-            let (store, writers) = counted_store(|| {});
-            let output = Output::new(store.clone(), packed);
-            let resources = TestResources::new(tight(&scan[0]), disabled());
             let token = CancellationToken::new();
-            let result = export(&resources, &unit, &output, stream(scan.clone()), &token).await;
-            assert!(is_resource_error(&result), "{result:?}");
-            assert!(result.unwrap_err().to_string().contains("spill"));
-            resources.assert_idle();
-            if let Some(pack) = &output.pack {
-                pack.abort().await.unwrap();
-            }
-            assert_eq!(writers.open.load(Ordering::SeqCst), 0);
-            assert!(!store.exists(PACK_INDEX_FILE).await.unwrap());
-            for table in unit.logical_tables.values() {
-                assert!(!store.exists(&table.output.path).await.unwrap());
+            for (memory, limits) in [
+                (tight(&scan[0]), LogicalTableExportLimits::default()),
+                (few_files, small_row_groups),
+            ] {
+                let (store, writers) = counted_store(|| {});
+                let output = Output::new(store.clone(), packed);
+                let resources = TestResources::new(memory, disabled());
+                let input = stream(scan.clone());
+                let export = resources.export(&unit, input, output.destination(), limits, &token);
+                let result = tokio::time::timeout(TIMEOUT, export).await.unwrap();
+                assert!(is_resource_error(&result), "{result:?}");
+                assert!(result.unwrap_err().to_string().contains("spill"));
+                resources.assert_idle();
+                if let Some(pack) = &output.pack {
+                    pack.abort().await.unwrap();
+                }
+                assert_eq!(writers.open.load(Ordering::SeqCst), 0);
+                assert!(!store.exists(PACK_INDEX_FILE).await.unwrap());
+                for table in unit.logical_tables.values() {
+                    assert!(!store.exists(&table.output.path).await.unwrap());
+                }
             }
 
             let resources = TestResources::new(AMPLE, disabled());
