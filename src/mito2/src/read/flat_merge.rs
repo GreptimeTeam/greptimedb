@@ -23,13 +23,14 @@ use std::time::{Duration, Instant};
 
 use async_stream::try_stream;
 use common_telemetry::debug;
+use datatypes::arrow::array::Decimal128Array;
 use datatypes::arrow::array::{Array, ArrayRef, AsArray, BinaryBuilder, UInt32Array, UInt64Array};
-use datatypes::arrow::buffer::Buffer;
 use datatypes::arrow::compute::interleave;
 use datatypes::arrow::datatypes::{ArrowNativeType, BinaryType, DataType, SchemaRef, Utf8Type};
 use datatypes::arrow::error::ArrowError;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::arrow_array::BinaryArray;
+use datatypes::series::raw::{MetricSeriesId, SeriesIdentity};
 use datatypes::timestamp::timestamp_array_to_primitive;
 use futures::{Stream, TryStreamExt};
 use snafu::{OptionExt, ResultExt, ensure};
@@ -314,7 +315,13 @@ impl BatchBuilder {
         // generic schemas without internal columns.
         let primary_key_column_idx = (schema.fields.len() >= 3)
             .then(|| primary_key_column_index(schema.fields.len()))
-            .filter(|&column_idx| schema.field(column_idx).name() == PRIMARY_KEY_COLUMN_NAME);
+            .filter(|&column_idx| {
+                schema.field(column_idx).name() == PRIMARY_KEY_COLUMN_NAME
+                    && matches!(
+                        schema.field(column_idx).data_type(),
+                        DataType::Dictionary(..)
+                    )
+            });
         Self {
             schema,
             primary_key_column_idx,
@@ -565,20 +572,58 @@ impl<T: NodeCmp> MergeAlgo<T> {
     }
 }
 
+/// Adapts the internal identity slot without changing field offsets.
+pub(crate) fn metric_schema(schema: &SchemaRef) -> SchemaRef {
+    let mut fields = schema.fields().to_vec();
+    let index = primary_key_column_index(fields.len());
+    fields[index] = Arc::new(
+        fields[index]
+            .as_ref()
+            .clone()
+            .with_data_type(DataType::Decimal128(38, 0)),
+    );
+    Arc::new(datatypes::arrow::datatypes::Schema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    ))
+}
+
+/// The flat reader reserves one slot for identity. A positive 96-bit integer
+/// preserves tuple order and works with Arrow partition and interleave kernels.
+pub(crate) fn metric_number(id: MetricSeriesId) -> i128 {
+    (i128::from(id.table_id) << 64) | i128::from(id.tsid)
+}
+
+pub(crate) fn metric_id(number: i128) -> MetricSeriesId {
+    MetricSeriesId {
+        table_id: (number >> 64) as u32,
+        tsid: number as u64,
+    }
+}
+
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+enum SortKey<'a> {
+    Binary(&'a [u8]),
+    Metric(MetricSeriesId),
+}
+
 enum SortKeys {
+    Metrics(Decimal128Array),
     Dictionary {
         indices: PrimaryKeyArray,
         values: BinaryArray,
     },
     /// A dense samples block already supplies its exact key separately.
-    Uniform(Buffer),
+    Uniform(SeriesIdentity),
 }
 
 impl SortKeys {
-    fn data(&self) -> &[u8] {
+    fn at(&self, range: Range<usize>) -> SortKey<'_> {
         match self {
-            Self::Dictionary { values, .. } => values.value_data(),
-            Self::Uniform(key) => key.as_slice(),
+            Self::Dictionary { values, .. } => SortKey::Binary(&values.value_data()[range]),
+            Self::Uniform(SeriesIdentity::PrimaryKey(key)) => SortKey::Binary(key.as_slice()),
+            Self::Uniform(SeriesIdentity::Metric(id)) => SortKey::Metric(*id),
+            Self::Metrics(ids) => SortKey::Metric(metric_id(ids.value(range.start))),
         }
     }
 
@@ -589,11 +634,12 @@ impl SortKeys {
                 let offsets = values.value_offsets();
                 offsets[key].as_usize()..offsets[key + 1].as_usize()
             }
-            Self::Uniform(key) => 0..key.len(),
+            Self::Uniform(_) => 0..1,
+            Self::Metrics(_) => row..row + 1,
         }
     }
 
-    fn run(&self, row: usize, end: usize) -> (Buffer, usize) {
+    fn run(&self, row: usize, end: usize) -> (SeriesIdentity, usize) {
         match self {
             Self::Dictionary { indices, values } => {
                 let key_index = indices.keys().value(row);
@@ -604,11 +650,22 @@ impl SortKeys {
                         .count();
                 let range = self.byte_range(row);
                 (
-                    values.values().slice_with_length(range.start, range.len()),
+                    values
+                        .values()
+                        .slice_with_length(range.start, range.len())
+                        .into(),
                     end,
                 )
             }
             Self::Uniform(key) => (key.clone(), end),
+            Self::Metrics(ids) => {
+                let id = ids.value(row);
+                let count = ids.values()[row..end]
+                    .iter()
+                    .take_while(|&&v| v == id)
+                    .count();
+                (SeriesIdentity::Metric(metric_id(id)), row + count)
+            }
         }
     }
 }
@@ -646,8 +703,17 @@ impl SortColumns {
                 ),
             }
         );
-        let primary_key = batch
-            .column(primary_key_column_index(num_columns))
+        let column = batch.column(primary_key_column_index(num_columns));
+        let keys = if let Some(ids) = column.as_any().downcast_ref::<Decimal128Array>() {
+            ensure!(
+                ids.null_count() == 0,
+                InvalidRecordBatchSnafu {
+                    reason: "null metric ID"
+                }
+            );
+            SortKeys::Metrics(ids.clone())
+        } else {
+            let primary_key = column
             .as_any()
             .downcast_ref::<PrimaryKeyArray>()
             .with_context(|| InvalidRecordBatchSnafu {
@@ -657,17 +723,22 @@ impl SortColumns {
                 ),
             })?
             .clone();
-        let primary_key_values = primary_key
-            .values()
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .with_context(|| InvalidRecordBatchSnafu {
-                reason: format!(
-                    "expected Binary {PRIMARY_KEY_COLUMN_NAME} dictionary values, got {}",
-                    primary_key.values().data_type()
-                ),
-            })?
-            .clone();
+            let primary_key_values = primary_key
+                .values()
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .with_context(|| InvalidRecordBatchSnafu {
+                    reason: format!(
+                        "expected Binary {PRIMARY_KEY_COLUMN_NAME} dictionary values, got {}",
+                        primary_key.values().data_type()
+                    ),
+                })?
+                .clone();
+            SortKeys::Dictionary {
+                indices: primary_key,
+                values: primary_key_values,
+            }
+        };
         let timestamp = batch.column(time_index_column_index(num_columns));
         let (timestamp, _unit) =
             timestamp_array_to_primitive(timestamp).with_context(|| InvalidRecordBatchSnafu {
@@ -692,10 +763,7 @@ impl SortColumns {
             .clone();
 
         Ok(Self {
-            keys: SortKeys::Dictionary {
-                indices: primary_key,
-                values: primary_key_values,
-            },
+            keys,
             timestamp: SampleTimestamps::Explicit(timestamp.values().clone()),
             sequence: SortSequence::Array(sequence),
             #[cfg(test)]
@@ -703,9 +771,9 @@ impl SortColumns {
         })
     }
 
-    fn primary_key_at(&self, index: usize) -> &[u8] {
+    fn primary_key_at(&self, index: usize) -> SortKey<'_> {
         let range = self.primary_key_range_at(index);
-        &self.keys.data()[range]
+        self.keys.at(range)
     }
 
     fn primary_key_range_at(&self, index: usize) -> Range<usize> {
@@ -779,8 +847,8 @@ impl RowCursor {
         }
     }
 
-    fn first_primary_key(&self) -> &[u8] {
-        &self.columns.keys.data()[self.primary_key_range.clone()]
+    fn first_primary_key(&self) -> SortKey<'_> {
+        self.columns.keys.at(self.primary_key_range.clone())
     }
 
     fn first_timestamp(&self) -> i64 {
@@ -791,7 +859,7 @@ impl RowCursor {
         self.columns.sequence_at(self.offset)
     }
 
-    fn last_primary_key(&self) -> &[u8] {
+    fn last_primary_key(&self) -> SortKey<'_> {
         self.columns.primary_key_at(self.columns.num_rows() - 1)
     }
 
@@ -820,7 +888,7 @@ impl Ord for RowCursor {
     /// Compares by primary key, time index, sequence desc.
     fn cmp(&self, other: &RowCursor) -> Ordering {
         self.first_primary_key()
-            .cmp(other.first_primary_key())
+            .cmp(&other.first_primary_key())
             .then_with(|| self.first_timestamp().cmp(&other.first_timestamp()))
             .then_with(|| other.first_sequence().cmp(&self.first_sequence()))
     }
@@ -1186,7 +1254,7 @@ impl<T> NodeCmp for GenericNode<T> {
         // in the hot heap.
         self.current_cursor()
             .first_primary_key()
-            .cmp(other.current_cursor().last_primary_key())
+            .cmp(&other.current_cursor().last_primary_key())
             .then_with(|| {
                 self.current_cursor()
                     .first_timestamp()
@@ -2498,4 +2566,24 @@ mod tests {
         assert_eq!(1, cursor1.columns.primary_key_lookups());
         assert_eq!(1, cursor2.columns.primary_key_lookups());
     }
+}
+
+#[test]
+fn metric_sort_keys_preserve_unsigned_tuple_order_and_runs() {
+    let a = MetricSeriesId {
+        table_id: 1,
+        tsid: u64::MAX,
+    };
+    let b = MetricSeriesId {
+        table_id: 2,
+        tsid: 0,
+    };
+    let keys = SortKeys::Metrics(Decimal128Array::from(vec![
+        metric_number(a),
+        metric_number(a),
+        metric_number(b),
+    ]));
+    assert!(keys.at(keys.byte_range(0)) < keys.at(keys.byte_range(2)));
+    assert_eq!(keys.run(0, 3), (SeriesIdentity::Metric(a), 2));
+    assert_eq!(keys.run(2, 3), (SeriesIdentity::Metric(b), 3));
 }

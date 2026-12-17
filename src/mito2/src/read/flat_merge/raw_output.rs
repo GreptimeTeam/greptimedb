@@ -13,6 +13,8 @@
 // limitations under the License.
 
 #[cfg(test)]
+use datatypes::arrow::buffer::Buffer;
+#[cfg(test)]
 use std::cell::Cell;
 use std::time::Instant;
 
@@ -21,10 +23,8 @@ use datatypes::arrow::array::{
     Array, Float64Array, TimestampMillisecondArray, UInt8Array, UInt64Array,
 };
 use datatypes::arrow::record_batch::RecordBatch;
-use datatypes::arrow::{
-    array::builder::Float64Builder,
-    buffer::{Buffer, ScalarBuffer},
-};
+use datatypes::arrow::{array::builder::Float64Builder, buffer::ScalarBuffer};
+use datatypes::series::raw::SeriesIdentity;
 use datatypes::series::{
     raw::{RawSeriesChunk, RawTimestamps},
     samples::{Samples, SeriesFields},
@@ -53,12 +53,12 @@ pub(crate) enum RawInput {
     Flat(RecordBatch),
     Dense {
         batch: RecordBatch,
-        key: Buffer,
+        key: SeriesIdentity,
         /// Sample value, time, sequence and operation slots in the projection.
         columns: [usize; 4],
     },
     FloatPut {
-        key: Buffer,
+        key: SeriesIdentity,
         block: FloatPutBlock,
     },
 }
@@ -220,7 +220,7 @@ fn select_run(algo: &mut MergeAlgo<RawNode>) -> Result<RawRun<'_>> {
             let before = cursor
                 .columns
                 .primary_key_at(mid)
-                .cmp(second.first_primary_key())
+                .cmp(&second.first_primary_key())
                 .then_with(|| {
                     cursor
                         .columns
@@ -282,7 +282,7 @@ pub(crate) fn merge_raw_float(
             while row < start + count {
                 let (key, end) = keys.run(row, start + count);
                 if output.key.as_ref().is_none_or(|current| {
-                    current.as_slice() != key.as_slice()
+                    current != &key
                 }) {
                     if let Some(chunk) = output.emit(true)? {
                         metrics.pause();
@@ -406,7 +406,7 @@ impl Drop for RawMergeMetrics {
 /// Latches LastRow visibility before dropping the operation and sequence columns.
 /// Input is sorted by (exact key, timestamp, descending sequence).
 struct RawFloatOutput {
-    key: Option<Buffer>,
+    key: Option<SeriesIdentity>,
     last_timestamp: Option<i64>,
     timestamps: Vec<i64>,
     values: Float64Builder,
@@ -442,8 +442,7 @@ impl RawFloatOutput {
             identity: self
                 .key
                 .clone()
-                .ok_or_else(|| invalid("missing raw merge key"))?
-                .into(),
+                .ok_or_else(|| invalid("missing raw merge key"))?,
             metric: None,
             time,
             fields: SeriesFields::one(samples),
@@ -472,7 +471,7 @@ mod tests {
     #[tokio::test]
     async fn float_put_wins_timestamp_ties_by_sequence() {
         let block = |time: SampleTimestamps, values: Vec<f64>, sequence| RawInput::FloatPut {
-            key: Buffer::from(b"series".to_vec()),
+            key: Buffer::from(b"series".to_vec()).into(),
             block: FloatPutBlock {
                 time,
                 values: values.into(),
@@ -515,7 +514,7 @@ mod tests {
     async fn bulk_put_run_keeps_chunk_boundaries_and_values(#[case] regular: bool) {
         let times: Vec<_> = (0..20_i64).collect();
         let values: Vec<_> = times.iter().map(|&time| time as f64 * 0.5).collect();
-        let key = Buffer::from(vec![b'a']);
+        let key = SeriesIdentity::from(Buffer::from(vec![b'a']));
         let block = if regular {
             RawInput::FloatPut {
                 key,
@@ -593,7 +592,7 @@ mod tests {
                 vec![put, delete, put],
                 vec![Some(1.), None, Some(3.)],
             ),
-            key: Buffer::from(vec![b'a']),
+            key: Buffer::from(vec![b'a']).into(),
             columns: [0, 1, 2, 3],
         };
         let page = batch(
