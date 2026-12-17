@@ -228,6 +228,7 @@ macro_rules! http_tests {
                 test_prometheus_labels_series_experimental_narthex,
                 test_prometheus_narthex_series_discovery,
                 test_prometheus_narthex_metadata_without_samples,
+                test_prometheus_narthex_partitioned_metadata,
                 test_prometheus_remote_write_batched_interceptor_time_index_units,
                 test_prometheus_remote_write_v2_batched_interceptor_time_index_units,
                 test_prometheus_remote_write_batched_microsecond_physical_table,
@@ -11193,6 +11194,122 @@ pub async fn test_prometheus_narthex_metadata_without_samples(store_type: Storag
     );
 
     restore_narthex_parts(&hidden_samples);
+    instance.guard.remove_all().await;
+}
+
+pub async fn test_prometheus_narthex_partitioned_metadata(store_type: StorageType) {
+    common_telemetry::init_default_ut_logging();
+    let mut instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+        "prom_narthex_partitioned_metadata",
+    )
+    .with_default_store_type(store_type)
+    .build()
+    .await;
+    let client = prom_client(&instance).await;
+
+    let response = execute_sql(
+        &client,
+        "CREATE TABLE nx_part_phy (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, \
+         job STRING, pod STRING, greptime_value DOUBLE, PRIMARY KEY(host, job, pod)) \
+         PARTITION ON COLUMNS (host) (host < 'm', host >= 'm') ENGINE=metric \
+         WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
+    )
+    .await;
+    assert!(response.status().is_success(), "{}", response.text().await);
+    let (status, ddl) = get(&client, "/v1/sql?sql=SHOW CREATE TABLE nx_part_phy").await;
+    assert_eq!(StatusCode::OK, status, "{ddl}");
+    assert!(
+        ddl.contains("sst_format = 'narthex'") && ddl.contains("PARTITION ON COLUMNS"),
+        "{ddl}"
+    );
+
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_part_phy&experimental_narthex=true",
+        vec![
+            prom_series(
+                "nx_part_requests",
+                &[("host", "a"), ("job", "demo"), ("pod", "pod_a")],
+                1.0,
+                1000,
+            ),
+            prom_series(
+                "nx_part_requests",
+                &[("host", "z"), ("job", "demo"), ("pod", "pod_b")],
+                2.0,
+                2000,
+            ),
+            prom_series(
+                "nx_part_errors",
+                &[("host", "a"), ("job", "other"), ("pod", "pod_c")],
+                3.0,
+                1000,
+            ),
+        ],
+    )
+    .await;
+
+    let req_a = label_map(&[
+        ("__name__", "nx_part_requests"),
+        ("host", "a"),
+        ("job", "demo"),
+        ("pod", "pod_a"),
+    ]);
+    let req_b = label_map(&[
+        ("__name__", "nx_part_requests"),
+        ("host", "z"),
+        ("job", "demo"),
+        ("pod", "pod_b"),
+    ]);
+    let err_a = label_map(&[
+        ("__name__", "nx_part_errors"),
+        ("host", "a"),
+        ("job", "other"),
+        ("pod", "pod_c"),
+    ]);
+    let mut demo = vec![req_a, req_b.clone()];
+    demo.sort();
+
+    let check = async |client: &TestClient| {
+        let (status, body) = get(
+            client,
+            r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=0&end=10000&experimental_narthex=true"#,
+        )
+        .await;
+        assert_eq!(StatusCode::OK, status, "{body}");
+        assert_eq!(demo, series_of(&body), "{body}");
+
+        let (status, body) = get(
+            client,
+            r#"/v1/prometheus/api/v1/series?match[]=nx_part_requests{pod="pod_b"}&start=0&end=10000&experimental_narthex=true"#,
+        )
+        .await;
+        assert_eq!(StatusCode::OK, status, "{body}");
+        assert_eq!(vec![req_b.clone()], series_of(&body), "{body}");
+
+        let (status, body) = get(
+            client,
+            r#"/v1/prometheus/api/v1/series?match[]={job="other"}&start=0&end=10000&experimental_narthex=true"#,
+        )
+        .await;
+        assert_eq!(StatusCode::OK, status, "{body}");
+        assert_eq!(vec![err_a.clone()], series_of(&body), "{body}");
+
+        let (status, body) = get(
+            client,
+            r#"/v1/prometheus/api/v1/label/pod/values?match[]=nx_part_requests&start=0&end=10000&experimental_narthex=true"#,
+        )
+        .await;
+        assert_eq!(StatusCode::OK, status, "{body}");
+        assert_eq!(
+            r#"{"status":"success","data":["pod_a","pod_b"]}"#, body,
+            "{body}"
+        );
+    };
+
+    check(&client).await;
+    flush_table(&client, "nx_part_phy").await;
+    check(&client).await;
     instance.guard.remove_all().await;
 }
 

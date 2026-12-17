@@ -524,6 +524,13 @@ impl ScanRegion {
                 }
                 .fail();
             }
+            if self.request.limit.is_some() {
+                return InvalidRequestSnafu {
+                    region_id: self.region_id(),
+                    reason: "metadata tag scans cannot carry a limit".to_string(),
+                }
+                .fail();
+            }
             if self.request.metadata_aggr_hint.is_some() {
                 return InvalidRequestSnafu {
                     region_id: self.region_id(),
@@ -537,6 +544,29 @@ impl ScanRegion {
                 return InvalidRequestSnafu {
                     region_id: self.region_id(),
                     reason: "metadata tag scans cannot carry an explicit memtable_min_sequence or memtable_max_sequence"
+                        .to_string(),
+                }
+                .fail();
+            }
+            if self.request.sst_min_sequence.is_some()
+                || self.request.skip_sst_files
+                || self.request.snapshot_on_scan
+                || self.request.exact_sequence_range
+            {
+                return InvalidRequestSnafu {
+                    region_id: self.region_id(),
+                    reason: "metadata tag scans cannot carry snapshot or sequence semantics"
+                        .to_string(),
+                }
+                .fail();
+            }
+            if self.request.series_row_selector.is_some()
+                || self.request.distribution.is_some()
+                || self.request.output_ordering.is_some()
+            {
+                return InvalidRequestSnafu {
+                    region_id: self.region_id(),
+                    reason: "metadata tag scans cannot carry a row selector, distribution, or ordering hint"
                         .to_string(),
                 }
                 .fail();
@@ -4368,10 +4398,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_marked_scan_admission_rejects_memtable_max_sequence() {
+    async fn test_marked_scan_admission_rejects_unsupported_request_fields() {
         use crate::memtable::time_partition::TimePartitions;
         use crate::region::version::VersionBuilder;
         use crate::test_util::memtable_util::EmptyMemtableBuilder;
+        use store_api::storage::MetadataAggrHint;
 
         let env = SchedulerEnv::new().await;
         let metadata = Arc::new(metadata_with_primary_key(vec![0, 1], false));
@@ -4399,25 +4430,112 @@ mod tests {
             }
         };
 
-        for (min_sequence, max_sequence) in [(Some(1), None), (None, Some(7)), (Some(1), Some(7))] {
-            for snapshot_on_scan in [false, true] {
-                let result = scan_input(ScanRequest {
-                    metadata_tag_scan: Some(MetadataTagScan::Logical(1)),
-                    memtable_min_sequence: min_sequence,
-                    memtable_max_sequence: max_sequence,
-                    snapshot_on_scan,
+        let cases = [
+            (
+                "limit",
+                ScanRequest {
+                    limit: Some(1),
                     ..Default::default()
-                })
-                .await;
-                let Err(err) = result else {
-                    panic!("marked scan must reject explicit memtable sequence bounds");
-                };
-                assert!(
-                    err.to_string()
-                        .contains("memtable_min_sequence or memtable_max_sequence"),
-                    "{err}"
-                );
-            }
+                },
+            ),
+            (
+                "metadata aggregate hint",
+                ScanRequest {
+                    metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "output ordering",
+                ScanRequest {
+                    output_ordering: Some(vec![]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "series row selector",
+                ScanRequest {
+                    series_row_selector: Some(TimeSeriesRowSelector::LastRow { after_merge: true }),
+                    ..Default::default()
+                },
+            ),
+            (
+                "distribution",
+                ScanRequest {
+                    distribution: Some(TimeSeriesDistribution::PerSeries),
+                    ..Default::default()
+                },
+            ),
+            (
+                "memtable min sequence",
+                ScanRequest {
+                    memtable_min_sequence: Some(1),
+                    ..Default::default()
+                },
+            ),
+            (
+                "memtable max sequence",
+                ScanRequest {
+                    memtable_max_sequence: Some(7),
+                    ..Default::default()
+                },
+            ),
+            (
+                "memtable sequence range",
+                ScanRequest {
+                    memtable_min_sequence: Some(1),
+                    memtable_max_sequence: Some(7),
+                    ..Default::default()
+                },
+            ),
+            (
+                "sst min sequence",
+                ScanRequest {
+                    sst_min_sequence: Some(1),
+                    ..Default::default()
+                },
+            ),
+            (
+                "skip sst files",
+                ScanRequest {
+                    skip_sst_files: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "snapshot on scan",
+                ScanRequest {
+                    snapshot_on_scan: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "exact sequence range",
+                ScanRequest {
+                    exact_sequence_range: true,
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        for (case, request) in cases {
+            let input = scan_input(request.clone())
+                .await
+                .unwrap_or_else(|err| panic!("normal scan with {case} must stay supported: {err}"));
+            assert!(input.metadata_tag_scan.is_none());
+
+            let result = scan_input(ScanRequest {
+                metadata_tag_scan: Some(MetadataTagScan::Logical(1)),
+                ..request
+            })
+            .await;
+            let Err(err) = result else {
+                panic!("marked scan must reject unsupported field: {case}");
+            };
+            assert!(
+                err.to_string().contains("metadata tag scans cannot carry"),
+                "{case}: {err}"
+            );
         }
 
         let input = scan_input(ScanRequest {
@@ -4427,17 +4545,6 @@ mod tests {
         .await
         .unwrap();
         assert!(input.metadata_tag_scan.is_some());
-
-        for (min_sequence, max_sequence) in [(Some(1), None), (None, Some(7)), (Some(1), Some(7))] {
-            let input = scan_input(ScanRequest {
-                memtable_min_sequence: min_sequence,
-                memtable_max_sequence: max_sequence,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-            assert!(input.metadata_tag_scan.is_none());
-        }
     }
 
     #[tokio::test]

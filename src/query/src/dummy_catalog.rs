@@ -321,42 +321,9 @@ impl DummyTableProvider {
         &self,
         projection: Option<&Vec<usize>>,
         request: &ScanRequest,
-        sliced: bool,
     ) -> datafusion::error::Result<Option<MetadataTagScan>> {
         if !self.has_prometheus_metadata_label_query_marker() {
             return Ok(None);
-        }
-        if sliced {
-            return Err(prometheus_metadata_refusal(
-                "the scan projection was sliced",
-            ));
-        }
-        if request.limit.is_some() {
-            return Err(prometheus_metadata_refusal("the scan carries a limit"));
-        }
-        if request.metadata_aggr_hint.is_some() {
-            return Err(prometheus_metadata_refusal(
-                "the scan carries a metadata aggregate hint",
-            ));
-        }
-        if request.memtable_max_sequence.is_some()
-            || request.memtable_min_sequence.is_some()
-            || request.sst_min_sequence.is_some()
-            || request.skip_sst_files
-            || request.snapshot_on_scan
-            || request.exact_sequence_range
-        {
-            return Err(prometheus_metadata_refusal(
-                "the scan carries snapshot or sequence semantics",
-            ));
-        }
-        if request.series_row_selector.is_some()
-            || request.distribution.is_some()
-            || request.output_ordering.is_some()
-        {
-            return Err(prometheus_metadata_refusal(
-                "the scan carries a row selector, distribution, or ordering hint",
-            ));
         }
         let Some(projection) = projection else {
             return Err(prometheus_metadata_refusal("the scan has no projection"));
@@ -413,15 +380,17 @@ impl TableProvider for DummyTableProvider {
         request.projection = projection.cloned();
         request.filters = filters.to_vec();
         request.limit = limit;
-        let sliced_projection = self.carry_time_index_for_slicing(state, &mut request);
+        let sliced_projection = if self.has_prometheus_metadata_label_query_marker() {
+            None
+        } else {
+            self.carry_time_index_for_slicing(state, &mut request)
+        };
         if let Some(query_ctx) = &self.query_ctx {
             let is_sink_scan = is_sink_scan(query_ctx, self.region_id)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             apply_cached_snapshot_to_request(query_ctx, self.region_id, is_sink_scan, &mut request);
         }
-        if let Some(metadata_tag_scan) =
-            self.prometheus_metadata_tag_scan(projection, &request, sliced_projection.is_some())?
-        {
+        if let Some(metadata_tag_scan) = self.prometheus_metadata_tag_scan(projection, &request)? {
             request.metadata_tag_scan = Some(metadata_tag_scan);
         }
 
@@ -978,7 +947,7 @@ mod tests {
     use crate::error::Error;
     use crate::options::{
         FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE,
-        FLOW_RETURN_REGION_SEQ, FLOW_SINK_TABLE_ID,
+        FLOW_RETURN_REGION_SEQ, FLOW_SINK_TABLE_ID, SliceAggCacheExtension,
     };
 
     #[test]
@@ -1231,7 +1200,7 @@ mod tests {
             ..Default::default()
         };
         let target = marked
-            .prometheus_metadata_tag_scan(Some(&vec![table_index, pod_index]), &request, false)
+            .prometheus_metadata_tag_scan(Some(&vec![table_index, pod_index]), &request)
             .unwrap()
             .expect("marked physical projection with exact id filter");
         assert_eq!(target, MetadataTagScan::Physical(vec![10, 11]));
@@ -1239,15 +1208,14 @@ mod tests {
             marked
                 .prometheus_metadata_tag_scan(
                     Some(&vec![table_index, pod_index]),
-                    &ScanRequest::default(),
-                    false
+                    &ScanRequest::default()
                 )
                 .is_err(),
             "physical metadata scans require an exact __table_id restriction"
         );
         assert!(
             marked
-                .prometheus_metadata_tag_scan(Some(&vec![pod_index]), &request, false)
+                .prometheus_metadata_tag_scan(Some(&vec![pod_index]), &request)
                 .is_err(),
             "physical metadata scans require the __table_id projection"
         );
@@ -1378,7 +1346,7 @@ mod tests {
         let unmarked = marked_logical_metric_provider(region_id, None);
         assert_eq!(
             unmarked
-                .prometheus_metadata_tag_scan(Some(&tag_projection), &ScanRequest::default(), false)
+                .prometheus_metadata_tag_scan(Some(&tag_projection), &ScanRequest::default())
                 .unwrap(),
             None,
             "an unmarked scan keeps the ordinary scan path"
@@ -1389,13 +1357,13 @@ mod tests {
             marked_logical_metric_provider(region_id, Some(PROMETHEUS_METADATA_LABEL_QUERY_VALUE));
         assert_eq!(
             provider
-                .prometheus_metadata_tag_scan(Some(&tag_projection), &ScanRequest::default(), false)
+                .prometheus_metadata_tag_scan(Some(&tag_projection), &ScanRequest::default())
                 .unwrap(),
             Some(MetadataTagScan::Logical(region_id.table_id()))
         );
         assert_eq!(
             provider
-                .prometheus_metadata_tag_scan(Some(&vec![]), &ScanRequest::default(), false)
+                .prometheus_metadata_tag_scan(Some(&vec![]), &ScanRequest::default())
                 .unwrap(),
             Some(MetadataTagScan::Logical(region_id.table_id()))
         );
@@ -1406,40 +1374,7 @@ mod tests {
         let field_projection = vec![2];
         assert!(
             provider
-                .prometheus_metadata_tag_scan(
-                    Some(&field_projection),
-                    &ScanRequest::default(),
-                    false
-                )
-                .is_err()
-        );
-        assert!(
-            provider
-                .prometheus_metadata_tag_scan(
-                    Some(&tag_projection),
-                    &ScanRequest {
-                        limit: Some(1),
-                        ..Default::default()
-                    },
-                    false
-                )
-                .is_err()
-        );
-        assert!(
-            provider
-                .prometheus_metadata_tag_scan(
-                    Some(&tag_projection),
-                    &ScanRequest {
-                        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
-                        ..Default::default()
-                    },
-                    false
-                )
-                .is_err()
-        );
-        assert!(
-            provider
-                .prometheus_metadata_tag_scan(Some(&tag_projection), &ScanRequest::default(), true)
+                .prometheus_metadata_tag_scan(Some(&field_projection), &ScanRequest::default())
                 .is_err()
         );
         let err = provider
@@ -1501,6 +1436,74 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_marked_metadata_scan_ignores_slice_agg_cache() {
+        use datafusion_common::ScalarValue;
+        use datafusion_expr::{col, lit};
+
+        let region_id = test_region_id();
+        let metadata =
+            crate::optimizer::test_util::mock_table_provider(region_id).region_metadata();
+        let mut state = datafusion::prelude::SessionContext::new().state();
+        state
+            .config_mut()
+            .options_mut()
+            .extensions
+            .insert(SliceAggCacheExtension { enabled: true });
+        let projection = vec![0];
+        let filters = [
+            col("ts").gt_eq(lit(ScalarValue::TimestampMillisecond(Some(1_000), None))),
+            col("ts").lt(lit(ScalarValue::TimestampMillisecond(Some(2_000), None))),
+        ];
+
+        let marked_engine = Arc::new(RecordingEngine {
+            metadata: metadata.clone(),
+            request: Mutex::new(None),
+        });
+        let marked = provider_with_marker(DummyTableProvider::new(
+            region_id,
+            marked_engine.clone(),
+            metadata.clone(),
+        ));
+        let plan = marked
+            .scan(&state, Some(&projection), &filters, None)
+            .await
+            .expect("a marked metadata scan is not rejected when slice caching is enabled");
+        let scan = plan
+            .downcast_ref::<RegionScanExec>()
+            .expect("a marked metadata scan is not sliced");
+        assert_eq!(
+            scan.request().metadata_tag_scan,
+            Some(MetadataTagScan::Logical(region_id.table_id()))
+        );
+        assert_eq!(scan.request().projection, Some(projection.clone()));
+        let recorded = marked_engine.request.lock().unwrap().clone().unwrap();
+        assert_eq!(recorded.projection, Some(projection.clone()));
+        assert_eq!(
+            recorded.metadata_tag_scan,
+            Some(MetadataTagScan::Logical(region_id.table_id()))
+        );
+
+        let unmarked_engine = Arc::new(RecordingEngine {
+            metadata: metadata.clone(),
+            request: Mutex::new(None),
+        });
+        let unmarked = DummyTableProvider::new(region_id, unmarked_engine.clone(), metadata);
+        let plan = unmarked
+            .scan(&state, Some(&projection), &filters, None)
+            .await
+            .unwrap();
+        let outer = plan
+            .downcast_ref::<ProjectionExec>()
+            .expect("an ordinary scan with finite time bounds still slices");
+        let scan = outer.input().downcast_ref::<RegionScanExec>().unwrap();
+        assert_eq!(scan.request().projection, Some(vec![0, 1]));
+        assert_eq!(scan.request().metadata_tag_scan, None);
+        let recorded = unmarked_engine.request.lock().unwrap().clone().unwrap();
+        assert_eq!(recorded.projection, Some(vec![0, 1]));
+        assert_eq!(recorded.metadata_tag_scan, None);
     }
 
     #[test]
