@@ -4025,7 +4025,7 @@ mod tests {
             assert_eq!(None, response.status_code, "{query}: {:?}", response.error);
         }
 
-        // A selector matching nothing still answers its scalar as a NaN series, not an empty result.
+        // Empty discovery still dispatches the native scalar query once.
         let query = r#"scalar({__name__=~"no_such_metric_.+"})"#;
         let (response, queries) =
             evaluated_range_query(recording_handler(&[], true), query, Some(true)).await;
