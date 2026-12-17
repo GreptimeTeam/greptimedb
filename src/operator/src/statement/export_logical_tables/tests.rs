@@ -39,7 +39,7 @@ pub(crate) struct TestResources {
     pub(crate) memory: Arc<ExportMemory>,
     pub(crate) disk: Arc<DiskManager>,
     pub(crate) compression: SpillCompression,
-    max_open_fds: usize,
+    limits: ExportMemoryLimits,
 }
 
 impl TestResources {
@@ -48,7 +48,7 @@ impl TestResources {
             memory: ExportMemory::new(limits),
             disk: Arc::new(disk.build().unwrap()),
             compression: SpillCompression::Uncompressed,
-            max_open_fds: limits.max_open_fds,
+            limits,
         }
     }
 
@@ -88,7 +88,8 @@ impl TestResources {
     /// Asserts that no export holds memory or files.
     pub(crate) fn assert_idle(&self) {
         assert_eq!(self.memory.in_use(), (0, 0, 0));
-        assert_eq!(self.memory.available_fds(), self.max_open_fds);
+        assert_eq!(self.memory.available_fds(), self.limits.export_files);
+        assert_eq!(self.memory.available_pack_files(), self.limits.pack_files);
         assert_eq!(self.disk.used_disk_space(), 0);
         assert_eq!(self.disk.spilling_progress().active_files_count, 0);
     }
@@ -100,7 +101,8 @@ pub(crate) const AMPLE: ExportMemoryLimits = ExportMemoryLimits {
     encode_bytes: 256 * 1024 * 1024,
     output_bytes: 128 * 1024 * 1024,
     encode_workers: 4,
-    max_open_fds: 256,
+    export_files: 192,
+    pack_files: 64,
 };
 
 impl Default for TestResources {

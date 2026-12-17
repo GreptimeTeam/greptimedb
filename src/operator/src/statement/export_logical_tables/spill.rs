@@ -550,7 +550,7 @@ mod tests {
         let resources = TestResources::new(
             ExportMemoryLimits {
                 // Two exports may start, or one export may have two buckets.
-                max_open_fds: 2 * EXPORT_FDS as usize,
+                export_files: 2 * EXPORT_FDS as usize,
                 ..AMPLE
             },
             DiskManagerBuilder::default(),

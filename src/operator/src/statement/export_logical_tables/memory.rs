@@ -36,6 +36,11 @@
 //! and before anything else. It takes more only if another export could still start, and
 //! otherwise appends to the spill files that it already has.
 //!
+//! The pack that the exports of a request share stays open between them, so it has a
+//! limit of its own. A request waits for it in [`ExportMemory::reserve_pack`] before it
+//! starts any export, and exports never wait for that limit. The packs of waiting
+//! requests thus never take the descriptors that exports need to start.
+//!
 //! An export reserves encode memory for the row groups of a file in order. A row
 //! group that waits in its file for an earlier one thus never waits for memory, and
 //! the encode pool always drains.
@@ -83,7 +88,10 @@ pub(crate) struct ExportMemoryLimits {
     pub(crate) output_bytes: usize,
     pub(crate) encode_workers: usize,
     /// File descriptors of output and spill files. At least one export always fits.
-    pub(crate) max_open_fds: usize,
+    pub(crate) export_files: usize,
+    /// File descriptors of packs, one for each request. They are not part of
+    /// `export_files`. At least one pack always fits.
+    pub(crate) pack_files: usize,
 }
 
 impl Default for ExportMemoryLimits {
@@ -107,8 +115,10 @@ impl ExportMemoryLimits {
             encode_bytes: 2 * share,
             output_bytes: share,
             encode_workers: cores.max(1),
-            // Processes often start with a limit of 1024 file descriptors.
-            max_open_fds: 256,
+            // Processes often start with a limit of 1024 file descriptors, of which
+            // exports use up to 256.
+            export_files: 192,
+            pack_files: 64,
         }
     }
 }
@@ -125,7 +135,8 @@ pub(crate) struct ExportMemory {
     output: Arc<ByteBudget>,
     workers: Arc<Semaphore>,
     encode_workers: usize,
-    fds: Arc<Semaphore>,
+    export_files: Arc<Semaphore>,
+    pack_files: Arc<Semaphore>,
 }
 
 impl ExportMemory {
@@ -136,7 +147,8 @@ impl ExportMemory {
             output: ByteBudget::new(limits.output_bytes.max(MAX_RETAINED_BYTES)),
             workers: Arc::new(Semaphore::new(limits.encode_workers)),
             encode_workers: limits.encode_workers,
-            fds: Arc::new(Semaphore::new(limits.max_open_fds.max(EXPORT_FDS as usize))),
+            export_files: Arc::new(Semaphore::new(limits.export_files.max(EXPORT_FDS as usize))),
+            pack_files: Arc::new(Semaphore::new(limits.pack_files.max(1))),
         })
     }
 
@@ -263,7 +275,7 @@ impl ExportMemory {
         bytes: usize,
         token: &CancellationToken,
     ) -> Result<(OutputBufferCharge, OwnedSemaphorePermit)> {
-        let mut spill_file = acquire_permits(&self.fds, EXPORT_FDS, token).await?;
+        let mut spill_file = acquire_permits(&self.export_files, EXPORT_FDS, token).await?;
         let file = spill_file.split(1).context(error::UnexpectedSnafu {
             violated: "export has no file descriptor",
         })?;
@@ -292,8 +304,32 @@ impl ExportMemory {
     }
 
     fn try_reserve_fds(&self, count: u32) -> Option<OwnedSemaphorePermit> {
-        let fds = self.fds.clone().try_acquire_many_owned(count + EXPORT_FDS);
+        let fds = self.export_files.clone();
+        let fds = fds.try_acquire_many_owned(count + EXPORT_FDS);
         fds.ok()?.split(count as usize)
+    }
+
+    /// Waits until a request may open a pack. The caller must not hold anything else,
+    /// and keeps the permit until the pack is finished or aborted. A pack has one open
+    /// file at a time, because its index is written after its last object is closed.
+    ///
+    /// The upload of that file retains up to [`max_retained_bytes`] of the store, which
+    /// is 512 KiB for local files and at most [`MAX_RETAINED_BYTES`]. No pool is charged
+    /// for it, so this limit is also the one on that memory.
+    ///
+    /// [`max_retained_bytes`]: common_datasource::packed_writer::max_retained_bytes
+    pub(crate) async fn reserve_pack(
+        &self,
+        token: &CancellationToken,
+    ) -> Result<OwnedSemaphorePermit> {
+        let permit = acquire_permits(&self.pack_files, 1, token).await;
+        permit.map_err(|error| match error {
+            // The whole request is cancelled, not one of its exports.
+            error::Error::LogicalTableExportCancelled {} => {
+                error::DatabaseExportCancelledSnafu.build()
+            }
+            error => error,
+        })
     }
 
     #[cfg(test)]
@@ -305,10 +341,15 @@ impl ExportMemory {
         )
     }
 
-    /// Returns how many file descriptors are not reserved.
+    /// Returns how many file descriptors of output and spill files are not reserved.
     #[cfg(test)]
     pub(crate) fn available_fds(&self) -> usize {
-        self.fds.available_permits()
+        self.export_files.available_permits()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn available_pack_files(&self) -> usize {
+        self.pack_files.available_permits()
     }
 }
 
@@ -777,7 +818,8 @@ mod tests {
             encode_bytes,
             output_bytes: 1 << 30,
             encode_workers,
-            max_open_fds: 4,
+            export_files: 4,
+            pack_files: 1,
         })
     }
 
@@ -873,6 +915,7 @@ mod tests {
             assert_eq!(limits.output_bytes, output);
             let total = limits.batch_bytes + limits.encode_bytes + limits.output_bytes;
             assert!(total <= 2 * GIB, "{total}");
+            assert_eq!(limits.export_files + limits.pack_files, 256);
         }
     }
 
@@ -1088,7 +1131,8 @@ mod tests {
             encode_bytes: 0,
             output_bytes: 3 * file,
             encode_workers: 1,
-            max_open_fds: 10,
+            export_files: 10,
+            pack_files: 1,
         });
         let first = memory.try_reserve_output(file).unwrap();
         let second = memory.try_reserve_output(file).unwrap();
@@ -1112,7 +1156,8 @@ mod tests {
             encode_bytes: 0,
             output_bytes: 1 << 30,
             encode_workers: 1,
-            max_open_fds: 6,
+            export_files: 6,
+            pack_files: 1,
         });
         let output = memory.try_reserve_output(1).unwrap();
         let spill_file = memory.try_reserve_spill_file().unwrap();

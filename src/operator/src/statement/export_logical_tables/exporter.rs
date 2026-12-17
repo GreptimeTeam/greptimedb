@@ -1064,7 +1064,8 @@ mod tests {
     use object_store::layers::mock::{Metadata, MockLayerBuilder, MockWriterFactory, oio};
 
     use super::*;
-    use crate::statement::export_logical_tables::memory::ExportMemoryLimits;
+    use crate::statement::export_database::RequestPack;
+    use crate::statement::export_logical_tables::memory::{EXPORT_FDS, ExportMemoryLimits};
     use crate::statement::export_logical_tables::spill::spill_compression;
     use crate::statement::export_logical_tables::tests::{AMPLE, TestResources, stream, table};
     use crate::statement::export_logical_tables::{LogicalTableExport, expand_export_batch};
@@ -1257,7 +1258,9 @@ mod tests {
         async fn assert_tables(&self, unit: &LogicalTableExport, scan: &[RecordBatch]) {
             let index = match &self.pack {
                 Some(pack) => {
-                    pack.finish(&CancellationToken::new()).await.unwrap();
+                    if !self.store.exists(PACK_INDEX_FILE).await.unwrap() {
+                        pack.finish(&CancellationToken::new()).await.unwrap();
+                    }
                     let index = self.store.read(PACK_INDEX_FILE).await.unwrap();
                     let index = serde_json::from_slice::<PackIndex>(&index.to_bytes()).unwrap();
                     let names = unit
@@ -1421,7 +1424,8 @@ mod tests {
             encode_bytes: 16 * batch,
             output_bytes: 2 * MAX_RETAINED_BYTES,
             encode_workers: 3,
-            max_open_fds: AMPLE.max_open_fds,
+            export_files: AMPLE.export_files,
+            pack_files: AMPLE.pack_files,
         }
     }
 
@@ -1865,7 +1869,7 @@ mod tests {
         assert_eq!(exporter.file_bytes, WRITE_BYTES);
         let in_use = || {
             // The export always has the two descriptors of its first spill file.
-            let files = limits.max_open_fds - resources.memory.available_fds() - 2;
+            let files = limits.export_files - resources.memory.available_fds() - 2;
             (files, resources.memory.in_use().2)
         };
         let outgrown = 2 * FS_WRITE_BYTES;
@@ -2387,11 +2391,11 @@ mod tests {
         let exports = exports.collect::<Vec<_>>();
         let mut row_groups = LogicalTableExportLimits::default();
         row_groups.writer.row_group_rows = 100;
-        for max_open_fds in [3, 5, 6, 16] {
+        for export_files in [3, 5, 6, 16] {
             // Memory holds all rows, and a file for every table of every export.
             let limits = ExportMemoryLimits {
                 output_bytes: 1 << 40,
-                max_open_fds,
+                export_files,
                 ..AMPLE
             };
             let resources = TestResources::new(limits, DiskManagerBuilder::default());
@@ -2399,7 +2403,7 @@ mod tests {
             let token = CancellationToken::new();
             // An export leaves descriptors for others, so none ends its scan until another
             // one has ended its scan too.
-            let running = if max_open_fds < 6 { 1 } else { 2 };
+            let running = if export_files < 6 { 1 } else { 2 };
             let barrier = Arc::new(tokio::sync::Barrier::new(running));
             let results = exports.iter().map(|(unit, scan)| {
                 let (batches, barrier) = (scan.clone(), barrier.clone());
@@ -2420,8 +2424,8 @@ mod tests {
             assert_eq!(writers.open.load(Ordering::SeqCst), 0);
             let peak = writers.peak.load(Ordering::SeqCst);
             assert!(
-                (running..=max_open_fds - 2).contains(&peak),
-                "{peak} of {max_open_fds}"
+                (running..=export_files - 2).contains(&peak),
+                "{peak} of {export_files}"
             );
             let output = Output::new(store, false);
             for (unit, scan) in &exports {
@@ -2447,7 +2451,7 @@ mod tests {
             }
         });
         let limits = ExportMemoryLimits {
-            max_open_fds: MAX_OPEN_FDS,
+            export_files: MAX_OPEN_FDS,
             ..AMPLE
         };
         let mut resources = TestResources::new(limits, disk);
@@ -2503,6 +2507,116 @@ mod tests {
         }
     }
 
+    /// Runs 8 requests with a pack and 8 exports without one. With `cancel`, the requests
+    /// are cancelled once all packs are taken and the other exports have ended.
+    async fn export_with_and_without_packs(export_files: usize, pack_files: usize, cancel: bool) {
+        const EXPORTS: usize = 8;
+        let scans = (0..2 * EXPORTS)
+            .map(|export| interleaved(83 + export as u64, 20, 500, 14))
+            .collect::<Vec<_>>();
+        let unit = unit(15);
+        let limits = ExportMemoryLimits {
+            export_files,
+            pack_files,
+            ..tight(&scans[0][0])
+        };
+        let spill_directory = common_test_util::temp_dir::create_temp_dir("export_packs_spill");
+        let counts = SpillCounts::default();
+        let disk = counted_disk(spill_directory.path(), &counts, || {});
+        let resources = TestResources::new(limits, disk);
+        let directory = common_test_util::temp_dir::create_temp_dir("export_packs");
+        let root = object_store::secure_fs::SecureFsRoot::open(directory.path()).unwrap();
+        let store = |name: String| root.create_subdir(name).unwrap().build_operator();
+
+        // The tables are too small for objects of their own, so a request with a pack has
+        // no other files than the pack and its index.
+        let packs = Arc::new(OpenWriters::default());
+        let token = CancellationToken::new();
+        // A request keeps its pack open until every pack is taken.
+        let all_taken = tokio::sync::Barrier::new(pack_files + usize::from(cancel));
+        let packed = scans[..EXPORTS].iter().enumerate().map(|(request, scan)| {
+            let store = count_writers(store(format!("packed-{request}")), &packs, || {});
+            let store = count_writers(store, &counts.fds, || {});
+            let (resources, unit, token, all_taken) = (&resources, &unit, &token, &all_taken);
+            async move {
+                let file = resources.memory.reserve_pack(token).await?;
+                let pack = RequestPack::try_new(store.clone(), file, "")?;
+                let output = Output {
+                    store,
+                    pack: Some(pack.writer.clone()),
+                };
+                let jobs = export(resources, unit, &output, stream(scan.clone()), token).await;
+                all_taken.wait().await;
+                if cancel {
+                    token.cancelled().await;
+                }
+                pack.finish(jobs, "", token).await?;
+                Ok::<_, error::Error>(output)
+            }
+        });
+        let others = async {
+            let exports = scans[EXPORTS..].iter().enumerate().map(|(request, scan)| {
+                let store = store(format!("other-{request}"));
+                let output = Output::new(count_writers(store, &counts.fds, || {}), false);
+                let (resources, unit) = (&resources, &unit);
+                async move {
+                    let token = CancellationToken::new();
+                    let scan = stream(scan.clone());
+                    export(resources, unit, &output, scan, &token).await?;
+                    Ok::<_, error::Error>(output)
+                }
+            });
+            let outputs = futures::future::try_join_all(exports).await.unwrap();
+            if cancel {
+                all_taken.wait().await;
+                assert_eq!(resources.memory.available_pack_files(), 0);
+                assert_eq!(packs.open.load(Ordering::SeqCst), pack_files);
+                token.cancel();
+            }
+            outputs
+        };
+        let exports = futures::future::join(futures::future::join_all(packed), others);
+        let exports = tokio::time::timeout(TIMEOUT, exports).await;
+        let (packed, others) = exports.expect("exports wait for each other");
+
+        resources.assert_idle();
+        assert_eq!(packs.open.load(Ordering::SeqCst), 0);
+        assert_eq!(packs.peak.load(Ordering::SeqCst), pack_files);
+        assert_eq!(counts.fds.open.load(Ordering::SeqCst), 0);
+        let peak = counts.fds.peak.load(Ordering::SeqCst);
+        assert!(
+            peak <= export_files + pack_files,
+            "{peak} of {export_files} + {pack_files}"
+        );
+        for (output, scan) in others.iter().zip(&scans[EXPORTS..]) {
+            output.assert_tables(&unit, scan).await;
+        }
+        if cancel {
+            let waiting = packed.iter().filter(|result| {
+                matches!(result, Err(error::Error::DatabaseExportCancelled { .. }))
+            });
+            assert_eq!(waiting.count(), EXPORTS - pack_files);
+            assert!(packed.iter().all(|result| result.is_err()));
+            assert_eq!(packs.aborted.load(Ordering::SeqCst), pack_files);
+            let files = temp_files(directory.path());
+            assert_eq!(files, EXPORTS * unit.logical_tables.len());
+        } else {
+            for (output, scan) in packed.into_iter().zip(&scans) {
+                output.unwrap().assert_tables(&unit, scan).await;
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn packs_never_take_the_descriptors_of_exports() {
+        // Either all exports without a pack may run at once, or only one export at all.
+        for export_files in [24, EXPORT_FDS as usize] {
+            for cancel in [false, true] {
+                export_with_and_without_packs(export_files, 2, cancel).await;
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_exports_share_tight_memory() {
         const EXPORTS: u64 = 6;
@@ -2516,7 +2630,7 @@ mod tests {
             let mut limits = tight(&scans[0][0]);
             limits.output_bytes = files * MAX_RETAINED_BYTES;
             limits.encode_workers = files;
-            limits.max_open_fds = 5 * files;
+            limits.export_files = 5 * files;
             let directory = common_test_util::temp_dir::create_temp_dir("export_spill_shared");
             let counts = SpillCounts::default();
             let disk = counted_disk(directory.path(), &counts, || {});
@@ -2533,7 +2647,7 @@ mod tests {
             let writers = counts.writers.peak.load(Ordering::SeqCst);
             assert!((1..=files).contains(&writers), "{writers} of {files}");
             let fds = counts.fds.peak.load(Ordering::SeqCst);
-            assert!(fds < limits.max_open_fds, "{fds} of {files}");
+            assert!(fds < limits.export_files, "{fds} of {files}");
             for (output, scan) in outputs.iter().zip(&scans) {
                 output.assert_tables(&unit, scan).await;
             }
