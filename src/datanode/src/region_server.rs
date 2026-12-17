@@ -64,15 +64,15 @@ pub use query::dummy_catalog::{
 };
 use query::options::should_collect_region_watermark_from_extensions;
 use serde_json;
-use servers::error::{
+use servers_api::error::{
     self as servers_error, ExecuteGrpcRequestSnafu, Result as ServerResult, SuspendedSnafu,
 };
-use servers::grpc::FlightCompression;
-use servers::grpc::flight::{
+use servers_api::grpc::FlightCompression;
+use servers_api::grpc::flight::{
     FlightCraft, FlightRecordBatchSource, FlightRecordBatchStream, FlightRecordBatchStreamInput,
     TonicStream,
 };
-use servers::grpc::region_server::RegionServerHandler;
+use servers_api::grpc::region_server::RegionServerHandler;
 use session::context::{
     FLIGHT_METRICS_HEARTBEAT_INTERVAL, QueryContext, QueryContextBuilder, QueryContextRef,
 };
@@ -2657,7 +2657,7 @@ mod tests {
     use object_store::ObjectStore;
     use object_store::services::Memory;
     use query::options::FLOW_RETURN_REGION_SEQ;
-    use servers::grpc::region_server::RegionServerRequestHandler;
+    use servers_api::grpc::region_server::RegionServerRequestHandler;
     use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataBuilder};
     use store_api::region_engine::RegionEngine;
     use store_api::region_request::{

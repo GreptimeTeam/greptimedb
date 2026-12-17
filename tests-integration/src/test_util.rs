@@ -762,7 +762,7 @@ pub async fn setup_test_http_app_with_frontend_and_custom_options(
     });
 
     // The memory limiter must be wired before the handlers: routes capture
-    // the builder's limiter at wiring time (mirrors `frontend::server`).
+    // the builder's limiter at wiring time (mirrors `FrontendServerBuilder`).
     let mut http_server = HttpServerBuilder::new(http_opts);
     if let Some(limiter) = memory_limiter {
         http_server = http_server.with_memory_limiter(limiter);
@@ -890,7 +890,7 @@ async fn setup_test_prom_app_with_frontend_inner(
 
 /// Builds Prometheus HTTP routes for either a standalone or distributed frontend.
 /// `memory_limiter` must be set before the handlers are wired (handlers capture
-/// the limiter at wiring time, mirroring production in `frontend::server`).
+/// the limiter at wiring time, mirroring production in `FrontendServerBuilder`).
 pub fn build_test_prom_server(
     frontend_ref: Arc<Instance>,
     enable_batcher: bool,
@@ -910,7 +910,7 @@ pub fn build_test_prom_server_with_exemplars(
         addr: format!("127.0.0.1:{}", ports::get_port()),
         ..Default::default()
     };
-    // Mirror the production wiring at `frontend::server`: build the batcher from the
+    // Mirror the production wiring at `FrontendServerBuilder`: build the batcher from the
     // instance's managers. A short flush interval keeps the test responsive.
     let pending_rows_batcher = if enable_batcher {
         LogicalTablePendingRowsBatcher::try_new(

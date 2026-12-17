@@ -583,7 +583,10 @@ async fn test_narthex_flush_and_rebuild_record_series_time_bounds() {
     engine.stop().await.unwrap();
 }
 
-async fn set_write_buffer_size_to_current_usage(engine: &MitoEngine, region_id: RegionId) {
+pub(crate) async fn set_write_buffer_size_to_current_usage(
+    engine: &MitoEngine,
+    region_id: RegionId,
+) {
     let version = engine.get_region(region_id).unwrap().version();
     let memory_usage = version.memtables.mutable_usage() + version.memtables.immutables_usage();
     assert!(memory_usage > 0);

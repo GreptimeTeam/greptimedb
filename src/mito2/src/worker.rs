@@ -37,10 +37,12 @@ mod handle_write;
 #[cfg(test)]
 pub(crate) use handle_catchup::persist_backfilled_metadata_and_notify_if_fenced;
 pub(crate) use handle_drop::remove_region_dir_once;
+#[cfg(test)]
+pub(crate) use handle_write::{test_hooks as write_test_hooks, tests::MockLogStore};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -75,7 +77,7 @@ use crate::lease::{GrantedLeases, NodeLease};
 use crate::manifest::action::RegionEdit;
 use crate::memtable::bulk::CompactDispatcher;
 use crate::memtable::{MemtableBuilderProvider, MemtableId};
-use crate::metrics::{REGION_COUNT, REQUEST_WAIT_TIME, WRITE_STALLING};
+use crate::metrics::{REGION_COUNT, REQUEST_WAIT_TIME, WRITE_INFLIGHT_BATCHES, WRITE_STALLING};
 use crate::region::opener::PartitionExprFetcherRef;
 use crate::region::{
     CatchupRegions, CatchupRegionsRef, MitoRegion, MitoRegionRef, OpeningRegions,
@@ -102,7 +104,8 @@ use crate::time_provider::{StdTimeProvider, TimeProviderRef};
 use crate::wal::Wal;
 use crate::worker::handle_flush::StagingRegionsRef;
 use crate::worker::handle_manifest::RegionEditQueues;
-use crate::worker::handle_write::{StallMode, StalledWriteRetry};
+use crate::worker::handle_reload::warn_reload_refused;
+use crate::worker::handle_write::{DrainReason, InFlightWrites, StallMode, StalledWriteRetry};
 
 /// Identifier for a worker.
 pub(crate) type WorkerId = u32;
@@ -275,6 +278,7 @@ impl WorkerGroup {
         let node_lease = Arc::new(NodeLease::default());
         let granted_leases = Arc::new(GrantedLeases::default());
         let staging_regions = StagingRegionsRef::default();
+        let inflight_write_bytes = Arc::new(AtomicUsize::new(0));
         let wal = Wal::new(log_store);
 
         let workers = (0..config.num_workers)
@@ -310,6 +314,7 @@ impl WorkerGroup {
                     node_lease: node_lease.clone(),
                     granted_leases: granted_leases.clone(),
                     staging_regions: staging_regions.clone(),
+                    inflight_write_bytes: inflight_write_bytes.clone(),
                     stalling_count: WRITE_STALLING.with_label_values(&[&id_string]),
                 }
                 .start()
@@ -597,6 +602,7 @@ impl WorkerGroup {
         let node_lease = Arc::new(NodeLease::default());
         let granted_leases = Arc::new(GrantedLeases::default());
         let staging_regions = StagingRegionsRef::default();
+        let inflight_write_bytes = Arc::new(AtomicUsize::new(0));
         let wal = Wal::new(log_store);
         let workers = (0..config.num_workers)
             .map(|id| {
@@ -637,6 +643,7 @@ impl WorkerGroup {
                     node_lease: node_lease.clone(),
                     granted_leases: granted_leases.clone(),
                     staging_regions: staging_regions.clone(),
+                    inflight_write_bytes: inflight_write_bytes.clone(),
                     stalling_count,
                 }
                 .start()
@@ -786,6 +793,8 @@ struct WorkerStarter<S> {
     node_lease: Arc<NodeLease>,
     granted_leases: Arc<GrantedLeases>,
     staging_regions: StagingRegionsRef,
+    /// Estimated size of the writes in flight in all workers.
+    inflight_write_bytes: Arc<AtomicUsize>,
     stalling_count: IntGauge,
 }
 
@@ -827,6 +836,11 @@ impl<S: LogStore> WorkerStarter<S> {
             opening_regions: opening_regions.clone(),
             sender: sender.clone(),
             receiver,
+            inflight_writes: InFlightWrites::new(
+                self.id,
+                self.inflight_write_bytes,
+                WRITE_INFLIGHT_BATCHES.with_label_values(&[&id_string]),
+            ),
             wal_flush_receiver: self.wal.subscribe_flush_candidates(),
             wal: self.wal,
             object_store_manager: self.object_store_manager.clone(),
@@ -933,6 +947,12 @@ pub(crate) struct RegionWorker {
 }
 
 impl RegionWorker {
+    /// Returns the number of requests waiting in the worker's channel.
+    #[cfg(test)]
+    pub(crate) fn queued_requests(&self) -> usize {
+        self.sender.max_capacity() - self.sender.capacity()
+    }
+
     /// Submits request to background worker thread.
     async fn submit_request(&self, request: WorkerRequest) -> Result<()> {
         self.try_submit_request(request)
@@ -1096,8 +1116,8 @@ impl StalledRequests {
         self.requests.is_empty()
     }
 
-    /// Appends stalled requests. A retry may queue a write again behind an edit, so both
-    /// write paths preserve any earlier wait for memory pressure until edit completion.
+    /// Appends stalled requests. A retry may queue a write again behind an edit, so both write
+    /// paths preserve any earlier wait for memory pressure until edit completion.
     pub(crate) fn append(
         &mut self,
         requests: &mut Vec<SenderWriteRequest>,
@@ -1287,6 +1307,8 @@ struct RegionWorkerLoop<S> {
     sender: Sender<WorkerRequestWithTime>,
     /// Request receiver.
     receiver: Receiver<WorkerRequestWithTime>,
+    /// Writes whose WAL append is in flight.
+    inflight_writes: InFlightWrites,
     /// WAL of the engine.
     wal: Wal<S>,
     /// Shared WAL pressure candidates, independently of memory-pressure wakeups.
@@ -1417,6 +1439,16 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             RequestBuffer::with_capacity(self.config.worker_request_batch_size);
 
         while self.running.load(Ordering::Relaxed) {
+            // The rows of an applied write moved from in flight to the memtables, so its regions
+            // may no longer need to stall. If the engine's write buffer stalls now, the stalled
+            // writes stay queued for a later retry.
+            while self.inflight_writes.take_retry_stalled() {
+                self.maybe_flush_worker();
+                if !self.write_buffer_manager.should_stall() {
+                    self.pipeline_stalled_requests().await;
+                }
+            }
+
             // Clear the buffer before handling next batch of requests.
             write_req_buffer.clear();
             ddl_req_buffer.clear();
@@ -1457,10 +1489,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         break;
                     } else {
                         self.handle_flush_notification().await;
-                        // Notifications reset the loop's sleep, so they must also check
-                        // periodic work. Otherwise a worker that keeps receiving another
-                        // worker's notifications never reaches its own auto flush.
-                        self.handle_periodical_tasks();
+                        // Notifications reset the loop's sleep, so they must also check periodic
+                        // work. Otherwise a worker that keeps receiving another worker's
+                        // notifications never reaches its own auto flush.
+                        self.handle_periodical_tasks().await;
                         continue;
                     }
                 }
@@ -1485,12 +1517,18 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     }
                     // Notifications reset the loop's sleep, so they must also
                     // check periodic work even when the candidate list is empty.
-                    self.handle_periodical_tasks();
+                    self.handle_periodical_tasks().await;
+                    continue;
+                }
+                result = self.inflight_writes.wait_front() => {
+                    self.apply_front_write(result).await;
+                    // Completions reset the loop's sleep too.
+                    self.handle_periodical_tasks().await;
                     continue;
                 }
                 _ = &mut sleep => {
                     // Timeout. Checks periodical tasks.
-                    self.handle_periodical_tasks();
+                    self.handle_periodical_tasks().await;
                     continue;
                 }
             }
@@ -1546,9 +1584,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .await;
             self.sweep_deferred_lease_work().await;
 
-            self.handle_periodical_tasks();
+            self.handle_periodical_tasks().await;
         }
 
+        self.drain_writes(DrainReason::Stop).await;
         self.clean().await;
 
         info!("Exit region worker thread {}", self.id);
@@ -1589,6 +1628,18 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         general_requests: &mut Vec<WorkerRequest>,
         bulk_requests: &mut Vec<SenderBulkRequest>,
     ) {
+        // Any request other than a write may change a region's state.
+        if !general_requests.is_empty() {
+            let reason = if general_requests
+                .iter()
+                .any(|req| matches!(req, WorkerRequest::Stop))
+            {
+                DrainReason::Stop
+            } else {
+                DrainReason::Request
+            };
+            self.drain_writes(reason).await;
+        }
         for worker_req in general_requests.drain(..) {
             match worker_req {
                 WorkerRequest::Write(_) | WorkerRequest::BatchWrite(_) | WorkerRequest::Ddl(_) => {
@@ -1687,8 +1738,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         // Handles all write requests first. So we can alter regions without
         // considering existing write requests.
-        self.handle_write_requests(write_requests, bulk_requests, StallMode::Stall)
-            .await;
+        if ddl_requests.is_empty() {
+            self.pipeline_write_requests(write_requests, bulk_requests)
+                .await;
+        } else {
+            self.submit_write_requests(write_requests, bulk_requests, StallMode::Stall)
+                .await;
+            self.drain_writes(DrainReason::Request).await;
+        }
 
         for ddl in ddl_requests.drain(..) {
             let region_id = ddl.region_id;
@@ -1786,7 +1843,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     }
 
     /// Handle periodical tasks such as region auto flush.
-    fn handle_periodical_tasks(&mut self) {
+    async fn handle_periodical_tasks(&mut self) {
         self.listener.on_periodical_tasks(self.id);
         let interval = CHECK_REGION_INTERVAL.as_millis() as i64;
         if self
@@ -1795,6 +1852,19 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             < interval
         {
             return;
+        }
+        // A reload reads the region's last entry id, which must cover every acknowledged write.
+        let (reloads, refused): (Vec<_>, Vec<_>) = self
+            .regions
+            .list_regions()
+            .into_iter()
+            .filter(|region| self.is_reload_due(region))
+            .partition(|region| region.is_follower());
+        for region in refused {
+            warn_reload_refused(&region);
+        }
+        if !reloads.is_empty() {
+            self.drain_writes(DrainReason::Periodical).await;
         }
 
         self.last_periodical_check_millis = self.time_provider.current_time_millis();
@@ -1810,15 +1880,22 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // engine here on every periodic check.
         self.maybe_flush_worker();
         // Retries the reloads that failed, and starts those no notification started.
-        for region in self.regions.list_regions() {
+        for region in reloads {
             self.maybe_reload_region(region.region_id);
         }
     }
 
-    /// Notifications coalesce: the buffer may have filled up or freed memory since the last one.
+    /// Rechecks the write buffer pressure after the group reported that it may have changed.
     async fn handle_flush_notification(&mut self) {
+        // Also flush this worker if other workers trigger flush as this worker may have a large
+        // memtable to flush. We may not have chance to flush that memtable if we never write to
+        // this worker. So only flushing other workers may not release enough memory.
         self.maybe_flush_worker();
-        self.handle_stalled_requests().await;
+        // A notification can report that the buffer filled up rather than that memory was freed.
+        // Retrying then would reject writes against a limit the flush just scheduled releases.
+        if !self.write_buffer_manager.should_stall() {
+            self.pipeline_stalled_requests().await;
+        }
     }
 
     /// Handles region background request
@@ -1994,7 +2071,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         if let Some(region) = self.regions.get_region(region_id) {
             if downgrade {
                 // Fence writes here: writes the worker handles later see
-                // Downgrading, and earlier ones have finished. This only
+                // Downgrading, and earlier ones have finished, as the worker
+                // drained its writes in flight before this request. This only
                 // changes a writable or staging leader, but always fences
                 // promotions issued before.
                 region.manifest_ctx.begin_downgrade(region_id);
@@ -2133,13 +2211,10 @@ impl<S> RegionWorkerLoop<S> {
         }
     }
 
-    /// Notifies the whole group that a flush job is finished or that memory was released, so
-    /// every worker rechecks the write buffer pressure.
-    ///
-    /// The sender rechecks as well instead of marking the notification seen: its receiver may
-    /// already hold the notification from a flush it has not handled, and consuming it here would
-    /// drop that worker's only reason to flush its own regions.
+    /// Notifies the whole group that a flush job is finished so other
+    /// workers can handle stalled requests.
     fn notify_group(&self) {
+        // Notifies all receivers.
         let _ = self.flush_sender.send(());
     }
 }
@@ -2316,14 +2391,6 @@ impl WorkerListener {
         let _ = region_id;
     }
 
-    /// Engine is stalled.
-    pub(crate) fn on_write_stall(&self) {
-        #[cfg(any(test, feature = "test"))]
-        if let Some(listener) = &self.listener {
-            listener.on_write_stall();
-        }
-    }
-
     /// The worker checked its periodical tasks.
     pub(crate) fn on_periodical_tasks(&self, worker_id: u32) {
         #[cfg(any(test, feature = "test"))]
@@ -2332,6 +2399,14 @@ impl WorkerListener {
         }
         // Avoid compiler warning.
         let _ = worker_id;
+    }
+
+    /// Engine is stalled.
+    pub(crate) fn on_write_stall(&self) {
+        #[cfg(any(test, feature = "test"))]
+        if let Some(listener) = &self.listener {
+            listener.on_write_stall();
+        }
     }
 
     /// A batch of writes is appended to the WAL.
