@@ -355,10 +355,9 @@ pub(crate) fn regional_binary_pair_on_plan(
         if let LogicalPlan::Extension(extension) = plan
             && let Some(fused) = extension.node.as_any().downcast_ref::<FusedSeries>()
             && let Some(pair) = regional_binary_pair(fused)
+            && found.replace(pair).is_some()
         {
-            if found.replace(pair).is_some() {
-                *multiple = true;
-            }
+            *multiple = true;
         }
         for input in plan.inputs() {
             walk(input, found, multiple);
@@ -575,7 +574,7 @@ fn fixes_nonempty_equality_for(filters: &[Expr], key: &str) -> bool {
     fn is_key(expr: &Expr, key: &str) -> bool {
         matches!(expr, Expr::Column(column) if column.name.as_str() == key)
     }
-    fn literal<'a>(expr: &'a Expr) -> Option<&'a str> {
+    fn literal(expr: &Expr) -> Option<&str> {
         match expr {
             Expr::Literal(datafusion::scalar::ScalarValue::Utf8(Some(value)), _) => {
                 Some(value.as_str())
