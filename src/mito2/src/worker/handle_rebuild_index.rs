@@ -56,7 +56,7 @@ pub(crate) struct IndexBuildSnapshot {
 
 /// Returns whether a background build may replace the index of `file`: a file that already has
 /// an extension index was indexed whole by its writer, and a replacement would erase those blobs.
-pub(crate) fn needs_background_indexes(file: &FileMeta) -> bool {
+pub(crate) fn needs_background_indexes(file: &FileMetaRef) -> bool {
     !ExtensionIndexKind::ALL.iter().any(|kind| {
         let index_type = IndexKind::Extension(*kind).index_type();
         file.available_indexes.contains(&index_type)
@@ -532,12 +532,14 @@ impl<S> RegionWorkerLoop<S> {
 
         let manager = region.manifest_ctx.manifest_manager.read().await;
         let manifest = manager.manifest();
-        let is_current =
-            manifest.files.get(&file_meta.file_id).map(AsRef::as_ref) == Some(&file_meta);
-        if is_current {
+        let current = manifest
+            .files
+            .get(&file_meta.file_id)
+            .filter(|meta| meta.as_ref() == &file_meta);
+        if let Some(current) = current {
             region.version_control.apply_edit(
                 Some(RegionEdit {
-                    files_to_add: vec![file_meta.clone()],
+                    files_to_add: vec![current.clone()],
                     files_to_remove: Vec::new(),
                     timestamp_ms: None,
                     flushed_sequence: None,
@@ -552,7 +554,7 @@ impl<S> RegionWorkerLoop<S> {
         }
         drop(manager);
 
-        let outcome = if is_current {
+        let outcome = if current.is_some() {
             self.listener.on_index_build_finish(region_file_id).await;
             IndexBuildOutcome::Finished
         } else {

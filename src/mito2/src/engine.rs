@@ -689,7 +689,7 @@ impl MitoEngine {
         partition_expr_version: u64,
     ) -> Result<()> {
         let edit = RegionEdit {
-            files_to_add: files,
+            files_to_add: files.into_iter().map(Into::into).collect(),
             ..Default::default()
         };
         self.ingest_edit(region_id, edit, partition_expr_version)
@@ -719,8 +719,8 @@ impl MitoEngine {
             }
         );
         let edit = RegionEdit {
-            files_to_add: vec![samples],
-            series_indexes_to_add: vec![series_index],
+            files_to_add: vec![samples.into()],
+            series_indexes_to_add: vec![series_index.into()],
             ..Default::default()
         };
         self.ingest_edit(region_id, edit, partition_expr_version)
@@ -2425,7 +2425,7 @@ mod tests {
     fn test_is_valid_region_edit() {
         for edit in [
             RegionEdit {
-                series_indexes_to_add: vec![FileMeta::default()],
+                series_indexes_to_add: vec![FileMeta::default().into()],
                 ..Default::default()
             },
             RegionEdit {
@@ -2441,7 +2441,7 @@ mod tests {
         }
         // Valid: has only "files_to_add"
         let edit = RegionEdit {
-            files_to_add: vec![FileMeta::default()],
+            files_to_add: vec![FileMeta::default().into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: None,
@@ -2480,7 +2480,7 @@ mod tests {
 
         // Valid: both "files_to_add" and "files_to_remove" are not empty
         let edit = RegionEdit {
-            files_to_add: vec![FileMeta::default()],
+            files_to_add: vec![FileMeta::default().into()],
             files_to_remove: vec![FileMeta::default()],
             timestamp_ms: None,
             compaction_time_window: None,
@@ -2493,7 +2493,7 @@ mod tests {
 
         // Invalid: other fields are not all "None"s
         let edit = RegionEdit {
-            files_to_add: vec![FileMeta::default()],
+            files_to_add: vec![FileMeta::default().into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: Some(Duration::from_secs(1)),
@@ -2504,7 +2504,7 @@ mod tests {
         };
         assert!(!is_valid_region_edit(&edit));
         let edit = RegionEdit {
-            files_to_add: vec![FileMeta::default()],
+            files_to_add: vec![FileMeta::default().into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: None,
@@ -2515,7 +2515,7 @@ mod tests {
         };
         assert!(!is_valid_region_edit(&edit));
         let edit = RegionEdit {
-            files_to_add: vec![FileMeta::default()],
+            files_to_add: vec![FileMeta::default().into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: None,
@@ -2526,7 +2526,7 @@ mod tests {
         };
         assert!(!is_valid_region_edit(&edit));
         let edit = RegionEdit {
-            files_to_add: vec![FileMeta::default()],
+            files_to_add: vec![FileMeta::default().into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: None,

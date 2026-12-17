@@ -258,12 +258,12 @@ impl<S> RegionWorkerLoop<S> {
             }
             if narthex_format {
                 let (copied, objects) = prepare_narthex_copy(region, file_meta)?;
-                new_file_metas.push(copied);
+                new_file_metas.push(copied.into());
                 file_descriptors.extend(objects);
             } else {
                 let copied = remap_copied_file_meta(file_meta, target_region_id);
                 file_descriptors.extend(file_descriptors_for_meta(&copied));
-                new_file_metas.push(copied);
+                new_file_metas.push(copied.into());
             }
         }
         let mut copied_indexes = Vec::new();
@@ -282,7 +282,7 @@ impl<S> RegionWorkerLoop<S> {
                     continue;
                 }
                 let (copied, objects) = prepare_narthex_copy(region, index)?;
-                copied_indexes.push(copied);
+                copied_indexes.push(copied.into());
                 file_descriptors.extend(objects);
             }
         }
@@ -302,7 +302,7 @@ impl<S> RegionWorkerLoop<S> {
                 parallelism,
             )
             .await?;
-        let edit = RegionEdit {
+        let mut edit = RegionEdit {
             files_to_add: new_file_metas,
             series_indexes_to_add: copied_indexes,
             files_to_remove: vec![],
@@ -317,6 +317,7 @@ impl<S> RegionWorkerLoop<S> {
             "Applying {:?} to region {target_region_id}, reason: CopyRegionFrom",
             edit
         );
+        region.manifest_ctx.intern_edit_expressions(&mut edit);
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         let version = region
             .manifest_ctx

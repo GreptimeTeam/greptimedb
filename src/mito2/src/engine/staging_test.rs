@@ -860,6 +860,7 @@ async fn test_staging_exit_success_with_manifests_with_format(flat_format: bool)
         let mut overridden = original.as_ref().clone();
         overridden.file_size = u64::MAX - 1;
         for metadata in [overridden.into(), original.clone()] {
+            let file_size = metadata.file_size;
             region
                 .manifest_ctx
                 .manifest_manager
@@ -867,7 +868,7 @@ async fn test_staging_exit_success_with_manifests_with_format(flat_format: bool)
                 .await
                 .update(
                     RegionMetaActionList::new(vec![RegionMetaAction::Edit(RegionEdit {
-                        files_to_add: vec![metadata.as_ref().clone()],
+                        files_to_add: vec![metadata],
                         files_to_remove: vec![],
                         timestamp_ms: None,
                         compaction_time_window: None,
@@ -887,7 +888,7 @@ async fn test_staging_exit_success_with_manifests_with_format(flat_format: bool)
                 .filter(|entry| entry.file_id == original.file_id.to_string())
                 .collect::<Vec<_>>();
             assert_eq!(matches.len(), 1);
-            assert_eq!(matches[0].file_size, metadata.file_size);
+            assert_eq!(matches[0].file_size, file_size);
             assert!(matches[0].visible);
 
             let schema = store_api::sst_entry::ManifestSstEntry::schema();
@@ -901,7 +902,7 @@ async fn test_staging_exit_success_with_manifests_with_format(flat_format: bool)
                 })
                 .to_vec();
             let mut stream = engine.scan_ssts_from_manifest_projected(
-                &[datafusion_expr::col("file_size").eq(datafusion_expr::lit(metadata.file_size))],
+                &[datafusion_expr::col("file_size").eq(datafusion_expr::lit(file_size))],
                 1,
                 Some(&projection),
             );
@@ -914,7 +915,7 @@ async fn test_staging_exit_success_with_manifests_with_format(flat_format: bool)
                     .iter()
                     .any(|entry| entry.file_id == original.file_id.to_string())
             );
-            if metadata.file_size == u64::MAX - 1 {
+            if file_size == u64::MAX - 1 {
                 assert_eq!(filtered.len(), 1);
             }
         }
@@ -1623,7 +1624,7 @@ pub(crate) async fn first_file(region: &MitoRegionRef) -> FileMeta {
 
 fn edit_adding(file: FileMeta) -> RegionEdit {
     RegionEdit {
-        files_to_add: vec![file],
+        files_to_add: vec![file.into()],
         files_to_remove: vec![],
         timestamp_ms: None,
         compaction_time_window: None,

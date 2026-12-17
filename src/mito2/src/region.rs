@@ -74,6 +74,7 @@ use crate::metrics::manifest_size::RegionManifestSizeMetric;
 use crate::region::version::{VersionControlRef, VersionRef};
 use crate::request::{OnFailure, OptionOutputTx};
 use crate::sst::file::{FileHandle, FileMeta, FileTimeRange, RegionFileId, overlaps};
+use crate::sst::file_metadata::FileMetadataInternerRef;
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::location::index_file_path;
 use crate::sst::version::{SstStatistics, SstVersion};
@@ -542,7 +543,7 @@ impl MitoRegion {
         let ssts = self.version().ssts.clone();
         // A slot is keyed by bare `FileId`, but a handle names one physical object, so a
         // different creator under the same `FileId` is not a newer view of the current handle.
-        let disagrees_with_visible = |file: &FileMeta| {
+        let disagrees_with_visible = |file: &crate::sst::file::FileMetaRef| {
             ssts.levels()
                 .iter()
                 .filter_map(|level| level.files.get(&file.file_id))
@@ -574,18 +575,13 @@ impl MitoRegion {
                 if current.level != file.level {
                     return false;
                 }
-                *file = current.as_ref().clone();
+                *file = current.clone();
                 true
             });
             // A delayed notification must not reinstall an index already retired
             // by a newer manifest edit.
-            edit.series_indexes_to_add.retain(|index| {
-                manifest
-                    .series_indexes
-                    .get(&index.file_id)
-                    .map(AsRef::as_ref)
-                    == Some(index)
-            });
+            edit.series_indexes_to_add
+                .retain(|index| manifest.series_indexes.get(&index.file_id) == Some(index));
             edit.series_indexes_to_remove
                 .retain(|id| !manifest.series_indexes.contains_key(&id.file_id()));
         }
@@ -1859,6 +1855,7 @@ pub(crate) struct ManifestContext {
     /// commits through [`commit_staged_locked`](Self::commit_staged_locked)) so they produce a
     /// [`PendingManifestHook`].
     pub(crate) manifest_manager: tokio::sync::RwLock<RegionManifestManager>,
+    file_metadata_interner: FileMetadataInternerRef,
     /// Whether [`Self::manifest_manager`] publishes the manifest by conditional create, which is
     /// fixed when the manager is opened.
     conditional_publication: bool,
@@ -1908,6 +1905,7 @@ impl ManifestContext {
     ) -> Self {
         ManifestContext {
             conditional_publication: manager.is_conditional_publication(),
+            file_metadata_interner: manager.file_metadata_interner().clone(),
             manifest_manager: tokio::sync::RwLock::new(manager),
             state: AtomicCell::new(state),
             promotion_fence: Mutex::new(PromotionFence {
@@ -1927,6 +1925,18 @@ impl ManifestContext {
             stopped: CancellationToken::new(),
             #[cfg(test)]
             writable_notifications: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// The worker retains the original edit for version control. Share partition expressions
+    /// before cloning, while freshly written or decoded files can still be normalized in place.
+    pub(crate) fn intern_edit_expressions(&self, edit: &mut RegionEdit) {
+        for file in edit
+            .files_to_add
+            .iter_mut()
+            .chain(&mut edit.series_indexes_to_add)
+        {
+            self.file_metadata_interner.intern_partition_expr(file);
         }
     }
 
@@ -2270,6 +2280,7 @@ impl ManifestContext {
         let mut manager = self.manifest_manager.write().await;
         let manifest = self.remote_compaction_manifest(&manager)?;
         check(&manifest, &mut edit)?;
+        self.intern_edit_expressions(&mut edit);
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         Self::validate_edit_actions(&manifest, &action_list)?;
         let pending = match self.update_locked(&mut manager, action_list, false).await {
@@ -2413,7 +2424,7 @@ impl ManifestContext {
         committed.index_version = updated.index_version;
 
         let edit = crate::manifest::action::RegionEdit {
-            files_to_add: vec![committed.clone()],
+            files_to_add: vec![committed.clone().into()],
             files_to_remove: Vec::new(),
             timestamp_ms: Some(chrono::Utc::now().timestamp_millis()),
             flushed_sequence: None,
@@ -3851,7 +3862,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             let mut edit = empty_edit();
-            edit.files_to_add = files.clone();
+            edit.files_to_add = files.iter().cloned().map(Into::into).collect();
             region
                 .manifest_ctx
                 .manifest_manager
@@ -3934,18 +3945,21 @@ mod tests {
         );
         let path = crate::sst::location::narthex_part_path(&dir, 0, "samples");
         let mut edit = empty_edit();
-        edit.files_to_add.push(FileMeta {
-            file_id: id,
-            region_id: region.region_id,
-            file_size: 2,
-            format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
-                parts: smallvec::smallvec![NarthexSamplePartMeta {
-                    file_size: 2,
-                    tail_size: 1
-                }],
-            })),
-            ..Default::default()
-        });
+        edit.files_to_add.push(
+            FileMeta {
+                file_id: id,
+                region_id: region.region_id,
+                file_size: 2,
+                format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+                    parts: smallvec::smallvec![NarthexSamplePartMeta {
+                        file_size: 2,
+                        tail_size: 1
+                    }],
+                })),
+                ..Default::default()
+            }
+            .into(),
+        );
         region
             .manifest_ctx
             .manifest_manager
@@ -4248,12 +4262,15 @@ mod tests {
 
         let file_id = FileId::random();
         let edit = RegionEdit {
-            files_to_add: vec![crate::sst::file::FileMeta {
-                region_id: region.region_id,
-                file_id,
-                level: 1,
-                ..Default::default()
-            }],
+            files_to_add: vec![
+                crate::sst::file::FileMeta {
+                    region_id: region.region_id,
+                    file_id,
+                    level: 1,
+                    ..Default::default()
+                }
+                .into(),
+            ],
             files_to_remove: Vec::new(),
             timestamp_ms: None,
             compaction_time_window: None,
@@ -4302,7 +4319,7 @@ mod tests {
             .update_manifest(
                 RegionLeaderState::Writable,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
-                    files_to_add: vec![source.clone()],
+                    files_to_add: vec![source.clone().into()],
                     ..empty_edit()
                 })),
                 false,
@@ -4360,7 +4377,7 @@ mod tests {
             .update_manifest(
                 RegionLeaderState::Writable,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
-                    files_to_add: vec![source.clone()],
+                    files_to_add: vec![source.clone().into()],
                     ..empty_edit()
                 })),
                 false,
@@ -4446,7 +4463,7 @@ mod tests {
             .update_manifest(
                 RegionLeaderState::Writable,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
-                    files_to_add: vec![source_meta.clone()],
+                    files_to_add: vec![source_meta.clone().into()],
                     ..empty_edit()
                 })),
                 false,
@@ -4645,7 +4662,7 @@ mod tests {
             ..Default::default()
         };
         let late_edit = RegionEdit {
-            files_to_add: vec![late_file.clone()],
+            files_to_add: vec![late_file.clone().into()],
             ..Default::default()
         };
         region

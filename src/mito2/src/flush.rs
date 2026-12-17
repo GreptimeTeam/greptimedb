@@ -67,7 +67,7 @@ use crate::request::{
 };
 use crate::schedule::CancellableTaskState;
 use crate::schedule::scheduler::{Job, SchedulerRef};
-use crate::sst::file::{FileMeta, RowSequenceProvenance, UncommittedSsts};
+use crate::sst::file::{FileMeta, FileMetaRef, RowSequenceProvenance, UncommittedSsts};
 use crate::sst::index::build::IndexBuildInputs;
 use crate::sst::index::handler::IndexKindProviderRef;
 use crate::sst::index::registry::IndexRegistry;
@@ -519,7 +519,7 @@ impl RegionFlushTask {
             result = self.durability_barrier.wait(version_data.last_entry_id) => result?,
         }
 
-        let edit = RegionEdit {
+        let mut edit = RegionEdit {
             files_to_add: output.samples,
             series_indexes_to_add: output.series_indexes,
             files_to_remove: Vec::new(),
@@ -533,6 +533,7 @@ impl RegionFlushTask {
         };
         info!("Applying {edit:?} to region {}", self.region_id);
 
+        self.manifest_ctx.intern_edit_expressions(&mut edit);
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
 
         // Stop accepting cancellation once the flush is about to publish its manifest edit.
@@ -887,7 +888,7 @@ impl MemtableSstWriter {
                 } = result?;
                 if let Some(mut index) = index {
                     index.partition_expr = partition_expr.clone().map(Into::into);
-                    series_indexes.push(index);
+                    series_indexes.push(index.into());
                 }
                 if ssts_written.is_empty() {
                     // No data written.
@@ -916,16 +917,19 @@ impl MemtableSstWriter {
                             .file_metadata
                             .as_deref()
                             .is_some_and(has_deduped_sst_marker);
-                    file_metas.push(Self::new_file_meta(
-                        self.region_id,
-                        max_sequence,
-                        sst_info,
-                        partition_expr.clone(),
-                        pk_range,
-                        version.options.preserve_row_sequence,
-                        dedup_marker_trusted,
-                        original_row_sequences.then_some(RowSequenceProvenance::Original),
-                    )?);
+                    file_metas.push(
+                        Self::new_file_meta(
+                            self.region_id,
+                            max_sequence,
+                            sst_info,
+                            partition_expr.clone(),
+                            pk_range,
+                            version.options.preserve_row_sequence,
+                            dedup_marker_trusted,
+                            original_row_sequences.then_some(RowSequenceProvenance::Original),
+                        )?
+                        .into(),
+                    );
                 }
                 if self.hook.is_some() {
                     all_sst_infos.extend(ssts_written);
@@ -1300,8 +1304,8 @@ impl MemtableSstWriter {
 /// Sample SSTs and series indexes that must be published together.
 #[derive(Debug, Default)]
 pub(crate) struct FlushedSsts {
-    pub(crate) samples: Vec<FileMeta>,
-    pub(crate) series_indexes: Vec<FileMeta>,
+    pub(crate) samples: Vec<FileMetaRef>,
+    pub(crate) series_indexes: Vec<FileMetaRef>,
 }
 
 impl FlushedSsts {
@@ -1326,8 +1330,8 @@ struct FlushedSource {
 }
 
 struct DoFlushMemtablesResult {
-    file_metas: Vec<FileMeta>,
-    series_indexes: Vec<FileMeta>,
+    file_metas: Vec<FileMetaRef>,
+    series_indexes: Vec<FileMetaRef>,
     flushed_bytes: u64,
     series_count: usize,
     encoded_part_count: usize,

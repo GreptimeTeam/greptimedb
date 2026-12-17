@@ -45,7 +45,7 @@ use crate::region::version::{VersionBuilder, VersionControl, VersionControlRef};
 use crate::region::{MitoRegion, MitoRegionRef, TailPublication, TailsEditor};
 use crate::request::{BackgroundNotify, WorkerRequest, WorkerRequestWithTime};
 use crate::schedule::CancellableTaskState;
-use crate::sst::file::{FileMeta, UncommittedSsts};
+use crate::sst::file::{FileMetaRef, UncommittedSsts};
 use crate::wal::{EntryId, Wal, WalEntryStream};
 use crate::worker::WorkerListener;
 
@@ -470,10 +470,11 @@ impl<S: LogStore> TailReplayTask<S> {
     async fn publish(
         &self,
         tails: &[PendingTail],
-        edit: RegionEdit,
+        mut edit: RegionEdit,
         uncommitted: &UncommittedSsts,
     ) -> Result<bool> {
         let region_id = self.region.region_id;
+        self.region.manifest_ctx.intern_edit_expressions(&mut edit);
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         let mut backoff = MIN_BACKOFF;
         // Whether an attempt may have persisted the edit, which only the same content confirms.
@@ -580,7 +581,7 @@ pub(crate) struct ReplayedSource {
 }
 
 /// Returns the largest sequence of `files`, which replayed rows take.
-pub(crate) fn max_sequence(files: &[FileMeta]) -> Option<u64> {
+pub(crate) fn max_sequence(files: &[FileMetaRef]) -> Option<u64> {
     files
         .iter()
         .filter_map(|file| file.sequence)
