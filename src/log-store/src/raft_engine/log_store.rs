@@ -828,6 +828,32 @@ mod tests {
         res
     }
 
+    /// The raft engine reads several regions as [LogStore] does by default.
+    #[tokio::test]
+    async fn test_read_regions_one_after_another() {
+        let dir = create_temp_dir("raft-engine-read-regions-test");
+        let logstore = new_test_log_store(&dir).await;
+        let regions = [1, 2, 3].map(|number| RegionId::new(1, number));
+        let mut starts = Vec::new();
+        for region_id in regions {
+            let provider = Provider::raft_engine_provider(region_id.as_u64());
+            for entry_id in 1..=3 {
+                let entry = EntryImpl::create(entry_id, region_id.as_u64(), vec![1]).into();
+                logstore.append(entry).await.unwrap();
+            }
+            starts.push((region_id, provider, 2));
+        }
+        starts[1].1 = Provider::kafka_provider("topic".to_string());
+        let stream = logstore.read_regions(starts).await.unwrap();
+        let ids = |entries: Vec<Entry>| entries.iter().map(Entry::entry_id).collect::<Vec<_>>();
+        let read = stream.map(|(region_id, entries)| (region_id, entries.ok().map(ids)));
+        let expected = [Some(vec![2, 3]), None, Some(vec![2, 3])];
+        assert_eq!(
+            regions.into_iter().zip(expected).collect::<Vec<_>>(),
+            read.collect::<Vec<_>>().await
+        );
+    }
+
     #[tokio::test]
     async fn test_close_with_retained_read_stream() {
         let dir = create_temp_dir("raft-engine-logstore-retained-reader-test");
