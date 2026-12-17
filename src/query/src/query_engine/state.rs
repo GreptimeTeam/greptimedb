@@ -80,7 +80,7 @@ use crate::optimizer::merge_scan_projection::MergeScanProjection;
 use crate::optimizer::parallelize_scan::ParallelizeScan;
 use crate::optimizer::promql_tsid_narrow_join::PromqlTsidNarrowJoin;
 use crate::optimizer::remove_duplicate::RemoveDuplicate;
-use crate::optimizer::scan_hint::{ScanHintRule, approve_prometheus_metadata_distinct_plan};
+use crate::optimizer::scan_hint::ScanHintRule;
 use crate::optimizer::series_frame_output::SeriesFrameOutput;
 use crate::optimizer::slice_agg_cache::SliceAggCache;
 use crate::optimizer::sst_manifest_aggregate::{
@@ -735,9 +735,8 @@ impl QueryPlanner for DfQueryPlanner {
         logical_plan: &DfLogicalPlan,
         session: &dyn Session,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        let approved = approve_prometheus_metadata_distinct_plan(logical_plan);
         self.physical_planner
-            .create_physical_plan(approved.as_ref().unwrap_or(logical_plan), session)
+            .create_physical_plan(logical_plan, session)
             .await
     }
 }

@@ -37,6 +37,7 @@ use store_api::storage::consts::{ReservedColumnId, SEQUENCE_COLUMN_NAME};
 use store_api::storage::{ColumnId, TableId};
 
 use crate::error::{ComputeArrowSnafu, DecodeSnafu, NewRecordBatchSnafu, RecordBatchSnafu, Result};
+use crate::read::range::RowGroupIndex;
 use crate::read::scan_region::StreamContext;
 use crate::read::series_scan::prepared::{PreparedSamplesSource, SeriesDiscovery, invalid};
 use crate::series_index::ROW_COUNT_COLUMN;
@@ -158,20 +159,23 @@ pub(crate) fn file_indices(
     Ok(files)
 }
 
-/// Reads a metadata-only tag projection from the live Narthex series indexes assigned
-/// to `ranges`, without opening sample readers.
+/// Reads a metadata-only tag projection from the live Narthex series indexes and
+/// selected memtable key metadata assigned to `ranges`, without opening sample
+/// readers or reading memtable sample rows.
 ///
-/// Returns `None` when the indexes cannot answer the scan completely and exactly:
-/// missing or unreadable coverage, selected memtable ranges, partial file assignments,
-/// unmodeled predicates, or requested tags outside the indexed primary-key strings.
-/// Time-only conjuncts are accepted only when the scan's proven `input.time_range`
-/// implies them; intersecting index windows then act as the Prometheus-compatible
-/// approximate superset. Accepted tag and `__table_id` predicates are evaluated exactly
-/// by the index reader. Every returned batch contains the actual `__table_id` followed
-/// by `tag_ids` in request order; an empty batch list is a proven empty result. A caller that
-/// replays residual predicates itself must keep `__table_id` and request the predicate's
-/// tag columns in `tag_ids`. Accepting the index-window superset for time-only conjuncts
-/// requires the caller's trusted opt-in; ordinary SQL and PromQL must not call this path.
+/// Returns `None` when the sources cannot answer the scan completely and exactly:
+/// missing or unreadable coverage, partial file assignments, unsupported memtable
+/// key metadata, unmodeled predicates, or requested tags outside the primary-key
+/// strings. Time-only conjuncts are accepted only when the scan's proven
+/// `input.time_range` implies them; intersecting index windows and memtable
+/// key metadata then act as the Prometheus-compatible approximate superset.
+/// Accepted tag and `__table_id` predicates are evaluated exactly by the index
+/// reader and decoded memtable keys. Every returned batch contains the actual
+/// `__table_id` followed by `tag_ids` in request order; an empty batch list is a
+/// proven empty result. A caller that replays residual predicates itself must keep
+/// `__table_id` and request the predicate's tag columns in `tag_ids`. Accepting the
+/// index-window superset for time-only conjuncts requires the caller's trusted
+/// opt-in; ordinary SQL and PromQL must not call this path.
 pub(crate) async fn read_live_series_tags(
     context: &StreamContext,
     ranges: &[PartitionRange],
@@ -183,8 +187,7 @@ pub(crate) async fn read_live_series_tags(
     if !input.narthex_format || input.compaction {
         return Ok(None);
     }
-    if !input.memtables.is_empty()
-        || input.snapshot_sequence.is_some()
+    if input.snapshot_sequence.is_some()
         || input.sequence_range.is_some()
         || input.has_extension_ranges()
         || !input.filter_deleted
@@ -226,6 +229,7 @@ pub(crate) async fn read_live_series_tags(
     projection.extend(names);
 
     let mut indices = BTreeSet::new();
+    let mut mem_indices = BTreeSet::new();
     for range in ranges {
         let range = context
             .ranges
@@ -233,7 +237,8 @@ pub(crate) async fn read_live_series_tags(
             .ok_or_else(|| invalid("invalid narthex metadata scan range"))?;
         for index in &range.row_group_indices {
             if context.is_mem_range_index(*index) {
-                return Ok(None);
+                mem_indices.insert(index.index);
+                continue;
             }
             if !context.is_file_range_index(*index) {
                 return Err(invalid(
@@ -247,13 +252,12 @@ pub(crate) async fn read_live_series_tags(
         }
     }
     let reservation = LiveSeriesTagReservation::new(memory_pool, max_bytes);
-    if indices.is_empty() {
+    if indices.is_empty() && mem_indices.is_empty() {
         return Ok(Some(LiveSeriesTagBatches {
             batches: Vec::new(),
             reservation,
         }));
     }
-
     // Prepared scans assume live series files contain all live sample keys and read the
     // union of series files whose time bounds overlap the assigned sample SSTs. Open every
     // live index overlapping a selected SST, then require each selected SST to be covered
@@ -300,9 +304,59 @@ pub(crate) async fn read_live_series_tags(
         }
     }
 
+    let metadata_tags = metadata
+        .primary_key_columns()
+        .filter(|column| {
+            ![ReservedColumnId::table_id(), ReservedColumnId::tsid()].contains(&column.column_id)
+        })
+        .map(|column| (column.column_id, column.column_schema.name.clone()))
+        .collect::<Vec<_>>();
+    let mut meta_fields = vec![
+        Field::new(TABLE_ID_COLUMN, DataType::UInt32, false),
+        Field::new(TSID_COLUMN, DataType::UInt64, false),
+        Field::new(ROW_COUNT_COLUMN, DataType::UInt64, false),
+    ];
+    meta_fields.extend(
+        metadata_tags.iter().map(|(id, name)| {
+            crate::sst::with_field_id(Field::new(name, DataType::Utf8, true), *id)
+        }),
+    );
+    let meta_schema = Arc::new(Schema::new(meta_fields));
     let conjuncts = super::predicate_conjuncts(input.predicate_group().predicate());
     let time_index_name = metadata.time_index_column().column_schema.name.clone();
+    let (mut request, accepted) = super::series_read_request(&meta_schema, &conjuncts);
+    let mut time_only = Vec::new();
+    for (expr, accepted) in conjuncts.iter().zip(&accepted) {
+        if *accepted {
+            continue;
+        }
+        let columns = expr.column_refs();
+        if columns.is_empty() || !columns.iter().all(|column| column.name == time_index_name) {
+            return Ok(None);
+        }
+        time_only.push(*expr);
+    }
+    if !time_only.is_empty() && !super::scan_range_implies_time_conjuncts(context, &time_only) {
+        return Ok(None);
+    }
+    request.projection = projection.clone();
     let mut batches = Vec::new();
+    let mem_ranges = mem_indices
+        .into_iter()
+        .flat_map(|index| {
+            input.build_mem_ranges(RowGroupIndex {
+                index,
+                row_group_index: -1,
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut mem_keys = Vec::with_capacity(mem_ranges.len());
+    for range in &mem_ranges {
+        let Some(keys) = range.primary_keys() else {
+            return Ok(None);
+        };
+        mem_keys.push(keys);
+    }
     for (_, reader) in &readers {
         let reader_schema = reader.schema();
         let mut projection_indices = Vec::with_capacity(projection.len());
@@ -318,23 +372,7 @@ pub(crate) async fn read_live_series_tags(
         if &projected != expected_schema.as_ref() {
             return Ok(None);
         }
-        let (mut request, accepted) = super::series_read_request(&reader_schema, &conjuncts);
-        let mut time_only = Vec::new();
-        for (expr, accepted) in conjuncts.iter().zip(&accepted) {
-            if *accepted {
-                continue;
-            }
-            let columns = expr.column_refs();
-            if columns.is_empty() || !columns.iter().all(|column| column.name == time_index_name) {
-                return Ok(None);
-            }
-            time_only.push(*expr);
-        }
-        if !time_only.is_empty() && !super::scan_range_implies_time_conjuncts(context, &time_only) {
-            return Ok(None);
-        }
-        request.projection = projection.clone();
-        let mut stream = reader.read(request)?;
+        let mut stream = reader.read(request.clone())?;
         while let Some(batch) = stream.try_next().await? {
             let charged_bytes = batch.get_array_memory_size();
             if !reservation.try_charge(charged_bytes) {
@@ -344,6 +382,48 @@ pub(crate) async fn read_live_series_tags(
                 batch,
                 charged_bytes,
             });
+        }
+    }
+    for keys_iter in mem_keys {
+        let mut offsets = mito_codec::row_converter::SparseOffsetsCache::new();
+        let mut keys = Vec::with_capacity(1024);
+        for bytes in keys_iter {
+            let key = ExactSeriesKey::from_sparse_key(&bytes, &mut offsets)?;
+            if request
+                .table_id
+                .is_some_and(|table_id| key.id().table_id != table_id)
+            {
+                continue;
+            }
+            keys.push(key);
+            if keys.len() == 1024 {
+                let batch = series_batch(&meta_schema, &metadata_tags, &keys, &request)?;
+                keys.clear();
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                let charged_bytes = batch.get_array_memory_size();
+                if !reservation.try_charge(charged_bytes) {
+                    return Ok(None);
+                }
+                batches.push(LiveSeriesTagBatch {
+                    batch,
+                    charged_bytes,
+                });
+            }
+        }
+        if !keys.is_empty() {
+            let batch = series_batch(&meta_schema, &metadata_tags, &keys, &request)?;
+            if batch.num_rows() > 0 {
+                let charged_bytes = batch.get_array_memory_size();
+                if !reservation.try_charge(charged_bytes) {
+                    return Ok(None);
+                }
+                batches.push(LiveSeriesTagBatch {
+                    batch,
+                    charged_bytes,
+                });
+            }
         }
     }
     Ok(Some(LiveSeriesTagBatches {
@@ -1460,6 +1540,402 @@ mod tests {
         SamplesReader::open(store, files[0].clone(), &region_dir)
             .await
             .expect("the flushed sample artifact is readable once the guard is lifted");
+        engine.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn metadata_only_tags_read_selected_memtable_keys_without_samples() {
+        use datafusion_common::ScalarValue;
+        use datafusion_expr::{Operator, binary_expr, col, lit};
+        use datatypes::arrow::array::{Array, StringArray, UInt32Array};
+        use store_api::region_engine::RegionScanner;
+        use store_api::storage::ScanRequest;
+
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let deny_samples = Arc::new(AtomicBool::new(false));
+        let observed = reads.clone();
+        let deny = deny_samples.clone();
+        let layer = MockLayerBuilder::default()
+            .reader_factory(Arc::new(move |path, _, inner| {
+                observed.lock().unwrap().push(path.to_owned());
+                if deny.load(Ordering::SeqCst) && path.ends_with(".samples") {
+                    Box::new(DeniedRead)
+                } else {
+                    inner
+                }
+            }))
+            .build()
+            .unwrap();
+        let mut env = TestEnv::new().await.with_mock_layer(layer);
+        let engine = env
+            .create_engine(MitoConfig {
+                experimental_series_index_maintenance_interval: std::time::Duration::from_secs(
+                    3600,
+                ),
+                min_compaction_interval: std::time::Duration::from_secs(3600),
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(10837, 0);
+        let mut create = sparse_metric_create_request("narthex");
+        create
+            .options
+            .insert("memtable.bulk.encode_row_threshold".into(), "1000".into());
+        create.options.insert(
+            "memtable.bulk.encode_bytes_threshold".into(),
+            "1000000".into(),
+        );
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+        let metadata = region.version().metadata.clone();
+        let write = |table: u32, tsid: u64, tags: &[&str], ts: i64| {
+            let key = new_sparse_primary_key(tags, &metadata, table, tsid);
+            let RegionRequest::Put(put) = sparse_metric_put(key, ts, Some(1.0)) else {
+                unreachable!();
+            };
+            put
+        };
+        for (table, tsid, tags, ts) in [
+            (10u32, 1u64, &["a"][..], 1000i64),
+            (11, 2, &["a"][..], 1000),
+        ] {
+            let put = write(table, tsid, tags, ts);
+            engine
+                .handle_request(region_id, RegionRequest::Put(put))
+                .await
+                .unwrap();
+        }
+        flush_region(&engine, region_id, None).await;
+        deny_samples.store(true, Ordering::SeqCst);
+        reads.lock().unwrap().clear();
+        for (table, tsid, tags, ts) in [
+            (10u32, 3u64, &["c"][..], 2000i64),
+            (10, 4, &[] as &[&str], 2000),
+            (11, 5, &["c"][..], 2000),
+        ] {
+            let put = write(table, tsid, tags, ts);
+            engine
+                .handle_request(region_id, RegionRequest::Put(put))
+                .await
+                .unwrap();
+        }
+        let tag_id: ColumnId = metadata.column_by_name("tag_0").unwrap().column_id;
+        let time_name = metadata.time_index_column().column_schema.name.clone();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let max_bytes = 1024 * 1024;
+        let tag_rows = |batches: &[LiveSeriesTagBatch]| {
+            let mut rows = Vec::new();
+            for materialized in batches {
+                let batch = &materialized.batch;
+                let tables = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<UInt32Array>()
+                    .unwrap();
+                let tags = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                for row in 0..batch.num_rows() {
+                    rows.push((
+                        tables.value(row),
+                        (!tags.is_null(row)).then(|| tags.value(row).to_string()),
+                    ));
+                }
+            }
+            rows
+        };
+
+        let mut scanner = engine
+            .handle_query(
+                region_id,
+                ScanRequest {
+                    filters: vec![col(TABLE_ID_COLUMN).eq(lit(10u32))],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        scanner.set_logical_region(true);
+        let materialized = scanner
+            .read_live_series_tags(&[tag_id], 10, &pool, max_bytes)
+            .await
+            .unwrap()
+            .expect("flushed indexes and unflushed memtable keys answer the metadata scan");
+        let LiveSeriesTagBatches {
+            batches,
+            reservation,
+        } = materialized;
+        assert_eq!(pool.reserved(), reservation.size());
+        let mut rows = tag_rows(&batches);
+        rows.sort();
+        assert_eq!(
+            vec![
+                (10u32, None),
+                (10, Some("a".to_string())),
+                (10, Some("c".to_string()))
+            ],
+            rows,
+            "unflushed keys and the flushed index answer together; the other table is not selected"
+        );
+        drop(batches);
+        drop(reservation);
+        assert_eq!(0, pool.reserved());
+
+        let mut scanner = engine
+            .handle_query(
+                region_id,
+                ScanRequest {
+                    filters: vec![
+                        col(TABLE_ID_COLUMN).eq(lit(10u32)),
+                        col("tag_0").is_null().or(col("tag_0").not_eq(lit("a"))),
+                    ],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        scanner.set_logical_region(true);
+        let materialized = scanner
+            .read_live_series_tags(&[tag_id], 10, &pool, max_bytes)
+            .await
+            .unwrap()
+            .expect("the matcher accepts the missing tag");
+        let LiveSeriesTagBatches {
+            batches,
+            reservation,
+        } = materialized;
+        assert_eq!(pool.reserved(), reservation.size());
+        let mut rows = tag_rows(&batches);
+        rows.sort();
+        assert_eq!(vec![(10u32, None), (10, Some("c".to_string()))], rows);
+        drop(batches);
+        drop(reservation);
+        assert_eq!(0, pool.reserved());
+
+        let mut scanner = engine
+            .handle_query(
+                region_id,
+                ScanRequest {
+                    filters: vec![
+                        col(TABLE_ID_COLUMN).eq(lit(10u32)),
+                        col("tag_0").not_eq(lit("a")),
+                    ],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        scanner.set_logical_region(true);
+        let materialized = scanner
+            .read_live_series_tags(&[tag_id], 10, &pool, max_bytes)
+            .await
+            .unwrap()
+            .expect("a bare inequality keeps SQL null semantics for the missing tag");
+        let LiveSeriesTagBatches {
+            batches,
+            reservation,
+        } = materialized;
+        let rows = tag_rows(&batches);
+        assert_eq!(vec![(10u32, Some("c".to_string()))], rows);
+        drop(batches);
+        drop(reservation);
+        assert_eq!(0, pool.reserved());
+
+        let mut scanner = engine
+            .handle_query(
+                region_id,
+                ScanRequest {
+                    filters: vec![
+                        col(TABLE_ID_COLUMN).eq(lit(10u32)),
+                        binary_expr(col("tag_0"), Operator::RegexMatch, lit("^(a|c)$")),
+                    ],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        scanner.set_logical_region(true);
+        let materialized = scanner
+            .read_live_series_tags(&[tag_id], 10, &pool, max_bytes)
+            .await
+            .unwrap()
+            .expect("the regex matcher evaluates the decoded memtable tags");
+        let LiveSeriesTagBatches {
+            batches,
+            reservation,
+        } = materialized;
+        let mut rows = tag_rows(&batches);
+        rows.sort();
+        assert_eq!(
+            vec![(10u32, Some("a".to_string())), (10, Some("c".to_string()))],
+            rows
+        );
+        drop(batches);
+        drop(reservation);
+        assert_eq!(0, pool.reserved());
+
+        let mut scanner = engine
+            .handle_query(
+                region_id,
+                ScanRequest {
+                    filters: vec![col(TABLE_ID_COLUMN).eq(lit(10u32))],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        scanner.set_logical_region(true);
+        let materialized = scanner
+            .read_live_series_tags(&[], 10, &pool, max_bytes)
+            .await
+            .unwrap()
+            .expect("zero tags project the table id from both sources");
+        let LiveSeriesTagBatches {
+            batches,
+            reservation,
+        } = materialized;
+        assert!(
+            batches
+                .iter()
+                .all(|batch| batch.batch.schema().fields().len() == 1)
+        );
+        let mut count = 0;
+        for materialized in &batches {
+            let batch = &materialized.batch;
+            let tables = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                assert_eq!(tables.value(row), 10);
+                count += 1;
+            }
+        }
+        assert_eq!(3, count);
+        drop(batches);
+        drop(reservation);
+        assert_eq!(0, pool.reserved());
+
+        let mut scanner = engine
+            .handle_query(
+                region_id,
+                ScanRequest {
+                    filters: vec![col(TABLE_ID_COLUMN).eq(lit(10u32))],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        scanner.set_logical_region(true);
+        assert!(
+            scanner
+                .read_live_series_tags(&[tag_id], 10, &pool, 1)
+                .await
+                .unwrap()
+                .is_none(),
+            "the cap must refuse retained memtable tag batches"
+        );
+        assert_eq!(0, pool.reserved());
+        let tiny: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
+        assert!(
+            scanner
+                .read_live_series_tags(&[tag_id], 10, &tiny, max_bytes)
+                .await
+                .unwrap()
+                .is_none(),
+            "a bounded pool must refuse before retaining memtable tag batches"
+        );
+        assert_eq!(0, tiny.reserved());
+
+        let time_filter =
+            col(time_name.as_str()).not_eq(lit(ScalarValue::TimestampMillisecond(Some(0), None)));
+        let mut scanner = engine
+            .handle_query(
+                region_id,
+                ScanRequest {
+                    filters: vec![col(TABLE_ID_COLUMN).eq(lit(10u32)), time_filter],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        scanner.set_logical_region(true);
+        assert!(
+            scanner
+                .read_live_series_tags(&[tag_id], 10, &pool, max_bytes)
+                .await
+                .unwrap()
+                .is_none(),
+            "an unproven time-only conjunct must refuse even with memtable sources"
+        );
+        assert_eq!(0, pool.reserved());
+
+        let mut scanner = engine
+            .handle_query(
+                region_id,
+                ScanRequest {
+                    filters: vec![
+                        col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11u32)], false),
+                    ],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        scanner.set_logical_region(true);
+        let materialized = scanner
+            .read_live_series_tags_by_table_ids(&[tag_id], &[10u32, 11u32], &pool, max_bytes)
+            .await
+            .unwrap()
+            .expect("native UInt32 IN answer from indexes and memtable keys");
+        let LiveSeriesTagBatches {
+            batches,
+            reservation,
+        } = materialized;
+        assert_eq!(pool.reserved(), reservation.size());
+        let mut rows = tag_rows(&batches);
+        rows.sort();
+        assert_eq!(
+            vec![
+                (10u32, None),
+                (10, Some("a".to_string())),
+                (10, Some("c".to_string())),
+                (11, Some("a".to_string())),
+                (11, Some("c".to_string()))
+            ],
+            rows
+        );
+        drop(batches);
+        drop(reservation);
+        assert_eq!(0, pool.reserved());
+        assert!(
+            scanner
+                .read_live_series_tags_by_table_ids(&[tag_id], &[10u32], &pool, max_bytes)
+                .await
+                .unwrap()
+                .is_none(),
+            "an allowed table id set that does not match the IN restriction must refuse"
+        );
+        assert_eq!(0, pool.reserved());
+
+        {
+            let paths = reads.lock().unwrap();
+            assert!(
+                paths.iter().any(|path| path.ends_with(".series")),
+                "the mixed metadata read must reach the live series index: {paths:?}"
+            );
+            assert!(
+                paths.iter().all(|path| !path.ends_with(".samples")),
+                "the mixed metadata read must not read samples: {paths:?}"
+            );
+        }
+        deny_samples.store(false, Ordering::SeqCst);
         engine.stop().await.unwrap();
     }
 

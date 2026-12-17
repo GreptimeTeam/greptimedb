@@ -954,6 +954,265 @@ mod test {
         assert_eq!(0, pool.reserved());
     }
 
+    #[tokio::test]
+    async fn test_narthex_logical_scan_reads_unflushed_live_series_tags() {
+        use datafusion::logical_expr::{col, lit};
+        use datatypes::arrow::array::{StringArray, UInt32Array};
+
+        let env = TestEnv::new().await;
+        let physical_region_id = env.default_physical_region_id();
+        env.create_narthex_physical_region(
+            physical_region_id,
+            &TestEnv::default_table_dir(),
+            vec![
+                ("sst_format".to_string(), "narthex".to_string()),
+                (
+                    "memtable.bulk.encode_row_threshold".to_string(),
+                    "1000".to_string(),
+                ),
+                (
+                    "memtable.bulk.encode_bytes_threshold".to_string(),
+                    "1000000".to_string(),
+                ),
+            ],
+        )
+        .await;
+        let logical_a = env.default_logical_region_id();
+        let logical_b = RegionId::new(1024, logical_a.region_number());
+        for logical in [logical_a, logical_b] {
+            env.metric()
+                .handle_request(
+                    logical,
+                    RegionRequest::Create(create_logical_region_request(
+                        &["job"],
+                        physical_region_id,
+                        &format!("logical/{}", logical.table_id()),
+                    )),
+                )
+                .await
+                .unwrap();
+        }
+        let put = |job: &str, ts: i64| {
+            RegionRequest::Put(RegionPutRequest {
+                skip_wal: false,
+                rows: Rows {
+                    schema: row_schema_with_tags(&["job"]),
+                    rows: vec![Row {
+                        values: vec![
+                            Value {
+                                value_data: Some(ValueData::TimestampMillisecondValue(ts)),
+                            },
+                            Value {
+                                value_data: Some(ValueData::F64Value(ts as f64)),
+                            },
+                            Value {
+                                value_data: Some(ValueData::StringValue(job.to_string())),
+                            },
+                        ],
+                    }],
+                },
+                hint: None,
+                partition_expr_version: None,
+            })
+        };
+        for (logical, job, ts) in [(logical_a, "a", 0i64), (logical_b, "b", 0i64)] {
+            env.metric()
+                .handle_request(logical, put(job, ts))
+                .await
+                .unwrap();
+        }
+        let logical_metadata = env
+            .metric()
+            .inner
+            .logical_region_metadata(physical_region_id, logical_a)
+            .await
+            .unwrap();
+        let job_index = logical_metadata.column_index_by_name("job").unwrap();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let max_bytes = 1024 * 1024;
+        let mut scanner = env
+            .metric()
+            .handle_query(
+                logical_a,
+                ScanRequest {
+                    projection: Some(vec![job_index]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let job_id = scanner.metadata().column_by_name("job").unwrap().column_id;
+        let materialized = scanner
+            .read_live_series_tags(&[job_id], logical_a.table_id(), &pool, max_bytes)
+            .await
+            .unwrap()
+            .expect("unflushed memtable keys answer without any flushed file or index");
+        let store_api::region_engine::LiveSeriesTagBatches {
+            batches,
+            reservation,
+        } = materialized;
+        assert_eq!(pool.reserved(), reservation.size());
+        let mut jobs = Vec::new();
+        for materialized in &batches {
+            let batch = &materialized.batch;
+            let table_ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .unwrap();
+            let job_values = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                assert_eq!(table_ids.value(row), logical_a.table_id());
+                jobs.push(job_values.value(row).to_string());
+            }
+        }
+        assert_eq!(vec!["a".to_string()], jobs);
+        drop(batches);
+        drop(reservation);
+        drop(scanner);
+        assert_eq!(0, pool.reserved());
+
+        env.metric()
+            .handle_request(
+                physical_region_id,
+                RegionRequest::Flush(RegionFlushRequest::default()),
+            )
+            .await
+            .unwrap();
+        for (logical, job, ts) in [(logical_a, "c", 1i64), (logical_b, "d", 1i64)] {
+            env.metric()
+                .handle_request(logical, put(job, ts))
+                .await
+                .unwrap();
+        }
+        let mut scanner = env
+            .metric()
+            .handle_query(
+                logical_a,
+                ScanRequest {
+                    projection: Some(vec![job_index]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let materialized = scanner
+            .read_live_series_tags(&[job_id], logical_a.table_id(), &pool, max_bytes)
+            .await
+            .unwrap()
+            .expect("the flushed index and unflushed memtable keys answer together");
+        let store_api::region_engine::LiveSeriesTagBatches {
+            batches,
+            reservation,
+        } = materialized;
+        assert_eq!(pool.reserved(), reservation.size());
+        let mut jobs = Vec::new();
+        for materialized in &batches {
+            let batch = &materialized.batch;
+            let table_ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .unwrap();
+            let job_values = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                assert_eq!(table_ids.value(row), logical_a.table_id());
+                jobs.push(job_values.value(row).to_string());
+            }
+        }
+        jobs.sort();
+        assert_eq!(vec!["a".to_string(), "c".to_string()], jobs);
+        drop(batches);
+        drop(reservation);
+        assert_eq!(0, pool.reserved());
+
+        let mut scanner = env
+            .metric()
+            .handle_query(
+                logical_a,
+                ScanRequest {
+                    projection: Some(vec![job_index]),
+                    filters: vec![col("job").eq(lit("c"))],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let materialized = scanner
+            .read_live_series_tags(&[job_id], logical_a.table_id(), &pool, max_bytes)
+            .await
+            .unwrap()
+            .expect("the tag matcher evaluates unflushed memtable keys");
+        let store_api::region_engine::LiveSeriesTagBatches {
+            batches,
+            reservation,
+        } = materialized;
+        assert_eq!(pool.reserved(), reservation.size());
+        let mut jobs = Vec::new();
+        for materialized in &batches {
+            let batch = &materialized.batch;
+            let job_values = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                jobs.push(job_values.value(row).to_string());
+            }
+        }
+        assert_eq!(vec!["c".to_string()], jobs);
+        drop(batches);
+        drop(reservation);
+        assert_eq!(0, pool.reserved());
+
+        let mut scanner = env
+            .metric()
+            .handle_query(
+                logical_a,
+                ScanRequest {
+                    projection: Some(vec![job_index]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let materialized = scanner
+            .read_live_series_tags(&[], logical_a.table_id(), &pool, max_bytes)
+            .await
+            .unwrap()
+            .expect("zero tags work for unflushed and flushed keys");
+        let store_api::region_engine::LiveSeriesTagBatches {
+            batches,
+            reservation,
+        } = materialized;
+        let mut rows = 0;
+        for materialized in &batches {
+            let batch = &materialized.batch;
+            assert_eq!(1, batch.schema().fields().len());
+            let table_ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                assert_eq!(table_ids.value(row), logical_a.table_id());
+                rows += 1;
+            }
+        }
+        assert_eq!(2, rows);
+        drop(batches);
+        drop(reservation);
+        assert_eq!(0, pool.reserved());
+    }
+
     /// Writes the same rows to every logical region in four flushes, then
     /// compacts the data region so its output certifies logical row counts.
     async fn logical_count_env(prefix: &str, logical_regions: &[RegionId]) -> TestEnv {
