@@ -24,7 +24,9 @@
 //! - The output pool reserves the most that each open file may retain, so writing a
 //!   row group never fails for lack of it. An export waits for its first file in
 //!   [`ExportMemory::reserve_output`] before it holds anything else, and opens more
-//!   files only if [`ExportMemory::try_reserve_output`] succeeds.
+//!   files only if [`ExportMemory::try_reserve_output`] succeeds. The statistics and
+//!   page indexes of written row groups are not charged. They need a few KiB for each
+//!   column of a row group, however long its values are.
 //!
 //! An export reserves encode memory for the row groups of a file in order. A row
 //! group that waits in its file for an earlier one thus never waits for memory, and

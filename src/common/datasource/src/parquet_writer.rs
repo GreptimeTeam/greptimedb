@@ -23,7 +23,9 @@ use parquet::arrow::ArrowWriter;
 use parquet::arrow::async_writer::AsyncFileWriter;
 use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::errors::ParquetError;
-use parquet::file::properties::WriterProperties;
+use parquet::file::properties::{
+    DEFAULT_COLUMN_INDEX_TRUNCATE_LENGTH, DEFAULT_STATISTICS_TRUNCATE_LENGTH, WriterProperties,
+};
 use parquet::schema::types::ColumnPath;
 use snafu::{IntoError, ResultExt, ensure};
 use tokio_util::sync::CancellationToken;
@@ -40,6 +42,10 @@ pub enum ParquetCreationPolicy {
 }
 
 /// Limits for one Parquet file. Flush thresholds are not hard memory caps.
+///
+/// The writer keeps the statistics and page indexes of all row groups until the file is
+/// finished. A file with limits stores only prefixes of long values there, so that this
+/// memory depends on the number of pages and not on the length of the values.
 #[derive(Clone, Copy, Debug)]
 pub struct ParquetWriterLimits {
     /// Maximum rows in a row group.
@@ -349,7 +355,9 @@ pub(crate) fn build_encoder<W: Write + Send + Default>(
         );
         props = props
             .set_max_row_group_row_count(Some(limits.row_group_rows))
-            .set_max_row_group_bytes(None);
+            .set_max_row_group_bytes(None)
+            .set_statistics_truncate_length(DEFAULT_STATISTICS_TRUNCATE_LENGTH)
+            .set_column_index_truncate_length(DEFAULT_COLUMN_INDEX_TRUNCATE_LENGTH);
     }
     for field in schema.fields() {
         if matches!(field.data_type(), DataType::Timestamp(_, _)) {

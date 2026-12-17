@@ -22,7 +22,7 @@ use arrow::array::{ArrayRef, Int64Array, StringArray};
 use arrow::record_batch::RecordBatch;
 use common_datasource::packed_writer::WRITE_BYTES;
 use common_datasource::parquet_row_group::{RowGroupEncoder, RowGroupFile};
-use common_datasource::parquet_writer::ParquetCreationPolicy;
+use common_datasource::parquet_writer::{ParquetCreationPolicy, ParquetWriterLimits};
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
@@ -46,7 +46,11 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
-async fn open(batch: &RecordBatch, directory: &str) -> (RowGroupFile, RowGroupEncoder) {
+async fn open(
+    batch: &RecordBatch,
+    directory: &str,
+    limits: Option<ParquetWriterLimits>,
+) -> (RowGroupFile, RowGroupEncoder) {
     let store = object_store::secure_fs::SecureFsRoot::open(directory)
         .unwrap()
         .build_operator();
@@ -54,7 +58,7 @@ async fn open(batch: &RecordBatch, directory: &str) -> (RowGroupFile, RowGroupEn
         batch.schema(),
         store,
         "file.parquet",
-        None,
+        limits,
         0,
         ParquetCreationPolicy::Overwrite,
     )
@@ -62,7 +66,7 @@ async fn open(batch: &RecordBatch, directory: &str) -> (RowGroupFile, RowGroupEn
     .unwrap()
 }
 
-/// Both checks share one test, since they measure the heap of the process.
+/// All checks share one test, since they measure the heap of the process.
 #[tokio::test]
 async fn encoded_row_groups_use_the_memory_they_report() {
     let directory = common_test_util::temp_dir::create_temp_dir("row-group-memory");
@@ -73,7 +77,7 @@ async fn encoded_row_groups_use_the_memory_they_report() {
     let values = (0..100).map(|value| format!("{padding}{value:02}"));
     let values = Arc::new(StringArray::from_iter_values(values)) as ArrayRef;
     let batch = RecordBatch::try_from_iter([("tag", values)]).unwrap();
-    let (_file, encoder) = open(&batch, directory).await;
+    let (_file, encoder) = open(&batch, directory, None).await;
     let before = LIVE.load(Ordering::SeqCst);
     let group = encoder.encode(0, vec![batch.clone()], None).unwrap();
     let used = LIVE.load(Ordering::SeqCst) - before;
@@ -98,7 +102,7 @@ async fn encoded_row_groups_use_the_memory_they_report() {
     });
     let values = Arc::new(Int64Array::from_iter_values(values)) as ArrayRef;
     let batch = RecordBatch::try_from_iter([("value", values)]).unwrap();
-    let (mut file, encoder) = open(&batch, directory).await;
+    let (mut file, encoder) = open(&batch, directory, None).await;
     let group = encoder.encode(0, vec![batch], None).unwrap();
     assert!(group.encoded_bytes > 3 * WRITE_BYTES);
     let before = LIVE.load(Ordering::SeqCst);
@@ -107,4 +111,31 @@ async fn encoded_row_groups_use_the_memory_they_report() {
     let extra = PEAK.load(Ordering::SeqCst) - before;
     assert!(extra < 2 * WRITE_BYTES, "{extra}");
     file.abort().await.unwrap();
+
+    // A file keeps the statistics and page indexes of its row groups, but not the long
+    // values in them.
+    const ROW_GROUPS: usize = 100;
+    const ROWS: usize = 40;
+    let padding = "a".repeat(64 * 1024);
+    let batch = |ordinal: usize| {
+        let values = (0..ROWS).map(|row| format!("{padding}{:08}", ordinal * ROWS + row));
+        let values = Arc::new(StringArray::from_iter_values(values)) as ArrayRef;
+        RecordBatch::try_from_iter([("tag", values)]).unwrap()
+    };
+    let limits = ParquetWriterLimits {
+        row_group_rows: ROWS,
+        flush_threshold_bytes: usize::MAX,
+        max_row_groups: ROW_GROUPS,
+    };
+    let (mut file, encoder) = open(&batch(0), directory, Some(limits)).await;
+    let before = LIVE.load(Ordering::SeqCst);
+    let mut encoded_bytes = 0;
+    for ordinal in 0..ROW_GROUPS {
+        let group = encoder.encode(ordinal, vec![batch(ordinal)], None).unwrap();
+        encoded_bytes += group.encoded_bytes;
+        file.push_encoded(group, None).await.unwrap();
+    }
+    let metadata = (LIVE.load(Ordering::SeqCst) - before).saturating_sub(encoded_bytes);
+    assert!(metadata < ROW_GROUPS * 4096, "{metadata} {encoded_bytes}");
+    file.finish(None).await.unwrap();
 }
