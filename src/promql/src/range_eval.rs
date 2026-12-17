@@ -23,11 +23,11 @@ use common_query::prelude::{GREPTIME_TEMPORALITY_DELTA, OTLP_AGGREGATION_TEMPORA
 use common_query::prometheus::is_prometheus_stale_nan;
 use common_query::promql_annotations::PromqlAnnotationCollector;
 use datafusion::arrow::array::{Array, Float64Array};
-use datafusion::arrow::buffer::Buffer;
 use datafusion::error::{DataFusionError, Result};
 use datatypes::series::SeriesLabels;
 use datatypes::series::histogram::CounterResetHint;
 use datatypes::series::raw::RawSeriesChunk;
+use datatypes::series::raw::SeriesIdentity;
 use datatypes::series::samples::{
     DenseSamplesRef, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
 };
@@ -464,7 +464,7 @@ fn flush_batch(
 
 struct SeriesState {
     /// `None` for evaluated input, which arrives as one complete series.
-    primary_key: Option<Buffer>,
+    primary_key: Option<SeriesIdentity>,
     metric: SeriesLabels,
     /// Largest source timestamp retained so far, or `None` while the series holds no sample: a
     /// closing chunk of a series that never produced a value carries no position to read.
@@ -489,7 +489,7 @@ impl SeriesState {
         let primary_key = self
             .primary_key
             .as_ref()
-            .map_or(0, |key| key.capacity().max(key.len()));
+            .map_or(0, SeriesIdentity::retained_bytes);
         let metric: usize = self.metric.name().map_or(0, |name| name.len())
             + self
                 .metric
@@ -1121,7 +1121,7 @@ impl RangeEvaluator {
     }
 
     fn check_chunk(&mut self, chunk: &RawSeriesChunk) -> Result<()> {
-        let primary_key = Some(chunk.primary_key.as_slice());
+        let primary_key = Some(&chunk.identity);
         let time = chunk.time.as_buffer();
         if time.is_empty()
             || chunk.fields.len() != self.fields.len()
@@ -1144,7 +1144,7 @@ impl RangeEvaluator {
                 self.output.begin_series();
                 let delta = self.delta_kernel.is_some() && is_delta_temporality(&metric);
                 self.series = Some(SeriesState {
-                    primary_key: Some(chunk.primary_key.clone()),
+                    primary_key: Some(chunk.identity.clone()),
                     metric,
                     last_ts: Some(time[time.len() - 1]),
                     cursor: 0,
@@ -1154,7 +1154,7 @@ impl RangeEvaluator {
                 });
             }
             Some(state) => {
-                if state.primary_key.as_ref().map(|key| key.as_slice()) != primary_key
+                if state.identity.primary_key().unwrap().as_ref() != primary_key
                     || chunk.metric.as_ref() != Some(&state.metric)
                 {
                     return Err(DataFusionError::Execution(

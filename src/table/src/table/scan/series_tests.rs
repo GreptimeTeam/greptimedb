@@ -618,7 +618,10 @@ async fn native_raw_frame_executes_and_decodes_bound_data() {
     )
     .unwrap();
     assert_eq!(decoded.len(), 1);
-    assert_eq!(decoded[0].primary_key.as_slice(), b"complete-key");
+    assert_eq!(
+        decoded[0].identity.primary_key().unwrap().as_slice(),
+        b"complete-key"
+    );
     assert_eq!(
         decoded[0].metric.as_ref().unwrap().name(),
         Some("cpu_usage")
@@ -1112,7 +1115,10 @@ async fn error_after_emitted_frame_is_not_replayed() {
     )
     .unwrap();
     assert_eq!(decoded.len(), 1);
-    assert_eq!(decoded[0].primary_key.as_slice(), b"complete-key");
+    assert_eq!(
+        decoded[0].identity.primary_key().unwrap().as_slice(),
+        b"complete-key"
+    );
     assert_eq!(
         decoded[0].metric.as_ref().unwrap().name(),
         Some("cpu_usage")

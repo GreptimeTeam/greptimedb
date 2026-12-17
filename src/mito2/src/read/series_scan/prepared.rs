@@ -1145,7 +1145,7 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
             .get(ordinal)
             .ok_or_else(|| BoxedError::new(invalid("series ordinal out of bounds")))?;
         Ok(SeriesInfo {
-            primary_key: candidate.key.buffer(),
+            identity: candidate.key.buffer().into(),
             metric: candidate.metric.clone(),
         })
     }

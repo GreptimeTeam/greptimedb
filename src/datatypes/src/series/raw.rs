@@ -22,6 +22,84 @@ use crate::error::{InvalidSeriesSnafu, Result};
 use crate::series::samples::{SeriesFields, SeriesSchema};
 use crate::series::{SeriesLabels, invalid_series};
 
+/// Identifies one series in a physical metric region.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct MetricSeriesId {
+    /// Logical table ID inside the physical metric region.
+    pub table_id: u32,
+    /// Time-series ID inside the logical table.
+    pub tsid: u64,
+}
+
+/// The stable identity of a stored series across regions. Labels are carried separately.
+///
+/// | Source | Identity | Stream ordering |
+/// | --- | --- | --- |
+/// | Narthex | Metric | KeyThenTime |
+/// | Metric-engine Parquet | PrimaryKey | KeyThenTime |
+/// | Ordinary Mito | PrimaryKey | KeyThenTime |
+/// | File engine | PrimaryKey | Contiguous |
+///
+/// A hash of an ordinary primary key would lose its ordering. Ordered inputs let
+/// repartitioning release a series as soon as all inputs have passed its key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeriesIdentity {
+    /// Original storage key or file-engine grouping key.
+    PrimaryKey(Buffer),
+    /// The table and series ID pair uniquely identifies a Narthex series.
+    Metric(MetricSeriesId),
+}
+
+impl From<Buffer> for SeriesIdentity {
+    fn from(value: Buffer) -> Self {
+        Self::PrimaryKey(value)
+    }
+}
+
+impl Ord for SeriesIdentity {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Metric(a), Self::Metric(b)) => a.cmp(b),
+            (Self::PrimaryKey(a), Self::PrimaryKey(b)) => a.as_slice().cmp(b.as_slice()),
+            (Self::Metric(_), _) => std::cmp::Ordering::Greater,
+            (_, Self::Metric(_)) => std::cmp::Ordering::Less,
+        }
+    }
+}
+
+impl PartialOrd for SeriesIdentity {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl std::hash::Hash for SeriesIdentity {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Metric(id) => id.hash(state),
+            Self::PrimaryKey(key) => key.as_slice().hash(state),
+        }
+    }
+}
+
+impl SeriesIdentity {
+    /// Returns the encoded key for sources that bind labels through a key decoder.
+    pub fn primary_key(&self) -> Option<&Buffer> {
+        match self {
+            Self::PrimaryKey(key) => Some(key),
+            Self::Metric(_) => None,
+        }
+    }
+
+    /// Size of the backing allocation pinned by this identity.
+    pub fn retained_bytes(&self) -> usize {
+        self.primary_key()
+            .map_or(0, |key| key.capacity().max(key.len()))
+    }
+}
+
 /// Strictly increasing source timestamps for a raw series chunk, in the unit of the source's time
 /// index.
 ///
@@ -104,7 +182,7 @@ pub struct RawSeriesChunk {
     /// Complete identity of the source series, not a TSID or hash alone. Fragments of one
     /// series read from different regions carry the same identity; only a stream declaring a
     /// label decode specification requires a label-bearing key.
-    pub primary_key: Buffer,
+    pub identity: SeriesIdentity,
     /// `None` denotes an encoded key under bound-label mode; `Some` contains complete
     /// explicit labels and retains their identity.
     pub metric: Option<SeriesLabels>,
@@ -124,7 +202,7 @@ impl RawSeriesChunk {
     /// Validation is local to this chunk and does not verify ordering between chunks.
     pub fn try_new(
         schema: &SeriesSchema,
-        primary_key: Buffer,
+        identity: impl Into<SeriesIdentity>,
         metric: Option<SeriesLabels>,
         time: RawTimestamps,
         fields: SeriesFields,
@@ -143,7 +221,7 @@ impl RawSeriesChunk {
             return invalid_series("raw series chunks must not be empty");
         }
         Ok(Self {
-            primary_key,
+            identity: identity.into(),
             metric,
             time,
             fields,

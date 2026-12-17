@@ -729,7 +729,7 @@ pub type SendableRawSeriesStream = Pin<Box<dyn RawSeriesStream>>;
 pub struct SeriesInfo {
     /// Complete source identity, not a TSID or hash alone. Every region holding a fragment of
     /// one series reports the same identity, so it must not be qualified by region.
-    pub primary_key: datatypes::arrow::buffer::Buffer,
+    pub identity: datatypes::series::raw::SeriesIdentity,
     /// Complete explicit metric name and labels, not a partial label projection; or `None` for
     /// primary-key label binding (undecoded, not nameless). The metric name itself may be absent.
     pub metric: Option<datatypes::series::SeriesLabels>,

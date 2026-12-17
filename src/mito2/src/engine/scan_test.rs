@@ -5839,7 +5839,7 @@ async fn test_mito_handle_query_raw_series_candidate_projection_and_mvcc() {
         while let Some(chunk) = stream.try_next().await.unwrap() {
             assert!(chunk.metric.is_none());
             assert!(
-                !closed_keys.contains(chunk.primary_key.as_slice()),
+                !closed_keys.contains(chunk.identity.primary_key().unwrap().as_slice()),
                 "no chunk may follow a key's is_last chunk"
             );
             let times = chunk.time.as_buffer();
@@ -5855,7 +5855,7 @@ async fn test_mito_handle_query_raw_series_candidate_projection_and_mvcc() {
                     SampleRef::Missing => None,
                     _ => panic!("f0 type"),
                 };
-                let key = chunk.primary_key.to_vec();
+                let key = chunk.identity.primary_key().unwrap().to_vec();
                 if let Some(previous) = previous_times.insert(key.clone(), *time) {
                     assert!(
                         previous < *time,
@@ -5863,10 +5863,10 @@ async fn test_mito_handle_query_raw_series_candidate_projection_and_mvcc() {
                     );
                 }
                 if chunk.is_last {
-                    closed_keys.insert(chunk.primary_key.to_vec());
+                    closed_keys.insert(chunk.identity.primary_key().unwrap().to_vec());
                 }
                 raw.push((
-                    chunk.primary_key.clone(),
+                    chunk.identity.primary_key().unwrap().clone(),
                     *time,
                     f1,
                     f0,
@@ -6062,7 +6062,7 @@ async fn test_mito_handle_query_raw_series_candidate_projection_and_mvcc() {
     let mut native_visible = native
         .drain(..)
         .flat_map(|chunk| {
-            let key = chunk.primary_key.to_vec();
+            let key = chunk.identity.primary_key().unwrap().to_vec();
             // The frame binding is the raw primary key, so decode it back to the fixture tag to
             // keep the raw rows comparable with the legacy path.
             let tag = if key == expected_keys[0] {
@@ -6386,7 +6386,10 @@ async fn test_raw_partition_out_of_range_keeps_scanner_usable() {
             let SampleRef::Float(value) = chunk.fields.get(0).unwrap().sample(index) else {
                 panic!("raw fields are converted to float samples");
             };
-            actual.insert((chunk.primary_key.to_vec(), *time), value);
+            actual.insert(
+                (chunk.identity.primary_key().unwrap().to_vec(), *time),
+                value,
+            );
         }
     }
     assert_eq!(
@@ -6585,7 +6588,9 @@ fn decode_declared_labels(
                 chunk.metric.is_none(),
                 "a key-encoded chunk leaves its labels undecoded"
             );
-            decoder.decode(chunk.primary_key.as_slice()).unwrap()
+            decoder
+                .decode(chunk.identity.primary_key().unwrap().as_slice())
+                .unwrap()
         })
         .collect()
 }

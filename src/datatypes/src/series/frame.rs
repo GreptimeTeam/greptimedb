@@ -1072,13 +1072,16 @@ impl SeriesFrameCursor {
         chunk: RawSeriesChunk,
     ) -> Result<Self> {
         let RawSeriesChunk {
-            primary_key,
+            identity,
             metric,
             time,
             fields,
             is_last,
         } = chunk;
-        let chunk = RawSeriesChunk::try_new(schema, primary_key, metric, time, fields, is_last)?;
+        let chunk = RawSeriesChunk::try_new(schema, identity, metric, time, fields, is_last)?;
+        if mode == FrameLabelMode::Key && chunk.identity.primary_key().is_none() {
+            return invalid_series("metric identity requires explicit labels");
+        }
         match (mode, &chunk.metric) {
             (FrameLabelMode::Key, None) | (FrameLabelMode::Explicit, Some(_)) => {}
             _ => return invalid_series("raw chunk label mode does not match frame mode"),
@@ -1336,7 +1339,7 @@ impl RawWalk {
             samples.push(part.slice(offsets[index], take)?);
         }
         let mut row = FrameRow {
-            key: Some(chunk.primary_key.clone()),
+            key: Some(encode_identity(&chunk.identity, chunk.metric.is_some())),
             metric: chunk.metric.clone(),
             is_last: chunk.is_last && *pos + take == chunk.time.len(),
             time: RowTime::Timestamps(time_axis.slice(*pos, take)),
@@ -2928,7 +2931,7 @@ impl SeriesFrameDecoder {
             let fields = SeriesFields::try_from_vec(row.samples)?;
             out.push(RawSeriesChunk::try_new(
                 &self.schema,
-                row.key,
+                decode_identity(row.key, row.metric.is_some()),
                 row.metric,
                 time,
                 fields,
@@ -3060,6 +3063,50 @@ pub fn unpack_raw_series_frame(
     batch: &RecordBatch,
 ) -> Result<Vec<RawSeriesChunk>> {
     SeriesFrameDecoder::try_new(schema, mode, decode)?.decode_raw(batch)
+}
+
+// Explicit raw frames carry an opaque binary identity. Reserve a prefix for
+// typed IDs and escape binary keys in that namespace. Key-bound frames always
+// carry the original decoder input.
+const METRIC_PREFIX: &[u8] = b"\xffGTMETRIC\x01";
+
+fn encode_identity(identity: &crate::series::raw::SeriesIdentity, explicit: bool) -> Buffer {
+    use crate::series::raw::SeriesIdentity;
+    match identity {
+        SeriesIdentity::PrimaryKey(key) if explicit && key.starts_with(METRIC_PREFIX) => {
+            Buffer::from([METRIC_PREFIX, &[0], key.as_slice()].concat())
+        }
+        SeriesIdentity::PrimaryKey(key) => key.clone(),
+        SeriesIdentity::Metric(id) => Buffer::from(
+            [
+                METRIC_PREFIX,
+                &[1],
+                &id.table_id.to_be_bytes(),
+                &id.tsid.to_be_bytes(),
+            ]
+            .concat(),
+        ),
+    }
+}
+
+fn decode_identity(key: Buffer, explicit: bool) -> crate::series::raw::SeriesIdentity {
+    use crate::series::raw::{MetricSeriesId, SeriesIdentity};
+    if explicit
+        && let Some((&kind, payload)) = key
+            .strip_prefix(METRIC_PREFIX)
+            .and_then(|b| b.split_first())
+    {
+        if kind == 1 && payload.len() == 12 {
+            return SeriesIdentity::Metric(MetricSeriesId {
+                table_id: u32::from_be_bytes(payload[..4].try_into().unwrap()),
+                tsid: u64::from_be_bytes(payload[4..].try_into().unwrap()),
+            });
+        }
+        if kind == 0 && payload.starts_with(METRIC_PREFIX) {
+            return SeriesIdentity::PrimaryKey(key.slice(METRIC_PREFIX.len() + 1));
+        }
+    }
+    SeriesIdentity::PrimaryKey(key)
 }
 
 fn binary_slice(array: &BinaryArray, row: usize) -> Result<Buffer> {

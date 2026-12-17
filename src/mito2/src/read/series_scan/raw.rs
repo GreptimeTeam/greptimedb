@@ -180,8 +180,14 @@ pub(crate) fn with_series_labels(
         ordering: stream.ordering(),
         inner: Box::pin(stream.map(move |result| {
             let mut chunk = result?;
-            let (key, labels) = resolve(chunk.primary_key.as_slice())?;
-            chunk.primary_key = key;
+            let (key, labels) = resolve(
+                chunk
+                    .identity
+                    .primary_key()
+                    .ok_or_else(|| invalid("expected encoded key"))?
+                    .as_slice(),
+            )?;
+            chunk.identity = key.into();
             chunk.metric = Some(labels);
             Ok(chunk)
         })),
@@ -537,13 +543,13 @@ pub(crate) fn make_stream(
                     metrics.inc_convert_batch_cost(begun.elapsed());
                     if let Some(old) = pending.as_ref()
                         && ordering == SeriesOrdering::KeyThenTime
-                        && old.primary_key.as_slice() != current.primary_key.as_slice()
-                        && current.primary_key.as_slice() <= old.primary_key.as_slice()
+                        && old.identity != current.identity
+                        && current.identity <= old.identity
                     {
                         yield Err(invalid("raw series primary keys are not strictly increasing")); return;
                     }
                     if let Some(old) = pending.as_ref()
-                        && old.primary_key.as_slice() == current.primary_key.as_slice()
+                        && old.identity == current.identity
                         && current.time.timestamp(0).zip(old.time.timestamp(old.time.len() - 1))
                             .is_some_and(|(next, previous)| next <= previous)
                     {
@@ -552,7 +558,7 @@ pub(crate) fn make_stream(
                     // Legacy flat producers declare `KeyThenTime`; the ordered-key comparison
                     // rejects a key that reopens after a package has completed it.
                     if let Some(mut old) = pending.take() {
-                        if old.primary_key.as_slice() != current.primary_key.as_slice() {
+                        if old.identity != current.identity {
                             old.is_last = true;
                         }
                         yield Ok(old);
@@ -562,7 +568,7 @@ pub(crate) fn make_stream(
                 }
             }
             if let Some(package_last_key) = group_last_package_key
-                && pending.as_ref().is_some_and(|last| last.primary_key.as_slice() <= package_last_key.as_slice())
+                && pending.as_ref().is_some_and(|last| last.identity.primary_key().is_some_and(|key| key.as_slice() <= package_last_key.as_slice()))
                 && let Some(mut last) = pending.take()
             {
                 last.is_last = true;

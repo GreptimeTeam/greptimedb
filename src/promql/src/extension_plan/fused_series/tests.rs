@@ -10010,7 +10010,7 @@ struct DecodedChunk {
 /// `chunk` as these tests compare it.
 fn decoded_chunk(chunk: &RawSeriesChunk) -> DecodedChunk {
     DecodedChunk {
-        key: chunk.primary_key.as_slice().to_vec(),
+        key: chunk.identity.primary_key().unwrap().as_slice().to_vec(),
         metric: chunk.metric.clone(),
         time: (0..chunk.time.len())
             .map(|index| chunk.time.timestamp(index).expect("the index is in range"))

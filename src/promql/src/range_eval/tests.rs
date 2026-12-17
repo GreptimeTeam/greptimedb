@@ -4479,7 +4479,7 @@ fn smoothed_delta_with_histogram(
         vec![
             RawSeriesChunk::try_new(
                 &schema,
-                float_chunk.primary_key.clone(),
+                float_chunk.identity.primary_key().unwrap().clone(),
                 float_chunk.metric.clone(),
                 time,
                 SeriesFields::try_from_vec(vec![field]).unwrap(),

@@ -259,7 +259,7 @@ fn rows(chunks: &[RawSeriesChunk]) -> Vec<(Vec<u8>, i64, f64)> {
                     {
                         let (table, tsid) =
                             mito_codec::row_converter::SparsePrimaryKeyCodec::schemaless()
-                                .decode_ids(chunk.primary_key.as_slice())
+                                .decode_ids(chunk.identity.primary_key().unwrap().as_slice())
                                 .unwrap();
                         [
                             table.to_be_bytes().as_slice(),
@@ -378,7 +378,7 @@ async fn parquet_raw_scan_preserves_key_then_time_order() {
         let mut previous_key: Option<Vec<u8>> = None;
         let mut previous_time = None;
         for chunk in stream.try_collect::<Vec<_>>().await.unwrap() {
-            let key = chunk.primary_key.to_vec();
+            let key = chunk.identity.primary_key().unwrap().to_vec();
             if previous_key.as_ref().is_some_and(|prev| prev != &key) {
                 assert!(previous_key.as_ref().unwrap() < &key);
                 previous_time = None;
@@ -1298,7 +1298,15 @@ async fn overlapping_indexes_keep_colliding_physical_tags(#[case] mixed: bool) {
     // Same `(table_id, tsid)`, different physical tags: two series, never one merged row.
     assert_eq!(2, source.num_series());
     let keys: HashSet<Vec<u8>> = (0..source.num_series())
-        .map(|ordinal| source.series_info(ordinal).unwrap().primary_key.to_vec())
+        .map(|ordinal| {
+            source
+                .series_info(ordinal)
+                .unwrap()
+                .identity
+                .primary_key()
+                .unwrap()
+                .to_vec()
+        })
         .collect();
     assert_eq!(2, keys.len());
     let chunks = source
@@ -1493,7 +1501,14 @@ async fn long_keys_prepare_and_read() {
     // region-qualified form, so fragments of a series in other regions report the same one.
     let ordinal = (0..source.num_series())
         .find(|ordinal| {
-            source.series_info(*ordinal).unwrap().primary_key.as_ref() as &[u8] == key.as_slice()
+            source
+                .series_info(*ordinal)
+                .unwrap()
+                .identity
+                .primary_key()
+                .unwrap()
+                .as_ref() as &[u8]
+                == key.as_slice()
         })
         .expect("preparation must keep the series whose key is longer than 8 KiB");
     let chunks = source
@@ -2639,7 +2654,7 @@ fn keyed_rows(chunks: &[RawSeriesChunk]) -> Vec<(Vec<u8>, i64, f64)> {
                     panic!("expected float");
                 };
                 (
-                    chunk.primary_key.to_vec(),
+                    chunk.identity.primary_key().unwrap().to_vec(),
                     chunk.time.timestamp(i).unwrap(),
                     value,
                 )
@@ -2694,7 +2709,7 @@ async fn narthex_prepared_raw_closes_each_series_at_its_last_chunk() {
     let mut series = BTreeMap::<Vec<u8>, Vec<usize>>::new();
     for (index, chunk) in chunks.iter().enumerate() {
         series
-            .entry(chunk.primary_key.to_vec())
+            .entry(chunk.identity.primary_key().unwrap().to_vec())
             .or_default()
             .push(index);
     }

@@ -331,7 +331,7 @@ async fn materializes_complete_labels_without_changing_raw_chunks() {
     assert_eq!(output.ordering(), SeriesOrdering::Contiguous);
     assert_eq!(output.schema().fields.len(), 1);
     let decoded = output.next().await.unwrap().unwrap();
-    assert_eq!(decoded.primary_key, original_key);
+    assert_eq!(decoded.identity.primary_key().unwrap(), &original_key);
     assert!(decoded.is_last);
     let metric = decoded.metric.unwrap();
     assert_eq!(metric.name(), Some("requests_total"));
@@ -564,8 +564,11 @@ async fn preserves_sliced_multifield_payload_and_shared_owners() {
             .to_data()
             .ptr_eq(&sliced_table.as_arrow().to_data())
     );
-    assert_eq!(decoded.primary_key, payload_key);
-    assert_eq!(decoded.primary_key.as_ptr(), payload_key.as_ptr());
+    assert_eq!(decoded.identity.primary_key().unwrap(), &payload_key);
+    assert_eq!(
+        decoded.identity.primary_key().unwrap().as_ptr(),
+        payload_key.as_ptr()
+    );
     assert!(decoded.is_last);
     assert!(output.next().await.is_none());
     assert_eq!(drops.load(Ordering::SeqCst), 1);
@@ -966,9 +969,9 @@ async fn preserves_split_keys_finality_and_independent_streams() {
     let first = output.next().await.unwrap().unwrap();
     let second = output.next().await.unwrap().unwrap();
     let third = output.next().await.unwrap().unwrap();
-    assert_eq!(first.primary_key, first_key);
-    assert_eq!(second.primary_key, first_key);
-    assert_eq!(third.primary_key, second_key);
+    assert_eq!(first.identity.primary_key().unwrap(), &first_key);
+    assert_eq!(second.identity.primary_key().unwrap(), &first_key);
+    assert_eq!(third.identity.primary_key().unwrap(), &second_key);
     assert_eq!(first.time.as_buffer().as_ref(), &[100, 200]);
     assert_eq!(second.time.as_buffer().as_ref(), &[300, 400]);
     assert_eq!(second.metric.as_ref().unwrap().get("zeta"), Some("z"));
@@ -1058,7 +1061,7 @@ async fn dense_and_sparse_sources_materialize_complete_labels() {
         );
         let mut output = materialize_raw_labels(raw).unwrap();
         let decoded = output.next().await.unwrap().unwrap();
-        assert_eq!(decoded.primary_key, read_key);
+        assert_eq!(decoded.identity.primary_key().unwrap(), &read_key);
         assert_eq!(
             decoded.metric.as_ref().unwrap().name(),
             Some("requests_total")
@@ -1126,7 +1129,7 @@ async fn materializes_labels_from_a_frame_with_no_supplied_binding() {
 
         let mut output = materialize_raw_labels(framed).unwrap();
         let materialized = output.next().await.unwrap().unwrap();
-        assert_eq!(materialized.primary_key, read_key);
+        assert_eq!(materialized.identity.primary_key().unwrap(), &read_key);
         let metric = materialized
             .metric
             .expect("labels were materialized from the frame description");

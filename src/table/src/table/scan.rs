@@ -980,7 +980,7 @@ impl Stream for RawScanStream {
                     }
                     RawSeriesChunk::try_new(
                         this.inner.schema(),
-                        chunk.primary_key,
+                        chunk.identity,
                         chunk.metric,
                         chunk.time,
                         chunk.fields,

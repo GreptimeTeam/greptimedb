@@ -5349,7 +5349,10 @@ mod tests {
             frame::unpack_raw_series_frame(&raw, FrameLabelMode::Key, Some(&decode), &result[0]);
         let decoded = decoded.unwrap();
         assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].primary_key.as_slice(), &[1, 2, 3]);
+        assert_eq!(
+            decoded[0].identity.primary_key().unwrap().as_slice(),
+            &[1, 2, 3]
+        );
         assert!(decoded[0].is_last);
         assert_eq!(decoded[0].time.timestamp(0), Some(10));
         assert_eq!(decoded[0].time.timestamp(1), Some(20));

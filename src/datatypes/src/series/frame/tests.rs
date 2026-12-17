@@ -447,7 +447,7 @@ fn sliced_histogram_frames_keep_the_shared_table_per_row() {
     let coalesced_rows = decode_batches(&schema, FrameLabelMode::Key, &coalesced);
     assert_eq!(coalesced_rows.len(), 64);
     for (position, row) in coalesced_rows.iter().enumerate() {
-        assert_eq!(row.primary_key.as_slice(), &[0x42]);
+        assert_eq!(row.identity.primary_key().unwrap().as_slice(), &[0x42]);
         assert_eq!(row.time.timestamp(0), Some(position as i64));
         let DenseSamplesRef::Histogram(histograms) = row.fields.get(0).unwrap().dense().unwrap()
         else {
@@ -519,7 +519,10 @@ fn raw_frame_field_names_bind_payloads_to_their_schema() {
         );
 
         let decoded = unpack_raw_series_frame(&schema, mode, decode.as_ref(), batch).unwrap();
-        assert_eq!(decoded[0].primary_key.as_slice(), &[0xaa]);
+        assert_eq!(
+            decoded[0].identity.primary_key().unwrap().as_slice(),
+            &[0xaa]
+        );
         assert!(decoded[0].is_last);
         let times = decoded[0].time.as_buffer();
         assert_eq!(times.as_ref(), &[100, 200]);
@@ -683,7 +686,10 @@ fn schema_and_key_explicit_round_trips_preserve_identity_and_bits() {
     )
     .unwrap();
     assert_eq!(decoded.len(), 1);
-    assert_eq!(decoded[0].primary_key.as_slice(), &[0, 0xff, 0, 0x80]);
+    assert_eq!(
+        decoded[0].identity.primary_key().unwrap().as_slice(),
+        &[0, 0xff, 0, 0x80]
+    );
     assert!(decoded[0].metric.is_none());
     assert!(decoded[0].is_last);
     assert_eq!(
@@ -705,7 +711,10 @@ fn schema_and_key_explicit_round_trips_preserve_identity_and_bits() {
     let packed = pack_raw_series_chunk(&schema, FrameLabelMode::Explicit, None, &explicit).unwrap();
     let decoded =
         unpack_raw_series_frame(&schema, FrameLabelMode::Explicit, None, &packed[0]).unwrap();
-    assert_eq!(decoded[0].primary_key.as_slice(), &[0x80, 0, 0xff]);
+    assert_eq!(
+        decoded[0].identity.primary_key().unwrap().as_slice(),
+        &[0x80, 0, 0xff]
+    );
     assert!(!decoded[0].is_last);
     let labels = decoded[0].metric.as_ref().unwrap();
     assert_eq!(labels.name(), None);
@@ -819,8 +828,11 @@ fn segmented_mixed_fields_emit_every_aligned_position_and_marker() {
     for (row_index, row) in rows.iter().enumerate() {
         assert_eq!(row.is_last, row_index == rows.len() - 1);
         observed_markers.push(row.is_last);
-        assert_eq!(row.primary_key.as_slice(), &[0, 0x91, 0xfe]);
-        observed_keys.push(row.primary_key.as_slice().to_vec());
+        assert_eq!(
+            row.identity.primary_key().unwrap().as_slice(),
+            &[0, 0x91, 0xfe]
+        );
+        observed_keys.push(row.identity.primary_key().unwrap().as_slice().to_vec());
         for position in 0..row.time.len() {
             observed_times.push(row.time.timestamp(position).unwrap());
             match row.fields.get(0).unwrap().sample(position) {
@@ -1027,7 +1039,10 @@ fn segmented_mixed_fields_emit_every_aligned_position_and_marker() {
             .collect::<Vec<_>>(),
         [10, 20, 30, 40, 100]
     );
-    assert_eq!(decoded[4].primary_key.as_slice(), &[0xde, 0xad]);
+    assert_eq!(
+        decoded[4].identity.primary_key().unwrap().as_slice(),
+        &[0xde, 0xad]
+    );
     assert!(
         matches!(decoded[4].fields.get(0).unwrap().sample(0), SampleRef::Histogram(h) if h.sum.to_bits() == 123.0_f64.to_bits())
     );
@@ -1059,7 +1074,7 @@ fn segmented_mixed_fields_emit_every_aligned_position_and_marker() {
     assert_eq!(
         sliced_rows
             .iter()
-            .map(|row| row.primary_key.as_slice())
+            .map(|row| row.identity.primary_key().unwrap().as_slice())
             .collect::<Vec<_>>(),
         [&[0xee][..], &[0xef][..], &[0xed][..]]
     );
@@ -2928,7 +2943,10 @@ fn decoded_key_and_payload_slices_keep_buffers_alive() {
         decoded[0].fields.get(0).unwrap().sample(1),
         SampleRef::Missing
     ));
-    assert_eq!(decoded[0].primary_key.as_slice(), &[0xaa, 0x10, 0x20, 0xbb]);
+    assert_eq!(
+        decoded[0].identity.primary_key().unwrap().as_slice(),
+        &[0xaa, 0x10, 0x20, 0xbb]
+    );
 }
 
 #[test]
@@ -3468,7 +3486,10 @@ fn cross_chunk_rows_coalesce_into_one_multirow_batch() {
 
     let decoded = decode_batches(&schema, FrameLabelMode::Key, &batches);
     assert_eq!(decoded.len(), 2);
-    assert_eq!(decoded[0].primary_key.as_slice(), &[0xaa]);
+    assert_eq!(
+        decoded[0].identity.primary_key().unwrap().as_slice(),
+        &[0xaa]
+    );
     assert!(!decoded[0].is_last);
     assert_eq!(
         (0..decoded[0].time.len())
@@ -3477,7 +3498,10 @@ fn cross_chunk_rows_coalesce_into_one_multirow_batch() {
         [10, 20]
     );
     assert_float_bits(decoded[0].fields.get(0).unwrap(), &[Some(1.0), None]);
-    assert_eq!(decoded[1].primary_key.as_slice(), &[0xbb]);
+    assert_eq!(
+        decoded[1].identity.primary_key().unwrap().as_slice(),
+        &[0xbb]
+    );
     assert!(decoded[1].is_last);
     assert_eq!(
         (0..decoded[1].time.len())
@@ -3658,7 +3682,7 @@ fn byte_budget_emits_legal_oversized_rows_without_dropping_them() {
     let decoded = decode_batches(&schema, FrameLabelMode::Key, &batches);
     assert_eq!(decoded.len(), 3);
     for (position, row) in decoded.iter().enumerate() {
-        assert_eq!(row.primary_key.as_slice(), &[0x9a]);
+        assert_eq!(row.identity.primary_key().unwrap().as_slice(), &[0x9a]);
         assert_eq!(row.time.timestamp(0), Some(7 + position as i64));
         assert_eq!(row.is_last, position == 2);
         assert_float_bits(row.fields.get(0).unwrap(), &[Some(position as f64 + 1.0)]);
@@ -3705,8 +3729,8 @@ fn byte_budget_flushes_before_exceeding_and_retries_the_pending_row() {
 
     let decoded = decode_batches(&schema, FrameLabelMode::Key, &[emitted, remainder]);
     assert_eq!(decoded.len(), 2);
-    assert_eq!(decoded[0].primary_key.as_slice(), &[1]);
-    assert_eq!(decoded[1].primary_key.as_slice(), &[2]);
+    assert_eq!(decoded[0].identity.primary_key().unwrap().as_slice(), &[1]);
+    assert_eq!(decoded[1].identity.primary_key().unwrap().as_slice(), &[2]);
     assert_eq!(decoded[0].time.timestamp(0), Some(10));
     assert_eq!(decoded[1].time.timestamp(0), Some(20));
     assert_eq!(
@@ -4012,7 +4036,7 @@ fn decoder_reuses_cached_schema_and_rejects_schema_evolution() {
             .unwrap();
     let decoded = key_decoder.decode_raw(&first).unwrap();
     assert_eq!(decoded.len(), 1);
-    assert_eq!(decoded[0].primary_key.as_slice(), &[1]);
+    assert_eq!(decoded[0].identity.primary_key().unwrap().as_slice(), &[1]);
     assert_eq!(
         match decoded[0].fields.get(0).unwrap().dense().unwrap() {
             crate::series::samples::DenseSamplesRef::Float(values) => values.value(0),
@@ -4029,7 +4053,7 @@ fn decoder_reuses_cached_schema_and_rejects_schema_evolution() {
     // The same decoder accepts a later valid batch before the malformed ones below.
     let decoded = key_decoder.decode_raw(&second).unwrap();
     assert_eq!(decoded.len(), 1);
-    assert_eq!(decoded[0].primary_key.as_slice(), &[2]);
+    assert_eq!(decoded[0].identity.primary_key().unwrap().as_slice(), &[2]);
     assert!(decoded[0].is_last);
 
     // Unrelated metadata is not part of the raw frame contract.
@@ -6592,5 +6616,33 @@ mod aggregate_state_histogram_states {
             SeriesFrameDecoder::try_new_aggregate_state(&state, schema, FrameLabelMode::Explicit)
                 .unwrap();
         (batch, decoder)
+    }
+}
+
+#[test]
+fn typed_metric_identity_round_trips_with_explicit_labels() {
+    use crate::series::raw::{MetricSeriesId, SeriesIdentity};
+    let schema = test_schema(&["v"]);
+    let mode = FrameLabelMode::Explicit;
+    let mut chunk = float_chunk(
+        &schema,
+        METRIC_PREFIX,
+        Some(metric(Some("cpu"), &[])),
+        vec![1],
+        vec![Some(2.0)],
+        true,
+    );
+    for identity in [
+        chunk.identity.clone(),
+        SeriesIdentity::Metric(MetricSeriesId {
+            table_id: u32::MAX,
+            tsid: u64::MAX,
+        }),
+    ] {
+        chunk.identity = identity;
+        let frames = pack_raw_series_chunk(&schema, mode, None, &chunk).unwrap();
+        let rows = unpack_raw_series_frame(&schema, mode, None, &frames[0]).unwrap();
+        assert_eq!(chunk.identity, rows[0].identity);
+        assert_eq!(chunk.metric, rows[0].metric);
     }
 }

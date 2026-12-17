@@ -439,10 +439,11 @@ impl RawFloatOutput {
             .map_err(|error| invalid(error.to_string()))?;
         let samples = Samples::from_float(self.values.finish());
         Ok(Some(RawSeriesChunk {
-            primary_key: self
+            identity: self
                 .key
                 .clone()
-                .ok_or_else(|| invalid("missing raw merge key"))?,
+                .ok_or_else(|| invalid("missing raw merge key"))?
+                .into(),
             metric: None,
             time,
             fields: SeriesFields::one(samples),
@@ -557,7 +558,7 @@ mod tests {
         assert_eq!(chunks.len(), 3);
         for (index, chunk) in chunks.iter().enumerate() {
             let range = index * 8..((index + 1) * 8).min(times.len());
-            assert_eq!(chunk.primary_key.as_slice(), b"a");
+            assert_eq!(chunk.identity.primary_key().unwrap().as_slice(), b"a");
             assert_eq!(chunk.time.as_buffer().as_ref(), &times[range.clone()]);
             assert_eq!(chunk.is_last, index == 2);
             let Some(DenseSamplesRef::Float(column)) = chunk.fields.as_slice()[0].dense() else {
@@ -627,12 +628,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(chunks.len(), 3);
-        assert_eq!(chunks[0].primary_key.as_slice(), b"a");
+        assert_eq!(chunks[0].identity.primary_key().unwrap().as_slice(), b"a");
         assert_eq!(chunks[0].time.as_buffer().as_ref(), &[10, 25]);
         assert!(!chunks[0].is_last);
         assert_eq!(chunks[1].time.as_buffer().as_ref(), &[30]);
         assert!(chunks[1].is_last);
-        assert_eq!(chunks[2].primary_key.as_slice(), b"b");
+        assert_eq!(chunks[2].identity.primary_key().unwrap().as_slice(), b"b");
         assert_eq!(chunks[2].time.as_buffer().as_ref(), &[1]);
         assert!(chunks[2].is_last);
     }

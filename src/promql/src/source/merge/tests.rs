@@ -655,7 +655,7 @@ fn label_set_merge_keeps_the_smallest_key_at_a_shared_timestamp() {
     };
     for mut chunks in [pieces(), pieces().into_iter().rev().collect()] {
         let merged = merge(&mut chunks).unwrap();
-        assert_eq!(merged.primary_key.as_slice(), b"a");
+        assert_eq!(merged.identity.primary_key().unwrap().as_slice(), b"a");
         assert_eq!(merged.time.as_buffer().as_ref(), &[1, 2, 3, 4]);
         assert_eq!(
             merged
@@ -717,7 +717,7 @@ fn label_set_merge_prefers_a_live_sample_over_a_stale_marker() {
     ];
     let merged =
         merge_raw_label_set_charging(&schema, &mut chunks, &mut |_| Ok(()), &mut |_| {}).unwrap();
-    assert_eq!(merged.primary_key.as_slice(), b"a");
+    assert_eq!(merged.identity.primary_key().unwrap().as_slice(), b"a");
     let bits = |field: usize| {
         merged
             .fields

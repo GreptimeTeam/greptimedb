@@ -345,8 +345,9 @@ pub fn ensure_column_type(field: &Field, actual: &ArrowDataType) -> Result<()> {
 /// segment carries its index slice and shared table.
 pub fn raw_series_chunk_memory_size(chunk: &RawSeriesChunk) -> usize {
     let bytes = chunk
-        .primary_key
-        .len()
+        .identity
+        .primary_key()
+        .map_or(12, |key| key.len())
         .saturating_add(
             chunk
                 .metric

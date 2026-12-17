@@ -146,6 +146,7 @@ use datatypes::series::frame::{
     FrameContent, FrameLabelMode, LabelDecodeSpec, SeriesFrameDeclaration, SeriesFrameDecoder,
 };
 use datatypes::series::raw::RawSeriesChunk;
+use datatypes::series::raw::SeriesIdentity;
 use datatypes::series::samples::{Series, SeriesSchema};
 use datatypes::series::{SeriesLabels, SeriesOrdering};
 use futures::{Stream, StreamExt};
@@ -2201,7 +2202,7 @@ impl ChainChunk for RawSeriesChunk {
                 })?;
                 Ok(routing.output_labels(labels))
             }
-            _ => Ok(routing.output_key(self.primary_key.as_slice())),
+            _ => Ok(routing.output_key(&self.identity)),
         }
     }
 
@@ -2560,7 +2561,7 @@ impl RawSeriesStream for RawOutputStream {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum OwnerKey {
     Evaluated(ExactIdentity),
-    Raw(Vec<u8>),
+    Raw(SeriesIdentity),
     /// The Prometheus label set every stored series of one [`SeriesRouting::RawLabelSet`] owner
     /// shares.
     RawLabelSet(LabelSet),
@@ -2579,7 +2580,7 @@ fn raw_identity(chunk: &RawSeriesChunk, by_label_set: bool) -> DataFusionResult<
         })?;
         return Ok(OwnerKey::RawLabelSet(label_set(labels)));
     }
-    Ok(OwnerKey::Raw(chunk.primary_key.as_slice().to_vec()))
+    Ok(OwnerKey::Raw(chunk.identity.clone()))
 }
 
 /// The raw identity of one chunk: its complete stored primary key and nothing else.
@@ -2633,7 +2634,7 @@ fn raw_chunk_slice_bytes(chunk: &RawSeriesChunk) -> DataFusionResult<usize> {
         fields_bytes = fields_bytes.saturating_add(field_bytes);
     }
     Ok(std::mem::size_of::<RawSeriesChunk>()
-        .saturating_add(chunk.primary_key.len())
+        .saturating_add(chunk.identity.retained_bytes())
         .saturating_add(metric_bytes)
         .saturating_add(
             chunk
@@ -2663,7 +2664,7 @@ struct PendingGroup {
 fn group_ready(
     group: &PendingGroup,
     eof: &[bool],
-    last_key_from: &[Option<Vec<u8>>],
+    last_key_from: &[Option<SeriesIdentity>],
     ordering: SeriesOrdering,
     completion: IdentityCompletion,
     key: &OwnerKey,
@@ -2820,7 +2821,7 @@ struct RepartitionStream {
     by_label_set: bool,
     groups: BTreeMap<OwnerKey, PendingGroup>,
     eof: Vec<bool>,
-    last_key_from: Vec<Option<Vec<u8>>>,
+    last_key_from: Vec<Option<SeriesIdentity>>,
     eof_metadata: Option<MemoryReservation>,
     inputs: usize,
     output: VecDeque<ReadySeries>,
@@ -3262,7 +3263,7 @@ impl Stream for RepartitionStream {
                                                 .sum::<usize>(),
                                         )
                                 }
-                                OwnerKey::Raw(key) => key.capacity(),
+                                OwnerKey::Raw(key) => key.retained_bytes(),
                                 OwnerKey::RawLabelSet(labels) => labels
                                     .capacity()
                                     .saturating_mul(std::mem::size_of::<(Arc<str>, Arc<str>)>())
@@ -3466,7 +3467,7 @@ impl Routing {
         (hasher.finish() % self.outputs as u64) as usize
     }
 
-    fn output_key(&self, key: &[u8]) -> usize {
+    fn output_key(&self, key: &(impl Hash + ?Sized)) -> usize {
         let mut hasher = XxHash64::with_seed(self.seed);
         key.hash(&mut hasher);
         (hasher.finish() % self.outputs as u64) as usize

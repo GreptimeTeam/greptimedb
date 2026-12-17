@@ -135,7 +135,7 @@ impl NativeChunk {
 /// fields.
 pub(crate) fn raw_bytes(chunk: &RawSeriesChunk) -> usize {
     std::mem::size_of::<RawSeriesChunk>()
-        .saturating_add(buffer_bytes(&chunk.primary_key))
+        .saturating_add(chunk.identity.retained_bytes())
         .saturating_add(chunk.metric.as_ref().map_or(0, metric_bytes))
         .saturating_add(buffer_bytes(chunk.time.as_buffer().inner()))
         .saturating_add(fields_bytes(&chunk.fields))
@@ -722,8 +722,7 @@ impl InstantRuntime {
     /// series is open.
     fn push(&mut self, chunk: RawSeriesChunk) -> Result<Option<EvaluatedChunk>> {
         if let Some(open) = self.chunks.first()
-            && (open.primary_key.as_slice() != chunk.primary_key.as_slice()
-                || open.metric != chunk.metric)
+            && (open.identity != chunk.identity || open.metric != chunk.metric)
         {
             return Err(series_changed());
         }

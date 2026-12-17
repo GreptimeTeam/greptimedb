@@ -7007,11 +7007,13 @@ async fn raw_matching_routing_groups_by_match_key() {
         let mut stream = unpack_raw_series(frames, Some(raw_schema())).expect("frame decodes");
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.expect("matching-routed raw stream succeeds");
-            identities.insert(chunk.primary_key.as_slice().to_vec());
+            identities.insert(chunk.identity.primary_key().unwrap().as_slice().to_vec());
             if !chunk.is_last {
                 continue;
             }
-            if [b"ka".to_vec(), b"kb".to_vec()].contains(&chunk.primary_key.as_slice().to_vec()) {
+            if [b"ka".to_vec(), b"kb".to_vec()]
+                .contains(&chunk.identity.primary_key().unwrap().as_slice().to_vec())
+            {
                 assert_eq!(
                     output, expected_owner,
                     "identity must use its match-key owner"
@@ -7309,11 +7311,11 @@ async fn an_ordered_frame_publishes_a_key_its_inputs_have_passed() {
             .expect("`a` publishes without EOF")
             .expect("`a` arrives")
             .expect("valid frame");
-        rows.entry(chunk.primary_key.to_vec())
+        rows.entry(chunk.identity.primary_key().unwrap().to_vec())
             .or_default()
             .extend(chunk.time.as_buffer().iter().copied());
         if chunk.is_last {
-            closed.insert(chunk.primary_key.to_vec());
+            closed.insert(chunk.identity.primary_key().unwrap().to_vec());
         }
     }
     assert_eq!(
@@ -7369,7 +7371,7 @@ async fn an_ordered_watermark_lets_an_identity_publish_without_input_eof() {
         .expect("`a` publishes although no input ended")
         .expect("`a` arrives")
         .expect("valid frame");
-    assert_eq!(b"a", first.primary_key.as_slice());
+    assert_eq!(b"a", first.identity.primary_key().unwrap().as_slice());
     switch.open();
     while stream.next().await.is_some() {}
 }
@@ -7411,7 +7413,7 @@ async fn an_ordered_identity_waits_for_an_input_that_has_not_passed_the_key() {
         .expect("the opened input lets the output proceed")
         .expect("`a` publishes")
         .expect("valid frame");
-    assert_eq!(b"a", chunk.primary_key.as_slice());
+    assert_eq!(b"a", chunk.identity.primary_key().unwrap().as_slice());
     assert!(chunk.is_last);
 }
 
@@ -7443,7 +7445,7 @@ async fn raw_identity_groups_by_primary_key_not_labels() {
     );
     let keys: std::collections::HashSet<Vec<u8>> = chunks
         .iter()
-        .map(|chunk| chunk.primary_key.as_slice().to_vec())
+        .map(|chunk| chunk.identity.primary_key().unwrap().as_slice().to_vec())
         .collect();
     assert_eq!(chunks.len(), 2, "one chunk is emitted per primary key");
     assert_eq!(keys, [b"k1".to_vec(), b"k2".to_vec()].into_iter().collect());
