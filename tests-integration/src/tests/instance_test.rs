@@ -25,7 +25,7 @@ use common_recordbatch::util;
 use common_test_util::recordbatch::check_output_stream;
 use datanode::region_server::RegionServer;
 use datatypes::arrow::array::{
-    ArrayRef, AsArray, StringArray, TimestampMillisecondArray, UInt64Array,
+    Array, ArrayRef, AsArray, StringArray, TimestampMillisecondArray, UInt64Array,
 };
 use frontend::error::Error;
 use frontend::instance::Instance;
@@ -49,10 +49,6 @@ use crate::tests::test_util::{
 };
 
 /// One point per minute from 20 to 65 minutes past the epoch, in milliseconds.
-///
-/// The window starts on a chunk bound because chunk bounds are canonical: a chunk
-/// is twenty steps, so its bounds are multiples of twenty minutes and a window
-/// that does not start on one holds no whole chunk.
 fn cache_ts_ms() -> Vec<i64> {
     (20..=65).map(|minute| minute * 60_000).collect()
 }
@@ -139,12 +135,11 @@ fn cache_range_query(query: &str) -> PromRangeQuery<'_> {
     PromRangeQuery::new(query, "1200", "3900", "60", "60")
 }
 
-/// A repeated range is served from memory, except the part inside the tail: the
-/// 20..39 minute points are one whole chunk, 40..43 the partial chunk that is never
-/// keyed as a whole one, and 44..65 the tail.
+/// A repeated range is served from memory, except the part inside the tail: the 20..43
+/// minute points are one stored span, and 44..65 are the tail.
 ///
 /// A row written after the fill separates the two paths: the tail re-reads storage
-/// and reports it, the cached chunk keeps answering what it read.
+/// and reports it, the stored span keeps answering what it read until it reaches the ttl.
 #[tokio::test]
 async fn test_rollup_cache_ttl_hit_and_tail_bypass() {
     let instance =
@@ -165,17 +160,17 @@ async fn test_rollup_cache_ttl_hit_and_tail_bypass() {
     assert_eq!(
         1,
         cache.entry_count(),
-        "the request filled the one whole chunk before the tail"
+        "the request filled the one span before the tail"
     );
 
-    // The same range again: the whole chunk is served from memory, and the spans
-    // outside it (the 40..43 minute edge and the 44..65 minute tail) are executed.
+    // The same range again: the stored span is served from memory and the 44..65 minute
+    // tail is executed.
     let warm = promql_range_points(&app, &query).await;
     assert_eq!(cache_answer(1.0, &[]), warm);
-    assert_eq!(1, cache.hit_count(), "the repeat hit the one chunk");
+    assert_eq!(1, cache.hit_count(), "the repeat hit the one span");
     assert_eq!(1, cache.entry_count(), "a hit stores nothing new");
 
-    // Two rows move: one inside the cached chunk, one inside the tail.
+    // Two rows move: one inside the stored span, one inside the tail.
     write_cache_point(&frontend, "cache_hit", 30, 2.5).await;
     write_cache_point(&frontend, "cache_hit", 44, 2.5).await;
     assert!(
@@ -189,13 +184,9 @@ async fn test_rollup_cache_ttl_hit_and_tail_bypass() {
     assert_eq!(
         cache_answer(1.0, &[(44, 2.5)]),
         after_write,
-        "the tail re-read storage, the cached chunk answered what it read"
+        "the tail re-read storage, the stored span answered what it read"
     );
-    assert_eq!(
-        2,
-        cache.hit_count(),
-        "the second repeat hit the chunk again"
-    );
+    assert_eq!(2, cache.hit_count(), "the second repeat hit the span again");
     assert_eq!(1, cache.entry_count(), "the tail filled nothing");
 }
 
@@ -214,24 +205,24 @@ async fn test_rollup_cache_reset_and_nocache() {
     let app = prometheus_http_app(&frontend);
     let query = cache_range_query("sum(cache_reset)");
 
-    // Two whole chunks cover 20..59 minutes, and the 60th minute starts a third
-    // one the request does not fill, so 60..65 are read directly.
-    let chunks = 2;
+    // Every point is older than the wall-clock tail, so one span covers the whole range
+    // and the cold request fills it.
+    let spans = 1;
     let cold = promql_range_points(&app, &query).await;
     assert_eq!(cache_answer(1.0, &[]), cold, "one point per minute");
     assert_eq!(0, cache.hit_count(), "a cold request serves nothing");
-    assert_eq!(chunks, cache.entry_count(), "and fills both chunks");
+    assert_eq!(spans, cache.entry_count(), "and fills the span it read");
 
     let warm = promql_range_points(&app, &query).await;
     assert_eq!(cache_answer(1.0, &[]), warm);
     assert_eq!(
-        chunks,
+        spans,
         cache.hit_count(),
-        "the repeat is served from both chunks"
+        "the repeat is served from the span"
     );
-    assert_eq!(chunks, cache.entry_count(), "a hit stores nothing new");
+    assert_eq!(spans, cache.entry_count(), "a hit stores nothing new");
 
-    // Move a row of the cached chunk, so a request that reads storage can be told
+    // Move a row of the stored span, so a request that reads storage can be told
     // apart from one that answers from memory.
     write_cache_point(&frontend, "cache_reset", 30, 2.5).await;
 
@@ -244,11 +235,11 @@ async fn test_rollup_cache_reset_and_nocache() {
         "the request after the reset reports what storage holds now"
     );
     assert_eq!(
-        chunks,
+        spans,
         cache.hit_count(),
         "that request served nothing from memory"
     );
-    assert_eq!(chunks, cache.entry_count(), "and filled the chunks again");
+    assert_eq!(spans, cache.entry_count(), "and filled the span again");
 
     write_cache_point(&frontend, "cache_reset", 30, 3.5).await;
     let bypassed =
@@ -258,8 +249,8 @@ async fn test_rollup_cache_reset_and_nocache() {
         bypassed,
         "nocache=1 reads storage instead of the entry"
     );
-    assert_eq!(chunks, cache.hit_count(), "nocache=1 hit neither chunk");
-    assert_eq!(chunks, cache.entry_count(), "and left both chunks in place");
+    assert_eq!(spans, cache.hit_count(), "nocache=1 hit no span");
+    assert_eq!(spans, cache.entry_count(), "and left the span in place");
 
     let served = promql_range_points(&app, &query).await;
     assert_eq!(
@@ -268,9 +259,9 @@ async fn test_rollup_cache_reset_and_nocache() {
         "the entry outlived the bypassing request"
     );
     assert_eq!(
-        2 * chunks,
+        2 * spans,
         cache.hit_count(),
-        "the request after it hit both chunks"
+        "the request after it hit the span again"
     );
 }
 
@@ -4618,7 +4609,7 @@ async fn test_exemplar_preserves_physical_table_routing(#[case] batching: bool) 
             );
         }
         let output = execute_sql(frontend, &format!(
-            "SELECT count(*) FROM {METRICS_EXEMPLARS_TABLE} e JOIN physical_a m ON e.__table_id = m.__table_id AND e.__tsid = m.__tsid WHERE e.greptime_metric = 'routed_{version}_a'"
+            "SELECT count(*) FROM {METRICS_EXEMPLARS_TABLE} e JOIN physical_a m ON e.__table_id = m.__table_id AND e.job = m.job WHERE e.greptime_metric = 'routed_{version}_a'"
         )).await;
         check_output_stream(
             output.data,
@@ -4894,17 +4885,13 @@ async fn test_exemplar_source_identity_policy() {
         "CREATE TABLE ordinary_source (ts TIMESTAMP TIME INDEX, val DOUBLE)",
     )
     .await;
+    // Exemplars of an unresolvable source are dropped instead of failing the write.
     for name in ["missing_source", "ordinary_source"] {
-        let error = frontend
+        let output = frontend
             .write_exemplars_prepared(request(name), QueryContext::arc())
             .await
-            .unwrap_err();
-        assert!(
-            error
-                .output_msg()
-                .contains("existing logical metric-engine table"),
-            "{error:?}"
-        );
+            .unwrap();
+        assert!(matches!(output.data, OutputData::AffectedRows(0)));
     }
     assert!(
         frontend
@@ -4955,6 +4942,8 @@ async fn test_exemplar_source_identity_policy() {
         replacement, after,
         "reconciliation must not alter a replacement table"
     );
+    // The captured table is gone and has no route left, so the write keeps its captured id
+    // instead of falling back to the current table of the same name.
     frontend
         .write_exemplars_with_sources(
             request("metric_source"),
@@ -5007,6 +4996,202 @@ async fn test_exemplar_source_identity_policy() {
         })
         .collect::<Vec<_>>();
     assert_eq!(ids, vec![source.table_id(), replacement.table_id()]);
+}
+
+/// The `(__table_id, __tsid)` the series of `physical` is stored under in its data region.
+async fn stored_series_identity(frontend: &Arc<Instance>, physical: &str) -> (u32, u64) {
+    series_identity(
+        frontend,
+        &format!("SELECT __table_id, __tsid FROM {physical}"),
+        physical,
+    )
+    .await
+}
+
+/// The `(__table_id, __tsid)` the exemplar of `metric` is stored under.
+async fn exemplar_series_identity(frontend: &Arc<Instance>, metric: &str) -> (u32, u64) {
+    series_identity(
+        frontend,
+        &format!(
+            "SELECT __table_id, __tsid FROM {METRICS_EXEMPLARS_TABLE} WHERE greptime_metric='{metric}'"
+        ),
+        metric,
+    )
+    .await
+}
+
+/// Returns the single `(table id, series id)` row of `sql`.
+async fn series_identity(frontend: &Arc<Instance>, sql: &str, what: &str) -> (u32, u64) {
+    let output = execute_sql(frontend, sql).await;
+    let OutputData::Stream(stream) = output.data else {
+        panic!("expected a stream")
+    };
+    let batches = util::collect_batches(stream).await.unwrap();
+    let rows = batches
+        .iter()
+        .flat_map(|batch| {
+            let table_ids = batch
+                .column(0)
+                .as_primitive::<datatypes::arrow::datatypes::UInt32Type>();
+            let tsids = batch
+                .column(1)
+                .as_primitive::<datatypes::arrow::datatypes::UInt64Type>();
+            (0..batch.num_rows())
+                .map(|row| (table_ids.value(row), tsids.value(row)))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    // An exemplar table holds one row per exemplar, so the same identity can occur more than
+    // once: what has to be unique is the identity, not the row count.
+    let mut distinct = rows.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(
+        1,
+        distinct.len(),
+        "{what}: expected one series, got {rows:?}"
+    );
+    distinct[0]
+}
+
+/// Creates a physical metric table in `sst_format` and one logical table with label `host`.
+async fn create_metric_tables(frontend: &Arc<Instance>, physical: &str, sst_format: Option<&str>) {
+    let format = sst_format
+        .map(|format| format!(", 'sst_format'='{format}'"))
+        .unwrap_or_default();
+    execute_sql(
+        frontend,
+        &format!(
+            "CREATE TABLE {physical} (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric \
+             WITH ('physical_metric_table'=''{format})"
+        ),
+    )
+    .await;
+    execute_sql(
+        frontend,
+        &format!(
+            "CREATE TABLE {physical}_logical (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING \
+             PRIMARY KEY) ENGINE=metric WITH ('on_physical_table'='{physical}')"
+        ),
+    )
+    .await;
+}
+
+/// Every exemplar stores the fixed XXH3 id of its source labels, whatever format the source's
+/// regions use, and a flat source's own rows keep the id they were written with.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_exemplar_series_identity_uses_the_fixed_hash() {
+    use std::collections::BTreeMap;
+
+    use operator::insert::TsidHash;
+    use servers::exemplar::query::Query;
+    use servers::exemplar::{Exemplar, ExemplarBatch};
+    use servers::prometheus_handler::PrometheusHandler;
+    use servers::query_handler::PromStoreProtocolHandler;
+
+    use crate::standalone::GreptimeDbStandaloneBuilder;
+
+    let instance = GreptimeDbStandaloneBuilder::new("exemplar_tsid_fixed_hash")
+        .build()
+        .await;
+    let frontend = instance.fe_instance();
+    for (physical, sst_format) in [("phy_flat", None), ("phy_narthex", Some("narthex"))] {
+        create_metric_tables(frontend, physical, sst_format).await;
+    }
+
+    let series_labels = || Arc::new(BTreeMap::from([("host".to_string(), "host1".to_string())]));
+    let batch = ExemplarBatch::try_new(vec![
+        Exemplar {
+            metric: "phy_flat_logical".into(),
+            series_labels: series_labels(),
+            timestamp: 1,
+            value: 1.0,
+            labels: BTreeMap::new(),
+        },
+        Exemplar {
+            metric: "phy_narthex_logical".into(),
+            series_labels: series_labels(),
+            timestamp: 2,
+            value: 2.0,
+            labels: BTreeMap::new(),
+        },
+    ])
+    .unwrap();
+    let output = frontend
+        .write_exemplars_prepared(batch, QueryContext::arc())
+        .await
+        .unwrap();
+    assert!(
+        matches!(output.data, OutputData::AffectedRows(2)),
+        "expected two stored exemplars"
+    );
+    // The samples of the same series, written the way an ordinary metric write hashes them.
+    for physical in ["phy_flat", "phy_narthex"] {
+        execute_sql(
+            frontend,
+            &format!("INSERT INTO {physical}_logical VALUES ('host1', 3, 3.0)"),
+        )
+        .await;
+        execute_sql(frontend, &format!("ADMIN flush_table('{physical}')")).await;
+    }
+    execute_sql(frontend, "ADMIN flush_table('greptime_metrics_exemplars')").await;
+
+    let expected = TsidHash::Xxh3.tsid_from_sorted_tags([("host", "host1")].into_iter());
+    for (metric, physical, keeps_identity) in [
+        ("phy_flat_logical", "phy_flat", false),
+        ("phy_narthex_logical", "phy_narthex", true),
+    ] {
+        let (table_id, tsid) = exemplar_series_identity(frontend, metric).await;
+        assert_eq!(
+            tsid, expected,
+            "{metric} must store the fixed XXH3 series id"
+        );
+        let (stored_table_id, stored_tsid) = stored_series_identity(frontend, physical).await;
+        assert_eq!(
+            table_id, stored_table_id,
+            "{metric} must keep its source table id"
+        );
+        assert_eq!(
+            stored_tsid == tsid,
+            keeps_identity,
+            "{metric}: stored {stored_tsid}, exemplar {tsid}"
+        );
+    }
+    assert_eq!(
+        stored_series_identity(frontend, "phy_flat").await.1,
+        TsidHash::Fxhash.tsid_from_sorted_tags([("host", "host1")].into_iter()),
+        "a flat metric table keeps the id its samples were written with"
+    );
+
+    let query = Query::parse(
+        "phy_flat_logical + phy_narthex_logical".into(),
+        "0",
+        "0.000001",
+        "public",
+    )
+    .unwrap();
+    let mut read_back = frontend
+        .query_exemplars(query, QueryContext::arc())
+        .await
+        .unwrap();
+    read_back.sort_by(|a, b| a.series_labels["__name__"].cmp(&b.series_labels["__name__"]));
+    let read_back = read_back
+        .iter()
+        .map(|series| {
+            (
+                series.series_labels["__name__"].clone(),
+                series.series_labels[store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME]
+                    .clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        read_back,
+        [
+            ("phy_flat_logical".to_string(), expected.to_string()),
+            ("phy_narthex_logical".to_string(), expected.to_string()),
+        ]
+    );
 }
 
 #[rstest]
@@ -5469,12 +5654,11 @@ async fn test_exemplar_source_tag_reconciliation() {
     let mut ctx = QueryContext::arc().fork();
     ctx.set_extension(AUTO_CREATE_TABLE_KEY, "false");
     let blocked = ExemplarBatch::try_new(vec![exemplar("first", "blocked", "present")]).unwrap();
-    assert!(
-        frontend
-            .write_exemplars_prepared(blocked, Arc::new(ctx))
-            .await
-            .is_err()
-    );
+    let output = frontend
+        .write_exemplars_prepared(blocked, Arc::new(ctx))
+        .await
+        .unwrap();
+    assert!(matches!(output.data, OutputData::AffectedRows(0)));
     assert!(ExemplarBatch::try_new(vec![exemplar("first", "__table_id", "present")]).is_err());
     let after = get_table(frontend, "first").await.table_info();
     assert_eq!(source, after);
@@ -6294,12 +6478,11 @@ async fn test_exemplar_concurrent_ddl_and_precreated_contract() {
         .await;
     let frontend = disabled.fe_instance();
     create_exemplar_source(frontend, "public", "concurrent").await;
-    assert!(
-        frontend
-            .write_exemplars_prepared(request("tag".into(), 0), QueryContext::arc())
-            .await
-            .is_err()
-    );
+    let output = frontend
+        .write_exemplars_prepared(request("tag".into(), 0), QueryContext::arc())
+        .await
+        .unwrap();
+    assert!(matches!(output.data, OutputData::AffectedRows(0)));
     assert!(
         frontend
             .catalog_manager()
@@ -6325,15 +6508,11 @@ async fn test_exemplar_concurrent_ddl_and_precreated_contract() {
             )
             .await;
         }
-        let error = frontend
+        let output = frontend
             .write_exemplars_prepared(request("host".into(), 0), QueryContext::arc())
             .await
-            .unwrap_err();
-        assert_eq!(error.status_code(), StatusCode::InvalidArguments);
-        assert!(
-            error.output_msg().contains("is missing tag host"),
-            "{error}"
-        );
+            .unwrap();
+        assert!(matches!(output.data, OutputData::AffectedRows(0)));
     }
 }
 

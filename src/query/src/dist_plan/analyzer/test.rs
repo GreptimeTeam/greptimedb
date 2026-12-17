@@ -41,7 +41,7 @@ use datafusion_expr::{
 };
 use datafusion_functions::datetime::date_bin;
 use datafusion_functions::datetime::expr_fn::now;
-use datafusion_functions::unicode::expr_fn::substring;
+use datafusion_functions::unicode::expr_fn::{character_length, substring};
 use datatypes::data_type::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, SchemaBuilder, SchemaRef};
 use datatypes::series::SeriesOrdering;
@@ -2569,6 +2569,45 @@ fn transform_aggregator() {
         \n  TableScan: t\
         \n]]";
     assert_eq!(expected, result.to_string());
+}
+
+#[test]
+fn distinct_outer_projection_preserves_global_keys() {
+    let input = LogicalPlanBuilder::from(aliased_scan("s"))
+        .project([col("pk1"), col("pk2")])
+        .unwrap()
+        .distinct()
+        .unwrap()
+        .alias("q")
+        .unwrap()
+        .build()
+        .unwrap();
+
+    for (exprs, push_down) in [
+        (vec![col("pk1"), col("pk2")], true),
+        (vec![col("pk1")], false),
+        (
+            vec![col("pk1"), character_length(col("pk2")).alias("n")],
+            false,
+        ),
+    ] {
+        let plan = LogicalPlanBuilder::from(input.clone())
+            .project(exprs)
+            .unwrap()
+            .build()
+            .unwrap();
+        let result = analyzer()
+            .analyze(plan.clone(), &ConfigOptions::default())
+            .unwrap();
+        let remote = find_merge_scan(&result).unwrap().input();
+        assert_eq!(remote, if push_down { &plan } else { &input }, "{result}");
+        assert!(
+            result
+                .exists(|node| Ok(matches!(node, LogicalPlan::Distinct(_))))
+                .unwrap(),
+            "{result}"
+        );
+    }
 }
 
 #[test]

@@ -21,19 +21,19 @@ use std::time::Instant;
 
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datatypes::arrow::array::{
-    ArrayRef, BinaryArray, DictionaryArray, Float64Array, Int64Array, TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt32Array,
-    UInt64Array, new_null_array,
+    Array, ArrayRef, BinaryArray, DictionaryArray, Float64Array, Int64Array,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray, UInt32Array, UInt64Array, new_null_array,
 };
 use datatypes::arrow::buffer::{Buffer, ScalarBuffer};
 use datatypes::arrow::compute::{cast, take};
 use datatypes::arrow::datatypes::{DataType, SchemaRef, UInt32Type};
 use datatypes::arrow::record_batch::{RecordBatch, RecordBatchOptions};
-use futures::TryStreamExt;
 use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStore;
 use snafu::ResultExt;
-use store_api::storage::consts;
+use store_api::storage::{RegionId, SequenceNumber, consts};
 use tokio::sync::OnceCell;
 
 use crate::cache::columnar::{
@@ -41,25 +41,25 @@ use crate::cache::columnar::{
 };
 use crate::error::{ComputeArrowSnafu, NewRecordBatchSnafu, OpenDalSnafu, Result};
 use crate::metrics::ColumnarReadMetrics;
-use crate::series_index::artifact::ArtifactFormat;
 use crate::series_index::format::{
     FloatPutBlock, MergeSamples, PutSequence, SampleKeySelection, SampleTimeView, SampleTimestamps,
     SamplesBatch, SamplesFormatReader, SamplesReadRequest,
 };
-use crate::series_index::identity::{ExactSeriesKey, IdentityEncoding};
+use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::bulk::NarthexBulkPart;
 use crate::series_index::samples::metadata::{
     self, Areas, Block, BlockOrder, Bounds, Column, Page, PageReference,
 };
 use crate::series_index::samples::{
-    FLOAT64_ENCODING, Manifest, MetricSeriesId, SHUFFLED_FLOAT64_ENCODING, TimestampUnit,
-    ValueColumn, codec, histogram, invalid, require, unsupported,
+    FLOAT64_ENCODING, Manifest, MetricSeriesId, PartDescriptor, SHUFFLED_FLOAT64_ENCODING,
+    SamplesSchema, TimestampUnit, ValueColumn, codec, histogram, invalid, require, unsupported,
 };
 use crate::series_index::samples::{SamplesLayout, ipc_pages};
 use crate::sst::file::{FileFormat, FileHandle, NarthexSamplePartMeta, NarthexSamplesMeta};
 use crate::sst::location;
 
 pub(crate) struct SamplesDescriptor {
+    use_file_sequence: bool,
     inventory: NarthexSamplesMeta,
     tail_groups: Arc<Vec<metadata::PartTailIndex>>,
     manifest: Arc<Manifest>,
@@ -117,87 +117,147 @@ fn decode_nonnull_float_column(
     }
 }
 
+/// Decodes the blocks of a [NarthexBulkPart], one batch per block.
+pub(crate) struct NarthexBlocks {
+    part: NarthexBulkPart,
+    schema: SchemaRef,
+    next: usize,
+}
+
+impl NarthexBlocks {
+    /// Advances to the next block whose primary key and row count `keep` accepts, without
+    /// decoding the blocks it passes over. Returns false when no block is left.
+    pub(crate) fn seek(
+        &mut self,
+        keep: &mut dyn FnMut(&[u8], usize) -> Result<bool>,
+    ) -> Result<bool> {
+        while let Some((_, block)) = self.part.0.blocks.get(self.next) {
+            match keep(self.part.key_bytes(block), block.rows as usize) {
+                Ok(true) => return Ok(true),
+                Ok(false) => self.next += 1,
+                Err(e) => {
+                    self.next += 1;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Decodes the block [Self::seek] stopped at and moves past it.
+    pub(crate) fn decode(&mut self) -> Result<RecordBatch> {
+        let (i, block) = &self.part.0.blocks[self.next];
+        self.next += 1;
+        decode_block(
+            &self.part,
+            &self.schema,
+            *i,
+            block,
+            self.part.key_bytes(block),
+        )
+    }
+}
+
 impl NarthexBulkPart {
-    pub(crate) fn read(
-        &self,
-        schema: SchemaRef,
-    ) -> impl Iterator<Item = Result<RecordBatch>> + Send + use<> {
-        let part = self.clone();
-        (0..part.0.blocks.len()).map(move |index| {
-            let (i, block) = &part.0.blocks[index];
-            let key = part.key(block);
-            let rows = block.rows as usize;
-            let columns = schema
-                .fields()
-                .iter()
-                .map(|field| -> Result<ArrayRef> {
-                    let ty = field.data_type();
-                    let name = field.name().as_str();
-                    if name == consts::PRIMARY_KEY_COLUMN_NAME {
-                        let keys = DictionaryArray::<UInt32Type>::new(
-                            UInt32Array::from(vec![0; rows]),
-                            Arc::new(BinaryArray::from_iter_values([&key])),
-                        );
-                        return cast(&keys, ty).context(ComputeArrowSnafu);
-                    }
-                    let (role, id) = match name {
-                        consts::SEQUENCE_COLUMN_NAME => (2, 0),
-                        consts::OP_TYPE_COLUMN_NAME => (3, 0),
-                        _ if matches!(ty, DataType::Timestamp(_, _)) => (1, 0),
-                        _ => (
-                            4,
-                            part.0
-                                .fields
-                                .iter()
-                                .find(|f| f.name == name)
-                                .ok_or_else(|| invalid("unknown bulk samples field"))?
-                                .column_id,
-                        ),
-                    };
-                    let Some(col) = block
-                        .columns
-                        .iter()
-                        .find(|c| c.role == role && (role != 4 || c.id == id))
-                    else {
-                        return Ok(new_null_array(ty, rows));
-                    };
-                    let payload = col.payload;
-                    let bytes = payload.unpack(
-                        &part.0.parts[*i].bytes[payload.offset as usize..payload.end()? as usize],
-                    )?;
-                    match role {
-                        1 => {
-                            let times = codec::decode_numbers(&bytes, payload.encoding, rows)?
-                                .into_iter()
-                                .map(|v| v as i64)
-                                .collect::<Vec<_>>();
-                            cast(&Int64Array::from(times), ty).context(ComputeArrowSnafu)
-                        }
-                        2 => Ok(Arc::new(UInt64Array::from(codec::decode_numbers(
-                            &bytes,
-                            payload.encoding,
-                            rows,
-                        )?))),
-                        3 => Ok(Arc::new(codec::decode_operations(
-                            &bytes,
-                            payload.encoding,
-                            rows,
-                        )?)),
-                        _ if *ty == DataType::Float64 => {
-                            decode_float_column(&bytes, payload.encoding, rows, col.nulls, 0..rows)
-                        }
-                        _ => Ok(Arc::new(histogram::decode(&bytes, ty, rows, col.nulls)?)),
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?;
-            RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)
+    pub(crate) fn blocks(&self, schema: SchemaRef) -> NarthexBlocks {
+        NarthexBlocks {
+            part: self.clone(),
+            schema,
+            next: 0,
+        }
+    }
+
+    /// Decodes the in-memory sample blocks one batch at a time.
+    pub(crate) fn read(&self, schema: SchemaRef) -> impl Iterator<Item = Result<RecordBatch>> {
+        let mut blocks = self.blocks(schema);
+        std::iter::from_fn(move || match blocks.seek(&mut |_, _| Ok(true)) {
+            Ok(true) => Some(blocks.decode()),
+            Ok(false) => None,
+            Err(e) => Some(Err(e)),
         })
     }
+}
+
+fn decode_block(
+    part: &NarthexBulkPart,
+    schema: &SchemaRef,
+    i: usize,
+    block: &Block,
+    key: &[u8],
+) -> Result<RecordBatch> {
+    let rows = block.rows as usize;
+    let columns = schema
+        .fields()
+        .iter()
+        .map(|field| -> Result<ArrayRef> {
+            let ty = field.data_type();
+            let name = field.name().as_str();
+            if name == consts::PRIMARY_KEY_COLUMN_NAME {
+                let keys = DictionaryArray::<UInt32Type>::new(
+                    UInt32Array::from(vec![0; rows]),
+                    Arc::new(BinaryArray::from_iter_values([key])),
+                );
+                if Array::data_type(&keys) == ty {
+                    return Ok(Arc::new(keys));
+                }
+                return cast(&keys, ty).context(ComputeArrowSnafu);
+            }
+            let (role, id) = match name {
+                consts::SEQUENCE_COLUMN_NAME => (2, 0),
+                consts::OP_TYPE_COLUMN_NAME => (3, 0),
+                _ if matches!(ty, DataType::Timestamp(_, _)) => (1, 0),
+                _ => (
+                    4,
+                    part.0
+                        .fields
+                        .iter()
+                        .find(|f| f.name == name)
+                        .ok_or_else(|| invalid("unknown bulk samples field"))?
+                        .column_id,
+                ),
+            };
+            let Some(col) = block
+                .columns
+                .iter()
+                .find(|c| c.role == role && (role != 4 || c.id == id))
+            else {
+                return Ok(new_null_array(ty, rows));
+            };
+            let payload = col.payload;
+            let bytes = payload
+                .unpack(&part.0.parts[i].bytes[payload.offset as usize..payload.end()? as usize])?;
+            match role {
+                1 => {
+                    let times = codec::decode_numbers(&bytes, payload.encoding, rows)?
+                        .into_iter()
+                        .map(|v| v as i64)
+                        .collect::<Vec<_>>();
+                    cast(&Int64Array::from(times), ty).context(ComputeArrowSnafu)
+                }
+                2 => Ok(Arc::new(UInt64Array::from(codec::decode_numbers(
+                    &bytes,
+                    payload.encoding,
+                    rows,
+                )?))),
+                3 => Ok(Arc::new(codec::decode_operations(
+                    &bytes,
+                    payload.encoding,
+                    rows,
+                )?)),
+                _ if *ty == DataType::Float64 => {
+                    decode_float_column(&bytes, payload.encoding, rows, col.nulls, 0..rows)
+                }
+                _ => Ok(Arc::new(histogram::decode(&bytes, ty, rows, col.nulls)?)),
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)
 }
 
 type PartReaders = Arc<Vec<OnceCell<ObjectReader>>>;
 
 pub(crate) struct SamplesReader {
+    use_file_sequence: bool,
     tail_groups: Arc<Vec<metadata::PartTailIndex>>,
     store: ObjectStore,
     manifest: Arc<Manifest>,
@@ -208,6 +268,17 @@ pub(crate) struct SamplesReader {
     prefix: Arc<str>,
 }
 impl SamplesReader {
+    /// A foreign file belongs to a different sequence domain. A local file's sequence is
+    /// normally only an upper bound; substitute it only when the producer opted in.
+    pub(crate) fn sequence_override(&self, target: RegionId) -> Option<SequenceNumber> {
+        let file = self.handle.meta_ref();
+        if file.region_id != target || (!file.preserve_row_sequence && self.use_file_sequence) {
+            file.sequence.map(|seq| seq.get())
+        } else {
+            None
+        }
+    }
+
     pub(crate) async fn open_cached(
         store: ObjectStore,
         handle: FileHandle,
@@ -218,7 +289,7 @@ impl SamplesReader {
         require(file.valid_inventory(), "invalid sample tail inventory")?;
         let samples = samples_meta(&handle)?;
         let identity = MetadataIdentity::SamplesTails(handle.file_id());
-        let prefix: Arc<str> = location::narthex_file_dir(region_dir, file.file_id).into();
+        let prefix: Arc<str> = location::narthex_samples_dir(region_dir, file.file_id).into();
         // Object readers stay scan-local. The shared cache keeps only metadata.
         let opened_parts = Arc::new(OnceLock::new());
         let loader_parts = opened_parts.clone();
@@ -283,6 +354,7 @@ impl SamplesReader {
             handle,
             parts,
             prefix,
+            use_file_sequence: descriptor.use_file_sequence,
             tail_groups: descriptor.tail_groups.clone(),
             manifest: descriptor.manifest.clone(),
             schema: descriptor.schema.clone(),
@@ -308,6 +380,7 @@ impl SamplesReader {
         let file = handle.meta_ref();
         let samples = samples_meta(&handle)?;
         let mut manifest: Option<Manifest> = None;
+        let mut use_file_sequence = true;
         let mut directories = Vec::with_capacity(samples.parts.len());
         let mut readers = Vec::with_capacity(samples.parts.len());
         let mut metrics = ColumnarReadMetrics::default();
@@ -331,7 +404,7 @@ impl SamplesReader {
             let reader = ObjectReader::open(
                 cache,
                 Some(&handle),
-                crate::cache::file_cache::FileType::Samples(Some(part_id)),
+                crate::cache::file_cache::FileType::Samples(part_id),
                 &store,
                 &path,
                 part.file_size,
@@ -351,41 +424,37 @@ impl SamplesReader {
             let started = Instant::now();
             let (directory, descriptor) = metadata::decode_part_tail(&tail)?;
             let directory_len = directory.len();
-            let mut descriptor: Manifest = serde_json::from_slice(descriptor)
+            let descriptor: PartDescriptor<SamplesSchema> = serde_json::from_slice(descriptor)
                 .map_err(|error| invalid(format!("invalid sample tail descriptor: {error}")))?;
             // Copies retain the immutable file ID and may change the owning region.
             require(
-                descriptor.format == ArtifactFormat::ColumnarSamples
-                    && descriptor.identity_encoding == IdentityEncoding::CURRENT_SAMPLES
-                    && descriptor.source_file_id == file.file_id
-                    && descriptor.generation == file.file_id,
+                descriptor.file_id == file.file_id,
                 "sample tail descriptor identity mismatch",
             )?;
+            use_file_sequence &= descriptor.use_file_sequence;
+            let part = descriptor.part;
             require(
-                descriptor.files.len() == 1
-                    && descriptor.files[0].part_id == part_id
-                    && descriptor.files[0].num_rows >= descriptor.files[0].num_blocks
-                    && descriptor.files[0].num_blocks > 0
-                    && descriptor.files[0].min_timestamp <= descriptor.files[0].max_timestamp,
+                part.part_id == part_id && part.min_timestamp <= part.max_timestamp,
                 "sample tail part inventory mismatch",
             )?;
-            let expected = &descriptor.files[0];
             let directory =
-                metadata::PartTailIndex::new(tail.slice(..directory_len), start, expected)?;
-            let first = expected.first;
+                metadata::PartTailIndex::new(tail.slice(..directory_len), start, &part)?;
             if let Some(manifest) = &mut manifest {
                 require(
-                    manifest.layout == descriptor.layout
-                        && manifest.timestamp == descriptor.timestamp
-                        && manifest.fields == descriptor.fields
+                    manifest.schema == descriptor.schema
                         && manifest
                             .files
                             .last()
-                            .is_some_and(|previous| previous.last <= first),
+                            .is_some_and(|previous| previous.last <= part.first),
                     "inconsistent sample part tails",
                 )?;
-                manifest.files.append(&mut descriptor.files);
+                manifest.files.push(part);
             } else {
+                let descriptor = Manifest {
+                    file_id: descriptor.file_id,
+                    schema: descriptor.schema,
+                    files: vec![part],
+                };
                 descriptor.validate_schema()?;
                 manifest = Some(descriptor);
             }
@@ -396,6 +465,7 @@ impl SamplesReader {
         let manifest = manifest.ok_or_else(|| invalid("missing sample part tail"))?;
         Ok((
             SamplesDescriptor {
+                use_file_sequence,
                 inventory: samples.clone(),
                 schema: manifest.schema(),
                 manifest: Arc::new(manifest),
@@ -407,7 +477,7 @@ impl SamplesReader {
 }
 impl SamplesFormatReader for SamplesReader {
     fn supports_page_batches(&self) -> bool {
-        self.manifest.layout == SamplesLayout::ArrowIpc
+        self.manifest.schema.layout == SamplesLayout::ArrowIpc
     }
 
     fn schema(&self) -> SchemaRef {
@@ -511,7 +581,7 @@ impl SamplesReader {
         let handle = self.handle.clone();
         let parts = self.parts.clone();
         let tail_groups = self.tail_groups.clone();
-        if manifest.layout == SamplesLayout::ArrowIpc {
+        if manifest.schema.layout == SamplesLayout::ArrowIpc {
             let disk_schema = ipc_pages::disk_schema(&schema);
             let page_schema = request
                 .page_batches
@@ -532,12 +602,12 @@ impl SamplesReader {
                     let reader = parts[part.part_id as usize].get_or_try_init(|| async {
                         let part_open_started = Instant::now();
                         let result =
-                        ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Samples(Some(part.part_id)), &store, &path, samples.parts[part.part_id as usize].file_size).await;
+                        ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Samples(part.part_id), &store, &path, samples.parts[part.part_id as usize].file_size).await;
                         metrics.add_elapsed("samples_part_reader", part_open_started.elapsed());
                         result
                     }).await?;
                     let reader = reader.clone().with_refill();
-                    let object = MetadataPart { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.generation, part_id: part.part_id };
+                    let object = MetadataPart { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.file_id, part_id: part.part_id };
                     let descriptor = part.clone();
                     let point = ids.filter(|ids| ids.len() == 1).and_then(|ids| ids.first()).copied();
                     let groups = if let Some(id) = point {
@@ -584,7 +654,7 @@ impl SamplesReader {
                                     let started = Instant::now();
                                     let bytes = reader.read(start..end).await.context(OpenDalSnafu)?;
                                     require(bytes.len() as u64 == end - start, "truncated IPC group window")?;
-                                    ipc_pages::record_group_io(&mut metrics, bytes.len(), started);
+                                    ipc_pages::record_group_io(&mut metrics, 1, bytes.len(), started);
                                     *metrics.counts.entry("payload_reads").or_default() += 1;
                                     window = Some(bytes);
                                     window_offset = start;
@@ -612,7 +682,7 @@ impl SamplesReader {
             let mut metrics = ColumnarReadMetrics::default();
             if empty { return; }
             let ids = request.keys.as_deref().map(SampleKeySelection::ids);
-            let payload_projection = PayloadProjection::new(&projection, &manifest.fields);
+            let payload_projection = PayloadProjection::new(&projection, &manifest.schema.fields);
             let samples = samples_meta(&handle)?;
             // The stream reuses its output and read buffers. Only the synchronous decoder
             // uses the current worker's Zstd context, so waiting for I/O never pins it.
@@ -646,9 +716,9 @@ impl SamplesReader {
                 let path = location::narthex_part_path(&prefix, part.part_id as usize, "samples");
                 // One lazy reader per accessed part, shared across this query's streams.
                 let reader = parts[part.part_id as usize].get_or_try_init(|| async {
-                    ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Samples(Some(part.part_id)), &store, &path, samples.parts[part.part_id as usize].file_size).await
+                    ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Samples(part.part_id), &store, &path, samples.parts[part.part_id as usize].file_size).await
                 }).await?;
-                let object = MetadataPart { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.generation, part_id: part.part_id };
+                let object = MetadataPart { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.file_id, part_id: part.part_id };
                 let metadata_started = Instant::now();
                 let directories = tail_groups.clone();
                 let descriptor = part.clone();
@@ -658,15 +728,27 @@ impl SamplesReader {
                     move || async move { directories[descriptor.part_id as usize].all(&descriptor) },
                 ).await?;
                 metrics.add_elapsed("columnar_metadata_wall", metadata_started.elapsed());
-                for (index, group) in groups.iter().enumerate() {
+                let selected = (0..groups.len()).filter(|&i| matches(groups[i].root.bounds, &request, ids));
+                let roots = futures::stream::iter(selected).map(|index| {
+                    let group = &groups[index];
+                    let root = load_metadata_page(cache.as_ref(), reader, object.clone(), &group.root, group.depth, group.areas(), &manifest);
+                    async move { Ok::<_, crate::error::Error>((index, root.await?)) }
+                }).buffered(2);
+                futures::pin_mut!(roots);
+                let mut next_index = 0;
+                loop {
+                    // Only the wait counts, not the time the consumer spends on the previous group.
+                    let wait_started = Instant::now();
+                    let Some((index, root)) = roots.try_next().await? else { break };
+                    let elapsed = wait_started.elapsed();
+                    // A pruned group breaks adjacency even though neither its root nor its keys were read.
+                    adjacent &= index == next_index;
+                    next_index = index + 1;
                     group_id = group_id.checked_add(1).ok_or_else(|| invalid("too many sample groups"))?;
-                    if !matches(group.root.bounds, &request, ids) { adjacent = false; continue; }
-                    let metadata_started = Instant::now();
-
+                    metrics.add_elapsed("columnar_metadata_wall", elapsed);
+                    let group = &groups[index];
                     let payload = PartArea::new(reader.clone(), cache.clone(), object.clone(), group.start..group.payload_end);
                     let keys = PartArea::new(reader.clone(), cache.clone(), object.clone(), group.payload_end..group.key_end);
-                    let root = load_metadata_page(cache.as_ref(), reader, object.clone(), &group.root, group.depth, group.areas(), &manifest).await?;
-                    metrics.add_elapsed("columnar_metadata_wall", metadata_started.elapsed());
                     let (mut active, children) = match root.as_ref() { Page::Leaf(_) => (Some(root.clone()), Vec::new()), Page::Internal(children) => (None, children.clone()) };
                     let mut children = children.into_iter(); let mut row_count = 0u64; let mut block_count = 0u64;
                     let mut payload_position = group.start;
@@ -846,6 +928,7 @@ impl SamplesReader {
                     }
                     if complete { require(row_count == group.rows && block_count == group.blocks, "sample group totals mismatch")?; }
                 }
+                adjacent &= next_index == groups.len();
             }
         }))
     }
@@ -1470,7 +1553,7 @@ async fn read_block(
     }
     let decode_started = Instant::now();
     if allow_float_put
-        && matches!(manifest.timestamp.unit, TimestampUnit::Millisecond)
+        && matches!(manifest.schema.timestamp.unit, TimestampUnit::Millisecond)
         && times
             .as_ref()
             .is_some_and(|time| time.view().strictly_increasing(0..rows))
@@ -1549,11 +1632,12 @@ async fn read_block(
                     match values.view() {
                         SampleTimeView::Explicit(time) => timestamp_array(
                             time[selected.clone()].iter().copied(),
-                            manifest.timestamp.unit,
+                            manifest.schema.timestamp.unit,
                         ),
-                        SampleTimeView::Regular(time) => {
-                            timestamp_array(time.iter(selected.clone()), manifest.timestamp.unit)
-                        }
+                        SampleTimeView::Regular(time) => timestamp_array(
+                            time.iter(selected.clone()),
+                            manifest.schema.timestamp.unit,
+                        ),
                     }
                 }
                 3 => {
@@ -1592,10 +1676,11 @@ async fn read_block(
                 field => {
                     let field_index = field - 5;
                     let field = manifest
+                        .schema
                         .fields
                         .get(field_index)
                         .ok_or_else(|| invalid("unknown sample field"))?;
-                    let column = block.field_column(field_index, &manifest.fields);
+                    let column = block.field_column(field_index, &manifest.schema.fields);
                     if field.is_histogram() {
                         let data_type = schema
                             .field(
@@ -2107,7 +2192,6 @@ mod tests {
             column_id,
             name: format!("field_{column_id}"),
             data_type: "float64".to_string(),
-            nullable: true,
         });
         let column = |role, id, offset| Column {
             role,

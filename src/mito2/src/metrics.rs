@@ -28,6 +28,8 @@ pub const TYPE_LABEL: &str = "type";
 const CACHE_EVICTION_CAUSE: &str = "cause";
 /// Reason to flush.
 pub const FLUSH_REASON: &str = "reason";
+/// Reason to wait for writes in flight.
+const DRAIN_REASON: &str = "reason";
 /// File type label.
 pub const FILE_TYPE_LABEL: &str = "file_type";
 /// Region worker id label.
@@ -111,13 +113,31 @@ lazy_static! {
     /// Counter of rejected write requests.
     pub static ref WRITE_REJECT_TOTAL: IntCounter =
         register_int_counter!("greptime_mito_write_reject_total", "mito write reject total").unwrap();
-    /// Elapsed time of each write stage.
+    /// Elapsed time of each write stage. The `write_wal` stage runs from a batch's WAL
+    /// submission until the worker applies the batch, after the batches submitted before it. A
+    /// batch without WAL entries has no such stage.
     pub static ref WRITE_STAGE_ELAPSED: HistogramVec = register_histogram_vec!(
             "greptime_mito_write_stage_elapsed",
             "mito write stage elapsed",
             &[STAGE_LABEL],
             // 0.01 ~ 1000
             exponential_buckets(0.01, 10.0, 6).unwrap(),
+        )
+        .unwrap();
+    /// Number of submitted write batches each worker has not applied yet.
+    pub static ref WRITE_INFLIGHT_BATCHES: IntGaugeVec = register_int_gauge_vec!(
+            "greptime_mito_write_inflight_batches",
+            "mito submitted write batches waiting to be applied in each worker",
+            &[WORKER_LABEL]
+        ).unwrap();
+    /// Elapsed time a worker waits for the appends of its writes in flight, by the reason it
+    /// waits. It does not include applying them.
+    pub static ref WRITE_DRAIN_ELAPSED: HistogramVec = register_histogram_vec!(
+            "greptime_mito_write_drain_elapsed",
+            "mito elapsed time waiting for the appends of writes in flight",
+            &[DRAIN_REASON],
+            // 0.001 ~ 100
+            exponential_buckets(0.001, 10.0, 6).unwrap(),
         )
         .unwrap();
     /// Counter of rows to write.
@@ -379,6 +399,13 @@ lazy_static! {
         &[TYPE_LABEL, STAGE_LABEL], exponential_buckets(0.0001, 10.0, 6).unwrap()
     ).unwrap();
 
+    /// Bytes scans read ahead of their readers, by whether a reader used them.
+    pub static ref READ_AHEAD_BYTES: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_read_ahead_bytes_total",
+        "Bytes read ahead of scan readers: read (fetched), and used (handed to the reader of their row group)",
+        &["kind"]
+    )
+    .unwrap();
     /// Cache hit counter.
     pub static ref CACHE_HIT: IntCounterVec = register_int_counter_vec!(
         "greptime_mito_cache_hit",
@@ -600,6 +627,19 @@ lazy_static! {
 }
 
 lazy_static! {
+    pub(crate) static ref REMOTE_COMPACTION_L0_INPUT_FILES: IntCounter = register_int_counter!(
+        "greptime_mito_remote_compaction_l0_input_files_total",
+        "L0 files removed by successfully applied remote compaction edits, including expired files"
+    ).unwrap();
+    pub(crate) static ref REMOTE_COMPACTION_L0_INPUT_ROWS: IntCounter = register_int_counter!(
+        "greptime_mito_remote_compaction_l0_input_rows_total",
+        "Rows in L0 files removed by successfully applied remote compaction edits, including expired files"
+    ).unwrap();
+    pub(crate) static ref REMOTE_COMPACTION_L0_INPUT_BYTES: IntCounter = register_int_counter!(
+        "greptime_mito_remote_compaction_l0_input_bytes_total",
+        "Bytes in L0 files removed by successfully applied remote compaction edits, including expired files"
+    ).unwrap();
+
     /// Counter for compaction input file size.
     pub static ref COMPACTION_INPUT_BYTES: Counter = register_counter!(
         "greptime_mito_compaction_input_bytes",

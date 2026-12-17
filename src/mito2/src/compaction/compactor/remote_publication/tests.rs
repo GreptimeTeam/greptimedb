@@ -64,9 +64,11 @@ async fn region_with_files(env: &SchedulerEnv, files: &[FileMeta]) -> Compaction
     let region = test_compaction_region_in(env).await;
     region
         .manifest_ctx
-        .update_manifest_for_compaction(RegionMetaActionList::with_action(edit_action(
-            files.to_vec(),
-            vec![],
+        .update_manifest_for_compaction(RegionMetaActionList::with_action(RegionMetaAction::Edit(
+            RegionEdit {
+                files_to_add: files.to_vec(),
+                ..Default::default()
+            },
         )))
         .await
         .unwrap();
@@ -188,6 +190,68 @@ async fn test_disjoint_children_publish_from_one_snapshot(#[values(false, true)]
         2 * usize::from(with_hook),
         hook.calls.load(Ordering::Relaxed)
     );
+}
+
+#[tokio::test]
+async fn test_publish_original_output_after_add_column() {
+    use api::v1::SemanticType;
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::ColumnSchema;
+    use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
+    use store_api::region_request::{AddColumn, AlterKind};
+
+    use crate::manifest::action::RegionChange;
+
+    let env = SchedulerEnv::new().await;
+    let input = file(0);
+    let base = region_with_files(&env, std::slice::from_ref(&input)).await;
+    let hook = Arc::new(SstHook::default());
+    base.plugins.insert::<RegionHookRef>(hook.clone());
+    let (region, _) = submission(&base, std::slice::from_ref(&input), 1);
+    let out = file(1);
+    let reply = files(vec![out.clone()], vec![input.clone()]);
+
+    let mut builder = RegionMetadataBuilder::from_existing((*base.region_metadata).clone());
+    builder
+        .bump_version()
+        .alter(AlterKind::AddColumns {
+            columns: vec![AddColumn {
+                column_metadata: ColumnMetadata {
+                    column_schema: ColumnSchema::new(
+                        "new_label",
+                        ConcreteDataType::string_datatype(),
+                        true,
+                    ),
+                    semantic_type: SemanticType::Tag,
+                    column_id: 123,
+                },
+                location: None,
+            }],
+        })
+        .unwrap();
+    let metadata = Arc::new(builder.build().unwrap());
+    let change = RegionChange {
+        metadata: metadata.clone(),
+        sst_format: FormatType::default(),
+        append_mode: Some(base.current_version.options.append_mode),
+    };
+    base.manifest_ctx
+        .manifest_manager
+        .write()
+        .await
+        .update(
+            RegionMetaActionList::with_action(RegionMetaAction::Change(change)),
+            false,
+        )
+        .await
+        .unwrap();
+
+    publish(&region, reply).await.unwrap();
+    let manifest = base.manifest_ctx.manifest().await;
+    assert_eq!(metadata, manifest.metadata);
+    assert!(!manifest.files.contains_key(&input.file_id));
+    assert_eq!(&out, manifest.files[&out.file_id].as_ref());
+    assert_eq!(1, hook.calls.load(Ordering::Relaxed));
 }
 
 #[tokio::test]
@@ -343,6 +407,7 @@ enum RacingEdit {
     RemoveInput,
     UpdateInputSequence,
     ChangePartition,
+    ChangeFieldType,
     TakeOutputId,
 }
 
@@ -353,6 +418,7 @@ async fn test_revalidate_after_hook_without_truncate_marker(
         RacingEdit::RemoveInput,
         RacingEdit::UpdateInputSequence,
         RacingEdit::ChangePartition,
+        RacingEdit::ChangeFieldType,
         RacingEdit::TakeOutputId
     )]
     race: RacingEdit,
@@ -400,6 +466,29 @@ async fn test_revalidate_after_hook_without_truncate_marker(
                 partition_expr: Some(String::new()),
             })
         }
+        RacingEdit::ChangeFieldType => {
+            use datatypes::prelude::ConcreteDataType;
+            use store_api::metadata::RegionMetadataBuilder;
+            use store_api::region_request::{AlterKind, ModifyColumnType};
+
+            use crate::manifest::action::RegionChange;
+
+            let mut builder = RegionMetadataBuilder::from_existing((*base.region_metadata).clone());
+            builder
+                .bump_version()
+                .alter(AlterKind::ModifyColumnTypes {
+                    columns: vec![ModifyColumnType {
+                        column_name: "v0".into(),
+                        target_type: ConcreteDataType::boolean_datatype(),
+                    }],
+                })
+                .unwrap();
+            RegionMetaAction::Change(RegionChange {
+                metadata: Arc::new(builder.build().unwrap()),
+                sst_format: FormatType::default(),
+                append_mode: Some(base.current_version.options.append_mode),
+            })
+        }
         RacingEdit::TakeOutputId => edit_action(vec![out.clone()], vec![]),
     };
     let expected = {
@@ -416,7 +505,10 @@ async fn test_revalidate_after_hook_without_truncate_marker(
     };
     assert!(expected.truncated_entry_id.is_none());
     resume.notify_one();
-    assert!(commit.await.is_err());
+    let error = commit.await.unwrap_err();
+    if matches!(race, RacingEdit::ChangeFieldType) {
+        assert!(matches!(error, Error::StaleCompactionExecution { .. }));
+    }
     assert_eq!(expected, base.manifest_ctx.manifest().await);
     // A fresh permit also rejects an already-stale proposal *before* the hook.
     let (stale, state) = submission(&base, &inputs, 1);

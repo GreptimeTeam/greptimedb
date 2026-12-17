@@ -28,7 +28,9 @@ use common_time::Timestamp;
 use datatypes::arrow::array::AsArray;
 use datatypes::arrow::datatypes::TimestampMillisecondType;
 use parquet::basic::{Encoding, Type as PhysicalType};
-use store_api::region_engine::{PrepareRequest, RegionEngine, RegionRole, RegionScanner};
+use store_api::region_engine::{
+    PrepareRequest, RegionEngine, RegionRole, RegionScanner, TimeRangeRows,
+};
 use store_api::region_request::AlterKind::SetRegionOptions;
 use store_api::region_request::{
     EnterStagingRequest, PathType, RegionAlterRequest, RegionCloseRequest, RegionCompactRequest,
@@ -46,6 +48,7 @@ use crate::sst::file::RegionFileId;
 use crate::test_util::batch_util::sort_batches_and_print;
 use crate::test_util::{
     CreateRequestBuilder, TestEnv, build_rows_for_key, column_metadata_to_column_schema, put_rows,
+    rows_schema,
 };
 use crate::time_provider::mock::MockTimeProvider;
 
@@ -4429,7 +4432,7 @@ async fn test_automatic_units_share_engine_capacity_and_wait_for_batch_exit(
 }
 
 #[tokio::test]
-async fn test_scanner_time_range_fingerprint() {
+async fn test_scanner_time_range_fingerprints() {
     let mut env = TestEnv::new().await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let region_id = RegionId::new(1, 1);
@@ -4445,8 +4448,23 @@ async fn test_scanner_time_range_fingerprint() {
             .await
             .unwrap()
     };
-    let fp = |scanner: &store_api::region_engine::RegionScannerRef, start: i64, end: i64| {
-        scanner.time_range_fingerprint(Timestamp::new_second(start), Timestamp::new_second(end))
+    let bounds = |slices: &[(i64, i64)]| -> Vec<_> {
+        slices
+            .iter()
+            .map(|&(start, end)| (Timestamp::new_second(start), Timestamp::new_second(end)))
+            .collect()
+    };
+    let rows = |scanner: &store_api::region_engine::RegionScannerRef, start: i64, end: i64| {
+        scanner
+            .time_range_fingerprints(&bounds(&[(start, end)]))
+            .pop()
+            .unwrap()
+    };
+    let fp = |scanner: &store_api::region_engine::RegionScannerRef, start: i64, end: i64| match rows(
+        scanner, start, end,
+    ) {
+        TimeRangeRows::Fingerprint(fingerprint) => Some(fingerprint),
+        _ => None,
     };
     let put = |start: usize, end: usize| {
         put_rows(
@@ -4462,13 +4480,13 @@ async fn test_scanner_time_range_fingerprint() {
     put(0, 10).await;
     // Unflushed rows make their range unfingerprintable; other ranges are not affected.
     let s = scanner().await;
-    assert_eq!(None, fp(&s, 0, 10));
-    let empty = fp(&s, 20, 30).unwrap();
+    assert_eq!(TimeRangeRows::Unknown, rows(&s, 0, 10));
+    assert_eq!(TimeRangeRows::Empty, rows(&s, 20, 30));
 
     crate::test_util::flush_region(&engine, region_id, None).await;
     let before_late_write = scanner().await;
     let flushed = fp(&before_late_write, 0, 10).unwrap();
-    assert_eq!(Some(empty.clone()), fp(&before_late_write, 20, 30));
+    assert_eq!(TimeRangeRows::Empty, rows(&before_late_write, 20, 30));
 
     // Regrouping the ranges keeps the rows the scan reads; a subset of them does not,
     // although the files stay the same.
@@ -4481,7 +4499,7 @@ async fn test_scanner_time_range_fingerprint() {
     prepared
         .prepare(PrepareRequest::default().with_ranges(vec![vec![]]))
         .unwrap();
-    assert_eq!(None, fp(&prepared, 0, 10));
+    assert_eq!(TimeRangeRows::Unknown, rows(&prepared, 0, 10));
 
     let snapshot = engine
         .handle_query(
@@ -4493,16 +4511,16 @@ async fn test_scanner_time_range_fingerprint() {
         )
         .await
         .unwrap();
-    assert_eq!(None, fp(&snapshot, 0, 10));
+    assert_eq!(TimeRangeRows::Unknown, rows(&snapshot, 0, 10));
 
     // A late write into the flushed range, then flushed.
     put(5, 6).await;
-    assert_eq!(None, fp(&scanner().await, 0, 10));
+    assert_eq!(TimeRangeRows::Unknown, rows(&scanner().await, 0, 10));
     crate::test_util::flush_region(&engine, region_id, None).await;
     let s = scanner().await;
     let rewritten = fp(&s, 0, 10).unwrap();
     assert_ne!(flushed, rewritten);
-    assert_eq!(Some(empty.clone()), fp(&s, 20, 30));
+    assert_eq!(TimeRangeRows::Empty, rows(&s, 20, 30));
     // A scanner keeps describing the files it was built on.
     assert_eq!(Some(flushed), fp(&before_late_write, 0, 10));
 
@@ -4517,8 +4535,8 @@ async fn test_scanner_time_range_fingerprint() {
     // although the memtable does not overlap it.
     put(8, 12).await;
     let s = scanner().await;
-    assert_eq!(None, fp(&s, 0, 5));
-    assert_eq!(Some(empty), fp(&s, 20, 30));
+    assert_eq!(TimeRangeRows::Unknown, rows(&s, 0, 5));
+    assert_eq!(TimeRangeRows::Empty, rows(&s, 20, 30));
 
     // The last row of series "5" moves out of [0, 10) when a newer row is flushed into a
     // file outside it, while the files overlapping [0, 10) stay the same.
@@ -4546,7 +4564,26 @@ async fn test_scanner_time_range_fingerprint() {
         .await
         .unwrap();
     assert_eq!(before, fp(&scanner().await, 0, 10));
-    assert_eq!(None, fp(&last_row, 0, 10));
+    assert_eq!(TimeRangeRows::Unknown, rows(&last_row, 0, 10));
+
+    // One call matches each source to every slice it overlaps, as separate calls do. A
+    // memtable makes only the slices its range overlaps unknown.
+    put(35, 36).await;
+    let s = scanner().await;
+    let slices = [(0, 5), (5, 10), (10, 20), (20, 30), (30, 40), (40, 50)];
+    let batch = s.time_range_fingerprints(&bounds(&slices));
+    let single: Vec<_> = slices
+        .iter()
+        .map(|&(start, end)| rows(&s, start, end))
+        .collect();
+    assert_eq!(single, batch);
+    for (i, rows) in batch.iter().enumerate() {
+        match i {
+            0..=2 => assert!(matches!(rows, TimeRangeRows::Fingerprint(_)), "{i}"),
+            3 | 5 => assert_eq!(&TimeRangeRows::Empty, rows, "{i}"),
+            _ => assert_eq!(&TimeRangeRows::Unknown, rows, "{i}"),
+        }
+    }
 }
 
 /// A scan fingerprints a range only when no memtable it reads covers it. A row written
@@ -4609,13 +4646,16 @@ async fn test_scan_skips_rows_written_into_a_fingerprinted_range() {
             .scanner(region_id, ScanRequest::default())
             .await
             .unwrap();
-        let (start, end) = (Timestamp::new_second(0), Timestamp::new_second(10));
+        let range = [(Timestamp::new_second(0), Timestamp::new_second(10))];
         let fingerprint = match &scanner {
-            Scanner::Seq(s) => s.time_range_fingerprint(start, end),
-            Scanner::Unordered(s) => s.time_range_fingerprint(start, end),
-            Scanner::Series(s) => s.time_range_fingerprint(start, end),
+            Scanner::Seq(s) => s.time_range_fingerprints(&range),
+            Scanner::Unordered(s) => s.time_range_fingerprints(&range),
+            Scanner::Series(s) => s.time_range_fingerprints(&range),
         };
-        assert!(fingerprint.is_some(), "{memtable:?} {tag_num}");
+        assert!(
+            matches!(fingerprint[..], [TimeRangeRows::Fingerprint(_)]),
+            "{memtable:?} {tag_num}"
+        );
         // Into a series the memtable holds, and into a new one.
         put("20", 3, 4, 7777).await;
         put("late", 4, 5, 8888).await;
@@ -4717,7 +4757,6 @@ async fn test_remote_twcs_publishes_second_group_before_first_fails() {
         .insert_option("compaction.type", "twcs")
         .insert_option("compaction.twcs.time_window", "1h")
         .insert_option("compaction.twcs.experimental_max_groups_per_window", "2")
-        .insert_option("compaction.twcs.remote_compaction", "true")
         .insert_option("ttl", "forever")
         .build();
     let columns = crate::test_util::rows_schema(&create);
@@ -4725,6 +4764,22 @@ async fn test_remote_twcs_publishes_second_group_before_first_fails() {
         .handle_request(region_id, RegionRequest::Create(create))
         .await
         .unwrap();
+    let option = api::v1::Option {
+        key: store_api::mito_engine_options::TWCS_REMOTE_COMPACTION.to_string(),
+        value: "true".to_string(),
+    };
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: SetRegionOptions {
+                    options: vec![SetRegionOption::try_from(&option).unwrap()],
+                },
+            }),
+        )
+        .await
+        .unwrap();
+
     // The default 16-input cap leaves enough L0 peers for another group in this window.
     for ts in 0..20 {
         put_and_flush(&engine, region_id, &columns, ts..ts + 1).await;
@@ -4763,7 +4818,12 @@ async fn test_remote_twcs_publishes_second_group_before_first_fails() {
     let plan = std::mem::take(&mut second.job.picker_output);
     let target = &second.job.compaction_region;
     let merged = compactor.merge_ssts(target, plan).await.unwrap();
-    let (edit, _) = compactor.update_manifest(target, merged).await.unwrap();
+    region.set_altering().unwrap();
+    let (edit, _) = timeout(WAIT, compactor.update_manifest(target, merged))
+        .await
+        .unwrap()
+        .unwrap();
+    region.switch_state_to_writable(crate::region::RegionLeaderState::Altering);
     assert!(!edit.files_to_add.is_empty());
     let mut expected = &original - &removed;
     expected.extend(edit.files_to_add.iter().map(|f| f.file_id));
@@ -4810,6 +4870,117 @@ async fn test_remote_twcs_publishes_second_group_before_first_fails() {
     assert_files().await;
     assert_eq!(
         (0..20).map(|ts| ts * 1000).collect::<Vec<_>>(),
+        sorted_scan_timestamps(&engine, region_id).await
+    );
+    engine.stop().await.unwrap();
+}
+
+/// Compaction must not turn a missing input SST into a manifest edit that forgets the file.
+/// The failed unit keeps every input referenced, so restoring the object and retrying rewrites
+/// the same rows instead of losing them.
+#[tokio::test]
+async fn test_compaction_fails_closed_on_missing_input_sst() {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            min_compaction_interval: Duration::from_secs(3600),
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let create = CreateRequestBuilder::new()
+        .insert_option("compaction.type", "twcs")
+        .insert_option("compaction.twcs.time_window", "1h")
+        .build();
+    let columns = rows_schema(&create);
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    for ts in 0..4 {
+        put_and_flush(&engine, region_id, &columns, ts..ts + 1).await;
+    }
+
+    let region = engine.get_region(region_id).unwrap();
+    let store = region.access_layer.object_store().clone();
+    let table_dir = region.table_dir().to_string();
+    let path_type = region.access_layer.path_type();
+    let live_ids = || {
+        region
+            .version()
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files.keys().copied())
+            .collect::<HashSet<_>>()
+    };
+    let mut files: Vec<_> = region
+        .version()
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files().cloned())
+        .collect();
+    assert_eq!(4, files.len());
+    files.sort_unstable_by_key(|file| file.meta_ref().sequence);
+    let before = live_ids();
+    // Keep the object bytes so the retry sees exactly the file that went missing.
+    let missing = files[2].clone();
+    let missing_path = missing.file_path(&table_dir, path_type);
+    let bytes = store.read(&missing_path).await.unwrap().to_vec();
+    store.delete(&missing_path).await.unwrap();
+
+    let err = engine
+        .handle_request(
+            region_id,
+            RegionRequest::Compact(RegionCompactRequest::default()),
+        )
+        .await
+        .expect_err("compaction must fail when a selected input is missing");
+    let missing_id = missing.file_id().file_id().to_string();
+    let mut chain = Vec::new();
+    let mut missing_object = false;
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+    while let Some(error) = current {
+        chain.push(error.to_string());
+        // `source()` of a snafu variant exposes the shared `Arc<Error>` itself.
+        if let Some(error) = error.downcast_ref::<crate::error::Error>() {
+            missing_object |= error.is_object_not_found();
+        } else if let Some(error) = error.downcast_ref::<Arc<crate::error::Error>>() {
+            missing_object |= error.is_object_not_found();
+        }
+        current = error.source();
+    }
+    // Name the file it could not read. A failure reported for another SST, or a bare
+    // "not found" without the file identity, must not pass this test.
+    assert!(
+        chain.iter().any(|message| message.contains(&missing_id)),
+        "compaction failed without reporting the missing SST {missing_id}: {chain:?}"
+    );
+    assert!(
+        missing_object,
+        "compaction did not fail on a missing object: {chain:?}"
+    );
+    // Nothing was published: the failed unit keeps every input, including the missing one.
+    assert_eq!(before, live_ids());
+    assert_eq!(
+        before,
+        region
+            .manifest_ctx
+            .manifest()
+            .await
+            .files
+            .keys()
+            .copied()
+            .collect::<HashSet<_>>()
+    );
+
+    // Restoring the object lets the next compaction rewrite the same rows.
+    store.write(&missing_path, bytes).await.unwrap();
+    compact(&engine, region_id).await;
+    assert_eq!(1, live_ids().len());
+    assert_eq!(
+        (0..4).map(|ts| ts * 1000).collect::<Vec<_>>(),
         sorted_scan_timestamps(&engine, region_id).await
     );
     engine.stop().await.unwrap();

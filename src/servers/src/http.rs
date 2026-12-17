@@ -49,6 +49,7 @@ use tower::{Layer, ServiceBuilder};
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::decompression::RequestDecompressionLayer;
+use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
 
 use self::authorize::AuthState;
@@ -72,6 +73,7 @@ use crate::http::result::greptime_result_v1::GreptimedbV1Response;
 use crate::http::result::influxdb_result_v1::InfluxdbV1Response;
 use crate::http::result::json_result::JsonResponse;
 use crate::http::result::null_result::NullResponse;
+use crate::http::utils::router::{RouterConfigurator, scope_v1_routes};
 use crate::interceptor::LogIngestInterceptorRef;
 use crate::metrics::http_metrics_layer;
 use crate::metrics_handler::MetricsHandler;
@@ -848,6 +850,7 @@ impl HttpServerBuilder {
             &format!("/{HTTP_API_VERSION}/elasticsearch/"),
             Router::new()
                 .route("/", routing::get(elasticsearch::handle_get_version))
+                .route_layer(middleware::from_fn(authorize::bind_schema_scope))
                 .with_state(log_state.clone()),
         );
 
@@ -896,11 +899,24 @@ impl HttpServerBuilder {
         self
     }
 
+    /// Requires schema admission for authenticated `/v1/*` routes only.
+    /// Use [`Self::with_catalog_scoped_router`] for catalog-scoped APIs.
     pub fn with_extra_router(self, router: Router) -> Self {
+        self.with_catalog_scoped_router(scope_v1_routes(router))
+    }
+
+    /// Merges routes that skip schema admission and authorize their own resources.
+    pub fn with_catalog_scoped_router(self, router: Router) -> Self {
         Self {
             router: self.router.merge(router),
             ..self
         }
+    }
+
+    /// Merges plugin routes according to their registered scopes.
+    pub fn with_router_configurator(self, configurator: &RouterConfigurator) -> Self {
+        self.with_extra_router(configurator.schema_scoped_router())
+            .with_catalog_scoped_router(configurator.catalog_scoped_router())
     }
 
     pub fn add_layer<L>(self, layer: L) -> Self
@@ -1237,19 +1253,12 @@ impl HttpServer {
                 BatchingProtocol::Loki,
                 set_http_write_batching,
             ))
+            .route_layer(middleware::from_fn(authorize::bind_schema_scope))
             .with_state(log_state)
     }
 
     fn route_splunk<S>(log_state: LogState, memory_limiter: ServerMemoryLimiter) -> Router<S> {
-        Router::new()
-            .route(
-                "/services/collector/health",
-                routing::get(splunk::handle_health),
-            )
-            .route(
-                "/services/collector/health/1.0",
-                routing::get(splunk::handle_health),
-            )
+        let ingest = Router::new()
             // The event endpoint plus its base and versioned aliases all serve
             // the same handler (Splunk JSON event protocol).
             .route(
@@ -1280,6 +1289,18 @@ impl HttpServer {
                 BatchingProtocol::Splunk,
                 set_http_write_batching,
             ))
+            .route_layer(middleware::from_fn(authorize::bind_schema_scope));
+
+        Router::new()
+            .route(
+                "/services/collector/health",
+                routing::get(splunk::handle_health),
+            )
+            .route(
+                "/services/collector/health/1.0",
+                routing::get(splunk::handle_health),
+            )
+            .merge(ingest)
             .with_state(log_state)
     }
 
@@ -1367,6 +1388,7 @@ impl HttpServer {
                 BatchingProtocol::Elasticsearch,
                 set_http_write_batching,
             ))
+            .route_layer(middleware::from_fn(authorize::bind_schema_scope))
             .with_state(log_state)
     }
 
@@ -1402,6 +1424,7 @@ impl HttpServer {
                 BatchingProtocol::Logs,
                 set_http_write_batching,
             ))
+            .route_layer(middleware::from_fn(authorize::bind_schema_scope))
             .with_state(log_state)
     }
 
@@ -1437,10 +1460,14 @@ impl HttpServer {
                 BatchingProtocol::Logs,
                 set_http_write_batching,
             ))
+            .route_layer(middleware::from_fn(authorize::bind_schema_scope))
             .with_state(log_state)
     }
 
     fn route_sql<S>(api_state: ApiState, batch_body_limit: usize) -> Router<S> {
+        let hostname = hostname::get()
+            .ok()
+            .and_then(|name| HeaderValue::from_str(&name.to_string_lossy()).ok());
         Router::new()
             .route(
                 "/capabilities",
@@ -1460,12 +1487,17 @@ impl HttpServer {
             )
             .route(
                 "/sql",
-                routing::get(handler::sql).post(handler::sql).layer(
-                    middleware::from_fn_with_state(
+                routing::get(handler::sql)
+                    .post(handler::sql)
+                    .layer::<_, Infallible>(middleware::from_fn_with_state(
                         BatchingProtocol::HttpSql,
                         set_http_write_batching,
-                    ),
-                ),
+                    ))
+                    // Tells clients behind a load balancer whose logs to read.
+                    .layer(SetResponseHeaderLayer::overriding(
+                        header::GREPTIME_DB_HEADER_HOSTNAME.clone(),
+                        hostname,
+                    )),
             )
             .route(
                 "/sql/parse",
@@ -1477,7 +1509,9 @@ impl HttpServer {
             )
             .route(
                 "/promql",
-                routing::get(handler::promql).post(handler::promql),
+                routing::get(handler::promql)
+                    .post(handler::promql)
+                    .route_layer(middleware::from_fn(authorize::bind_schema_scope)),
             )
             .route(
                 "/sql/analyze/stream",
@@ -1489,6 +1523,7 @@ impl HttpServer {
     fn route_logs<S>(log_handler: LogQueryHandlerRef) -> Router<S> {
         Router::new()
             .route("/logs", routing::get(logs::logs).post(logs::logs))
+            .route_layer(middleware::from_fn(authorize::bind_schema_scope))
             .with_state(log_handler)
     }
 
@@ -1538,6 +1573,7 @@ impl HttpServer {
         Router::new()
             .route("/read", routing::post(prom_store::remote_read))
             .route("/write", write)
+            .route_layer(middleware::from_fn(authorize::bind_schema_scope))
             .with_state(state)
     }
 
@@ -1545,7 +1581,7 @@ impl HttpServer {
         influxdb_handler: InfluxdbLineProtocolHandlerRef,
         memory_limiter: ServerMemoryLimiter,
     ) -> Router<S> {
-        Router::new()
+        let write = Router::new()
             .route("/write", routing::post(influxdb_write_v1))
             .route("/api/v2/write", routing::post(influxdb_write_v2))
             .layer(middleware::from_fn_with_state(
@@ -1556,12 +1592,16 @@ impl HttpServer {
                 ServiceBuilder::new()
                     .layer(RequestDecompressionLayer::new().pass_through_unaccepted(true)),
             )
-            .route("/ping", routing::get(influxdb_ping))
-            .route("/health", routing::get(influxdb_health))
             .layer(middleware::from_fn_with_state(
                 BatchingProtocol::Influxdb,
                 set_http_write_batching,
             ))
+            .route_layer(middleware::from_fn(authorize::bind_schema_scope));
+
+        Router::new()
+            .route("/ping", routing::get(influxdb_ping))
+            .route("/health", routing::get(influxdb_health))
+            .merge(write)
             .with_state(influxdb_handler)
     }
 
@@ -1572,6 +1612,7 @@ impl HttpServer {
                 BatchingProtocol::Opentsdb,
                 set_http_write_batching,
             ))
+            .route_layer(middleware::from_fn(authorize::bind_schema_scope))
             .with_state(opentsdb_handler)
     }
 
@@ -1596,6 +1637,7 @@ impl HttpServer {
                 BatchingProtocol::Otlp,
                 set_http_write_batching,
             ))
+            .route_layer(middleware::from_fn(authorize::bind_schema_scope))
             .with_state(OtlpState {
                 with_metric_engine,
                 handler: otlp_handler,
@@ -1644,6 +1686,7 @@ impl HttpServer {
                 "/api/v3/traces/{trace_id}",
                 routing::get(jaeger::v3::handle_get_trace),
             )
+            .route_layer(middleware::from_fn(authorize::bind_schema_scope))
             .with_state(handler)
     }
 
@@ -1907,6 +1950,36 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_sql_response_names_host_only_after_auth() {
+        let (tx, _rx) = mpsc::channel(100);
+        let provider =
+            auth::static_user_provider_from_option("static_user_provider:cmd:user=password")
+                .unwrap();
+        let server = HttpServerBuilder::new(HttpOptions::default())
+            .with_sql_handler(Arc::new(DummyInstance { _tx: tx }))
+            .with_user_provider(Arc::new(provider))
+            .build();
+        let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+        let host_header = &header::GREPTIME_DB_HEADER_HOSTNAME;
+
+        let response = client.post("/v1/sql").send().await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(!response.headers().contains_key(host_header));
+
+        // The missing `sql` parameter fails the request, and errors name the host too.
+        let response = client
+            .get("/v1/sql")
+            .header("Authorization", "Basic dXNlcjpwYXNzd29yZA==")
+            .send()
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers().get(host_header).unwrap(),
+            hostname::get().unwrap().to_str().unwrap()
+        );
+    }
+
+    #[tokio::test]
     async fn test_auth_config_with_provider_is_public() {
         let provider =
             auth::static_user_provider_from_option("static_user_provider:cmd:user=password")
@@ -2092,6 +2165,128 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_extra_router_schema_defaults() {
+        async fn schema(Extension(ctx): Extension<QueryContext>) -> String {
+            ctx.current_schema()
+        }
+
+        let server = HttpServerBuilder::new(HttpOptions::default())
+            .with_user_provider(Arc::new(auth::tests::MockUserProvider::default()))
+            .with_extra_router(
+                Router::new()
+                    .route("/v1/schema-scoped", get(schema))
+                    .route("/v1/health/extra", get(schema))
+                    .route("/status/extra", get(schema))
+                    .route("/debug/extra", get(schema)),
+            )
+            .with_catalog_scoped_router(Router::new().route("/v1/catalog-scoped", get(schema)))
+            .build();
+        let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+        for (path, expected) in [
+            ("/v1/schema-scoped", "public"),
+            ("/v1/health/extra", ""),
+            ("/status/extra", ""),
+            ("/debug/extra", ""),
+            ("/v1/catalog-scoped", ""),
+            ("/v1/catalog-scoped?db=denied", "denied"),
+        ] {
+            let response = client
+                .get(path)
+                .header("Authorization", "Basic Z3JlcHRpbWU6Z3JlcHRpbWU=")
+                .send()
+                .await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(response.text().await, expected, "{path}");
+        }
+        let denied = client
+            .get("/v1/schema-scoped?db=denied")
+            .header("Authorization", "Basic Z3JlcHRpbWU6Z3JlcHRpbWU=")
+            .send()
+            .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn test_extra_router_fallbacks_enforce_v1_schema_scope() {
+        use auth::tests::MockUserProvider;
+
+        async fn schema(Extension(ctx): Extension<QueryContext>) -> String {
+            ctx.current_schema()
+        }
+
+        async fn check(
+            router: Router,
+            provider: MockUserProvider,
+            cases: &[(&str, StatusCode, &str)],
+        ) {
+            let server = HttpServerBuilder::new(HttpOptions::default())
+                .with_user_provider(Arc::new(provider))
+                .with_extra_router(router)
+                .build();
+            let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+            for &(path, status, body) in cases {
+                let response = client
+                    .get(path)
+                    .header("Authorization", "Basic Z3JlcHRpbWU6Z3JlcHRpbWU=")
+                    .send()
+                    .await;
+                assert_eq!(response.status(), status, "{path}");
+                if status == StatusCode::OK {
+                    assert_eq!(response.text().await, body, "{path}");
+                }
+            }
+        }
+
+        let denied = || MockUserProvider {
+            schema: "operations".to_string(),
+            ..Default::default()
+        };
+        let nested = Router::new().nest("/v1/custom", Router::new().fallback(schema));
+        check(
+            nested.clone(),
+            MockUserProvider::default(),
+            &[
+                ("/v1/custom/write", StatusCode::OK, "public"),
+                ("/v1/custom/write?db=denied", StatusCode::FORBIDDEN, ""),
+            ],
+        )
+        .await;
+        check(
+            nested.clone(),
+            denied(),
+            &[("/v1/custom/write", StatusCode::FORBIDDEN, "")],
+        )
+        .await;
+        check(
+            nested.route("/v1/ordinary", get(schema)),
+            denied(),
+            &[
+                ("/v1/ordinary", StatusCode::FORBIDDEN, ""),
+                ("/v1/custom/write", StatusCode::FORBIDDEN, ""),
+                ("/v1/does-not-exist", StatusCode::NOT_FOUND, ""),
+            ],
+        )
+        .await;
+
+        let root = Router::new().fallback(schema);
+        check(
+            root.clone(),
+            MockUserProvider::default(),
+            &[("/v1/anything", StatusCode::OK, "public")],
+        )
+        .await;
+        check(
+            root,
+            denied(),
+            &[
+                ("/v1/anything", StatusCode::FORBIDDEN, ""),
+                ("/status/anything", StatusCode::OK, ""),
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn admin_auth_is_independent_of_debug_database_access() {
         let provider = auth::tests::MockUserProvider {
             schema: "operations".to_string(),
@@ -2101,14 +2296,18 @@ mod test {
             .with_user_provider(Arc::new(provider))
             .with_admin_checker(auth::DefaultPermissionChecker::arc())
             .with_extra_router(
-                Router::new().route("/admin/plugin", routing::get(|| async { StatusCode::OK })),
+                Router::new()
+                    .route("/admin/plugin", routing::get(|| async { StatusCode::OK }))
+                    .route("/v1/scoped", routing::get(|| async { StatusCode::OK })),
             )
             .build();
         let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
         for (path, expected) in [
             ("/admin/plugin", StatusCode::OK),
-            ("/debug/workload_scheduler", StatusCode::UNAUTHORIZED),
-            ("/debug/workload_scheduler?db=operations", StatusCode::OK),
+            ("/admin/plugin?db=public", StatusCode::OK),
+            ("/debug/workload_scheduler", StatusCode::OK),
+            ("/v1/scoped", StatusCode::FORBIDDEN),
+            ("/v1/scoped?db=operations", StatusCode::OK),
         ] {
             assert_eq!(
                 client

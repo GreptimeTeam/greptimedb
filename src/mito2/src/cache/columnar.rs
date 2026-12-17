@@ -40,11 +40,10 @@ pub(crate) struct MetadataPart {
     pub(crate) part_id: u32,
 }
 
-// Published generations are immutable. A sample sidecar rebuild gets a new UUID
-// even when its source SST is unchanged.
+// Published Narthex file generations are immutable.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum MetadataIdentity {
-    SeriesManifest(FileId),
+    SeriesCatalog(FileId),
     SamplesTails(crate::sst::file::RegionFileId),
     SeriesTrailer(MetadataPart),
     SamplesDirectory(MetadataPart),
@@ -70,7 +69,7 @@ const SAMPLE_KEY_FRAME: &str = "columnar_sample_key_frame";
 
 #[derive(Clone)]
 pub(crate) enum NarthexMetadata {
-    SeriesManifest(Arc<(Arc<series::Manifest>, SchemaRef)>),
+    SeriesCatalog(Arc<(Arc<series::Catalog>, SchemaRef)>),
     SamplesTails(Arc<samples::reader::SamplesDescriptor>),
     SeriesTrailer(Arc<series::Trailer>),
     SamplesDirectory(Arc<Vec<samples::Group>>),
@@ -99,7 +98,7 @@ macro_rules! metadata_value {
         }
     };
 }
-metadata_value!((Arc<series::Manifest>, SchemaRef), SeriesManifest);
+metadata_value!((Arc<series::Catalog>, SchemaRef), SeriesCatalog);
 metadata_value!(samples::reader::SamplesDescriptor, SamplesTails);
 metadata_value!(series::Trailer, SeriesTrailer);
 metadata_value!(Vec<samples::Group>, SamplesDirectory);
@@ -213,7 +212,7 @@ impl ObjectReader {
             .context(crate::error::OpenDalSnafu)?;
         Ok(Self {
             remote,
-            refill_on_read: matches!(kind, FileType::Samples(None) | FileType::Series(None)),
+            refill_on_read: false,
             local,
             refill,
         })
@@ -285,6 +284,16 @@ pub(crate) struct PartArea {
 }
 
 impl PartArea {
+    pub(crate) fn part_id(&self) -> u32 {
+        self.part.part_id
+    }
+
+    /// Validated byte range of this area inside its object: for a series part this is
+    /// `[HEADER_SIZE, payload_end)`, which holds every column chunk contiguously.
+    pub(crate) fn bounds(&self) -> std::ops::Range<u64> {
+        self.bounds.clone()
+    }
+
     pub(crate) fn new(
         reader: ObjectReader,
         cache: Option<MetadataCache>,
@@ -684,7 +693,7 @@ mod tests {
         let block = cache
             .load_series_block(key, async {
                 Ok(DecodedProjection::from([(
-                    "tag".to_owned(),
+                    "tag".into(),
                     Arc::new(Decoded::Null(7)),
                 )]))
             })
@@ -701,16 +710,9 @@ mod tests {
         let cache = strategy.columnar_metadata().unwrap();
         let store =
             object_store::ObjectStore::new(object_store::services::Memory::default()).unwrap();
-        let reader = ObjectReader::open(
-            None,
-            None,
-            FileType::Samples(Some(0)),
-            &store,
-            "samples",
-            128,
-        )
-        .await
-        .unwrap();
+        let reader = ObjectReader::open(None, None, FileType::Samples(0), &store, "samples", 128)
+            .await
+            .unwrap();
         let mut part = PartArea::new(
             reader,
             Some(cache),
