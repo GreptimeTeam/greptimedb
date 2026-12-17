@@ -43,7 +43,7 @@ use crate::error::{ComputeArrowSnafu, NewRecordBatchSnafu, OpenDalSnafu, Result}
 use crate::metrics::ColumnarReadMetrics;
 use crate::series_index::format::{
     FloatPutBlock, MergeSamples, PutSequence, SampleKeySelection, SampleTimeView, SampleTimestamps,
-    SamplesBatch, SamplesFormatReader, SamplesReadRequest,
+    SamplesBatch, SamplesFormatReader, SamplesReadRequest, TableIdSelection,
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::bulk::NarthexBulkPart;
@@ -509,12 +509,12 @@ impl SamplesFormatReader for SamplesReader {
 
     fn read_series_keys(
         &self,
-        table_id: Option<u32>,
+        table_ids: TableIdSelection,
         memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
     ) -> Result<BoxStream<'static, Result<ExactSeriesKey>>> {
         let stream = self.read_selected::<true>(
             SamplesReadRequest {
-                table_id,
+                table_ids,
                 memory_pool,
                 ..Default::default()
             },
@@ -566,7 +566,7 @@ impl SamplesReader {
             .is_some_and(|keys| keys.ids().is_empty())
             || request.start.zip(request.end).is_some_and(|(a, b)| a == b);
         let complete = request.keys.is_none()
-            && request.table_id.is_none()
+            && request.table_unrestricted()
             && request.start.is_none()
             && request.end.is_none();
         let projected = Arc::new(
@@ -773,7 +773,9 @@ impl SamplesReader {
                             page
                         };
                         let blocks = match page.as_ref() { Page::Leaf(blocks) => blocks, Page::Internal(_) => Err(unsupported("internal child in sample depth-two tree"))? };
-                        let table_span = request.table_id.filter(|_| ids.is_none())
+                        let table_span = request.table_ids
+                            .as_singleton()
+                            .filter(|_| ids.is_none())
                             .map(|table_id| leaf_table_span(blocks, table_id));
                         let mut prefetched = PrefetchedBlocks::default();
                         for (block_index, block) in blocks.iter().enumerate() {
@@ -1164,7 +1166,7 @@ fn matches(bounds: Bounds, request: &SamplesReadRequest, ids: Option<&[MetricSer
     }
     let mut first = bounds.first;
     let mut last = bounds.last;
-    if let Some(table_id) = request.table_id {
+    if let Some(table_id) = request.table_ids.as_singleton() {
         first = first.max(MetricSeriesId { table_id, tsid: 0 });
         last = last.min(MetricSeriesId {
             table_id,
@@ -1172,6 +1174,9 @@ fn matches(bounds: Bounds, request: &SamplesReadRequest, ids: Option<&[MetricSer
         });
     }
     if first > last {
+        return false;
+    }
+    if !request.table_ids.intersects(first.table_id, last.table_id) {
         return false;
     }
     ids.is_none_or(|ids| {

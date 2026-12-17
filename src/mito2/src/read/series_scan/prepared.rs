@@ -28,6 +28,7 @@ use api::v1::SemanticType;
 use common_error::ext::BoxedError;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion_common::ScalarValue;
 use datafusion_expr::{Expr, utils::split_conjunction};
 use datatypes::arrow::array::{
     Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, StringArray, UInt32Array,
@@ -69,7 +70,7 @@ use crate::read::stream::ScanBatch;
 use crate::region::options::MergeMode;
 use crate::series_index::format::{
     self, FormatReader, MergeSamples, SampleKeySelection, SamplesBatch, SamplesFormatReader,
-    SamplesReadRequest, SeriesReadRequest,
+    SamplesReadRequest, SeriesReadRequest, TableIdSelection,
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN};
@@ -192,6 +193,42 @@ pub(super) fn same_labels(left: &RawLabelSource, right: &RawLabelSource) -> bool
     }
 }
 
+fn table_id_selection_from_values(values: &[Value]) -> Option<TableIdSelection> {
+    let mut table_ids = Vec::with_capacity(values.len());
+    for value in values {
+        match value {
+            Value::UInt32(table_id) => table_ids.push(*table_id),
+            Value::Null => {}
+            _ => return None,
+        }
+    }
+    Some(TableIdSelection::only(table_ids))
+}
+
+fn table_id_selection_from_expr(expr: &Expr) -> Option<TableIdSelection> {
+    let Expr::InList(in_list) = expr else {
+        return None;
+    };
+    if in_list.negated {
+        return None;
+    }
+    let Expr::Column(column) = in_list.expr.as_ref() else {
+        return None;
+    };
+    if column.name.as_str() != DATA_SCHEMA_TABLE_ID_COLUMN_NAME {
+        return None;
+    }
+    let mut table_ids = Vec::with_capacity(in_list.list.len());
+    for item in &in_list.list {
+        match item {
+            Expr::Literal(ScalarValue::UInt32(Some(table_id)), _) => table_ids.push(*table_id),
+            Expr::Literal(ScalarValue::UInt32(None), _) | Expr::Literal(ScalarValue::Null, _) => {}
+            _ => return None,
+        }
+    }
+    Some(TableIdSelection::only(table_ids))
+}
+
 /// Pushes the supported conjuncts into the request.
 ///
 /// The second element reports, for every input conjunct, whether `ColumnarReader`
@@ -215,6 +252,14 @@ fn series_read_request(schema: &Schema, conjuncts: &[&Expr]) -> (SeriesReadReque
                 .ok()
                 .map(|field| field.data_type().clone())
         }) else {
+            if request
+                .projection
+                .iter()
+                .any(|name| name == DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                && let Some(selection) = table_id_selection_from_expr(expr)
+            {
+                request.table_ids = selection;
+            }
             accepted.push(false);
             continue;
         };
@@ -226,12 +271,17 @@ fn series_read_request(schema: &Schema, conjuncts: &[&Expr]) -> (SeriesReadReque
             accepted.push(false);
             continue;
         }
-        if filter.column_name() == DATA_SCHEMA_TABLE_ID_COLUMN_NAME
-            && filter.is_eq()
-            && let Some(Value::UInt32(table_id)) = filter.literal_value()
-        {
-            // Keep all equality filters, including contradictory ones, for exact evaluation.
-            request.table_id = Some(table_id);
+        if filter.column_name() == DATA_SCHEMA_TABLE_ID_COLUMN_NAME {
+            if filter.is_eq()
+                && let Some(Value::UInt32(table_id)) = filter.literal_value()
+            {
+                // Keep all equality filters, including contradictory ones, for exact evaluation.
+                request.table_ids = TableIdSelection::singleton(table_id);
+            } else if let Some(values) = filter.literal_list_values()
+                && let Some(selection) = table_id_selection_from_values(&values)
+            {
+                request.table_ids = selection;
+            }
         }
         predicates.push((*expr).clone());
         request.filters.push(filter);

@@ -387,7 +387,7 @@ impl Decoder {
         } else {
             group.payload_end
         };
-        let full_scan = ids.is_none() && request.table_id.is_none();
+        let full_scan = ids.is_none() && request.table_unrestricted();
         // Cap extra key bytes independently of the full-scan window. Coalesce a small
         // group if several selected IDs would use its chunks.
         let selected_group = needs_samples
@@ -485,7 +485,7 @@ impl Decoder {
             let start = previous;
             previous = current.end;
             if ids.is_none_or(|ids| ids.binary_search(&current.id).is_ok())
-                && request.table_id.is_none_or(|id| id == current.id.table_id)
+                && request.includes_table(current.id.table_id)
             {
                 selected.push((i, start, current));
             }

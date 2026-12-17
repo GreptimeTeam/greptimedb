@@ -35,7 +35,7 @@ use crate::read::series_scan::prepared::{PreparedSamplesSource, SeriesDiscovery,
 use crate::series_index::ROW_COUNT_COLUMN;
 use crate::series_index::format::{
     FormatReader, MergeSamples, PutSequence, SamplesBatch, SamplesFormatReader, SamplesReadRequest,
-    SeriesReadRequest,
+    SeriesReadRequest, TableIdSelection,
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::reader::SamplesReader;
@@ -247,10 +247,10 @@ impl SamplesFormatReader for NarthexSamplesReader {
 
     fn read_series_keys(
         &self,
-        table_id: Option<u32>,
+        table_ids: TableIdSelection,
         memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
     ) -> Result<BoxStream<'static, Result<ExactSeriesKey>>> {
-        self.reader.read_series_keys(table_id, memory_pool)
+        self.reader.read_series_keys(table_ids, memory_pool)
     }
 
     fn read_for_merge(
@@ -355,7 +355,7 @@ impl FormatReader for NarthexSeriesReader {
             .then(|| codec.primary_key_filter(&self.metadata, Arc::new(key_filters)));
         let mut stream = self
             .samples
-            .read_series_keys(request.table_id, Some(self.pool.clone()))?;
+            .read_series_keys(request.table_ids.clone(), Some(self.pool.clone()))?;
         Ok(Box::pin(async_stream::try_stream! {
             let mut previous: Option<ExactSeriesKey> = None;
             let mut keys = Vec::with_capacity(1024);
@@ -363,6 +363,7 @@ impl FormatReader for NarthexSeriesReader {
             while let Some(key) = stream.try_next().await? {
                 if previous.as_ref() == Some(&key) { continue; }
                 previous = Some(key.clone());
+                if !request.includes_table(key.id().table_id) { continue; }
                 if request.ids.as_ref().is_some_and(|ids| !ids.contains(&key.id())) { continue; }
                 if request.discovered_keys.as_ref().is_some_and(|keys| keys.binary_search(&key).is_ok()) {
                     duplicates += 1;
@@ -476,7 +477,7 @@ impl SamplesFormatReader for NarthexMemtableReader {
                 let schema = Arc::new(Schema::empty());
                 for bytes in keys {
                     let key = ExactSeriesKey::from_sparse_key(&bytes, &mut offsets)?;
-                    if request.table_id.is_none_or(|table| key.id().table_id == table)
+                    if request.includes_table(key.id().table_id)
                         && request.keys.as_ref().is_none_or(|keys| keys.keys().contains(&key)) {
                         let batch = RecordBatch::try_new_with_options(schema.clone(), vec![],
                             &datatypes::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)))
@@ -506,7 +507,7 @@ impl SamplesFormatReader for NarthexMemtableReader {
                     let mut end = start + 1;
                     while end < batch.num_rows() && values.value(keys.keys().value(end) as usize) == bytes { end += 1; }
                     let key = ExactSeriesKey::from_sparse_key(bytes, &mut offsets)?;
-                    if request.table_id.is_none_or(|table| key.id().table_id == table)
+                    if request.includes_table(key.id().table_id)
                         && request.keys.as_ref().is_none_or(|keys| keys.keys().contains(&key)) {
                         yield SamplesBatch::Series { batch: projected.slice(start, end-start), key };
                     }
@@ -520,6 +521,7 @@ impl SamplesFormatReader for NarthexMemtableReader {
 #[cfg(test)]
 mod tests {
     use api::v1::value::ValueData;
+    use datafusion_expr::{col, lit};
     use datatypes::arrow::array::AsArray;
     use datatypes::arrow::datatypes::UInt64Type;
     use store_api::region_engine::RegionEngine;
@@ -533,6 +535,56 @@ mod tests {
     use crate::test_util::{
         TestEnv, flush_region, sparse_metric_create_request, sparse_metric_put,
     };
+
+    #[test]
+    fn table_id_in_list_extracts_exact_table_restriction_for_both_expression_forms() {
+        let schema = Schema::new(vec![
+            Field::new(TABLE_ID_COLUMN, DataType::UInt32, false),
+            Field::new(TSID_COLUMN, DataType::UInt64, false),
+            Field::new(ROW_COUNT_COLUMN, DataType::UInt64, false),
+            Field::new("tag_0", DataType::Utf8, true),
+        ]);
+        let table_id = col(TABLE_ID_COLUMN);
+        let raw_in = table_id
+            .clone()
+            .in_list(vec![lit(11u32), lit(7u32), lit(11u32)], false);
+        let rewritten = table_id
+            .clone()
+            .eq(lit(7u32))
+            .or(table_id.clone().eq(lit(11u32)));
+        let admitted = |request: &SeriesReadRequest| {
+            [3u32, 7, 9, 11]
+                .into_iter()
+                .filter(|&table_id| request.includes_table(table_id))
+                .collect::<Vec<_>>()
+        };
+
+        for expr in [&raw_in, &rewritten] {
+            let (request, _) = super::super::series_read_request(&schema, &[expr]);
+            assert_eq!(vec![7, 11], admitted(&request));
+        }
+
+        for single in [
+            table_id.clone().in_list(vec![lit(7u32)], false),
+            table_id.clone().eq(lit(7u32)),
+        ] {
+            let (request, _) = super::super::series_read_request(&schema, &[&single]);
+            assert_eq!(vec![7], admitted(&request));
+        }
+
+        let empty = table_id.clone().in_list(Vec::new(), false);
+        let (request, _) = super::super::series_read_request(&schema, &[&empty]);
+        assert!(admitted(&request).is_empty());
+
+        for unrestricted in [
+            table_id.clone().in_list(vec![lit(7u32), lit(11u32)], true),
+            table_id.clone().in_list(vec![col("tag_0")], false),
+            col("tag_0").in_list(vec![lit("a")], false),
+        ] {
+            let (request, _) = super::super::series_read_request(&schema, &[&unrestricted]);
+            assert_eq!(vec![3, 7, 9, 11], admitted(&request));
+        }
+    }
 
     #[tokio::test]
     async fn narthex_prepared_raw_reader_applies_admission_sequence_to_both_output_forms() {
