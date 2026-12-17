@@ -341,6 +341,7 @@ impl RegionManifest {
         targets
             .into_iter()
             .map(|(region_id, target)| {
+                debug_assert!(target.files.is_empty() && target.series_indexes.is_empty());
                 let bytes =
                     serde_json::to_vec(&target).context(SerializeManifestSnafu { region_id })?;
                 let blob = Self::with_split_files(&prefix, &bytes)
