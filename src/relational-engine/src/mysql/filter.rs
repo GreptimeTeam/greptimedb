@@ -159,8 +159,9 @@ fn op_str(op: CmpOp) -> &'static str {
 }
 
 /// Encodes a literal as a bound parameter for the binary protocol, keyed by the
-/// column type. Returns `None` for a type mismatch or a type not pushed in
-/// phase 1 (`Date`/`Timestamp`/`Time`/`Json`/collections).
+/// column type. Returns `None` for a type mismatch, a type not pushed in phase 1
+/// (`Date`/`Timestamp`/`Time`/`Json`/collections), or a non-ASCII string literal
+/// (which the remote column's charset may not be able to represent).
 fn scalar_to_param(literal: &Value, data_type: &ConcreteDataType) -> Option<MySqlValue> {
     use ConcreteDataType::{
         Binary, Boolean, Decimal128, Float32, Float64, Int8, Int16, Int32, Int64, String, UInt8,
@@ -183,7 +184,19 @@ fn scalar_to_param(literal: &Value, data_type: &ConcreteDataType) -> Option<MySq
         (Decimal128(_), Value::Decimal128(v)) => {
             Some(MySqlValue::Bytes(v.to_string().into_bytes()))
         }
-        (String(_), Value::String(v)) => Some(MySqlValue::Bytes(v.as_utf8().as_bytes().to_vec())),
+        (String(_), Value::String(v)) => {
+            let s = v.as_utf8();
+            // A non-ASCII literal may not be representable in the remote
+            // column's charset (the frozen schema does not retain it): MySQL
+            // would abort the whole statement with error 3988, which Inexact
+            // pushdown cannot recover from. Skip it and let the local filter
+            // evaluate the predicate.
+            if s.is_ascii() {
+                Some(MySqlValue::Bytes(s.as_bytes().to_vec()))
+            } else {
+                None
+            }
+        }
         (Binary(_), Value::Binary(v)) => Some(MySqlValue::Bytes(v.to_vec())),
         _ => None,
     }
@@ -233,6 +246,55 @@ mod tests {
             scalar_to_param(&Value::Null, &ConcreteDataType::date_datatype()),
             None
         );
+    }
+
+    #[test]
+    fn test_scalar_to_param_rejects_non_ascii_string() {
+        // ASCII strings stay bound parameters.
+        assert_eq!(
+            scalar_to_param(&Value::from("abc"), &ConcreteDataType::string_datatype()),
+            Some(MySqlValue::Bytes(b"abc".to_vec()))
+        );
+        // A non-ASCII literal may not be representable in the remote column's
+        // charset (MySQL error 3988); it must be skipped so the local filter
+        // evaluates it.
+        assert_eq!(
+            scalar_to_param(&Value::from("😀"), &ConcreteDataType::string_datatype()),
+            None
+        );
+        assert_eq!(
+            scalar_to_param(&Value::from("café"), &ConcreteDataType::string_datatype()),
+            None
+        );
+    }
+
+    #[test]
+    fn test_render_skips_non_ascii_string_eq_and_in() {
+        // `s = '😀'` must not be pushed.
+        let pred = SqlPred::Cmp {
+            column: "s".to_string(),
+            data_type: ConcreteDataType::string_datatype(),
+            op: CmpOp::Eq,
+            literal: Value::from("😀"),
+        };
+        let mut sql = String::new();
+        let mut params = Vec::new();
+        assert!(!render(&pred, &mut sql, &mut params));
+        assert!(sql.is_empty());
+        assert!(params.is_empty());
+
+        // `s IN ('abc', '😀')` must be skipped as a whole once any literal is
+        // non-ASCII.
+        let pred = SqlPred::In {
+            column: "s".to_string(),
+            data_type: ConcreteDataType::string_datatype(),
+            literals: vec![Value::from("abc"), Value::from("😀")],
+        };
+        let mut sql = String::new();
+        let mut params = Vec::new();
+        assert!(!render(&pred, &mut sql, &mut params));
+        assert!(sql.is_empty());
+        assert!(params.is_empty());
     }
 
     #[test]
