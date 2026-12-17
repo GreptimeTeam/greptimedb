@@ -359,7 +359,8 @@ impl FormatReader for ColumnarReader {
         let request = Arc::new(request);
         let mut pages = self.leaf_pages(request.clone());
         Ok(Box::pin(async_stream::try_stream! {
-            let mut metrics = SeriesReadMetrics::for_scan(request.metrics.as_ref());
+            let mut reporter = SeriesReadMetrics::for_scan(request.metrics.as_ref());
+            let metrics = &mut reporter.data;
             while let Some((area, page)) = pages.try_next().await? {
                 for block in page.blocks()? {
                     if !matches_range(block.first_id(), block.last_id(), &request)
@@ -369,7 +370,7 @@ impl FormatReader for ColumnarReader {
                     }
                     metrics.series_blocks_read += 1;
                     metrics.series_rows_examined += u64::from(block.rows);
-                    if let Some(mut output) = read_block(&area, block, &request, time_range, projected.clone(), &mut metrics).await? {
+                    if let Some(mut output) = read_block(&area, block, &request, time_range, projected.clone(), metrics).await? {
                         loop {
                             let started = Instant::now();
                             let batch = output.next_batch()?;
@@ -457,7 +458,8 @@ impl ColumnarReader {
         let mut pages = self.leaf_pages(Default::default());
         let manifest = self.manifest.clone();
         Box::pin(async_stream::try_stream! {
-            let mut metrics = SeriesReadMetrics::default();
+            let mut reporter = SeriesReadMetrics::for_scan(None);
+            let metrics = &mut reporter.data;
             // The area arrives with the stream, so the window is created on the first page
             // and replaced when the traversal moves to the next part.
             let mut window: Option<PayloadWindow> = None;
@@ -478,21 +480,21 @@ impl ColumnarReader {
                     for column in &block.columns {
                         match column.name.as_ref() {
                             TSID_COLUMN => {
-                                tsids = Some(window.integers(column, block, &mut metrics).await?)
+                                tsids = Some(window.integers(column, block, metrics).await?)
                             }
                             ROW_COUNT_COLUMN => {
-                                counts = Some(window.integers(column, block, &mut metrics).await?)
+                                counts = Some(window.integers(column, block, metrics).await?)
                             }
                             MIN_TS_COLUMN => {
-                                mins = Some(window.integers(column, block, &mut metrics).await?)
+                                mins = Some(window.integers(column, block, metrics).await?)
                             }
                             MAX_TS_COLUMN => {
-                                maxs = Some(window.integers(column, block, &mut metrics).await?)
+                                maxs = Some(window.integers(column, block, metrics).await?)
                             }
                             _ => {
                                 let Some(ordinal) = column.ordinal else { continue };
                                 let tag = &manifest.tags[ordinal as usize];
-                                let decoded = window.decode(column, block, &mut metrics).await?;
+                                let decoded = window.decode(column, block, metrics).await?;
                                 let Decoded::Strings(dictionary) = decoded else {
                                     Err(invalid("expected a series tag dictionary"))?
                                 };
@@ -537,7 +539,8 @@ impl ColumnarReader {
         let handle = self.handle.clone();
         let prefix = self.prefix.clone();
         Box::pin(async_stream::try_stream! {
-            let mut metrics = SeriesReadMetrics::for_scan(request.metrics.as_ref());
+            let mut reporter = SeriesReadMetrics::for_scan(request.metrics.as_ref());
+            let metrics = &mut reporter.data;
             // Resolve this handle's location even when the descriptor was cached from another store.
             for part in &manifest.files {
                 if part.num_series == 0 || !matches_range(part.first, part.last, &request) { continue; }

@@ -98,7 +98,7 @@ impl Preparation {
         scan_pool: Arc<dyn MemoryPool>,
     ) -> Result<Arc<ColumnarPreparedSource>> {
         let mut acquire = PreparationMetrics::for_scan(Some(&metrics));
-        let timer = acquire.columnar_prepare_acquire_wall.timer();
+        let timer = acquire.data.columnar_prepare_acquire_wall.timer();
         let result = self
             .source
             .get_or_init(|| async {
@@ -151,7 +151,7 @@ impl Preparation {
         metrics.on_first_poll();
         let expected = labels.clone();
         let mut acquire = PreparationMetrics::for_scan(Some(&metrics));
-        let timer = acquire.columnar_prepare_acquire_wall.timer();
+        let timer = acquire.data.columnar_prepare_acquire_wall.timer();
         let result = self
             .source
             .get_or_init(|| async {
@@ -373,7 +373,8 @@ impl ColumnarPreparedSource {
         metrics: PartitionMetrics,
         scan_pool: Arc<dyn MemoryPool>,
     ) -> Result<Self> {
-        let mut preparation_metrics = PreparationMetrics::for_scan(Some(&metrics));
+        let mut reporter = PreparationMetrics::for_scan(Some(&metrics));
+        let preparation_metrics = &mut reporter.data;
         let _timer = preparation_metrics.columnar_prepare_wall.timer();
         preparation_metrics.prepare_executions.set(1);
         let started = Instant::now();
@@ -991,7 +992,8 @@ impl ColumnarPreparedSource {
                 let keys = keys.clone();
                 sources.push(Box::pin(async_stream::try_stream! {
                     let reservation = MemoryConsumer::new("ColumnarSamplesRead").register(&scan_pool);
-                    let mut stage_metrics = SamplesReadMetrics::for_scan(Some(&partition));
+                    let mut reporter = SamplesReadMetrics::for_scan(Some(&partition));
+                    let stage_metrics = &mut reporter.data;
                     let schema = reader.schema();
                     let metadata = context.input.region_metadata();
                     let name = &metadata.time_index_column().column_schema.name;
@@ -1242,12 +1244,13 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
                     }
                 }
             };
+            let convert_cost = self.metrics.convert_cost();
             raw::make_stream(
                 Box::pin(stream),
                 self.raw.schema.clone(),
                 self.labels.clone(),
                 self.raw.fields.clone(),
-                self.metrics.clone(),
+                move |cost| convert_cost.add_duration(cost),
                 self.raw.predicates.clone(),
                 SeriesOrdering::KeyThenTime,
                 self.context.input.append_mode,
@@ -1750,11 +1753,12 @@ impl SamplePartitionFilter {
 struct OutputMetrics {
     partition: PartitionMetrics,
     local: ScannerMetrics,
+    eof: bool,
 }
 
 impl Drop for OutputMetrics {
     fn drop(&mut self) {
-        self.partition.merge_metrics(&self.local);
+        self.partition.finish_prepared_output(&self.local, self.eof);
     }
 }
 
@@ -1763,9 +1767,15 @@ fn measure_output<T: Send + 'static, E: Send + 'static>(
     partition: PartitionMetrics,
     rows: fn(&T) -> usize,
 ) -> BoxStream<'static, std::result::Result<T, E>> {
+    partition.start_prepared_output();
+    let metrics = OutputMetrics {
+        partition,
+        local: ScannerMetrics::default(),
+        eof: false,
+    };
     Box::pin(async_stream::stream! {
-        partition.on_first_poll();
-        let mut metrics = OutputMetrics { partition, local: ScannerMetrics::default() };
+        let mut metrics = metrics;
+        metrics.partition.on_first_poll();
         loop {
             let start = Instant::now();
             let item = stream.next().await;
@@ -1784,7 +1794,7 @@ fn measure_output<T: Send + 'static, E: Send + 'static>(
                     return;
                 }
                 None => {
-                    metrics.partition.on_finish();
+                    metrics.eof = true;
                     return;
                 }
             }

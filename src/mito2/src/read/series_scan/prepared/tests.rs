@@ -470,6 +470,7 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
         .await
         .unwrap();
     let scan = make_scan(true);
+    let metrics = ExecutionPlanMetricsSet::new();
     scan.prepare_series(&ctx, &metrics, &labels(scan.metadata()))
         .await
         .unwrap()
@@ -502,9 +503,17 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
                 .collect(),
         ),
     };
+    assert!(!source.direct_raw_output());
     let stream = source.read_series(0..source.num_series()).unwrap();
     assert!(requests.lock().unwrap().is_empty());
     let result = stream.try_collect::<Vec<_>>().await.unwrap();
+    let recorded = metrics.clone_inner();
+    let nanos = |name| recorded.sum_by_name(name).unwrap().as_usize();
+    assert!(nanos("convert_cost") > 0);
+    assert_eq!(
+        recorded.elapsed_compute().unwrap(),
+        nanos("scan_cost") + nanos("yield_cost")
+    );
     // SST time-range pruning is inexact; apply the exact residual bounds to the oracle.
     let expected = rows(&oracle)
         .into_iter()
@@ -554,13 +563,24 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
     );
     assert!(requests.lock().unwrap().is_empty());
     assert!(source.read_series(0..source.num_series() + 1).is_err());
-    let chunks = source
-        .read_series(1..3)
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
+    let snapshot = || verbose_metrics(&scan)[0]["metrics"].clone();
+    let empty = snapshot();
+    assert_eq!(empty["stream_eof"], true);
+    let stream = source.read_series(1..3).unwrap();
+    assert_eq!(snapshot()["stream_eof"], false);
+    let chunks = stream.try_collect::<Vec<_>>().await.unwrap();
+    let drained = snapshot();
+    assert_eq!(drained["stream_eof"], true);
+    assert_ne!(empty["total_cost"], drained["total_cost"]);
     assert_eq!(rows(&result), rows(&chunks));
+
+    let mut first = source.read_series(1..3).unwrap();
+    let second = source.read_series(1..3).unwrap();
+    assert!(first.try_next().await.unwrap().is_some());
+    second.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(snapshot()["stream_eof"], false);
+    first.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(snapshot()["stream_eof"], true);
     assert!(
         requests
             .lock()
@@ -1933,6 +1953,10 @@ async fn authoritative_narthex_preparation_without_sidecars(
         let mut cancelled = prepared.read_series(0..prepared.num_series()).unwrap();
         assert!(cancelled.try_next().await.unwrap().is_some());
         drop(cancelled);
+        let partial = &verbose_metrics(scan.as_ref())[0]["metrics"];
+        assert_eq!(partial["stream_eof"], false);
+        assert_ne!(partial["total_cost"], "0ns");
+        assert_eq!(partial["num_batches"], 1);
         let chunks = prepared
             .read_series(0..prepared.num_series())
             .unwrap()

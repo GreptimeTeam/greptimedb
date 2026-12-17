@@ -896,6 +896,14 @@ impl<T: Copy> Measurement<T> {
     }
 }
 
+impl<T: Copy + Default + std::ops::AddAssign> Measurement<T> {
+    fn merge(&mut self, other: &Self) {
+        if let Some(value) = other.0 {
+            *self += value;
+        }
+    }
+}
+
 impl Measurement<Duration> {
     pub(crate) fn timer(&mut self) -> ColumnarStageTimer<'_> {
         ColumnarStageTimer {
@@ -918,83 +926,152 @@ impl Drop for ColumnarStageTimer<'_> {
     }
 }
 
-// Declare each metric once for the stream-local fields, partition totals and
-// both reporters. Only the stream-local structs publish to Prometheus on drop.
-// Byte fields use explicit labels since ipc_group_read is also a count.
+/// Partition totals are plain data. Only a stream-local reporter publishes on drop.
+#[derive(Default)]
+pub(crate) struct NarthexMetrics {
+    preparation: PreparationMetrics,
+    series: SeriesReadMetrics,
+    samples: SamplesReadMetrics,
+}
+
+impl std::fmt::Debug for NarthexMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(r#"{"counts":"#)?;
+        let mut counts = f.debug_map();
+        counts.entries(self.preparation.counts());
+        counts.entries(self.series.counts());
+        counts.entries(self.samples.counts());
+        counts.finish()?;
+
+        f.write_str(r#","bytes":"#)?;
+        let mut bytes = f.debug_map();
+        bytes.entries(self.preparation.bytes());
+        bytes.entries(self.series.bytes());
+        bytes.entries(self.samples.bytes());
+        bytes.finish()?;
+
+        f.write_str(r#","elapsed":"#)?;
+        let mut elapsed = f.debug_map();
+        for (label, value) in self
+            .preparation
+            .elapsed()
+            .chain(self.series.elapsed())
+            .chain(self.samples.elapsed())
+        {
+            elapsed.entry(&label, &format_args!("\"{value:?}\""));
+        }
+        elapsed.finish()?;
+        f.write_str("}")
+    }
+}
+
+pub(crate) trait ColumnarGroup: Default {
+    fn merge_into(&self, totals: &mut NarthexMetrics);
+    fn counts(&self) -> impl Iterator<Item = (&'static str, u64)>;
+    fn bytes(&self) -> impl Iterator<Item = (&'static str, u64)>;
+    fn elapsed(&self) -> impl Iterator<Item = (&'static str, Duration)>;
+}
+
+pub(crate) struct ColumnarReporter<T: ColumnarGroup> {
+    pub(crate) data: T,
+    partition: Option<crate::read::scan_util::PartitionMetrics>,
+}
+
+impl<T: ColumnarGroup> Drop for ColumnarReporter<T> {
+    fn drop(&mut self) {
+        if let Some(partition) = &self.partition {
+            partition.report_columnar(|totals| self.data.merge_into(totals));
+        }
+
+        // Keep detailed reader diagnostics in verbose explain. Prometheus tracks
+        // throughput, cache effectiveness, fallback work and major stage timings.
+        for (label, value) in self.data.counts() {
+            if matches!(
+                label,
+                "prepare_executions"
+                    | "prepare_unique_series"
+                    | "prepare_fallback_readers"
+                    | "prepare_fallback_duplicate_keys"
+                    | "series_rows_examined"
+                    | "series_rows_output"
+                    | "decoded_rows"
+                    | "output_rows"
+                    | "payload_reads"
+                    | "payload_cache_hits"
+                    | "payload_cache_misses"
+            ) {
+                COLUMNAR_READ_COUNT
+                    .with_label_values(&[label])
+                    .inc_by(value);
+            }
+        }
+        for (label, value) in self.data.bytes() {
+            COLUMNAR_READ_BYTES
+                .with_label_values(&[label])
+                .inc_by(value);
+        }
+        for (label, value) in self.data.elapsed() {
+            if matches!(
+                label,
+                "columnar_prepare_wall"
+                    | "columnar_prepare_acquire_wall"
+                    | "columnar_prepare_discovery_wall"
+                    | "columnar_series_fetch_wall"
+                    | "columnar_series_decode"
+                    | "columnar_metadata_wall"
+                    | "columnar_payload_fetch_wall"
+                    | "columnar_decode"
+                    | "columnar_sample_adapt"
+            ) {
+                READ_STAGE_ELAPSED
+                    .with_label_values(&[label])
+                    .observe(value.as_secs_f64());
+            }
+        }
+    }
+}
+
+// Byte labels are explicit because ipc_group_read is also a count.
 macro_rules! columnar_metrics {
-    ($($name:ident {
+    ($name:ident, $group:ident {
         counts: [$($count:ident),* $(,)?],
         bytes: [$($bytes:ident => $label:literal),* $(,)?],
         elapsed: [$($time:ident),* $(,)?],
-    })+) => {
-        $(
-            #[derive(Default)]
-            pub(crate) struct $name {
-                reporter: Option<crate::read::scan_util::PartitionMetrics>,
-                $(pub(crate) $count: Measurement<u64>,)*
-                $(pub(crate) $bytes: Measurement<u64>,)*
-                $(pub(crate) $time: Measurement<Duration>,)*
-            }
-
-            impl $name {
-                pub(crate) fn for_scan(metrics: Option<&crate::read::scan_util::PartitionMetrics>) -> Self {
-                    Self {
-                        reporter: metrics.filter(|m| m.explain_verbose()).cloned(),
-                        $($count: Measurement::default(),)*
-                        $($bytes: Measurement::default(),)*
-                        $($time: Measurement::default(),)*
-                    }
-                }
-            }
-
-            impl Drop for $name {
-                fn drop(&mut self) {
-                    if let Some(reporter) = &self.reporter {
-                        reporter.report_columnar(|totals| {
-                            $(if let Some(n) = self.$count.0 { totals.$count += n; })*
-                            $(if let Some(n) = self.$bytes.0 { totals.$bytes += n; })*
-                            $(if let Some(t) = self.$time.0 { totals.$time += t; })*
-                        });
-                    }
-                    $(if let Some(n) = self.$count.0 {
-                        COLUMNAR_READ_COUNT.with_label_values(&[stringify!($count)]).inc_by(n);
-                    })*
-                    $(if let Some(n) = self.$bytes.0 {
-                        COLUMNAR_READ_BYTES.with_label_values(&[$label]).inc_by(n);
-                    })*
-                    $(if let Some(t) = self.$time.0 {
-                        READ_STAGE_ELAPSED.with_label_values(&[stringify!($time)]).observe(t.as_secs_f64());
-                    })*
-                }
-            }
-        )+
-
+    }) => {
         #[derive(Default)]
-        pub(crate) struct NarthexMetrics {
-            $(
-                $($count: Measurement<u64>,)*
-                $($bytes: Measurement<u64>,)*
-                $($time: Measurement<Duration>,)*
-            )+
+        pub(crate) struct $name {
+            $(pub(crate) $count: Measurement<u64>,)*
+            $(pub(crate) $bytes: Measurement<u64>,)*
+            $(pub(crate) $time: Measurement<Duration>,)*
         }
 
-        impl std::fmt::Debug for NarthexMetrics {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str(r#"{"counts":"#)?;
-                let mut counts = f.debug_map();
-                $($(if let Some(n) = self.$count.0 { counts.entry(&stringify!($count), &n); })*)+
-                counts.finish()?;
-                f.write_str(r#","bytes":"#)?;
-                let mut bytes = f.debug_map();
-                $($(if let Some(n) = self.$bytes.0 { bytes.entry(&$label, &n); })*)+
-                bytes.finish()?;
-                f.write_str(r#","elapsed":"#)?;
-                let mut elapsed = f.debug_map();
-                $($(if let Some(t) = self.$time.0 {
-                    elapsed.entry(&stringify!($time), &format_args!("\"{t:?}\""));
-                })*)+
-                elapsed.finish()?;
-                f.write_str("}")
+        impl $name {
+            pub(crate) fn for_scan(metrics: Option<&crate::read::scan_util::PartitionMetrics>) -> ColumnarReporter<Self> {
+                ColumnarReporter {
+                    data: Self::default(),
+                    partition: metrics.filter(|m| m.explain_verbose()).cloned(),
+                }
+            }
+        }
+
+        impl ColumnarGroup for $name {
+            fn merge_into(&self, totals: &mut NarthexMetrics) {
+                let group = &mut totals.$group;
+                $(group.$count.merge(&self.$count);)*
+                $(group.$bytes.merge(&self.$bytes);)*
+                $(group.$time.merge(&self.$time);)*
+            }
+
+            fn counts(&self) -> impl Iterator<Item = (&'static str, u64)> {
+                [$(self.$count.0.map(|v| (stringify!($count), v)),)*].into_iter().flatten()
+            }
+
+            fn bytes(&self) -> impl Iterator<Item = (&'static str, u64)> {
+                [$(self.$bytes.0.map(|v| ($label, v)),)*].into_iter().flatten()
+            }
+
+            fn elapsed(&self) -> impl Iterator<Item = (&'static str, Duration)> {
+                [$(self.$time.0.map(|v| (stringify!($time), v)),)*].into_iter().flatten()
             }
         }
     };
@@ -1011,7 +1088,7 @@ macro_rules! columnar_metrics {
 // includes dictionary expansion into projected Arrow arrays. Counters are aggregated
 // per stream/preparation, never labeled by query, file, column name, or series ID.
 columnar_metrics! {
-    PreparationMetrics {
+    PreparationMetrics, preparation {
         counts: [
             prepare_batch_series,
             prepare_discovered_rows,
@@ -1045,7 +1122,10 @@ columnar_metrics! {
             columnar_prepare_wall,
         ],
     }
-    SeriesReadMetrics {
+}
+
+columnar_metrics! {
+    SeriesReadMetrics, series {
         counts: [
             series_block_projection,
             series_blocks_considered,
@@ -1071,7 +1151,10 @@ columnar_metrics! {
             columnar_series_metadata_wall,
         ],
     }
-    SamplesReadMetrics {
+}
+
+columnar_metrics! {
+    SamplesReadMetrics, samples {
         counts: [
             batches,
             blocks,

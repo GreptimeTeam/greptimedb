@@ -227,6 +227,9 @@ pub(crate) struct ScanMetricsSet {
     /// Dedup metrics.
     dedup_metrics: DedupMetrics,
 
+    /// Independent prepared readers share this partition, including disjoint ordinal ranges.
+    active_outputs: usize,
+    incomplete_output: bool,
     /// The stream reached EOF
     stream_eof: bool,
 
@@ -338,6 +341,8 @@ impl fmt::Debug for ScanMetricsSet {
             distributor_divider_cost,
             merge_metrics,
             dedup_metrics,
+            active_outputs: _,
+            incomplete_output: _,
             stream_eof,
             mem_scan_cost,
             mem_rows,
@@ -1067,6 +1072,11 @@ impl PartitionMetrics {
         metrics.build_reader_cost += cost;
     }
 
+    /// Conversion inside a measured output poll is already charged to elapsed_compute.
+    pub(crate) fn convert_cost(&self) -> Time {
+        self.0.convert_cost.clone()
+    }
+
     pub(crate) fn inc_convert_batch_cost(&self, cost: Duration) {
         self.0.convert_cost.add_duration(cost);
         self.record_elapsed_compute(cost);
@@ -1115,13 +1125,33 @@ impl PartitionMetrics {
         metrics.mem_prefilter_rows_filtered += data.prefilter_rows_filtered;
     }
 
-    /// Merges [ScannerMetrics], `build_reader_cost`, `scan_cost` and `yield_cost`.
-    pub(crate) fn merge_metrics(&self, metrics: &ScannerMetrics) {
+    /// Register at stream creation so a pending reader prevents premature EOF.
+    pub(crate) fn start_prepared_output(&self) {
+        let mut set = self.0.metrics.lock().unwrap();
+        set.active_outputs += 1;
+        set.stream_eof = false;
+    }
+
+    pub(crate) fn finish_prepared_output(&self, metrics: &ScannerMetrics, eof: bool) {
+        self.record_scan_times(metrics);
+        let mut set = self.0.metrics.lock().unwrap();
+        set.merge_scanner_metrics(metrics);
+        set.active_outputs -= 1;
+        set.incomplete_output |= !eof;
+        set.stream_eof = set.active_outputs == 0 && !set.incomplete_output;
+        // Later ordinal reads can extend an already drained partition.
+        set.total_cost = self.0.query_start.elapsed();
+    }
+
+    fn record_scan_times(&self, metrics: &ScannerMetrics) {
         self.0.scan_cost.add_duration(metrics.scan_cost);
         self.record_elapsed_compute(metrics.scan_cost);
         self.0.yield_cost.add_duration(metrics.yield_cost);
         self.record_elapsed_compute(metrics.yield_cost);
+    }
 
+    pub(crate) fn merge_metrics(&self, metrics: &ScannerMetrics) {
+        self.record_scan_times(metrics);
         let mut metrics_set = self.0.metrics.lock().unwrap();
         metrics_set.merge_scanner_metrics(metrics);
     }

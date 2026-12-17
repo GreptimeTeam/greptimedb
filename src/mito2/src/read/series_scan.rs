@@ -862,7 +862,7 @@ impl RegionScanner for SeriesScan {
             preparation.schema,
             label_source.clone(),
             preparation.fields,
-            metrics,
+            move |cost| metrics.inc_convert_batch_cost(cost),
             preparation.predicates,
             SeriesOrdering::KeyThenTime,
             self.stream_ctx.input.append_mode,

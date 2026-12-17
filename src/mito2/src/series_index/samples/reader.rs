@@ -395,7 +395,8 @@ impl SamplesReader {
         let mut use_file_sequence = true;
         let mut directories = Vec::with_capacity(samples.parts.len());
         let mut readers = Vec::with_capacity(samples.parts.len());
-        let mut metrics = SamplesReadMetrics::for_scan(reporter);
+        let mut reporter = SamplesReadMetrics::for_scan(reporter);
+        let metrics = &mut reporter.data;
         for (index, part) in samples.parts.iter().enumerate() {
             let tail_size = part.tail_size;
             let part_id = u32::try_from(index).map_err(|_| invalid("too many sample parts"))?;
@@ -608,7 +609,8 @@ impl SamplesReader {
                 let consumer = |name| {
                     request.memory_pool.as_ref().map(|pool| MemoryConsumer::new(name).register(pool))
                 };
-                let mut metrics = SamplesReadMetrics::for_scan(request.metrics.as_ref());
+                let mut reporter = SamplesReadMetrics::for_scan(request.metrics.as_ref());
+                let metrics = &mut reporter.data;
                 for part in &manifest.files {
                     let bounds = Bounds { first: part.first, last: part.last, min: part.min_timestamp, max: part.max_timestamp };
                     if !matches(bounds, &request, ids) { continue; }
@@ -668,7 +670,7 @@ impl SamplesReader {
                                     let started = Instant::now();
                                     let bytes = reader.read(start..end).await.context(OpenDalSnafu)?;
                                     require(bytes.len() as u64 == end - start, "truncated IPC group window")?;
-                                    ipc_pages::record_group_io(&mut metrics, 1, bytes.len(), started);
+                                    ipc_pages::record_group_io(metrics, 1, bytes.len(), started);
                                     metrics.payload_reads += 1;
                                     window = Some(bytes);
                                     window_offset = start;
@@ -685,7 +687,7 @@ impl SamplesReader {
                             )),
                             None => None,
                         };
-                        for batch in decoder.read_group(&reader, group, prefetched, &request, ids, &projection, projected.clone(), disk_schema.clone(), page_schema.as_ref(), &mut metrics, reservation.as_ref()).await? {
+                        for batch in decoder.read_group(&reader, group, prefetched, &request, ids, &projection, projected.clone(), disk_schema.clone(), page_schema.as_ref(), metrics, reservation.as_ref()).await? {
                             yield MergeSamples::Batch(batch);
                         }
                     }
@@ -693,7 +695,8 @@ impl SamplesReader {
             }));
         }
         Ok(Box::pin(async_stream::try_stream! {
-            let mut metrics = SamplesReadMetrics::for_scan(request.metrics.as_ref());
+            let mut reporter = SamplesReadMetrics::for_scan(request.metrics.as_ref());
+            let metrics = &mut reporter.data;
             if empty { return; }
             let ids = request.keys.as_deref().map(SampleKeySelection::ids);
             let payload_projection = PayloadProjection::new(&projection, &manifest.schema.fields);
@@ -831,7 +834,7 @@ impl SamplesReader {
                                     let carried = spanning_key.as_ref().filter(|key|
                                         loaded_key.as_ref().is_some_and(|last| last.group() != group_id)
                                         && key.id() == block.id && key.bytes().len() == block.key.length as usize);
-                                    let key = frames.key(&keys, group, block, carried, keys_reservation.as_ref(), &mut metrics).await?;
+                                    let key = frames.key(&keys, group, block, carried, keys_reservation.as_ref(), metrics).await?;
                                     slot.insert(key);
                                 }
                                 let key = group_keys
@@ -894,12 +897,12 @@ impl SamplesReader {
                                 if block_index >= prefetched.end {
                                     // Release the previous window before reserving the next one.
                                     drop(std::mem::take(&mut prefetched));
-                                    prefetched = prefetch_blocks(&payload, blocks, block_index, &payload_projection, &request, ids, group.areas(), &mut metrics).await?;
+                                    prefetched = prefetch_blocks(&payload, blocks, block_index, &payload_projection, &request, ids, group.areas(), metrics).await?;
                                 }
                                 metrics.blocks += 1;
                                 metrics.decoded_rows += u64::from(block.rows);
                                 let prepared = prefetched.plan(block_index);
-                                read_block(&payload, block, prepared, &manifest, &request, allow_float_put, buffers_consumer.as_ref(), &projection, &payload_projection, projected.clone(), &mut prefetched, &mut scratch, &mut decoder, &mut metrics).await?
+                                read_block(&payload, block, prepared, &manifest, &request, allow_float_put, buffers_consumer.as_ref(), &projection, &payload_projection, projected.clone(), &mut prefetched, &mut scratch, &mut decoder, metrics).await?
                             } else { None };
                             // The block's payload slices are shared with the read-ahead window and
                             // the group cache, so they are dropped before the yield: the block's
