@@ -1,6 +1,6 @@
 ---
 Feature Name: Native Fulltext Index
-Tracking Issue: TBD
+Tracking Issue: https://github.com/GreptimeTeam/greptimedb/issues/11353
 Date: 2026-12-17
 Author: "Dennis Zhuang <killme2008@gmail.com>"
 ---
