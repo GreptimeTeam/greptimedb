@@ -91,7 +91,7 @@ use servers_api::error::{self as server_error, AuthSnafu, ExecuteQuerySnafu};
 use servers_api::interceptor::{
     PromQueryInterceptor, PromQueryInterceptorRef, SqlQueryInterceptor, SqlQueryInterceptorRef,
 };
-use servers::prometheus_handler::{
+use servers_api::prometheus_handler::{
     MetadataPurpose, MetadataQueryResult, MetadataQueryTime, MetadataSelector, ParsedPromQuery,
     PrometheusHandler, resolve_schema_from_matchers,
 };

@@ -32,10 +32,10 @@ use datatypes::arrow::array::{Array, UInt32Array};
 use promql_parser::label::{MatchOp, Matcher, Matchers};
 use query::promql;
 use query::promql::planner::PromPlanner;
-use servers::error::{self as server_error, ExecuteQuerySnafu};
-use servers::prom_store::{FIELD_NAME_LABEL, METRIC_NAME_LABEL, is_database_selection_label};
-use servers::prometheus;
-use servers::prometheus_handler::{
+use servers_api::error::{self as server_error, ExecuteQuerySnafu};
+use servers_api::prom_store::{FIELD_NAME_LABEL, METRIC_NAME_LABEL, is_database_selection_label};
+use servers_api::prometheus;
+use servers_api::prometheus_handler::{
     MetadataPurpose, MetadataQueryResult, MetadataQueryTime, MetadataSelector, metric_name_matches,
 };
 use session::context::QueryContextRef;
@@ -1040,7 +1040,7 @@ mod tests {
     use datatypes::schema::{ColumnSchema, Schema};
     use datatypes::vectors::{StringVector, UInt32Vector, VectorRef};
     use promql_parser::label::{METRIC_NAME, MatchOp};
-    use servers::prom_store::FIELD_NAME_LABEL;
+    use servers_api::prom_store::FIELD_NAME_LABEL;
     use store_api::metric_engine_consts::{
         DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME,
         PHYSICAL_TABLE_METADATA_KEY,

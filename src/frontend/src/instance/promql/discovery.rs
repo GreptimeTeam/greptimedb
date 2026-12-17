@@ -20,9 +20,9 @@ use common_error::ext::BoxedError;
 use common_meta::key::table_route::TableRouteValue;
 use futures::StreamExt;
 use promql_parser::label::Matcher;
-use servers::error::{self as server_error, ExecuteQuerySnafu, UnexpectedResultSnafu};
-use servers::prom_store::{FIELD_NAME_LABEL, is_database_selection_label};
-use servers::prometheus_handler::{MetadataPurpose, metric_name_matches};
+use servers_api::error::{self as server_error, ExecuteQuerySnafu, UnexpectedResultSnafu};
+use servers_api::prom_store::{FIELD_NAME_LABEL, is_database_selection_label};
+use servers_api::prometheus_handler::{MetadataPurpose, metric_name_matches};
 use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt};
 use store_api::metric_engine_consts::{
