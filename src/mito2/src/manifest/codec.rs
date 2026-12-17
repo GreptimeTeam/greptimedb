@@ -58,6 +58,25 @@ fn enabled() -> bool {
     MANIFEST_JSON.try_with(|_| ()).is_ok()
 }
 
+#[cfg(test)]
+pub(crate) fn assert_decode_attempts<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    expected: usize,
+) {
+    use std::cell::Cell;
+
+    assert!(bytes.len() >= MIN_JSON_BYTES);
+    let data = std::str::from_utf8(bytes).unwrap();
+    let attempts = Cell::new(0);
+    let result = decode(data.len(), || {
+        assert_eq!(enabled(), attempts.get() == 0);
+        attempts.set(attempts.get() + 1);
+        serde_json::from_str::<T>(data)
+    });
+    assert_eq!(attempts.get(), expected);
+    assert_eq!(result.is_ok(), expected == 1);
+}
+
 // Conversion happens on the shared Rayon pool, but only the caller accesses
 // the serializer or writer. In particular, a blocked upload cannot park a pool worker.
 fn convert<T: Sync, U: Send, E>(

@@ -1729,16 +1729,19 @@ mod tests {
         let bytes = serde_json::to_vec(&checkpoint).unwrap();
         assert_eq!(bytes, checkpoint.encode().unwrap());
         assert_eq!(checkpoint, RegionCheckpoint::decode(&bytes).unwrap());
+        codec::assert_decode_attempts::<RegionCheckpoint>(&bytes, 1);
 
         let actions = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit));
         let mut bytes = serde_json::to_vec(&actions).unwrap();
         assert_eq!(bytes, actions.encode().unwrap());
         assert_eq!(actions, RegionMetaActionList::decode(&bytes).unwrap());
+        codec::assert_decode_attempts::<RegionMetaActionList>(&bytes, 1);
 
         // The inner file error must still point into the original document.
         let key = b"\"file_size\":";
         let at = bytes.windows(key.len()).rposition(|w| w == key).unwrap() + key.len();
         bytes[at] = b'-';
+        codec::assert_decode_attempts::<RegionMetaActionList>(&bytes, 2);
         let expected = serde_json::from_slice::<RegionMetaActionList>(&bytes).unwrap_err();
         let crate::error::Error::SerdeJson { error, .. } =
             RegionMetaActionList::decode(&bytes).unwrap_err()
