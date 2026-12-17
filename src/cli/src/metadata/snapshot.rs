@@ -314,6 +314,8 @@ mod tests {
     use std::time::Duration;
 
     use clap::Parser;
+    use common_error::ext::ErrorExt;
+    use common_error::status_code::StatusCode;
     use common_meta::kv_backend::KvBackend;
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use common_meta::rpc::store::PutRequest;
@@ -500,6 +502,27 @@ mod tests {
             .await
             .unwrap();
         manager.dump(file_path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_raft_engine_store_errors() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let file_url = create_raftengine_url(file.path());
+        for (url, status) in [
+            ("not a URL", StatusCode::InvalidArguments),
+            ("http://localhost/metadata", StatusCode::InvalidArguments),
+            (file_url.as_str(), StatusCode::StorageUnavailable),
+        ] {
+            let store = StoreConfig::parse_from([
+                "store",
+                "--backend",
+                "raft-engine-store",
+                "--store-addrs",
+                url,
+            ]);
+            let err = store.build().await.err().unwrap();
+            assert_eq!(err.status_code(), status, "{url}");
+        }
     }
 
     #[tokio::test]

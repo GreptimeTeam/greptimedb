@@ -74,3 +74,21 @@ fn normalize_raftengine_path(path: &str) -> String {
         path.to_string()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::Error;
+
+    #[test]
+    fn test_metadata_url_errors() {
+        assert!(matches!(
+            build_metadata_kv_from_url("not a URL"),
+            Err(Error::ParseUrl { url, .. }) if url == "not a URL"
+        ));
+        assert!(matches!(
+            build_metadata_kv_from_url("http://localhost/metadata"),
+            Err(Error::InvalidUrlScheme { scheme }) if scheme == "http"
+        ));
+    }
+}
