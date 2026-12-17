@@ -31,8 +31,8 @@ use crate::error::{
 };
 use crate::manifest::storage::size_tracker::Tracker;
 use crate::manifest::storage::utils::{
-    get_from_cache_decoded, read_manifest_object, sort_manifests, write_and_put_cache,
-    write_manifest_object,
+    get_from_cache_decoded, read_manifest_object, sort_manifests, use_multipart_write,
+    write_and_put_cache, write_manifest_object,
 };
 use crate::manifest::storage::{
     FETCH_MANIFEST_PARALLELISM, delta_file, file_compress_type, file_version, gen_path,
@@ -311,18 +311,29 @@ impl<T: Tracker> DeltaStorage<T> {
         })?;
         let data = Buffer::from(data);
 
-        let write = write_manifest_object(&self.object_store, &path, data.clone(), true).await;
-        let stored_size = match write {
-            Ok(()) => data.len(),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::AlreadyExists | ErrorKind::ConditionNotMatch
-                ) =>
-            {
-                self.ensure_same_delta(version, &path, bytes).await?
+        let mut retried = false;
+        let stored_size = loop {
+            let Err(error) =
+                write_manifest_object(&self.object_store, &path, data.clone(), true).await
+            else {
+                break data.len();
+            };
+            match error.kind() {
+                ErrorKind::AlreadyExists | ErrorKind::ConditionNotMatch => {}
+                ErrorKind::Conflict if use_multipart_write(&self.object_store, data.len()) => {}
+                _ => return Err(error).context(OpenDalSnafu),
             }
-            Err(error) => return Err(error).context(OpenDalSnafu),
+
+            // S3 can return 409 at multipart completion without a winning object.
+            // In that case retry once with a fresh upload ID, not just completion.
+            match self
+                .ensure_same_delta(version, &path, bytes, error.kind())
+                .await?
+            {
+                Some(size) => break size,
+                None if retried => return Err(error).context(OpenDalSnafu),
+                None => retried = true,
+            }
         };
 
         self.delta_tracker.record(version, stored_size as u64);
@@ -334,13 +345,14 @@ impl<T: Tracker> DeltaStorage<T> {
     }
 
     /// Checks that the object at `path` decodes to `bytes`, reading it directly from storage.
-    /// Returns the size of the stored object.
+    /// Returns the stored size, or `None` only if a multipart conflict left no object.
     async fn ensure_same_delta(
         &self,
         version: ManifestVersion,
         path: &str,
         bytes: &[u8],
-    ) -> Result<usize> {
+        write_error: ErrorKind,
+    ) -> Result<Option<usize>> {
         let conflict = |reason: String| {
             ManifestVersionConflictSnafu {
                 version,
@@ -349,9 +361,13 @@ impl<T: Tracker> DeltaStorage<T> {
             }
             .build()
         };
-        let existing = read_manifest_object(&self.object_store, path, 0)
-            .await
-            .map_err(|e| conflict(format!("cannot read the existing delta: {e}")))?;
+        let existing = match read_manifest_object(&self.object_store, path, 0).await {
+            Ok(existing) => existing,
+            Err(e) if write_error == ErrorKind::Conflict && e.kind() == ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(e) => return Err(conflict(format!("cannot read the existing delta: {e}"))),
+        };
         let stored_size = existing.len();
         let existing = CompressionType::Gzip
             .decode(existing)
@@ -362,7 +378,7 @@ impl<T: Tracker> DeltaStorage<T> {
                 "the existing delta has different content".to_string(),
             ));
         }
-        Ok(stored_size)
+        Ok(Some(stored_size))
     }
 }
 
