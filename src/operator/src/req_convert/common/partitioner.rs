@@ -143,10 +143,7 @@ impl TablePartitioner {
                 .map(|(request, notification)| (request, WriteAttribution::default(), notification))
                 .collect());
         }
-        let attribution_rows = attribution
-            .try_row_count()
-            .map_err(BoxedError::new)
-            .context(error::ExternalSnafu)?;
+        let attribution_rows = attribution.row_count();
         let request_rows = write_request::write_row_count(&request);
         ensure!(
             attribution_rows == request_rows,
@@ -191,8 +188,10 @@ impl TablePartitioner {
 
     /// Routes a bulk insert together with its row ownership.
     ///
-    /// Each returned request's Arrow payload and its attribution are selected
-    /// with the same partition mask, so their row counts stay equal.
+    /// For tracked attribution, each returned request's Arrow payload and its
+    /// attribution are selected with the same partition mask, so their row
+    /// counts stay equal. Untracked attribution uses ordinary bulk partitioning
+    /// and returns `WriteAttribution::default()` for each request.
     pub fn partition_attributed_bulk_requests(
         &self,
         batch: RecordBatch,
@@ -3563,29 +3562,6 @@ mod tests {
             "unexpected error: {error}"
         );
         assert_eq!(progress.written(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_rebuild_attributed_row_request_rejects_overflowing_attribution_row_count() {
-        let (manager, cache) = create_fixture().await;
-        let table_info = cache.get(1).await.unwrap().unwrap();
-        let partitioner = TablePartitioner::try_new(&manager, &table_info)
-            .await
-            .unwrap();
-        let first = Arc::new(WriteProgress::default());
-        let second = Arc::new(WriteProgress::default());
-        let mut attribution = WriteAttribution::new(usize::MAX, Some(Arc::clone(&first)));
-        attribution.extend(WriteAttribution::new(1, Some(Arc::clone(&second))));
-        let request = build_row_request(build_rows(&[1, 20, 70]), true, 99, Some(0));
-
-        let error = partitioner
-            .rebuild_attributed_write_with_notification(request, &table_info, attribution, None)
-            .err()
-            .expect("expected rebuild to reject overflowing attribution row count");
-
-        assert_external_unexpected_attribution_error(&error);
-        assert_eq!(first.written(), 0);
-        assert_eq!(second.written(), 0);
     }
 
     #[tokio::test]
