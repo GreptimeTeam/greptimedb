@@ -554,6 +554,100 @@ async fn test_edit_region_preloads_ingested_file_only_when_enabled() {
 }
 
 #[tokio::test]
+async fn test_edit_region_preloads_independently_for_oversized_parquet_data() {
+    let mut env = TestEnv::new().await;
+    let cache_dir = create_temp_dir("");
+    // Data and index have separate budgets: 200 MiB with 90% for indexes leaves two equal
+    // 100 MiB budgets, so a 150 MiB data file does not fit while a small index does.
+    let config = MitoConfig {
+        index_cache_percent: 90,
+        schedule_compaction_after_edit: false,
+        ..MitoConfig::default().enable_write_cache(
+            cache_dir.path().to_string_lossy().into_owned(),
+            ReadableSize::mb(200),
+            None,
+        )
+    };
+    let (tx, rx) = oneshot::channel();
+    let engine = env
+        .create_engine_with(
+            config,
+            None,
+            Some(Arc::new(FillListener(Mutex::new(Some(tx))))),
+            None,
+        )
+        .await;
+
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+
+    let file_id = FileId::random();
+    let payload = b"puffin payload".to_vec();
+    let meta = FileMeta {
+        region_id,
+        file_id,
+        // Declared sizes only: the oversized data file is never fetched, so it need not exist.
+        file_size: ReadableSize::mb(150).as_bytes(),
+        index_version: 3,
+        index_file_size: payload.len() as u64,
+        indexes: vec![ColumnIndexMetadata {
+            column_id: 0,
+            created_indexes: smallvec::smallvec![IndexType::HllIndex],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let index_path = location::index_file_path(
+        region.table_dir(),
+        meta.index_id(),
+        region.access_layer.path_type(),
+    );
+    region
+        .access_layer
+        .object_store()
+        .write(&index_path, payload.clone())
+        .await
+        .unwrap();
+
+    engine
+        .edit_region(
+            region_id,
+            RegionEdit {
+                files_to_add: vec![meta],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // The index alone satisfies the preload, so the listener must still report the file.
+    let filled = tokio::time::timeout(Duration::from_secs(9), rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(file_id, filled);
+
+    let file_cache = engine.cache_manager().write_cache().unwrap().file_cache();
+    let index_key = IndexKey::new(region_id, file_id, FileType::Puffin(3));
+    let cached = file_cache
+        .local_store()
+        .read(&file_cache.cache_file_path(index_key))
+        .await
+        .unwrap();
+    assert_eq!(payload, cached.to_vec());
+    assert!(!file_cache.contains_key(&IndexKey::new(region_id, file_id, FileType::Parquet)));
+
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn test_failed_manifest_edit_does_not_schedule_preload() {
     let faults = DeltaFaults::default();
     let mut env = TestEnv::new().await.with_mock_layer(faults.layer());

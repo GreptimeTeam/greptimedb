@@ -582,27 +582,30 @@ enum PreloadStatus {
 /// Decides whether a published file still needs a preload. Runs before the file may evict another
 /// queued file, and again at dispatch time because the cache changed while the file waited.
 ///
-/// A Puffin index that cannot fit is dropped on its own at dispatch time, so this only reports
-/// [`PreloadStatus::Oversized`] for a file whose data cannot be cached at all.
+/// A Parquet file's data and its Puffin index live in separate cache budgets, so one to
+/// oversized for its own budget does not hide the other.
 fn preload_status(file_cache: &FileCache, meta: &FileMeta) -> PreloadStatus {
     match &meta.format {
         FileFormat::Parquet => {
             let data_key = IndexKey::new(meta.region_id, meta.file_id, FileType::Parquet);
-            if !file_cache.can_retain(data_key, meta.file_size) {
-                return PreloadStatus::Oversized;
-            }
-            if !file_cache.contains_key(&data_key) {
-                return PreloadStatus::Download;
-            }
-            let Some((index_key, index_size)) = downloadable_index(meta) else {
-                return PreloadStatus::Cached;
+            let data_retainable = file_cache.can_retain(data_key, meta.file_size);
+            let data_pending = data_retainable && !file_cache.contains_key(&data_key);
+            let (index_retainable, index_pending) = match downloadable_index(meta) {
+                Some((index_key, index_size)) => {
+                    let retainable = file_cache.can_retain(index_key, index_size);
+                    (
+                        retainable,
+                        retainable && !file_cache.contains_key(&index_key),
+                    )
+                }
+                None => (false, false),
             };
-            let index_pending = file_cache.can_retain(index_key, index_size)
-                && !file_cache.contains_key(&index_key);
-            if index_pending {
+            if data_pending || index_pending {
                 PreloadStatus::Download
-            } else {
+            } else if data_retainable || index_retainable {
                 PreloadStatus::Cached
+            } else {
+                PreloadStatus::Oversized
             }
         }
         FileFormat::NarthexSamples(_) | FileFormat::NarthexSeriesIndex(_) => {
@@ -744,6 +747,15 @@ async fn execute_preload_job(
 
     match target {
         PreloadTarget::Parquet { data, index } => {
+            // Data and index have separate cache budgets: a data file too large for its own
+            // budget must not stop a small index from being warmed, or the reverse.
+            let data_retainable = file_cache.can_retain(data.index_key, data.file_size);
+            if !data_retainable {
+                debug!(
+                    "Skip oversized parquet preload, region: {}, key: {:?}",
+                    data.index_key.region_id, data.index_key
+                );
+            }
             let index = index.filter(|index| {
                 let retainable = file_cache.can_retain(index.index_key, index.file_size);
                 if !retainable {
@@ -754,33 +766,39 @@ async fn execute_preload_job(
                 }
                 retainable
             });
+
             let _inflight = InflightDownloadGuard::new();
-            let parquet_result = file_cache
-                .download_preload(
-                    data.index_key,
-                    &data.remote_path,
-                    &object_store,
-                    data.file_size,
-                    Some(&permit),
-                )
-                .await;
-            if permit.is_cancelled() {
-                return;
-            }
-            let parquet_downloaded = matches!(parquet_result, Ok(true));
-            if parquet_downloaded {
-                let mut cache_metrics = Default::default();
-                let _ = file_cache
-                    .get_parquet_meta_data(
+            let mut parquet_downloaded = false;
+            if data_retainable {
+                let parquet_result = file_cache
+                    .download_preload(
                         data.index_key,
-                        &mut cache_metrics,
-                        PageIndexPolicy::Optional,
+                        &data.remote_path,
+                        &object_store,
+                        data.file_size,
+                        Some(&permit),
                     )
                     .await;
+                if permit.is_cancelled() {
+                    return;
+                }
+                parquet_downloaded = matches!(parquet_result, Ok(true));
+                if parquet_downloaded {
+                    let mut cache_metrics = Default::default();
+                    let _ = file_cache
+                        .get_parquet_meta_data(
+                            data.index_key,
+                            &mut cache_metrics,
+                            PageIndexPolicy::Optional,
+                        )
+                        .await;
+                    if permit.is_cancelled() {
+                        return;
+                    }
+                }
             }
-            if permit.is_cancelled() {
-                return;
-            }
+
+            let mut index_downloaded = false;
             if let Some(index) = index {
                 let index_result = file_cache
                     .download_preload(
@@ -794,15 +812,20 @@ async fn execute_preload_job(
                 if permit.is_cancelled() {
                     return;
                 }
-                if let Err(err) = index_result {
-                    error!(
-                        err;
-                        "Failed to download puffin file, region_id: {}, index_key: {:?}, remote_path: {}",
-                        data.index_key.region_id, index.index_key, index.remote_path
-                    );
-                }
+                index_downloaded = match index_result {
+                    Ok(downloaded) => downloaded,
+                    Err(err) => {
+                        error!(
+                            err;
+                            "Failed to download puffin file, region_id: {}, index_key: {:?}, remote_path: {}",
+                            data.index_key.region_id, index.index_key, index.remote_path
+                        );
+                        false
+                    }
+                };
             }
-            if parquet_downloaded {
+
+            if parquet_downloaded || index_downloaded {
                 listener.on_file_cache_filled(physical_file_id.file_id());
             }
         }
@@ -1245,6 +1268,86 @@ mod tests {
             state.admit(test_job(a, 100, 1), 4)
         );
         assert_eq!(1, state.queued_files);
+    }
+
+    /// Data and index budgets are separate, so a Parquet file too large for the data budget must
+    /// not hide an index that still fits the index budget.
+    #[tokio::test]
+    async fn test_preload_status_plans_parquet_data_and_index_independently() {
+        use crate::cache::file_cache::IndexValue;
+        use crate::sst::file::{ColumnIndexMetadata, IndexType};
+
+        // A 200 MiB cache with 90% for indexes leaves two equal 100 MiB budgets.
+        let cache = std::sync::Arc::new(crate::cache::file_cache::FileCache::new(
+            object_store::ObjectStore::new(object_store::services::Memory::default()).unwrap(),
+            ReadableSize::mb(200),
+            None,
+            Some(90),
+            false,
+        ));
+        let region_id = RegionId::new(1, 1);
+        let oversized_data = ReadableSize::mb(150).as_bytes();
+        let small_index = 4096;
+
+        let meta = |data_size: u64, index_size: u64| FileMeta {
+            region_id,
+            file_id: FileId::from_bytes([7; 16]),
+            file_size: data_size,
+            index_file_size: index_size,
+            indexes: vec![ColumnIndexMetadata {
+                column_id: 0,
+                created_indexes: smallvec::smallvec![IndexType::HllIndex],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        // The data file cannot fit, but the index can and is missing.
+        let oversized_data_meta = meta(oversized_data, small_index);
+        assert_eq!(
+            PreloadStatus::Download,
+            preload_status(cache.as_ref(), &oversized_data_meta)
+        );
+
+        // Once that index is cached there is nothing left to fetch.
+        let (index_key, _) = downloadable_index(&oversized_data_meta).unwrap();
+        cache
+            .put(
+                index_key,
+                IndexValue {
+                    file_size: small_index,
+                },
+            )
+            .await;
+        assert_eq!(
+            PreloadStatus::Cached,
+            preload_status(cache.as_ref(), &oversized_data_meta)
+        );
+
+        // Neither object fits its own budget.
+        assert_eq!(
+            PreloadStatus::Oversized,
+            preload_status(cache.as_ref(), &meta(oversized_data, oversized_data))
+        );
+
+        // Both objects fit and one is still missing.
+        let small_meta = meta(small_index, small_index);
+        assert_eq!(
+            PreloadStatus::Download,
+            preload_status(cache.as_ref(), &small_meta)
+        );
+        cache
+            .put(
+                IndexKey::new(region_id, small_meta.file_id, FileType::Parquet),
+                IndexValue {
+                    file_size: small_index,
+                },
+            )
+            .await;
+        assert_eq!(
+            PreloadStatus::Cached,
+            preload_status(cache.as_ref(), &small_meta)
+        );
     }
 
     #[tokio::test(start_paused = true)]
