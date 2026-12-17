@@ -4998,18 +4998,32 @@ mod tests {
             .mock_manifest_context(version_control.current().version.metadata.clone())
             .await;
         let region_id = RegionId::new(1024, 0);
-        for state in [
-            RegionLeaderState::Editing,
-            RegionLeaderState::EnteringStaging,
-        ] {
-            ctx.store_state_for_test(RegionRoleState::Leader(state));
-            ctx.set_staging_partition_info(StagingPartitionInfo::from_partition_directive(
-                StagingPartitionDirective::RejectAllWrites,
-            ));
-            ctx.set_role(RegionRole::Follower, region_id);
-            assert_eq!(ctx.current_state(), RegionRoleState::Follower, "{state:?}");
-            assert!(ctx.staging_partition_info().is_none(), "{state:?}");
-        }
+        ctx.store_state_for_test(RegionRoleState::Leader(RegionLeaderState::Staging));
+        ctx.set_editing(RegionLeaderState::Staging, region_id)
+            .unwrap();
+        assert!(ctx.state.load().in_staging_session());
+        ctx.set_staging_partition_info(StagingPartitionInfo::from_partition_directive(
+            StagingPartitionDirective::RejectAllWrites,
+        ));
+        ctx.set_role(RegionRole::Follower, region_id);
+        assert_eq!(
+            ctx.current_state(),
+            RegionRoleState::Follower,
+            "staged edit"
+        );
+        assert!(ctx.staging_partition_info().is_none(), "staged edit");
+
+        ctx.store_state_for_test(RegionRoleState::Leader(RegionLeaderState::EnteringStaging));
+        ctx.set_staging_partition_info(StagingPartitionInfo::from_partition_directive(
+            StagingPartitionDirective::RejectAllWrites,
+        ));
+        ctx.set_role(RegionRole::Follower, region_id);
+        assert_eq!(
+            ctx.current_state(),
+            RegionRoleState::Follower,
+            "entering staging"
+        );
+        assert!(ctx.staging_partition_info().is_none(), "entering staging");
     }
 
     #[tokio::test]
