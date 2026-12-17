@@ -543,12 +543,16 @@ impl PlanRewriter {
     /// Whether `plan` is an isolated candidate directly paired with its global ranking in the
     /// ancestor path.
     fn paired_candidate_parent(&self, plan: &LogicalPlan) -> bool {
+        if !is_fused_series_plan(plan) {
+            return false;
+        }
         let Some(level) = self.level.checked_sub(2) else {
             return false;
         };
         let Some((parent, _)) = self
             .stack
             .iter()
+            .rev()
             .find(|(_, ancestor_level)| *ancestor_level == level)
         else {
             return false;
