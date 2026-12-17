@@ -2147,6 +2147,97 @@ async fn test_region_write_buffer_rejects_queued_write_while_engine_stalls() {
     assert_eq!(0, engine.stalling_count(a));
 }
 
+/// A flush on another worker releases the buffer this worker stalled on, so it must recheck the
+/// region limits then even while the engine is still over its global limit. That release is the
+/// last event a region over its own hard limit gets before the queue waits for pressure that no
+/// other path reports to this worker.
+#[tokio::test]
+async fn test_peer_flush_rechecks_region_hard_limit_under_global_stall() {
+    use crate::engine::object_store_wal_test::wait_until;
+
+    let mut env = TestEnv::new().await;
+    let manager = Arc::new(MockWriteBufferManager::default());
+    // These region IDs are routed to different workers when num_workers is 2.
+    let queued = RegionId::new(1, 1);
+    let flushing = RegionId::new(1, 2);
+    let engine = env
+        .create_engine_with(
+            MitoConfig {
+                num_workers: 2,
+                // The queued write alone exceeds twice this region limit.
+                default_region_write_buffer_size: ReadableSize(64 * 1024),
+                ..Default::default()
+            },
+            Some(manager.clone()),
+            None,
+            None,
+        )
+        .await;
+
+    let mut schemas = Vec::new();
+    for (region_id, table_dir) in [(queued, "queued"), (flushing, "flushing")] {
+        let request = CreateRequestBuilder::new().table_dir(table_dir).build();
+        let schema = rows_schema(&request);
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        // Both regions need rows: the peer flush reports its release only after flushing one,
+        // and the queued region keeps a memtable that must not flush while it holds the queue.
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: schema.clone(),
+                rows: build_rows_for_key("seed", 0, 1, 0),
+            },
+        )
+        .await;
+        schemas.push((region_id, schema));
+    }
+    let queued_schema = schemas
+        .into_iter()
+        .find_map(|(region_id, schema)| (region_id == queued).then_some(schema))
+        .unwrap();
+
+    // The engine is over its global limit but below the rejection threshold there, so the write
+    // waits in the queue with its own region still the only limit it can exceed.
+    manager.set_should_stall(true);
+    let writer = engine.clone();
+    let mut stalled = tokio::spawn(async move {
+        writer
+            .handle_request(
+                queued,
+                RegionRequest::Put(RegionPutRequest {
+                    rows: Rows {
+                        schema: queued_schema,
+                        rows: build_rows_for_key("queued", 1, 8193, 1),
+                    },
+                    hint: None,
+                    skip_wal: false,
+                    partition_expr_version: None,
+                }),
+            )
+            .await
+    });
+    wait_until(|| engine.stalling_count(queued) == 1).await;
+
+    flush_region(&engine, flushing, None).await;
+
+    let err = tokio::time::timeout(Duration::from_secs(5), &mut stalled)
+        .await
+        .expect("the peer flush should recheck the queued region's hard limit")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.retry_hint(), RetryHint::Retryable);
+    assert_matches!(
+        err.into_inner().as_any().downcast_ref::<Error>().unwrap(),
+        Error::RejectWrite { .. }
+    );
+    assert_eq!(0, engine.stalling_count(queued));
+    engine.stop().await.unwrap();
+}
+
 #[tokio::test]
 async fn test_flush_empty() {
     test_flush_empty_with_format(false).await;

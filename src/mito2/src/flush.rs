@@ -122,6 +122,31 @@ pub trait WriteBufferManager: Send + Sync + std::fmt::Debug {
 
 pub type WriteBufferManagerRef = Arc<dyn WriteBufferManager>;
 
+/// A report from the write buffer to every worker.
+///
+/// The report never carries a memory amount: a worker rechecks the current limits when it
+/// receives one, so a coalesced report cannot release writes a limit still blocks.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WriteBufferNotification {
+    /// Counts the reports that memory may have been released or that a flush finished.
+    ///
+    /// A reservation that crosses the global limit wakes the workers without counting: that
+    /// reservation filled the buffer, and only a flush releases it.
+    releases: u64,
+}
+
+impl WriteBufferNotification {
+    /// Returns the number of release reports so far.
+    pub(crate) fn releases(&self) -> u64 {
+        self.releases
+    }
+
+    /// Counts a report that memory may have been released or that a flush finished.
+    pub(crate) fn record_release(&mut self) {
+        self.releases += 1;
+    }
+}
+
 /// Default [WriteBufferManager] implementation.
 ///
 /// Inspired by RocksDB's WriteBufferManager.
@@ -138,7 +163,7 @@ pub struct WriteBufferManagerImpl {
     memory_active: AtomicUsize,
     /// Optional notifier.
     /// The manager can wake up the worker once we free the write buffer.
-    notifier: Option<watch::Sender<()>>,
+    notifier: Option<watch::Sender<WriteBufferNotification>>,
 }
 
 impl WriteBufferManagerImpl {
@@ -154,7 +179,10 @@ impl WriteBufferManagerImpl {
     }
 
     /// Attaches a notifier to the manager.
-    pub fn with_notifier(mut self, notifier: watch::Sender<()>) -> Self {
+    pub(crate) fn with_notifier(
+        mut self,
+        notifier: watch::Sender<WriteBufferNotification>,
+    ) -> Self {
         self.notifier = Some(notifier);
         self
     }
@@ -213,7 +241,9 @@ impl WriteBufferManager for WriteBufferManagerImpl {
             && mem >= limit - previous_used
             && let Some(notifier) = &self.notifier
         {
-            let _ = notifier.send(());
+            // Wakes the workers without reporting a release: this reservation filled the buffer,
+            // so each worker flushes its own regions instead of retrying the writes that wait.
+            notifier.send_modify(|_| {});
         }
     }
 
@@ -227,7 +257,7 @@ impl WriteBufferManager for WriteBufferManagerImpl {
             // Notifies the worker after the memory usage is decreased. When we drop the memtable
             // outside of the worker, the worker may still stall requests because the memory usage
             // is not updated. So we need to notify the worker to handle stalled requests again.
-            let _ = notifier.send(());
+            notifier.send_modify(WriteBufferNotification::record_release);
         }
     }
 
@@ -236,7 +266,7 @@ impl WriteBufferManager for WriteBufferManagerImpl {
         if previous >= self.global_write_buffer_size
             && let Some(notifier) = &self.notifier
         {
-            let _ = notifier.send(());
+            notifier.send_modify(WriteBufferNotification::record_release);
         }
     }
 
@@ -2237,7 +2267,7 @@ mod tests {
 
     #[test]
     fn test_release_mem_wakes_workers_only_when_writes_may_stall() {
-        let (sender, mut receiver) = watch::channel(());
+        let (sender, mut receiver) = watch::channel(WriteBufferNotification::default());
         let manager = WriteBufferManagerImpl::new(100).with_notifier(sender);
         manager.reserve_mem(60);
         manager.release_mem(10);
@@ -2253,16 +2283,17 @@ mod tests {
         // stalled.
         manager.release_mem(10);
         assert!(receiver.has_changed().unwrap());
-        receiver.mark_unchanged();
+        assert_eq!(1, receiver.borrow_and_update().releases());
 
         // Freeing a dropped memtable always wakes the workers.
         manager.free_mem(10);
         assert!(receiver.has_changed().unwrap());
+        assert_eq!(2, receiver.borrow_and_update().releases());
     }
 
     #[test]
     fn test_reserve_mem_wakes_workers_when_usage_crosses_the_limit() {
-        let (sender, mut receiver) = watch::channel(());
+        let (sender, mut receiver) = watch::channel(WriteBufferNotification::default());
         let manager = WriteBufferManagerImpl::new(100).with_notifier(sender);
         manager.reserve_mem(60);
         assert!(!receiver.has_changed().unwrap());
@@ -2271,7 +2302,8 @@ mod tests {
         // memtables but receive no more writes still flush them.
         manager.reserve_mem(40);
         assert!(receiver.has_changed().unwrap());
-        receiver.mark_unchanged();
+        // Only a flush releases the buffer the crossing filled, so the wake reports no release.
+        assert_eq!(0, receiver.borrow_and_update().releases());
 
         // Reservations above the limit do not notify again.
         manager.reserve_mem(10);
@@ -2280,9 +2312,10 @@ mod tests {
         // Dropping below the limit re-arms the notification.
         manager.release_mem(60);
         assert!(receiver.has_changed().unwrap());
-        receiver.mark_unchanged();
+        assert_eq!(1, receiver.borrow_and_update().releases());
         manager.reserve_mem(60);
         assert!(receiver.has_changed().unwrap());
+        assert_eq!(1, receiver.borrow_and_update().releases());
     }
 
     #[test]
@@ -2342,7 +2375,7 @@ mod tests {
 
     #[test]
     fn test_manager_notify() {
-        let (sender, receiver) = watch::channel(());
+        let (sender, mut receiver) = watch::channel(WriteBufferNotification::default());
         let manager = WriteBufferManagerImpl::new(1000).with_notifier(sender);
         manager.reserve_mem(500);
         assert!(!receiver.has_changed().unwrap());
@@ -2350,6 +2383,7 @@ mod tests {
         assert!(!receiver.has_changed().unwrap());
         manager.free_mem(500);
         assert!(receiver.has_changed().unwrap());
+        assert_eq!(1, receiver.borrow_and_update().releases());
     }
 
     #[tokio::test]
