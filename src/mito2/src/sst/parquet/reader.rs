@@ -2786,6 +2786,7 @@ mod tests {
     ) {
         use parquet::file::metadata::KeyValue;
         use parquet::file::properties::EnabledStatistics;
+        use tokio::sync::Semaphore;
 
         let source = crate::test_util::sst_util::sst_region_metadata_with_encoding(
             PrimaryKeyEncoding::Sparse,
@@ -2816,6 +2817,20 @@ mod tests {
             CacheStrategy::Disabled,
         )
         .await;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let layer = MockLayerBuilder::default()
+            .reader_factory(Arc::new({
+                let reads = reads.clone();
+                move |_, _, inner| {
+                    Box::new(GatedStorageReader {
+                        inner,
+                        reads: reads.clone(),
+                        gate: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
+                    })
+                }
+            }))
+            .build()
+            .unwrap();
         let cache = if cache_enabled {
             CacheStrategy::EnableAll(Arc::new(
                 CacheManager::builder()
@@ -2829,7 +2844,7 @@ mod tests {
             "prefilter_test".into(),
             PathType::Bare,
             fixture.file_handle.clone(),
-            store,
+            store.layer(layer),
         )
         .expected_metadata(Some(metadata))
         .cache(cache)
@@ -2850,7 +2865,9 @@ mod tests {
             reader.parquet_metadata().offset_index().is_some()
         );
         // Small files fit in the tail. Large footers need the tail, metadata and offset index.
-        assert_eq!(expected_reads, metrics.metadata_cache_metrics.num_reads);
+        let actual_reads = reads.load(Ordering::Relaxed);
+        assert_eq!(expected_reads, actual_reads);
+        assert_eq!(actual_reads, metrics.metadata_cache_metrics.num_reads);
     }
 
     #[tokio::test]
