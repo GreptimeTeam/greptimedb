@@ -343,11 +343,7 @@ impl PackedTableWriter {
             shared,
             name,
             path: format!("table-{id}.parquet"),
-            buffer: if ordinary {
-                Vec::new()
-            } else {
-                Vec::with_capacity(WRITE_BYTES)
-            },
+            buffer: Vec::new(),
             ordinary,
             standalone: None,
             written: Arc::default(),
@@ -363,6 +359,14 @@ impl PackedTableWriter {
     /// Parquet stream name, used as the object name when standalone and as an error label when packed.
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// Returns the encoded bytes this stream retains in memory until it finishes.
+    pub fn buffered_bytes(&self) -> usize {
+        match &self.standalone {
+            Some(upload) => upload_retained_bytes(upload.length, upload.limits.part),
+            None => self.buffer.capacity(),
+        }
     }
 
     pub(crate) async fn write(&mut self, bytes: Bytes) -> Result<()> {
@@ -382,6 +386,8 @@ impl PackedTableWriter {
             }
             upload.write(bytes).await?;
         } else {
+            // Amortized growth could retain twice the bytes of every open table.
+            self.buffer.reserve_exact(bytes.len());
             self.buffer.extend_from_slice(&bytes);
         }
         self.written.fetch_add(len, Ordering::Relaxed);
@@ -415,7 +421,7 @@ impl PackedTableWriter {
                 .append(
                     self.name.clone(),
                     // OpenDAL may retain each slice until the pack part fills.
-                    // Release the encoder's 8 MiB capacity before queuing it.
+                    // Release the buffer's spare capacity before queuing it.
                     Bytes::from(std::mem::take(&mut self.buffer).into_boxed_slice()),
                     rows,
                     token,
@@ -431,6 +437,18 @@ impl PackedTableWriter {
         }
         Ok(())
     }
+}
+
+/// Returns the bytes OpenDAL retains for an open upload of `length` bytes that
+/// has a concurrency of one. It queues the last part until more bytes arrive,
+/// and multipart backends also hold back the part before it.
+pub(crate) fn upload_retained_bytes(length: u64, part: usize) -> usize {
+    let part = part as u64;
+    let queued = match length % part {
+        0 => part,
+        tail => tail,
+    };
+    length.min(queued + part) as usize
 }
 
 fn check_cancelled(token: Option<&CancellationToken>) -> Result<()> {
@@ -578,6 +596,18 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[tokio::test]
+    async fn open_tables_retain_only_the_bytes_written() {
+        let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
+        let shared = PackedWriter::new(store).unwrap();
+        let mut table = PackedTableWriter::new(shared, "t".into(), 0, false);
+        assert_eq!(table.buffered_bytes(), 0);
+        // Amortized growth would double the buffer on the second write.
+        table.write(vec![0; 1000].into()).await.unwrap();
+        table.write(vec![0; 1].into()).await.unwrap();
+        assert_eq!(table.buffered_bytes(), 1001);
     }
 
     #[tokio::test]
