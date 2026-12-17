@@ -30,8 +30,8 @@ pub const WRITE_BYTES: usize = 8 * 1024 * 1024;
 /// Upper bound of [`max_retained_bytes`] for every store.
 pub const MAX_RETAINED_BYTES: usize = 3 * WRITE_BYTES;
 
-/// One request owns this sink. Finishers retain their encoder admission while
-/// waiting on the pack mutex, bounding both completed buffers and pending appends.
+/// One request owns this sink. Callers bound the tables that are open at once, since
+/// each keeps up to [`max_retained_bytes`] until its append to the pack has ended.
 pub type PackedWriterRef = Arc<PackedWriter>;
 
 #[derive(Clone, Copy)]
@@ -322,7 +322,7 @@ impl PackedWriter {
         max_retained_bytes(&self.store)
     }
 
-    /// Call only after all admitted encoders have drained their I/O.
+    /// Call only after all tables are finished or aborted.
     pub async fn abort(&self) -> Result<()> {
         let pack = self.pack.lock().await.pack.take();
         if let Some(pack) = pack {
@@ -344,7 +344,7 @@ pub struct PackedTableWriter {
 }
 
 impl PackedTableWriter {
-    /// The caller retains encoder admission until finish/abort returns.
+    /// The stream retains [`Self::buffered_bytes`] until finish/abort returns.
     pub fn new(shared: PackedWriterRef, name: String, id: u32, ordinary: bool) -> Self {
         Self {
             shared,
