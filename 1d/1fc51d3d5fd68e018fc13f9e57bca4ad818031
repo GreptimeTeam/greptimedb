@@ -1,0 +1,19 @@
+src/operator/src/procedure.rs
+  s_6f7180550c5da8::t_f37dc14cfb99b9 59-63
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1d1fc51d3d5fd68e018fc13f9e57bca4ad818031",
+  "prompts": {},
+  "sessions": {
+    "s_6f7180550c5da8": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28238-d177-75c2-9e7e-6012607bdf03",
+        "model": "unknown"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
