@@ -28,13 +28,13 @@ use promql::extension_plan::{
     SeriesNormalize,
 };
 use promql::native::plan::{AggregateStage, NativeExpr, reads_across_series};
-use promql::native::segment::region_local_segment;
+use promql::native::segment::{independent_scan_pair, region_local_segment};
 use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
 
 use crate::dist_plan::MergeScanLogicalPlan;
 use crate::dist_plan::analyzer::AliasMapping;
 use crate::dist_plan::merge_sort::{MergeSortLogicalPlan, merge_sort_transformer};
-use crate::promql::planner::native::regional_binary_pair;
+use crate::promql::planner::native::{regional_binary_pair, same_table_scans};
 
 /// generate the upper aggregation plan that will execute on the frontend.
 /// Basically a logical plan resembling the following:
@@ -254,21 +254,26 @@ impl Categorizer {
                     // describe what a node computes, not where the pieces of a label set are.
                     return Commutativity::NonCommutative;
                 }
-                // The raw-series reader supports one scan, or the admitted regional binary pair
-                // over one table. This classification is for region-local execution only.
+                // The raw-series reader supports one scan, the admitted regional binary pair
+                // over one table, or an independent Info pair over one table. This classification
+                // is for region-local execution only.
+                let root = fused.tree().root();
                 let children = fused.children();
+                let info_pair = matches!(root.expr, NativeExpr::Info { .. })
+                    && children.len() == 2
+                    && same_table_scans(children)
+                    && independent_scan_pair(root);
                 if children.len() == 1 {
                     if !matches!(children[0], LogicalPlan::TableScan(_)) {
                         return Commutativity::NonCommutative;
                     }
-                } else if regional_binary_pair(fused).is_none() {
+                } else if regional_binary_pair(fused).is_none() && !info_pair {
                     return Commutativity::NonCommutative;
                 }
                 let binding = fused.binding();
                 if binding.metric_name.is_none() {
                     return Commutativity::NonCommutative;
                 }
-                let root = fused.tree().root();
                 // A `Partial` root is safe below the region boundary only when its prefix itself
                 // reads per-series work. Do not rely on split admission here: hand-built trees can
                 // put a whole-vector operation below the aggregate. The `Final` half above the
