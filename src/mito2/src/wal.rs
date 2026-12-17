@@ -208,8 +208,9 @@ impl<S: LogStore> Wal<S> {
         }))
     }
 
-    pub(crate) fn durability_barrier_factory(self) -> DurabilityBarrierFactory {
-        Arc::new(move |region_id, provider| self.durability_barrier(region_id, provider))
+    pub(crate) fn durability_barrier_factory(&self) -> DurabilityBarrierFactory {
+        let wal = self.clone();
+        Arc::new(move |region_id, provider| wal.durability_barrier(region_id, provider))
     }
 
     /// Checks that the log store holds the WAL history of the region through

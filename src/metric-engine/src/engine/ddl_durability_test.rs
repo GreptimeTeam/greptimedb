@@ -54,9 +54,10 @@ const NEVER: Duration = Duration::from_secs(3600);
 
 type DdlResult = Result<RegionResponse, BoxedError>;
 
-struct Permit(AtomicBool);
+/// An I/O permit that a test can revoke.
+struct IoPermit(AtomicBool);
 
-impl ObjectStoreWalIoPermit for Permit {
+impl ObjectStoreWalIoPermit for IoPermit {
     fn allows_object_store_io(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
@@ -139,8 +140,8 @@ impl WalEnv {
     }
 
     /// Sets a permit that a test can revoke.
-    fn set_io_permit(&self) -> Arc<Permit> {
-        let permit = Arc::new(Permit(AtomicBool::new(true)));
+    fn set_io_permit(&self) -> Arc<IoPermit> {
+        let permit = Arc::new(IoPermit(AtomicBool::new(true)));
         self.wal.set_io_permit(permit.clone()).unwrap();
         permit
     }
@@ -223,7 +224,7 @@ impl WalEnv {
             .await
     }
 
-    async fn drop(&self, region_id: RegionId) -> DdlResult {
+    async fn drop_logical_region(&self, region_id: RegionId) -> DdlResult {
         let request = RegionDropRequest {
             fast_path: false,
             force: true,
@@ -303,7 +304,7 @@ impl WalEnv {
         self.wal.crash().await;
         let _ = self.env.mito().stop().await;
         self.wal = open_wal(&self.objects, &self.config).await;
-        self.env.restart_on_log_store(self.wal.clone()).await;
+        self.env.reopen_engine_on_log_store(self.wal.clone()).await;
         let metric = self.env.metric();
         metric.inner.flush_task.stop().await.unwrap();
         let mut request = open_default_physical_region_request();
@@ -374,7 +375,7 @@ async fn test_drop_waits_for_durable_metadata() {
     let logical = t.logical();
     t.init_logical_regions(&[logical]).await;
     {
-        let mut drop = pin!(t.drop(logical));
+        let mut drop = pin!(t.drop_logical_region(logical));
         t.run_until_waiting(&mut drop, 1).await;
         // Recovering the physical region takes the locks of its logical regions.
         let metric = t.env.metric();
@@ -411,7 +412,7 @@ async fn test_drop_retries_after_lost_io_permission() {
     let permit = t.set_io_permit();
 
     let err = {
-        let mut drop = pin!(t.drop(logical));
+        let mut drop = pin!(t.drop_logical_region(logical));
         t.run_until_waiting(&mut drop, 1).await;
         permit.0.store(false, Ordering::Release);
         t.wal.seal_open_batch().await.unwrap_err();
@@ -424,7 +425,9 @@ async fn test_drop_retries_after_lost_io_permission() {
     permit.0.store(true, Ordering::Release);
     // Once the first delete is durable, the retry waits only for a delete of its own.
     t.upload().await;
-    t.run_through_upload(t.drop(logical), 1).await.unwrap();
+    t.run_through_upload(t.drop_logical_region(logical), 1)
+        .await
+        .unwrap();
     t.crash_and_reopen().await;
     assert!(t.logical_regions(t.physical()).await.is_empty());
 }
@@ -512,7 +515,7 @@ async fn test_durable_mode_does_not_wait() {
     let t = WalEnv::new(ObjectStoreWalConfig::default()).await;
     t.create(&[(t.physical(), t.logical())]).await.unwrap();
     t.add_column(&[t.logical()]).await.unwrap();
-    t.drop(t.logical()).await.unwrap();
+    t.drop_logical_region(t.logical()).await.unwrap();
     assert_eq!(0, t.durability_waits());
 }
 

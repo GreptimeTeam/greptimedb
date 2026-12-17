@@ -180,10 +180,10 @@ impl MetricEngineInner {
             .wait_durable([physical_region_id])
             .await?;
 
-        // Update engine state
         self.metadata_region
             .close_logical_region(logical_region_id)
             .await;
+        // Update engine state
         self.state
             .write()
             .unwrap()

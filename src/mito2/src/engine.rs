@@ -271,7 +271,8 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
             self.plugins,
         )
         .await?;
-        let durability_barriers = Wal::new(self.log_store.clone()).durability_barrier_factory();
+        let durability_barrier_factory =
+            Wal::new(self.log_store.clone()).durability_barrier_factory();
         let wal_raw_entry_reader = Arc::new(LogStoreRawEntryReader::new(self.log_store));
         let total_memory = get_total_memory_bytes().max(0) as u64;
         let scan_memory_limit = config.scan_memory_limit.resolve(total_memory) as usize;
@@ -292,7 +293,7 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
             workers,
             config,
             wal_raw_entry_reader: RwLock::new(Some(wal_raw_entry_reader)),
-            durability_barriers: RwLock::new(Some(durability_barriers)),
+            durability_barrier_factory: RwLock::new(Some(durability_barrier_factory)),
             scan_memory_tracker,
             region_hook,
             sketch_read_handler,
@@ -1152,7 +1153,7 @@ struct EngineInner {
     wal_raw_entry_reader: RwLock<Option<Arc<dyn RawEntryReader>>>,
     /// Waits for the WAL of a region to be durable. `None` once the engine is stopped, for the same
     /// reason as `wal_raw_entry_reader`.
-    durability_barriers: RwLock<Option<DurabilityBarrierFactory>>,
+    durability_barrier_factory: RwLock<Option<DurabilityBarrierFactory>>,
     /// Memory tracker for table scans.
     scan_memory_tracker: QueryMemoryTracker,
     /// The region hook (if any) registered via plugins; exposed for the GC worker
@@ -1212,7 +1213,7 @@ impl EngineInner {
         self.workers.stop().await?;
         // Release the log store once the workers no longer use it.
         let _ = self.wal_raw_entry_reader.write().unwrap().take();
-        let _ = self.durability_barriers.write().unwrap().take();
+        let _ = self.durability_barrier_factory.write().unwrap().take();
         Ok(())
     }
 
@@ -1229,10 +1230,10 @@ impl EngineInner {
     async fn wait_region_durable(&self, region_id: RegionId) -> Result<()> {
         let (barrier, last_entry_id) = {
             let region = self.find_region(region_id)?;
-            let barriers = self.durability_barriers.read().unwrap();
-            let barriers = barriers.as_ref().context(EngineStoppedSnafu)?;
+            let factory = self.durability_barrier_factory.read().unwrap();
+            let factory = factory.as_ref().context(EngineStoppedSnafu)?;
             (
-                barriers(region_id, &region.provider),
+                factory(region_id, &region.provider),
                 region.version_control.current().last_entry_id,
             )
         };
@@ -2326,7 +2327,7 @@ impl MitoEngine {
         config.sanitize(data_home)?;
 
         let config = Arc::new(config);
-        let durability_barriers = Wal::new(log_store.clone()).durability_barrier_factory();
+        let durability_barrier_factory = Wal::new(log_store.clone()).durability_barrier_factory();
         let wal_raw_entry_reader = Arc::new(LogStoreRawEntryReader::new(log_store.clone()));
         let total_memory = get_total_memory_bytes().max(0) as u64;
         let scan_memory_limit = config.scan_memory_limit.resolve(total_memory) as usize;
@@ -2359,7 +2360,7 @@ impl MitoEngine {
                 .await?,
                 config,
                 wal_raw_entry_reader: RwLock::new(Some(wal_raw_entry_reader)),
-                durability_barriers: RwLock::new(Some(durability_barriers)),
+                durability_barrier_factory: RwLock::new(Some(durability_barrier_factory)),
                 scan_memory_tracker,
                 region_hook: None,
                 sketch_read_handler: None,
