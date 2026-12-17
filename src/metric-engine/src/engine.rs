@@ -17,6 +17,8 @@ mod bulk_insert;
 mod catchup;
 mod close;
 mod create;
+#[cfg(test)]
+mod ddl_durability_test;
 mod drop;
 mod flush;
 mod open;

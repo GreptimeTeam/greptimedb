@@ -2723,6 +2723,7 @@ impl Actor {
         // A caller that stopped waiting leaves a closed response behind.
         self.durable_waiters
             .retain(|waiter| !waiter.response.is_closed());
+        debug!("Waiting for WAL entry {entry_id} of region {region_id} to be durable");
         self.durable_waiters.push(DurableWaiter {
             region_id,
             entry_id,

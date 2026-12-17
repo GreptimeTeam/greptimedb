@@ -32,7 +32,7 @@ use common_time::util::current_time_millis;
 use common_wal::config::object_store::{AckMode, FIXED_DIRECTORY_GENERATION, ObjectStoreWalConfig};
 use common_wal::options::{ObjectStoreWalOptions, WAL_OPTIONS_KEY, WalOptions};
 use datatypes::value::Value;
-use futures::TryStreamExt;
+use futures::{FutureExt, TryStreamExt};
 use log_store::ObjectStoreLogStore;
 use object_store::ObjectStore;
 use object_store::layers::mock::{self, BytesRange, MockLayerBuilder, RpRead, oio};
@@ -927,6 +927,62 @@ async fn test_node_lease_fences_wal_and_renews_without_region_grants() {
     assert_eq!(3, count_rows(&engine, region_id).await);
     log_store.stop().await.unwrap();
     engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_wait_region_durable() {
+    let mut env = TestEnv::with_prefix("wait-region-durable").await;
+    let (engine, log_store) = env
+        .create_engine_with_object_store_wal(MitoConfig::default(), &held_wal_config())
+        .await;
+    let region_id = RegionId::new(1, 1);
+    create_region_with_rows(&engine, region_id, 0, 3).await;
+
+    let mut wait = std::pin::pin!(engine.wait_region_durable(region_id));
+    tokio::select! {
+        biased;
+        _ = &mut wait => panic!("the write is not durable yet"),
+        waiting = tokio::time::timeout(Duration::from_secs(10), log_store.wait_for_durability_waits(1)) => {
+            waiting.unwrap().unwrap()
+        }
+    }
+    // The wait outlives the region.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        close_region(&engine, region_id).await;
+        log_store.seal_open_batch().await.unwrap();
+        wait.await.unwrap();
+    })
+    .await
+    .unwrap();
+
+    // A stopped engine no longer holds the log store.
+    log_store.stop().await.unwrap();
+    engine.stop().await.unwrap();
+    assert_eq!(1, Arc::strong_count(&log_store));
+}
+
+#[tokio::test]
+async fn test_wait_region_durable_returns_at_once() {
+    let mut env = TestEnv::with_prefix("no-wait-region-durable").await;
+    let (object_store_engine, _log_store) = new_engine(&mut env).await;
+    let region_id = RegionId::new(1, 1);
+    create_region_with_rows(&object_store_engine, region_id, 0, 3).await;
+
+    let mut env = TestEnv::with_prefix("no-wait-region-durable-raft-engine").await;
+    let raft_engine = env.create_engine(MitoConfig::default()).await;
+    let request = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&request);
+    raft_engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let rows = build_rows(0, 3);
+    put_rows(&raft_engine, region_id, Rows { schema, rows }).await;
+
+    for engine in [object_store_engine, raft_engine] {
+        let wait = engine.wait_region_durable(region_id);
+        wait.now_or_never().unwrap().unwrap();
+    }
 }
 
 /// A region without a WAL provider hands nothing over: the object store WAL, which has no region
