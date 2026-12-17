@@ -90,7 +90,7 @@ use crate::otlp::metrics::ucum_to_openmetrics_unit;
 use crate::prom_store::{FIELD_NAME_LABEL, METRIC_NAME_LABEL, is_database_selection_label};
 use crate::prometheus_handler::{
     MetadataPurpose, MetadataQueryResult, MetadataQueryTime, MetadataSelector, ParsedPromQuery,
-    PrometheusHandlerRef, resolve_schema_from_matchers,
+    PrometheusHandlerRef, metric_name_matches, resolve_schema_from_matchers,
 };
 
 /// For [ValueType::Vector] result type
@@ -2341,34 +2341,6 @@ fn normalize_match_selectors(
     Ok(selectors)
 }
 
-fn resolve_metadata_schema(matchers: &[Matcher]) -> Result<Option<String>> {
-    let mut schema: Option<String> = None;
-    for matcher in matchers
-        .iter()
-        .filter(|matcher| is_database_selection_label(&matcher.name))
-    {
-        if matcher.op != MatchOp::Equal || matcher.value.is_empty() {
-            return InvalidQuerySnafu {
-                reason: format!(
-                    "expected a non-empty equality matcher for '{}'",
-                    matcher.name
-                ),
-            }
-            .fail();
-        }
-        if let Some(existing) = &schema
-            && existing != &matcher.value
-        {
-            return InvalidQuerySnafu {
-                reason: "conflicting database selection matchers".to_string(),
-            }
-            .fail();
-        }
-        schema = Some(matcher.value.clone());
-    }
-    Ok(schema)
-}
-
 fn normalize_match_selector(
     query: &str,
     query_ctx: &QueryContext,
@@ -2383,8 +2355,8 @@ fn normalize_match_selector(
         .fail();
     };
     for group in selector_groups(selector)? {
-        let schema =
-            resolve_metadata_schema(&group.matchers)?.unwrap_or_else(|| query_ctx.current_schema());
+        let schema = resolve_schema_from_matchers(&group.matchers)?
+            .unwrap_or_else(|| query_ctx.current_schema());
         let exact_metric = exact_metric_name(&group.name_matchers)?;
         selectors.push(MetadataSelector {
             schema,
@@ -2448,21 +2420,6 @@ fn take_metric_name_matchers(selector: &mut VectorSelector) -> Vec<Matcher> {
     taken.extend(name_matchers);
 
     taken
-}
-
-/// Whether a metric name satisfies every `__name__` matcher of one selector.
-///
-/// Negated matchers are honoured here, unlike in [`retrieve_table_names`] where
-/// they keep every table so the caller authorizes the full candidate set: the
-/// names reaching this point are already narrowed by the data, so filtering them
-/// can only remove names, never widen what a caller gets to see.
-fn metric_name_matches(table_name: &str, matchers: &[Matcher]) -> bool {
-    matchers.iter().all(|matcher| match &matcher.op {
-        MatchOp::Equal => table_name == matcher.value,
-        MatchOp::NotEqual => table_name != matcher.value,
-        MatchOp::Re(re) => re.is_match(table_name),
-        MatchOp::NotRe(re) => !re.is_match(table_name),
-    })
 }
 
 /// Whether a matcher constrains an ordinary label. The others name the metric,
@@ -4856,6 +4813,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn database_label_values_keep_the_special_aliases() {
+        let handler = metadata_test_handler(MemoryCatalogManager::with_default_setup());
+        let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+        for alias in ["__schema__", "__database__", "x_greptime_database"] {
+            let response = label_values_query(
+                None,
+                State(handler.clone()),
+                Path(alias.to_string()),
+                Extension(ctx.fork()),
+                Query(LabelValueQuery::default()),
+            )
+            .await;
+            assert_eq!(None, response.status_code, "{alias}: {:?}", response.error);
+            let PrometheusResponse::LabelValues(schemas) = response.data else {
+                panic!("expected label values for {alias}");
+            };
+            assert!(
+                schemas.contains(&DEFAULT_SCHEMA_NAME.to_string()),
+                "{alias}: {schemas:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn empty_match_still_enumerates_every_metric() {
         let handler = label_values_handler(Vec::new());
         let values = query_metric_name_values(handler, Vec::new()).await;
@@ -5933,9 +5914,9 @@ mod tests {
     }
 
     #[test]
-    fn test_normalize_match_selectors_database_aliases() {
+    fn test_normalize_match_selectors_use_promql_schema_selectors() {
         let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
-        for alias in ["x_greptime_database", "__database__", "__schema__"] {
+        for alias in ["__database__", "__schema__"] {
             let query = format!(r#"{{__name__="cpu",{alias}="private"}}"#);
             let selectors = normalize_match_selectors(&[query], &ctx).unwrap();
             assert_eq!(selectors.len(), 1);
@@ -5945,19 +5926,66 @@ mod tests {
             }));
         }
 
-        let same = r#"cpu{x_greptime_database="private",__schema__="private"}"#.to_string();
-        assert_eq!(
-            normalize_match_selectors(&[same], &ctx).unwrap()[0].schema,
-            "private"
-        );
+        let query = r#"{__name__="cpu",x_greptime_database="private"}"#.to_string();
+        let selectors = normalize_match_selectors(&[query], &ctx).unwrap();
+        assert_eq!(selectors.len(), 1);
+        assert_eq!(selectors[0].schema, DEFAULT_SCHEMA_NAME);
+        assert!(selectors[0].matchers.iter().any(|matcher| {
+            matcher.name == "x_greptime_database"
+                && matcher.op == MatchOp::Equal
+                && matcher.value == "private"
+        }));
+
+        for (query, expected) in [
+            (
+                r#"cpu{__database__="private",__schema__="public"}"#,
+                DEFAULT_SCHEMA_NAME,
+            ),
+            (
+                r#"cpu{__schema__="public",__database__="private"}"#,
+                "private",
+            ),
+            (
+                r#"cpu{x_greptime_database="private",__database__="public"}"#,
+                DEFAULT_SCHEMA_NAME,
+            ),
+            (
+                r#"cpu{__schema__="private",x_greptime_database="public"}"#,
+                "private",
+            ),
+        ] {
+            assert_eq!(
+                normalize_match_selectors(&[query.to_string()], &ctx).unwrap()[0].schema,
+                expected,
+                "{query}"
+            );
+        }
+
+        for (query, expected_op, expected_value) in [
+            (
+                r#"cpu{x_greptime_database!="private"}"#,
+                MatchOp::NotEqual,
+                "private",
+            ),
+            (r#"cpu{x_greptime_database=""}"#, MatchOp::Equal, ""),
+        ] {
+            let selectors = normalize_match_selectors(&[query.to_string()], &ctx).unwrap();
+            assert_eq!(selectors[0].schema, DEFAULT_SCHEMA_NAME, "{query}");
+            assert!(
+                selectors[0].matchers.iter().any(|matcher| {
+                    matcher.name == "x_greptime_database"
+                        && matcher.op == expected_op
+                        && matcher.value == expected_value
+                }),
+                "{query}"
+            );
+        }
 
         for query in [
-            r#"cpu{x_greptime_database!="private"}"#,
-            r#"cpu{x_greptime_database=""}"#,
+            r#"cpu{__database__!="private"}"#,
+            r#"cpu{__database__=""}"#,
             r#"cpu{__database__=~"private"}"#,
             r#"cpu{__schema__=""}"#,
-            r#"cpu{x_greptime_database="private",__database__="public"}"#,
-            r#"cpu{__schema__="private",x_greptime_database="public"}"#,
         ] {
             assert!(
                 normalize_match_selectors(&[query.to_string()], &ctx).is_err(),

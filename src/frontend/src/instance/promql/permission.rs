@@ -19,7 +19,9 @@ use auth::{
 use common_error::ext::ErrorExt;
 use servers_api::error::{self as server_error, AuthSnafu};
 use servers_api::prom_store::is_database_selection_label;
-use servers_api::prometheus_handler::{MetadataPurpose, MetadataSelector, PrometheusHandler};
+use servers_api::prometheus_handler::{
+    MetadataPurpose, MetadataSelector, PrometheusHandler, is_promql_schema_matcher,
+};
 use session::context::QueryContextRef;
 use snafu::ResultExt;
 
@@ -34,7 +36,7 @@ fn is_unqualified_database_enumeration(
         && !selector
             .matchers
             .iter()
-            .any(|matcher| is_database_selection_label(&matcher.name))
+            .any(|matcher| is_promql_schema_matcher(&matcher.name))
 }
 
 /// Authorizes metadata selectors before any catalog lookup and drops selectors
@@ -182,4 +184,67 @@ pub(crate) async fn filter_metadata_schema_names(
         }
     }
     Ok(allowed)
+}
+
+#[cfg(test)]
+mod tests {
+    use promql_parser::label::{MatchOp, Matcher};
+
+    use super::*;
+
+    fn selector(
+        schema: &str,
+        matchers: Vec<Matcher>,
+        exact_metric: Option<&str>,
+    ) -> MetadataSelector {
+        MetadataSelector {
+            schema: schema.to_string(),
+            name_matchers: Vec::new(),
+            matchers,
+            exact_metric: exact_metric.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn database_enumeration_qualification_uses_promql_schema_matchers() {
+        let purpose = MetadataPurpose::LabelValues("x_greptime_database".to_string());
+        assert!(is_unqualified_database_enumeration(
+            &purpose,
+            &selector("public", Vec::new(), None)
+        ));
+        assert!(is_unqualified_database_enumeration(
+            &purpose,
+            &selector(
+                "public",
+                vec![Matcher::new(
+                    MatchOp::Equal,
+                    "x_greptime_database",
+                    "private"
+                )],
+                None
+            )
+        ));
+        for name in ["__database__", "__schema__"] {
+            assert!(
+                !is_unqualified_database_enumeration(
+                    &purpose,
+                    &selector(
+                        "private",
+                        vec![Matcher::new(MatchOp::Equal, name, "private")],
+                        None
+                    )
+                ),
+                "{name}"
+            );
+        }
+        assert!(!is_unqualified_database_enumeration(
+            &purpose,
+            &selector("public", Vec::new(), Some("cpu"))
+        ));
+        let ordinary = MetadataPurpose::LabelValues("job".to_string());
+        assert!(!is_unqualified_database_enumeration(
+            &ordinary,
+            &selector("public", Vec::new(), None)
+        ));
+    }
 }
