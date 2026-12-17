@@ -43,7 +43,7 @@ impl PhysicalOptimizerRule for ReorderPartitionedJoin {
             || config
                 .extensions
                 .get::<JoinScanBoundsOptions>()
-                .is_some_and(|options| !options.enabled)
+                .is_none_or(|options| !options.enabled)
         {
             return Ok(plan);
         }
@@ -134,6 +134,13 @@ mod tests {
     use crate::optimizer::test_util::sort_by;
     use crate::query_engine::QueryEngineState;
     use crate::region_query::tests::PlanningOnlyRegionQueryHandler;
+
+    fn enable_bounds(config: &mut ConfigOptions) {
+        config.extensions.insert(JoinScanBoundsOptions {
+            enabled: true,
+            ..Default::default()
+        });
+    }
 
     fn scan(rows: Option<u64>, with_labels: bool) -> Arc<dyn ExecutionPlan> {
         let mut fields = vec![
@@ -229,11 +236,11 @@ mod tests {
         assert_eq!(row_bound(&single), Some(100_000));
 
         let right = scan(Some(300_000), false);
+        let mut config = ConfigOptions::default();
+        enable_bounds(&mut config);
         for (left, expected) in [(local, 300_000), (global, 200_000)] {
             let plan = join(left, right.clone(), PartitionMode::Partitioned);
-            let optimized = ReorderPartitionedJoin
-                .optimize(plan, &ConfigOptions::default())
-                .unwrap();
+            let optimized = ReorderPartitionedJoin.optimize(plan, &config).unwrap();
             let join = optimized.downcast_ref::<HashJoinExec>().unwrap();
             assert_eq!(row_bound(join.left()), Some(expected));
             assert_eq!(join.partition_mode(), &PartitionMode::Partitioned);
@@ -245,6 +252,8 @@ mod tests {
         let larger = scan(Some(1000), true);
         let smaller = scan(Some(10), false);
         let missing = scan(None, true);
+        let mut config = ConfigOptions::default();
+        enable_bounds(&mut config);
         for (left, right, mode) in [
             (larger.clone(), smaller.clone(), PartitionMode::CollectLeft),
             (larger.clone(), smaller.clone(), PartitionMode::Auto),
@@ -259,17 +268,20 @@ mod tests {
         ] {
             let original = join(left, right, mode);
             let result = ReorderPartitionedJoin
-                .optimize(original.clone(), &ConfigOptions::default())
+                .optimize(original.clone(), &config)
                 .unwrap();
             assert!(Arc::ptr_eq(&result, &original));
         }
         let original = join(larger, smaller, PartitionMode::Partitioned);
-        let mut config = ConfigOptions::default();
         config.optimizer.join_reordering = false;
-        let result = ReorderPartitionedJoin
-            .optimize(original.clone(), &config)
-            .unwrap();
-        assert!(Arc::ptr_eq(&result, &original));
+        let mut disabled = ConfigOptions::default();
+        disabled.extensions.insert(JoinScanBoundsOptions::default());
+        for options in [ConfigOptions::default(), disabled, config] {
+            let result = ReorderPartitionedJoin
+                .optimize(original.clone(), &options)
+                .unwrap();
+            assert!(Arc::ptr_eq(&result, &original));
+        }
     }
 
     #[tokio::test]
@@ -286,6 +298,7 @@ mod tests {
             Default::default(),
         );
         let mut state = engine.session_state();
+        enable_bounds(state.config_mut().options_mut());
         state.config_mut().options_mut().execution.target_partitions = 4;
         let mut plan = join(
             scan(Some(500_000), true),

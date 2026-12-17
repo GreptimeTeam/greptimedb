@@ -917,7 +917,7 @@ pub fn show_query_option(
             .config_options()
             .extensions
             .get::<crate::dist_plan::JoinScanBoundsOptions>()
-            .is_none_or(|options| options.enabled)
+            .is_some_and(|options| options.enabled)
             .to_string(),
         "datafusion.optimizer.filter_null_join_keys"
             if context
@@ -2070,17 +2070,19 @@ mod test {
         let engine = native_promql_engine(false);
         let query_ctx = Arc::new(QueryContextBuilder::default().build());
         assert_eq!(
-            "true",
+            "false",
             exec_show_option(engine.as_ref(), query_ctx.clone(), JOIN_SCAN_BOUNDS)
         );
-        query_ctx
-            .configuration_parameter()
-            .set_query_option(JOIN_SCAN_BOUNDS, "false")
-            .unwrap();
-        assert_eq!(
-            "false",
-            exec_show_option(engine.as_ref(), query_ctx, JOIN_SCAN_BOUNDS)
-        );
+        for value in ["true", "false"] {
+            query_ctx
+                .configuration_parameter()
+                .set_query_option(JOIN_SCAN_BOUNDS, value)
+                .unwrap();
+            assert_eq!(
+                value,
+                exec_show_option(engine.as_ref(), query_ctx.clone(), JOIN_SCAN_BOUNDS)
+            );
+        }
     }
 
     /// A query engine that only states the native route option.

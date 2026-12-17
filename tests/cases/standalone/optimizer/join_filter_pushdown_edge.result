@@ -119,7 +119,7 @@ EXPLAIN SELECT f.k, f.val FROM fact f
 | physical_plan | HashJoinExec: mode=Partitioned, join_type=LeftSemi, on=[(CAST(f.val AS Int32)@2, x@0)], projection=[k@0, val@1]                                           |
 |               |   RepartitionExec: partitioning=Hash([REDACTED
 |               |     ProjectionExec: expr=[k@0 as k, val@1 as val, CAST(val@1 AS Int32) as CAST(f.val AS Int32)]                                                           |
-|               |       HashJoinExec: mode=Partitioned, join_type=Right, on=[(k@0, k@0)], projection=[k@1, val@2]                                                           |
+|               |       HashJoinExec: mode=Partitioned, join_type=Left, on=[(k@0, k@0)], projection=[k@0, val@1]                                                            |
 |               |         RepartitionExec: partitioning=Hash([REDACTED
 |               |           MergeScanExec: REDACTED
 |               |         RepartitionExec: partitioning=Hash([REDACTED

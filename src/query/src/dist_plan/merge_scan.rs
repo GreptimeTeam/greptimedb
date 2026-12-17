@@ -5621,6 +5621,11 @@ mod tests {
         );
         let mut cfg = datafusion::config::ConfigOptions::default();
         cfg.execution.target_partitions = 4;
+        cfg.extensions
+            .insert(crate::dist_plan::JoinScanBoundsOptions {
+                enabled: true,
+                ..Default::default()
+            });
         let optimized = JoinSelection::new().optimize(initial_join, &cfg).unwrap();
         let optimized = ReorderPartitionedJoin.optimize(optimized, &cfg).unwrap();
         let join = optimized.downcast_ref::<HashJoinExec>().unwrap();

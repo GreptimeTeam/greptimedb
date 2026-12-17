@@ -44,7 +44,7 @@ use tower::{Layer, Service, service_fn};
 
 use crate::test_util;
 
-/// Flight `DoGet` requests sent to a datanode over its network address (see
+/// Flight `DoGet` and `GetFlightInfo` requests sent to a datanode over its network address (see
 /// [`crate::cluster::GreptimeDbClusterBuilder::with_real_datanode_grpc_addr`]). In-process duplex requests are not
 /// counted. Request totals are per datanode; active and peak counts are shared by all datanode
 /// listeners in the cluster. By default, the frontend uses duplex, but it can opt into TCP with
@@ -52,6 +52,7 @@ use crate::test_util;
 #[derive(Debug, Default)]
 pub struct DatanodeRpcStats {
     do_get_requests: AtomicUsize,
+    flight_info_requests: AtomicUsize,
     active: Arc<Mutex<ActiveDoGet>>,
 }
 
@@ -86,6 +87,11 @@ impl DatanodeRpcStats {
     /// The total number of Flight `DoGet` requests received over TCP.
     pub fn requests(&self) -> usize {
         self.do_get_requests.load(Ordering::Relaxed)
+    }
+
+    /// The total number of Flight `GetFlightInfo` requests received over TCP.
+    pub fn flight_info_requests(&self) -> usize {
+        self.flight_info_requests.load(Ordering::Relaxed)
     }
 
     /// The cluster-wide number of TCP `DoGet` calls with a pending response or live response body.
@@ -236,7 +242,7 @@ pub(crate) async fn create_datanode_client(
     )
 }
 
-/// Counts Flight `DoGet` requests received by the wrapped server.
+/// Counts Flight planning and read requests received by the wrapped server.
 #[derive(Clone)]
 struct CountRequests<S> {
     inner: S,
@@ -258,11 +264,17 @@ where
     }
 
     fn call(&mut self, request: http::Request<ReqBody>) -> Self::Future {
-        let guard = if request.uri().path() == "/arrow.flight.protocol.FlightService/DoGet" {
-            self.rpc_stats.as_ref().map(DatanodeRpcStats::start)
-        } else {
-            None
-        };
+        let guard = self
+            .rpc_stats
+            .as_ref()
+            .and_then(|stats| match request.uri().path() {
+                "/arrow.flight.protocol.FlightService/DoGet" => Some(stats.start()),
+                "/arrow.flight.protocol.FlightService/GetFlightInfo" => {
+                    stats.flight_info_requests.fetch_add(1, Ordering::Relaxed);
+                    None
+                }
+                _ => None,
+            });
         let future = self.inner.call(request);
 
         Box::pin(async move {

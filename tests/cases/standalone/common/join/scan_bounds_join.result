@@ -56,10 +56,66 @@ SHOW VARIABLES query.enable_join_scan_bounds;
 +-------------------------------+
 | query.enable_join_scan_bounds |
 +-------------------------------+
+| false                         |
++-------------------------------+
+
+-- The default plan keeps the original build input.
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (peers=.*) peers=REDACTED
+-- SQLNESS REPLACE (partitioning=.*) partitioning=REDACTED
+EXPLAIN SELECT f.v, d.weight FROM bound_fact f JOIN bound_dim d
+ON f.fact_key = d.dim_key WHERE d.ts >= 9000;
+
++---------------+-------------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                          |
++---------------+-------------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Projection: f.v, d.weight                                                                                                     |
+|               |   Inner Join: f.fact_key = d.dim_key                                                                                          |
+|               |     MergeScan [is_placeholder=false, remote_input=[                                                                           |
+|               | Projection: f.fact_key, f.v                                                                                                   |
+|               |   SubqueryAlias: f                                                                                                            |
+|               |     Filter: bound_fact.fact_key IS NOT NULL                                                                                   |
+|               |       TableScan: bound_fact, partial_filters=[bound_fact.fact_key IS NOT NULL]                                                |
+|               | ]]                                                                                                                            |
+|               |     MergeScan [is_placeholder=false, remote_input=[                                                                           |
+|               | Projection: d.dim_key, d.weight                                                                                               |
+|               |   SubqueryAlias: d                                                                                                            |
+|               |     Filter: bound_dim.dim_key IS NOT NULL AND bound_dim.ts >= TimestampMillisecond(9000, None)                                |
+|               |       TableScan: bound_dim, partial_filters=[bound_dim.dim_key IS NOT NULL, bound_dim.ts >= TimestampMillisecond(9000, None)] |
+|               | ]]                                                                                                                            |
+| physical_plan | HashJoinExec: mode=Partitioned, join_type=Inner, on=[(fact_key@0, dim_key@0)], projection=[v@1, weight@3]                     |
+|               |   RepartitionExec: partitioning=REDACTED
+|               |     MergeScanExec: peers=REDACTED
+|               |   RepartitionExec: partitioning=REDACTED
+|               |     MergeScanExec: peers=REDACTED
+|               |                                                                                                                               |
++---------------+-------------------------------------------------------------------------------------------------------------------------------+
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT f.v, d.weight FROM bound_fact f JOIN bound_dim d
+ON f.fact_key = d.dim_key WHERE d.ts >= 9000 ORDER BY f.v;
+
++----+--------+
+| v  | weight |
++----+--------+
+| 20 | 7      |
+| 30 | 7      |
++----+--------+
+
+-- SQLNESS PROTOCOL MYSQL
+SET query.enable_join_scan_bounds = true;
+
+affected_rows: 0
+
+-- SQLNESS PROTOCOL MYSQL
+SHOW VARIABLES query.enable_join_scan_bounds;
+
++-------------------------------+
+| query.enable_join_scan_bounds |
++-------------------------------+
 | true                          |
 +-------------------------------+
 
--- The chosen build input is visible in the order of the join keys.
 -- SQLNESS PROTOCOL MYSQL
 -- SQLNESS REPLACE (peers=.*) peers=REDACTED
 -- SQLNESS REPLACE (partitioning=.*) partitioning=REDACTED
@@ -154,53 +210,6 @@ affected_rows: 0
 
 -- SQLNESS PROTOCOL MYSQL
 SET query.enable_join_scan_bounds = false;
-
-affected_rows: 0
-
--- SQLNESS PROTOCOL MYSQL
--- SQLNESS REPLACE (peers=.*) peers=REDACTED
--- SQLNESS REPLACE (partitioning=.*) partitioning=REDACTED
-EXPLAIN SELECT f.v, d.weight FROM bound_fact f JOIN bound_dim d
-ON f.fact_key = d.dim_key WHERE d.ts >= 9000;
-
-+---------------+-------------------------------------------------------------------------------------------------------------------------------+
-| plan_type     | plan                                                                                                                          |
-+---------------+-------------------------------------------------------------------------------------------------------------------------------+
-| logical_plan  | Projection: f.v, d.weight                                                                                                     |
-|               |   Inner Join: f.fact_key = d.dim_key                                                                                          |
-|               |     MergeScan [is_placeholder=false, remote_input=[                                                                           |
-|               | Projection: f.fact_key, f.v                                                                                                   |
-|               |   SubqueryAlias: f                                                                                                            |
-|               |     Filter: bound_fact.fact_key IS NOT NULL                                                                                   |
-|               |       TableScan: bound_fact, partial_filters=[bound_fact.fact_key IS NOT NULL]                                                |
-|               | ]]                                                                                                                            |
-|               |     MergeScan [is_placeholder=false, remote_input=[                                                                           |
-|               | Projection: d.dim_key, d.weight                                                                                               |
-|               |   SubqueryAlias: d                                                                                                            |
-|               |     Filter: bound_dim.dim_key IS NOT NULL AND bound_dim.ts >= TimestampMillisecond(9000, None)                                |
-|               |       TableScan: bound_dim, partial_filters=[bound_dim.dim_key IS NOT NULL, bound_dim.ts >= TimestampMillisecond(9000, None)] |
-|               | ]]                                                                                                                            |
-| physical_plan | HashJoinExec: mode=Partitioned, join_type=Inner, on=[(fact_key@0, dim_key@0)], projection=[v@1, weight@3]                     |
-|               |   RepartitionExec: partitioning=REDACTED
-|               |     MergeScanExec: peers=REDACTED
-|               |   RepartitionExec: partitioning=REDACTED
-|               |     MergeScanExec: peers=REDACTED
-|               |                                                                                                                               |
-+---------------+-------------------------------------------------------------------------------------------------------------------------------+
-
--- SQLNESS PROTOCOL MYSQL
-SELECT f.v, d.weight FROM bound_fact f JOIN bound_dim d
-ON f.fact_key = d.dim_key WHERE d.ts >= 9000 ORDER BY f.v;
-
-+----+--------+
-| v  | weight |
-+----+--------+
-| 20 | 7      |
-| 30 | 7      |
-+----+--------+
-
--- SQLNESS PROTOCOL MYSQL
-SET query.enable_join_scan_bounds = true;
 
 affected_rows: 0
 

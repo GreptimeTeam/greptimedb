@@ -201,10 +201,10 @@ GROUP BY m.mhost, n.area;
 |               | ]]                                                                                                                        |
 | physical_plan | ProjectionExec: expr=[mhost@0 as mhost, area@1 as area, avg(m.mval * n.wgt)@2 as score]                                   |
 |               |   AggregateExec: mode=SinglePartitioned, gby=[mhost@0 as mhost, area@2 as area], aggr=[avg(m.mval * n.wgt)]               |
-|               |     HashJoinExec: mode=Partitioned, join_type=Inner, on=[(nhost@0, mhost@0)], projection=[mhost@3, mval@4, area@1, wgt@2] |
-|               |       RepartitionExec: partitioning=Hash([nhost@0], 4), input_partitions=1                                                |
-|               |         MergeScanExec: REDACTED
+|               |     HashJoinExec: mode=Partitioned, join_type=Inner, on=[(mhost@0, nhost@0)], projection=[mhost@0, mval@1, area@3, wgt@4] |
 |               |       RepartitionExec: partitioning=Hash([mhost@0], 4), input_partitions=1                                                |
+|               |         MergeScanExec: REDACTED
+|               |       RepartitionExec: partitioning=Hash([nhost@0], 4), input_partitions=1                                                |
 |               |         MergeScanExec: REDACTED
 |               |                                                                                                                           |
 +---------------+---------------------------------------------------------------------------------------------------------------------------+

@@ -23,7 +23,23 @@ SET query.parallelism = 4;
 -- SQLNESS PROTOCOL MYSQL
 SHOW VARIABLES query.enable_join_scan_bounds;
 
--- The chosen build input is visible in the order of the join keys.
+-- The default plan keeps the original build input.
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (peers=.*) peers=REDACTED
+-- SQLNESS REPLACE (partitioning=.*) partitioning=REDACTED
+EXPLAIN SELECT f.v, d.weight FROM bound_fact f JOIN bound_dim d
+ON f.fact_key = d.dim_key WHERE d.ts >= 9000;
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT f.v, d.weight FROM bound_fact f JOIN bound_dim d
+ON f.fact_key = d.dim_key WHERE d.ts >= 9000 ORDER BY f.v;
+
+-- SQLNESS PROTOCOL MYSQL
+SET query.enable_join_scan_bounds = true;
+
+-- SQLNESS PROTOCOL MYSQL
+SHOW VARIABLES query.enable_join_scan_bounds;
+
 -- SQLNESS PROTOCOL MYSQL
 -- SQLNESS REPLACE (peers=.*) peers=REDACTED
 -- SQLNESS REPLACE (partitioning=.*) partitioning=REDACTED
@@ -51,19 +67,6 @@ SET datafusion.optimizer.join_reordering = true;
 
 -- SQLNESS PROTOCOL MYSQL
 SET query.enable_join_scan_bounds = false;
-
--- SQLNESS PROTOCOL MYSQL
--- SQLNESS REPLACE (peers=.*) peers=REDACTED
--- SQLNESS REPLACE (partitioning=.*) partitioning=REDACTED
-EXPLAIN SELECT f.v, d.weight FROM bound_fact f JOIN bound_dim d
-ON f.fact_key = d.dim_key WHERE d.ts >= 9000;
-
--- SQLNESS PROTOCOL MYSQL
-SELECT f.v, d.weight FROM bound_fact f JOIN bound_dim d
-ON f.fact_key = d.dim_key WHERE d.ts >= 9000 ORDER BY f.v;
-
--- SQLNESS PROTOCOL MYSQL
-SET query.enable_join_scan_bounds = true;
 
 DROP TABLE bound_fact;
 

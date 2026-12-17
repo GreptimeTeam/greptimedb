@@ -12,20 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
+use common_base::Plugins;
 use common_query::{Output, OutputData};
-use common_recordbatch::util;
+use common_recordbatch::{RecordBatch, util};
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::{ExecutionPlan, StatisticsArgs, StatisticsContext};
 use datatypes::arrow::util::pretty::pretty_format_batches;
 use frontend::instance::Instance;
 use mito2::config::MitoConfig;
 use query::dist_plan::MergeScanExec;
+use query::options::QUERY_ENABLE_JOIN_SCAN_BOUNDS as BOUNDS;
 use query::parser::QueryLanguageParser;
+use query::physical_wrapper::{PhysicalPlanWrapper, PhysicalPlanWrapperRef};
 use servers::query_handler::sql::SqlQueryHandler;
 use session::context::{QueryContext, QueryContextRef};
-use tests_integration::cluster::GreptimeDbClusterBuilder;
+use tests_integration::cluster::{GreptimeDbCluster, GreptimeDbClusterBuilder};
 
 fn join_context(options: &[(&str, &str)]) -> QueryContextRef {
     let ctx = QueryContext::arc();
@@ -57,6 +62,10 @@ async fn query_pretty_rows(instance: &Arc<Instance>, sql: &str, ctx: QueryContex
         OutputData::Stream(stream) => util::collect(stream).await.unwrap(),
         other => panic!("unexpected output for {sql}: {other:?}"),
     };
+    pretty_rows(batches)
+}
+
+fn pretty_rows(batches: Vec<RecordBatch>) -> String {
     let df_batches: Vec<_> = batches
         .into_iter()
         .map(|b| b.into_df_record_batch())
@@ -107,12 +116,13 @@ fn collect_merge_scans<'a>(plan: &'a Arc<dyn ExecutionPlan>, out: &mut Vec<&'a M
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn test_distributed_join_selection_heterogeneous_and_self_join_flip() {
-    common_telemetry::init_default_ut_logging();
-    let cluster = GreptimeDbClusterBuilder::new("dist_join_selection_flip")
+async fn hetero_cluster(name: &str, plugins: Plugins) -> GreptimeDbCluster {
+    let cluster = GreptimeDbClusterBuilder::new(name)
         .await
         .with_datanodes(2)
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
+        .with_frontend_plugins(plugins)
         .with_mito_config(MitoConfig {
             schedule_compaction_after_edit: false,
             ..Default::default()
@@ -121,8 +131,7 @@ async fn test_distributed_join_selection_heterogeneous_and_self_join_flip() {
         .await;
     let fe = cluster.fe_instance();
 
-    // 1. Heterogeneous 2-table join across 2 Datanodes:
-    // The time windows select all 400 fact rows and just 4 dimension rows.
+    // Both tables have two regions and two flushes per region.
     exec_sql(
         fe,
         "CREATE TABLE fact_wide (
@@ -190,19 +199,44 @@ async fn test_distributed_join_selection_heterogeneous_and_self_join_flip() {
     .await;
     exec_sql(fe, "ADMIN FLUSH_TABLE('dim_narrow')").await;
 
-    let hetero_sql = "SELECT f.host, count(*) AS cnt, sum(f.val * d.weight) AS score
+    cluster
+}
+
+fn flight_info_calls(cluster: &GreptimeDbCluster) -> usize {
+    cluster
+        .datanode_rpc_stats
+        .values()
+        .map(|stats| stats.flight_info_requests())
+        .sum()
+}
+
+fn hetero_query(fact: Range<i64>, dim: Range<i64>) -> String {
+    format!(
+        "SELECT f.host, count(*) AS cnt, sum(f.val * d.weight) AS score
         FROM fact_wide f
         JOIN dim_narrow d ON f.host = d.host
-        WHERE f.ts >= 1000 AND f.ts < 20000
-          AND d.ts >= 50000 AND d.ts < 60000
+        WHERE f.ts >= {} AND f.ts < {}
+          AND d.ts >= {} AND d.ts < {}
         GROUP BY f.host
-        ORDER BY f.host";
+        ORDER BY f.host",
+        fact.start, fact.end, dim.start, dim.end
+    )
+}
 
-    // Default (`query.enable_join_scan_bounds = true`): `dim_narrow` (max_rows = 4) flips to
+#[tokio::test(flavor = "multi_thread")]
+async fn test_distributed_join_selection_heterogeneous_and_self_join_flip() {
+    common_telemetry::init_default_ut_logging();
+    let cluster = hetero_cluster("dist_join_selection_flip", Plugins::default()).await;
+    let fe = cluster.fe_instance();
+    let hetero_sql = &hetero_query(1000..20000, 50000..60000);
+
+    // With bounds enabled, `dim_narrow` (max_rows = 4) flips to
     // `HashJoinExec::left()` (build side) without changing the mode, while `fact_wide`
     // (max_rows = 400) becomes `HashJoinExec::right()` (probe side).
-    let on_ctx = join_context(&[]);
+    let on_ctx = join_context(&[(BOUNDS, "true")]);
+    let before = flight_info_calls(&cluster);
     let on_plan = build_physical_plan(fe, hetero_sql, on_ctx.clone()).await;
+    assert!(flight_info_calls(&cluster) > before);
     let on_join = find_hash_join(&on_plan).expect("expected HashJoinExec");
     assert_eq!(on_join.partition_mode(), &PartitionMode::Partitioned);
     let mut left_scans = Vec::new();
@@ -245,29 +279,32 @@ async fn test_distributed_join_selection_heterogeneous_and_self_join_flip() {
     assert!(on_rows.contains("a00"), "{on_rows}");
     assert!(on_rows.contains("z01"), "{on_rows}");
 
-    for (option, value, mode) in [
+    for (options, mode) in [
+        (&[][..], PartitionMode::Partitioned),
+        (&[(BOUNDS, "false")], PartitionMode::Partitioned),
         (
-            "query.enable_join_scan_bounds",
-            "false",
+            &[
+                (BOUNDS, "true"),
+                ("datafusion.optimizer.join_reordering", "false"),
+            ],
             PartitionMode::Partitioned,
         ),
         (
-            "datafusion.optimizer.join_reordering",
-            "false",
-            PartitionMode::Partitioned,
+            &[(BOUNDS, "true"), ("query.parallelism", "1")],
+            PartitionMode::CollectLeft,
         ),
-        ("query.parallelism", "1", PartitionMode::CollectLeft),
     ] {
-        let ctx = join_context(&[(option, value)]);
+        let ctx = join_context(options);
+        let before = flight_info_calls(&cluster);
         let plan = build_physical_plan(fe, hetero_sql, ctx.clone()).await;
         let join = find_hash_join(&plan).expect("expected HashJoinExec");
-        assert_eq!(join.partition_mode(), &mode, "{option}");
+        assert_eq!(join.partition_mode(), &mode, "{options:?}");
         let mut scans = Vec::new();
         collect_merge_scans(join.left(), &mut scans);
         collect_merge_scans(join.right(), &mut scans);
         assert_eq!(scans.len(), 2);
-        assert_eq!(scans[0].table().table_name, "fact_wide", "{option}");
-        assert_eq!(scans[1].table().table_name, "dim_narrow", "{option}");
+        assert_eq!(scans[0].table().table_name, "fact_wide", "{options:?}");
+        assert_eq!(scans[1].table().table_name, "dim_narrow", "{options:?}");
         assert!(
             scans
                 .iter()
@@ -276,8 +313,9 @@ async fn test_distributed_join_selection_heterogeneous_and_self_join_flip() {
         assert_eq!(
             on_rows,
             query_pretty_rows(fe, hetero_sql, ctx).await,
-            "{option}"
+            "{options:?}"
         );
+        assert_eq!(flight_info_calls(&cluster), before, "{options:?}");
     }
 
     // Observe the execution, not just the optimizer output. Remote dynamic
@@ -289,7 +327,7 @@ async fn test_distributed_join_selection_heterogeneous_and_self_join_flip() {
     ] {
         for rdf in ["true", "false"] {
             let ctx = join_context(&[
-                ("query.enable_join_scan_bounds", bounds),
+                (BOUNDS, bounds),
                 ("query.enable_remote_dynamic_filter_pushdown", rdf),
             ]);
             let plan = query_pretty_rows(fe, &explain, ctx.clone()).await;
@@ -315,6 +353,8 @@ async fn test_distributed_join_selection_heterogeneous_and_self_join_flip() {
         }
     }
 
+    check_narrow_window(fe).await;
+
     // 2. Self-Join (`fact_wide e1 JOIN fact_wide e2`) with asymmetric time windows:
     // Insert a tiny 2-row SST in [90_000, 90_010) into `fact_wide` so `e1` scans [1_000, 20_000)
     // (400 rows) while `e2` scans [90_000, 95_000) (2 rows) on the exact same `TableId`.
@@ -333,7 +373,7 @@ async fn test_distributed_join_selection_heterogeneous_and_self_join_flip() {
         GROUP BY e1.host
         ORDER BY e1.host";
 
-    let self_ctx = join_context(&[]);
+    let self_ctx = join_context(&[(BOUNDS, "true")]);
     let self_plan = build_physical_plan(fe, self_join_sql, self_ctx.clone()).await;
     let self_join = find_hash_join(&self_plan).expect("expected HashJoinExec for self-join");
     assert_eq!(self_join.partition_mode(), &PartitionMode::Partitioned);
@@ -354,11 +394,113 @@ async fn test_distributed_join_selection_heterogeneous_and_self_join_flip() {
         Some(400)
     );
 
-    let self_off_ctx = join_context(&[("query.enable_join_scan_bounds", "false")]);
+    let self_off_ctx = join_context(&[]);
     assert_eq!(
         query_pretty_rows(fe, self_join_sql, self_ctx).await,
         query_pretty_rows(fe, self_join_sql, self_off_ctx).await,
     );
+}
+
+// Only a09 and z09 survive the predicate, but both 100-row groups overlap it.
+// The smaller bound belongs to the larger build input.
+async fn check_narrow_window(fe: &Arc<Instance>) {
+    let sql = hetero_query(1099..1100, 50000..60000);
+    for (enabled, expected) in [("false", 2), ("true", 4)] {
+        let output = exec_sql_with_ctx(fe, &sql, join_context(&[(BOUNDS, enabled)])).await;
+        let plan = output.meta.plan.unwrap();
+        let join = find_hash_join(&plan).unwrap();
+        if enabled == "true" {
+            let mut scans = Vec::new();
+            collect_merge_scans(join.right(), &mut scans);
+            assert_eq!(scans[0].table().table_name, "fact_wide");
+            assert_eq!(scans[0].resolved_scan_bounds().unwrap().max_rows, 200);
+        }
+        let OutputData::Stream(stream) = output.data else {
+            panic!("expected a query stream")
+        };
+        let batches = util::collect(stream).await.unwrap();
+        assert!(batches.iter().all(|batch| batch.num_rows() == 0));
+        assert_eq!(build_rows(join), expected);
+    }
+}
+
+fn build_rows(join: &HashJoinExec) -> usize {
+    join.metrics()
+        .unwrap()
+        .sum_by_name("build_input_rows")
+        .unwrap()
+        .as_usize()
+}
+
+/// Records the boundary between Frontend planning and execution of the same query.
+#[derive(Default)]
+struct PlanningTimer(Mutex<Option<Instant>>);
+
+impl PhysicalPlanWrapper for PlanningTimer {
+    fn wrap(&self, plan: Arc<dyn ExecutionPlan>, _ctx: QueryContextRef) -> Arc<dyn ExecutionPlan> {
+        *self.0.lock().unwrap() = Some(Instant::now());
+        plan
+    }
+}
+
+// Run with --run-ignored ignored-only --no-capture. The columns after the case and round
+// are bounds enabled, GetFlightInfo calls, build rows, then planning, execution and total µs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "paired planning and execution measurements over loopback TCP"]
+#[allow(clippy::print_stdout)]
+async fn benchmark_join_scan_bounds() {
+    let timer = Arc::new(PlanningTimer::default());
+    let plugins = Plugins::default();
+    plugins.insert(timer.clone() as PhysicalPlanWrapperRef);
+    let cluster = hetero_cluster("bench_join_bounds", plugins).await;
+    let fe = cluster.fe_instance();
+    for (case, sql, expected_build) in [
+        ("swap", hetero_query(1000..20000, 50000..60000), [400, 4]),
+        ("no_swap", hetero_query(1000..1100, 1000..60000), [200, 200]),
+        ("narrow", hetero_query(1099..1100, 50000..60000), [2, 4]),
+    ] {
+        // Warm both paths, then alternate which one runs first in each pair.
+        for round in 0..36 {
+            let mut results = Vec::new();
+            for on in [round % 2 == 1, round % 2 == 0] {
+                let ctx = join_context(&[(BOUNDS, if on { "true" } else { "false" })]);
+                let before = flight_info_calls(&cluster);
+                *timer.0.lock().unwrap() = None;
+                let start = Instant::now();
+                let output = exec_sql_with_ctx(fe, &sql, ctx).await;
+                let OutputData::Stream(stream) = output.data else {
+                    panic!("expected a query stream")
+                };
+                let batches = util::collect(stream).await.unwrap();
+                let end = Instant::now();
+                let planned = timer.0.lock().unwrap().take().unwrap();
+                let calls = flight_info_calls(&cluster) - before;
+                let plan = output.meta.plan.unwrap();
+                let join = find_hash_join(&plan).unwrap();
+                let rows = build_rows(join);
+                assert_eq!(join.partition_mode(), &PartitionMode::Partitioned);
+                let mut scans = Vec::new();
+                collect_merge_scans(&plan, &mut scans);
+                assert_eq!(scans.len(), 2);
+                for scan in scans {
+                    assert_eq!(scan.regions().len(), 2);
+                    assert_eq!(scan.resolved_scan_bounds().is_some(), on);
+                }
+                assert_eq!(rows, expected_build[usize::from(on)]);
+                assert_eq!(calls > 0, on);
+                results.push(pretty_rows(batches));
+                if round >= 6 {
+                    println!(
+                        "join_bounds,{case},{round},{on},{calls},{rows},{},{},{}",
+                        (planned - start).as_micros(),
+                        (end - planned).as_micros(),
+                        (end - start).as_micros(),
+                    );
+                }
+            }
+            assert_eq!(results[0], results[1], "{case}, round {round}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -427,7 +569,7 @@ async fn test_distributed_join_selection_asof_limit_alias_and_read_fence_safety(
         WHERE t.ts >= 5000 AND t.ts < 6000
         GROUP BY t.sym
         ORDER BY t.sym";
-    let ctx = join_context(&[]);
+    let ctx = join_context(&[(BOUNDS, "true")]);
     let plan = build_physical_plan(fe, asof_like_sql, ctx.clone()).await;
     let mut scans = Vec::new();
     collect_merge_scans(&plan, &mut scans);
@@ -456,7 +598,7 @@ async fn test_distributed_join_selection_asof_limit_alias_and_read_fence_safety(
         ) sub
         JOIN trades t ON sub.sym = t.sym
         WHERE sub.aliased_ts >= 9000";
-    let limit_ctx = join_context(&[]);
+    let limit_ctx = join_context(&[(BOUNDS, "true")]);
     let limit_plan = build_physical_plan(fe, limit_alias_sql, limit_ctx.clone()).await;
     let mut limit_scans = Vec::new();
     collect_merge_scans(&limit_plan, &mut limit_scans);
@@ -480,7 +622,7 @@ async fn test_distributed_join_selection_asof_limit_alias_and_read_fence_safety(
 
     // 3. Read-fence guard on real 2-Datanode cluster: attaching `snapshot_seqs` skips scan_bounds
     // completely (`resolved_scan_bounds == None`) while preserving structural `LIMIT` bounds!
-    let fenced_ctx = join_context(&[]);
+    let fenced_ctx = join_context(&[(BOUNDS, "true")]);
     fenced_ctx.set_snapshot(quotes_limit_scan.regions()[0].as_u64(), u64::MAX);
     let fenced_plan = build_physical_plan(fe, limit_alias_sql, fenced_ctx).await;
     let mut fenced_scans = Vec::new();

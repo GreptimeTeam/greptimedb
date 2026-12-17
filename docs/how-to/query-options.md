@@ -8,7 +8,7 @@ Query options adjust selected behavior for a connection or request; they are not
 | `query.allow_query_fallback` | `query_fallback`, `allow_query_fallback`, `query.allow_query_fallback` (legacy `ALLOW_QUERY_FALLBACK` syntax / `query_fallback` hint also work) | `true` or `false` |
 | `query.experimental_enable_factorized_join_agg` | `experimental_enable_factorized_join_agg`, `query.experimental_enable_factorized_join_agg` | `true` or `false`; experimental opt-in for shape-based AVG/SUM join aggregation. Default `false`. |
 | `query.enable_remote_dynamic_filter_pushdown` | canonical name | `true` or `false` |
-| `query.enable_join_scan_bounds` | canonical name | `true` (default) or `false`. Controls collection of scan row bounds for partitioned hash joins on the Frontend. |
+| `query.enable_join_scan_bounds` | canonical name | `false` (default) or `true`. Enables scan row bounds for partitioned hash joins on the Frontend. |
 | `datafusion.optimizer.join_reordering` | canonical name | `true` (default) or `false`. Disabling Frontend join reordering also skips scan-bound collection. |
 | `datafusion.optimizer.enable_dynamic_filter_pushdown`, `datafusion.optimizer.enable_join_dynamic_filter_pushdown`, `datafusion.optimizer.enable_topk_dynamic_filter_pushdown`, `datafusion.optimizer.enable_aggregate_dynamic_filter_pushdown`, `datafusion.optimizer.filter_null_join_keys` | canonical name | `true` or `false`. Other DataFusion options are rejected. |
 
@@ -18,6 +18,8 @@ HTTP `X-Greptime-Hints` (for example, `query.parallelism=4`) and gRPC `x-greptim
 
 `query.enable_remote_dynamic_filter_pushdown` controls propagation across frontend-to-datanode remote queries; it is distinct from DataFusion's native `datafusion.optimizer.enable_dynamic_filter_pushdown`.
 
-For a partitioned hash join, the Frontend may build on the input with the smaller row bound after region and predicate pruning. The bounds describe the sources inspected during planning and stay separate from DataFusion row statistics. They cannot trigger a change to `CollectLeft`. If either bound is unavailable, the existing join order stands. To inspect the effect, run `EXPLAIN` with `query.parallelism` set to at least two, then repeat after `SET query.enable_join_scan_bounds = false`. The first input of `HashJoinExec` is the build side. Both join options apply on the Frontend only.
+With `SET query.enable_join_scan_bounds = true`, the Frontend can request row bounds from Datanodes during planning. These RPCs add planning work even when the join order stays the same. A partitioned hash join can build on the input with the smaller bound. A time filter that matches only a few rows in a row group can still count the entire group toward the bound, so the chosen input can have more actual rows. Missing or equal bounds preserve the existing order. The bounds stay separate from DataFusion statistics and cannot trigger `CollectLeft`.
+
+To compare plans, set `query.parallelism` to at least two and run `EXPLAIN ANALYZE VERBOSE` before and after enabling the option. Check the first input of `HashJoinExec` and its `build_input_rows` metric. Both join options apply on the Frontend only.
 
 Internal flow/query-reserved keys are not public query options. HTTP response timeout `x-greptime-timeout` defaults to `0` (no deadline); this is a response deadline, not a per-statement or stream/body-processing limit.
