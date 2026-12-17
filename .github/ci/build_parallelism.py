@@ -21,18 +21,6 @@ from collections import deque
 from pathlib import Path
 
 
-# These paths were removed to let Cargo start the source crate earlier (#11274).
-PROTECTED = {
-    ("frontend", "servers"),
-    ("datanode", "servers"),
-    ("servers", "metric-engine"),
-    ("servers", "mito2"),
-    ("common-function", "catalog"),
-    ("cli", "standalone"),
-    ("meta-client", "common-options"),
-}
-
-
 def local_graph(tree, root):
     """Read local edges, including repeated (*) nodes whose children appear earlier."""
     graph = {}
@@ -84,54 +72,42 @@ def paths(graph):
 
 def compare(base, candidate):
     before = paths(base)
-    after = paths(candidate)
-    protected = sorted(PROTECTED.intersection(after))
     # A new crate has no prior scheduling relationship to compare.
     added = [
-        (a, b)
-        for a, b in after
-        if a in base
-        and b in base
-        and (a, b) not in PROTECTED
-        and (a, b) not in before
-        and (b, a) not in before
+        path
+        for (a, b), path in paths(candidate).items()
+        if a in base and b in base and (a, b) not in before and (b, a) not in before
     ]
-    added.sort(key=lambda pair: (len(after[pair]), pair))
-    return [after[pair] for pair in protected], [after[pair] for pair in added]
+    return sorted(added, key=lambda path: (len(path), path))
 
 
-def report(protected, added):
+def report(added):
     lines = [
         "## Build parallelism",
         "",
         "Normal dependencies of `cmd` with default features. "
         "Arrows point from a crate to its dependency. Build time was not measured.",
     ]
-    for title, group in [
-        ("Previously removed paths", protected),
-        ("Previously independent crate pairs", added),
-    ]:
-        if not group:
-            continue
-        lines.extend(["", f"### {title} ({len(group)})", ""])
-        for path in group[:20]:
+    if added:
+        lines.extend(["", f"### Previously independent crate pairs ({len(added)})", ""])
+        for path in added[:20]:
             lines.append("- `" + " -> ".join(path) + "`")
-        if len(group) > 20:
-            lines.append(f"- {len(group) - 20} more pairs omitted.")
-    if not protected and not added:
+        if len(added) > 20:
+            lines.append(f"- {len(added) - 20} more pairs omitted.")
+    else:
         lines.extend(["", "No new dependency paths between previously independent crates."])
     return "\n".join(lines)
 
 
 if __name__ == "__main__":
     base, candidate = map(Path, sys.argv[1:])
-    protected, added = compare(load_graph(base), load_graph(candidate))
-    summary = report(protected, added)
+    added = compare(load_graph(base), load_graph(candidate))
+    summary = report(added)
     print(summary)
-    if protected or added:
+    if added:
         print(
-            f"::warning::Build parallelism: {len(protected)} previously removed paths, "
-            f"{len(added)} other pairs that can no longer build independently. See the job summary."
+            "::warning::Build parallelism: new dependency paths between previously independent "
+            f"crate pairs ({len(added)}). See the job summary."
         )
     if "GITHUB_STEP_SUMMARY" in os.environ:
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:

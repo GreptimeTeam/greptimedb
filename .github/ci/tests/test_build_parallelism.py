@@ -43,23 +43,24 @@ class BuildParallelismTests(unittest.TestCase):
         )
         self.assertEqual({"metrics"}, graph["servers"])
         self.assertEqual(set(), graph["datanode"])
-        protected, _ = compare({}, graph)
-        self.assertEqual([("frontend", "bridge", "servers")], protected)
+        base = {**graph, "frontend": set()}
+        self.assertIn(("frontend", "bridge", "servers"), compare(base, graph))
 
     def test_new_crate_links_existing_independent_crates(self):
         base = {"a": set(), "b": set()}
         head = {"a": {"new"}, "new": {"b"}, "b": set()}
-        self.assertEqual(([], [("a", "new", "b")]), compare(base, head))
+        self.assertEqual([("a", "new", "b")], compare(base, head))
 
     def test_existing_or_reversed_order_is_not_new_serialization(self):
         base = {"a": {"b"}, "b": {"c"}, "c": set()}
-        self.assertEqual(([], []), compare(base, {**base, "a": {"c"}}))
-        self.assertEqual(([], []), compare(base, {"a": set(), "c": {"a"}}))
+        self.assertEqual([], compare(base, {**base, "a": {"c"}}))
+        self.assertEqual([], compare(base, {"a": set(), "c": {"a"}}))
 
-    def test_protected_path_is_reported_once(self):
+    def test_only_new_dependency_is_reported(self):
         base = {"cli": set(), "standalone": set()}
         head = {**base, "cli": {"standalone"}}
-        self.assertEqual(([("cli", "standalone")], []), compare(base, head))
+        self.assertEqual([("cli", "standalone")], compare(base, head))
+        self.assertEqual([], compare(head, head))
 
     def test_invalid_input_is_not_a_clean_report(self):
         for tree in ("", "0|cmd v1 (/repo/cmd)\n2|child v1 (/repo/child)", "unknown"):
@@ -67,18 +68,18 @@ class BuildParallelismTests(unittest.TestCase):
                 local_graph(tree, Path("/repo"))
 
     def test_output_is_bounded(self):
-        summary = report([], [("source", str(n)) for n in range(23)])
+        summary = report([("source", str(n)) for n in range(23)])
         self.assertIn("3 more pairs omitted", summary)
         self.assertEqual(20, summary.count("source -> "))
 
     def test_unchanged_graph_has_no_warning(self):
         graph = {"cmd": {"frontend"}, "frontend": {"servers-api"}, "servers-api": set()}
-        self.assertEqual(([], []), compare(graph, graph))
+        self.assertEqual([], compare(graph, graph))
 
     def test_shortest_dependency_path(self):
         base = {"a": set(), "b": set()}
         head = {"a": {"b", "helper"}, "helper": {"b"}, "b": set()}
-        self.assertEqual(([], [("a", "b")]), compare(base, head))
+        self.assertEqual([("a", "b")], compare(base, head))
 
     def test_warning_exits_successfully(self):
         # Promote a dev dependency to a normal one in a real offline workspace.
@@ -103,11 +104,16 @@ class BuildParallelismTests(unittest.TestCase):
                     (crate / "Cargo.toml").write_text(manifest)
                 subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=workspace, check=True)
 
-            for name in ("base", "head"):
-                with self.subTest(candidate=name):
-                    summary = root / f"{name}.md"
+            for base, candidate, warning in [
+                ("base", "base", False),
+                ("base", "head", True),
+                ("head", "head", False),
+                ("head", "base", False),
+            ]:
+                with self.subTest(base=base, candidate=candidate):
+                    summary = root / f"{base}-{candidate}.md"
                     result = subprocess.run(
-                        [sys.executable, CI_DIR / "build_parallelism.py", root / "base", root / name],
+                        [sys.executable, CI_DIR / "build_parallelism.py", root / base, root / candidate],
                         env={
                             **os.environ,
                             "GITHUB_STEP_SUMMARY": str(summary),
@@ -117,8 +123,8 @@ class BuildParallelismTests(unittest.TestCase):
                         text=True,
                     )
                     self.assertEqual(0, result.returncode, result.stderr)
-                    self.assertEqual(name == "head", "::warning::" in result.stdout)
-                    self.assertEqual(name == "head", "cli -> standalone" in summary.read_text())
+                    self.assertEqual(warning, "::warning::" in result.stdout)
+                    self.assertEqual(warning, "cli -> standalone" in summary.read_text())
 
 
 if __name__ == "__main__":
