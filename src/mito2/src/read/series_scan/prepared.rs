@@ -69,7 +69,7 @@ use crate::read::stream::ScanBatch;
 use crate::region::options::MergeMode;
 use crate::series_index::format::{
     self, FormatReader, MergeSamples, SampleKeySelection, SamplesBatch, SamplesFormatReader,
-    SamplesReadRequest, SeriesReadRequest,
+    SamplesReadRequest, SeriesReadRequest, TableIdSelection,
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN};
@@ -192,6 +192,18 @@ pub(super) fn same_labels(left: &RawLabelSource, right: &RawLabelSource) -> bool
     }
 }
 
+fn table_id_selection_from_values(values: &[Value]) -> Option<TableIdSelection> {
+    let mut table_ids = Vec::with_capacity(values.len());
+    for value in values {
+        match value {
+            Value::UInt32(table_id) => table_ids.push(*table_id),
+            Value::Null => {}
+            _ => return None,
+        }
+    }
+    Some(TableIdSelection::only(table_ids))
+}
+
 /// Pushes the supported conjuncts into the request.
 ///
 /// The second element reports, for every input conjunct, whether `ColumnarReader`
@@ -226,12 +238,19 @@ fn series_read_request(schema: &Schema, conjuncts: &[&Expr]) -> (SeriesReadReque
             accepted.push(false);
             continue;
         }
-        if filter.column_name() == DATA_SCHEMA_TABLE_ID_COLUMN_NAME
-            && filter.is_eq()
-            && let Some(Value::UInt32(table_id)) = filter.literal_value()
-        {
-            // Keep all equality filters, including contradictory ones, for exact evaluation.
-            request.table_id = Some(table_id);
+        if filter.column_name() == DATA_SCHEMA_TABLE_ID_COLUMN_NAME {
+            // An equality yields the singleton; a later list must not replace it.
+            if filter.is_eq()
+                && let Some(Value::UInt32(table_id)) = filter.literal_value()
+            {
+                // Keep all equality filters, including contradictory ones, for exact evaluation.
+                request.table_ids = TableIdSelection::Singleton(table_id);
+            } else if request.table_ids.as_singleton().is_none()
+                && let Some(values) = filter.literal_list_values()
+                && let Some(selection) = table_id_selection_from_values(&values)
+            {
+                request.table_ids = selection;
+            }
         }
         predicates.push((*expr).clone());
         request.filters.push(filter);

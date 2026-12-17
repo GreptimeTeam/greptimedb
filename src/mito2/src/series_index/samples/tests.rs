@@ -36,7 +36,7 @@ use super::*;
 use crate::series_index::columnar::codec as columnar_codec;
 use crate::series_index::format::{
     FormatWriter, MergeSamples, SampleKeySelection, SamplesBatch, SamplesFormatReader,
-    SamplesReadRequest,
+    SamplesReadRequest, TableIdSelection,
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::sst::file::{
@@ -1222,7 +1222,7 @@ async fn equal_timestamps_cross_leaves_and_parts() {
         );
     }
     let mut req = request(&["field_0", TSID_COLUMN]);
-    req.table_id = Some(8);
+    req.table_ids = TableIdSelection::Singleton(8);
     let out = reader
         .read(req)
         .unwrap()
@@ -1398,10 +1398,15 @@ async fn key_only_discovery_matches_the_unprojected_scan(#[case] ipc_pages: bool
     );
     let handle = build(&format, &store, meta.clone(), &[batch]).await;
     let reader = format.reader(store, handle).await.unwrap();
-    for (table_id, expected_count) in [(None, 3), (Some(1), 2), (Some(2), 1), (Some(3), 0)] {
+    for (table_ids, expected_count) in [
+        (TableIdSelection::Unrestricted, 3),
+        (TableIdSelection::Singleton(1), 2),
+        (TableIdSelection::Singleton(2), 1),
+        (TableIdSelection::Singleton(3), 0),
+    ] {
         let mut expected = reader
             .read(SamplesReadRequest {
-                table_id,
+                table_ids: table_ids.clone(),
                 ..Default::default()
             })
             .unwrap()
@@ -1410,7 +1415,7 @@ async fn key_only_discovery_matches_the_unprojected_scan(#[case] ipc_pages: bool
             .await
             .unwrap();
         let mut direct = reader
-            .read_series_keys(table_id, None)
+            .read_series_keys(table_ids, None)
             .unwrap()
             .try_collect::<Vec<_>>()
             .await
@@ -1419,6 +1424,122 @@ async fn key_only_discovery_matches_the_unprojected_scan(#[case] ipc_pages: bool
         direct.dedup();
         assert_eq!(direct.len(), expected_count);
         assert_eq!(direct, expected);
+    }
+}
+
+#[rstest::rstest]
+#[case::grouped(false)]
+#[case::ipc(true)]
+#[tokio::test]
+async fn table_id_in_list_skips_unrelated_sample_parts_and_keeps_rows(#[case] ipc_pages: bool) {
+    let store = store();
+    let meta = metadata();
+    let format = ColumnarSamplesFormat {
+        ipc_pages,
+        block_rows: 1,
+        part_bytes: 1,
+        ..Default::default()
+    };
+    let input = vec![
+        (1, 1, 10, 1, 0, Some(1)),
+        (2, 2, 20, 1, 0, Some(2)),
+        (3, 3, 30, 1, 0, Some(3)),
+    ];
+    let handle = build(
+        &format,
+        &store,
+        meta.clone(),
+        &[batch(&meta, &input, false)],
+    )
+    .await;
+    let manifest = manifest(&store, &handle).await;
+    let allowed = TableIdSelection::only([3, 1]);
+    let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
+    let all = reader
+        .read(full_request())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let expected: Vec<_> = collect_rows(&all)
+        .into_iter()
+        .filter(|row| row.0 == 1 || row.0 == 3)
+        .collect();
+    let mut request = full_request();
+    request.table_ids = allowed.clone();
+    let rows = reader
+        .read(request)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(expected, collect_rows(&rows));
+
+    let keys = reader
+        .read_series_keys(allowed.clone(), None)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let expected_keys: Vec<_> = [(1u32, 1u64), (3, 3)]
+        .into_iter()
+        .map(|(table_id, tsid)| exact(&meta, &["a", "b"], table_id, tsid))
+        .collect();
+    assert_eq!(expected_keys, keys);
+
+    if !ipc_pages {
+        assert_eq!(3, manifest.files.len());
+        let foreign = manifest
+            .files
+            .iter()
+            .find(|part| part.first.table_id == 2)
+            .unwrap();
+        let foreign_path = sample_part_path(&handle, foreign.part_id);
+        let allowed_paths: Vec<_> = manifest
+            .files
+            .iter()
+            .filter(|part| part.first.table_id != 2)
+            .map(|part| sample_part_path(&handle, part.part_id))
+            .collect();
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let observed = reads.clone();
+        let layer = MockLayerBuilder::default()
+            .reader_factory(Arc::new(move |path, _, inner| {
+                Box::new(RecordingRead {
+                    inner,
+                    path: path.into(),
+                    reads: observed.clone(),
+                })
+            }))
+            .build()
+            .unwrap();
+        let reader = format.reader(store.layer(layer), handle).await.unwrap();
+        reads.lock().unwrap().clear();
+        let mut request = full_request();
+        request.table_ids = allowed.clone();
+        let _ = reader
+            .read(request)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let _ = reader
+            .read_series_keys(allowed, None)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let reads = reads.lock().unwrap();
+        for path in &allowed_paths {
+            assert!(
+                reads.iter().any(|(read, _)| read == path),
+                "allowed part {path} must be read"
+            );
+        }
+        assert!(
+            reads.iter().all(|(path, _)| path != &foreign_path),
+            "unrelated table 2 part must not be read"
+        );
     }
 }
 
@@ -2030,7 +2151,7 @@ async fn selective_reads_pin_the_artifact() {
         .await
         .unwrap();
     let mut req = request(&["field_0"]);
-    req.table_id = Some(2);
+    req.table_ids = TableIdSelection::Singleton(2);
     let stream = reader.read(req).unwrap();
 
     drop(handle);
