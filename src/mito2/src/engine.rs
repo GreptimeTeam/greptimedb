@@ -125,7 +125,7 @@ use common_meta::key::SchemaMetadataManagerRef;
 use common_recordbatch::filter::MetadataFilter;
 use common_recordbatch::{QueryMemoryTracker, SendableRecordBatchStream};
 use common_stat::get_total_memory_bytes;
-use common_telemetry::{debug, info, tracing, warn};
+use common_telemetry::{debug, error, info, tracing, warn};
 use common_wal::options::WalOptions;
 use datafusion_common::ScalarValue;
 use datafusion_expr::Expr;
@@ -166,10 +166,10 @@ use crate::config::{MitoConfig, ScanMemoryMode};
 use crate::engine::index_snapshot::MitoIndexSnapshot;
 use crate::engine::puffin_index::{IndexEntryContext, collect_index_entries_from_puffin};
 use crate::error::{
-    EngineStoppedSnafu, IncrementalQueryStaleSnafu, InvalidRequestSnafu, JoinSnafu,
-    ListNodeWalSnafu, MitoManifestInfoSnafu, RecvSnafu, RegionNotFoundSnafu,
-    RemoteWalUnsupportedSnafu, Result, SequenceRangeUnsupportedSnafu, SerdeJsonSnafu,
-    SerializeColumnMetadataSnafu, SnapshotFenceStaleSnafu,
+    EngineStoppedSnafu, IncrementalQueryStaleSnafu, InvalidRequestSnafu, ListNodeWalSnafu,
+    MitoManifestInfoSnafu, RecvSnafu, RegionNotFoundSnafu, RemoteWalUnsupportedSnafu, Result,
+    SequenceRangeUnsupportedSnafu, SerdeJsonSnafu, SerializeColumnMetadataSnafu,
+    SnapshotFenceStaleSnafu,
 };
 #[cfg(feature = "enterprise")]
 use crate::extension::BoxedExtensionRangeProviderFactory;
@@ -1315,7 +1315,10 @@ impl EngineInner {
             common_runtime::spawn_global(async move { distributor.distribute().await });
         // Waits for worker returns.
         let responses = join_all(responses).await;
-        distribution.await.context(JoinSnafu)??;
+        // A region that missed entries has reported its own error.
+        if let Err(err) = distribution.await {
+            error!(err; "WAL distribution of {} failed", provider);
+        }
 
         let num_failure = responses.iter().filter(|r| r.is_err()).count();
         info!(
@@ -1500,7 +1503,10 @@ impl EngineInner {
             common_runtime::spawn_global(async move { distributor.distribute().await });
         // Wait for worker returns.
         let responses = join_all(responses).await;
-        distribution.await.context(JoinSnafu)??;
+        // A region that missed entries has reported its own error.
+        if let Err(err) = distribution.await {
+            error!(err; "WAL distribution of {} failed", provider);
+        }
 
         let num_failure = responses.iter().filter(|r| r.is_err()).count();
         info!(

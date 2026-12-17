@@ -16,9 +16,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_stream::stream;
-use common_telemetry::{debug, error, warn};
+use common_telemetry::{debug, warn};
 use futures::future::join_all;
-use snafu::OptionExt;
+use snafu::{OptionExt, ResultExt};
 use store_api::logstore::entry::Entry;
 use store_api::logstore::provider::Provider;
 use store_api::storage::RegionId;
@@ -26,24 +26,36 @@ use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::sync::oneshot;
 use tokio_stream::StreamExt;
 
-use crate::error::{self, Result};
+use crate::error::{self, Error, Result};
 use crate::wal::entry_reader::{WalEntryReader, decode_raw_entry};
 use crate::wal::raw_entry_reader::RawEntryReader;
 use crate::wal::{EntryId, WalEntryStream};
+
+/// What [WalEntryDistributor] sends to a [WalEntryReceiver]. `End` or `Failed` comes last, so a
+/// channel that closes without one of them was cut short.
+#[derive(Debug)]
+pub(crate) enum WalDelivery {
+    Entry(Entry),
+    /// The receiver got every entry of its region.
+    End,
+    /// The rest of the entries can't be read.
+    Failed(Arc<Error>),
+}
 
 /// [WalEntryDistributor] distributes Wal entries to specific [WalEntryReceiver]s based on [RegionId].
 pub(crate) struct WalEntryDistributor {
     raw_wal_reader: Arc<dyn RawEntryReader>,
     provider: Provider,
     /// Sends [Entry] to receivers based on [RegionId]
-    senders: HashMap<RegionId, Sender<Entry>>,
+    senders: HashMap<RegionId, Sender<WalDelivery>>,
     /// Waits for the arg from the [WalEntryReader].
     arg_receivers: Vec<(RegionId, oneshot::Receiver<EntryId>)>,
 }
 
 impl WalEntryDistributor {
-    /// Distributes entries to specific [WalEntryReceiver]s based on [RegionId].
-    pub async fn distribute(mut self) -> Result<()> {
+    /// Distributes entries to specific [WalEntryReceiver]s based on [RegionId], then tells each of
+    /// them whether it got every entry.
+    pub async fn distribute(mut self) {
         let arg_futures = self
             .arg_receivers
             .iter_mut()
@@ -56,11 +68,11 @@ impl WalEntryDistributor {
 
         // No subscribers
         if args.is_empty() {
-            return Ok(());
+            return;
         }
         // Safety: must exist
         let min_start_id = args.iter().map(|(_, start_id)| *start_id).min().unwrap();
-        let receivers: HashMap<_, _> = args
+        let mut receivers: HashMap<_, _> = args
             .into_iter()
             .map(|(region_id, start_id)| {
                 (
@@ -73,17 +85,41 @@ impl WalEntryDistributor {
             })
             .collect();
 
+        let result = self
+            .distribute_entries(min_start_id, &mut receivers)
+            .await
+            .map_err(Arc::new);
+        for receiver in receivers.into_values() {
+            let end = match &result {
+                Ok(()) => WalDelivery::End,
+                Err(err) => WalDelivery::Failed(err.clone()),
+            };
+            // A dropped receiver needs no end.
+            let _ = receiver.sender.send(end).await;
+        }
+    }
+
+    /// Sends the entries to `receivers`, without the receivers dropped meanwhile.
+    async fn distribute_entries(
+        &self,
+        min_start_id: EntryId,
+        receivers: &mut HashMap<RegionId, EntryReceiver>,
+    ) -> Result<()> {
         let mut stream = self.raw_wal_reader.read(&self.provider, min_start_id)?;
-        while let Some(entry) = stream.next().await {
+        while !receivers.is_empty()
+            && let Some(entry) = stream.next().await
+        {
             let entry = entry?;
             let entry_id = entry.entry_id();
             let region_id = entry.region_id();
 
             if let Some(EntryReceiver { sender, start_id }) = receivers.get(&region_id) {
-                if entry_id >= *start_id
-                    && let Err(err) = sender.send(entry).await
-                {
-                    error!(err; "Failed to distribute raw entry, entry_id:{}, region_id: {}", entry_id, region_id);
+                if entry_id >= *start_id && sender.send(WalDelivery::Entry(entry)).await.is_err() {
+                    warn!(
+                        "Stop distributing entries to region {}, its receiver is dropped, entry_id: {}",
+                        region_id, entry_id
+                    );
+                    receivers.remove(&region_id);
                 }
             } else {
                 debug!("Subscriber not found, region_id: {}", region_id);
@@ -98,13 +134,16 @@ impl WalEntryDistributor {
 #[derive(Debug)]
 pub(crate) struct WalEntryReceiver {
     /// Receives the [Entry] from the [WalEntryDistributor].
-    entry_receiver: Option<Receiver<Entry>>,
+    entry_receiver: Option<Receiver<WalDelivery>>,
     /// Sends the `start_id` to the [WalEntryDistributor].
     arg_sender: Option<oneshot::Sender<EntryId>>,
 }
 
 impl WalEntryReceiver {
-    pub fn new(entry_receiver: Receiver<Entry>, arg_sender: oneshot::Sender<EntryId>) -> Self {
+    pub fn new(
+        entry_receiver: Receiver<WalDelivery>,
+        arg_sender: oneshot::Sender<EntryId>,
+    ) -> Self {
         Self {
             entry_receiver: Some(entry_receiver),
             arg_sender: Some(arg_sender),
@@ -113,7 +152,7 @@ impl WalEntryReceiver {
 }
 
 impl WalEntryReader for WalEntryReceiver {
-    fn read(&mut self, _provider: &Provider, start_id: EntryId) -> Result<WalEntryStream<'static>> {
+    fn read(&mut self, provider: &Provider, start_id: EntryId) -> Result<WalEntryStream<'static>> {
         let arg_sender =
             self.arg_sender
                 .take()
@@ -132,12 +171,25 @@ impl WalEntryReader for WalEntryReceiver {
             .fail();
         }
 
+        let provider = provider.clone();
         let stream = stream! {
-            while let Some(entry) = entry_receiver.recv().await {
-                if entry.is_complete() {
-                    yield decode_raw_entry(entry);
-                } else {
-                    warn!("Ignoring incomplete entry: {}", entry);
+            loop {
+                match entry_receiver.recv().await {
+                    Some(WalDelivery::Entry(entry)) if entry.is_complete() => {
+                        yield decode_raw_entry(entry);
+                    }
+                    Some(WalDelivery::Entry(entry)) => {
+                        warn!("Ignoring incomplete entry: {}", entry);
+                    }
+                    Some(WalDelivery::End) => break,
+                    Some(WalDelivery::Failed(source)) => {
+                        yield Err(source).context(error::DistributeWalSnafu { provider });
+                        break;
+                    }
+                    None => {
+                        yield error::WalDistributionStoppedSnafu { provider }.fail();
+                        break;
+                    }
                 }
             }
         };
@@ -148,13 +200,13 @@ impl WalEntryReader for WalEntryReceiver {
 
 struct EntryReceiver {
     start_id: EntryId,
-    sender: Sender<Entry>,
+    sender: Sender<WalDelivery>,
 }
 
 /// The default buffer size of the [Entry] receiver.
 pub const DEFAULT_ENTRY_RECEIVER_BUFFER_SIZE: usize = 2048;
 
-/// Returns [WalEntryDistributor] and batch [WalEntryReceiver]s.
+/// Returns [WalEntryDistributor] and batch [WalEntryReceiver]s of distinct regions.
 ///
 /// ### Note:
 /// Ensures `receiver.read` is called before the `distributor.distribute` in the same thread.
@@ -184,7 +236,8 @@ pub fn build_wal_entry_distributor_and_receivers(
         let (entry_sender, entry_receiver) = mpsc::channel(buffer_size);
         let (arg_sender, arg_receiver) = oneshot::channel();
 
-        senders.insert(region_id, entry_sender);
+        let replaced = senders.insert(region_id, entry_sender);
+        debug_assert!(replaced.is_none(), "duplicate region {region_id}");
         arg_receivers.push((region_id, arg_receiver));
         readers.push(WalEntryReceiver::new(entry_receiver, arg_sender));
     }
@@ -243,12 +296,12 @@ mod tests {
         let mut stream = receiver.read(&provider, 0).unwrap();
         assert_eq!(arg_receiver.await.unwrap(), 0);
         sender
-            .send(Entry::Naive(NaiveEntry {
+            .send(WalDelivery::Entry(Entry::Naive(NaiveEntry {
                 provider,
                 region_id,
                 entry_id: 1,
                 data: wal_entry.encode_to_vec(),
-            }))
+            })))
             .await
             .unwrap();
 
@@ -258,6 +311,44 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(entry, (1, wal_entry));
+    }
+
+    /// Yields `entry` for ever.
+    struct EndlessRawEntryReader {
+        entry: Entry,
+    }
+
+    impl RawEntryReader for EndlessRawEntryReader {
+        fn read(&self, _provider: &Provider, _start_id: EntryId) -> Result<EntryStream<'static>> {
+            Ok(stream::repeat(self.entry.clone()).map(Ok).boxed())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_distribution_ends_with_its_last_receiver() {
+        let provider = Provider::kafka_provider("my_topic".to_string());
+        let region_id = RegionId::new(1024, 1);
+        let entry = Entry::Naive(NaiveEntry {
+            provider: provider.clone(),
+            region_id,
+            entry_id: 1,
+            data: WalEntry::default().encode_to_vec(),
+        });
+        let (distributor, mut receivers) = build_wal_entry_distributor_and_receivers(
+            provider.clone(),
+            Arc::new(EndlessRawEntryReader { entry }),
+            &[region_id],
+            1,
+        );
+        let mut stream = receivers[0].read(&provider, 0).unwrap();
+        let distribution = tokio::spawn(distributor.distribute());
+        stream.next().await.unwrap().unwrap();
+
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(10), distribution)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -280,7 +371,7 @@ mod tests {
         // Drops all receivers
         drop(receivers);
         // Returns immediately
-        distributor.distribute().await.unwrap();
+        distributor.distribute().await;
     }
 
     #[tokio::test]
@@ -356,7 +447,7 @@ mod tests {
             .iter_mut()
             .map(|receiver| receiver.read(&provider, 0).unwrap())
             .collect::<Vec<_>>();
-        distributor.distribute().await.unwrap();
+        distributor.distribute().await;
         let entries = streams
             .get_mut(0)
             .unwrap()
@@ -468,7 +559,7 @@ mod tests {
             .iter_mut()
             .map(|receiver| receiver.read(&provider, 0).unwrap())
             .collect::<Vec<_>>();
-        distributor.distribute().await.unwrap();
+        distributor.distribute().await;
 
         assert_eq!(
             streams
@@ -555,7 +646,7 @@ mod tests {
             .iter_mut()
             .map(|receiver| receiver.read(&provider, 0).unwrap())
             .collect::<Vec<_>>();
-        distributor.distribute().await.unwrap();
+        distributor.distribute().await;
         assert_eq!(
             streams
                 .get_mut(0)
@@ -655,7 +746,7 @@ mod tests {
             .iter_mut()
             .map(|receiver| receiver.read(&provider, 4).unwrap())
             .collect::<Vec<_>>();
-        distributor.distribute().await.unwrap();
+        distributor.distribute().await;
 
         assert_eq!(
             streams
