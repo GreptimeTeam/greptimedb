@@ -15,10 +15,13 @@
 use std::path::Path;
 
 use common_base::readable_size::ReadableSize;
+#[cfg(feature = "kafka-wal")]
 use common_wal::config::kafka::DatanodeKafkaConfig;
+#[cfg(feature = "kafka-wal")]
 use common_wal::config::kafka::common::KafkaConnectionConfig;
 use common_wal::config::raft_engine::RaftEngineConfig;
 
+#[cfg(feature = "kafka-wal")]
 use crate::kafka::log_store::KafkaLogStore;
 use crate::raft_engine::log_store::RaftEngineLogStore;
 
@@ -33,6 +36,7 @@ pub async fn create_tmp_local_file_log_store<P: AsRef<Path>>(path: P) -> RaftEng
 }
 
 /// Create a [KafkaLogStore].
+#[cfg(feature = "kafka-wal")]
 pub async fn create_kafka_log_store(broker_endpoints: Vec<String>) -> KafkaLogStore {
     KafkaLogStore::try_new(&DatanodeKafkaConfig {
         connection: KafkaConnectionConfig {

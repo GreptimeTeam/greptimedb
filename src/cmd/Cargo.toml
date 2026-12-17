@@ -21,6 +21,7 @@ required-features = ["dev-tools"]
 
 [features]
 default = [
+    "all-wal",
     "ai_functions",
     "hdfs-object-store",
     "servers/pprof",
@@ -28,6 +29,9 @@ default = [
     "meta-srv/pg_kvbackend",
     "meta-srv/mysql_kvbackend",
 ]
+# Builds that disable defaults can retain every WAL backend with --features all-wal.
+all-wal = ["kafka-wal"]
+kafka-wal = ["datanode/kafka-wal", "log-store/kafka-wal", "meta-srv/kafka-wal"]
 ai_functions = ["query/ai_functions"]
 enterprise = [
     "common-meta/enterprise",

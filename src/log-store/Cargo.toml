@@ -12,6 +12,8 @@ protoc-bin-vendored.workspace = true
 workspace = true
 
 [features]
+default = ["kafka-wal"]
+kafka-wal = ["common-wal/kafka-wal", "dep:rskafka"]
 testing = []
 
 [dependencies]
@@ -40,7 +42,7 @@ pin-project.workspace = true
 prometheus.workspace = true
 prost.workspace = true
 raft-engine.workspace = true
-rskafka.workspace = true
+rskafka = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 snafu.workspace = true

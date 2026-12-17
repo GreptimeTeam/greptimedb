@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+default = ["kafka-wal"]
+kafka-wal = ["common-meta/kafka-wal", "common-wal/kafka-wal", "dep:rskafka"]
 mock = []
 pg_kvbackend = ["dep:tokio-postgres", "common-meta/pg_kvbackend", "dep:deadpool-postgres"]
 mysql_kvbackend = ["dep:sqlx", "common-meta/mysql_kvbackend"]
@@ -60,7 +62,7 @@ partition.workspace = true
 prometheus.workspace = true
 rand.workspace = true
 regex.workspace = true
-rskafka.workspace = true
+rskafka = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 servers.workspace = true

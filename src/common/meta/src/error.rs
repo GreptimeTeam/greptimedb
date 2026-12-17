@@ -19,6 +19,7 @@ use common_error::ext::{BoxedError, ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
 use common_procedure::ProcedureId;
+#[cfg(feature = "kafka-wal")]
 use common_wal::kafka::rskafka_client_error_to_retry_hint;
 use object_store::error::retry_hint_from_opendal_error;
 use serde_json::error::Error as JsonError;
@@ -41,6 +42,13 @@ pub use retry_hint::{retry_hint_from_postgres_error, retry_hint_from_postgres_po
 #[snafu(visibility(pub))]
 #[stack_trace_debug]
 pub enum Error {
+    #[snafu(display("WAL provider requires the '{}' Cargo feature", feature))]
+    WalFeatureDisabled {
+        feature: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to execute batch request"))]
     BatchRequest { source: Arc<Error> },
 
@@ -626,6 +634,7 @@ pub enum Error {
         location: Location,
     },
 
+    #[cfg(feature = "kafka-wal")]
     #[snafu(display(
         "Failed to build a Kafka client, broker endpoints: {:?}",
         broker_endpoints
@@ -645,6 +654,7 @@ pub enum Error {
         source: common_wal::error::Error,
     },
 
+    #[cfg(feature = "kafka-wal")]
     #[snafu(display("Failed to build a Kafka controller client"))]
     BuildKafkaCtrlClient {
         #[snafu(implicit)]
@@ -653,6 +663,7 @@ pub enum Error {
         error: rskafka::client::error::Error,
     },
 
+    #[cfg(feature = "kafka-wal")]
     #[snafu(display(
         "Failed to get a Kafka partition client, topic: {}, partition: {}",
         topic,
@@ -667,6 +678,7 @@ pub enum Error {
         error: rskafka::client::error::Error,
     },
 
+    #[cfg(feature = "kafka-wal")]
     #[snafu(display(
         "Failed to get offset from Kafka, topic: {}, partition: {}",
         topic,
@@ -681,6 +693,7 @@ pub enum Error {
         error: rskafka::client::error::Error,
     },
 
+    #[cfg(feature = "kafka-wal")]
     #[snafu(display("Failed to produce records to Kafka, topic: {}", topic))]
     ProduceRecord {
         topic: String,
@@ -690,6 +703,7 @@ pub enum Error {
         error: rskafka::client::error::Error,
     },
 
+    #[cfg(feature = "kafka-wal")]
     #[snafu(display("Failed to create a Kafka wal topic"))]
     CreateKafkaWalTopic {
         #[snafu(implicit)]
@@ -1415,22 +1429,23 @@ impl ErrorExt for Error {
             | TableRepartNotFound { .. }
             | RegionOperatingRace { .. }
             | SerializeWalOptions { .. }
-            | BuildKafkaClient { .. }
-            | BuildKafkaCtrlClient { .. }
-            | KafkaPartitionClient { .. }
-            | ProduceRecord { .. }
-            | CreateKafkaWalTopic { .. }
             | EmptyTopicPool { .. }
             | UnexpectedLogicalRouteTable { .. }
             | ProcedureOutput { .. }
             | FromUtf8 { .. }
             | MetadataCorruption { .. }
-            | KafkaGetOffset { .. }
             | ReadFlexbuffers { .. }
             | SerializeFlexbuffers { .. }
             | DeserializeFlexbuffers { .. }
             | ConvertTimeRanges { .. } => StatusCode::Unexpected,
 
+            #[cfg(feature = "kafka-wal")]
+            BuildKafkaClient { .. }
+            | BuildKafkaCtrlClient { .. }
+            | KafkaPartitionClient { .. }
+            | ProduceRecord { .. }
+            | CreateKafkaWalTopic { .. }
+            | KafkaGetOffset { .. } => StatusCode::Unexpected,
             GetKvCache { .. } | CacheNotGet { .. } => StatusCode::Internal,
 
             SchemaAlreadyExists { .. } => StatusCode::DatabaseAlreadyExists,
@@ -1447,6 +1462,7 @@ impl ErrorExt for Error {
             | TlsConfig { .. }
             | InvalidSetDatabaseOption { .. }
             | InvalidUnsetDatabaseOption { .. }
+            | WalFeatureDisabled { .. }
             | InvalidTopicNamePrefix { .. }
             | InvalidObjectStoreWalPrefix { .. }
             | InvalidFileExtension { .. }
@@ -1551,6 +1567,7 @@ impl ErrorExt for Error {
             WriteObject { error, .. }
             | ReadObject { error, .. }
             | ElectionCandidateStorage { error, .. } => retry_hint_from_opendal_error(error),
+            #[cfg(feature = "kafka-wal")]
             BuildKafkaClient { error, .. }
             | BuildKafkaCtrlClient { error, .. }
             | KafkaPartitionClient { error, .. }

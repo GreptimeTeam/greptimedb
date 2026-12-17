@@ -40,6 +40,7 @@ use common_query::prelude::set_default_prefix;
 use common_stat::ResourceStatImpl;
 use common_telemetry::{error, info, warn};
 use common_wal::config::DatanodeWalConfig;
+#[cfg(feature = "kafka-wal")]
 use common_wal::config::kafka::DatanodeKafkaConfig;
 use common_wal::config::object_store::{
     EnableObjectStoreWal, FIXED_DIRECTORY_GENERATION, ObjectStoreWalConfig,
@@ -48,6 +49,7 @@ use common_wal::config::raft_engine::RaftEngineConfig;
 use file_engine::engine::FileRegionEngine;
 use futures::future::join_all;
 use log_store::ObjectStoreLogStore;
+#[cfg(feature = "kafka-wal")]
 use log_store::kafka::log_store::KafkaLogStore;
 use log_store::noop::log_store::NoopLogStore;
 use log_store::raft_engine::log_store::RaftEngineLogStore;
@@ -827,6 +829,7 @@ impl DatanodeBuilder {
 
                 builder.try_build().await.context(BuildMitoEngineSnafu)?
             }
+            #[cfg(feature = "kafka-wal")]
             DatanodeWalConfig::Kafka(kafka_config) => {
                 let log_store = Self::build_kafka_log_store(kafka_config).await?;
                 self.topic_stats_reporter = Some(log_store.topic_stats_reporter());
@@ -847,6 +850,13 @@ impl DatanodeBuilder {
                 );
 
                 builder.try_build().await.context(BuildMitoEngineSnafu)?
+            }
+            #[cfg(not(feature = "kafka-wal"))]
+            DatanodeWalConfig::Kafka(_) => {
+                return error::WalFeatureDisabledSnafu {
+                    feature: "kafka-wal",
+                }
+                .fail();
             }
             DatanodeWalConfig::Noop => {
                 let log_store = Arc::new(NoopLogStore);
@@ -948,6 +958,7 @@ impl DatanodeBuilder {
     }
 
     /// Builds [`KafkaLogStore`].
+    #[cfg(feature = "kafka-wal")]
     async fn build_kafka_log_store(config: &DatanodeKafkaConfig) -> Result<Arc<KafkaLogStore>> {
         KafkaLogStore::try_new(config)
             .await

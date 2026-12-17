@@ -21,7 +21,9 @@ use api::v1::region::{InsertRequests, RegionRequest};
 pub use common_base::AffectedRows;
 use common_query::request::QueryRequest;
 use common_recordbatch::SendableRecordBatchStream;
+#[cfg(feature = "kafka-wal")]
 use common_wal::config::kafka::MetasrvKafkaConfig;
+#[cfg(feature = "kafka-wal")]
 use common_wal::config::kafka::common::{KafkaConnectionConfig, KafkaTopicConfig};
 
 use crate::cache_invalidator::DummyCacheInvalidator;
@@ -40,8 +42,11 @@ use crate::peer::{Peer, PeerResolver};
 use crate::region_keeper::MemoryRegionKeeper;
 use crate::region_registry::LeaderRegionRegistry;
 use crate::sequence::SequenceBuilder;
+use crate::wal_provider::WalProvider;
+#[cfg(feature = "kafka-wal")]
+use crate::wal_provider::build_kafka_topic_creator;
+#[cfg(feature = "kafka-wal")]
 use crate::wal_provider::topic_pool::KafkaTopicPool;
-use crate::wal_provider::{WalProvider, build_kafka_topic_creator};
 use crate::{DatanodeId, FlownodeId};
 
 #[async_trait::async_trait]
@@ -230,6 +235,7 @@ impl PeerResolver for NoopPeerResolver {
 }
 
 /// Create a kafka topic pool for testing.
+#[cfg(feature = "kafka-wal")]
 pub async fn test_kafka_topic_pool(
     broker_endpoints: Vec<String>,
     num_topics: usize,

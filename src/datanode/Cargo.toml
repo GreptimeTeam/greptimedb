@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+default = ["kafka-wal"]
+kafka-wal = ["common-meta/kafka-wal", "log-store/kafka-wal"]
 testing = []
 enterprise = ["mito2/enterprise"]
 

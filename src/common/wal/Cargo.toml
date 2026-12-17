@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+default = ["kafka-wal"]
+kafka-wal = ["dep:rskafka"]
 enterprise = []
 testing = []
 
@@ -19,7 +21,7 @@ common-telemetry.workspace = true
 futures-util.workspace = true
 humantime-serde.workspace = true
 num_cpus.workspace = true
-rskafka.workspace = true
+rskafka = { workspace = true, optional = true }
 rustls = { workspace = true, default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
 rustls-native-certs = "0.7"
 rustls-pemfile = "2.1"

@@ -25,7 +25,7 @@ axum.workspace = true
 cache.workspace = true
 catalog.workspace = true
 client.workspace = true
-cmd.workspace = true
+cmd = { workspace = true, features = ["all-wal"] }
 common-base.workspace = true
 common-catalog.workspace = true
 common-config.workspace = true

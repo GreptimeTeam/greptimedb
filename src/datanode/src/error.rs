@@ -30,6 +30,13 @@ use tokio::time::error::Elapsed;
 #[snafu(visibility(pub))]
 #[stack_trace_debug]
 pub enum Error {
+    #[snafu(display("WAL provider requires the '{}' Cargo feature", feature))]
+    WalFeatureDisabled {
+        feature: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to write a batch group"))]
     BatchWrite { source: std::sync::Arc<Error> },
 
@@ -469,6 +476,7 @@ impl ErrorExt for Error {
             | ParseAddr { .. }
             | TomlFormat { .. }
             | DuplicateRegionEngineConfig { .. }
+            | WalFeatureDisabled { .. }
             | InvalidObjectStoreWalConfig { .. }
             | ObjectStoreWalNotStandalone { .. }
             | BuildDatanode { .. } => StatusCode::InvalidArguments,

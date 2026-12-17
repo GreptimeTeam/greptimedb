@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub mod error;
+#[cfg(feature = "kafka-wal")]
 pub mod kafka;
 pub mod metrics;
 pub mod noop;
@@ -21,3 +22,15 @@ pub mod raft_engine;
 pub mod test_util;
 
 pub use object_store_wal::ObjectStoreLogStore;
+
+/// Whether the configured log store is the Kafka implementation.
+pub fn is_kafka_log_store<S: 'static>() -> bool {
+    #[cfg(feature = "kafka-wal")]
+    {
+        std::any::TypeId::of::<S>() == std::any::TypeId::of::<kafka::log_store::KafkaLogStore>()
+    }
+    #[cfg(not(feature = "kafka-wal"))]
+    {
+        false
+    }
+}

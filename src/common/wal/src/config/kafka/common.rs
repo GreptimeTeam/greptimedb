@@ -18,7 +18,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common_base::readable_size::ReadableSize;
+#[cfg(feature = "kafka-wal")]
 use rskafka::BackoffConfig;
+#[cfg(feature = "kafka-wal")]
 use rskafka::client::{Credentials, SaslConfig};
 use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
@@ -28,6 +30,7 @@ use snafu::{OptionExt, ResultExt};
 ///
 /// If the operation fails, the client will retry 3 times.
 /// The backoff time is 100ms, 300ms, 900ms.
+#[cfg(feature = "kafka-wal")]
 pub const DEFAULT_BACKOFF_CONFIG: BackoffConfig = BackoffConfig {
     init_backoff: Duration::from_millis(100),
     max_backoff: Duration::from_secs(1),
@@ -115,6 +118,7 @@ impl fmt::Debug for KafkaClientSaslConfig {
     }
 }
 
+#[cfg(feature = "kafka-wal")]
 impl KafkaClientSaslConfig {
     /// Converts to [`SaslConfig`].
     pub fn into_sasl_config(self) -> SaslConfig {

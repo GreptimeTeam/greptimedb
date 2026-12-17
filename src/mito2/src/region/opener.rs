@@ -29,7 +29,6 @@ use common_wal::options::WalOptions;
 use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
 use futures::StreamExt;
 use futures::future::BoxFuture;
-use log_store::kafka::log_store::KafkaLogStore;
 use log_store::noop::log_store::NoopLogStore;
 use log_store::raft_engine::log_store::RaftEngineLogStore;
 use mito_codec::key_values::decoded_columns;
@@ -782,7 +781,7 @@ pub(crate) fn provider_from_wal_options<S: LogStore>(
         }
         WalOptions::Kafka(options) => {
             ensure!(
-                TypeId::of::<KafkaLogStore>() == TypeId::of::<S>()
+                log_store::is_kafka_log_store::<S>()
                     || TypeId::of::<NoopLogStore>() == TypeId::of::<S>(),
                 error::IncompatibleWalProviderChangeSnafu {
                     global: "`raft_engine`",
@@ -800,7 +799,7 @@ pub(crate) fn provider_from_wal_options<S: LogStore>(
                 }
             );
             ensure!(
-                TypeId::of::<KafkaLogStore>() != TypeId::of::<S>(),
+                !log_store::is_kafka_log_store::<S>(),
                 error::IncompatibleWalProviderChangeSnafu {
                     global: "`kafka`",
                     region: "`object_store`",

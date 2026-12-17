@@ -12,9 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(feature = "kafka-wal")]
 mod selector;
+#[cfg(feature = "kafka-wal")]
 pub(crate) mod topic_creator;
+#[cfg(feature = "kafka-wal")]
 mod topic_manager;
+#[cfg(feature = "kafka-wal")]
 pub(crate) mod topic_pool;
 
 use std::collections::{BTreeSet, HashMap};
@@ -24,21 +28,30 @@ use async_trait::async_trait;
 use common_procedure::Context as ProcedureContext;
 use common_procedure::local::DynamicKeyLockGuard;
 use common_wal::config::MetasrvWalConfig;
-use common_wal::options::{KafkaWalOptions, ObjectStoreWalOptions, WAL_OPTIONS_KEY, WalOptions};
+#[cfg(any(test, feature = "kafka-wal"))]
+use common_wal::options::KafkaWalOptions;
+use common_wal::options::{ObjectStoreWalOptions, WAL_OPTIONS_KEY, WalOptions};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+#[cfg(feature = "kafka-wal")]
 use snafu::ensure;
 use store_api::storage::{RegionId, RegionNumber};
 
 use crate::ddl::allocator::wal_options::WalOptionsAllocator;
 #[cfg(feature = "enterprise")]
 use crate::error::InvalidObjectStoreWalPrefixSnafu;
-use crate::error::{InvalidTopicNamePrefixSnafu, Result};
+#[cfg(feature = "kafka-wal")]
+use crate::error::InvalidTopicNamePrefixSnafu;
+use crate::error::Result;
+#[cfg(feature = "kafka-wal")]
+use crate::key::TOPIC_NAME_PATTERN_REGEX;
+use crate::key::TableMetadataManagerRef;
 use crate::key::topic_name::TopicNameKey;
-use crate::key::{TOPIC_NAME_PATTERN_REGEX, TableMetadataManagerRef};
 use crate::kv_backend::KvBackendRef;
 use crate::leadership_notifier::LeadershipChangeListener;
 use crate::lock_key::RemoteWalLock;
+#[cfg(feature = "kafka-wal")]
 pub use crate::wal_provider::topic_creator::{build_kafka_client, build_kafka_topic_creator};
+#[cfg(feature = "kafka-wal")]
 use crate::wal_provider::topic_pool::KafkaTopicPool;
 
 /// WAL options allocated for each region.
@@ -230,6 +243,7 @@ pub mod optional_region_wal_options_serde {
 pub enum WalProvider {
     #[default]
     RaftEngine,
+    #[cfg(feature = "kafka-wal")]
     Kafka(KafkaTopicPool),
     ObjectStore {
         prefix: String,
@@ -257,6 +271,7 @@ impl WalProvider {
     pub async fn start(&self) -> Result<()> {
         match self {
             Self::RaftEngine | Self::ObjectStore { .. } => Ok(()),
+            #[cfg(feature = "kafka-wal")]
             Self::Kafka(kafka_topic_manager) => kafka_topic_manager.activate().await,
         }
     }
@@ -269,6 +284,7 @@ impl WalProvider {
         }
         match self {
             WalProvider::RaftEngine => Ok(vec![WalOptions::RaftEngine; num_regions]),
+            #[cfg(feature = "kafka-wal")]
             WalProvider::Kafka(topic_manager) => {
                 let options_batch = topic_manager
                     .select_batch(num_regions)?
@@ -288,10 +304,7 @@ impl WalProvider {
 
     /// Returns true if it's the remote WAL.
     pub fn is_remote_wal(&self) -> bool {
-        matches!(
-            &self,
-            WalProvider::Kafka(_) | WalProvider::ObjectStore { .. }
-        )
+        !matches!(self, Self::RaftEngine)
     }
 }
 
@@ -315,7 +328,14 @@ pub async fn build_wal_provider(
     config: &MetasrvWalConfig,
     kv_backend: KvBackendRef,
 ) -> Result<WalProvider> {
+    #[cfg(not(feature = "kafka-wal"))]
+    let _ = kv_backend;
     match config {
+        #[cfg(not(feature = "kafka-wal"))]
+        MetasrvWalConfig::Kafka(_) => crate::error::WalFeatureDisabledSnafu {
+            feature: "kafka-wal",
+        }
+        .fail(),
         MetasrvWalConfig::RaftEngine => Ok(WalProvider::RaftEngine),
         #[cfg(feature = "enterprise")]
         MetasrvWalConfig::ObjectStore(config) => {
@@ -330,6 +350,7 @@ pub async fn build_wal_provider(
                 prefix: config.prefix.clone(),
             })
         }
+        #[cfg(feature = "kafka-wal")]
         MetasrvWalConfig::Kafka(kafka_config) => {
             let prefix = &kafka_config.kafka_topic.topic_name_prefix;
             ensure!(
@@ -376,14 +397,19 @@ mod tests {
     use std::assert_matches;
 
     use common_wal::config::kafka::MetasrvKafkaConfig;
+    #[cfg(feature = "kafka-wal")]
     use common_wal::config::kafka::common::KafkaTopicConfig;
+    #[cfg(feature = "kafka-wal")]
     use common_wal::maybe_skip_kafka_integration_test;
+    #[cfg(feature = "kafka-wal")]
     use common_wal::test_util::get_kafka_endpoints;
 
     use super::*;
     use crate::error::Error;
     use crate::kv_backend::memory::MemoryKvBackend;
+    #[cfg(feature = "kafka-wal")]
     use crate::test_util::test_kafka_topic_pool;
+    #[cfg(feature = "kafka-wal")]
     use crate::wal_provider::selector::RoundRobinTopicSelector;
 
     // Tests that the wal provider could successfully allocate raft-engine wal options.
@@ -405,6 +431,23 @@ mod tests {
         assert_eq!(got, expected);
     }
 
+    #[cfg(not(feature = "kafka-wal"))]
+    #[tokio::test]
+    async fn test_kafka_provider_disabled() {
+        let config = MetasrvWalConfig::Kafka(MetasrvKafkaConfig::default());
+        let err = build_wal_provider(&config, Arc::new(MemoryKvBackend::new()))
+            .await
+            .unwrap_err();
+        assert_matches!(
+            err,
+            Error::WalFeatureDisabled {
+                feature: "kafka-wal",
+                ..
+            }
+        );
+    }
+
+    #[cfg(feature = "kafka-wal")]
     #[tokio::test]
     async fn test_refuse_invalid_topic_name_prefix() {
         let kv_backend = Arc::new(MemoryKvBackend::new()) as KvBackendRef;
@@ -421,6 +464,7 @@ mod tests {
         assert_matches!(got, Error::InvalidTopicNamePrefix { .. });
     }
 
+    #[cfg(feature = "kafka-wal")]
     #[tokio::test]
     async fn test_provider_with_kafka_allocate_wal_options() {
         common_telemetry::init_default_ut_logging();
