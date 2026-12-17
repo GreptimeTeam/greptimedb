@@ -796,7 +796,8 @@ async fn execute_preload_job(
             if permit.is_cancelled() {
                 return;
             }
-            if parquet_result.is_ok() {
+            let parquet_downloaded = matches!(parquet_result, Ok(true));
+            if parquet_downloaded {
                 let mut cache_metrics = Default::default();
                 let _ = file_cache
                     .get_parquet_meta_data(
@@ -830,7 +831,7 @@ async fn execute_preload_job(
                     );
                 }
             }
-            if matches!(parquet_result, Ok(true)) {
+            if parquet_downloaded {
                 listener.on_file_cache_filled(physical_file_id.file_id());
             }
         }
