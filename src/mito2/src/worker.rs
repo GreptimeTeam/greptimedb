@@ -350,7 +350,7 @@ impl WorkerGroup {
         self.index_build_job_pool.stop(true).await?;
         // Cancels queued edit preloads and their workers.
         if let Some(cache) = self.cache_manager.write_cache() {
-            cache.stop_edit_preload();
+            cache.stop_edit_preload().await;
         }
 
         try_join_all(self.workers.iter().map(|worker| worker.stop())).await?;

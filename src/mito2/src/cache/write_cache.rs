@@ -86,10 +86,11 @@ impl WriteCache {
         self.edit_preload.as_ref()
     }
 
-    /// Stops the edit preload workers and drops the queued preloads.
-    pub(crate) fn stop_edit_preload(&self) {
+    /// Stops the edit preload workers, drops queued preloads and waits for in-flight downloads
+    /// to observe cancellation.
+    pub(crate) async fn stop_edit_preload(&self) {
         if let Some(scheduler) = &self.edit_preload {
-            scheduler.stop();
+            scheduler.stop_and_wait().await;
         }
     }
 
@@ -130,7 +131,6 @@ impl WriteCache {
             enable_background_worker,
         ));
         file_cache.recover(false, Some(task_receiver)).await;
-        let edit_preload = Some(EditPreloadScheduler::with_defaults(file_cache.clone()));
 
         Ok(Self {
             file_cache,
@@ -139,7 +139,7 @@ impl WriteCache {
             task_sender,
             manifest_cache,
             upload_store_wrapper: None,
-            edit_preload,
+            edit_preload: None,
         })
     }
 

@@ -34,6 +34,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use common_base::readable_size::ReadableSize;
+use common_runtime::JoinHandle;
 use common_telemetry::{debug, error, warn};
 use common_time::Timestamp;
 use parquet::file::metadata::PageIndexPolicy;
@@ -144,8 +145,8 @@ struct PreloadFileKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct PreloadPriority {
     max_timestamp: Timestamp,
-    /// Monotonic enqueue order. A later enqueue is preferred when timestamps tie, and is
-    /// dropped before an older file when the queue is full.
+    /// Monotonic enqueue order. A later enqueue is preferred when timestamps tie, and an
+    /// older enqueue is evicted first when the queue is full.
     seq: u64,
 }
 
@@ -169,6 +170,7 @@ struct SchedulerState {
     queued_keys: HashSet<PreloadFileKey>,
     queued_files: usize,
     next_seq: u64,
+    stopped: bool,
 }
 
 impl SchedulerState {
@@ -291,11 +293,13 @@ impl SchedulerState {
         EnqueueOutcome::Evicted
     }
 
-    fn clear(&mut self) {
+    fn clear(&mut self) -> usize {
+        let cleared = self.queued_files;
         self.regions.clear();
         self.round_robin.clear();
         self.queued_keys.clear();
         self.queued_files = 0;
+        cleared
     }
 }
 
@@ -322,6 +326,7 @@ pub(crate) struct EditPreloadScheduler {
     notify: Arc<Notify>,
     cancel: CancellationToken,
     max_queued: usize,
+    workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl EditPreloadScheduler {
@@ -341,53 +346,56 @@ impl EditPreloadScheduler {
         ))
     }
 
-    /// Creates the scheduler used when the operator configures nothing.
-    pub(crate) fn with_defaults(file_cache: FileCacheRef) -> Self {
-        Self::start(
-            DEFAULT_EDIT_PRELOAD_CONCURRENCY,
-            ReadableSize::mb(0),
-            file_cache,
-        )
-    }
-
     fn start(concurrency: usize, bandwidth: ReadableSize, file_cache: FileCacheRef) -> Self {
         let bandwidth = ByteBucket::new(bandwidth).map(Arc::new);
         let state = Arc::new(Mutex::new(SchedulerState::default()));
         let notify = Arc::new(Notify::new());
         let cancel = CancellationToken::new();
         let max_queued = concurrency.saturating_mul(PRELOAD_QUEUE_FACTOR);
-        let scheduler = Self {
-            state: state.clone(),
-            notify: notify.clone(),
-            cancel: cancel.clone(),
-            max_queued,
-        };
+        let mut workers = Vec::with_capacity(concurrency);
         for _ in 0..concurrency {
             let state = state.clone();
             let notify = notify.clone();
             let cancel = cancel.clone();
             let file_cache = file_cache.clone();
             let bandwidth = bandwidth.clone();
-            common_runtime::spawn_global(async move {
+            workers.push(common_runtime::spawn_global(async move {
                 run_preload_worker(state, notify, cancel, file_cache, bandwidth).await;
-            });
+            }));
         }
-        scheduler
+        Self {
+            state,
+            notify,
+            cancel,
+            max_queued,
+            workers: Mutex::new(workers),
+        }
+    }
+
+    fn update_queued_gauge(before: usize, after: usize) {
+        if after > before {
+            EDIT_PRELOAD_QUEUED_FILES.add((after - before) as i64);
+        } else if before > after {
+            EDIT_PRELOAD_QUEUED_FILES.sub((before - after) as i64);
+        }
     }
 
     /// Queues a file for preload, applying the queue capacity and eviction policy.
     pub(crate) fn enqueue(&self, job: PreloadJob) -> EnqueueOutcome {
-        if self.cancel.is_cancelled() {
-            return EnqueueOutcome::Dropped;
-        }
-
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let outcome = state.admit(job, self.max_queued);
-        EDIT_PRELOAD_QUEUED_FILES.set(state.queued_files as i64);
-        drop(state);
+        let outcome = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.stopped {
+                EnqueueOutcome::Dropped
+            } else {
+                let before = state.queued_files;
+                let outcome = state.admit(job, self.max_queued);
+                Self::update_queued_gauge(before, state.queued_files);
+                outcome
+            }
+        };
 
         match outcome {
             EnqueueOutcome::Enqueued | EnqueueOutcome::Evicted => {
@@ -410,15 +418,38 @@ impl EditPreloadScheduler {
 
     /// Stops the workers and drops every queued preload.
     pub(crate) fn stop(&self) {
+        let cleared = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.stopped = true;
+            let cleared = state.clear();
+            if cleared > 0 {
+                EDIT_PRELOAD_QUEUED_FILES.sub(cleared as i64);
+            }
+            cleared
+        };
         self.cancel.cancel();
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.clear();
-        EDIT_PRELOAD_QUEUED_FILES.set(0);
-        drop(state);
+        if cleared > 0 {
+            EDIT_PRELOAD_DROPPED_FILES.inc_by(cleared as u64);
+        }
         self.notify.notify_waiters();
+    }
+
+    /// Stops the workers and waits for in-flight preloads to observe cancellation.
+    pub(crate) async fn stop_and_wait(&self) {
+        self.stop();
+        let workers = {
+            let mut workers = self
+                .workers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *workers)
+        };
+        for worker in workers {
+            let _ = worker.await;
+        }
     }
 }
 
@@ -436,7 +467,7 @@ async fn run_preload_worker(
     bandwidth: Option<Arc<ByteBucket>>,
 ) {
     while let Some(job) = next_preload_job(&state, &notify, &cancel).await {
-        execute_preload_job(&file_cache, bandwidth.clone(), job).await;
+        execute_preload_job(&file_cache, bandwidth.clone(), cancel.clone(), job).await;
     }
 }
 
@@ -457,8 +488,11 @@ async fn next_preload_job(
             let mut state = state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.stopped {
+                return None;
+            }
             if let Some(job) = state.pop_next() {
-                EDIT_PRELOAD_QUEUED_FILES.set(state.queued_files as i64);
+                EDIT_PRELOAD_QUEUED_FILES.sub(1);
                 return Some(job);
             }
         }
@@ -493,7 +527,7 @@ pub(crate) fn schedule_edit_preloads(
         let target = match &meta.format {
             FileFormat::Parquet => {
                 let data = PreloadObject {
-                    index_key: IndexKey::new(region.region_id, meta.file_id, FileType::Parquet),
+                    index_key: IndexKey::new(meta.region_id, meta.file_id, FileType::Parquet),
                     remote_path: location::sst_file_path(
                         layer.table_dir(),
                         meta.file_id(),
@@ -505,7 +539,7 @@ pub(crate) fn schedule_edit_preloads(
                     let index_id = meta.index_id();
                     PreloadObject {
                         index_key: IndexKey::new(
-                            region.region_id,
+                            index_id.region_id(),
                             index_id.file_id(),
                             FileType::Puffin(meta.index_version),
                         ),
@@ -588,6 +622,7 @@ fn region_accepts_preload(region: &MitoRegion) -> bool {
 async fn execute_preload_job(
     file_cache: &FileCacheRef,
     bandwidth: Option<Arc<ByteBucket>>,
+    cancel: CancellationToken,
     job: PreloadJob,
 ) {
     let PreloadJob {
@@ -607,14 +642,27 @@ async fn execute_preload_job(
         record_skipped("region_closed");
         return;
     }
-    let version = region.version();
-    if visible_handle(version.as_ref(), physical_file_id, is_series_index).is_none() {
-        record_skipped("file_removed");
+    // Keep only the target file handle alive while downloading. Holding the full Version
+    // would pin flushed memtables and unrelated retired SSTs for the whole transfer.
+    let _pin = {
+        let version = region.version();
+        let Some(handle) = visible_handle(version.as_ref(), physical_file_id, is_series_index)
+        else {
+            record_skipped("file_removed");
+            return;
+        };
+        handle
+    };
+    let object_store = region.access_layer.object_store().clone();
+    drop(region);
+
+    let permit = EditPreloadPermit {
+        bandwidth,
+        cancel: Some(cancel),
+    };
+    if permit.is_cancelled() {
         return;
     }
-
-    let permit = EditPreloadPermit { bandwidth };
-    let object_store = region.access_layer.object_store();
 
     match target {
         PreloadTarget::Parquet { data, index } => {
@@ -647,11 +695,14 @@ async fn execute_preload_job(
                 .download_if_absent_paced(
                     data.index_key,
                     &data.remote_path,
-                    object_store,
+                    &object_store,
                     data.file_size,
                     &permit,
                 )
                 .await;
+            if permit.is_cancelled() {
+                return;
+            }
             if parquet_result.is_ok() {
                 let mut cache_metrics = Default::default();
                 let _ = file_cache
@@ -662,22 +713,29 @@ async fn execute_preload_job(
                     )
                     .await;
             }
-            if let Some(index) = index
-                && let Err(err) = file_cache
+            if permit.is_cancelled() {
+                return;
+            }
+            if let Some(index) = index {
+                let index_result = file_cache
                     .download_if_absent_paced(
                         index.index_key,
                         &index.remote_path,
-                        object_store,
+                        &object_store,
                         index.file_size,
                         &permit,
                     )
-                    .await
-            {
-                error!(
-                    err;
-                    "Failed to download puffin file, region_id: {}, index_key: {:?}, remote_path: {}",
-                    data.index_key.region_id, index.index_key, index.remote_path
-                );
+                    .await;
+                if permit.is_cancelled() {
+                    return;
+                }
+                if let Err(err) = index_result {
+                    error!(
+                        err;
+                        "Failed to download puffin file, region_id: {}, index_key: {:?}, remote_path: {}",
+                        data.index_key.region_id, index.index_key, index.remote_path
+                    );
+                }
             }
             if matches!(parquet_result, Ok(true)) {
                 listener.on_file_cache_filled(physical_file_id.file_id());
@@ -703,6 +761,9 @@ async fn execute_preload_job(
             let mut downloaded = false;
             let mut failed = false;
             for part in &parts {
+                if permit.is_cancelled() {
+                    return;
+                }
                 if file_cache.contains_key(&part.index_key) {
                     continue;
                 }
@@ -710,7 +771,7 @@ async fn execute_preload_job(
                     .download_if_absent_paced(
                         part.index_key,
                         &part.remote_path,
-                        object_store,
+                        &object_store,
                         part.file_size,
                         &permit,
                     )
@@ -718,13 +779,17 @@ async fn execute_preload_job(
                 {
                     Ok(new) => downloaded |= new,
                     Err(error) => {
+                        if permit.is_cancelled() {
+                            return;
+                        }
                         warn!(error; "Failed to preload Narthex object {}", part.remote_path);
                         failed = true;
                         break;
                     }
                 }
             }
-            if !failed
+            if !permit.is_cancelled()
+                && !failed
                 && downloaded
                 && parts
                     .iter()
@@ -764,12 +829,33 @@ impl Drop for InflightDownloadGuard {
 #[derive(Debug, Clone)]
 pub(crate) struct EditPreloadPermit {
     bandwidth: Option<Arc<ByteBucket>>,
+    cancel: Option<CancellationToken>,
 }
 
 impl EditPreloadPermit {
     /// Whether reads under this permit are charged to a byte rate.
     pub(crate) fn is_paced(&self) -> bool {
         self.bandwidth.is_some()
+    }
+
+    /// Returns the cancellation token shared with the scheduler, if any.
+    pub(crate) fn cancellation(&self) -> Option<&CancellationToken> {
+        self.cancel.as_ref()
+    }
+
+    /// Whether the scheduler has cancelled this preload.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    }
+
+    /// Completes when the scheduler cancels this preload.
+    pub(crate) async fn cancelled(&self) {
+        match &self.cancel {
+            Some(cancel) => cancel.cancelled().await,
+            None => std::future::pending().await,
+        }
     }
 
     /// Reserves `bytes` of preload bandwidth, waiting until the bucket holds them.
@@ -796,7 +882,10 @@ impl EditPreloadPermit {
     /// Builds an unthrottled permit for tests.
     #[cfg(test)]
     pub(crate) fn unthrottled_for_test() -> Self {
-        Self { bandwidth: None }
+        Self {
+            bandwidth: None,
+            cancel: None,
+        }
     }
 
     /// Builds a paced permit for tests.
@@ -804,6 +893,7 @@ impl EditPreloadPermit {
     pub(crate) fn paced_for_test(bandwidth: ReadableSize) -> Self {
         Self {
             bandwidth: ByteBucket::new(bandwidth).map(Arc::new),
+            cancel: None,
         }
     }
 }

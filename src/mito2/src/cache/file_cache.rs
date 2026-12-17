@@ -36,6 +36,7 @@ use snafu::ResultExt;
 use store_api::storage::{FileId, RegionId};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{Sender, UnboundedReceiver};
+use tokio_util::sync::CancellationToken;
 
 use crate::access_layer::TempFileCleaner;
 use crate::cache::cache_size::{
@@ -162,6 +163,22 @@ impl Drop for DownloadGuard {
 enum DownloadStart {
     Leader(DownloadGuard),
     Waiter(InFlightDownload),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InflightDownloadPolicy {
+    Wait,
+    Skip,
+}
+
+struct DownloadRequest<'a> {
+    index_key: IndexKey,
+    remote_path: &'a str,
+    remote_store: &'a ObjectStore,
+    file_size: u64,
+    concurrency: usize,
+    pace: Option<&'a EditPreloadPermit>,
+    inflight: InflightDownloadPolicy,
 }
 
 #[derive(Debug)]
@@ -323,7 +340,14 @@ impl FileCacheInner {
             Some(permit) if permit.is_paced() => {
                 copy_paced(reader, &mut writer, permit, file_size).await
             }
-            _ => futures::io::copy(reader, &mut writer).await,
+            Some(permit) => {
+                tokio::select! {
+                    biased;
+                    _ = permit.cancelled() => Err(cancelled_download_io_error()),
+                    copied = futures::io::copy(reader, &mut writer) => copied,
+                }
+            }
+            None => futures::io::copy(reader, &mut writer).await,
         };
         let bytes_written = downloaded.context(error::DownloadSnafu {
             region_id,
@@ -352,22 +376,29 @@ impl FileCacheInner {
     }
 
     /// Downloads a file from remote store to local cache if it fits the selected cache.
-    async fn download(
-        &self,
-        index_key: IndexKey,
-        remote_path: &str,
-        remote_store: &ObjectStore,
-        file_size: u64,
-        concurrency: usize,
-        pace: Option<&EditPreloadPermit>,
-    ) -> Result<bool> {
+    async fn download(&self, request: DownloadRequest<'_>) -> Result<bool> {
+        let DownloadRequest {
+            index_key,
+            remote_path,
+            remote_store,
+            file_size,
+            concurrency,
+            pace,
+            inflight,
+        } = request;
         if !self.index(index_key.file_type).can_fit(file_size, 0) {
             return Ok(false);
         }
 
         let guard = match self.begin_download(index_key) {
             DownloadStart::Leader(guard) => guard,
-            DownloadStart::Waiter(waiter) => return wait_for_download(waiter, index_key).await,
+            DownloadStart::Waiter(waiter) => match inflight {
+                InflightDownloadPolicy::Skip => return Ok(false),
+                InflightDownloadPolicy::Wait => {
+                    let cancel = pace.and_then(EditPreloadPermit::cancellation);
+                    return wait_for_download(waiter, index_key, cancel).await;
+                }
+            },
         };
         // A download that finished between the caller's check and this registration left the
         // file in the cache, so a new leader must not fetch it again.
@@ -387,7 +418,19 @@ impl FileCacheInner {
             )
             .await
         {
-            error!(e; "Failed to download file '{}' for region {}", remote_path, index_key.region_id);
+            let cancelled = matches!(
+                &e,
+                error::Error::Download { error, .. }
+                    if error.kind() == std::io::ErrorKind::Interrupted
+            );
+            if cancelled {
+                debug!(
+                    "Cancelled download of file '{}' for region {}: {}",
+                    remote_path, index_key.region_id, e
+                );
+            } else {
+                error!(e; "Failed to download file '{}' for region {}", remote_path, index_key.region_id);
+            }
 
             let filename = index_key.to_string();
             TempFileCleaner::clean_atomic_dir_files(&self.local_store, &[&filename]).await;
@@ -528,16 +571,18 @@ impl FileCache {
                     continue;
                 }
 
-                // Ignores background download errors.
+                // Ignores background download errors. A file already downloading through
+                // another path is skipped instead of blocking this single worker on its waiter.
                 let _ = inner
-                    .download(
-                        task.index_key,
-                        &task.remote_path,
-                        &task.remote_store,
-                        task.file_size,
-                        1, // Background downloads use concurrency=1
-                        None,
-                    )
+                    .download(DownloadRequest {
+                        index_key: task.index_key,
+                        remote_path: &task.remote_path,
+                        remote_store: &task.remote_store,
+                        file_size: task.file_size,
+                        concurrency: 1,
+                        pace: None,
+                        inflight: InflightDownloadPolicy::Skip,
+                    })
                     .await;
             }
             info!("Background download worker stopped");
@@ -906,14 +951,24 @@ impl FileCache {
         file_size: u64,
     ) -> Result<bool> {
         self.inner
-            .download(index_key, remote_path, remote_store, file_size, 8, None)
+            .download(DownloadRequest {
+                index_key,
+                remote_path,
+                remote_store,
+                file_size,
+                concurrency: 8,
+                pace: None,
+                inflight: InflightDownloadPolicy::Wait,
+            })
             .await
     }
 
     /// Downloads a file for a background preload.
     ///
     /// Keeps the large range chunks of [Self::download] but reads one range at a time, so many
-    /// regions opening at once do not multiply their in-flight object store requests.
+    /// regions opening at once do not multiply their in-flight object store requests. A file
+    /// already downloading through another path is skipped rather than awaited, so this serial
+    /// consumer does not block behind another preload's waiter.
     pub(crate) async fn download_preload(
         &self,
         index_key: IndexKey,
@@ -922,14 +977,15 @@ impl FileCache {
         file_size: u64,
     ) -> Result<bool> {
         self.inner
-            .download(
+            .download(DownloadRequest {
                 index_key,
                 remote_path,
                 remote_store,
                 file_size,
-                PRELOAD_READ_CONCURRENCY,
-                None,
-            )
+                concurrency: PRELOAD_READ_CONCURRENCY,
+                pace: None,
+                inflight: InflightDownloadPolicy::Skip,
+            })
             .await
     }
 
@@ -948,14 +1004,15 @@ impl FileCache {
         permit: &EditPreloadPermit,
     ) -> Result<bool> {
         self.inner
-            .download(
+            .download(DownloadRequest {
                 index_key,
                 remote_path,
                 remote_store,
                 file_size,
-                PRELOAD_READ_CONCURRENCY,
-                Some(permit),
-            )
+                concurrency: PRELOAD_READ_CONCURRENCY,
+                pace: Some(permit),
+                inflight: InflightDownloadPolicy::Wait,
+            })
             .await
     }
 
@@ -1028,9 +1085,19 @@ fn download_reader_settings(concurrency: usize, paced: bool) -> (usize, usize) {
     }
 }
 
+async fn wait_for_cancel(cancel: Option<&CancellationToken>) {
+    match cancel {
+        Some(cancel) => cancel.cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Waits for the download another caller started for `key`.
-///
-async fn wait_for_download(entry: InFlightDownload, key: IndexKey) -> Result<bool> {
+async fn wait_for_download(
+    entry: InFlightDownload,
+    key: IndexKey,
+    cancel: Option<&CancellationToken>,
+) -> Result<bool> {
     loop {
         let notified = entry.notify.notified();
         tokio::pin!(notified);
@@ -1054,15 +1121,29 @@ async fn wait_for_download(entry: InFlightDownload, key: IndexKey) -> Result<boo
             };
         }
 
-        notified.await;
+        tokio::select! {
+            biased;
+            _ = wait_for_cancel(cancel) => {
+                return error::UnexpectedSnafu {
+                    reason: format!("Concurrent download of {key} was cancelled"),
+                }
+                .fail();
+            }
+            _ = &mut notified => {}
+        }
     }
+}
+
+fn cancelled_download_io_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Interrupted, "preload cancelled")
 }
 
 /// Copies `reader` into `writer`, reserving `permit`'s bandwidth before every read.
 ///
 /// The reservation happens first so the remote read itself waits for its share. A read that
 /// returns less than it reserved, including the final read of a short object, hands the rest
-/// back.
+/// back. Cancellation drops the pending reservation (refunding it) and returns `Interrupted`
+/// so the caller can clean up the partial local file.
 async fn copy_paced<R, W>(
     mut reader: R,
     writer: &mut W,
@@ -1073,17 +1154,29 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buffer = vec![0; PACED_PRELOAD_CHUNK];
+    let buffer_size = file_size.min(PACED_PRELOAD_CHUNK as u64) as usize;
+    let mut buffer = vec![0; buffer_size];
     let mut copied = 0;
     while copied < file_size {
         let want = (file_size - copied).min(PACED_PRELOAD_CHUNK as u64) as usize;
         // Charge the bytes this read requests. Retries inside the object store client
         // re-fetch a failed range without an extra reservation.
-        permit.pace(want as u64).await;
+        tokio::select! {
+            biased;
+            _ = permit.cancelled() => return Err(cancelled_download_io_error()),
+            _ = permit.pace(want as u64) => {}
+        }
 
-        let read = reader.read(&mut buffer[..want]).await?;
+        let read = tokio::select! {
+            biased;
+            _ = permit.cancelled() => return Err(cancelled_download_io_error()),
+            read = reader.read(&mut buffer[..want]) => read?,
+        };
         if read < want {
             permit.refund((want - read) as u64).await;
+        }
+        if permit.is_cancelled() {
+            return Err(cancelled_download_io_error());
         }
         if read == 0 {
             break;

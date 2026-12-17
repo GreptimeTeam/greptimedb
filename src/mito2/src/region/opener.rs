@@ -1322,7 +1322,7 @@ impl RegionLoadCacheTask {
                     files_downloaded += 1;
                     CACHE_FILL_DOWNLOADED_FILES.inc_by(1);
                 }
-                Ok(false) => files_skipped_for_capacity += 1,
+                Ok(false) => {}
                 Err(e) => {
                     warn!(
                         e; "Failed to download index file to write cache, region: {}, file_id: {}",
