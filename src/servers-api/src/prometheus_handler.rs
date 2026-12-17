@@ -34,6 +34,11 @@ pub const PROMETHEUS_API_VERSION: &str = "v1";
 
 const PROMQL_SCHEMA_MATCHERS: [&str; 2] = ["__database__", "__schema__"];
 
+/// Whether `name` selects a schema in ordinary PromQL.
+pub fn is_promql_schema_matcher(name: &str) -> bool {
+    PROMQL_SCHEMA_MATCHERS.contains(&name)
+}
+
 pub type PrometheusHandlerRef = Arc<dyn PrometheusHandler + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,12 +147,13 @@ impl ParsedPromQuery {
 
 /// Resolves the optional schema selector shared by Prometheus query paths.
 ///
-/// Like the PromQL planner, the last equality matcher selects the schema.
+/// Only `__database__` and `__schema__` select a schema, as in the PromQL
+/// planner; the last equality matcher selects the schema.
 pub fn resolve_schema_from_matchers(matchers: &[Matcher]) -> Result<Option<String>> {
     let mut schema = None;
     for matcher in matchers
         .iter()
-        .filter(|matcher| PROMQL_SCHEMA_MATCHERS.contains(&matcher.name.as_str()))
+        .filter(|matcher| is_promql_schema_matcher(&matcher.name))
     {
         if matcher.op != MatchOp::Equal || matcher.value.is_empty() {
             return Err(InvalidQuerySnafu {

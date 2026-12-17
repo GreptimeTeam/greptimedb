@@ -16,9 +16,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use common_time::Timestamp;
 use common_time::timestamp::TimeUnit;
+use datafusion::functions_aggregate::count::count_udaf;
+use datafusion::functions_aggregate::sum::sum_udaf;
 use datafusion_common::{Column, ScalarValue};
+use datafusion_expr::expr::AggregateFunction;
 use datafusion_expr::utils::conjunction;
 use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, col, lit};
+use promql_parser::label::METRIC_NAME;
 use snafu::{OptionExt, ResultExt};
 use table::TableRef;
 
@@ -160,6 +164,62 @@ pub fn rewrite_series_labels_query(
     rewrite_distinct_query(table, scan_plan, conditions, projections, start, end)
 }
 
+/// One label whose nonempty row presence a label-name query aggregates.
+pub struct LabelPresence {
+    pub name: String,
+    /// An optional predicate restricting which rows can contribute this label.
+    pub row_filter: Option<Expr>,
+}
+
+/// Rewrites a label-name query to one bounded presence aggregation.
+///
+/// The plan yields a single row with one filtered count per label, named after
+/// the label, plus a row-existence count named `__name__`. Without an
+/// `existence_column` the existence count sums literals so it does not classify
+/// as a metadata statistic aggregate.
+pub fn rewrite_label_names_query(
+    table: TableRef,
+    scan_plan: LogicalPlan,
+    conditions: Vec<Expr>,
+    label_presences: Vec<LabelPresence>,
+    existence_column: Option<&str>,
+    start: Option<SystemTime>,
+    end: Option<SystemTime>,
+) -> Result<LogicalPlan> {
+    let (ts_name, start, end) = optional_time_bounds(&table, start, end)?;
+
+    let mut aggregates = Vec::with_capacity(label_presences.len() + 1);
+    for presence in label_presences {
+        let label = col(Column::from_name(&presence.name));
+        let mut predicate = label.clone().not_eq(lit(""));
+        if let Some(row_filter) = presence.row_filter {
+            predicate = predicate.and(row_filter);
+        }
+        aggregates.push(
+            Expr::AggregateFunction(AggregateFunction::new_udf(
+                count_udaf(),
+                vec![label],
+                false,
+                Some(Box::new(predicate)),
+                vec![],
+                None,
+            ))
+            .alias(presence.name.as_str()),
+        );
+    }
+    let existence = match existence_column {
+        Some(column) => count_udaf().call(vec![col(Column::from_name(column))]),
+        None => sum_udaf().call(vec![lit(1_i64)]),
+    };
+    aggregates.push(existence.alias(METRIC_NAME));
+
+    filtered_scan_builder(scan_plan, conditions, &ts_name, start, end)?
+        .aggregate(Vec::<Expr>::new(), aggregates)
+        .context(DataFusionPlanningSnafu)?
+        .build()
+        .context(DataFusionPlanningSnafu)
+}
+
 fn time_index_column(table: &TableRef) -> Result<(String, TimeUnit)> {
     let schema = table.schema();
     let ts_column = schema
@@ -177,30 +237,26 @@ fn time_index_column(table: &TableRef) -> Result<(String, TimeUnit)> {
     Ok((ts_column.name.clone(), unit))
 }
 
-fn rewrite_distinct_query(
-    table: TableRef,
-    scan_plan: LogicalPlan,
-    conditions: Vec<Expr>,
-    projections: Vec<Expr>,
+fn optional_time_bounds(
+    table: &TableRef,
     start: Option<SystemTime>,
     end: Option<SystemTime>,
-) -> Result<LogicalPlan> {
-    let (ts_name, unit) = time_index_column(&table)?;
+) -> Result<(String, Option<Timestamp>, Option<Timestamp>)> {
+    let (ts_name, unit) = time_index_column(table)?;
     let start = start
         .map(|start| time_bound(start, unit, true))
         .transpose()?;
     let end = end.map(|end| time_bound(end, unit, false)).transpose()?;
-    build_distinct_plan(scan_plan, conditions, projections, &ts_name, start, end)
+    Ok((ts_name, start, end))
 }
 
-fn build_distinct_plan(
+fn filtered_scan_builder(
     scan_plan: LogicalPlan,
     mut conditions: Vec<Expr>,
-    projections: Vec<Expr>,
     ts_name: &str,
     start: Option<Timestamp>,
     end: Option<Timestamp>,
-) -> Result<LogicalPlan> {
+) -> Result<LogicalPlanBuilder> {
     let time_index_expr = col(Column::from_name(ts_name));
 
     if let Some(start) = start {
@@ -218,16 +274,36 @@ fn build_distinct_plan(
     if let Some(filter) = conjunction(conditions) {
         builder = builder.filter(filter).context(DataFusionPlanningSnafu)?;
     }
+    Ok(builder)
+}
 
-    let logical_plan = builder
+fn rewrite_distinct_query(
+    table: TableRef,
+    scan_plan: LogicalPlan,
+    conditions: Vec<Expr>,
+    projections: Vec<Expr>,
+    start: Option<SystemTime>,
+    end: Option<SystemTime>,
+) -> Result<LogicalPlan> {
+    let (ts_name, start, end) = optional_time_bounds(&table, start, end)?;
+    build_distinct_plan(scan_plan, conditions, projections, &ts_name, start, end)
+}
+
+fn build_distinct_plan(
+    scan_plan: LogicalPlan,
+    conditions: Vec<Expr>,
+    projections: Vec<Expr>,
+    ts_name: &str,
+    start: Option<Timestamp>,
+    end: Option<Timestamp>,
+) -> Result<LogicalPlan> {
+    filtered_scan_builder(scan_plan, conditions, ts_name, start, end)?
         .project(projections)
         .context(DataFusionPlanningSnafu)?
         .distinct()
         .context(DataFusionPlanningSnafu)?
         .build()
-        .context(DataFusionPlanningSnafu)?;
-
-    Ok(logical_plan)
+        .context(DataFusionPlanningSnafu)
 }
 
 #[cfg(test)]
@@ -401,6 +477,20 @@ mod tests {
 
     fn filter_below_distinct(plan: &LogicalPlan) -> Option<&Expr> {
         match projection_input(distinct_input(plan)) {
+            LogicalPlan::Filter(filter) => Some(&filter.predicate),
+            _ => None,
+        }
+    }
+
+    fn aggregate_input(plan: &LogicalPlan) -> &LogicalPlan {
+        let LogicalPlan::Aggregate(aggregate) = plan else {
+            panic!("expected aggregate, got {plan:?}");
+        };
+        aggregate.input.as_ref()
+    }
+
+    fn filter_below_aggregate(plan: &LogicalPlan) -> Option<&Expr> {
+        match aggregate_input(plan) {
             LogicalPlan::Filter(filter) => Some(&filter.predicate),
             _ => None,
         }
@@ -646,6 +736,173 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(names, vec![DATA_SCHEMA_TABLE_ID_COLUMN_NAME]);
         assert!(matches!(&plan, LogicalPlan::Distinct(_)));
+    }
+
+    #[test]
+    fn label_names_plan_aggregates_nonempty_presence_and_existence() {
+        let table = metric_table(&["host", "zone"], TimeUnit::Millisecond);
+        let plan = rewrite_label_names_query(
+            table.clone(),
+            scan_plan(&table),
+            vec![col("host").eq(lit("api"))],
+            vec![
+                LabelPresence {
+                    name: "host".to_string(),
+                    row_filter: None,
+                },
+                LabelPresence {
+                    name: "zone".to_string(),
+                    row_filter: None,
+                },
+            ],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let names = plan
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["host", "zone", METRIC_NAME]);
+        let LogicalPlan::Aggregate(aggregate) = &plan else {
+            panic!("expected aggregate, got {plan:?}");
+        };
+        assert_eq!(aggregate.aggr_expr.len(), 3);
+        for expr in &aggregate.aggr_expr[..2] {
+            let Expr::AggregateFunction(function) = expr else {
+                panic!("expected aggregate function, got {expr:?}");
+            };
+            let filter = function
+                .params
+                .filter
+                .as_ref()
+                .expect("presence counts filter nonempty labels");
+            let text = filter.to_string();
+            assert!(!text.contains("IS NOT NULL"), "{text}");
+            assert!(text.contains("!="), "{text}");
+        }
+        let LogicalPlan::Filter(filter) = aggregate.input.as_ref() else {
+            panic!("expected condition filter below aggregate, got {plan:?}");
+        };
+        assert!(filter.predicate.to_string().contains("api"));
+        assert!(matches!(filter.input.as_ref(), LogicalPlan::TableScan(_)));
+    }
+
+    #[test]
+    fn label_names_plan_without_tags_checks_row_existence() {
+        let table = metric_table(&[], TimeUnit::Millisecond);
+        let plan = rewrite_label_names_query(
+            table.clone(),
+            scan_plan(&table),
+            vec![],
+            vec![],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let names = plan
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec![METRIC_NAME]);
+        let LogicalPlan::Aggregate(aggregate) = &plan else {
+            panic!("expected aggregate, got {plan:?}");
+        };
+        assert_eq!(aggregate.aggr_expr.len(), 1);
+        let Expr::AggregateFunction(function) = &aggregate.aggr_expr[0] else {
+            panic!(
+                "expected aggregate function, got {:?}",
+                aggregate.aggr_expr[0]
+            );
+        };
+        assert!(function.params.filter.is_none());
+        assert!(matches!(aggregate_input(&plan), LogicalPlan::TableScan(_)));
+    }
+
+    #[test]
+    fn label_names_plan_has_optional_time_bounds() {
+        let instant = UNIX_EPOCH + Duration::from_nanos(1_001_500_000);
+        let table = metric_table(&["host"], TimeUnit::Millisecond);
+        let plan = rewrite_label_names_query(
+            table.clone(),
+            scan_plan(&table),
+            vec![],
+            vec![LabelPresence {
+                name: "host".to_string(),
+                row_filter: None,
+            }],
+            None,
+            Some(instant),
+            Some(instant),
+        )
+        .unwrap();
+        let predicate = filter_below_aggregate(&plan).expect("time bounds add a filter");
+        assert_eq!(
+            bound_literals(predicate, TimeUnit::Millisecond),
+            vec![(Operator::GtEq, 1002), (Operator::LtEq, 1001)]
+        );
+    }
+
+    #[test]
+    fn physical_label_names_plan_keeps_table_id_and_member_filter() {
+        let table = physical_metric_table(&["host"], TimeUnit::Millisecond);
+        let member_filter = col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).in_list(vec![lit(2u32)], false);
+        let plan = rewrite_label_names_query(
+            table.clone(),
+            scan_plan(&table),
+            vec![],
+            vec![LabelPresence {
+                name: "host".to_string(),
+                row_filter: Some(member_filter),
+            }],
+            Some(DATA_SCHEMA_TABLE_ID_COLUMN_NAME),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let names = plan
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["host", METRIC_NAME]);
+        let LogicalPlan::Aggregate(aggregate) = &plan else {
+            panic!("expected aggregate, got {plan:?}");
+        };
+        let Expr::AggregateFunction(presence) = &aggregate.aggr_expr[0] else {
+            panic!(
+                "expected presence aggregate, got {:?}",
+                aggregate.aggr_expr[0]
+            );
+        };
+        let filter = presence
+            .params
+            .filter
+            .as_ref()
+            .expect("presence includes nonempty and member filters");
+        let text = filter.to_string();
+        assert!(text.contains("host"), "{text}");
+        assert!(text.contains(DATA_SCHEMA_TABLE_ID_COLUMN_NAME), "{text}");
+        let Expr::AggregateFunction(existence) = &aggregate.aggr_expr[1] else {
+            panic!(
+                "expected existence aggregate, got {:?}",
+                aggregate.aggr_expr[1]
+            );
+        };
+        assert!(matches!(
+            existence.params.args.as_slice(),
+            [Expr::Column(column)] if column.name == DATA_SCHEMA_TABLE_ID_COLUMN_NAME
+        ));
     }
 
     #[test]
