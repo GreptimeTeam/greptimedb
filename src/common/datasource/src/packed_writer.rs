@@ -27,6 +27,8 @@ use crate::error::{self, Result};
 use crate::packed_snapshot::{ObjectKind, PACK_INDEX_FILE, PackIndex, PackObject, PackTable};
 
 pub const WRITE_BYTES: usize = 8 * 1024 * 1024;
+/// Upper bound of [`max_retained_bytes`] for every store.
+pub const MAX_RETAINED_BYTES: usize = 3 * WRITE_BYTES;
 
 /// One request owns this sink. Finishers retain their encoder admission while
 /// waiting on the pack mutex, bounding both completed buffers and pending appends.
@@ -315,6 +317,11 @@ impl PackedWriter {
             .collect())
     }
 
+    /// Returns the most encoded bytes that one open table of this pack retains.
+    pub fn max_retained_bytes(&self) -> usize {
+        max_retained_bytes(&self.store)
+    }
+
     /// Call only after all admitted encoders have drained their I/O.
     pub async fn abort(&self) -> Result<()> {
         let pack = self.pack.lock().await.pack.take();
@@ -442,6 +449,14 @@ impl PackedTableWriter {
         }
         Ok(())
     }
+}
+
+/// Returns the most encoded bytes that one open file retains on `store`, if it is
+/// created conditionally where the store supports that.
+pub fn max_retained_bytes(store: &ObjectStore) -> usize {
+    let conditional = store.info().capability().write_with_if_not_exists();
+    let long_upload = 2 * MAX_RETAINED_BYTES as u64;
+    upload_retained_bytes(store, conditional, long_upload, WRITE_BYTES)
 }
 
 /// Returns the bytes OpenDAL retains for an open upload of `length` bytes that
@@ -749,6 +764,7 @@ mod tests {
                     .unwrap();
                 let expected = parts * WRITE_BYTES;
                 assert_eq!(output.buffered_bytes(), expected, "{name}");
+                assert!(expected <= max_retained_bytes(store), "{name}");
                 // The HTTP client may release a sent body after its response arrives.
                 tokio::time::timeout(Duration::from_secs(10), async {
                     while live.load(Ordering::SeqCst) != expected as u64 {
@@ -759,6 +775,8 @@ mod tests {
                 .unwrap_or_else(|_| panic!("{name} retains {live:?}, not {expected}"));
             }
         }
+        assert_eq!(max_retained_bytes(&gcs), MAX_RETAINED_BYTES);
+        assert_eq!(max_retained_bytes(&s3), 2 * WRITE_BYTES);
     }
 
     #[tokio::test]
