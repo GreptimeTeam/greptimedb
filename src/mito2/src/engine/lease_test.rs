@@ -1548,7 +1548,7 @@ async fn create_index_region(
 async fn mark_extension_index(engine: &MitoEngine, files: &mut [FileMeta]) {
     files[0].available_indexes.push(IndexType::HllIndex);
     let edit = RegionEdit {
-        files_to_add: files.to_vec(),
+        files_to_add: files.iter().cloned().map(Into::into).collect(),
         ..Default::default()
     };
     engine.edit_region(REGION_ID, edit).await.unwrap();
@@ -1563,7 +1563,7 @@ async fn submit_index_build_retry(
     let notify = BackgroundNotify::IndexBuildRetry(BuildIndexRequest {
         region_id: REGION_ID,
         build_type: IndexBuildType::Manual,
-        file_metas: files,
+        file_metas: files.into_iter().map(Into::into).collect(),
         result_senders,
     });
     let request = WorkerRequest::Background {

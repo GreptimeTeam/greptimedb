@@ -43,6 +43,7 @@ use std::time::Duration;
 use common_error::ext::BoxedError;
 use common_recordbatch::{DfRecordBatch, DfSendableRecordBatchStream};
 use datafusion_common::DataFusionError;
+use datafusion_physical_plan::RecordBatchStream;
 use datatypes::arrow::datatypes::{Schema as ArrowSchema, SchemaRef as ArrowSchemaRef};
 use datatypes::error::InvalidSeriesSnafu;
 use datatypes::series::aggregate_state::{AggregateStateSchema, StateSeries};
@@ -1212,7 +1213,7 @@ impl Stream for PackStream {
     }
 }
 
-impl datafusion::physical_plan::RecordBatchStream for PackStream {
+impl RecordBatchStream for PackStream {
     fn schema(&self) -> ArrowSchemaRef {
         self.batches.frame_schema.clone()
     }
@@ -1364,7 +1365,7 @@ impl<C: PackChunks> Stream for PackChunkStream<C> {
     }
 }
 
-impl<C: PackChunks> datafusion::physical_plan::RecordBatchStream for PackChunkStream<C> {
+impl<C: PackChunks> RecordBatchStream for PackChunkStream<C> {
     fn schema(&self) -> ArrowSchemaRef {
         self.batches.frame_schema.clone()
     }

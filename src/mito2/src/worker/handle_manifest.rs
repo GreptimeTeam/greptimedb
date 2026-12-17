@@ -480,7 +480,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Now the region is in editing state.
         // Updates manifest in background.
         common_runtime::spawn_global(async move {
-            let result = edit_region(&region, &edit, is_staging)
+            let result = edit_region(&region, &mut edit, is_staging)
                 .await
                 .map(|()| {
                     if ingested_bytes > 0 {
@@ -1026,8 +1026,8 @@ fn prepare_region_edit(
     let region_id = region.region_id;
     region.version().options.validate_file_formats(
         region_id,
-        &edit.files_to_add,
-        &edit.series_indexes_to_add,
+        edit.files_to_add.iter().map(AsRef::as_ref),
+        edit.series_indexes_to_add.iter().map(AsRef::as_ref),
     )?;
     let current = region.version_control.current();
     // The worker checks the current routing version before publishing new files.
@@ -1044,7 +1044,7 @@ fn prepare_region_edit(
     snafu::ensure!(
         edit.files_to_remove
             .iter()
-            .chain(&edit.files_to_add)
+            .chain(edit.files_to_add.iter().map(AsRef::as_ref))
             .all(|file| file::is_supported_level(file.level)),
         crate::error::InvalidRequestSnafu {
             region_id,
@@ -1053,7 +1053,7 @@ fn prepare_region_edit(
     );
     if is_ingest {
         for index in &mut edit.series_indexes_to_add {
-            index.partition_expr = ingest_scope.clone();
+            index.make_mut().partition_expr = ingest_scope.clone();
         }
     }
     // Single-file edits need no allocation for duplicate detection.
@@ -1072,10 +1072,11 @@ fn prepare_region_edit(
             .iter()
             .filter_map(|level| level.files.get(&file.file_id))
             .find(|handle| handle.file_id() == file.file_id());
+        if is_ingest && visible.is_some() {
+            return false;
+        }
+        let file = file.make_mut();
         if let Some(visible) = visible {
-            if is_ingest {
-                return false;
-            }
             let existing = visible.meta_ref();
             file.row_sequence_provenance = existing.row_sequence_provenance;
             if matches!(file.format, file::FileFormat::NarthexSamples(_)) {
@@ -1116,7 +1117,11 @@ fn prepare_region_edit(
 }
 
 /// Checks the edit, writes and applies it.
-async fn edit_region(region: &MitoRegionRef, edit: &RegionEdit, is_staging: bool) -> Result<()> {
+async fn edit_region(
+    region: &MitoRegionRef,
+    edit: &mut RegionEdit,
+    is_staging: bool,
+) -> Result<()> {
     let region_id = region.region_id;
     let narthex_format =
         region.version().options.sst_format == Some(crate::sst::FormatType::Narthex);
@@ -1136,6 +1141,7 @@ async fn edit_region(region: &MitoRegionRef, edit: &RegionEdit, is_staging: bool
         region_id, is_staging
     );
 
+    region.manifest_ctx.intern_edit_partition_exprs(edit);
     let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
     let result = region
         .manifest_ctx
@@ -1252,8 +1258,9 @@ mod tests {
         };
         let proved = |edit: &RegionEdit| edit.files_to_add[0].has_original_row_sequences();
 
+        let original = crate::sst::file_metadata::FileMetadataInterner::new().intern(file().into());
         let mut external = RegionEdit {
-            files_to_add: vec![file()],
+            files_to_add: vec![original.clone()],
             ..Default::default()
         };
         prepare_region_edit(
@@ -1263,11 +1270,14 @@ mod tests {
         )
         .unwrap();
         assert!(!proved(&external), "an external caller proves nothing");
+        assert!(original.has_original_row_sequences());
+        assert!(original.sequence.is_none());
 
         let mut inventory = RegionEdit {
-            files_to_add: vec![file()],
+            files_to_add: vec![file().into()],
             ..Default::default()
         };
+        let allocation = std::ptr::from_ref(inventory.files_to_add[0].as_ref());
         prepare_region_edit(
             &region,
             &mut inventory,
@@ -1277,6 +1287,10 @@ mod tests {
         assert!(
             proved(&inventory),
             "a staging or copy route keeps the proof its inventory states"
+        );
+        assert_eq!(
+            allocation,
+            std::ptr::from_ref(inventory.files_to_add[0].as_ref())
         );
     }
 
@@ -1303,20 +1317,20 @@ mod tests {
             level: 2,
             ..Default::default()
         };
-        let edit = if remove {
+        let mut edit = if remove {
             RegionEdit {
                 files_to_remove: vec![file],
                 ..Default::default()
             }
         } else {
             RegionEdit {
-                files_to_add: vec![file],
+                files_to_add: vec![file.into()],
                 ..Default::default()
             }
         };
         region.set_editing(RegionLeaderState::Writable).unwrap();
         // Exercise persistence-side rejection, not the earlier worker admission guard.
-        let error = edit_region(&region, &edit, false).await.unwrap_err();
+        let error = edit_region(&region, &mut edit, false).await.unwrap_err();
         assert!(matches!(error, crate::error::Error::InvalidRequest { .. }));
         assert_eq!(
             manifest_version,

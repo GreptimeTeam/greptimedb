@@ -95,6 +95,8 @@ mod tail_replay_test;
 mod truncate_test;
 #[cfg(test)]
 mod wal_replay_test;
+#[cfg(test)]
+mod write_pipeline_test;
 
 #[cfg(test)]
 mod copy_region_from_test;
@@ -111,7 +113,7 @@ mod sketch;
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Duration, Instant};
 
 use api::region::RegionResponse;
@@ -687,7 +689,7 @@ impl MitoEngine {
         partition_expr_version: u64,
     ) -> Result<()> {
         let edit = RegionEdit {
-            files_to_add: files,
+            files_to_add: files.into_iter().map(Into::into).collect(),
             ..Default::default()
         };
         self.ingest_edit(region_id, edit, partition_expr_version)
@@ -717,8 +719,8 @@ impl MitoEngine {
             }
         );
         let edit = RegionEdit {
-            files_to_add: vec![samples],
-            series_indexes_to_add: vec![series_index],
+            files_to_add: vec![samples.into()],
+            series_indexes_to_add: vec![series_index.into()],
             ..Default::default()
         };
         self.ingest_edit(region_id, edit, partition_expr_version)
@@ -760,7 +762,11 @@ impl MitoEngine {
         );
 
         let (tx, rx) = oneshot::channel();
-        let mut request = RegionEditRequest::new(region_id, edit, true, tx);
+        let preload = match kind {
+            RegionEditKind::Ingest { .. } => *PRELOAD_SST_ON_INGEST,
+            RegionEditKind::Import { .. } => true,
+        };
+        let mut request = RegionEditRequest::new(region_id, edit, preload, tx);
         request.kind = kind;
         let request = WorkerRequest::EditRegion(request);
         self.inner
@@ -1106,6 +1112,27 @@ impl MitoEngine {
                     entry
                 })
             })
+    }
+}
+
+const PRELOAD_SST_ON_INGEST_ENV: &str = "GREPTIME_PRELOAD_SST_ON_INGEST";
+
+/// Process-wide switch read once on the first ingest. Imports bypass it.
+static PRELOAD_SST_ON_INGEST: LazyLock<bool> = LazyLock::new(|| {
+    let value = std::env::var(PRELOAD_SST_ON_INGEST_ENV).ok();
+    parse_preload_sst_on_ingest(value.as_deref())
+});
+
+fn parse_preload_sst_on_ingest(value: Option<&str>) -> bool {
+    match value {
+        Some("true") => true,
+        None | Some("false") => false,
+        Some(_) => {
+            warn!(
+                "Invalid {PRELOAD_SST_ON_INGEST_ENV}, expected true or false. SST preloading remains disabled"
+            );
+            false
+        }
     }
 }
 
@@ -2398,7 +2425,7 @@ mod tests {
     fn test_is_valid_region_edit() {
         for edit in [
             RegionEdit {
-                series_indexes_to_add: vec![FileMeta::default()],
+                series_indexes_to_add: vec![FileMeta::default().into()],
                 ..Default::default()
             },
             RegionEdit {
@@ -2414,7 +2441,7 @@ mod tests {
         }
         // Valid: has only "files_to_add"
         let edit = RegionEdit {
-            files_to_add: vec![FileMeta::default()],
+            files_to_add: vec![FileMeta::default().into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: None,
@@ -2453,7 +2480,7 @@ mod tests {
 
         // Valid: both "files_to_add" and "files_to_remove" are not empty
         let edit = RegionEdit {
-            files_to_add: vec![FileMeta::default()],
+            files_to_add: vec![FileMeta::default().into()],
             files_to_remove: vec![FileMeta::default()],
             timestamp_ms: None,
             compaction_time_window: None,
@@ -2466,7 +2493,7 @@ mod tests {
 
         // Invalid: other fields are not all "None"s
         let edit = RegionEdit {
-            files_to_add: vec![FileMeta::default()],
+            files_to_add: vec![FileMeta::default().into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: Some(Duration::from_secs(1)),
@@ -2477,7 +2504,7 @@ mod tests {
         };
         assert!(!is_valid_region_edit(&edit));
         let edit = RegionEdit {
-            files_to_add: vec![FileMeta::default()],
+            files_to_add: vec![FileMeta::default().into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: None,
@@ -2488,7 +2515,7 @@ mod tests {
         };
         assert!(!is_valid_region_edit(&edit));
         let edit = RegionEdit {
-            files_to_add: vec![FileMeta::default()],
+            files_to_add: vec![FileMeta::default().into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: None,
@@ -2499,7 +2526,7 @@ mod tests {
         };
         assert!(!is_valid_region_edit(&edit));
         let edit = RegionEdit {
-            files_to_add: vec![FileMeta::default()],
+            files_to_add: vec![FileMeta::default().into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: None,

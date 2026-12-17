@@ -15,6 +15,7 @@
 //! Defines [RegionMetaAction] related structs and [RegionCheckpoint].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -86,10 +87,10 @@ pub struct RegionChange {
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct RegionEdit {
-    pub files_to_add: Vec<FileMeta>,
+    pub files_to_add: Vec<FileMetaRef>,
     pub files_to_remove: Vec<FileMeta>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub series_indexes_to_add: Vec<FileMeta>,
+    pub series_indexes_to_add: Vec<FileMetaRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub series_indexes_to_remove: Vec<file::RegionFileId>,
     /// event unix timestamp in milliseconds, help to determine file deletion time.
@@ -434,7 +435,6 @@ impl RegionManifestBuilder {
 
         let mut removed_files = vec![];
         for file in edit.files_to_add {
-            let file = FileMetaRef::from(file);
             let file = self.file_metadata_interner.intern(file);
             if let Some(old_file) = self.files.insert(file.file_id, file.clone())
                 && let Some(old_index) = old_file.index_version()
@@ -445,7 +445,7 @@ impl RegionManifestBuilder {
             }
         }
         for file in edit.series_indexes_to_add {
-            let file = self.file_metadata_interner.intern(file.into());
+            let file = self.file_metadata_interner.intern(file);
             self.series_indexes.insert(file.file_id, file);
         }
         for id in edit.series_indexes_to_remove {
@@ -721,10 +721,16 @@ impl RegionCheckpoint {
         self.last_version
     }
 
+    /// Encodes this checkpoint as JSON.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let json = serde_json::to_string(&self).context(SerdeJsonSnafu)?;
+        let mut bytes = Vec::new();
+        self.encode_to(&mut bytes)?;
+        Ok(bytes)
+    }
 
-        Ok(json.into_bytes())
+    /// Writes the checkpoint to a sink that can stop a long encode.
+    pub(crate) fn encode_to(&self, writer: impl Write) -> Result<()> {
+        serde_json::to_writer(writer, self).context(SerdeJsonSnafu)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
@@ -1198,7 +1204,7 @@ mod tests {
         builder.apply_edit(
             1,
             RegionEdit {
-                files_to_add: vec![current.clone()],
+                files_to_add: vec![current.clone().into()],
                 files_to_remove: Vec::new(),
                 timestamp_ms: None,
                 compaction_time_window: None,
@@ -1231,7 +1237,7 @@ mod tests {
         builder.apply_edit(
             1,
             RegionEdit {
-                files_to_add: vec![current],
+                files_to_add: vec![current.into()],
                 files_to_remove: Vec::new(),
                 timestamp_ms: None,
                 compaction_time_window: None,
@@ -1638,6 +1644,14 @@ mod tests {
         assert_eq!(edit.series_indexes_to_add.len(), 1);
         let index = edit.series_indexes_to_add[0].clone();
         assert!(index.valid_inventory());
+        // Older readers expect plain FileMeta arrays, with no reference wrapper.
+        for (field, files) in [
+            ("files_to_add", &edit.files_to_add),
+            ("series_indexes_to_add", &edit.series_indexes_to_add),
+        ] {
+            let owned: Vec<FileMeta> = serde_json::from_value(encoded[field].clone()).unwrap();
+            assert!(owned.iter().eq(files.iter().map(AsRef::as_ref)));
+        }
         // Old writers could include a per-file coverage flag. New readers accept
         // those manifests and omit the obsolete field when serializing them.
         assert!(
@@ -1656,19 +1670,19 @@ mod tests {
         let encoded = serde_json::to_vec(&checkpoint).unwrap();
         let restored = RegionManifest::decode(&encoded).unwrap();
         assert_eq!(checkpoint, restored);
-        assert_eq!(restored.series_indexes[&index.file_id].as_ref(), &index);
+        assert_eq!(restored.series_indexes[&index.file_id], index);
         let mut builder =
             RegionManifestBuilder::with_checkpoint(Some(restored), Default::default());
         builder.apply_edit(
             2,
             RegionEdit {
-                files_to_remove: vec![first],
+                files_to_remove: vec![first.as_ref().clone()],
                 ..Default::default()
             },
         );
         let replaced = builder.try_build().unwrap();
         assert_eq!(replaced.files.len(), 1);
-        assert_eq!(replaced.series_indexes[&index.file_id].as_ref(), &index);
+        assert_eq!(replaced.series_indexes[&index.file_id], index);
         assert_eq!(checkpoint.series_indexes.len(), 1);
         let id = index.file_id();
         let mut builder =
@@ -1703,7 +1717,7 @@ mod tests {
         let (_, _, mut edit) = RegionMetaActionList::decode(bytes)
             .unwrap()
             .split_region_change_and_edit();
-        let series = &mut edit.series_indexes_to_add[0];
+        let series = edit.series_indexes_to_add[0].make_mut();
         series.available_indexes.push(file::IndexType::HllIndex);
         series.index_version = 7;
         let id = series.file_id();

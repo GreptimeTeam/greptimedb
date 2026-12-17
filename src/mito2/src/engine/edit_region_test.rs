@@ -51,6 +51,16 @@ use crate::test_util::{
 };
 use crate::time_provider::mock::MockTimeProvider;
 
+#[test]
+fn test_preload_sst_on_ingest() {
+    use super::parse_preload_sst_on_ingest;
+
+    assert!(!parse_preload_sst_on_ingest(None));
+    assert!(parse_preload_sst_on_ingest(Some("true")));
+    assert!(!parse_preload_sst_on_ingest(Some("false")));
+    assert!(!parse_preload_sst_on_ingest(Some("invalid")));
+}
+
 #[tokio::test]
 async fn test_delayed_series_index_notification_after_removal() -> WhateverResult<()> {
     use crate::test_util::sst_util::new_sparse_primary_key;
@@ -103,7 +113,7 @@ async fn test_delayed_series_index_notification_after_removal() -> WhateverResul
                         region_id,
                         origin: region.clone(),
                         edit: RegionEdit {
-                            series_indexes_to_add: vec![index.meta_ref().clone()],
+                            series_indexes_to_add: vec![index.meta_ref().clone().into()],
                             ..Default::default()
                         },
                         waiters: crate::request::Waiters::one(tx),
@@ -155,11 +165,14 @@ async fn test_runtime_edits_share_manifest_file_metadata() {
                 .edit_region(
                     region_id,
                     RegionEdit {
-                        files_to_add: vec![FileMeta {
-                            region_id,
-                            file_id: FileId::random(),
-                            ..Default::default()
-                        }],
+                        files_to_add: vec![
+                            FileMeta {
+                                region_id,
+                                file_id: FileId::random(),
+                                ..Default::default()
+                            }
+                            .into(),
+                        ],
                         ..Default::default()
                     },
                 )
@@ -265,6 +278,7 @@ async fn test_edit_region_schedule_compaction_with_format(
                 ),
                 ..Default::default()
             })
+            .map(Into::into)
             .collect(),
         files_to_remove: vec![],
         timestamp_ms: None,
@@ -395,7 +409,7 @@ async fn test_edit_region_fill_cache(
         .await
         .unwrap();
     let edit = RegionEdit {
-        files_to_add: vec![meta],
+        files_to_add: vec![meta.into()],
         files_to_remove: vec![],
         timestamp_ms: None,
         compaction_time_window: None,
@@ -515,12 +529,15 @@ async fn test_edit_region_preloads_ingested_file_only_when_enabled() {
             .unwrap();
 
         let edit = RegionEdit {
-            files_to_add: vec![FileMeta {
-                region_id,
-                file_id,
-                file_size: payload.len() as u64,
-                ..Default::default()
-            }],
+            files_to_add: vec![
+                FileMeta {
+                    region_id,
+                    file_id,
+                    file_size: payload.len() as u64,
+                    ..Default::default()
+                }
+                .into(),
+            ],
             ..Default::default()
         };
         engine.edit_region(region_id, edit).await.unwrap();
@@ -620,7 +637,7 @@ async fn test_edit_region_preloads_independently_for_oversized_parquet_data() {
         .edit_region(
             region_id,
             RegionEdit {
-                files_to_add: vec![meta],
+                files_to_add: vec![meta.into()],
                 ..Default::default()
             },
         )
@@ -693,12 +710,15 @@ async fn test_failed_manifest_edit_does_not_schedule_preload() {
         .edit_region(
             region_id,
             RegionEdit {
-                files_to_add: vec![FileMeta {
-                    region_id,
-                    file_id,
-                    file_size: payload.len() as u64,
-                    ..Default::default()
-                }],
+                files_to_add: vec![
+                    FileMeta {
+                        region_id,
+                        file_id,
+                        file_size: payload.len() as u64,
+                        ..Default::default()
+                    }
+                    .into(),
+                ],
                 ..Default::default()
             },
         )
@@ -782,7 +802,7 @@ async fn narthex_import_preloads_all_parts_from_the_physical_owner() {
         .edit_region(
             target,
             RegionEdit {
-                files_to_add: vec![file],
+                files_to_add: vec![file.into()],
                 ..Default::default()
             },
         )
@@ -1059,7 +1079,7 @@ async fn test_raw_add_only_region_edits_are_merged(
                     .edit_region(
                         region_id,
                         RegionEdit {
-                            files_to_add: files,
+                            files_to_add: files.into_iter().map(Into::into).collect(),
                             ..Default::default()
                         },
                     )
@@ -1125,7 +1145,7 @@ async fn test_region_edit_with_file_sequence_is_not_merged() {
     let mut second_edit = test_region_edit(region.region_id, second_file_id);
     // A file that already carries a sequence is not a raw add-only edit and
     // must not be merged with the next queued edit.
-    second_edit.files_to_add[0].sequence = NonZeroU64::new(99);
+    second_edit.files_to_add[0].make_mut().sequence = NonZeroU64::new(99);
     let second_edit_engine = engine.clone();
     let second_edit_task =
         tokio::spawn(async move { second_edit_engine.edit_region(region_id, second_edit).await });
@@ -1234,7 +1254,7 @@ async fn test_region_edit_clears_preserve_row_sequence() {
     let file_id = FileId::random();
     let mut edit = test_region_edit(region.region_id, file_id);
     // The caller claims the file preserves per-row sequences...
-    edit.files_to_add[0].preserve_row_sequence = true;
+    edit.files_to_add[0].make_mut().preserve_row_sequence = true;
 
     engine.edit_region(region.region_id, edit).await.unwrap();
 
@@ -1272,7 +1292,7 @@ async fn test_region_edit_clears_row_sequence_provenance() {
     let file_id = FileId::random();
     let mut edit = test_region_edit(region.region_id, file_id);
     // The caller claims the file carries this region's allocator numbers...
-    edit.files_to_add[0].row_sequence_provenance = Some(RowSequenceProvenance::Original);
+    edit.files_to_add[0].make_mut().row_sequence_provenance = Some(RowSequenceProvenance::Original);
 
     engine.edit_region(region.region_id, edit).await.unwrap();
 
@@ -1349,7 +1369,7 @@ async fn test_reimport_of_own_l0_meta_keeps_the_visible_proof() {
         .edit_region(
             region_id,
             RegionEdit {
-                files_to_add: vec![resubmitted.clone()],
+                files_to_add: vec![resubmitted.clone().into()],
                 ..Default::default()
             },
         )
@@ -1449,12 +1469,15 @@ async fn wait_worker_recv_event(rx: &mut mpsc::UnboundedReceiver<usize>) {
 
 fn test_region_edit(region_id: RegionId, file_id: FileId) -> RegionEdit {
     RegionEdit {
-        files_to_add: vec![FileMeta {
-            region_id,
-            file_id,
-            level: 0,
-            ..Default::default()
-        }],
+        files_to_add: vec![
+            FileMeta {
+                region_id,
+                file_id,
+                level: 0,
+                ..Default::default()
+            }
+            .into(),
+        ],
         files_to_remove: vec![],
         timestamp_ms: None,
         compaction_time_window: None,
@@ -1544,7 +1567,7 @@ async fn test_edit_region_concurrently_with_format(flat_format: bool) {
         async fn edit_region(self, engine: MitoEngine) {
             for sst in self.ssts {
                 let edit = RegionEdit {
-                    files_to_add: vec![sst],
+                    files_to_add: vec![sst.into()],
                     files_to_remove: vec![],
                     timestamp_ms: None,
                     compaction_time_window: None,
@@ -2274,7 +2297,11 @@ async fn test_staging_drains_accepted_edits_before_later_controls() {
     let err = engine
         .ingest_ssts(
             region_id,
-            test_region_edit(region_id, FileId::random()).files_to_add,
+            vec![FileMeta {
+                region_id,
+                file_id: FileId::random(),
+                ..Default::default()
+            }],
             0,
         )
         .await
@@ -2500,7 +2527,7 @@ async fn test_reject_narthex_artifacts_in_parquet_region() {
         .iter_mut()
         .chain(&mut edit.series_indexes_to_add)
     {
-        file.region_id = region_id;
+        file.make_mut().region_id = region_id;
     }
     // Even a valid Parquet entry before the Narthex samples must not be admitted.
     edit.files_to_add.insert(
@@ -2509,7 +2536,8 @@ async fn test_reject_narthex_artifacts_in_parquet_region() {
             region_id,
             file_id: FileId::random(),
             ..Default::default()
-        },
+        }
+        .into(),
     );
     let region = engine.get_region(region_id).unwrap();
     let before = region.manifest_ctx.manifest().await;
@@ -2659,8 +2687,8 @@ async fn test_ingest_ssts_write_statistics() {
         file_size: size,
         ..Default::default()
     };
-    let edit = |files| RegionEdit {
-        files_to_add: files,
+    let edit = |files: Vec<FileMeta>| RegionEdit {
+        files_to_add: files.into_iter().map(Into::into).collect(),
         ..Default::default()
     };
     let imported = file(100);
@@ -2763,10 +2791,10 @@ async fn test_retry_narthex_ingest_after_series_index_removal() {
         "../../../../tests/compatibility/manifest/narthex/delta.json"
     ))
     .unwrap();
-    let mut edit: RegionEdit =
-        serde_json::from_value(fixture["actions"][0]["Edit"].clone()).unwrap();
-    let mut samples = edit.files_to_add.remove(0);
-    let mut index = edit.series_indexes_to_add.remove(0);
+    let edit = &fixture["actions"][0]["Edit"];
+    let mut samples: FileMeta = serde_json::from_value(edit["files_to_add"][0].clone()).unwrap();
+    let mut index: FileMeta =
+        serde_json::from_value(edit["series_indexes_to_add"][0].clone()).unwrap();
     samples.region_id = region_id;
     index.region_id = region_id;
     let region = engine.get_region(region_id).unwrap();

@@ -38,7 +38,7 @@ use crate::error::{ComputeArrowSnafu, InvalidRecordBatchSnafu, Result};
 use crate::metrics::SERIES_INDEX_BUILD_ELAPSED;
 use crate::read::FlatSource;
 use crate::series_index::columnar::reader::ColumnarReader;
-use crate::series_index::columnar::writer::timestamp_values;
+use crate::series_index::columnar::writer::{MergeCursor, timestamp_values};
 use crate::series_index::columnar::{ColumnarSeriesFormat, invalid, require};
 use crate::series_index::format::{FormatWriter, SamplesFormatReader, SamplesReadRequest};
 use crate::series_index::samples::ColumnarSamplesFormat;
@@ -698,48 +698,83 @@ pub(crate) async fn write_series(
         None,
     )
     .await?;
+    let record = |stage: &str, started: Instant| {
+        SERIES_INDEX_BUILD_ELAPSED
+            .with_label_values(&[operation, stage])
+            .observe(started.elapsed().as_secs_f64());
+    };
     let write_result: Result<()> = async {
         let open_sources = Instant::now();
-        let mut streams = Vec::with_capacity(sources.len());
-        let mut heads = BinaryHeap::new();
-        for source in sources {
-            let mut stream = match &source.meta_ref().format {
-                FileFormat::NarthexSeriesIndex(_) => open_series(layer, cache, source, &metadata)
+        if sources
+            .iter()
+            .all(|source| matches!(source.meta_ref().format, FileFormat::NarthexSeriesIndex(_)))
+        {
+            let schema = &metadata;
+            let cursors = futures::future::try_join_all(sources.iter().map(|source| async move {
+                let reader = open_series(layer, cache, source, schema).await?;
+                MergeCursor::open(reader, source.time_range()).await
+            }))
+            .await?;
+            record("open_sources", open_sources);
+            let merge_and_write = Instant::now();
+            index
+                .writer
+                .merge_series(cursors.into_iter().flatten().collect())
+                .await?;
+            record("merge_and_write", merge_and_write);
+            return Ok(());
+        }
+
+        // Sample rebuilds and mixed inputs already have encoded keys. Only index-only
+        // merges can compare and write labels directly from the decoded dictionaries.
+        let opened = futures::future::try_join_all(sources.iter().map(|source| {
+            let metadata = metadata.clone();
+            async move {
+                let mut stream = match &source.meta_ref().format {
+                    FileFormat::NarthexSeriesIndex(_) => {
+                        open_series(layer, cache, source, &metadata)
+                            .await?
+                            .read_full_keys(source.time_range())
+                    }
+                    FileFormat::NarthexSamples(_) => SamplesReader::open_cached(
+                        layer.object_store().clone(),
+                        source.clone(),
+                        &layer.build_region_dir(source.region_id()),
+                        crate::cache::columnar::MetadataCache::maintenance(cache),
+                    )
                     .await?
-                    .read_full_keys(source.time_range()),
-                FileFormat::NarthexSamples(_) => SamplesReader::open_cached(
-                    layer.object_store().clone(),
-                    source.clone(),
-                    &layer.build_region_dir(source.region_id()),
-                    crate::cache::columnar::MetadataCache::maintenance(cache),
-                )
-                .await?
-                .read(SamplesReadRequest {
-                    projection: vec![metadata.time_index_column().column_schema.name.clone()],
-                    ..Default::default()
-                })?
-                .map(|block| {
-                    let mut block = block?;
-                    let rows = block.num_rows() as u64;
-                    let (min, max) = batch_time_bounds(block.batch_mut())?;
-                    let key = block
-                        .into_key()
-                        .ok_or_else(|| invalid("expected a series maintenance key"))?;
-                    Ok((key, rows, min, max))
-                })
-                .boxed(),
-                FileFormat::Parquet => {
-                    return Err(invalid("expected Narthex series or samples"));
-                }
-            };
-            if let Some((key, rows, min, max)) = stream.try_next().await? {
-                heads.push(Reverse((key, streams.len(), rows, min, max)));
+                    .read(SamplesReadRequest {
+                        projection: vec![metadata.time_index_column().column_schema.name.clone()],
+                        ..Default::default()
+                    })?
+                    .map(|block| {
+                        let mut block = block?;
+                        let rows = block.num_rows() as u64;
+                        let (min, max) = batch_time_bounds(block.batch_mut())?;
+                        let key = block
+                            .into_key()
+                            .ok_or_else(|| invalid("expected a series maintenance key"))?;
+                        Ok((key, rows, min, max))
+                    })
+                    .boxed(),
+                    FileFormat::Parquet => {
+                        return Err(invalid("expected Narthex series or samples"));
+                    }
+                };
+                let head = stream.try_next().await?;
+                Ok::<_, crate::error::Error>((stream, head))
+            }
+        }))
+        .await?;
+        let mut streams = Vec::with_capacity(opened.len());
+        let mut heads = BinaryHeap::new();
+        for (index, (stream, head)) in opened.into_iter().enumerate() {
+            if let Some((key, rows, min, max)) = head {
+                heads.push(Reverse((key, index, rows, min, max)));
             }
             streams.push(stream);
         }
-        SERIES_INDEX_BUILD_ELAPSED
-            .with_label_values(&[operation, "open_sources"])
-            .observe(open_sources.elapsed().as_secs_f64());
+        record("open_sources", open_sources);
         let merge_and_write = Instant::now();
         while let Some(Reverse((key, source_index, rows, min, max))) = heads.pop() {
             index.writer.append_key(key.bytes(), rows, min, max).await?;
@@ -747,9 +782,7 @@ pub(crate) async fn write_series(
                 heads.push(Reverse((key, source_index, rows, min, max)));
             }
         }
-        SERIES_INDEX_BUILD_ELAPSED
-            .with_label_values(&[operation, "merge_and_write"])
-            .observe(merge_and_write.elapsed().as_secs_f64());
+        record("merge_and_write", merge_and_write);
         Ok(())
     }
     .await;
@@ -758,9 +791,7 @@ pub(crate) async fn write_series(
     }
     let finish = Instant::now();
     let file = index.finish(time_range).await?;
-    SERIES_INDEX_BUILD_ELAPSED
-        .with_label_values(&[operation, "finish"])
-        .observe(finish.elapsed().as_secs_f64());
+    record("finish", finish);
     Ok(file)
 }
 

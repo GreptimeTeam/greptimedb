@@ -53,14 +53,14 @@ pub enum Error {
     StartServer {
         #[snafu(implicit)]
         location: Location,
-        source: servers::error::Error,
+        source: servers_api::error::Error,
     },
 
     #[snafu(display("Failed to shutdown server"))]
     ShutdownServer {
         #[snafu(implicit)]
         location: Location,
-        source: servers::error::Error,
+        source: servers_api::error::Error,
     },
 
     #[snafu(display("Failed to parse address {}", addr))]
@@ -199,7 +199,7 @@ pub enum Error {
         query: String,
         #[snafu(implicit)]
         location: Location,
-        source: servers::error::Error,
+        source: servers_api::error::Error,
     },
 
     #[snafu(display("Invalid Prometheus remote read schema: {detail}"))]
@@ -213,14 +213,14 @@ pub enum Error {
     PromStoreRemoteQueryPlan {
         #[snafu(implicit)]
         location: Location,
-        source: servers::error::Error,
+        source: servers_api::error::Error,
     },
 
     #[snafu(display("Failed to create logical plan for prometheus metric names query"))]
     PrometheusMetricNamesQueryPlan {
         #[snafu(implicit)]
         location: Location,
-        source: servers::error::Error,
+        source: servers_api::error::Error,
     },
 
     #[snafu(display("Failed to create logical plan for prometheus label values query"))]

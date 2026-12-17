@@ -2020,7 +2020,7 @@ mod tests {
             .unwrap();
         region.version_control.apply_edit(
             Some(RegionEdit {
-                files_to_add: vec![meta],
+                files_to_add: vec![meta.into()],
                 ..Default::default()
             }),
             &[],

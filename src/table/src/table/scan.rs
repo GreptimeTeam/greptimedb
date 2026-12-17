@@ -39,27 +39,27 @@ use common_telemetry::tracing::Span;
 use common_telemetry::tracing_context::TracingContext;
 use common_telemetry::warn;
 use common_time::Timestamp;
-use datafusion::error::Result as DfResult;
-use datafusion::execution::context::TaskContext;
-use datafusion::logical_expr::Operator;
-use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
-use datafusion::physical_plan::filter::batch_filter;
-use datafusion::physical_plan::filter_pushdown::{
-    ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
-};
-use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
-use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
-    RecordBatchStream as DfRecordBatchStream, StatisticsArgs, apply_expression_roots,
-};
+use datafusion_common::Result as DfResult;
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{ColumnStatistics, DataFusionError, Statistics};
+use datafusion_execution::TaskContext;
+use datafusion_expr::Operator;
 use datafusion_physical_expr::expressions::{
     BinaryExpr, Column, DynamicFilterPhysicalExpr, is_null,
 };
 use datafusion_physical_expr::{
     EquivalenceProperties, Partitioning, PhysicalExpr, PhysicalSortExpr, conjunction,
+};
+use datafusion_physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion_physical_plan::filter::batch_filter;
+use datafusion_physical_plan::filter_pushdown::{
+    ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
+};
+use datafusion_physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
+use datafusion_physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
+    RecordBatchStream as DfRecordBatchStream, StatisticsArgs, apply_expression_roots,
 };
 use datatypes::arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use datatypes::compute::SortOptions;
@@ -1333,7 +1333,7 @@ impl ExecutionPlan for RegionScanExec {
         &self,
         _phase: FilterPushdownPhase,
         child_pushdown_result: ChildPushdownResult,
-        _config: &datafusion::config::ConfigOptions,
+        _config: &datafusion_common::config::ConfigOptions,
     ) -> DfResult<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
         let parent_filters = child_pushdown_result
             .parent_filters

@@ -130,7 +130,7 @@ pub struct RemoveFileOptions {
 /// }
 /// class RegionEdit {
 ///     -VersionNumber region_version
-///     -Vec~FileMeta~ files_to_add
+///     -Vec~FileMetaRef~ files_to_add
 ///     -Vec~FileMeta~ files_to_remove
 ///     -SequenceNumber flushed_sequence
 /// }
@@ -216,6 +216,10 @@ impl StagedActions {
 }
 
 impl RegionManifestManager {
+    pub(crate) fn file_metadata_interner(&self) -> &FileMetadataInternerRef {
+        &self.file_metadata_interner
+    }
+
     /// Constructs a region's manifest and persist it.
     pub async fn new(
         metadata: RegionMetadataRef,
@@ -711,7 +715,12 @@ impl RegionManifestManager {
 
         for action in &action_list.actions {
             if let RegionMetaAction::Edit(edit) = action {
-                for file in edit.files_to_add.iter().chain(&edit.files_to_remove) {
+                for file in edit
+                    .files_to_add
+                    .iter()
+                    .map(AsRef::as_ref)
+                    .chain(&edit.files_to_remove)
+                {
                     ensure!(
                         file::is_supported_level(file.level),
                         crate::error::InvalidRequestSnafu {
@@ -883,6 +892,15 @@ impl RegionManifestManager {
     /// Clears the staged actions.
     fn clear_staged(&mut self) {
         self.staged = StagedActions::default();
+    }
+
+    /// Cancels a checkpoint still in preparation and waits out any publication and cleanup.
+    pub(crate) async fn cancel_pending_checkpoint(&mut self) {
+        // A cancelled encoder can finish in the background. It can no longer write or
+        // delete any object, so remap does not need to wait for it.
+        if !self.checkpointer.try_cancel_before_publication() {
+            self.wait_for_pending_checkpoint().await;
+        }
     }
 
     /// Waits for an in-flight checkpoint to finish, including its cleanup.
@@ -1127,7 +1145,7 @@ mod test {
                 manager
                     .update(
                         RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
-                            files_to_add: vec![file.clone()],
+                            files_to_add: vec![file.clone().into()],
                             ..Default::default()
                         })),
                         false,

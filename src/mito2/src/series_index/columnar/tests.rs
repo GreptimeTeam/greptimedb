@@ -35,18 +35,21 @@ use futures::TryStreamExt;
 use object_store::ObjectStore;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder, RegionMetadataRef};
+use store_api::region_request::PathType;
 use store_api::storage::FileId;
 
 use super::codec::{self, Compression};
 use super::metadata::{self, PayloadReference, Trailer};
 use super::writer::ColumnarWriterOutput;
 use super::{Catalog, ColumnarSeriesFormat};
+use crate::access_layer::AccessLayer;
 use crate::series_index::format::SeriesReadRequest;
 use crate::series_index::format::{FormatReader, FormatWriter};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN, TABLE_ID_COLUMN, TSID_COLUMN};
 use crate::sst::file::{FileFormat, FileHandle, FileMeta, NarthexPartMeta, NarthexSeriesIndexMeta};
-use crate::test_util::new_noop_file_purger;
+use crate::sst::narthex;
 use crate::test_util::sst_util::{new_sparse_primary_key, sst_region_metadata_with_encoding};
+use crate::test_util::{TestEnv, new_noop_file_purger};
 
 #[test]
 fn varint_boundaries_and_truncated_values() {
@@ -256,6 +259,19 @@ fn integer_and_dictionary_wire() {
 }
 
 #[test]
+fn dictionary_rejects_malformed_entries() {
+    let mut bytes = codec::encode_dictionary(&[Some("a"), Some("b")]).unwrap();
+    // Removing the last row code leaves two distinct strings for a single row.
+    assert!(codec::decode_dictionary(&bytes[..bytes.len() - 1], 1).is_err());
+
+    let second = bytes.iter().position(|&byte| byte == b'b').unwrap();
+    for invalid in [b'a', 0xff] {
+        bytes[second] = invalid;
+        assert!(codec::decode_dictionary(&bytes, 2).is_err());
+    }
+}
+
+#[test]
 fn references_beyond_four_gib_and_bounded_decode() {
     let offset = (1u64 << 32) + 19;
     for compression in [Compression::None, Compression::Zstd] {
@@ -361,9 +377,15 @@ async fn aggregation_projection_and_independent_reads() {
     let one = reader.read(req.clone()).unwrap();
     let two = reader.read(req).unwrap();
     drop(reader);
+    let contexts = codec::contexts_built();
     let one = one.try_collect::<Vec<_>>().await.unwrap();
     let two = two.try_collect::<Vec<_>>().await.unwrap();
     assert_eq!(one, two);
+    assert_eq!(
+        codec::contexts_built(),
+        contexts + 1,
+        "both series scans share one zstd context for pages and column chunks"
+    );
     assert_eq!(one.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
     assert_eq!(
         one[0]
@@ -2295,22 +2317,23 @@ async fn put_part(store: &ObjectStore, handle: &FileHandle, region_dir: &str, by
     store.write(&path, bytes).await.unwrap();
 }
 
-#[tokio::test]
-async fn version_1_index_reads_unpruned_and_merges_into_version_2() {
-    use crate::access_layer::AccessLayer;
-    use crate::sst::narthex::write_series;
-    use common_time::timestamp::TimeUnit;
-    use store_api::region_request::PathType;
-
-    let env = crate::test_util::TestEnv::new().await;
-    let store = store();
-    let layer = AccessLayer::new(
+fn series_layer(env: &TestEnv, store: ObjectStore) -> AccessLayer {
+    AccessLayer::new(
         "test/",
         PathType::Data,
-        store.clone(),
+        store,
         env.get_puffin_manager(),
         env.get_intermediate_manager(),
-    );
+    )
+}
+
+#[tokio::test]
+async fn version_1_index_reads_unpruned_and_merges_into_version_2() {
+    use common_time::timestamp::TimeUnit;
+
+    let env = TestEnv::new().await;
+    let store = store();
+    let layer = series_layer(&env, store.clone());
     let meta = metadata();
     let dir = layer.build_region_dir(meta.region_id);
     let ms = Timestamp::new_millisecond;
@@ -2352,7 +2375,7 @@ async fn version_1_index_reads_unpruned_and_merges_into_version_2() {
     .await;
     let bytes = store.read(&part_path(&v2, 0)).await.unwrap().to_vec();
     put_part(&store, &v2, &dir, bytes).await;
-    let merged = write_series(&layer, None, meta.clone(), &[v1, v2])
+    let merged = narthex::write_series(&layer, None, meta.clone(), &[v1, v2])
         .await
         .unwrap();
     let reader = super::reader::ColumnarReader::open(
@@ -2385,6 +2408,159 @@ async fn version_1_index_reads_unpruned_and_merges_into_version_2() {
         tsids_in(&reader, TimestampRange::new(ms(70_000), ms(80_000))).await,
         [1, 2]
     );
+}
+
+type SeriesRow = (Vec<u8>, u64, Timestamp, Timestamp);
+
+/// Only the inputs use `format`; the production merge chooses its own block boundaries.
+async fn merged_rows(
+    meta: &RegionMetadataRef,
+    format: &ColumnarSeriesFormat,
+    sources: impl IntoIterator<Item = (RegionMetadataRef, Vec<SeriesRow>)>,
+) -> crate::error::Result<Vec<SeriesRow>> {
+    let env = TestEnv::new().await;
+    let store = store();
+    let layer = series_layer(&env, store.clone());
+    let dir = layer.build_region_dir(meta.region_id);
+    let mut inputs = Vec::new();
+    for (schema, rows) in sources {
+        let mut file = entry();
+        file.time_range = (
+            rows.iter().map(|row| row.2).min().unwrap(),
+            rows.iter().map(|row| row.3).max().unwrap(),
+        );
+        let mut writer = format
+            .narthex_writer(schema, store.clone(), file.file_id, &dir)
+            .unwrap();
+        for (key, count, min, max) in rows {
+            writer.append_key(&key, count, min, max).await.unwrap();
+        }
+        inputs.push(handle_of(file, writer).await);
+    }
+    let merged = narthex::write_series(&layer, None, meta.clone(), &inputs).await?;
+    let range = merged.time_range;
+    let handle = FileHandle::new(merged, new_noop_file_purger());
+    let reader = super::reader::ColumnarReader::open(store, handle, &dir).await?;
+    reader
+        .read_full_keys(range)
+        .map_ok(|(key, count, min, max)| (key.bytes().to_vec(), count, min, max))
+        .try_collect()
+        .await
+}
+
+#[tokio::test]
+async fn series_merge_combines_only_exact_keys_across_parts() {
+    let mut old = metadata();
+    Arc::make_mut(&mut old).primary_key.swap(2, 3);
+    let meta = evolved(&[("tag_2", 4, true)]);
+    let key = |tags: &[&str]| new_sparse_primary_key(tags, &meta, 1, 7);
+    let minute = |m: i64| Timestamp::new_millisecond(m * 60_000);
+    // Each pair is a separate part of the same TSID run. In the second left part,
+    // tag_0 code 1 means "a"; in the first right part it means "" and "a" is code 2.
+    let format = ColumnarSeriesFormat {
+        block_rows: 2,
+        part_bytes: 1,
+        ..Default::default()
+    };
+    let left = vec![
+        (key(&[]), 1, minute(0), minute(0)),
+        (key(&[""]), 2, minute(1), minute(2)),
+        (key(&["a", "z"]), 3, minute(2), minute(4)),
+        (key(&["b", "x"]), 4, minute(-3), minute(-2)),
+    ];
+    let right = vec![
+        (key(&["", "z"]), 5, minute(3), minute(3)),
+        (key(&["a", "z"]), 6, minute(-1), minute(1)),
+        (key(&["a", "z", "rack"]), 7, minute(0), minute(1)),
+        (key(&["b", "x"]), 8, minute(1), minute(2)),
+    ];
+    let inputs = [(old, left), (meta.clone(), right)];
+    assert_eq!(
+        merged_rows(&meta, &format, inputs).await.unwrap(),
+        [
+            (key(&[]), 1, minute(0), minute(0)),
+            (key(&[""]), 2, minute(1), minute(2)),
+            (key(&["", "z"]), 5, minute(3), minute(3)),
+            (key(&["a", "z"]), 9, minute(-1), minute(4)),
+            (key(&["a", "z", "rack"]), 7, minute(0), minute(1)),
+            (key(&["b", "x"]), 12, minute(-3), minute(2)),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn series_merge_checks_exact_order_across_blocks() {
+    use mito_codec::row_converter::SparsePrimaryKeyCodec;
+
+    let meta = metadata();
+    let format = ColumnarSeriesFormat {
+        block_rows: 1,
+        ..Default::default()
+    };
+    // The writer orders raw bytes. Reversing the column IDs lets us produce two
+    // blocks in coarse order whose reconstructed exact keys are equal or descending.
+    let mut reversed = Vec::new();
+    SparsePrimaryKeyCodec::schemaless()
+        .encode_raw(
+            1,
+            7,
+            [(1, b"y".as_slice()), (0, b"x".as_slice())],
+            &mut reversed,
+        )
+        .unwrap();
+    let time = Timestamp::new_millisecond(0);
+    let key = |tag| new_sparse_primary_key(&[tag, "y"], &meta, 1, 7);
+    let source = |tag| {
+        [(
+            meta.clone(),
+            vec![(key(tag), 1, time, time), (reversed.clone(), 2, time, time)],
+        )]
+    };
+    assert_eq!(
+        merged_rows(&meta, &format, source("x")).await.unwrap(),
+        [(key("x"), 3, time, time)]
+    );
+    let error = merged_rows(&meta, &format, source("z")).await.unwrap_err();
+    assert!(
+        error.to_string().contains("not sorted by primary key"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn series_merge_remaps_repeated_tags_across_output_blocks() {
+    let meta = metadata();
+    let format = ColumnarSeriesFormat::default();
+    let end = format.block_rows as u64 + 6;
+    // Both input dictionaries span the output boundary. At TSID 8192 the output
+    // dictionary starts with c, a, b instead of a, b, c.
+    let row = |tsid: u64| {
+        let tag = ["a", "b", "c"][(tsid % 3) as usize];
+        let key = new_sparse_primary_key(&[tag], &meta, 1, tsid);
+        let time = Timestamp::new_millisecond((tsid % 2) as i64 * 60_000);
+        (key, tsid + 1, time, time)
+    };
+    let inputs = [0, 1].map(|start| {
+        let rows = (start..end).step_by(2).map(row).collect();
+        (meta.clone(), rows)
+    });
+    let rows = merged_rows(&meta, &format, inputs).await.unwrap();
+    assert_eq!(rows.len(), end as usize);
+    for (tsid, actual) in rows.into_iter().enumerate() {
+        assert_eq!(actual, row(tsid as u64), "TSID {tsid}");
+    }
+}
+
+#[tokio::test]
+async fn series_merge_rejects_duplicate_key_count_overflow() {
+    let meta = metadata();
+    let key = new_sparse_primary_key(&["a"], &meta, 1, 7);
+    let time = Timestamp::new_millisecond(0);
+    let inputs = [u64::MAX, 1].map(|count| (meta.clone(), vec![(key.clone(), count, time, time)]));
+    let error = merged_rows(&meta, &ColumnarSeriesFormat::default(), inputs)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("row count overflow"), "{error}");
 }
 
 #[tokio::test]
@@ -2485,5 +2661,158 @@ async fn schema_evolution_rejects_non_nullable_and_renamed_tags() {
     assert!(
         error.to_string().contains("rebuild series indexes"),
         "{error}"
+    );
+}
+
+/// A merge consumes every chunk of every part, and a part's chunks are contiguous, so the
+/// exact-key stream reads payload windows: store reads must track the payload size, not
+/// the number of column chunks.
+#[tokio::test]
+async fn full_key_reader_reads_payload_windows_not_column_chunks() {
+    use std::sync::Mutex;
+
+    use object_store::layers::mock::MockLayerBuilder;
+
+    let store = store();
+    let meta = metadata();
+    let format = ColumnarSeriesFormat {
+        block_rows: 1,
+        ..Default::default()
+    };
+    // 40 single-row blocks with six chunks each: TSID, row count, both time bounds and
+    // both tags. Reading per chunk would cost 40 x 6 store reads.
+    let keys: Vec<_> = (0..40)
+        .map(|i| new_sparse_primary_key(&[&format!("host-{i:03}"), "west"], &meta, 1, i))
+        .collect();
+    let handle = build(&format, &store, &[batch(&keys, false, 0)]).await;
+
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            Box::new(RecordingRead {
+                inner,
+                path: path.to_owned(),
+                reads: observed.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
+    let reader = super::reader::ColumnarReader::open(store.layer(layer), handle, &region_dir())
+        .await
+        .unwrap();
+    let exact = reader
+        .read_full_keys(entry().time_range)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(exact.len(), keys.len());
+    for ((key, count, _, _), expected) in exact.iter().zip(&keys) {
+        assert_eq!(key.bytes(), expected.as_slice());
+        assert_eq!(*count, 1);
+    }
+    // One payload window plus the part's framing and root page.
+    let reads = reads.lock().unwrap();
+    assert!(
+        reads.len() <= 6,
+        "expected payload windows instead of per-chunk reads, got {} reads for {} blocks",
+        reads.len(),
+        keys.len()
+    );
+}
+
+/// A chunk that straddles a read window must be transferred once: the resident prefix is
+/// reused and only the missing tail is read.
+#[tokio::test]
+async fn full_key_reader_reads_a_straddling_chunk_once() {
+    use std::sync::Mutex;
+
+    use object_store::layers::mock::MockLayerBuilder;
+
+    let store = store();
+    let meta = metadata();
+    // One block whose tag chunk is larger than the read window, stored uncompressed so the
+    // chunk size is predictable.
+    let format = ColumnarSeriesFormat {
+        block_rows: 8192,
+        compression: codec::Compression::None,
+        ..Default::default()
+    };
+    let keys: Vec<_> = (0..8192)
+        .map(|i| {
+            let label = format!("{i:08}{}", "y".repeat(192));
+            new_sparse_primary_key(&[&label, ""], &meta, 1, i)
+        })
+        .collect();
+    let handle = build(&format, &store, &[batch(&keys, false, 0)]).await;
+    let catalog = manifest(&store, &handle).await;
+    let payload = catalog.final_trailer.payload_end - super::metadata::HEADER_SIZE;
+    // Well past the read window, so the tag chunk cannot fit in one fetch.
+    assert!(payload > 1536 * 1024, "fixture payload is only {payload}");
+
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            Box::new(RecordingRead {
+                inner,
+                path: path.to_owned(),
+                reads: observed.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
+    let reader = super::reader::ColumnarReader::open(store.layer(layer), handle, &region_dir())
+        .await
+        .unwrap();
+    let exact = reader
+        .read_full_keys(entry().time_range)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(exact.len(), keys.len());
+    for ((key, count, _, _), expected) in exact.iter().zip(&keys) {
+        assert_eq!(key.bytes(), expected.as_slice());
+        assert_eq!(*count, 1);
+    }
+    let end = catalog.final_trailer.payload_end;
+    assert_payload_reads_tile(reads.lock().unwrap().as_slice(), end);
+}
+
+/// Asserts the window reads of one part cover its payload area exactly once.
+///
+/// Reads starting at offset zero are the framing fetch, which opens the part and, for a part
+/// smaller than the merge gap, may span the whole object; window reads always start at or
+/// after `HEADER_SIZE`. The remaining reads are clipped to `[HEADER_SIZE, payload_end)` and
+/// must tile the area: a single overlapped byte fails the adjacency check on the following
+/// range, a single missing byte leaves the final cursor short.
+fn assert_payload_reads_tile(
+    reads: &[(String, object_store::layers::mock::BytesRange)],
+    payload_end: u64,
+) {
+    let mut ranges: Vec<std::ops::Range<u64>> = reads
+        .iter()
+        .filter(|(_, range)| range.offset() > 0)
+        .map(|(_, range)| {
+            let size = range
+                .size()
+                .unwrap_or_else(|| panic!("payload read without an explicit size: {range:?}"));
+            let start = range.offset().max(super::metadata::HEADER_SIZE);
+            start..(range.offset() + size).min(payload_end)
+        })
+        .filter(|range| !range.is_empty())
+        .collect();
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut cursor = super::metadata::HEADER_SIZE;
+    for range in &ranges {
+        assert_eq!(
+            range.start, cursor,
+            "payload ranges overlap or skip bytes at {cursor}: {ranges:?}"
+        );
+        cursor = range.end;
+    }
+    assert_eq!(
+        cursor, payload_end,
+        "payload ranges end at {cursor}, not {payload_end}: {ranges:?}"
     );
 }

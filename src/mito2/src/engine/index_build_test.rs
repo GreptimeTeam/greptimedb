@@ -919,7 +919,7 @@ async fn test_index_build_uses_physical_file_region_and_logical_manifest_region(
         .edit_region(
             target_region_id,
             RegionEdit {
-                files_to_add: source_files.clone(),
+                files_to_add: source_files.iter().cloned().map(Into::into).collect(),
                 files_to_remove: Vec::new(),
                 timestamp_ms: None,
                 compaction_time_window: None,
@@ -3424,17 +3424,22 @@ async fn test_narthex_series_merge_sketch_coverage(#[case] first_indexed: bool) 
         .unwrap();
     let region = engine.get_region(id).unwrap();
     let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
-    for ts in 0..4 {
+    let mut unindexed = None;
+    let flushes = if first_indexed { 4 } else { 5 };
+    for ts in 0..flushes {
         build_on_flush.store(ts > 0 || first_indexed, Ordering::Relaxed);
         engine
             .handle_request(id, sparse_metric_put(key.clone(), ts, Some(1.0)))
             .await
             .unwrap();
         flush_region(&engine, id, None).await;
-        if ts < 3 {
+        if ts + 1 < flushes {
             let version = region.version();
             let files = version.ssts.series_indexes();
             assert_eq!(files.len(), ts as usize + 1);
+            if ts == 0 && !first_indexed {
+                unindexed = Some(files.values().next().unwrap().file_id());
+            }
             assert_eq!(
                 files
                     .values()
@@ -3448,8 +3453,16 @@ async fn test_narthex_series_merge_sketch_coverage(#[case] first_indexed: bool) 
         loop {
             let version = region.version();
             let indexes = version.ssts.series_indexes();
-            if indexes.len() == 1 {
-                break indexes.values().next().unwrap().clone();
+            if indexes.len() == 1 + usize::from(unindexed.is_some()) {
+                if let Some(id) = unindexed {
+                    let original = indexes.values().find(|file| file.file_id() == id).unwrap();
+                    assert_eq!(original.meta_ref().index_version(), None);
+                }
+                break indexes
+                    .values()
+                    .find(|file| file.meta_ref().exists_index())
+                    .unwrap()
+                    .clone();
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -3458,11 +3471,7 @@ async fn test_narthex_series_merge_sketch_coverage(#[case] first_indexed: bool) 
     .unwrap();
     assert_eq!(index.meta_ref().num_rows, 1);
     assert_eq!(index.meta_ref().num_series, 1);
-    if first_indexed {
-        assert_sketch_rows(&region.access_layer, index.index_id(), 4).await;
-    } else {
-        assert_eq!(index.meta_ref().index_version(), None);
-    }
+    assert_sketch_rows(&region.access_layer, index.index_id(), 4).await;
     engine.stop().await.unwrap();
 }
 
@@ -3708,7 +3717,7 @@ async fn test_rebuild_column_only_index_advances_zero_generation() {
         .edit_region(
             region_id,
             RegionEdit {
-                files_to_add: vec![before.clone()],
+                files_to_add: vec![before.clone().into()],
                 ..Default::default()
             },
         )
@@ -3789,7 +3798,7 @@ async fn test_compaction_without_provider_drops_historical_sketch_indexes() {
         .edit_region(
             region_id,
             RegionEdit {
-                files_to_add: inputs,
+                files_to_add: inputs.into_iter().map(Into::into).collect(),
                 ..Default::default()
             },
         )
@@ -3911,7 +3920,7 @@ async fn test_async_flush_without_sketch_provider_builds_builtin_indexes() {
         .edit_region(
             region_id,
             RegionEdit {
-                files_to_add: vec![historical.clone()],
+                files_to_add: vec![historical.clone().into()],
                 ..Default::default()
             },
         )
@@ -4067,7 +4076,7 @@ async fn test_targeted_rebuild_drops_unconfigured_sketch_metadata() {
         .edit_region(
             region_id,
             RegionEdit {
-                files_to_add: vec![historical.clone()],
+                files_to_add: vec![historical.clone().into()],
                 ..Default::default()
             },
         )
@@ -4087,7 +4096,7 @@ async fn test_targeted_rebuild_drops_unconfigured_sketch_metadata() {
                         crate::request::BuildIndexRequest {
                             region_id,
                             build_type: IndexBuildType::SchemaChange,
-                            file_metas: vec![file.clone()],
+                            file_metas: vec![file.clone().into()],
                             result_senders: vec![result_tx],
                         },
                     ),

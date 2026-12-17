@@ -943,7 +943,7 @@ async fn test_handoff_of_a_region_without_a_wal_provider_does_nothing() {
     log_store.stop().await.unwrap();
 }
 
-async fn new_log_store() -> Arc<ObjectStoreLogStore> {
+pub(crate) async fn new_log_store() -> Arc<ObjectStoreLogStore> {
     ObjectStoreLogStore::try_new(
         ObjectStore::new(Memory::default()).unwrap(),
         &wal_config(),
@@ -1085,7 +1085,7 @@ async fn stage_file_edit(engine: &MitoEngine, region: &MitoRegionRef) {
 }
 
 /// Fences the region as a version conflict does, without notifying its worker.
-async fn fence(region: &MitoRegionRef) {
+pub(crate) async fn fence(region: &MitoRegionRef) {
     let mut manager = region.manifest_ctx.manifest_manager.write().await;
     region
         .manifest_ctx
@@ -2331,7 +2331,7 @@ async fn test_catchup_again_fires_the_hook_without_manifest_locks() {
 
 fn edit_files(files_to_add: Vec<FileMeta>, files_to_remove: Vec<FileMeta>) -> RegionEdit {
     RegionEdit {
-        files_to_add,
+        files_to_add: files_to_add.into_iter().map(Into::into).collect(),
         files_to_remove,
         ..Default::default()
     }

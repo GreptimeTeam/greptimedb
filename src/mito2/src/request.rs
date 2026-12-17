@@ -67,7 +67,7 @@ use crate::metrics::COMPACTION_ELAPSED_TOTAL;
 use crate::region::MitoRegionRef;
 use crate::region::catchup::TakeoverPrepared;
 use crate::region::options::RegionOptions;
-use crate::sst::file::FileMeta;
+use crate::sst::file::{FileMeta, FileMetaRef};
 use crate::sst::index::{IndexBuildType, ResultMpscSender};
 use crate::wal::EntryId;
 use crate::wal::entry_distributor::WalEntryReceiver;
@@ -1721,7 +1721,7 @@ pub(crate) struct BuildIndexRequest {
     pub(crate) region_id: RegionId,
     pub(crate) build_type: IndexBuildType,
     /// files need to build index, empty means all.
-    pub(crate) file_metas: Vec<FileMeta>,
+    pub(crate) file_metas: Vec<FileMetaRef>,
     /// Waiters carried over from a previous build of the same files.
     pub(crate) result_senders: Vec<ResultMpscSender>,
 }
