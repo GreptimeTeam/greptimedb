@@ -49,6 +49,9 @@ CREATE TABLE wide_label_limit (
 -- Default route (legacy): rewriting an existing tag runs the check over all 129 tags.
 TQL EVAL (0, 0, '1s') label_replace(wide_label_limit, "tag_0", "x", "tag_0", ".*");
 
+-- A ranking `without` a label the table lacks partitions by all 129 tags.
+TQL EVAL (0, 0, '1s') topk without (container) (1, wide_label_limit);
+
 -- Adding a new label to the same table does not run the check; sum keeps the output narrow.
 TQL EVAL (0, 0, '1s') sum(label_replace(wide_label_limit, "extra", "x", "tag_0", ".*"));
 

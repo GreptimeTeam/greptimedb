@@ -117,10 +117,11 @@ use crate::promql::error::{
     FunctionInvalidArgumentSnafu, InvalidDestinationLabelNameSnafu, InvalidLabelNameSnafu,
     InvalidRegularExpressionSnafu, InvalidTimeRangeSnafu, MultiFieldsNotSupportedSnafu,
     MultipleMetricMatchersSnafu, MultipleVectorSnafu, NoMetricMatcherSnafu,
-    RangeVectorInRangeQuerySnafu, Result, SubqueryTimestampOutOfRangeSnafu, TableNameNotFoundSnafu,
-    TimeIndexNotFoundSnafu, UnexpectedPlanExprSnafu, UnexpectedTokenSnafu,
-    UniqueMatchGroupLabelLimitSnafu, UnknownTableSnafu, UnsupportedExprSnafu,
-    UnsupportedMatcherOpSnafu, ValueNotFoundSnafu, ZeroRangeSelectorSnafu, ZeroSubqueryStepSnafu,
+    RangeVectorInRangeQuerySnafu, RankingWindowLabelLimitSnafu, Result,
+    SubqueryTimestampOutOfRangeSnafu, TableNameNotFoundSnafu, TimeIndexNotFoundSnafu,
+    UnexpectedPlanExprSnafu, UnexpectedTokenSnafu, UniqueMatchGroupLabelLimitSnafu,
+    UnknownTableSnafu, UnsupportedExprSnafu, UnsupportedMatcherOpSnafu, ValueNotFoundSnafu,
+    ZeroRangeSelectorSnafu, ZeroSubqueryStepSnafu,
 };
 use crate::promql::label_values::signed_millis_since_epoch;
 use crate::query_engine::QueryEngineState;
@@ -165,9 +166,9 @@ const OR_HISTOGRAM_FIELD_PREFIX: &str = "__promql_or_histogram_";
 const TIMESTAMP_VALUE_PREFIX: &str = "__promql_timestamp_value_";
 /// Per-match-group row count the vector matching cardinality check is built on.
 const MATCH_GROUP_COUNT_COLUMN: &str = "__promql_match_group_count";
-/// Label columns a legacy uniqueness window may partition by, excluding the time index.
+/// Label columns a legacy window may partition by, excluding the time index.
 /// The window's planning cost grows steeply with the label count.
-const MAX_UNIQUE_MATCH_GROUP_LABELS: usize = 128;
+const MAX_LEGACY_WINDOW_LABELS: usize = 128;
 
 /// Threshold for scatter scan mode
 const MAX_SCATTER_POINTS: i64 = 400;
@@ -403,8 +404,8 @@ impl PromPlanner {
     }
 
     /// [`Self::stmt_to_plan_with_annotations`], with `legacy_layout_only` stating that the caller
-    /// only reads the columns the plan publishes and discards it, so the uniqueness window label
-    /// limit is not applied.
+    /// only reads the columns the plan publishes and discards it, so the legacy window label limit
+    /// is not applied.
     pub(crate) async fn stmt_to_plan_with_annotations_and_guard(
         table_provider: DfTableSourceProvider,
         stmt: &EvalStmt,
@@ -1166,7 +1167,14 @@ impl PromPlanner {
         });
         self.ctx.use_tsid = input_has_tsid;
 
-        let group_exprs = self.agg_modifier_to_col(input.schema(), modifier, false)?;
+        // Repeating a label or naming the time index in `by(...)` must not duplicate the
+        // ranking window partition keys or its outer sort keys.
+        let mut seen_group_exprs = HashSet::new();
+        let group_exprs: Vec<DfExpr> = self
+            .agg_modifier_to_col(input.schema(), modifier, false)?
+            .into_iter()
+            .filter(|expr| seen_group_exprs.insert(expr.clone()))
+            .collect();
 
         let mut input = input;
         if let Some((float_column, histogram_column)) =
@@ -5391,6 +5399,10 @@ impl PromPlanner {
         Ok(expr)
     }
 
+    fn exceeds_legacy_window_label_limit(&self, labels: usize) -> bool {
+        !self.ctx.legacy_layout_only && labels > MAX_LEGACY_WINDOW_LABELS
+    }
+
     /// Create [DfExpr::WindowFunction] expr for each value column with given window function.
     ///
     fn create_window_exprs(
@@ -5407,6 +5419,17 @@ impl PromPlanner {
         );
 
         assert!(matches!(op.id(), token::T_TOPK | token::T_BOTTOMK));
+
+        // The partition keys are deduplicated before the window is built and always carry the
+        // time index once, so the distinct non-time expressions are the partition labels.
+        let partition_labels = group_exprs.len().saturating_sub(1);
+        if self.exceeds_legacy_window_label_limit(partition_labels) {
+            return RankingWindowLabelLimitSnafu {
+                actual: partition_labels,
+                limit: MAX_LEGACY_WINDOW_LABELS,
+            }
+            .fail();
+        }
 
         let asc = matches!(op.id(), token::T_BOTTOMK);
 
@@ -6200,10 +6223,10 @@ impl PromPlanner {
         time_index_expr: DfExpr,
         violation: MatchGroupViolation,
     ) -> Result<LogicalPlan> {
-        if !self.ctx.legacy_layout_only && group_labels.len() > MAX_UNIQUE_MATCH_GROUP_LABELS {
+        if self.exceeds_legacy_window_label_limit(group_labels.len()) {
             return UniqueMatchGroupLabelLimitSnafu {
                 actual: group_labels.len(),
-                limit: MAX_UNIQUE_MATCH_GROUP_LABELS,
+                limit: MAX_LEGACY_WINDOW_LABELS,
             }
             .fail();
         }
