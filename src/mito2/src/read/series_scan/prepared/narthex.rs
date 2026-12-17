@@ -344,7 +344,7 @@ impl MetadataTagPlan {
                     }
                     ids.sort_unstable();
                     ids.dedup();
-                    let mut allowed = allowed_table_ids.to_vec();
+                    let mut allowed = allowed_table_ids.clone();
                     allowed.sort_unstable();
                     allowed.dedup();
                     ids == allowed
