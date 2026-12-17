@@ -259,9 +259,12 @@ impl ParquetOutput {
     pub(crate) fn buffered_bytes(&self) -> usize {
         match &self.sink {
             ParquetSink::Packed(packed) => packed.buffered_bytes(),
-            ParquetSink::Object { .. } => {
-                upload_retained_bytes(self.written, DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize)
-            }
+            ParquetSink::Object { store, .. } => upload_retained_bytes(
+                store,
+                self.creation == ParquetCreationPolicy::IfNotExists,
+                self.written,
+                DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize,
+            ),
         }
     }
 

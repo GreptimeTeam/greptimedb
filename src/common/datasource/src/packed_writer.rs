@@ -364,7 +364,12 @@ impl PackedTableWriter {
     /// Returns the encoded bytes this stream retains in memory until it finishes.
     pub fn buffered_bytes(&self) -> usize {
         match &self.standalone {
-            Some(upload) => upload_retained_bytes(upload.length, upload.limits.part),
+            Some(upload) => upload_retained_bytes(
+                &upload.store,
+                upload.conditional,
+                upload.length,
+                upload.limits.part,
+            ),
             None => self.buffer.capacity(),
         }
     }
@@ -441,14 +446,28 @@ impl PackedTableWriter {
 
 /// Returns the bytes OpenDAL retains for an open upload of `length` bytes that
 /// has a concurrency of one. It queues the last part until more bytes arrive,
-/// and multipart backends also hold back the part before it.
-pub(crate) fn upload_retained_bytes(length: u64, part: usize) -> usize {
+/// and the backend holds back the parts before it: two for the resumable upload
+/// that GCS uses for conditional writes, one for every other multipart writer.
+///
+/// `secure_fs` reports the same scheme as OpenDAL's `fs`, so it is charged for a
+/// held part although it only keeps the tail of its last write.
+pub(crate) fn upload_retained_bytes(
+    store: &ObjectStore,
+    conditional: bool,
+    length: u64,
+    part: usize,
+) -> usize {
     let part = part as u64;
     let queued = match length % part {
         0 => part,
         tail => tail,
     };
-    length.min(queued + part) as usize
+    let held = if conditional && store.info().scheme() == "gcs" {
+        2 * part
+    } else {
+        part
+    };
+    length.min(queued + held) as usize
 }
 
 fn check_cancelled(token: Option<&CancellationToken>) -> Result<()> {
@@ -469,12 +488,16 @@ mod tests {
     use object_store::layers::mock::{
         Metadata, MockLayerBuilder, MockWriterFactory, ObservedWriter, WriterObservations, oio,
     };
+    use object_store::services;
+    use object_store::test_util::{MockHttpServer, http_response};
     use parquet::arrow::ParquetRecordBatchStreamBuilder;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
     use super::*;
     use crate::file_format::parquet::packed_reader::{PackReadWindows, PackedParquetReader};
-    use crate::parquet_writer::{ParquetFileWriter, ParquetWriterLimits};
+    use crate::parquet_writer::{
+        ParquetCreationPolicy, ParquetFileWriter, ParquetOutput, ParquetWriterLimits,
+    };
 
     #[tokio::test]
     async fn independent_streams_empty_and_spilled_roundtrip() {
@@ -608,6 +631,147 @@ mod tests {
         table.write(vec![0; 1000].into()).await.unwrap();
         table.write(vec![0; 1].into()).await.unwrap();
         assert_eq!(table.buffered_bytes(), 1001);
+    }
+
+    /// Counts the bytes of its allocation as live until the last reference drops.
+    struct LiveBytes(Vec<u8>, Arc<AtomicU64>);
+
+    impl LiveBytes {
+        fn allocate(len: usize, live: &Arc<AtomicU64>) -> Bytes {
+            live.fetch_add(len as u64, Ordering::SeqCst);
+            Bytes::from_owner(Self(vec![0; len], live.clone()))
+        }
+    }
+
+    impl AsRef<[u8]> for LiveBytes {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    impl Drop for LiveBytes {
+        fn drop(&mut self) {
+            self.1.fetch_sub(self.0.len() as u64, Ordering::SeqCst);
+        }
+    }
+
+    /// Serves the multipart uploads of S3 and the resumable uploads of GCS.
+    async fn upload_server() -> MockHttpServer {
+        MockHttpServer::start(|head| {
+            let header = |name: &str| {
+                head.lines().find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case(name)
+                        .then(|| value.trim().to_string())
+                })
+            };
+            if head.starts_with("POST") && head.contains("uploadType=resumable") {
+                let location = format!("http://{}/session", header("host").unwrap());
+                http_response("200 OK", &[("location", location)], "")
+            } else if let Some(range) = header("content-range") {
+                let end = range.split(['-', '/']).nth(1).unwrap();
+                let range = format!("bytes=0-{end}");
+                http_response("308 Permanent Redirect", &[("range", range)], "")
+            } else if head.starts_with("POST") {
+                let body = "<InitiateMultipartUploadResult><UploadId>id</UploadId>\
+                            </InitiateMultipartUploadResult>";
+                http_response("200 OK", &[], body)
+            } else {
+                http_response("200 OK", &[("etag", "\"etag\"".into())], "")
+            }
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn uploads_report_the_parts_their_backend_retains() {
+        let server = upload_server().await;
+        let endpoint = format!("http://127.0.0.1:{}", server.port);
+        let directory = common_test_util::temp_dir::create_temp_dir("upload-retention");
+        let gcs = ObjectStore::new(
+            services::Gcs::default()
+                .bucket("bucket")
+                .endpoint(&endpoint)
+                .skip_signature(),
+        )
+        .unwrap();
+        let s3 = ObjectStore::new(
+            services::S3::default()
+                .bucket("bucket")
+                .endpoint(&endpoint)
+                .region("region")
+                .skip_signature(),
+        )
+        .unwrap();
+        let fs = ObjectStore::new(services::Fs::default().root(directory.path().to_str().unwrap()))
+            .unwrap();
+
+        // Retained parts after 1, 2, 3, 4 and 5 written parts.
+        for (name, store, creation, retained_parts) in [
+            (
+                "conditional gcs",
+                &gcs,
+                ParquetCreationPolicy::IfNotExists,
+                [1, 2, 3, 3, 3],
+            ),
+            (
+                "gcs",
+                &gcs,
+                ParquetCreationPolicy::Overwrite,
+                [1, 2, 2, 2, 2],
+            ),
+            (
+                "conditional s3",
+                &s3,
+                ParquetCreationPolicy::IfNotExists,
+                [1, 2, 2, 2, 2],
+            ),
+            (
+                "conditional fs",
+                &fs,
+                ParquetCreationPolicy::IfNotExists,
+                [1, 2, 2, 2, 2],
+            ),
+        ] {
+            let live = Arc::new(AtomicU64::new(0));
+            let mut output = ParquetOutput::open(store.clone(), "file", 1, creation)
+                .await
+                .unwrap();
+            for parts in retained_parts {
+                output
+                    .write(LiveBytes::allocate(WRITE_BYTES, &live))
+                    .await
+                    .unwrap();
+                let expected = parts * WRITE_BYTES;
+                assert_eq!(output.buffered_bytes(), expected, "{name}");
+                // The HTTP client may release a sent body after its response arrives.
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while live.load(Ordering::SeqCst) != expected as u64 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{name} retains {live:?}, not {expected}"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn spilled_tables_report_conditional_gcs_parts() {
+        let server = upload_server().await;
+        let store = ObjectStore::new(
+            services::Gcs::default()
+                .bucket("bucket")
+                .endpoint(&format!("http://127.0.0.1:{}", server.port))
+                .skip_signature(),
+        )
+        .unwrap();
+        let shared = PackedWriter::new(store).unwrap();
+        let mut table = PackedTableWriter::new(shared, "t".into(), 0, true);
+        for parts in [1, 2, 3, 3] {
+            table.write(vec![0; WRITE_BYTES].into()).await.unwrap();
+            assert_eq!(table.buffered_bytes(), parts * WRITE_BYTES);
+        }
     }
 
     #[tokio::test]
