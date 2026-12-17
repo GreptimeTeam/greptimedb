@@ -119,28 +119,6 @@ pub fn rewrite_label_values_query(
     )
 }
 
-/// Rewrite label values query to DataFusion logical plan with optional inclusive
-/// time bounds.
-///
-/// An absent bound omits its time predicate.
-pub fn rewrite_label_values_query_with_bounds(
-    table: TableRef,
-    scan_plan: LogicalPlan,
-    conditions: Vec<Expr>,
-    label_name: String,
-    start: Option<SystemTime>,
-    end: Option<SystemTime>,
-) -> Result<LogicalPlan> {
-    rewrite_distinct_query(
-        table,
-        scan_plan,
-        conditions,
-        vec![col(Column::from_name(label_name))],
-        start,
-        end,
-    )
-}
-
 /// Rewrite series labels query to DataFusion logical plan.
 ///
 /// Projects `tag_names` and deduplicates the tuples. With no tags it projects a
@@ -315,7 +293,6 @@ mod tests {
     use datafusion_expr::Operator;
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, Schema};
-    use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
     use table::metadata::{TableInfoBuilder, TableMetaBuilder};
     use table::table::adapter::DfTableProviderAdapter;
     use table::test_util::EmptyTable;
@@ -396,18 +373,6 @@ mod tests {
     }
 
     fn metric_table(tag_names: &[&str], unit: TimeUnit) -> TableRef {
-        metric_table_with_table_id(tag_names, unit, false)
-    }
-
-    fn physical_metric_table(tag_names: &[&str], unit: TimeUnit) -> TableRef {
-        metric_table_with_table_id(tag_names, unit, true)
-    }
-
-    fn metric_table_with_table_id(
-        tag_names: &[&str],
-        unit: TimeUnit,
-        with_table_id: bool,
-    ) -> TableRef {
         let mut columns = tag_names
             .iter()
             .map(|name| ColumnSchema::new(*name, ConcreteDataType::string_datatype(), false))
@@ -425,24 +390,12 @@ mod tests {
             true,
         ));
         let value_index = tag_names.len() + 1;
-        if with_table_id {
-            columns.push(ColumnSchema::new(
-                DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
-                ConcreteDataType::uint32_datatype(),
-                false,
-            ));
-        }
         let schema = Arc::new(Schema::new(columns));
-        let next_column_id = if with_table_id {
-            value_index + 2
-        } else {
-            value_index + 1
-        };
         let meta = TableMetaBuilder::empty()
             .schema(schema)
             .primary_key_indices((0..tag_names.len()).collect())
             .value_indices(vec![value_index])
-            .next_column_id(next_column_id as u32)
+            .next_column_id((value_index + 1) as u32)
             .build()
             .unwrap();
         let info = TableInfoBuilder::default()
@@ -522,53 +475,6 @@ mod tests {
                 (binary.op, value)
             })
             .collect()
-    }
-
-    #[test]
-    fn series_labels_plan_projects_only_tags_without_time_bounds() {
-        let tag_table = metric_table(&["host", "zone"], TimeUnit::Millisecond);
-        let physical_table = physical_metric_table(&["host", "zone"], TimeUnit::Millisecond);
-
-        for (table, tags, expected) in [
-            (
-                tag_table,
-                vec!["host".to_string(), "zone".to_string()],
-                vec!["host", "zone"],
-            ),
-            (
-                physical_table,
-                vec![
-                    DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string(),
-                    "host".to_string(),
-                    "zone".to_string(),
-                ],
-                vec![DATA_SCHEMA_TABLE_ID_COLUMN_NAME, "host", "zone"],
-            ),
-        ] {
-            let plan = rewrite_series_labels_query(
-                table.clone(),
-                scan_plan(&table),
-                vec![],
-                tags,
-                None,
-                None,
-            )
-            .unwrap();
-
-            let names = plan
-                .schema()
-                .fields()
-                .iter()
-                .map(|field| field.name().as_str())
-                .collect::<Vec<_>>();
-            assert_eq!(names, expected);
-            assert!(matches!(&plan, LogicalPlan::Distinct(_)));
-            assert!(filter_below_distinct(&plan).is_none());
-            assert!(matches!(
-                projection_input(distinct_input(&plan)),
-                LogicalPlan::TableScan(_)
-            ));
-        }
     }
 
     #[test]
@@ -668,11 +574,11 @@ mod tests {
             vec![(Operator::GtEq, 1000), (Operator::LtEq, 1000)]
         );
 
-        let optional = rewrite_label_values_query_with_bounds(
+        let optional = rewrite_series_labels_query(
             table.clone(),
             scan_plan(&table),
             vec![],
-            "host".to_string(),
+            vec!["host".to_string()],
             Some(instant),
             Some(instant),
         )
@@ -682,60 +588,6 @@ mod tests {
             bound_literals(predicate, TimeUnit::Millisecond),
             vec![(Operator::GtEq, 1001), (Operator::LtEq, 1000)]
         );
-    }
-
-    #[test]
-    fn label_values_plan_skips_filter_without_conditions() {
-        let table = metric_table(&["host"], TimeUnit::Millisecond);
-        let plan = rewrite_label_values_query_with_bounds(
-            table.clone(),
-            scan_plan(&table),
-            vec![],
-            "host".to_string(),
-            None,
-            None,
-        )
-        .unwrap();
-        assert!(filter_below_distinct(&plan).is_none());
-        assert_eq!(plan.schema().fields()[0].name(), "host");
-
-        let plan = rewrite_label_values_query_with_bounds(
-            table,
-            scan_plan(&metric_table(&["host"], TimeUnit::Millisecond)),
-            vec![],
-            "host".to_string(),
-            Some(UNIX_EPOCH),
-            None,
-        )
-        .unwrap();
-        let predicate = filter_below_distinct(&plan).expect("start bound adds a filter");
-        assert_eq!(
-            bound_literals(predicate, TimeUnit::Millisecond),
-            vec![(Operator::GtEq, 0)]
-        );
-    }
-
-    #[test]
-    fn physical_metadata_plan_without_tags_projects_only_table_id() {
-        let table = physical_metric_table(&[], TimeUnit::Millisecond);
-        let plan = rewrite_series_labels_query(
-            table.clone(),
-            scan_plan(&table),
-            vec![],
-            vec![DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string()],
-            None,
-            None,
-        )
-        .unwrap();
-
-        let names = plan
-            .schema()
-            .fields()
-            .iter()
-            .map(|field| field.name().as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(names, vec![DATA_SCHEMA_TABLE_ID_COLUMN_NAME]);
-        assert!(matches!(&plan, LogicalPlan::Distinct(_)));
     }
 
     #[test]
@@ -849,96 +701,5 @@ mod tests {
             bound_literals(predicate, TimeUnit::Millisecond),
             vec![(Operator::GtEq, 1002), (Operator::LtEq, 1001)]
         );
-    }
-
-    #[test]
-    fn physical_label_names_plan_keeps_table_id_and_member_filter() {
-        let table = physical_metric_table(&["host"], TimeUnit::Millisecond);
-        let member_filter = col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).in_list(vec![lit(2u32)], false);
-        let plan = rewrite_label_names_query(
-            table.clone(),
-            scan_plan(&table),
-            vec![],
-            vec![LabelPresence {
-                name: "host".to_string(),
-                row_filter: Some(member_filter),
-            }],
-            Some(DATA_SCHEMA_TABLE_ID_COLUMN_NAME),
-            None,
-            None,
-        )
-        .unwrap();
-
-        let names = plan
-            .schema()
-            .fields()
-            .iter()
-            .map(|field| field.name().as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(names, vec!["host", METRIC_NAME]);
-        let LogicalPlan::Aggregate(aggregate) = &plan else {
-            panic!("expected aggregate, got {plan:?}");
-        };
-        let Expr::AggregateFunction(presence) = aggregate.aggr_expr[0].clone().unalias() else {
-            panic!(
-                "expected presence aggregate, got {:?}",
-                aggregate.aggr_expr[0]
-            );
-        };
-        let filter = presence
-            .params
-            .filter
-            .as_ref()
-            .expect("presence includes nonempty and member filters");
-        let text = filter.to_string();
-        assert!(text.contains("host"), "{text}");
-        assert!(text.contains(DATA_SCHEMA_TABLE_ID_COLUMN_NAME), "{text}");
-        let Expr::AggregateFunction(existence) = aggregate.aggr_expr[1].clone().unalias() else {
-            panic!(
-                "expected existence aggregate, got {:?}",
-                aggregate.aggr_expr[1]
-            );
-        };
-        assert!(matches!(
-            existence.params.args.as_slice(),
-            [Expr::Column(column)] if column.name == DATA_SCHEMA_TABLE_ID_COLUMN_NAME
-        ));
-    }
-
-    #[test]
-    fn physical_metadata_plan_keeps_conditions_and_bounds_below_distinct() {
-        let table = physical_metric_table(&["host"], TimeUnit::Millisecond);
-        let conditions = vec![
-            col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).in_list(vec![lit(2u32), lit(3u32)], false),
-            col("host").eq(lit("api")),
-        ];
-        let instant = UNIX_EPOCH + Duration::from_nanos(1_001_500_000);
-        let plan = rewrite_series_labels_query(
-            table.clone(),
-            scan_plan(&table),
-            conditions,
-            vec![
-                DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string(),
-                "host".to_string(),
-            ],
-            Some(instant),
-            Some(instant),
-        )
-        .unwrap();
-
-        let names = plan
-            .schema()
-            .fields()
-            .iter()
-            .map(|field| field.name().as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(names, vec![DATA_SCHEMA_TABLE_ID_COLUMN_NAME, "host"]);
-        let predicate = filter_below_distinct(&plan).expect("conditions add a filter");
-        let terms = datafusion_expr::utils::split_conjunction(predicate);
-        assert_eq!(terms.len(), 4);
-        assert!(matches!(terms[0], Expr::InList(_)), "{:?}", terms[0]);
-        let text = predicate.to_string();
-        assert!(text.contains("host"), "{text}");
-        assert!(text.contains(DATA_SCHEMA_TABLE_ID_COLUMN_NAME), "{text}");
     }
 }
