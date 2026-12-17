@@ -52,6 +52,7 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, Distribution, ExecutionPlan, InputDistributionRequirements,
     Partitioning, PlanProperties, SendableRecordBatchStream,
 };
+use datatypes::data_type::ConcreteDataType;
 use datatypes::error::InvalidSeriesSnafu;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::{
@@ -59,12 +60,14 @@ use datatypes::series::frame::{
 };
 use datatypes::series::raw::RawSeriesChunk;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
+use datatypes::value::Value;
 use futures::{Stream, StreamExt};
 use greptime_proto::substrait_extension::RawSeriesSource as RawSeriesSourceProto;
-use mito_codec::row_converter::SparseOffsetsCache;
-use mito_codec::row_converter::sparse::SparsePrimaryKeyView;
+use mito_codec::error::InvalidDensePrimaryKeySnafu;
+use mito_codec::row_converter::{DensePrimaryKeyCodec, SortField, SparsePrimaryKeyCodec};
 use prost::Message;
 use store_api::region_engine::{RawLabelSource, RawSeriesStream, SendableRawSeriesStream};
+use store_api::storage::consts::ReservedColumnId;
 use table::table::scan::SeriesScanExec;
 
 use crate::extension_plan::series_execution::{
@@ -129,8 +132,8 @@ impl RawSeriesSource {
         })
     }
 
-    /// Binds one scan to several logical metric tables on one physical table. Each chunk's sparse
-    /// primary key supplies its logical table id, which selects the metric name for its labels.
+    /// Binds one scan to several logical metric tables on one physical table. Each chunk's
+    /// primary key names its logical table id, which selects the metric name for its labels.
     ///
     /// The binding list is kept query-side and is not part of the wire binding; a serialized source
     /// carries the placeholder name and tags for the region scan, and a distributed planner puts
@@ -508,8 +511,8 @@ pub(super) fn typed_scan_chunks(
     ))
 }
 
-/// Restores each chunk's metric name from its sparse primary-key table id before downstream
-/// label-set merging can see the names.
+/// Restores each chunk's metric name from the reserved table id in its primary key, whether the
+/// metric key is sparse or dense, before downstream label-set merging can see the names.
 fn restore_bound_names(
     chunks: SendableRawSeriesStream,
     bindings: Arc<[(u32, Arc<str>)]>,
@@ -519,11 +522,21 @@ fn restore_bound_names(
     }
     let schema = Arc::clone(chunks.schema());
     let ordering = chunks.ordering();
-    let mut cache = SparseOffsetsCache::new();
+    let dense = DensePrimaryKeyCodec::with_fields(vec![
+        (
+            ReservedColumnId::table_id(),
+            SortField::new(ConcreteDataType::uint32_datatype()),
+        ),
+        (
+            ReservedColumnId::tsid(),
+            SortField::new(ConcreteDataType::uint64_datatype()),
+        ),
+    ]);
+    let sparse = SparsePrimaryKeyCodec::schemaless();
     let chunks: SendableSeriesStream = chunks
         .map(move |item| {
             item.and_then(|mut chunk| {
-                restore_chunk_bound_name(&mut chunk, &bindings, &mut cache)
+                restore_chunk_bound_name(&mut chunk, &bindings, &dense, &sparse)
                     .map(|()| HandedSeriesChunk::uncharged(SeriesChunk::Raw(chunk)))
             })
         })
@@ -535,13 +548,43 @@ fn restore_bound_names(
     })
 }
 
+/// Returns the logical table id from a sparse or dense metric primary key, validating its reserved
+/// `(__table_id, __tsid)` prefix without retrying a malformed layout as the other.
+fn metric_series_table_id(
+    key: &[u8],
+    dense: &DensePrimaryKeyCodec,
+    sparse: &SparsePrimaryKeyCodec,
+) -> mito_codec::error::Result<u32> {
+    if key.starts_with(&ReservedColumnId::table_id().to_be_bytes()) {
+        return sparse.decode_ids(key).map(|(table_id, _)| table_id);
+    }
+    let mut fields = dense.decode_dense_iter(key);
+    let table_id = match fields.next().transpose()? {
+        Some((_, Value::UInt32(table_id))) => table_id,
+        _ => {
+            return InvalidDensePrimaryKeySnafu {
+                reason: "metric primary key requires non-null UInt32 __table_id",
+            }
+            .fail();
+        }
+    };
+    match fields.next().transpose()? {
+        Some((_, Value::UInt64(_))) => Ok(table_id),
+        _ => InvalidDensePrimaryKeySnafu {
+            reason: "metric primary key requires non-null UInt64 __tsid",
+        }
+        .fail(),
+    }
+}
+
 fn restore_chunk_bound_name(
     chunk: &mut RawSeriesChunk,
     bindings: &[(u32, Arc<str>)],
-    cache: &mut SparseOffsetsCache,
+    dense: &DensePrimaryKeyCodec,
+    sparse: &SparsePrimaryKeyCodec,
 ) -> std::result::Result<(), BoxedError> {
-    let view = SparsePrimaryKeyView::new(&chunk.primary_key, cache).map_err(BoxedError::new)?;
-    let table_id = view.table_id();
+    let table_id =
+        metric_series_table_id(&chunk.primary_key, dense, sparse).map_err(BoxedError::new)?;
     let Ok(index) = bindings.binary_search_by_key(&table_id, |(id, _)| *id) else {
         return Err(BoxedError::new(
             InvalidSeriesSnafu {
@@ -889,12 +932,15 @@ pub(crate) mod tests {
     use datatypes::series::time::{EvalGrid, GridSpec};
     use datatypes::series::{Label, SeriesLabels};
     use futures::TryStreamExt;
-    use mito_codec::row_converter::{DensePrimaryKeyCodec, PrimaryKeyCodec, SortField};
+    use mito_codec::row_converter::{
+        DensePrimaryKeyCodec, PrimaryKeyCodec, SortField, SparsePrimaryKeyCodec,
+    };
     use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder, RegionMetadataRef};
     use store_api::region_engine::{
         BoundTag, PrepareRequest, QueryScanContext, RegionScanner, ScannerProperties,
         SendableRawSeriesStream,
     };
+    use store_api::storage::consts::ReservedColumnId;
     use store_api::storage::{RegionId, ScanRequest};
     use table::table::scan::RegionScanExec;
 
@@ -990,6 +1036,69 @@ pub(crate) mod tests {
         let mut bytes = fixture;
         bytes.extend([0x28, 0x01]);
         assert!(RawSeriesSource::deserialize(&bytes).is_ok());
+    }
+
+    #[tokio::test]
+    async fn restore_bound_names_reads_sparse_and_dense_metric_keys() {
+        let bindings: Arc<[(u32, Arc<str>)]> = Arc::from([
+            (1025, Arc::from("legacy_dense_a")),
+            (1026, Arc::from("legacy_dense_b")),
+        ]);
+        let dense = dense_metric_key(1025, Some(42));
+        let sparse = sparse_metric_key(1026, 43);
+        let mut restored =
+            restore_bound_names(bound_chunks(vec![dense.clone(), sparse.clone()]), bindings);
+
+        let first = restored.next().await.unwrap().unwrap();
+        assert_eq!(
+            first.metric.as_ref().and_then(|metric| metric.name()),
+            Some("legacy_dense_a")
+        );
+        assert_eq!(first.primary_key.as_slice(), dense.as_slice());
+        let second = restored.next().await.unwrap().unwrap();
+        assert_eq!(
+            second.metric.as_ref().and_then(|metric| metric.name()),
+            Some("legacy_dense_b")
+        );
+        assert_eq!(second.primary_key.as_slice(), sparse.as_slice());
+        assert!(restored.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn restore_bound_names_rejects_malformed_metric_key_prefixes() {
+        let bindings: Arc<[(u32, Arc<str>)]> = Arc::from([(1025, Arc::from("legacy_dense_a"))]);
+
+        let corrupt_sparse = {
+            let mut key = sparse_metric_key(1025, 42);
+            key[9..13].copy_from_slice(&1u32.to_be_bytes());
+            key
+        };
+        let mut truncated_dense_tsid = dense_metric_key(1025, Some(42));
+        truncated_dense_tsid.truncate(8);
+        for key in [
+            dense_metric_key(1025, None),
+            corrupt_sparse,
+            vec![0x02, 0, 0, 0],
+            truncated_dense_tsid,
+        ] {
+            let mut restored = restore_bound_names(bound_chunks(vec![key]), Arc::clone(&bindings));
+            assert!(
+                restored.next().await.unwrap().is_err(),
+                "a malformed metric key was accepted"
+            );
+        }
+
+        let mut restored = restore_bound_names(
+            bound_chunks(vec![dense_metric_key(9999, Some(42))]),
+            bindings,
+        );
+        let error = restored.next().await.unwrap().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("names no bound logical table id 9999"),
+            "{error}"
+        );
     }
 
     /// The region layout the fixtures below scan: the tag `host`, the time index and one field.
@@ -1386,6 +1495,68 @@ pub(crate) mod tests {
             true,
         )
         .expect("a legal raw chunk")
+    }
+
+    /// Actual dense bytes of the metric key `(__table_id, __tsid, host)`.
+    fn dense_metric_key(table_id: u32, tsid: Option<u64>) -> Vec<u8> {
+        let codec = DensePrimaryKeyCodec::with_fields(vec![
+            (
+                ReservedColumnId::table_id(),
+                SortField::new(ConcreteDataType::uint32_datatype()),
+            ),
+            (
+                ReservedColumnId::tsid(),
+                SortField::new(ConcreteDataType::uint64_datatype()),
+            ),
+            (1, SortField::new(ConcreteDataType::string_datatype())),
+        ]);
+        let mut bytes = Vec::new();
+        codec
+            .encode_values(
+                &[
+                    (ReservedColumnId::table_id(), Value::UInt32(table_id)),
+                    (
+                        ReservedColumnId::tsid(),
+                        tsid.map(Value::UInt64).unwrap_or(Value::Null),
+                    ),
+                    (1, Value::String("api".into())),
+                ],
+                &mut bytes,
+            )
+            .expect("a dense metric key");
+        bytes
+    }
+
+    /// Actual sparse bytes of the same metric key.
+    fn sparse_metric_key(table_id: u32, tsid: u64) -> Vec<u8> {
+        let codec = SparsePrimaryKeyCodec::schemaless();
+        let mut bytes = Vec::new();
+        codec
+            .encode_internal(table_id, tsid, &mut bytes)
+            .expect("a sparse metric prefix");
+        codec
+            .encode_raw_tag_value([(1, b"api".as_slice())].into_iter(), &mut bytes)
+            .expect("a sparse metric tag");
+        bytes
+    }
+
+    /// A raw-series stream of explicit-label chunks carrying `keys` as primary keys.
+    fn bound_chunks(keys: Vec<Vec<u8>>) -> SendableRawSeriesStream {
+        let chunks: Vec<RawSeriesChunk> = keys
+            .into_iter()
+            .map(|key| {
+                let mut chunk = fixture_chunk(Some(labels_of("a")));
+                chunk.primary_key = Buffer::from(key);
+                chunk
+            })
+            .collect();
+        Box::pin(RawChunks {
+            schema: series_schema(&declared_fields()),
+            label_source: RawLabelSource::Explicit,
+            label_decode_spec: None,
+            ordering: SeriesOrdering::Contiguous,
+            chunks,
+        })
     }
 
     /// The frame this node publishes for `fields`.

@@ -200,11 +200,13 @@ struct DiscoveredGroupKey {
     time: String,
 }
 
-/// Whether a physical metric-engine table encodes its primary keys sparsely.
+/// Whether a physical metric-engine table's discovered metrics share one scan.
 ///
-/// The metric engine defaults its data regions to sparse encoding, so only an explicit non-sparse
-/// value opts out. A legacy partition-tree value applies when the top-level option is absent.
-fn metric_table_is_sparse(table_info: &table::metadata::TableInfo) -> bool {
+/// The metric engine defaults its data regions to sparse encoding, but an absent option is not
+/// proof of sparse storage: a table created before the option existed may use dense keys, which
+/// the bound-key reader also decodes. Only an explicit non-sparse value opts out, and a legacy
+/// partition-tree value applies when the top-level option is absent.
+fn metric_table_shares_discovered_scan(table_info: &table::metadata::TableInfo) -> bool {
     let options = &table_info.meta.options.extra_options;
     match options
         .get(PRIMARY_KEY_ENCODING)
@@ -603,7 +605,7 @@ impl PromPlanner {
                 let info = table.table_info();
                 if info.meta.engine == METRIC_ENGINE_NAME
                     && info.is_physical_table()
-                    && metric_table_is_sparse(&info)
+                    && metric_table_shares_discovered_scan(&info)
                 {
                     Some(DiscoveredGroupKey {
                         catalog: info.catalog_name.clone(),
