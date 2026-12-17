@@ -593,7 +593,12 @@ impl TableExporter {
             for table_id in tables {
                 self.close_spilled_table(table_id).await?;
             }
-            self.spill.lock().remove(bucket);
+            let spill = self.spill.clone();
+            self.run_blocking(move || {
+                spill.lock().remove(bucket);
+                Ok(())
+            })
+            .await?;
         }
         Ok(())
     }
@@ -818,8 +823,8 @@ impl TableExporter {
             .await
     }
 
-    /// Cancels and awaits all tasks, then aborts the open files. Returns the first
-    /// error that is not a cancellation.
+    /// Cancels and awaits all tasks, then aborts the open files and deletes the spill
+    /// files. Returns the first error that is not a cancellation.
     async fn abort(mut self, error: error::Error) -> error::Error {
         self.token.cancel();
         let mut first_error = Some(error);
@@ -840,6 +845,11 @@ impl TableExporter {
             {
                 file.abort().await;
             }
+        }
+        let spill = self.spill;
+        let removed = common_runtime::spawn_blocking_global(move || spill.lock().remove_all());
+        if let Err(error) = removed.await.context(error::JoinTaskSnafu) {
+            retain_error(&mut first_error, error);
         }
         first_error.unwrap_or_else(|| error::LogicalTableExportCancelledSnafu.build())
     }
@@ -913,6 +923,18 @@ struct SmallTable {
 
 impl SmallTable {
     async fn write(self, token: CancellationToken) -> Result<OutputBufferCharge> {
+        let mut batches = self.rows;
+        // Nothing may fail before the reader is on the blocking runtime, since dropping
+        // it may delete the spill file.
+        if let Some(SpilledRows { reader, permit, .. }) = self.spilled {
+            let spilled = common_runtime::spawn_blocking_global(move || reader.read())
+                .await
+                .context(error::JoinTaskSnafu)??;
+            let spilled = spilled
+                .into_iter()
+                .map(|batch| ChargedBatch::new(batch, permit.clone()));
+            batches.splice(0..0, spilled);
+        }
         check_cancelled(&token)?;
         let (mut file, encoder) = open_file(
             &self.destination,
@@ -927,16 +949,6 @@ impl SmallTable {
             let Some(memory) = self.encode else {
                 return Ok(());
             };
-            let mut batches = self.rows;
-            if let Some(SpilledRows { reader, permit, .. }) = self.spilled {
-                let spilled = common_runtime::spawn_blocking_global(move || reader.read())
-                    .await
-                    .context(error::JoinTaskSnafu)??;
-                let spilled = spilled
-                    .into_iter()
-                    .map(|batch| ChargedBatch::new(batch, permit.clone()));
-                batches.splice(0..0, spilled);
-            }
             let job = EncodeJob {
                 table_id: self.table_id,
                 encoder,
@@ -957,7 +969,9 @@ impl SmallTable {
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::path::Path;
+    use std::pin::Pin;
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -975,6 +989,7 @@ mod tests {
     use common_datasource::packed_writer::{MAX_RETAINED_BYTES, PackedWriter, PackedWriterRef};
     use common_recordbatch::adapter::RecordBatchStreamAdapter;
     use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+    use datafusion::execution::{DiskManager, SpillFile, SpillWriter, TempFileFactory};
     use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use datafusion_common::config::SpillCompression;
     use futures::Stream;
@@ -1315,6 +1330,76 @@ mod tests {
         }
     }
 
+    /// Creates spill files that count their deletions on threads that must not block.
+    struct TrackedSpillFiles {
+        disk: Arc<DiskManager>,
+        async_deletions: Arc<AtomicUsize>,
+    }
+
+    impl TempFileFactory for TrackedSpillFiles {
+        fn create_temp_file(
+            &self,
+            description: &str,
+        ) -> datafusion::error::Result<Arc<dyn SpillFile>> {
+            Ok(Arc::new(TrackedSpillFile {
+                file: self.disk.create_tmp_file(description)?,
+                async_deletions: self.async_deletions.clone(),
+            }))
+        }
+    }
+
+    struct TrackedSpillFile {
+        file: Arc<dyn SpillFile>,
+        async_deletions: Arc<AtomicUsize>,
+    }
+
+    impl Drop for TrackedSpillFile {
+        fn drop(&mut self) {
+            // Tokio panics if a thread that runs async tasks blocks on a future.
+            let runtime = tokio::runtime::Handle::current();
+            let block = AssertUnwindSafe(|| runtime.block_on(async {}));
+            if catch_unwind(block).is_err() {
+                self.async_deletions.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    impl SpillFile for TrackedSpillFile {
+        fn path(&self) -> Option<&Path> {
+            self.file.path()
+        }
+
+        fn size(&self) -> Option<u64> {
+            self.file.size()
+        }
+
+        fn read_stream(
+            &self,
+        ) -> datafusion::error::Result<
+            Pin<Box<dyn Stream<Item = datafusion::error::Result<Bytes>> + Send>>,
+        > {
+            self.file.read_stream()
+        }
+
+        fn open_writer(&self) -> datafusion::error::Result<Box<dyn SpillWriter>> {
+            self.file.open_writer()
+        }
+    }
+
+    /// Returns a disk that spills to `directory`, and the count of spill files that it
+    /// deleted on threads that must not block.
+    fn tracked_disk(directory: &Path) -> (DiskManagerBuilder, Arc<AtomicUsize>) {
+        let disk = DiskManagerBuilder::default()
+            .with_mode(DiskManagerMode::Directories(vec![directory.to_path_buf()]));
+        let async_deletions = Arc::new(AtomicUsize::new(0));
+        let files = TrackedSpillFiles {
+            disk: Arc::new(disk.build().unwrap()),
+            async_deletions: async_deletions.clone(),
+        };
+        let disk = DiskManagerBuilder::default().with_temp_file_factory(Arc::new(files));
+        (disk, async_deletions)
+    }
+
     fn temp_files(directory: &Path) -> usize {
         let entries = std::fs::read_dir(directory).unwrap();
         entries
@@ -1385,9 +1470,7 @@ mod tests {
             .collect::<Vec<_>>();
         for packed in [false, true] {
             let directory = common_test_util::temp_dir::create_temp_dir("export_spill");
-            let disk = DiskManagerBuilder::default().with_mode(DiskManagerMode::Directories(vec![
-                directory.path().to_path_buf(),
-            ]));
+            let (disk, async_deletions) = tracked_disk(directory.path());
             let resources = TestResources::new(tight(&scan[0]), disk);
             let output = Output::in_memory(packed);
             let limits = LogicalTableExportLimits::default();
@@ -1417,6 +1500,7 @@ mod tests {
             assert_eq!(summary.files, 40);
             resources.assert_idle();
             assert_eq!(temp_files(directory.path()), 0);
+            assert_eq!(async_deletions.load(Ordering::SeqCst), 0);
             output.assert_tables(&unit, &scan).await;
         }
     }
@@ -1592,10 +1676,7 @@ mod tests {
         for (batches, files) in [(1, 99), (30, 99), (60, 99), (99, 1), (99, 10), (99, 38)] {
             for packed in [false, true] {
                 let directory = common_test_util::temp_dir::create_temp_dir("export_cancel");
-                let disk =
-                    DiskManagerBuilder::default().with_mode(DiskManagerMode::Directories(vec![
-                        directory.path().to_path_buf(),
-                    ]));
+                let (disk, async_deletions) = tracked_disk(directory.path());
                 let resources = TestResources::new(tight(&scan[0]), disk);
                 let token = CancellationToken::new();
                 let opened = AtomicUsize::new(0);
@@ -1631,6 +1712,7 @@ mod tests {
                 }
                 resources.assert_idle();
                 assert_eq!(temp_files(directory.path()), 0);
+                assert_eq!(async_deletions.load(Ordering::SeqCst), 0);
                 if let Some(pack) = &output.pack {
                     assert!(pack.finish(&token).await.is_err());
                     pack.abort().await.unwrap();
@@ -1639,6 +1721,56 @@ mod tests {
                 assert_eq!(writers.open.load(Ordering::SeqCst), 0);
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancelled_small_table_deletes_its_spill_file_on_a_blocking_thread() {
+        let unit = unit(1);
+        let table_id = PHYSICAL_TABLE + 1;
+        let batch = scan_batch(&mut Random(43), vec![table_id; 10]);
+        let directory = common_test_util::temp_dir::create_temp_dir("export_small_table");
+        let (disk, async_deletions) = tracked_disk(directory.path());
+        let resources = TestResources::new(AMPLE, disk);
+        let destination = Output::in_memory(false).destination();
+        let limits = LogicalTableExportLimits::default();
+        let token = CancellationToken::new();
+        let mut exporter = resources
+            .exporter(&unit, destination, limits, &token)
+            .await
+            .unwrap();
+        exporter.scan(stream(vec![batch])).await.unwrap();
+        exporter.spill_buffers(vec![table_id]).await.unwrap();
+
+        // The bucket is removed before the task of its last table has started.
+        let extents = exporter.take_extents(table_id).unwrap();
+        let size = extents[0].size;
+        let permit = exporter.admit(size.memory_bytes).await.unwrap();
+        let reader = exporter.spill.lock().reader(table_id, extents).unwrap();
+        exporter.spill.lock().remove_all();
+        assert_eq!(temp_files(directory.path()), 1);
+        let task = SmallTable {
+            table_id,
+            tables: exporter.tables.clone(),
+            destination: exporter.destination.clone(),
+            writer_limits: exporter.writer_limits,
+            memory: exporter.memory.clone(),
+            rows: Vec::new(),
+            spilled: Some(SpilledRows {
+                reader,
+                permit,
+                size,
+            }),
+            encode: None,
+            output: exporter.reserve_output(0).await.unwrap(),
+        };
+        token.cancel();
+        let result = common_runtime::spawn_global(task.write(token)).await;
+        assert!(matches!(
+            result.unwrap(),
+            Err(error::Error::LogicalTableExportCancelled { .. })
+        ));
+        assert_eq!(temp_files(directory.path()), 0);
+        assert_eq!(async_deletions.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

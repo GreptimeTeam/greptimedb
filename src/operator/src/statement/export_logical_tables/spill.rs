@@ -156,13 +156,20 @@ impl SpillBuckets {
         })
     }
 
-    /// Deletes the file of `bucket` once its last reader is dropped.
+    /// Deletes the file of `bucket` unless a reader still has it, which then deletes
+    /// it. This blocks on file I/O.
     pub(crate) fn remove(&mut self, bucket: usize) {
         self.buckets[bucket] = None;
     }
+
+    /// Deletes all files like [`Self::remove`].
+    pub(crate) fn remove_all(&mut self) {
+        self.buckets.fill_with(|| None);
+    }
 }
 
-/// Reads spilled rows of one table.
+/// Reads spilled rows of one table. This may be the last owner of the file, so it must
+/// be dropped where file I/O may block, like [`Self::read`] does.
 pub(crate) struct SpillReader {
     file: Arc<dyn SpillFile>,
     extents: Vec<SpillExtent>,
