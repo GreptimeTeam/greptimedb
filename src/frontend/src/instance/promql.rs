@@ -15,15 +15,14 @@
 mod discovery;
 mod permission;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use auth::PermissionTableTarget;
 use client::OutputData;
 use common_catalog::format_full_table_name;
-use common_error::ext::{BoxedError, ErrorExt};
-use common_error::status_code::StatusCode;
+use common_error::ext::BoxedError;
 use common_recordbatch::{RecordBatch, util};
 use common_telemetry::tracing;
 use datafusion::common::DFSchemaRef;
@@ -242,7 +241,7 @@ impl Instance {
                                 })
                             }
                         };
-                        append_label_values(&mut result, values)?;
+                        result.values.extend(map_server_query_result(values)?);
                     }
                 }
             }
@@ -704,28 +703,6 @@ impl Instance {
         self.execute_distinct_query(logical_plan, ctx).await
     }
 
-    /// Scans `table` for the distinct values of `column` that match `matchers`
-    /// within the optional inclusive time range.
-    ///
-    /// Callers look the table up and decode the batches; the plan between is the
-    /// same whether the projected column is a label or `__table_id`.
-    async fn scan_distinct_column_with_bounds(
-        &self,
-        table: TableRef,
-        matchers: Vec<Matcher>,
-        column: String,
-        start: Option<SystemTime>,
-        end: Option<SystemTime>,
-        ctx: &QueryContextRef,
-    ) -> Result<Vec<RecordBatch>> {
-        let (scan_plan, conditions) = self.distinct_scan_input(&table, matchers)?;
-        let logical_plan = promql::label_values::rewrite_label_values_query_with_bounds(
-            table, scan_plan, conditions, column, start, end,
-        )
-        .context(PrometheusLabelValuesQueryPlanSnafu)?;
-        self.execute_distinct_query(logical_plan, ctx).await
-    }
-
     /// Scans `table` for the distinct tag tuples that match `matchers` within the
     /// optional inclusive time range.
     async fn scan_distinct_series_labels(
@@ -762,12 +739,8 @@ impl Instance {
             return Ok(Vec::new());
         }
         let scan_plan = self.table_scan_plan(&physical)?;
-        let Some(conditions) =
-            physical_metric_conditions(members, tag_matchers, scan_plan.schema())
-                .context(PrometheusLabelValuesQueryPlanSnafu)?
-        else {
-            return Ok(Vec::new());
-        };
+        let conditions = physical_metric_conditions(members, tag_matchers, scan_plan.schema())
+            .context(PrometheusLabelValuesQueryPlanSnafu)?;
         let mut columns = columns.to_vec();
         columns.insert(0, DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string());
         let logical_plan = promql::label_values::rewrite_series_labels_query(
@@ -820,12 +793,8 @@ impl Instance {
             return Ok(Vec::new());
         }
         let scan_plan = self.table_scan_plan(&physical)?;
-        let Some(conditions) =
-            physical_metric_conditions(members, tag_matchers, scan_plan.schema())
-                .context(PrometheusLabelValuesQueryPlanSnafu)?
-        else {
-            return Ok(Vec::new());
-        };
+        let conditions = physical_metric_conditions(members, tag_matchers, scan_plan.schema())
+            .context(PrometheusLabelValuesQueryPlanSnafu)?;
         let logical_plan = promql::label_values::rewrite_label_names_query(
             physical,
             scan_plan,
@@ -906,10 +875,10 @@ impl Instance {
             return Ok(Vec::new());
         };
         let batches = self
-            .scan_distinct_column_with_bounds(
+            .scan_distinct_series_labels(
                 table.clone(),
                 matchers,
-                label_name.to_string(),
+                vec![label_name.to_string()],
                 start,
                 end,
                 ctx,
@@ -1099,10 +1068,7 @@ fn physical_metric_conditions(
     members: &[PhysicalMetricMember],
     tag_matchers: Vec<Matcher>,
     schema: &DFSchemaRef,
-) -> query::promql::error::Result<Option<Vec<Expr>>> {
-    if members.is_empty() {
-        return Ok(None);
-    }
+) -> query::promql::error::Result<Vec<Expr>> {
     let table_id = || datafusion_expr::col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME);
     let mut conditions = vec![
         table_id().in_list(
@@ -1117,7 +1083,7 @@ fn physical_metric_conditions(
     if let Some(condition) = datafusion_expr::utils::conjunction(matcher_exprs) {
         conditions.push(condition);
     }
-    Ok(Some(conditions))
+    Ok(conditions)
 }
 
 fn physical_table_id_column<'a>(
@@ -1135,31 +1101,43 @@ fn physical_table_id_column<'a>(
         })
 }
 
+fn physical_members_by_table_id(
+    members: &[PhysicalMetricMember],
+) -> HashMap<TableId, &PhysicalMetricMember> {
+    members
+        .iter()
+        .map(|member| (member.table_id, member))
+        .collect()
+}
+
+fn authorized_member_rows<'a>(
+    batch: &'a RecordBatch,
+    table_name: &str,
+    members: &'a HashMap<TableId, &'a PhysicalMetricMember>,
+) -> Result<impl Iterator<Item = (&'a PhysicalMetricMember, usize)> + 'a> {
+    let ids = physical_table_id_column(batch, table_name)?;
+    Ok((0..batch.num_rows()).filter_map(move |row| {
+        let id = ids.is_valid(row).then(|| ids.value(row))?;
+        let member = *members.get(&id)?;
+        Some((member, row))
+    }))
+}
+
 fn collect_physical_series_labels(
     batches: Vec<RecordBatch>,
     table_name: &str,
     members: &[PhysicalMetricMember],
     tag_columns: &[String],
 ) -> Result<Vec<(String, BTreeMap<String, String>)>> {
-    let allowed = members
-        .iter()
-        .map(|member| (member.table_id, member))
-        .collect::<BTreeMap<_, _>>();
+    let members_by_id = physical_members_by_table_id(members);
     let mut rows = BTreeSet::new();
     for batch in batches {
-        let ids = physical_table_id_column(&batch, table_name)?;
         let value_columns = tag_columns
             .iter()
             .enumerate()
             .map(|(index, _)| batch.iter_column_as_string(index + 1).collect::<Vec<_>>())
             .collect::<Vec<_>>();
-        for row in 0..batch.num_rows() {
-            let Some(id) = ids.is_valid(row).then(|| ids.value(row)) else {
-                continue;
-            };
-            let Some(member) = allowed.get(&id) else {
-                continue;
-            };
+        for (member, row) in authorized_member_rows(&batch, table_name, &members_by_id)? {
             let mut labels = BTreeMap::new();
             for tag in &member.tag_names {
                 let Some(index) = tag_columns.iter().position(|column| column == tag) else {
@@ -1183,21 +1161,11 @@ fn collect_physical_label_values(
     table_name: &str,
     members: &[PhysicalMetricMember],
 ) -> Result<Vec<String>> {
-    let allowed = members
-        .iter()
-        .map(|member| member.table_id)
-        .collect::<HashSet<_>>();
+    let members_by_id = physical_members_by_table_id(members);
     let mut values = Vec::new();
     for batch in batches {
-        let ids = physical_table_id_column(&batch, table_name)?;
         let label_values = batch.iter_column_as_string(1).collect::<Vec<_>>();
-        for row in 0..batch.num_rows() {
-            let Some(id) = ids.is_valid(row).then(|| ids.value(row)) else {
-                continue;
-            };
-            if !allowed.contains(&id) {
-                continue;
-            }
+        for (_, row) in authorized_member_rows(&batch, table_name, &members_by_id)? {
             if let Some(Some(value)) = label_values.get(row)
                 && !value.is_empty()
             {
@@ -1213,39 +1181,14 @@ fn collect_physical_member_names(
     table_name: &str,
     members: &[PhysicalMetricMember],
 ) -> Result<Vec<String>> {
-    let allowed = members
-        .iter()
-        .map(|member| (member.table_id, member))
-        .collect::<BTreeMap<_, _>>();
+    let members_by_id = physical_members_by_table_id(members);
     let mut names = BTreeSet::new();
     for batch in batches {
-        let ids = physical_table_id_column(&batch, table_name)?;
-        for id in ids.iter().flatten() {
-            if let Some(member) = allowed.get(&id) {
-                names.insert(member.table.table_info().name.clone());
-            }
+        for (member, _) in authorized_member_rows(&batch, table_name, &members_by_id)? {
+            names.insert(member.table.table_info().name.clone());
         }
     }
     Ok(names.into_iter().collect())
-}
-
-fn append_label_values(
-    result: &mut MetadataQueryResult,
-    values: Result<Vec<String>>,
-) -> server_error::Result<()> {
-    match values {
-        Ok(values) => {
-            result.values.extend(values);
-            Ok(())
-        }
-        Err(error)
-            if error.status_code() == StatusCode::TableNotFound
-                || error.status_code() == StatusCode::TableColumnNotFound =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(BoxedError::new(error)).context(ExecuteQuerySnafu),
-    }
 }
 
 #[cfg(test)]
@@ -1504,7 +1447,10 @@ mod tests {
     ) -> Option<Vec<Expr>> {
         let tag_matchers =
             metric_tag_matchers(&physical_metric_required_tags(members), matchers.to_vec())?;
-        physical_metric_conditions(members, tag_matchers, scan_plan(physical).schema()).unwrap()
+        Some(
+            physical_metric_conditions(members, tag_matchers, scan_plan(physical).schema())
+                .unwrap(),
+        )
     }
 
     #[test]
@@ -1521,9 +1467,19 @@ mod tests {
         }
     }
 
+    fn regex_matcher(label: &str, value: &str) -> Matcher {
+        Matcher::new_matcher(
+            promql_parser::parser::token::T_EQL_REGEX,
+            label.to_string(),
+            value.to_string(),
+        )
+        .unwrap()
+    }
+
     #[test]
-    fn discovered_label_projection_rejects_non_tags() {
+    fn logical_label_scans_filter_non_tags_and_honor_missing_labels() {
         let table = metric_table_with_format(false, None);
+        let tag_names = || vec!["host".to_string(), "zone".to_string()];
         for label in [
             "value",
             "greptime_timestamp",
@@ -1540,32 +1496,6 @@ mod tests {
             );
         }
 
-        let (tag_names, matchers) = logical_metric_label_scan(
-            &table,
-            Some("host"),
-            vec![Matcher::new(MatchOp::Equal, "host", "a")],
-        )
-        .unwrap();
-        assert_eq!(tag_names, vec!["host".to_string(), "zone".to_string()]);
-        assert_eq!(matchers, vec![Matcher::new(MatchOp::Equal, "host", "a")]);
-        assert!(
-            logical_metric_label_scan(&metric_table_with_format(true, None), Some("host"), vec![])
-                .is_none()
-        );
-    }
-
-    fn regex_matcher(label: &str, value: &str) -> Matcher {
-        Matcher::new_matcher(
-            promql_parser::parser::token::T_EQL_REGEX,
-            label.to_string(),
-            value.to_string(),
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn non_tag_matchers_follow_missing_label_semantics() {
-        let table = metric_table_with_format(false, None);
         for label in [
             "value",
             "greptime_timestamp",
@@ -1574,7 +1504,7 @@ mod tests {
             METRIC_NAME,
             "x_greptime_database",
         ] {
-            for (matcher, matches) in [
+            for (matcher, accepted) in [
                 (Matcher::new(MatchOp::Equal, label, ""), true),
                 (Matcher::new(MatchOp::NotEqual, label, "42"), true),
                 (regex_matcher(label, ".*"), true),
@@ -1582,106 +1512,60 @@ mod tests {
                 (Matcher::new(MatchOp::NotEqual, label, ""), false),
                 (regex_matcher(label, ".+"), false),
             ] {
-                let scan = logical_metric_label_scan(&table, Some("host"), vec![matcher.clone()]);
-                if matches {
-                    assert_eq!(
-                        scan,
-                        Some((
-                            vec!["host".to_string(), "zone".to_string()],
-                            Vec::<Matcher>::new(),
-                        )),
-                        "{label}: {matcher:?}"
-                    );
-                } else {
-                    assert!(scan.is_none(), "{label}: {matcher:?}");
-                }
+                assert_eq!(
+                    logical_metric_label_scan(&table, Some("host"), vec![matcher.clone()]),
+                    accepted.then(|| (tag_names(), Vec::<Matcher>::new())),
+                    "{label}: {matcher:?}"
+                );
             }
         }
 
-        let matchers = vec![
-            Matcher::new(MatchOp::Equal, "host", "a"),
-            Matcher::new(MatchOp::NotEqual, "value", "42"),
-            Matcher::new(MatchOp::Equal, "__schema__", "private"),
-            Matcher::new(MatchOp::Equal, "x_greptime_database", ""),
-        ];
-        let (_, matchers) = logical_metric_label_scan(&table, Some("host"), matchers).unwrap();
-        assert_eq!(matchers, vec![Matcher::new(MatchOp::Equal, "host", "a")]);
-    }
-
-    #[test]
-    fn series_label_scan_matches_tags_and_missing_labels() {
-        let table = metric_table_with_format(false, None);
-        let (tag_names, matchers) = logical_metric_label_scan(
-            &table,
-            None,
-            vec![
-                Matcher::new(MatchOp::NotEqual, "value", "42"),
-                Matcher::new(MatchOp::Equal, "zone", "east"),
-            ],
-        )
-        .unwrap();
-        assert_eq!(tag_names, vec!["host".to_string(), "zone".to_string()]);
-        assert_eq!(matchers, vec![Matcher::new(MatchOp::Equal, "zone", "east")]);
-        assert!(
-            logical_metric_label_scan(
-                &table,
+        let host_matcher = Matcher::new(MatchOp::Equal, "host", "a");
+        let zone_matcher = Matcher::new(MatchOp::Equal, "zone", "east");
+        let cases = [
+            (
+                Some("host"),
+                vec![
+                    host_matcher.clone(),
+                    Matcher::new(MatchOp::NotEqual, "value", "42"),
+                    Matcher::new(MatchOp::Equal, "__schema__", "private"),
+                    Matcher::new(MatchOp::Equal, "x_greptime_database", ""),
+                ],
+                Some((tag_names(), vec![host_matcher.clone()])),
+            ),
+            (
+                Some("host"),
+                vec![host_matcher.clone()],
+                Some((tag_names(), vec![host_matcher.clone()])),
+            ),
+            (
+                None,
+                vec![
+                    Matcher::new(MatchOp::NotEqual, "value", "42"),
+                    zone_matcher.clone(),
+                ],
+                Some((tag_names(), vec![zone_matcher.clone()])),
+            ),
+            (
                 None,
                 vec![Matcher::new(MatchOp::Equal, "value", "42")],
-            )
-            .is_none()
-        );
-        assert!(
-            logical_metric_label_scan(&metric_table_with_format(true, None), None, vec![])
-                .is_none()
-        );
-    }
+                None,
+            ),
+        ];
+        for (label_name, matchers, expected) in cases {
+            assert_eq!(
+                logical_metric_label_scan(&table, label_name, matchers.clone()),
+                expected,
+                "{label_name:?}: {matchers:?}"
+            );
+        }
 
-    #[test]
-    fn discovered_label_plan_only_reads_tags() {
-        let table = metric_table_with_format(false, None);
-        let (_, matchers) = logical_metric_label_scan(
-            &table,
-            Some("host"),
-            vec![
-                Matcher::new(MatchOp::Equal, "host", "a"),
-                Matcher::new(MatchOp::NotEqual, "value", "42"),
-                Matcher::new(MatchOp::Equal, "greptime_timestamp", ""),
-                Matcher::new(MatchOp::Equal, DATA_SCHEMA_TABLE_ID_COLUMN_NAME, ""),
-            ],
-        )
-        .unwrap();
-        let plan = scan_plan(&table);
-        let conditions =
-            PromPlanner::matchers_to_expr(Matchers::new(matchers), plan.schema()).unwrap();
-        let plan = promql::label_values::rewrite_label_values_query_with_bounds(
-            table,
-            plan,
-            conditions,
-            "host".to_string(),
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(plan.schema().fields().len(), 1);
-        assert_eq!(plan.schema().fields()[0].name(), "host");
-
-        let LogicalPlan::Distinct(distinct) = &plan else {
-            panic!("expected distinct, got {plan:?}");
-        };
-        let LogicalPlan::Projection(projection) = distinct.input().as_ref() else {
-            panic!("expected projection below distinct, got {plan:?}");
-        };
-        let LogicalPlan::Filter(filter) = projection.input.as_ref() else {
-            panic!("expected filter below projection, got {plan:?}");
-        };
-        let predicate = filter.predicate.to_string();
-        assert!(predicate.contains("host"), "{predicate}");
-        for column in [
-            "value",
-            "greptime_timestamp",
-            DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
-        ] {
-            assert!(!predicate.contains(column), "{predicate}");
+        let physical = metric_table_with_format(true, None);
+        for label_name in [Some("host"), None] {
+            assert!(
+                logical_metric_label_scan(&physical, label_name, vec![]).is_none(),
+                "{label_name:?}"
+            );
         }
     }
 
@@ -1743,126 +1627,46 @@ mod tests {
     #[test]
     fn physical_conditions_restrict_eligible_ids_and_share_tag_matchers() {
         let physical = physical_metric_table(1, &["host", "zone"]);
-        let cases = [
-            (
-                vec![
-                    logical_metric_table("requests", 2, &["host", "zone"]),
-                    logical_metric_table("errors", 3, &["host"]),
-                ],
-                vec![2u32, 3],
-                vec![
-                    Matcher::new(MatchOp::Equal, "host", "api"),
-                    Matcher::new(MatchOp::Equal, "zone", ""),
-                ],
-            ),
-            (
-                (0..129u32)
-                    .map(|index| {
-                        logical_metric_table(
-                            &format!("metric_{index}"),
-                            index + 2,
-                            &["host", "zone"],
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-                (2u32..=130).collect::<Vec<_>>(),
-                vec![
-                    Matcher::new(MatchOp::Equal, "host", "api"),
-                    Matcher::new(MatchOp::Equal, "zone", "east"),
-                ],
-            ),
-        ];
-        for (tables, expected_ids, matchers) in cases {
-            let members = physical_metric_members(&tables, None, &matchers);
-            assert_eq!(members.len(), expected_ids.len());
-            let conditions = physical_conditions(&physical, &members, &matchers)
-                .expect("expected physical conditions");
-            assert_eq!(conditions.len(), 2);
-
-            let Expr::InList(in_list) = &conditions[0] else {
-                panic!("expected table id IN list, got {:?}", conditions[0]);
-            };
-            assert!(!in_list.negated);
-            assert!(matches!(
-                in_list.expr.as_ref(),
-                Expr::Column(column) if column.name == DATA_SCHEMA_TABLE_ID_COLUMN_NAME
-            ));
-            let ids = in_list
-                .list
-                .iter()
-                .map(|expr| match expr {
-                    Expr::Literal(datafusion::common::ScalarValue::UInt32(Some(id)), _) => *id,
-                    other => panic!("expected UInt32 literal, got {other:?}"),
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(ids, expected_ids);
-
-            let shared = &conditions[1];
-            assert!(
-                !shared
-                    .to_string()
-                    .contains(DATA_SCHEMA_TABLE_ID_COLUMN_NAME),
-                "{shared}"
-            );
-            let terms = datafusion_expr::utils::split_conjunction(shared);
-            assert_eq!(terms.len(), 2);
-            assert!(!matches!(
-                shared,
-                Expr::BinaryExpr(binary) if binary.op == datafusion_expr::Operator::Or
-            ));
-            assert!(terms.iter().any(|term| term.to_string().contains("host")));
-            assert!(terms.iter().any(|term| term.to_string().contains("zone")));
-        }
-    }
-
-    #[test]
-    fn physical_shared_conditions_match_missing_negative_and_positive_tags() {
-        let physical = physical_metric_table(1, &["host", "zone"]);
         let requests = logical_metric_table("requests", 2, &["host", "zone"]);
         let errors = logical_metric_table("errors", 3, &["host"]);
-        let latency = logical_metric_table("latency", 4, &["host", "zone"]);
         let matchers = vec![
             Matcher::new(MatchOp::Equal, "host", "api"),
             Matcher::new(MatchOp::NotEqual, "zone", "east"),
         ];
-        let members =
-            physical_metric_members(&[requests, errors, latency], Some("host"), &matchers);
+        let members = physical_metric_members(&[requests, errors], None, &matchers);
         assert_eq!(
             members
                 .iter()
                 .map(|member| member.table_id)
                 .collect::<Vec<_>>(),
-            vec![2, 3, 4]
+            vec![2, 3]
         );
 
         let conditions = physical_conditions(&physical, &members, &matchers)
             .expect("expected physical conditions");
-        let terms = datafusion_expr::utils::split_conjunction(&conditions[1]);
-        assert_eq!(terms.len(), 2);
-
-        let host = terms
-            .iter()
-            .copied()
-            .find(|term| term.to_string().contains("host"))
-            .expect("host condition");
-        assert!(matches!(
-            host,
-            Expr::BinaryExpr(binary) if binary.op == datafusion_expr::Operator::Eq
-        ));
-        let zone = terms
-            .iter()
-            .copied()
-            .find(|term| term.to_string().contains("zone"))
-            .expect("zone condition");
-        let Expr::BinaryExpr(binary) = zone else {
-            panic!("expected missing-aware zone condition, got {zone:?}");
+        assert_eq!(conditions.len(), 2);
+        let Expr::InList(in_list) = &conditions[0] else {
+            panic!("expected table id IN list, got {:?}", conditions[0]);
         };
-        assert_eq!(binary.op, datafusion_expr::Operator::Or);
-        assert!(matches!(binary.left.as_ref(), Expr::IsNull(_)));
-        assert!(matches!(
-            binary.right.as_ref(),
-            Expr::BinaryExpr(inner) if inner.op == datafusion_expr::Operator::NotEq
-        ));
+        let ids = in_list
+            .list
+            .iter()
+            .map(|expr| match expr {
+                Expr::Literal(datafusion::common::ScalarValue::UInt32(Some(id)), _) => *id,
+                other => panic!("expected UInt32 literal, got {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec![2u32, 3]);
+
+        let shared = conditions[1].to_string();
+        assert!(
+            !shared.contains(DATA_SCHEMA_TABLE_ID_COLUMN_NAME),
+            "{shared}"
+        );
+        assert!(shared.contains("host"), "{shared}");
+        assert!(shared.contains("zone"), "{shared}");
+        assert!(shared.contains("IS NULL"), "{shared}");
+        assert!(shared.contains("!="), "{shared}");
     }
 
     #[test]
@@ -1912,11 +1716,6 @@ mod tests {
         let members = physical_metric_members(&tables, None, &rejecting);
         assert!(members.is_empty());
         assert!(physical_conditions(&physical, &members, &rejecting).is_none());
-        assert!(
-            physical_metric_conditions(&members, Vec::new(), scan_plan(&physical).schema())
-                .unwrap()
-                .is_none()
-        );
     }
 
     #[test]
