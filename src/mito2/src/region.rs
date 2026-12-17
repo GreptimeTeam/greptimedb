@@ -2211,6 +2211,9 @@ impl ManifestContext {
         Ok(())
     }
 
+    /// Writes a role state directly for tests, bypassing the CAS transition table.
+    ///
+    /// [RegionLeaderState::Editing] is stored as [ManifestState::EditingOrdinary].
     #[cfg(test)]
     pub(crate) fn store_state_for_test(&self, state: RegionRoleState) {
         self.state.store(ManifestState::new(state));
