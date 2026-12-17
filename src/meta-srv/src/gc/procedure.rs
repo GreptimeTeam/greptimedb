@@ -49,8 +49,8 @@ use table::metadata::TableId;
 
 use crate::error::{self, KvBackendSnafu, Result, SerializeToJsonSnafu, TableMetadataManagerSnafu};
 use crate::event::gc::{BATCH_GC_EVENT_TYPE, BatchGcEvent};
+use crate::gc::Region2Peers;
 use crate::gc::util::table_route_to_region;
-use crate::gc::{Peer2Regions, Region2Peers};
 use crate::handler::HeartbeatMailbox;
 use crate::metrics::{METRIC_META_GC_DATANODE_CALLS_TOTAL, METRIC_META_GC_FAILED_REGIONS_TOTAL};
 use crate::procedure::utils::{instruction_error_result, instruction_to_error};
@@ -390,46 +390,24 @@ impl BatchGcProcedure {
         self.data.gc_report = Some(report);
     }
 
-    async fn get_table_route(
+    /// Loads physical routes for the given tables and rejects missing or logical routes.
+    async fn load_physical_table_routes(
         &self,
-        table_id: TableId,
-    ) -> Result<(TableId, PhysicalTableRouteValue)> {
-        self.table_metadata_manager
-            .table_route_manager()
-            .get_physical_table_route(table_id)
-            .await
-            .context(TableMetadataManagerSnafu)
-    }
-
-    /// Return related regions for the given regions.
-    /// The returned map uses the input region as key, and all other regions
-    /// from the same table as values (excluding the input region itself).
-    async fn find_related_regions(
-        &self,
-        regions: &[RegionId],
-    ) -> Result<HashMap<RegionId, HashSet<RegionId>>> {
-        let table_ids: HashSet<TableId> = regions.iter().map(|r| r.table_id()).collect();
-        let table_ids = table_ids.into_iter().collect::<Vec<_>>();
-
+        table_ids: &[TableId],
+    ) -> Result<HashMap<TableId, PhysicalTableRouteValue>> {
         let table_routes = self
             .table_metadata_manager
             .table_route_manager()
             .table_route_storage()
-            .batch_get(&table_ids)
+            .batch_get(table_ids)
             .await
             .context(TableMetadataManagerSnafu)?;
 
-        let mut table_all_regions: HashMap<TableId, HashSet<RegionId>> = HashMap::new();
+        let mut physical_routes = HashMap::with_capacity(table_ids.len());
         for (table_id, table_route) in table_ids.iter().copied().zip(table_routes) {
-            let Some(table_route) = table_route else {
-                return error::InvalidArgumentsSnafu {
-                    err_msg: format!("Table route not found for table {table_id}"),
-                }
-                .fail();
-            };
             let table_route = match table_route {
-                TableRouteValue::Physical(table_route) => table_route,
-                TableRouteValue::Logical(logical) => {
+                Some(TableRouteValue::Physical(table_route)) => table_route,
+                Some(TableRouteValue::Logical(logical)) => {
                     return error::InvalidArgumentsSnafu {
                         err_msg: format!(
                             "Cannot GC regions of logical table {table_id}: its regions belong to physical table {}",
@@ -438,29 +416,17 @@ impl BatchGcProcedure {
                     }
                     .fail();
                 }
+                None => {
+                    return error::InvalidArgumentsSnafu {
+                        err_msg: format!("Table route not found for table {table_id}"),
+                    }
+                    .fail();
+                }
             };
-            let all_regions: HashSet<RegionId> = table_route
-                .region_routes
-                .iter()
-                .map(|r| r.region.id)
-                .collect();
-
-            table_all_regions.insert(table_id, all_regions);
+            physical_routes.insert(table_id, table_route);
         }
 
-        let mut related_regions: HashMap<RegionId, HashSet<RegionId>> = HashMap::new();
-        for region_id in regions {
-            let table_id = region_id.table_id();
-            if let Some(all_regions) = table_all_regions.get(&table_id) {
-                let mut related: HashSet<RegionId> = all_regions.clone();
-                related.remove(region_id);
-                related_regions.insert(*region_id, related);
-            } else {
-                related_regions.insert(*region_id, Default::default());
-            }
-        }
-
-        Ok(related_regions)
+        Ok(physical_routes)
     }
 
     /// Clean up region repartition info in kvbackend after GC
@@ -573,62 +539,54 @@ impl BatchGcProcedure {
         Ok(())
     }
 
-    /// Discover region routes for the given regions.
-    async fn discover_route_for_regions(
-        &self,
-        regions: &[RegionId],
-    ) -> Result<(Region2Peers, Peer2Regions)> {
-        let mut region_to_peer = HashMap::new();
-        let mut peer_to_regions = HashMap::new();
+    /// Set region routes and related regions for GC procedure
+    async fn set_routes_and_related_regions(&mut self) -> Result<()> {
+        let table_ids: BTreeSet<TableId> = self
+            .data
+            .regions
+            .iter()
+            .map(|region_id| region_id.table_id())
+            .collect();
+        let table_ids = table_ids.into_iter().collect_vec();
 
-        // Group regions by table ID for batch processing
-        let mut table_to_regions: HashMap<TableId, Vec<RegionId>> = HashMap::new();
-        for region_id in regions {
-            let table_id = region_id.table_id();
-            table_to_regions
-                .entry(table_id)
-                .or_default()
-                .push(*region_id);
-        }
-
-        // Process each table's regions together for efficiency.
-        //
-        // A table whose route cannot be read fails the whole discovery: an incomplete route
+        // A table whose route cannot be read fails the whole batch: an incomplete route
         // set must not be turned into a successful acquisition, because GC of dropped source
         // regions deletes unreferenced files without any age threshold and therefore relies on
         // a complete cross-region reference list.
-        for (table_id, table_regions) in table_to_regions {
-            let (phy_table_id, table_route) = self.get_table_route(table_id).await?;
-            crate::gc::util::ensure_physical_table_id(table_id, phy_table_id)?;
+        let table_routes = self.load_physical_table_routes(&table_ids).await?;
+
+        let mut related_regions: HashMap<RegionId, HashSet<RegionId>> = HashMap::new();
+        for region_id in &self.data.regions {
+            let mut related: HashSet<RegionId> = table_routes
+                .get(&region_id.table_id())
+                .map(|table_route| {
+                    table_route
+                        .region_routes
+                        .iter()
+                        .map(|region_route| region_route.region.id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            related.remove(region_id);
+            related_regions.insert(*region_id, related);
+        }
+        self.data.related_regions = related_regions;
+
+        let mut region_to_peer = HashMap::new();
+        let mut peer_to_regions = HashMap::new();
+        for table_route in table_routes.values() {
+            let table_regions: Vec<RegionId> = table_route
+                .region_routes
+                .iter()
+                .map(|region_route| region_route.region.id)
+                .collect();
             table_route_to_region(
-                &table_route,
+                table_route,
                 &table_regions,
                 &mut region_to_peer,
                 &mut peer_to_regions,
             );
         }
-
-        Ok((region_to_peer, peer_to_regions))
-    }
-
-    /// Set region routes and related regions for GC procedure
-    async fn set_routes_and_related_regions(&mut self) -> Result<()> {
-        let related_regions = self.find_related_regions(&self.data.regions).await?;
-
-        self.data.related_regions = related_regions.clone();
-
-        // Discover routes for all regions involved in GC, including both the
-        // primary GC regions and their related regions.
-        let mut regions_set: HashSet<RegionId> = self.data.regions.iter().cloned().collect();
-
-        regions_set.extend(related_regions.keys().cloned());
-        regions_set.extend(related_regions.values().flat_map(|v| v.iter()).cloned());
-
-        let regions_to_discover = regions_set.into_iter().collect_vec();
-
-        let (mut region_to_peer, _) = self
-            .discover_route_for_regions(&regions_to_discover)
-            .await?;
 
         for (region_id, route) in &self.data.region_routes_override {
             region_to_peer
@@ -1406,7 +1364,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discover_route_propagates_table_route_error() {
+    async fn prepare_routes_propagates_table_route_error() {
         let table_id = 1024;
         let first = RegionId::new(table_id, 1);
         let second = RegionId::new(table_id, 2);
@@ -1421,13 +1379,8 @@ mod tests {
         )
         .await;
 
-        let procedure = batch_gc_procedure_with_kv(kv_backend.clone(), vec![first, second]);
-        assert!(
-            procedure
-                .discover_route_for_regions(&[first, second])
-                .await
-                .is_ok()
-        );
+        let mut procedure = batch_gc_procedure_with_kv(kv_backend.clone(), vec![first, second]);
+        assert!(procedure.set_routes_and_related_regions().await.is_ok());
 
         kv_backend
             .delete(&TableRouteKey::new(table_id).to_bytes(), false)
@@ -1435,7 +1388,28 @@ mod tests {
             .unwrap();
 
         let err = procedure
-            .discover_route_for_regions(&[first, second])
+            .set_routes_and_related_regions()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, error::Error::InvalidArguments { .. }),
+            "expected the missing table route to reject the batch, got: {err:?}"
+        );
+
+        let failing_backend: KvBackendRef = Arc::new(
+            MockKvBackendBuilder::default()
+                .batch_get_fn(Arc::new(|_| {
+                    common_meta::error::UnexpectedSnafu {
+                        err_msg: "route read failed",
+                    }
+                    .fail()
+                }))
+                .build()
+                .unwrap(),
+        );
+        let mut procedure = batch_gc_procedure_with_kv(failing_backend, vec![first, second]);
+        let err = procedure
+            .set_routes_and_related_regions()
             .await
             .unwrap_err();
         assert!(
@@ -1445,7 +1419,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discover_route_returns_all_routable_regions() {
+    async fn prepare_routes_resolves_region_routes_and_related_regions() {
         let table_id = 1024;
         let first = RegionId::new(table_id, 1);
         let second = RegionId::new(table_id, 2);
@@ -1462,24 +1436,21 @@ mod tests {
         )
         .await;
 
-        let procedure = batch_gc_procedure_with_kv(kv_backend, vec![first, second]);
-        let (region_to_peer, peer_to_regions) = procedure
-            .discover_route_for_regions(&[first, second])
-            .await
-            .unwrap();
+        let mut procedure = batch_gc_procedure_with_kv(kv_backend, vec![first, second]);
+        procedure.set_routes_and_related_regions().await.unwrap();
 
         assert_eq!(
-            region_to_peer,
+            procedure.data.region_routes,
             HashMap::from([
-                (first, (first_peer.clone(), vec![])),
-                (second, (second_peer.clone(), vec![])),
+                (first, (first_peer, vec![])),
+                (second, (second_peer, vec![])),
             ])
         );
         assert_eq!(
-            peer_to_regions,
+            procedure.data.related_regions,
             HashMap::from([
-                (first_peer, HashSet::from([first])),
-                (second_peer, HashSet::from([second])),
+                (first, HashSet::from([second])),
+                (second, HashSet::from([first])),
             ])
         );
     }
@@ -1593,6 +1564,37 @@ mod tests {
         assert_eq!(procedure.data.state, State::Acquiring);
     }
 
+    #[tokio::test]
+    async fn prepare_routes_keeps_dropped_region_override() {
+        let table_id = 1024;
+        let active = RegionId::new(table_id, 1);
+        let dropped = RegionId::new(table_id, 2);
+        let active_peer = Peer::new(1, "active");
+        let dropped_peer = Peer::new(2, "dropped");
+        let kv_backend: KvBackendRef = Arc::new(MemoryKvBackend::new());
+        create_table_route(
+            &kv_backend,
+            table_id,
+            vec![region_route(active, &active_peer)],
+        )
+        .await;
+
+        let mut procedure = batch_gc_procedure_with_kv(kv_backend, vec![active, dropped]);
+        procedure.data.region_routes_override =
+            HashMap::from([(dropped, (dropped_peer.clone(), vec![]))]);
+
+        procedure.set_routes_and_related_regions().await.unwrap();
+
+        assert_eq!(
+            procedure.data.region_routes.get(&dropped),
+            Some(&(dropped_peer, vec![]))
+        );
+        assert_eq!(
+            procedure.data.region_routes.get(&active),
+            Some(&(active_peer, vec![]))
+        );
+    }
+
     #[test]
     fn test_lock_key_read_locks_physical_tables_and_regions() {
         let first_table = 1024;
@@ -1642,7 +1644,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn find_related_regions_rejects_logical_table_region() {
+    async fn prepare_routes_rejects_logical_table_region() {
         let physical_table_id = 1024;
         let logical_table_id = 2048;
         let physical_region = RegionId::new(physical_table_id, 1);
@@ -1665,10 +1667,12 @@ mod tests {
             .unwrap();
         assert!(kv_backend.txn(txn).await.unwrap().succeeded);
 
-        let procedure =
+        let mut procedure =
             batch_gc_procedure_with_kv(kv_backend, vec![physical_region, logical_region]);
-        let regions = [physical_region, logical_region];
-        let err = procedure.find_related_regions(&regions).await.unwrap_err();
+        let err = procedure
+            .set_routes_and_related_regions()
+            .await
+            .unwrap_err();
         assert!(
             matches!(err, error::Error::InvalidArguments { .. }),
             "expected invalid arguments, got: {err:?}"

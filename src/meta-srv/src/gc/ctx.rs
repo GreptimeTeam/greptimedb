@@ -316,8 +316,6 @@ impl DefaultGcSchedulerCtx {
         region_routes_override: Region2Peers,
         procedure_context: ProcedureContext,
     ) -> Result<GcReport> {
-        crate::gc::util::validate_physical_regions(self, region_ids).await?;
-
         debug!(
             "Sending GC instruction for {} regions (full_file_listing: {})",
             region_ids.len(),

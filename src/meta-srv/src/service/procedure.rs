@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeSet;
 use std::time::Duration;
 
 use api::v1::meta::reconcile_request::Target;
@@ -495,17 +494,6 @@ impl Metasrv {
         full_file_listing: bool,
         timeout: Option<Duration>,
     ) -> error::Result<GcResponse> {
-        let table_ids: BTreeSet<_> = region_ids.iter().map(|region| region.table_id()).collect();
-        for table_id in table_ids {
-            let (physical_table_id, _) = self
-                .table_metadata_manager()
-                .table_route_manager()
-                .get_physical_table_route(table_id)
-                .await
-                .context(TableMetadataManagerSnafu)?;
-            gc::ensure_physical_table_id(table_id, physical_table_id)?;
-        }
-
         let gc_ticker = self.gc_ticker().context(error::UnexpectedSnafu {
             violated: "GC ticker not available".to_string(),
         })?;
@@ -590,23 +578,15 @@ fn gc_response_to_table_pb(resp: GcResponse) -> GcTableResponse {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::time::Duration;
 
     use api::v1::meta::procedure_service_server::ProcedureService;
-    use api::v1::meta::{GcRegionsRequest, ProcedureId, QueryProcedureRequest, Role};
+    use api::v1::meta::{ProcedureId, QueryProcedureRequest, Role};
     use common_error::GREPTIME_DB_HEADER_ERROR_CODE;
-    use common_meta::key::TableMetadataManager;
-    use common_meta::key::table_route::TableRouteValue;
-    use common_meta::kv_backend::KvBackendRef;
-    use common_meta::kv_backend::memory::MemoryKvBackend;
-    use common_meta::peer::Peer;
     use common_meta::rpc::ddl::{
         CREATE_DATABASE_CREATOR_EXTENSION_KEY, CREATE_DATABASE_CREATOR_METADATA_KEY,
         CreatorGrantIntent, DdlTask, QueryContext,
     };
-    use common_meta::rpc::router::{Region, RegionRoute};
-    use store_api::storage::RegionId;
     use tonic::metadata::{MetadataMap, MetadataValue};
     use tonic::{Code, Request};
 
@@ -771,60 +751,5 @@ mod tests {
         };
         assert_eq!(task.creator, Some(creator));
         assert!(trusted.extensions.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_gc_regions_rejects_logical_table_region_before_submit() {
-        let kv_backend: KvBackendRef = Arc::new(MemoryKvBackend::new());
-        let metasrv = MetasrvBuilder::new()
-            .kv_backend(kv_backend.clone())
-            .build()
-            .await
-            .unwrap();
-
-        let physical_table_id = 1024;
-        let logical_table_id = 2048;
-        let physical_region = RegionId::new(physical_table_id, 1);
-        let logical_region = RegionId::new(logical_table_id, 1);
-        let table_metadata_manager = TableMetadataManager::new(kv_backend.clone());
-        let routes = [
-            (
-                physical_table_id,
-                TableRouteValue::physical(vec![RegionRoute {
-                    region: Region {
-                        id: physical_region,
-                        ..Default::default()
-                    },
-                    leader_peer: Some(Peer::new(1, "")),
-                    ..Default::default()
-                }]),
-            ),
-            (
-                logical_table_id,
-                TableRouteValue::logical(physical_table_id),
-            ),
-        ];
-        for (table_id, route) in &routes {
-            let (txn, _) = table_metadata_manager
-                .table_route_manager()
-                .table_route_storage()
-                .build_create_txn(*table_id, route)
-                .unwrap();
-            assert!(kv_backend.txn(txn).await.unwrap().succeeded);
-        }
-
-        let err = metasrv
-            .gc_regions(Request::new(GcRegionsRequest {
-                header: Some(Default::default()),
-                region_ids: vec![physical_region.as_u64(), logical_region.as_u64()],
-                full_file_listing: false,
-                timeout_secs: 1,
-                event_context: None,
-                actor: None,
-            }))
-            .await
-            .unwrap_err();
-        assert_eq!(Code::InvalidArgument, err.code());
-        assert!(err.message().contains("logical table"), "{err}");
     }
 }
