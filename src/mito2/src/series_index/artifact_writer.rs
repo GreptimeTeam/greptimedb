@@ -24,33 +24,11 @@ use crate::error::{JoinSnafu, OpenDalSnafu, Result};
 use crate::series_index::columnar::{invalid, require};
 use crate::sst::{DEFAULT_WRITE_BUFFER_SIZE, DEFAULT_WRITE_CONCURRENCY};
 
-// Coalesce small series blocks before OpenDAL constructs multipart buffers.
-const BLOCK_BUFFER: usize = 256 * 1024;
-
 /// Drop owns the live OpenDAL writer, including its private atomic-write temporary file.
 pub(super) struct LiveFile {
     writer: Option<Writer>,
-    pending: Vec<u8>,
     store: ObjectStore,
     path: String,
-}
-impl LiveFile {
-    async fn send(&mut self, bytes: Vec<u8>) -> Result<()> {
-        self.writer
-            .as_mut()
-            .ok_or_else(|| invalid("artifact output is closed"))?
-            .write(Bytes::from(bytes))
-            .await
-            .context(OpenDalSnafu)?;
-        Ok(())
-    }
-    async fn flush_pending(&mut self) -> Result<()> {
-        if !self.pending.is_empty() {
-            let bytes = std::mem::take(&mut self.pending);
-            self.send(bytes).await?;
-        }
-        Ok(())
-    }
 }
 impl Drop for LiveFile {
     fn drop(&mut self) {
@@ -97,7 +75,6 @@ impl Outputs {
                     .context(OpenDalSnafu)?;
                 Ok::<_, crate::error::Error>(LiveFile {
                     writer: Some(writer),
-                    pending: Vec::new(),
                     store,
                     path,
                 })
@@ -108,17 +85,13 @@ impl Outputs {
         Ok(())
     }
     pub(super) async fn write(&mut self, bytes: Vec<u8>) -> Result<()> {
-        let file = self
-            .active
+        self.active
             .as_mut()
-            .ok_or_else(|| invalid("artifact output is not open"))?;
-        if bytes.len() > BLOCK_BUFFER - file.pending.len() {
-            file.flush_pending().await?;
-        }
-        if bytes.len() >= BLOCK_BUFFER {
-            return file.send(bytes).await;
-        }
-        file.pending.extend_from_slice(&bytes);
+            .and_then(|f| f.writer.as_mut())
+            .ok_or_else(|| invalid("artifact output is not open"))?
+            .write(Bytes::from(bytes))
+            .await
+            .context(OpenDalSnafu)?;
         Ok(())
     }
     pub(super) async fn close(&mut self, kind: FileType) -> Result<()> {
@@ -126,7 +99,6 @@ impl Outputs {
             .active
             .as_mut()
             .ok_or_else(|| invalid("artifact output is not open"))?;
-        file.flush_pending().await?;
         file.writer
             .as_mut()
             .ok_or_else(|| invalid("artifact output is closed"))?
@@ -239,29 +211,5 @@ mod tests {
         assert!(root.path().join(&dir).is_dir());
         outputs.cleanup().await.unwrap();
         assert!(!root.path().join(&dir).exists());
-    }
-    #[tokio::test]
-    async fn buffered_blocks_keep_order_and_tail() {
-        let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
-        let mut outputs = Outputs {
-            store: store.clone(),
-            active: None,
-            paths: vec![],
-            committed: false,
-            upload: None,
-        };
-        outputs.open("blocks".to_string()).await.unwrap();
-        let mut expected = vec![];
-        for (i, len) in [3, BLOCK_BUFFER - 3, 1, BLOCK_BUFFER + 7, 5, 23]
-            .into_iter()
-            .enumerate()
-        {
-            let block = vec![i as u8; len];
-            expected.extend_from_slice(&block);
-            outputs.write(block).await.unwrap();
-        }
-        outputs.close(FileType::Series(0)).await.unwrap();
-        outputs.commit().await;
-        assert_eq!(expected, store.read("blocks").await.unwrap().to_vec());
     }
 }
