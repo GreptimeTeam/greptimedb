@@ -1887,7 +1887,6 @@ async fn authoritative_narthex_preparation_without_sidecars(
     let ctx = QueryScanContext {
         explain_verbose: true,
         memory_pool: pool.clone(),
-        ..Default::default()
     };
     let metrics = ExecutionPlanMetricsSet::new();
     for stage in 0..3 {
