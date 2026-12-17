@@ -444,7 +444,7 @@ mod test {
         use mito2::sst::index::sketch_reader::{
             SketchReadContext, SketchReadHandler, SketchReadHandlerRef,
         };
-        use store_api::sketch::{SketchQuery, SketchTimeRange};
+        use store_api::sketch::{ColumnSketchQuery, SketchQuery, SketchTimeRange};
 
         #[derive(Debug)]
         struct Handler;
@@ -461,6 +461,7 @@ mod test {
                     utils::to_data_region_id(RegionId::new(1, 2))
                 );
                 Ok(SketchResponse {
+                    groups: vec![],
                     results: vec![],
                     sampling_info: context.sampling,
                 })
@@ -480,8 +481,10 @@ mod test {
                 start: Timestamp::new_millisecond(0),
                 end: Timestamp::new_millisecond(1),
             },
-            columns: vec![DATA_SCHEMA_TABLE_ID_COLUMN_NAME.into()],
-            queries: vec![SketchQuery::DistinctCount],
+            items: vec![ColumnSketchQuery {
+                column_name: DATA_SCHEMA_TABLE_ID_COLUMN_NAME.into(),
+                op: SketchQuery::DistinctCount,
+            }],
             sampling: None,
         };
         let engine = env.metric();

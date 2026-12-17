@@ -986,6 +986,51 @@ async fn test_extended_query_rejects_multiple_statements() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_extended_query_show_variables_dotted_options() -> Result<()> {
+    let server_port = start_test_server(TlsOption::default()).await?;
+    let client = create_connection_with_given_db(server_port, DEFAULT_SCHEMA_NAME)
+        .await
+        .unwrap();
+
+    for (sql, expected_col) in [
+        ("SHOW VARIABLES query.parallelism", "query.parallelism"),
+        ("SHOW query.parallelism", "query.parallelism"),
+        (
+            "SHOW GLOBAL VARIABLES query.parallelism",
+            "query.parallelism",
+        ),
+        (
+            "SHOW SESSION VARIABLES query.parallelism",
+            "query.parallelism",
+        ),
+        (
+            "SHOW VARIABLES query.enable_remote_dynamic_filter_pushdown",
+            "query.enable_remote_dynamic_filter_pushdown",
+        ),
+        (
+            "SHOW VARIABLES datafusion.optimizer.enable_dynamic_filter_pushdown",
+            "datafusion.optimizer.enable_dynamic_filter_pushdown",
+        ),
+        (
+            "SHOW VARIABLES \"query\".\"parallelism\"",
+            "query.parallelism",
+        ),
+        ("SHOW VARIABLES \"query.parallelism\"", "query.parallelism"),
+        ("SHOW VARIABLES query_parallelism", "query_parallelism"),
+    ] {
+        let stmt = client
+            .prepare(sql)
+            .await
+            .unwrap_or_else(|err| panic!("failed to prepare `{sql}`: {err}"));
+        assert_eq!(stmt.columns().len(), 1, "{sql}");
+        assert_eq!(stmt.columns()[0].name(), expected_col, "{sql}");
+        assert_eq!(stmt.columns()[0].type_(), &Type::TEXT, "{sql}");
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_extended_query_regproc_response() -> Result<()> {
     let server_port = start_test_server(TlsOption::default()).await?;
     let client = create_connection_with_given_db(server_port, DEFAULT_SCHEMA_NAME)

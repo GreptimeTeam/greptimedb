@@ -18,7 +18,7 @@ use std::time::{Duration, TryFromFloatSecsError};
 use common_error::ext::{BoxedError, ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
-use common_query::error::datafusion_status_code;
+use common_query::error::{datafusion_retry_hint, datafusion_status_code};
 use datafusion::error::DataFusionError;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::value::Value;
@@ -310,6 +310,16 @@ pub enum Error {
         source: BoxedError,
     },
 
+    #[snafu(display(
+        "The routes of table {} changed during planning and no longer match the planned partition layout, which may split a series across regions",
+        table
+    ))]
+    RoutesChangedDuringPlanning {
+        table: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Cannot change read-only table: {}", table))]
     TableReadOnly {
         table: String,
@@ -461,6 +471,7 @@ impl ErrorExt for Error {
             MissingTableMutationHandler { .. } => StatusCode::Unexpected,
             GetRegionMetadata { .. } => StatusCode::RegionNotReady,
             TableReadOnly { .. } => StatusCode::Unsupported,
+            RoutesChangedDuringPlanning { .. } => StatusCode::RequestOutdated,
             NativeColumnsNotPublishable { .. } => StatusCode::Unsupported,
 
             GetFulltextOptions { source, .. }
@@ -478,7 +489,8 @@ impl ErrorExt for Error {
 
         match self {
             BuildBackend { source, .. } | ListObjects { source, .. } => source.retry_hint(),
-            GetRegionMetadata { .. } => RetryHint::Retryable,
+            GetRegionMetadata { .. } | RoutesChangedDuringPlanning { .. } => RetryHint::Retryable,
+            DataFusion { error, .. } => datafusion_retry_hint::<Self>(error),
             ParseFileFormat { source, .. } | InferSchema { source, .. } => source.retry_hint(),
             Catalog { source, .. } => source.retry_hint(),
             CreateRecordBatch { source, .. } => source.retry_hint(),

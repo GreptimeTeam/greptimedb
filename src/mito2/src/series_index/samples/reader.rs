@@ -33,7 +33,7 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStore;
 use snafu::ResultExt;
-use store_api::storage::consts;
+use store_api::storage::{RegionId, SequenceNumber, consts};
 use tokio::sync::OnceCell;
 
 use crate::cache::columnar::{
@@ -59,6 +59,7 @@ use crate::sst::file::{FileFormat, FileHandle, NarthexSamplePartMeta, NarthexSam
 use crate::sst::location;
 
 pub(crate) struct SamplesDescriptor {
+    use_file_sequence: bool,
     inventory: NarthexSamplesMeta,
     tail_groups: Arc<Vec<metadata::PartTailIndex>>,
     manifest: Arc<Manifest>,
@@ -166,7 +167,7 @@ impl NarthexBulkPart {
         }
     }
 
-    #[cfg(test)]
+    /// Decodes the in-memory sample blocks one batch at a time.
     pub(crate) fn read(&self, schema: SchemaRef) -> impl Iterator<Item = Result<RecordBatch>> {
         let mut blocks = self.blocks(schema);
         std::iter::from_fn(move || match blocks.seek(&mut |_, _| Ok(true)) {
@@ -256,6 +257,7 @@ fn decode_block(
 type PartReaders = Arc<Vec<OnceCell<ObjectReader>>>;
 
 pub(crate) struct SamplesReader {
+    use_file_sequence: bool,
     tail_groups: Arc<Vec<metadata::PartTailIndex>>,
     store: ObjectStore,
     manifest: Arc<Manifest>,
@@ -266,6 +268,17 @@ pub(crate) struct SamplesReader {
     prefix: Arc<str>,
 }
 impl SamplesReader {
+    /// A foreign file belongs to a different sequence domain. A local file's sequence is
+    /// normally only an upper bound; substitute it only when the producer opted in.
+    pub(crate) fn sequence_override(&self, target: RegionId) -> Option<SequenceNumber> {
+        let file = self.handle.meta_ref();
+        if file.region_id != target || (!file.preserve_row_sequence && self.use_file_sequence) {
+            file.sequence.map(|seq| seq.get())
+        } else {
+            None
+        }
+    }
+
     pub(crate) async fn open_cached(
         store: ObjectStore,
         handle: FileHandle,
@@ -341,6 +354,7 @@ impl SamplesReader {
             handle,
             parts,
             prefix,
+            use_file_sequence: descriptor.use_file_sequence,
             tail_groups: descriptor.tail_groups.clone(),
             manifest: descriptor.manifest.clone(),
             schema: descriptor.schema.clone(),
@@ -366,6 +380,7 @@ impl SamplesReader {
         let file = handle.meta_ref();
         let samples = samples_meta(&handle)?;
         let mut manifest: Option<Manifest> = None;
+        let mut use_file_sequence = true;
         let mut directories = Vec::with_capacity(samples.parts.len());
         let mut readers = Vec::with_capacity(samples.parts.len());
         let mut metrics = ColumnarReadMetrics::default();
@@ -416,6 +431,7 @@ impl SamplesReader {
                 descriptor.file_id == file.file_id,
                 "sample tail descriptor identity mismatch",
             )?;
+            use_file_sequence &= descriptor.use_file_sequence;
             let part = descriptor.part;
             require(
                 part.part_id == part_id && part.min_timestamp <= part.max_timestamp,
@@ -449,6 +465,7 @@ impl SamplesReader {
         let manifest = manifest.ok_or_else(|| invalid("missing sample part tail"))?;
         Ok((
             SamplesDescriptor {
+                use_file_sequence,
                 inventory: samples.clone(),
                 schema: manifest.schema(),
                 manifest: Arc::new(manifest),

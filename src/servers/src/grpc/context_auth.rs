@@ -22,7 +22,7 @@ use common_catalog::parse_catalog_and_schema_from_db_string;
 use common_error::ext::ErrorExt;
 use session::context::{Channel, QueryContextBuilder, QueryContextRef};
 use session::hints::INSERT_SKIP_WAL_HINT;
-use snafu::{OptionExt, ResultExt};
+use snafu::{OptionExt, ResultExt, ensure};
 use tonic::Status;
 use tonic::metadata::MetadataMap;
 
@@ -34,18 +34,36 @@ use crate::http::AUTHORIZATION_HEADER;
 use crate::http::header::constants::GREPTIME_DB_HEADER_NAME;
 use crate::metrics::METRIC_AUTH_FAILURE;
 
+/// Parses a gRPC `dbname` / `x-greptime-db-name` selector into `(catalog, schema)`.
+///
+/// Bare empty input (`""`) is treated as omitted (`Ok(None)`), while non-empty
+/// malformed selectors whose catalog or schema is empty (e.g. `"greptime-"`)
+/// are rejected immediately with `InvalidParameter`.
+pub(crate) fn parse_grpc_db_string(db: &str) -> Result<Option<(String, String)>> {
+    if db.is_empty() {
+        return Ok(None);
+    }
+    let (catalog, schema) = parse_catalog_and_schema_from_db_string(db);
+    ensure!(
+        !catalog.is_empty() && !schema.is_empty(),
+        InvalidParameterSnafu {
+            reason: format!("Invalid database name: {db}"),
+        }
+    );
+    Ok(Some((catalog, schema)))
+}
+
 /// Create a query context from gRPC metadata and server-owned request extensions.
 pub fn create_query_context_from_grpc_metadata(
     headers: &MetadataMap,
     extensions: &http::Extensions,
 ) -> TonicResult<QueryContextRef> {
-    let (catalog, schema) = if let Some(db) = extract_header(headers, &[GREPTIME_DB_HEADER_NAME])? {
-        parse_catalog_and_schema_from_db_string(db)
+    let (catalog, schema) = if let Some(db) = extract_header(headers, &[GREPTIME_DB_HEADER_NAME])?
+        && let Some(scope) = parse_grpc_db_string(db)?
+    {
+        scope
     } else {
-        (
-            DEFAULT_CATALOG_NAME.to_string(),
-            DEFAULT_SCHEMA_NAME.to_string(),
-        )
+        (DEFAULT_CATALOG_NAME.to_string(), String::new())
     };
 
     let ctx = QueryContextBuilder::default()
@@ -105,6 +123,10 @@ pub async fn check_auth(
     headers: &MetadataMap,
     query_ctx: QueryContextRef,
 ) -> TonicResult<bool> {
+    if query_ctx.current_schema().is_empty() {
+        query_ctx.set_current_schema(DEFAULT_SCHEMA_NAME);
+    }
+
     if user_provider.is_none() {
         return Ok(true);
     }
@@ -134,20 +156,26 @@ pub async fn check_auth(
         ..Default::default()
     };
 
-    match auth(user_provider, Some(&header), &query_ctx).await {
-        Ok(user_info) => {
-            query_ctx.set_current_user(user_info);
-            Ok(true)
-        }
-        Err(_) => Err(Status::unauthenticated("auth failed")),
-    }
+    let user_info = match authenticate(user_provider.clone(), Some(&header)).await {
+        Ok(user_info) => user_info,
+        Err(_) => return Err(Status::unauthenticated("auth failed")),
+    };
+    authorize_schema(
+        user_provider.as_ref(),
+        query_ctx.current_catalog(),
+        &query_ctx.current_schema(),
+        &user_info,
+    )
+    .await
+    .map_err(Status::from)?;
+    query_ctx.set_current_user(user_info);
+    Ok(true)
 }
 
-/// Authenticate the user based on the header and query context.
-pub async fn auth(
+/// Verifies gRPC credentials without checking schema admission.
+pub async fn authenticate(
     user_provider: Option<UserProviderRef>,
     header: Option<&RequestHeader>,
-    query_ctx: &QueryContextRef,
 ) -> Result<UserInfoRef> {
     let Some(user_provider) = user_provider else {
         return Ok(auth::userinfo_by_name(None));
@@ -164,11 +192,9 @@ pub async fn auth(
 
     match auth_scheme {
         AuthScheme::Basic(api::v1::Basic { username, password }) => user_provider
-            .auth(
+            .authenticate(
                 Identity::UserId(&username, None),
                 Password::PlainText(password.into()),
-                query_ctx.current_catalog(),
-                &query_ctx.current_schema(),
             )
             .await
             .context(AuthSnafu),
@@ -181,6 +207,48 @@ pub async fn auth(
             .with_label_values(&[e.status_code().as_ref()])
             .inc();
     })
+}
+
+/// Authorizes an authenticated user against `(catalog, schema)`.
+pub async fn authorize_schema(
+    user_provider: Option<&UserProviderRef>,
+    catalog: &str,
+    schema: &str,
+    user_info: &UserInfoRef,
+) -> Result<()> {
+    let Some(user_provider) = user_provider else {
+        return Ok(());
+    };
+
+    user_provider
+        .authorize(catalog, schema, user_info)
+        .await
+        .context(AuthSnafu)
+        .inspect_err(|e| {
+            METRIC_AUTH_FAILURE
+                .with_label_values(&[e.status_code().as_ref()])
+                .inc();
+        })
+}
+
+/// Authenticates the user and authorizes the single-schema gRPC request scope.
+pub async fn auth(
+    user_provider: Option<UserProviderRef>,
+    header: Option<&RequestHeader>,
+    query_ctx: &QueryContextRef,
+) -> Result<UserInfoRef> {
+    if query_ctx.current_schema().is_empty() {
+        query_ctx.set_current_schema(DEFAULT_SCHEMA_NAME);
+    }
+    let user_info = authenticate(user_provider.clone(), header).await?;
+    authorize_schema(
+        user_provider.as_ref(),
+        query_ctx.current_catalog(),
+        &query_ctx.current_schema(),
+        &user_info,
+    )
+    .await?;
+    Ok(user_info)
 }
 
 #[cfg(test)]
@@ -256,5 +324,109 @@ mod tests {
                 create_query_context_from_grpc_metadata(&headers, &Default::default()).is_err()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_grpc_metadata_db_selector_and_check_auth_status_codes() {
+        struct AnalyticsOnlyProvider;
+
+        #[async_trait::async_trait]
+        impl auth::UserProvider for AnalyticsOnlyProvider {
+            fn name(&self) -> &str {
+                "analytics-only"
+            }
+
+            async fn authenticate(
+                &self,
+                id: Identity<'_>,
+                password: Password<'_>,
+            ) -> auth::error::Result<UserInfoRef> {
+                let Identity::UserId(username, _) = id;
+                let Password::PlainText(pwd) = password else {
+                    unreachable!()
+                };
+                if username == "analyst"
+                    && common_base::secrets::ExposeSecret::expose_secret(&pwd) == "pwd"
+                {
+                    Ok(auth::userinfo_by_name(Some(username.to_string())))
+                } else {
+                    auth::error::UserPasswordMismatchSnafu {
+                        username: username.to_string(),
+                    }
+                    .fail()
+                }
+            }
+
+            async fn authorize(
+                &self,
+                catalog: &str,
+                schema: &str,
+                user: &UserInfoRef,
+            ) -> auth::error::Result<()> {
+                if catalog == "greptime" && schema == "analytics" {
+                    Ok(())
+                } else {
+                    auth::error::AccessDeniedSnafu {
+                        catalog: catalog.to_string(),
+                        schema: schema.to_string(),
+                        username: user.username().to_string(),
+                    }
+                    .fail()
+                }
+            }
+        }
+
+        // Malformed trailing-dash header fails immediately with InvalidArgument.
+        let mut bad_headers = MetadataMap::new();
+        bad_headers.insert(GREPTIME_DB_HEADER_NAME, "greptime-".parse().unwrap());
+        let err =
+            create_query_context_from_grpc_metadata(&bad_headers, &Default::default()).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        // Bare empty header leaves schema unselected until check_auth defaults it to "public".
+        let mut empty_db = MetadataMap::new();
+        empty_db.insert(GREPTIME_DB_HEADER_NAME, "".parse().unwrap());
+        let ctx = create_query_context_from_grpc_metadata(&empty_db, &Default::default()).unwrap();
+        assert_eq!(ctx.current_schema(), "");
+        check_auth(None, &empty_db, ctx.clone()).await.unwrap();
+        assert_eq!(ctx.current_schema(), DEFAULT_SCHEMA_NAME);
+
+        let provider: UserProviderRef = Arc::new(AnalyticsOnlyProvider);
+
+        // Bad credentials -> Unauthenticated.
+        let mut bad_creds = MetadataMap::new();
+        bad_creds.insert(
+            http::header::AUTHORIZATION.as_str(),
+            "Basic YW5hbHlzdDp3cm9uZw==".parse().unwrap(),
+        );
+        let ctx = create_query_context_from_grpc_metadata(&bad_creds, &Default::default()).unwrap();
+        let err = check_auth(Some(provider.clone()), &bad_creds, ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+        // Valid credentials with omitted db (defaults to public) -> PermissionDenied.
+        let mut omitted_db_auth = MetadataMap::new();
+        omitted_db_auth.insert(
+            http::header::AUTHORIZATION.as_str(),
+            "Basic YW5hbHlzdDpwd2Q=".parse().unwrap(),
+        );
+        let ctx =
+            create_query_context_from_grpc_metadata(&omitted_db_auth, &Default::default()).unwrap();
+        let err = check_auth(Some(provider.clone()), &omitted_db_auth, ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        // Valid credentials with allowed db -> Ok.
+        omitted_db_auth.insert(GREPTIME_DB_HEADER_NAME, "analytics".parse().unwrap());
+        let ctx =
+            create_query_context_from_grpc_metadata(&omitted_db_auth, &Default::default()).unwrap();
+        assert!(
+            check_auth(Some(provider), &omitted_db_auth, ctx.clone())
+                .await
+                .unwrap()
+        );
+        assert_eq!(ctx.current_schema(), "analytics");
     }
 }

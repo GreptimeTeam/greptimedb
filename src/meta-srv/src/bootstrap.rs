@@ -29,7 +29,7 @@ use common_meta::kv_backend::chroot::ChrootKvBackend;
 use common_meta::kv_backend::etcd::EtcdStore;
 use common_meta::kv_backend::memory::MemoryKvBackend;
 use common_meta::kv_backend::{KvBackendRef, ResettableKvBackendRef};
-use common_telemetry::info;
+use common_telemetry::{info, warn};
 use either::Either;
 use servers::configurator::GrpcRouterConfiguratorRef;
 use servers::http::{ExtraHttpRouterProviders, HttpServer, HttpServerBuilder};
@@ -54,7 +54,7 @@ use crate::selector::load_based::LoadBasedSelector;
 use crate::selector::round_robin::RoundRobinSelector;
 use crate::selector::weight_compute::RegionNumsBasedWeightCompute;
 use crate::selector::{Selector, SelectorType};
-use crate::service::admin::builtin_admin_router;
+use crate::service::admin::{builtin_admin_router, make_admin_service};
 use crate::utils::etcd::create_etcd_client_with_tls;
 use crate::{Result, error};
 
@@ -259,8 +259,23 @@ macro_rules! add_compressed_service {
     };
 }
 
+/// Set to `true` to serve legacy Operator maintenance requests on the RPC listener.
+pub(crate) const LEGACY_MAINTENANCE_ENV: &str = "GREPTIME_METASRV_LEGACY_RPC_MAINTENANCE";
+
 pub fn router(metasrv: Arc<Metasrv>) -> Router {
+    let legacy_maintenance = match std::env::var(LEGACY_MAINTENANCE_ENV).as_deref() {
+        Ok("true") => true,
+        Err(std::env::VarError::NotPresent) | Ok("false" | "") => false,
+        _ => {
+            warn!(
+                "Invalid {LEGACY_MAINTENANCE_ENV}, expected true or false; legacy RPC maintenance is disabled"
+            );
+            false
+        }
+    };
     let mut router = tonic::transport::Server::builder()
+        // For the legacy maintenance API on the RPC port.
+        .accept_http1(legacy_maintenance)
         // For quick network failures detection.
         .http2_keepalive_interval(Some(metasrv.options().grpc.http2_keep_alive_interval))
         .http2_keepalive_timeout(Some(metasrv.options().grpc.http2_keep_alive_timeout));
@@ -282,7 +297,13 @@ pub fn router(metasrv: Arc<Metasrv>) -> Router {
         ProcedureServiceServer::from_arc(metasrv.clone()),
         grpc_config
     );
-    add_compressed_service!(router, ConfigServer::from_arc(metasrv.clone()), grpc_config)
+    let router =
+        add_compressed_service!(router, ConfigServer::from_arc(metasrv.clone()), grpc_config);
+    if legacy_maintenance {
+        router.add_service(make_admin_service(metasrv))
+    } else {
+        router
+    }
 }
 
 pub async fn metasrv_builder(

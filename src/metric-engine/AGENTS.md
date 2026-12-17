@@ -26,7 +26,7 @@ The architecture is documented at the top of `src/metric-engine/src/lib.rs`.
 | `metadata_region` | `src/metric-engine/src/metadata_region.rs` | K-V over a Mito2 region storing logical table/column metadata, with an LRU cache |
 | `data_region` | `src/metric-engine/src/data_region.rs` | Wraps the Mito2 data region; forwards writes and manages physical columns |
 | `row_modifier` | `src/metric-engine/src/row_modifier.rs` | Rewrites incoming rows for dense or sparse primary-key encoding |
-| `batch_modifier` | `src/metric-engine/src/batch_modifier.rs` | RecordBatch-level TSID computation and sparse primary-key encoding |
+| `batch_modifier` | `src/metric-engine/src/batch_modifier.rs` | Adapter for TSID computation and sparse primary-key encoding in `mito-codec` |
 | `state` | `src/metric-engine/src/engine/state.rs` | Physical columns and immutable, name-ordered logical column snapshots |
 | `repeated_task` | `src/metric-engine/src/repeated_task.rs` | Periodic metadata-region flush task |
 | `utils` | `src/metric-engine/src/utils.rs` | `RegionId` conversions (data vs metadata group), manifest encoding |
@@ -89,7 +89,10 @@ cargo nextest run -p metric-engine
 - Physical vs logical region confusion: physical regions reject direct user
   writes; operate on logical region ids.
 - TSID must be stable for the same tag set — it is a hash over sorted tag names
-  + values and may be stored in `__tsid` or encoded into `__primary_key`.
+  + values and may be stored in `__tsid` or encoded into `__primary_key`. The hash
+  follows the data region's SST format: Narthex hashes with XXH3-128, every other
+  format keeps FxHash, and every write path selects it through
+  `mito_codec::tsid::TsidHash::from_sst_format`.
 - Metadata reads use an LRU cache. Metadata writes take the per-region cache
   write lock and invalidate the cache after the Mito2 write succeeds; preserve
   that ordering when adding a metadata mutation path.

@@ -23,7 +23,7 @@ pub(crate) mod version;
 use std::cell::OnceCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -400,6 +400,8 @@ pub(crate) struct RegionStats {
     pub(crate) query_cpu_time: Arc<AtomicU64>,
     /// The total scanned bytes of the region.
     pub(crate) query_scanned_bytes: Arc<AtomicU64>,
+    /// Estimated size of the region's writes in flight. Only the region's worker writes it.
+    pub(crate) inflight_write_bytes: AtomicUsize,
 }
 
 impl RegionStats {
@@ -409,7 +411,12 @@ impl RegionStats {
             ingested_parquet_bytes: AtomicU64::new(0),
             query_cpu_time: Arc::new(AtomicU64::new(0)),
             query_scanned_bytes: Arc::new(AtomicU64::new(0)),
+            inflight_write_bytes: AtomicUsize::new(0),
         }
+    }
+
+    pub(crate) fn inflight_write_bytes(&self) -> usize {
+        self.inflight_write_bytes.load(Ordering::Acquire)
     }
 
     pub(crate) fn query_stat_counters(&self) -> RegionQueryStatCounters {
@@ -1346,12 +1353,12 @@ impl MitoRegion {
         let role = self.region_role();
         let region_options = serde_json::to_string(&version.options)
             .unwrap_or_else(|err| serde_json::json!({ "error": err.to_string() }).to_string());
-        let sst_format = match version.options.sst_format.unwrap_or_default() {
-            crate::sst::FormatType::Narthex => "narthex",
-            crate::sst::FormatType::PrimaryKey => "primary_key",
-            crate::sst::FormatType::Flat => "flat",
-        }
-        .to_string();
+        let sst_format = version
+            .options
+            .sst_format
+            .unwrap_or_default()
+            .as_str()
+            .to_string();
 
         RegionInfoEntry {
             region_id,
@@ -2715,6 +2722,13 @@ impl ManifestContext {
     /// Returns whether the region waits for a reload, see [Self::fence_for_reload].
     pub(crate) fn is_reload_pending(&self) -> bool {
         self.promotion_fence.lock().unwrap().reload_pending
+    }
+
+    /// Marks the reload pending without the role change that follows it in
+    /// [Self::fence_for_reload].
+    #[cfg(test)]
+    pub(crate) fn set_reload_pending(&self) {
+        self.promotion_fence.lock().unwrap().reload_pending = true;
     }
 
     /// Returns whether a catchup runs on this instance, see [Self::begin_catchup]. An instance a

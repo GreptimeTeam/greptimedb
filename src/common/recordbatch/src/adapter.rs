@@ -26,22 +26,22 @@ use common_base::readable_size::ReadableSize;
 use common_error::ext::BoxedError;
 use common_telemetry::tracing::{Span, info_span};
 use common_time::util::format_nanoseconds_human_readable;
-use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::SchemaRef as DfSchemaRef;
-use datafusion::error::Result as DfResult;
-use datafusion::execution::context::ExecutionProps;
-use datafusion::logical_expr::Expr;
-use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion::logical_expr::utils::conjunction;
-use datafusion::physical_expr::create_physical_expr;
-use datafusion::physical_plan::metrics::{BaselineMetrics, CustomMetricValue, MetricValue};
-use datafusion::physical_plan::{
-    ChildStats, DisplayFormatType, ExecutionPlan, ExecutionPlanVisitor, PhysicalExpr,
-    RecordBatchStream as DfRecordBatchStream, StatisticsArgs, accept,
-};
+use datafusion_common::Result as DfResult;
+use datafusion_common::arrow::compute::cast;
+use datafusion_common::arrow::datatypes::SchemaRef as DfSchemaRef;
 use datafusion_common::arrow::error::ArrowError;
 use datafusion_common::stats::Precision;
 use datafusion_common::{DataFusionError, Statistics, ToDFSchema};
+use datafusion_expr::Expr;
+use datafusion_expr::execution_props::ExecutionProps;
+use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
+use datafusion_expr::utils::conjunction;
+use datafusion_physical_expr::create_physical_expr;
+use datafusion_physical_plan::metrics::{BaselineMetrics, CustomMetricValue, MetricValue};
+use datafusion_physical_plan::{
+    ChildStats, DisplayFormatType, ExecutionPlan, ExecutionPlanVisitor, PhysicalExpr,
+    RecordBatchStream as DfRecordBatchStream, StatisticsArgs, accept,
+};
 use datatypes::arrow::array::Array;
 use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use datatypes::schema::{ColumnExtType, Schema, SchemaRef};
@@ -552,7 +552,7 @@ pub struct PlanStatisticsEvalError;
 
 /// Dual-state memoized physical-plan statistics evaluator.
 ///
-/// Mirrors DataFusion [`datafusion::physical_plan::StatisticsContext`] semantics
+/// Mirrors DataFusion [`datafusion_physical_plan::StatisticsContext`] semantics
 /// (`child_stats_requests`, `ChildStats::Skip` placeholders, and mandatory-child
 /// error propagation) while caching both `Ok` and `Err` outcomes so pre-order
 /// projection over every node runs in `O(N)`.

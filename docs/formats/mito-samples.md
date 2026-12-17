@@ -65,6 +65,18 @@ or `arrow_ipc`. Both layouts store canonical sparse keys in the group key area. 
 directory endpoints. Inclusive timestamp bounds permit pruning without scanning
 the directory. The directory carries row and block or run counts.
 
+Both layouts also support an optional top-level JSON boolean `use_file_sequence`.
+The producer chooses once per file whether the destination's admission sequence
+applies to every row. The writer repeats this choice in every part, independent
+of physical `__sequence` values. The default is `false`, encoded by omitting the
+field as in legacy descriptors.
+
+For a locally owned file, readers substitute the file's admission sequence only
+when it is present, `preserve_row_sequence` is false, and **every part** declares
+`use_file_sequence: true`. Foreign files still use the destination's
+admission sequence when present, regardless of the flag. Substitution precedes
+snapshot filtering and merging, including compaction.
+
 The current reader requires the descriptor fields shown above. To move an existing
 experimental Narthex table to this layout, export its samples with the previous
 binary, recreate the table, and reingest the exported rows. Rebuild the series

@@ -296,14 +296,13 @@ SELECT round(avg(summary)) as avg_sum FROM tql_agg;
 |               | Aggregate: sum by [] final                                                                                                                               |
 |               |   Input: aggregate state                                                                                                                                 |
 |               | ]                                                                                                                                                        |
-|               |           FusedSeries: (output: series_frame)                                                                                                            |
+|               |           MergeScan [is_placeholder=false, remote_input=[                                                                                                |
+|               | FusedSeries: (output: series_frame)                                                                                                                      |
 |               | native_tree=[                                                                                                                                            |
 |               | Aggregate: sum by [] partial                                                                                                                             |
 |               |   Instant: lookback 300000ms offset 0 on grid 0/10000x5                                                                                                  |
 |               |     Input: raw samples source=0, contiguous                                                                                                              |
 |               | ]                                                                                                                                                        |
-|               |             MergeScan [is_placeholder=false, remote_input=[                                                                                              |
-|               | RawSeriesSource: metric=labels, tags=[host], fields=[cpu]                                                                                                |
 |               |   TableScan: labels, partial_filters=[host ~ Utf8("^(?:host.*)$"), ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)] |
 |               | ]]                                                                                                                                                       |
 | physical_plan | ProjectionExec: expr=[round(avg(tql_agg.summary)@0) as avg_sum]                                                                                          |
@@ -317,15 +316,7 @@ SELECT round(avg(summary)) as avg_sum FROM tql_agg;
 |               | Aggregate: sum by [] final                                                                                                                               |
 |               |   Input: aggregate state                                                                                                                                 |
 |               | ]                                                                                                                                                        |
-|               |               SeriesRepartitionExec: outputs=1, input_partitions=4                                                                                       |
-|               |                 FusedSeriesExec: (output: series_frame)                                                                                                  |
-|               | native_tree=[                                                                                                                                            |
-|               | Aggregate: sum by [] partial                                                                                                                             |
-|               |   Instant: lookback 300000ms offset 0 on grid 0/10000x5                                                                                                  |
-|               |     Input: raw samples source=0, contiguous                                                                                                              |
-|               | ]                                                                                                                                                        |
-|               |                   SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                   |
-|               |                     MergeScanExec: REDACTED
+|               |               MergeScanExec: REDACTED
 |               |                                                                                                                                                          |
 +---------------+----------------------------------------------------------------------------------------------------------------------------------------------------------+
 
