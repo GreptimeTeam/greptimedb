@@ -50,7 +50,7 @@ use table::metadata::TableId;
 use crate::error::{self, KvBackendSnafu, Result, SerializeToJsonSnafu, TableMetadataManagerSnafu};
 use crate::event::gc::{BATCH_GC_EVENT_TYPE, BatchGcEvent};
 use crate::gc::Region2Peers;
-use crate::gc::util::table_route_to_region;
+use crate::gc::util::{logical_table_gc_error, table_route_to_region};
 use crate::handler::HeartbeatMailbox;
 use crate::metrics::{METRIC_META_GC_DATANODE_CALLS_TOTAL, METRIC_META_GC_FAILED_REGIONS_TOTAL};
 use crate::procedure::utils::{instruction_error_result, instruction_to_error};
@@ -408,13 +408,10 @@ impl BatchGcProcedure {
             let table_route = match table_route {
                 Some(TableRouteValue::Physical(table_route)) => table_route,
                 Some(TableRouteValue::Logical(logical)) => {
-                    return error::InvalidArgumentsSnafu {
-                        err_msg: format!(
-                            "Cannot GC regions of logical table {table_id}: its regions belong to physical table {}",
-                            logical.physical_table_id()
-                        ),
-                    }
-                    .fail();
+                    return Err(logical_table_gc_error(
+                        table_id,
+                        logical.physical_table_id(),
+                    ));
                 }
                 None => {
                     return error::InvalidArgumentsSnafu {
@@ -1045,9 +1042,9 @@ impl Procedure for BatchGcProcedure {
         serde_json::to_string(&self.data).context(ToJsonSnafu)
     }
 
-    /// Read locks every table and region involved in this GC procedure so
-    /// repartition and region migration cannot run while references are
-    /// collected and files are deleted.
+    /// Read locks every region in this batch and its physical table so
+    /// repartition cannot run while references are collected and files are
+    /// deleted. Region migrations are only excluded for the locked regions.
     fn lock_key(&self) -> LockKey {
         let table_ids: BTreeSet<_> = self.data.regions.iter().map(|id| id.table_id()).collect();
 

@@ -23,18 +23,26 @@ use crate::error::{self, Result};
 use crate::gc::ctx::SchedulerCtx;
 use crate::gc::{Peer2Regions, Region2Peers};
 
+/// Builds the error rejecting GC for regions of a logical table.
+pub(crate) fn logical_table_gc_error(
+    table_id: TableId,
+    physical_table_id: TableId,
+) -> error::Error {
+    error::InvalidArgumentsSnafu {
+        err_msg: format!(
+            "Cannot GC regions of logical table {table_id}: its regions belong to physical table {physical_table_id}"
+        ),
+    }
+    .build()
+}
+
 /// Rejects region table IDs that resolve to a different physical table.
 pub(crate) fn ensure_physical_table_id(
     table_id: TableId,
     physical_table_id: TableId,
 ) -> Result<()> {
     if table_id != physical_table_id {
-        return error::InvalidArgumentsSnafu {
-            err_msg: format!(
-                "Cannot GC regions of logical table {table_id}: its regions belong to physical table {physical_table_id}"
-            ),
-        }
-        .fail();
+        return Err(logical_table_gc_error(table_id, physical_table_id));
     }
     Ok(())
 }
