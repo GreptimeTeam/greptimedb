@@ -10108,6 +10108,11 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
     assert_eq!(StatusCode::OK, res.status());
     let body = res.text().await;
     assert_eq!(flat_series, series_of(&body), "{body}");
+    assert_eq!(
+        1,
+        route.take_promql_executions(),
+        "the hint is ignored and the request executes on the legacy route"
+    );
 
     let mut high_cardinality = (0..129)
         .map(|i| {
