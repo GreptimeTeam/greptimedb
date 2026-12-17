@@ -14,17 +14,24 @@
 
 //! Process-wide memory and encode-worker admission for logical table exports.
 //!
-//! The budget has two pools, so that retained data can never block the encoders
-//! that release it:
+//! Bytes move through three pools in one direction, and only the first two are
+//! waited for:
 //!
-//! - The retained pool holds scan batches and encoded bytes waiting for upload.
-//!   Only [`ExportMemory::admit_batch`] waits for it.
+//! - The batch pool holds scan batches until they are encoded. Only
+//!   [`ExportMemory::admit_batch`] waits for it.
 //! - The encode pool holds the working memory of running encoders and their
 //!   output until it is written. Only [`ExportMemory::acquire_encode`] waits for it.
+//! - The output pool holds the encoded bytes that open files retain. Nothing waits
+//!   for it: [`CompletedRowGroup::write_to`] fails if it is exhausted, since only
+//!   finishing a file frees it.
 //!
-//! An export coordinator must keep both pools draining while it waits for
-//! [`ExportMemory::admit_batch`]: it submits the batches it has accumulated, and
-//! keeps consuming [`RowGroupEncoderPool::next_completed`].
+//! A completed row group therefore always releases its encode memory, whatever the
+//! other pools hold, so encoders and the batches they consume keep draining.
+//!
+//! An export coordinator must not wait for memory while it holds a
+//! [`CompletedRowGroup`]. While it waits for [`ExportMemory::admit_batch`], it
+//! submits the batches it has accumulated, and keeps consuming
+//! [`RowGroupEncoderPool::next_completed`].
 
 #![cfg_attr(
     not(test),
@@ -39,7 +46,7 @@ use arrow::array::{AsArray, UInt32Array};
 use arrow::compute::take_record_batch;
 use arrow::record_batch::RecordBatch;
 use arrow_select::dictionary::garbage_collect_any_dictionary;
-use common_datasource::parquet_row_group::{EncodedRowGroup, RowGroupEncoder};
+use common_datasource::parquet_row_group::{EncodedRowGroup, RowGroupEncoder, RowGroupFile};
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use snafu::{ResultExt, ensure};
@@ -54,18 +61,21 @@ use crate::statement::export_logical_tables::{check_cancelled, map_writer_error}
 /// Capacities of an [`ExportMemory`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ExportMemoryLimits {
-    /// Scan batches and encoded bytes waiting for upload.
-    pub(crate) retained_bytes: usize,
+    /// Scan batches that are not encoded yet.
+    pub(crate) batch_bytes: usize,
     /// Working memory and unwritten output of encoders.
     pub(crate) encode_bytes: usize,
+    /// Encoded bytes retained by open files.
+    pub(crate) output_bytes: usize,
     pub(crate) encode_workers: usize,
 }
 
 impl Default for ExportMemoryLimits {
     fn default() -> Self {
         Self {
-            retained_bytes: 256 * 1024 * 1024,
+            batch_bytes: 128 * 1024 * 1024,
             encode_bytes: 256 * 1024 * 1024,
+            output_bytes: 128 * 1024 * 1024,
             encode_workers: common_stat::get_total_cpu_cores().max(1),
         }
     }
@@ -73,16 +83,18 @@ impl Default for ExportMemoryLimits {
 
 /// Admission ledger shared by all exports of a process.
 pub(crate) struct ExportMemory {
-    retained: Arc<ByteBudget>,
+    batches: Arc<ByteBudget>,
     encode: Arc<ByteBudget>,
+    output: Arc<ByteBudget>,
     workers: Arc<Semaphore>,
 }
 
 impl ExportMemory {
     pub(crate) fn new(limits: ExportMemoryLimits) -> Arc<Self> {
         Arc::new(Self {
-            retained: ByteBudget::new(limits.retained_bytes),
+            batches: ByteBudget::new(limits.batch_bytes),
             encode: ByteBudget::new(limits.encode_bytes),
+            output: ByteBudget::new(limits.output_bytes),
             workers: Arc::new(Semaphore::new(limits.encode_workers)),
         })
     }
@@ -94,7 +106,7 @@ impl ExportMemory {
         token: &CancellationToken,
     ) -> Result<SharedBatchPermit> {
         let charge = self
-            .retained
+            .batches
             .acquire(batch.get_array_memory_size(), token)
             .await?;
         Ok(SharedBatchPermit {
@@ -139,7 +151,7 @@ impl ExportMemory {
                 .context(error::ComputeArrowSnafu)?;
             Ok::<_, error::Error>(sum.saturating_add(size))
         })?;
-        let mut charge = ByteCharge::empty(&self.retained);
+        let mut charge = ByteCharge::empty(&self.batches);
         if !charge.try_resize(estimated) {
             return Ok(None);
         }
@@ -176,12 +188,16 @@ impl ExportMemory {
 
     /// Returns an empty charge for the encoded bytes one open file retains.
     pub(crate) fn output_charge(&self) -> OutputBufferCharge {
-        OutputBufferCharge(ByteCharge::empty(&self.retained))
+        OutputBufferCharge(ByteCharge::empty(&self.output))
     }
 
     #[cfg(test)]
-    fn in_use(&self) -> (usize, usize) {
-        (self.retained.in_use(), self.encode.in_use())
+    fn in_use(&self) -> (usize, usize, usize) {
+        (
+            self.batches.in_use(),
+            self.encode.in_use(),
+            self.output.in_use(),
+        )
     }
 }
 
@@ -213,7 +229,7 @@ pub(crate) struct EncodeLease {
 impl EncodeLease {
     /// Releases the worker and the memory beyond the encoded output. Call it once
     /// encoding ends, so that uploads do not hold back other encoders.
-    pub(crate) fn into_encoded_permit(self, encoded_bytes: usize) -> Result<EncodedPermit> {
+    fn into_encoded_permit(self, encoded_bytes: usize) -> Result<EncodedPermit> {
         let Self { mut charge, worker } = self;
         drop(worker);
         ensure!(
@@ -228,7 +244,7 @@ impl EncodeLease {
 }
 
 /// Charge for an encoded row group until its file accounts for the bytes.
-pub(crate) struct EncodedPermit {
+struct EncodedPermit {
     _charge: ByteCharge,
 }
 
@@ -237,14 +253,21 @@ pub(crate) struct EncodedPermit {
 pub(crate) struct OutputBufferCharge(ByteCharge);
 
 impl OutputBufferCharge {
-    /// Adjusts the charge to the retained bytes reported by
-    /// [`RowGroupFile::push_encoded`](common_datasource::parquet_row_group::RowGroupFile::push_encoded).
-    ///
-    /// Returns false and keeps the old charge if the budget has no room. The
-    /// caller keeps the [`EncodedPermit`]s of the bytes until this succeeds.
-    #[must_use]
-    pub(crate) fn try_resize(&mut self, retained_bytes: usize) -> bool {
-        self.0.try_resize(retained_bytes)
+    /// Takes over the bytes of a written row group, whose file now retains
+    /// `retained_bytes`. Releases `permit` even if the output pool is exhausted.
+    fn take_over(&mut self, permit: EncodedPermit, retained_bytes: usize) -> Result<()> {
+        let charged = self.0.try_resize(retained_bytes);
+        drop(permit);
+        ensure!(
+            charged,
+            error::LogicalTableExportResourceSnafu {
+                reason: format!(
+                    "open export files exceed the output budget of {} bytes",
+                    self.0.budget.capacity
+                )
+            }
+        );
+        Ok(())
     }
 }
 
@@ -378,8 +401,27 @@ pub(crate) struct EncodeJob {
 /// Result of an [`EncodeJob`], whose input is already released.
 pub(crate) struct CompletedRowGroup {
     pub(crate) table_id: TableId,
-    pub(crate) group: EncodedRowGroup,
-    pub(crate) permit: EncodedPermit,
+    path: String,
+    group: EncodedRowGroup,
+    permit: EncodedPermit,
+}
+
+impl CompletedRowGroup {
+    /// Writes the row group to its `file` and moves its charge to `output`, the
+    /// charge of that file. Never waits for memory. After an error the file can
+    /// only be aborted.
+    pub(crate) async fn write_to(
+        self,
+        file: &mut RowGroupFile,
+        output: &mut OutputBufferCharge,
+        token: &CancellationToken,
+    ) -> Result<()> {
+        let retained_bytes = file
+            .push_encoded(self.group, Some(token))
+            .await
+            .map_err(|error| map_writer_error(error, &self.path))?;
+        output.take_over(self.permit, retained_bytes)
+    }
 }
 
 /// Encodes row groups of one export on the blocking runtime. Row groups of the
@@ -474,6 +516,7 @@ async fn run_job(
         let permit = lease.into_encoded_permit(group.encoded_bytes)?;
         Ok(CompletedRowGroup {
             table_id: job.table_id,
+            path: job.encoder.path().to_string(),
             group,
             permit,
         })
@@ -484,13 +527,14 @@ async fn run_job(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicBool;
+    use std::sync::Barrier;
     use std::time::Duration;
 
     use arrow::array::{ArrayRef, DictionaryArray, Float64Array, Int64Array};
+    use arrow::buffer::{Buffer, ScalarBuffer};
     use arrow::compute::{cast, concat_batches};
-    use arrow::datatypes::{DataType, UInt32Type};
-    use common_datasource::parquet_row_group::RowGroupFile;
+    use arrow::datatypes::{DataType, Int64Type, UInt32Type};
+    use bytes::Bytes;
     use common_datasource::parquet_writer::ParquetCreationPolicy;
     use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use object_store::ObjectStore;
@@ -499,14 +543,11 @@ mod tests {
 
     const TIMEOUT: Duration = Duration::from_secs(60);
 
-    fn memory(
-        retained_bytes: usize,
-        encode_bytes: usize,
-        encode_workers: usize,
-    ) -> Arc<ExportMemory> {
+    fn memory(batch_bytes: usize, encode_bytes: usize, encode_workers: usize) -> Arc<ExportMemory> {
         ExportMemory::new(ExportMemoryLimits {
-            retained_bytes,
+            batch_bytes,
             encode_bytes,
+            output_bytes: 1 << 30,
             encode_workers,
         })
     }
@@ -685,27 +726,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn output_buffers_use_free_bytes_while_a_batch_waits() {
+    async fn small_tables_use_free_bytes_while_a_batch_waits() {
         let token = CancellationToken::new();
-        let batch = scan_batch(100);
+        let batch = scan_batch(8000);
         let size = batch.get_array_memory_size();
-        let memory = memory(size + 10, 0, 1);
-        let mut output = memory.output_charge();
-        assert!(output.try_resize(20));
+        let memory = memory(2 * size - 1, 0, 1);
+        let parent = memory.admit_batch(&batch, &token).await.unwrap();
         let mut waiting = Box::pin(memory.admit_batch(&batch, &token));
         assert!(futures::poll!(&mut waiting).is_pending());
 
-        assert!(output.try_resize(30));
-        assert!(!output.try_resize(size + 11));
-        assert_eq!(memory.in_use().0, 30);
-        // Flushing a part makes room for the batch.
-        assert!(output.try_resize(10));
-        let batch = tokio::time::timeout(TIMEOUT, waiting)
+        let small = memory
+            .slice_or_compact(&batch, 7000..7010, &parent, &token)
+            .unwrap();
+        assert_eq!(
+            memory.in_use().0,
+            size + small.batch.get_array_memory_size()
+        );
+        drop(parent);
+        let next = tokio::time::timeout(TIMEOUT, waiting)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(memory.in_use().0, size + 10);
-        drop((output, batch));
+        drop((small, next));
         assert_eq!(memory.in_use().0, 0);
     }
 
@@ -767,23 +809,102 @@ mod tests {
         assert_eq!(memory.in_use().1, 0);
     }
 
-    /// Exports `row_groups` row groups of one table, consuming results while it
+    /// Starts encoding two halves of a batch that fills the batch pool. Each half
+    /// needs the whole encode pool, so one waits until the other is written.
+    async fn encode_two_halves(
+        output_bytes: usize,
+        batch: &RecordBatch,
+        token: &CancellationToken,
+    ) -> (Arc<ExportMemory>, RowGroupEncoderPool, RowGroupFile) {
+        let size = batch.get_array_memory_size();
+        let memory = ExportMemory::new(ExportMemoryLimits {
+            batch_bytes: size,
+            encode_bytes: 4 * size,
+            output_bytes,
+            encode_workers: 2,
+        });
+        let (file, encoder) = open(&memory_store(), "t", 1).await;
+        let parent = memory.admit_batch(batch, token).await.unwrap();
+        let mut pool = RowGroupEncoderPool::new(memory.clone(), 2, token);
+        let half = batch.num_rows() / 2;
+        for ordinal in 0..2 {
+            let rows = ordinal * half..(ordinal + 1) * half;
+            let charged = memory
+                .slice_or_compact(batch, rows, &parent, token)
+                .unwrap();
+            let job = EncodeJob {
+                table_id: 1,
+                encoder: encoder.clone(),
+                ordinal,
+                batches: vec![charged],
+                estimate: estimate(4 * size),
+            };
+            assert!(matches!(pool.submit(job).await, Ok(None)));
+        }
+        (memory, pool, file)
+    }
+
+    #[tokio::test]
+    async fn halves_of_a_batch_that_fills_the_pool_are_both_written() {
+        let token = CancellationToken::new();
+        let batch = int_batch(0, 1000);
+        let size = batch.get_array_memory_size();
+        let (memory, mut pool, mut file) = encode_two_halves(1 << 20, &batch, &token).await;
+        let mut output = memory.output_charge();
+        tokio::time::timeout(TIMEOUT, async {
+            let done = pool.next_completed().await.unwrap().unwrap();
+            // The waiting half still pins the whole batch.
+            assert_eq!(memory.in_use().0, size);
+            assert!(pool.try_reap().unwrap().is_none());
+            done.write_to(&mut file, &mut output, &token).await.unwrap();
+            let done = pool.next_completed().await.unwrap().unwrap();
+            done.write_to(&mut file, &mut output, &token).await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(file.next_ordinal(), 2);
+        assert!(memory.in_use().2 > 0);
+        file.finish(None).await.unwrap();
+        drop(output);
+        assert_eq!(memory.in_use(), (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn exhausted_output_pool_fails_the_file_but_not_the_encoders() {
+        let token = CancellationToken::new();
+        let batch = int_batch(0, 1000);
+        let (memory, mut pool, mut file) = encode_two_halves(1, &batch, &token).await;
+        let mut output = memory.output_charge();
+        tokio::time::timeout(TIMEOUT, async {
+            let done = pool.next_completed().await.unwrap().unwrap();
+            assert!(matches!(
+                done.write_to(&mut file, &mut output, &token).await,
+                Err(error::Error::LogicalTableExportResource { .. })
+            ));
+            // The other half gets the encode memory of the failed one.
+            drop(pool.next_completed().await.unwrap().unwrap());
+        })
+        .await
+        .unwrap();
+        file.abort().await.unwrap();
+        assert_eq!(memory.in_use(), (0, 0, 0));
+    }
+
+    /// Exports `batches` as the row groups of one table, consuming results while it
     /// waits for anything else, as the module requires of a coordinator.
     async fn export_one_table(
         memory: Arc<ExportMemory>,
         store: ObjectStore,
         path: String,
         parallelism: usize,
-        row_groups: usize,
-        rows: usize,
+        batches: Vec<RecordBatch>,
     ) {
         let token = CancellationToken::new();
         let reorders = 2 * parallelism;
         let (mut file, encoder) = open(&store, &path, reorders).await;
         let mut output = memory.output_charge();
         let mut pool = RowGroupEncoderPool::new(memory.clone(), parallelism, &token);
-        for ordinal in 0..row_groups {
-            let batch = int_batch(ordinal, rows);
+        for (ordinal, batch) in batches.into_iter().enumerate() {
             let permit = {
                 let admission = memory.admit_batch(&batch, &token);
                 tokio::pin!(admission);
@@ -792,7 +913,7 @@ mod tests {
                     tokio::select! {
                         permit = &mut admission, if can_submit => break permit.unwrap(),
                         Ok(Some(done)) = pool.next_completed() => {
-                            push(&mut file, &mut output, done).await;
+                            done.write_to(&mut file, &mut output, &token).await.unwrap();
                         }
                     }
                 }
@@ -805,63 +926,68 @@ mod tests {
                 batches: vec![ChargedBatch { batch, permit }],
             };
             if let Some(done) = pool.submit(job).await.unwrap() {
-                push(&mut file, &mut output, done).await;
+                done.write_to(&mut file, &mut output, &token).await.unwrap();
             }
         }
         while let Some(done) = pool.next_completed().await.unwrap() {
-            push(&mut file, &mut output, done).await;
+            assert_eq!(done.table_id, 1);
+            done.write_to(&mut file, &mut output, &token).await.unwrap();
         }
         file.finish(None).await.unwrap();
     }
 
-    async fn push(
-        file: &mut RowGroupFile,
-        output: &mut OutputBufferCharge,
-        done: CompletedRowGroup,
-    ) {
-        assert_eq!(done.table_id, 1);
-        let retained = file.push_encoded(done.group, None).await.unwrap();
-        assert!(output.try_resize(retained));
-        drop(done.permit);
+    /// Column memory whose release waits for the other parties of the barrier. The
+    /// encoder releases a batch right after encoding it, on its blocking thread.
+    struct WaitOnRelease(Buffer, Arc<Barrier>);
+
+    impl AsRef<[u8]> for WaitOnRelease {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    impl Drop for WaitOnRelease {
+        fn drop(&mut self) {
+            self.1.wait();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn one_table_encodes_on_all_workers() {
         const WORKERS: usize = 4;
-        const ROWS: usize = 50_000;
+        const ROWS: usize = 1000;
         let memory = memory(1 << 30, 1 << 30, WORKERS);
         let store = memory_store();
-        let stop = Arc::new(AtomicBool::new(false));
-        let sampler = std::thread::spawn({
-            let (memory, stop) = (memory.clone(), stop.clone());
-            move || {
-                let mut busy = 0;
-                while !stop.load(Ordering::Relaxed) {
-                    busy = busy.max(WORKERS - memory.workers.available_permits());
-                    std::thread::yield_now();
-                }
-                busy
-            }
-        });
-        export_one_table(memory.clone(), store.clone(), "t".into(), WORKERS, 32, ROWS).await;
-        stop.store(true, Ordering::Relaxed);
-        assert_eq!(sampler.join().unwrap(), WORKERS);
-
-        let expected = (0..32)
+        let expected = (0..WORKERS)
             .map(|ordinal| int_batch(ordinal, ROWS))
             .collect::<Vec<_>>();
+        // No encoder gets past its row group until all workers are encoding one.
+        let barrier = Arc::new(Barrier::new(WORKERS));
+        let batches = expected
+            .iter()
+            .map(|batch| {
+                let values = batch.column(0).as_primitive::<Int64Type>().values();
+                let values = WaitOnRelease(values.inner().clone(), barrier.clone());
+                let values = Buffer::from(Bytes::from_owner(values));
+                let values = Int64Array::new(ScalarBuffer::new(values, 0, ROWS), None);
+                RecordBatch::try_new(batch.schema(), vec![Arc::new(values)]).unwrap()
+            })
+            .collect();
+        let export = export_one_table(memory.clone(), store.clone(), "t".into(), WORKERS, batches);
+        tokio::time::timeout(TIMEOUT, export).await.unwrap();
+
         let expected = concat_batches(&expected[0].schema(), &expected).unwrap();
         assert!(read(&store, "t").await == expected);
-        assert_eq!(memory.in_use(), (0, 0));
+        assert_eq!(memory.in_use(), (0, 0, 0));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_exports_share_a_tight_budget() {
         const ROWS: usize = 1000;
         let size = int_batch(0, ROWS).get_array_memory_size();
-        // Room for all encoded output, but for a single encoder at a time. An export
-        // that does not consume its results blocks the others.
-        let memory = memory(48 * size, 2 * size, 4);
+        // Room for a single batch and a single encoder at a time. An export that
+        // does not consume its results blocks the others.
+        let memory = memory(size, 2 * size, 4);
         let store = memory_store();
         let exports = (0..4).map(|export| {
             tokio::spawn(export_one_table(
@@ -869,8 +995,7 @@ mod tests {
                 store.clone(),
                 format!("t{export}"),
                 2,
-                6,
-                ROWS,
+                (0..6).map(|ordinal| int_batch(ordinal, ROWS)).collect(),
             ))
         });
         let exports = futures::future::try_join_all(exports);
@@ -878,7 +1003,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(memory.in_use(), (0, 0));
+        assert_eq!(memory.in_use(), (0, 0, 0));
         for export in 0..4 {
             assert_eq!(
                 read(&store, &format!("t{export}")).await.num_rows(),
@@ -927,7 +1052,7 @@ mod tests {
         ));
         assert!(!token.is_cancelled());
         tokio::time::timeout(TIMEOUT, pool.abort()).await.unwrap();
-        assert_eq!(memory.in_use(), (0, 0));
+        assert_eq!(memory.in_use(), (0, 0, 0));
     }
 
     #[tokio::test]
