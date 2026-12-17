@@ -538,6 +538,7 @@ impl SamplesReader {
         request: SamplesReadRequest,
         allow_float_put: bool,
     ) -> Result<BoxStream<'static, Result<MergeSamples>>> {
+        let by_id = request.keys.as_ref().is_some_and(|keys| keys.by_id());
         let schema = self.schema();
         let mut projection = Vec::new();
         let mut seen = HashSet::new();
@@ -622,7 +623,7 @@ impl SamplesReader {
                     };
                     // A full sample scan can stream adjacent groups with one bounded read.
                     // Keys-only discovery leaves samples on disk and uses group-local ranges.
-                    let read_ahead = complete
+                    let read_ahead = complete && !by_id
                         && projection.iter().any(|&column| column >= 2);
                     let mut window = None;
                     let window_reservation = consumer("Narthex IPC read-ahead");
@@ -810,7 +811,9 @@ impl SamplesReader {
                                     && overlaps_time(block.min, block.max, &request),
                                 None => matches(block.bounds(), &request, ids),
                             };
-                            if selected {
+                            if by_id {
+                                owner = selected && ids.is_none_or(|ids| ids.binary_search(&block.id).is_ok());
+                            } else if selected {
                                 if let std::collections::hash_map::Entry::Vacant(slot) =
                                     group_keys.entry(key_id)
                                 {
@@ -892,16 +895,14 @@ impl SamplesReader {
                             // reservation is then the only charge alive with the batch.
                             scratch.release();
                             if let Some((batch, _reservation)) = batch {
-                                // `read_block` reserves the key bytes the batch can retain
-                                // after the group or selection is released.
-                                let key = group_keys
-                                    .get(&key_id)
-                                    .ok_or_else(|| invalid("missing sample key"))?
-                                    .as_ref().clone();
                                 *metrics.counts.entry("batches").or_default() += 1;
                                 let (rows, output) = match batch {
-                                    DecodedBlock::Arrow(batch) => (batch.num_rows(), MergeSamples::Batch(SamplesBatch::Series { batch, key })),
-                                    DecodedBlock::FloatPut(block) => (block.time.len(), MergeSamples::FloatPut { key, block }),
+                                    DecodedBlock::Arrow(batch) if by_id => (batch.num_rows(), MergeSamples::Batch(SamplesBatch::Metric { batch, id: block.id })),
+                                    DecodedBlock::Arrow(batch) => {
+                                        let key = group_keys.get(&key_id).ok_or_else(|| invalid("missing sample key"))?.as_ref().clone();
+                                        (batch.num_rows(), MergeSamples::Batch(SamplesBatch::Series { batch, key }))
+                                    },
+                                    DecodedBlock::FloatPut(block) => (block.time.len(), MergeSamples::FloatPut { key: order.id(), block }),
                                 };
                                 *metrics.counts.entry("output_rows").or_default() += rows as u64;
                                 yield output;

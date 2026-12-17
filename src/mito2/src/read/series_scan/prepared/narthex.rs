@@ -364,7 +364,7 @@ impl FormatReader for NarthexSeriesReader {
                 if previous.as_ref() == Some(&key) { continue; }
                 previous = Some(key.clone());
                 if request.ids.as_ref().is_some_and(|ids| !ids.contains(&key.id())) { continue; }
-                if request.discovered_keys.as_ref().is_some_and(|keys| keys.binary_search(&key).is_ok()) {
+                if request.discovered_keys.as_ref().is_some_and(|keys| keys.binary_search(&key.id()).is_ok()) {
                     duplicates += 1;
                     continue;
                 }
@@ -477,7 +477,7 @@ impl SamplesFormatReader for NarthexMemtableReader {
                 for bytes in keys {
                     let key = ExactSeriesKey::from_sparse_key(&bytes, &mut offsets)?;
                     if request.table_id.is_none_or(|table| key.id().table_id == table)
-                        && request.keys.as_ref().is_none_or(|keys| keys.keys().contains(&key)) {
+                        && request.keys.as_ref().is_none_or(|keys| keys.contains(key.id())) {
                         let batch = RecordBatch::try_new_with_options(schema.clone(), vec![],
                             &datatypes::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)))
                             .context(NewRecordBatchSnafu)?;
@@ -507,8 +507,8 @@ impl SamplesFormatReader for NarthexMemtableReader {
                     while end < batch.num_rows() && values.value(keys.keys().value(end) as usize) == bytes { end += 1; }
                     let key = ExactSeriesKey::from_sparse_key(bytes, &mut offsets)?;
                     if request.table_id.is_none_or(|table| key.id().table_id == table)
-                        && request.keys.as_ref().is_none_or(|keys| keys.keys().contains(&key)) {
-                        yield SamplesBatch::Series { batch: projected.slice(start, end-start), key };
+                        && request.keys.as_ref().is_none_or(|keys| keys.contains(key.id())) {
+                        yield SamplesBatch::Metric { batch: projected.slice(start, end-start), id: key.id() };
                     }
                     start = end;
                 }

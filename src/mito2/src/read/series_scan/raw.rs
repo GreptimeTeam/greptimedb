@@ -69,11 +69,11 @@ fn invalid(reason: impl Into<String>) -> BoxedError {
     )
 }
 
-fn chunk(
+pub(super) fn chunk(
     batch: &RecordBatch,
     start: usize,
     end: usize,
-    key: Buffer,
+    key: impl Into<datatypes::series::raw::SeriesIdentity>,
     schema: &SeriesSchema,
     fields: &[(usize, ConcreteDataType)],
 ) -> Result<RawSeriesChunk, BoxedError> {
@@ -162,36 +162,6 @@ impl RawSeriesStream for RawStream {
     fn ordering(&self) -> SeriesOrdering {
         self.ordering
     }
-}
-
-/// Attaches shared labels after the identity-only merge establishes ordering and finality.
-/// The resolver must preserve identity and key ordering; output keys are opaque identities.
-pub(crate) fn with_series_labels(
-    stream: SendableRawSeriesStream,
-    mut resolve: impl FnMut(&[u8]) -> Result<(Buffer, datatypes::series::SeriesLabels), BoxedError>
-    + Send
-    + Sync
-    + 'static,
-) -> SendableRawSeriesStream {
-    Box::pin(RawStream {
-        schema: stream.schema().clone(),
-        label_source: stream.label_source().clone(),
-        label_decode_spec: None,
-        ordering: stream.ordering(),
-        inner: Box::pin(stream.map(move |result| {
-            let mut chunk = result?;
-            let (key, labels) = resolve(
-                chunk
-                    .identity
-                    .primary_key()
-                    .ok_or_else(|| invalid("expected encoded key"))?
-                    .as_slice(),
-            )?;
-            chunk.identity = key.into();
-            chunk.metric = Some(labels);
-            Ok(chunk)
-        })),
-    })
 }
 
 /// Rows accumulated before the residual predicates are evaluated over one record.

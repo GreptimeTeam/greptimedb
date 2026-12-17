@@ -6455,7 +6455,7 @@ fn instant_candidate_span_covers_native_selection_at_boundaries() {
             // Empty chunks cannot be constructed through try_new, but may occur on this internal
             // boundary; exercise admission's endpoint search and the kernel's empty-axis path.
             RawSeriesChunk {
-                primary_key: Buffer::from_slice_ref(b"series-a"),
+                identity: Buffer::from_slice_ref(b"series-a").into(),
                 metric: Some(metric()),
                 time: RawTimestamps::try_new(ScalarBuffer::from(Vec::<i64>::new())).unwrap(),
                 fields: SeriesFields::one(Samples::from_float(Float64Array::new_null(0))),

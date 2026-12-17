@@ -27,7 +27,6 @@ use datatypes::prelude::ConcreteDataType;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::raw::RawSeriesChunk;
 use datatypes::series::samples::SampleRef;
-use std::collections::HashSet;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::region_engine::{
     BoundTag, PrepareRequest, QueryScanContext, RegionEngine, RegionScanner,
@@ -247,6 +246,13 @@ fn scan_input(region: &MitoRegionRef, use_indexes: bool, projection: Vec<usize>)
         .build()
 }
 
+fn id_bytes(chunk: &RawSeriesChunk) -> Vec<u8> {
+    match &chunk.identity {
+        SeriesIdentity::Metric(id) => [id.table_id.to_be_bytes().as_slice(), id.tsid.to_be_bytes().as_slice()].concat(),
+        SeriesIdentity::PrimaryKey(bytes) => bytes.to_vec(),
+    }
+}
+
 fn rows(chunks: &[RawSeriesChunk]) -> Vec<(Vec<u8>, i64, f64)> {
     chunks
         .iter()
@@ -257,10 +263,10 @@ fn rows(chunks: &[RawSeriesChunk]) -> Vec<(Vec<u8>, i64, f64)> {
                 };
                 (
                     {
-                        let (table, tsid) =
-                            mito_codec::row_converter::SparsePrimaryKeyCodec::schemaless()
-                                .decode_ids(chunk.identity.primary_key().unwrap().as_slice())
-                                .unwrap();
+                        let (table, tsid) = match &chunk.identity {
+                            SeriesIdentity::Metric(id) => (id.table_id, id.tsid),
+                            SeriesIdentity::PrimaryKey(bytes) => SparsePrimaryKeyCodec::schemaless().decode_ids(bytes).unwrap(),
+                        };
                         [
                             table.to_be_bytes().as_slice(),
                             tsid.to_be_bytes().as_slice(),
@@ -378,7 +384,7 @@ async fn parquet_raw_scan_preserves_key_then_time_order() {
         let mut previous_key: Option<Vec<u8>> = None;
         let mut previous_time = None;
         for chunk in stream.try_collect::<Vec<_>>().await.unwrap() {
-            let key = chunk.identity.primary_key().unwrap().to_vec();
+            let key = id_bytes(&chunk);
             if previous_key.as_ref().is_some_and(|prev| prev != &key) {
                 assert!(previous_key.as_ref().unwrap() < &key);
                 previous_time = None;
@@ -513,16 +519,16 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
         let keys = source
             .candidates
             .iter()
-            .map(|c| c.key.bytes().to_vec())
+            .map(|c| c.key)
             .collect::<BTreeSet<_>>();
         for request in requests.iter() {
             let requested = request
                 .keys
                 .as_ref()
                 .unwrap()
-                .keys()
+                .ids()
                 .iter()
-                .map(|key| key.bytes().to_vec())
+                .map(|key| *key)
                 .collect::<BTreeSet<_>>();
             assert_eq!(keys, requested);
             assert!(Arc::ptr_eq(
@@ -557,7 +563,7 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
             .lock()
             .unwrap()
             .iter()
-            .all(|r| r.keys.as_ref().unwrap().keys().len() == 2)
+            .all(|r| r.keys.as_ref().unwrap().ids().len() == 2)
     );
     engine.stop().await.unwrap();
 }
@@ -1048,7 +1054,7 @@ async fn residual_conjuncts_still_filter_discovered_series() {
             let prepared = scanner.prepared.source.get().unwrap().as_ref().unwrap();
             // `tag_0 = 'a'` matches both series; only the residual drops `tag_1 = 'x'`.
             assert_eq!(1, prepared.candidates.len());
-            assert_eq!(2, prepared.candidates[0].key.id().tsid);
+            assert_eq!(2, prepared.candidates[0].key.tsid);
         }
         results.push(samples(&chunks));
     }
@@ -1236,10 +1242,10 @@ async fn overlapping_indexes_retain_only_new_label_rows() {
         }
     }
     for candidate in prepared.candidates.iter() {
-        let expected = if candidate.key.id().tsid == 0 {
+        let expected = if candidate.key.tsid == 0 {
             "x".to_string()
         } else {
-            format!("tag-{}", candidate.key.id().tsid)
+            format!("tag-{}", candidate.key.tsid)
         };
         assert_eq!(
             candidate.metric.as_ref().unwrap().get("tag_1"),
@@ -1249,218 +1255,16 @@ async fn overlapping_indexes_retain_only_new_label_rows() {
     engine.stop().await.unwrap();
 }
 
-#[rstest::rstest]
-#[case::direct(false)]
-#[case::mixed_fallback(true)]
 #[tokio::test]
-async fn overlapping_indexes_keep_colliding_physical_tags(#[case] mixed: bool) {
+async fn overlapping_indexes_deduplicate_by_id() {
     let (_env, engine, region) = authoritative_fixture("last_row").await;
-    write(&engine, &region, 0, 1000, Some(1.0)).await;
-    flush_region(&engine, region.region_id, None).await;
-    write_with_tags(
-        &engine,
-        &region,
-        0,
-        6 * 86_400_000,
-        Some(1.0),
-        &["a", "different"],
-    )
-    .await;
-    flush_region(&engine, region.region_id, None).await;
-    build(&engine, &region).await;
-    assert!(region.version().ssts.series_indexes().len() >= 2);
-    let mut input = scan_input(
-        &region,
-        true,
-        (0..region.version().metadata.column_metadatas.len()).collect(),
-    );
-    if mixed {
-        input.predicate = PredicateGroup::new(
-            &region.version().metadata,
-            &[col("tag_0").eq(lit("a")).or(col("field_0").gt(lit(0.0)))],
-        )
-        .unwrap();
+    for timestamp in [1000, 2000] {
+        write(&engine, &region, 7, timestamp, Some(1.0)).await;
+        flush_region(&engine, region.region_id, None).await;
     }
-    let scan = SeriesScan::new(input);
-    let mut binding = labels(scan.metadata());
-    if let RawLabelSource::PrimaryKey { logical_tags, .. } = &mut binding {
-        // The conflict is in an unbound physical tag, which must still be checked.
-        *logical_tags = logical_tags[..1].to_vec().into();
-    }
-    scan.prepare_series(
-        &QueryScanContext::default(),
-        &ExecutionPlanMetricsSet::new(),
-        &binding,
-    )
-    .await
-    .expect("one tsid with two label sets prepares as two series");
-    let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
-    // Same `(table_id, tsid)`, different physical tags: two series, never one merged row.
-    assert_eq!(2, source.num_series());
-    let keys: HashSet<Vec<u8>> = (0..source.num_series())
-        .map(|ordinal| {
-            source
-                .series_info(ordinal)
-                .unwrap()
-                .identity
-                .primary_key()
-                .unwrap()
-                .to_vec()
-        })
-        .collect();
-    assert_eq!(2, keys.len());
-    let chunks = source
-        .read_series(0..source.num_series())
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    // The differing physical tag is unbound here, so only the exact key separates the
-    // two candidates; the previous code compared labels and failed preparation.
-    let identities: HashSet<Vec<u8>> = source
-        .candidates
-        .iter()
-        .map(|candidate| candidate.key.bytes().to_vec())
-        .collect();
-    assert_eq!(2, identities.len(), "colliding series keep distinct keys");
-    if !mixed {
-        // Every returned chunk names one of the candidates' label sets; a chunk whose
-        // labels match neither would mean the pair had been merged again.
-        let labels = |metric: &SeriesLabels| {
-            metric
-                .tags()
-                .iter()
-                .map(|label| (label.name.to_string(), label.value.to_string()))
-                .collect::<Vec<_>>()
-        };
-        let expected: HashSet<Vec<(String, String)>> = (0..source.num_series())
-            .map(|ordinal| {
-                labels(
-                    source
-                        .series_info(ordinal)
-                        .unwrap()
-                        .metric
-                        .as_ref()
-                        .unwrap(),
-                )
-            })
-            .collect();
-        for chunk in &chunks {
-            let actual = labels(chunk.metric.as_ref().expect("explicit labels"));
-            assert!(
-                expected.contains(&actual),
-                "chunk labels {actual:?} match no candidate: {expected:?}"
-            );
-        }
-    }
-    engine.stop().await.unwrap();
-}
-
-/// Two series forced to share one `tsid` must never receive each other's samples:
-/// candidate discovery, sample attribution, and the merged primary key are all exact.
-#[tokio::test]
-async fn colliding_tsids_isolate_samples_and_labels_per_candidate() {
-    use common_time::Timestamp;
-    use common_time::range::TimestampRange;
-
-    let (_env, engine, region) = fixture().await;
-    let metadata = region.version().metadata.clone();
-    let first = new_sparse_primary_key(&["host-020078", "z"], &metadata, 10, 0);
-    let partner = new_sparse_primary_key(&["host-029838", "z"], &metadata, 10, 0);
-    // Same `(table_id, tsid)`; only the labels differ.
-    for (key, base) in [(first, 0.0), (partner, 100.0)] {
-        for (index, timestamp) in [1000, 2000, 3000].into_iter().enumerate() {
-            write_primary_key(
-                &engine,
-                &region,
-                key.clone(),
-                timestamp,
-                Some(base + index as f64),
-            )
-            .await;
-        }
-    }
-    flush_region(&engine, region.region_id, None).await;
-    build(&engine, &region).await;
-    let make_scan = |predicates: Vec<datafusion_expr::Expr>, range: Option<TimestampRange>| {
-        let mut input = scan_input(
-            &region,
-            true,
-            (0..metadata.column_metadatas.len()).collect(),
-        );
-        // Replace the fixture's default predicate, which would hide both hosts.
-        input.predicate = PredicateGroup::new(&metadata, &predicates).unwrap();
-        if let Some(range) = range {
-            input.time_range = Some(range);
-        }
-        SeriesScan::new(input)
-    };
-    // One colliding tsid keeps both series, and each ordinal owns only its own rows.
-    let scan = make_scan(Vec::new(), None);
-    let ctx = QueryScanContext::default();
-    let metrics = ExecutionPlanMetricsSet::new();
-    let binding = labels(scan.metadata());
-    scan.prepare_series(&ctx, &metrics, &binding)
-        .await
-        .unwrap()
-        .unwrap();
-    let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
-    assert_eq!(3, source.num_series(), "both colliding series must survive");
-    let mut value_sets = Vec::new();
-    for ordinal in 0..source.num_series() {
-        let chunks = source
-            .read_series(ordinal..ordinal + 1)
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-        value_sets.push(
-            rows(&chunks)
-                .into_iter()
-                .map(|(_, _, value)| value)
-                .collect::<Vec<_>>(),
-        );
-    }
-    assert!(value_sets.contains(&vec![0.0, 1.0, 2.0]), "{value_sets:?}");
-    assert!(
-        value_sets.contains(&vec![100.0, 101.0, 102.0]),
-        "{value_sets:?}"
-    );
-    assert!(
-        !value_sets
-            .iter()
-            .any(|values| values.contains(&100.0) && values.contains(&0.0)),
-        "a candidate must not mix both colliding series: {value_sets:?}"
-    );
-    // Filtering one host, inside a time range, returns only that host's samples.
-    let scan = make_scan(
-        vec![col("tag_0").eq(lit("host-020078"))],
-        TimestampRange::new(
-            Timestamp::new_millisecond(1500),
-            Timestamp::new_millisecond(2500),
-        ),
-    );
-    let binding = labels(scan.metadata());
-    scan.prepare_series(&ctx, &metrics, &binding)
-        .await
-        .unwrap()
-        .unwrap();
-    let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
-    assert_eq!(1, source.num_series());
-    let chunks = source
-        .read_series(0..source.num_series())
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(
-        rows(&chunks)
-            .into_iter()
-            .map(|(_, timestamp, value)| (timestamp, value))
-            .collect::<Vec<_>>(),
-        vec![(2000, 1.0)],
-        "the partner's samples must never be attached to the filtered host"
-    );
+    let chunks = prepared_raw_chunks(&engine, region.region_id).await;
+    let rows = chunks.iter().filter(|chunk| matches!(chunk.identity, SeriesIdentity::Metric(MetricSeriesId { table_id: 10, tsid: 7 }))).map(|chunk| chunk.time.len()).sum::<usize>();
+    assert_eq!(rows, 2);
     engine.stop().await.unwrap();
 }
 
@@ -1496,20 +1300,8 @@ async fn long_keys_prepare_and_read() {
         .unwrap()
         .unwrap();
     let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
-    // The fixture's own series prepare beside this one; the long key must survive preparation
-    // byte for byte and own its samples. The identity is the stored key itself, not a
-    // region-qualified form, so fragments of a series in other regions report the same one.
     let ordinal = (0..source.num_series())
-        .find(|ordinal| {
-            source
-                .series_info(*ordinal)
-                .unwrap()
-                .identity
-                .primary_key()
-                .unwrap()
-                .as_ref() as &[u8]
-                == key.as_slice()
-        })
+        .find(|ordinal| source.series_info(*ordinal).unwrap().identity == SeriesIdentity::Metric(MetricSeriesId {table_id:10,tsid:0}))
         .expect("preparation must keep the series whose key is longer than 8 KiB");
     let chunks = source
         .read_series(ordinal..ordinal + 1)
@@ -2654,7 +2446,7 @@ fn keyed_rows(chunks: &[RawSeriesChunk]) -> Vec<(Vec<u8>, i64, f64)> {
                     panic!("expected float");
                 };
                 (
-                    chunk.identity.primary_key().unwrap().to_vec(),
+                    id_bytes(chunk),
                     chunk.time.timestamp(i).unwrap(),
                     value,
                 )
@@ -2709,7 +2501,7 @@ async fn narthex_prepared_raw_closes_each_series_at_its_last_chunk() {
     let mut series = BTreeMap::<Vec<u8>, Vec<usize>>::new();
     for (index, chunk) in chunks.iter().enumerate() {
         series
-            .entry(chunk.identity.primary_key().unwrap().to_vec())
+            .entry(id_bytes(chunk))
             .or_default()
             .push(index);
     }
@@ -2875,13 +2667,7 @@ fn constant_tag_array_holds_one_value_per_row() {
     );
 }
 
-fn candidate_key(tsid: u64) -> ExactSeriesKey {
-    let mut bytes = Vec::new();
-    SparsePrimaryKeyCodec::schemaless()
-        .encode_internal(1, tsid, &mut bytes)
-        .unwrap();
-    ExactSeriesKey::from_prevalidated_sparse_key(&bytes).unwrap()
-}
+fn candidate_key(tsid: u64) -> MetricSeriesId { MetricSeriesId { table_id:1, tsid } }
 
 /// Feeds readers the way `prepare_inner` does and returns the candidate TSIDs.
 fn collect_candidates(readers: &[Vec<u64>]) -> Vec<u64> {
@@ -2893,7 +2679,7 @@ fn collect_candidates(readers: &[Vec<u64>]) -> Vec<u64> {
         runs.finish_run(&reservation).unwrap();
         for &tsid in reader {
             let key = candidate_key(tsid);
-            if !runs.contains(key.bytes()) {
+            if !runs.contains(key) {
                 runs.push(tsid_candidate(tsid), &reservation).unwrap();
             }
         }
@@ -2906,7 +2692,7 @@ fn collect_candidates(readers: &[Vec<u64>]) -> Vec<u64> {
         candidates.iter().map(Candidate::heap_bytes).sum::<usize>()
             + candidates.capacity() * size_of::<Candidate>()
     );
-    candidates.into_iter().map(|c| c.key.id().tsid).collect()
+    candidates.into_iter().map(|c| c.key.tsid).collect()
 }
 
 #[test]

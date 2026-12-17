@@ -51,8 +51,8 @@ pub(crate) struct SeriesReadRequest {
     pub(crate) projection: Vec<String>,
     pub(crate) table_id: Option<u32>,
     pub(crate) ids: Option<BTreeSet<MetricSeriesId>>,
-    /// Already selected keys in exact key order. Sample fallback can skip their label decoding.
-    pub(crate) discovered_keys: Option<Arc<[ExactSeriesKey]>>,
+    /// Already selected IDs in numeric order. Sample fallback can skip their label decoding.
+    pub(crate) discovered_keys: Option<Arc<[MetricSeriesId]>>,
     /// Predicates the reader applies to select rows, including when mask caching is disabled.
     pub(crate) filters: Vec<SimpleFilterEvaluator>,
     /// Original expressions in filter order, used for structural mask-cache identity.
@@ -76,8 +76,7 @@ pub(crate) struct SamplesReadRequest {
     pub(crate) table_id: Option<u32>,
     /// Allow the reader to return multiple series with an Arrow key dictionary.
     pub(crate) page_batches: bool,
-    /// Exact selection. A block whose key is absent here is never read, even when its
-    /// coarse `(table_id, tsid)` is present.
+    /// Shared, sorted selection for this scan.
     pub(crate) keys: Option<Arc<SampleKeySelection>>,
     pub(crate) start: Option<i64>,
     pub(crate) end: Option<i64>,
@@ -104,7 +103,19 @@ impl FromIterator<ExactSeriesKey> for SampleKeySelection {
     }
 }
 
+impl FromIterator<MetricSeriesId> for SampleKeySelection {
+    fn from_iter<T: IntoIterator<Item = MetricSeriesId>>(keys: T) -> Self {
+        let mut ids: Vec<_> = keys.into_iter().collect();
+        if !ids.is_sorted() { ids.sort_unstable(); }
+        ids.dedup();
+        Self { keys: BTreeSet::new(), ids: ids.into_boxed_slice() }
+    }
+}
+
 impl SampleKeySelection {
+    pub(crate) fn by_id(&self) -> bool { self.keys.is_empty() }
+    pub(crate) fn contains(&self, id: MetricSeriesId) -> bool { self.ids.binary_search(&id).is_ok() }
+
     pub(crate) fn keys(&self) -> &BTreeSet<ExactSeriesKey> {
         &self.keys
     }
@@ -117,6 +128,8 @@ impl SampleKeySelection {
 /// Series blocks carry a key once. Page batches carry keys in the Arrow dictionary.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SamplesBatch {
+    Metric { batch: RecordBatch, id: MetricSeriesId },
+    /// Legacy samples used by series-index repair and key discovery.
     Series {
         batch: RecordBatch,
         key: ExactSeriesKey,
@@ -127,14 +140,14 @@ pub(crate) enum SamplesBatch {
 impl SamplesBatch {
     pub(crate) fn batch_mut(&mut self) -> &mut RecordBatch {
         match self {
-            Self::Series { batch, .. } | Self::Page(batch) => batch,
+            Self::Metric { batch, .. } | Self::Series { batch, .. } | Self::Page(batch) => batch,
         }
     }
 
     pub(crate) fn into_key(self) -> Option<ExactSeriesKey> {
         match self {
             Self::Series { key, .. } => Some(key),
-            Self::Page(_) => None,
+            Self::Page(_) | Self::Metric { .. } => None,
         }
     }
 
@@ -142,7 +155,7 @@ impl SamplesBatch {
     pub(crate) fn key(&self) -> &ExactSeriesKey {
         match self {
             Self::Series { key, .. } => key,
-            Self::Page(_) => panic!("expected a series sample batch"),
+            Self::Page(_) | Self::Metric { .. } => panic!("expected a series sample batch"),
         }
     }
 }
@@ -152,7 +165,7 @@ impl std::ops::Deref for SamplesBatch {
 
     fn deref(&self) -> &RecordBatch {
         match self {
-            Self::Series { batch, .. } | Self::Page(batch) => batch,
+            Self::Metric { batch, .. } | Self::Series { batch, .. } | Self::Page(batch) => batch,
         }
     }
 }
@@ -308,7 +321,7 @@ pub(crate) enum MergeSamples {
     Key(ExactSeriesKey),
     Batch(SamplesBatch),
     FloatPut {
-        key: ExactSeriesKey,
+        key: MetricSeriesId,
         block: FloatPutBlock,
     },
 }

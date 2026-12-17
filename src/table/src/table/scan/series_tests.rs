@@ -1316,7 +1316,7 @@ async fn tracked_native_frame_holds_and_releases_quota_on_cancel() {
 async fn memory_quota_failure_does_not_replay_raw_scan() {
     let schema = series_schema();
     let mut oversized = chunk(&schema);
-    oversized.primary_key = Buffer::from(vec![0; 2048]);
+    oversized.identity = Buffer::from(vec![0; 2048]).into();
     let (scan, state) = fixture(Some(schema.clone()), vec![oversized]);
     let tracker = QueryMemoryTracker::builder(1).build();
     let tracker_for_assertion = tracker.clone();

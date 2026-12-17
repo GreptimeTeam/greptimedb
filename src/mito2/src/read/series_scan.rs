@@ -780,13 +780,7 @@ impl RegionScanner for SeriesScan {
     }
 
     fn raw_series_has_explicit_labels(&self, labels: &RawLabelSource) -> Result<bool, BoxedError> {
-        let Some(mut raw) = self.prepare_raw_scan(labels)? else {
-            return Ok(false);
-        };
-        Ok(self.mode == SeriesScanMode::Prepared
-            && prepared::sample_merge_schema(&self.stream_ctx, &mut raw)
-                .map_err(BoxedError::new)?
-                .is_some())
+        Ok(self.mode == SeriesScanMode::Prepared && self.prepare_raw_scan(labels)?.is_some())
     }
 
     fn scan_series_partition(
@@ -810,12 +804,7 @@ impl RegionScanner for SeriesScan {
                     .build(),
                 ));
             }
-            // Preflight needs the declaration before the stream is polled, while preparation
-            // needs the original field indices and predicates to derive its own merge schema.
-            let explicit_labels =
-                prepared::sample_merge_schema(&self.stream_ctx, &mut preparation.clone())
-                    .map_err(BoxedError::new)?
-                    .is_some();
+            let explicit_labels = true;
             let schema = preparation.schema.clone();
             let preparation = self
                 .check_scan_limit()

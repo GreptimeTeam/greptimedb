@@ -1154,7 +1154,7 @@ impl RangeEvaluator {
                 });
             }
             Some(state) => {
-                if state.identity.primary_key().unwrap().as_ref() != primary_key
+                if state.primary_key.as_ref() != primary_key
                     || chunk.metric.as_ref() != Some(&state.metric)
                 {
                     return Err(DataFusionError::Execution(

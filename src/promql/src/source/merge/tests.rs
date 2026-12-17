@@ -270,7 +270,7 @@ fn histogram_with(view: datatypes::series::histogram::HistogramView<'_>) -> Samp
 fn histogram_duplicates_compare_every_property() {
     let schema = schema(1);
     let make = |sample| RawSeriesChunk {
-        primary_key: Buffer::from(b"k".to_vec()),
+        identity: Buffer::from(b"k".to_vec()).into(),
         metric: Some(labels("v")),
         time: RawTimestamps::try_new(vec![1].into()).unwrap(),
         fields: SeriesFields::one(sample),
@@ -578,7 +578,7 @@ fn rejects_empty_and_shape_mismatch() {
     let valid = chunk(b"k", "v", vec![1], vec![vec![Some(1.)]]);
     assert!(merge_raw_identity(&schema(2), &[valid]).is_err());
     let malformed = RawSeriesChunk {
-        primary_key: Buffer::from(b"k".to_vec()),
+        identity: Buffer::from(b"k".to_vec()).into(),
         metric: Some(labels("v")),
         time: RawTimestamps::try_new(vec![1].into()).unwrap(),
         fields: SeriesFields::one(Samples::from_float(Float64Array::from(vec![

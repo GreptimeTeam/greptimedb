@@ -580,7 +580,7 @@ pub(crate) fn metric_schema(schema: &SchemaRef) -> SchemaRef {
         fields[index]
             .as_ref()
             .clone()
-            .with_data_type(DataType::Decimal128(38, 0)),
+            .with_data_type(Decimal128Array::from(Vec::<i128>::new()).data_type().clone()),
     );
     Arc::new(datatypes::arrow::datatypes::Schema::new_with_metadata(
         fields,

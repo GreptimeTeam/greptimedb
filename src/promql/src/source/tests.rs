@@ -881,14 +881,14 @@ async fn constructor_and_mode_errors_drop_input_without_polling_ahead() {
     }
 
     let malformed_shape = RawSeriesChunk {
-        primary_key: Buffer::from(vec![1]),
+        identity: Buffer::from(vec![1]).into(),
         metric: Some(SeriesLabels::try_new(None, vec![]).unwrap()),
         time: RawTimestamps::try_new(ScalarBuffer::from(vec![100, 200])).unwrap(),
         fields: SeriesFields::one(Samples::from_float(Float64Array::from(vec![1.0]))),
         is_last: false,
     };
     let malformed_empty_time = RawSeriesChunk {
-        primary_key: Buffer::from(vec![2]),
+        identity: Buffer::from(vec![2]).into(),
         metric: Some(SeriesLabels::try_new(None, vec![]).unwrap()),
         time: RawTimestamps::try_new(ScalarBuffer::from(Vec::<i64>::new())).unwrap(),
         fields: SeriesFields::one(Samples::from_float(Float64Array::from(Vec::<f64>::new()))),

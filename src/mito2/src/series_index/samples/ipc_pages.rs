@@ -387,6 +387,7 @@ impl Decoder {
         } else {
             group.payload_end
         };
+        let by_id = request.keys.as_ref().is_some_and(|keys| keys.by_id());
         let full_scan = ids.is_none() && request.table_id.is_none();
         // Cap extra key bytes independently of the full-scan window. Coalesce a small
         // group if several selected IDs would use its chunks.
@@ -398,7 +399,7 @@ impl Decoder {
                     ids.get(first + 3)
                         .is_some_and(|id| *id <= group.root.bounds.last)
                 }));
-        let whole = (full_scan || selected_group)
+        let whole = (!by_id || group.payload_end == group.key_end) && (full_scan || selected_group)
             && request.start.is_none()
             && request.end.is_none()
             && end
@@ -501,7 +502,7 @@ impl Decoder {
         }
         // The prepared merge can express a full scan as an exact-key set. A group whose
         // every directory run survives coarse pruning can still read a single payload window.
-        let grouped_payload = if !whole
+        let grouped_payload = if !by_id && !whole
             && selected.len() == run_count
             && group.key_end - start <= MAX_COALESCED_GROUP
         {
@@ -539,7 +540,7 @@ impl Decoder {
         } else {
             false
         };
-        let mut keys = page_batches.then(BinaryBuilder::new);
+        let mut keys = (page_batches && !by_id).then(BinaryBuilder::new);
         let mut row_indices = Vec::new();
         let mut key_indices = Vec::new();
         let mut tables = Vec::new();
@@ -549,7 +550,7 @@ impl Decoder {
         let mut output = Vec::new();
         let mut position = 0;
         let mut chunks = Vec::with_capacity(chunk_count);
-        for chunk_idx in 0..chunk_count {
+        for chunk_idx in 0..if by_id { 0 } else { chunk_count } {
             let at = 4 + run_count * 14 + chunk_idx * 18;
             let first = u16::from_le_bytes(number(index, at)?) as usize;
             let stored = u32::from_le_bytes(number(index, at + 10)?) as usize;
@@ -588,10 +589,10 @@ impl Decoder {
             });
             position = next;
         }
-        require(position == selected.len(), "missing IPC key chunk")?;
+        require(by_id || position == selected.len(), "missing IPC key chunk")?;
         let decoded_keys: usize = chunks.iter().map(|chunk| chunk.decoded).sum();
         let largest_key_frame = chunks.iter().map(|chunk| chunk.decoded).max().unwrap_or(0);
-        let key_window_bytes = if payload_window.is_none() {
+        let key_window_bytes = if !by_id && payload_window.is_none() {
             chunks
                 .iter()
                 .map(|chunk| (chunk.range.end - chunk.range.start) as usize)
@@ -626,6 +627,12 @@ impl Decoder {
             let sample_started = Instant::now();
             let payload = if let Some(bytes) = payload_window {
                 bytes.slice(..len as usize)
+            } else if by_id {
+                let payload = reader.read(group.start..group.payload_end).await.context(OpenDalSnafu)?;
+                *metrics.bytes.entry("fetched").or_default() += payload.len() as u64;
+                *metrics.counts.entry("payload_reads").or_default() += 1;
+                record_group_io(metrics, 1, payload.len(), sample_started);
+                payload
             } else {
                 // The directory already selected these key bytes. Both reads are required
                 // and charged before either starts, even when a time bound clips all rows.
@@ -670,6 +677,53 @@ impl Decoder {
         } else {
             None
         };
+        let mut metric_ids = Vec::new();
+        if by_id {
+            for (_, start, run) in &selected {
+                let rows = usize::from(run.end - *start);
+                let (low, high) = time.as_ref().map_or((0, rows), |time| {
+                    let values = &time.values()[usize::from(*start)..usize::from(run.end)];
+                    let low = request
+                        .start
+                        .map_or(0, |start| values.partition_point(|&v| v < start));
+                    let high = request
+                        .end
+                        .map_or(rows, |end| values.partition_point(|&v| v < end));
+                    (low, high)
+                });
+                if low >= high {
+                    continue;
+                }
+                let count = high - low;
+                let offset = usize::from(*start) + low;
+                if page_batches {
+                    metric_ids.extend(std::iter::repeat_n(crate::read::flat_merge::metric_number(run.id), count));
+                    row_indices.extend(offset as u32..(offset + count) as u32);
+                    if want_table { tables.extend(std::iter::repeat_n(run.id.table_id, count)); }
+                    if want_tsid { tsids.extend(std::iter::repeat_n(run.id.tsid, count)); }
+                    continue;
+                }
+                let arrays = projection
+                    .iter()
+                    .map(|&index| match index {
+                        0 => Arc::new(UInt32Array::from(vec![run.id.table_id; count])) as _,
+                        1 => Arc::new(UInt64Array::from(vec![run.id.tsid; count])) as _,
+                        index => batch
+                            .as_ref()
+                            .unwrap()
+                            .column(index - 2)
+                            .slice(offset, count),
+                    })
+                    .collect();
+                let output_batch = RecordBatch::try_new_with_options(
+                    schema.clone(),
+                    arrays,
+                    &RecordBatchOptions::new().with_row_count(Some(count)),
+                )
+                .map_err(failure)?;
+                output.push(SamplesBatch::Metric { batch: output_batch, id: run.id });
+            }
+        }
         for (index, chunk) in chunks.iter().enumerate() {
             let ReadChunk {
                 rows,
@@ -804,7 +858,7 @@ impl Decoder {
             }
             metrics.add_elapsed("columnar_ipc_key_and_batch", output_started.elapsed());
         }
-        if let Some(mut keys) = keys.filter(|_| !row_indices.is_empty()) {
+        if !row_indices.is_empty() {
             let started = Instant::now();
             let batch = batch
                 .as_ref()
@@ -830,15 +884,19 @@ impl Decoder {
                     }
                 })
                 .collect::<Result<Vec<_>>>()?;
+            let schema = page_schema.ok_or_else(|| invalid("missing IPC page schema"))?.clone();
+            let schema = if let Some(mut keys) = keys {
             let dictionary = DictionaryArray::<UInt32Type>::try_new(
                 UInt32Array::from(key_indices),
                 Arc::new(keys.finish()),
             )
             .map_err(failure)?;
             columns.push(Arc::new(dictionary));
-            let schema = page_schema
-                .ok_or_else(|| invalid("missing IPC page schema"))?
-                .clone();
+            schema
+            } else {
+                columns.push(Arc::new(datatypes::arrow::array::Decimal128Array::from(metric_ids)));
+                crate::read::flat_merge::metric_schema(&schema)
+            };
             *metrics.counts.entry("ipc_flat_batches").or_default() += 1;
             output.push(SamplesBatch::Page(
                 RecordBatch::try_new(schema, columns).map_err(failure)?,
