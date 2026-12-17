@@ -248,19 +248,19 @@ pub(crate) fn evaluate_histograms_with_annotations(
                     }
                     (None, true) => None,
                     (Some(h), true) => {
-                        let estimate = match function {
+                        let (estimate, info) = match function {
                             HistogramFunction::Quantile(q) => {
                                 native::quantile(q, &h, &mut native_buckets)?
                             }
-                            HistogramFunction::Fraction { lower, upper } => {
-                                native::fraction(lower, upper, &h, &mut native_buckets)?
-                            }
+                            HistogramFunction::Fraction { lower, upper } => (
+                                native::fraction(lower, upper, &h, &mut native_buckets)?,
+                                None,
+                            ),
                         };
                         if let Some(collector) = collector {
                             let info = match function {
-                                HistogramFunction::Quantile(q) => {
-                                    quantile_nan_info(&h, q, estimate)
-                                        .map(quantile_nan_info_message)
+                                HistogramFunction::Quantile(_) => {
+                                    info.map(quantile_nan_info_message)
                                 }
                                 HistogramFunction::Fraction { lower, upper } => {
                                     fraction_excludes_nans(&h, lower, upper)
@@ -291,34 +291,7 @@ pub(crate) fn evaluate_histograms_with_annotations(
     merge_same_labelset(schema, output)
 }
 
-/// The NaN-observation note the kernel does not report. A NaN observation leaves the sum NaN and
-/// the bucket total below the count: the estimate is skewed when the requested rank falls within
-/// the bucket total, and `NaNResult` only when the rank falls past it and `estimate` is NaN. A
-/// custom histogram's ±Inf bucket answers its bound before the kernel checks the rank, so a finite
-/// estimate can come with such a rank.
-pub(crate) fn quantile_nan_info(
-    h: &HistogramView<'_>,
-    q: f64,
-    estimate: f64,
-) -> Option<NativeHistogramQuantileInfo> {
-    if h.count == 0.0 || !(0.0..=1.0).contains(&q) || !h.sum.is_nan() {
-        return None;
-    }
-    let total = bucket_total(h);
-    if total < h.count {
-        if total < q * h.count {
-            estimate
-                .is_nan()
-                .then_some(NativeHistogramQuantileInfo::NaNResult)
-        } else {
-            Some(NativeHistogramQuantileInfo::NaNSkew)
-        }
-    } else {
-        None
-    }
-}
-
-/// The info recorded for [`quantile_nan_info`].
+/// The info recorded for a quantile's NaN-observation note.
 pub(crate) fn quantile_nan_info_message(info: NativeHistogramQuantileInfo) -> &'static str {
     match info {
         NativeHistogramQuantileInfo::NaNSkew => {

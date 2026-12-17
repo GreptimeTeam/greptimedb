@@ -23,8 +23,8 @@ use datafusion::error::Result;
 use datatypes::series::histogram::{BucketSideView, HistogramView};
 
 use crate::histogram_eval::float_histogram::FloatHistogram;
+use crate::histogram_eval::fraction_excludes_nans;
 use crate::histogram_eval::native;
-use crate::histogram_eval::{fraction_excludes_nans, quantile_nan_info};
 
 /// A [`NativeHistogram`] borrowed as a [`HistogramView`]. Span offsets and lengths are copied
 /// into parallel columns; everything else stays borrowed.
@@ -84,7 +84,7 @@ pub(crate) fn quantile_with_info(
 ) -> (f64, Option<NativeHistogramQuantileInfo>) {
     let view = LegacyView::new(histogram);
     match native::quantile(q, &view.view(), &mut Vec::new()) {
-        Ok(value) => (value, quantile_nan_info(&view.view(), q, value)),
+        Ok(result) => result,
         // A layout the kernel refuses (e.g. custom buckets with a zero count) is NaN with no
         // note, as the legacy estimator answered.
         Err(_) => (f64::NAN, None),
@@ -391,7 +391,7 @@ mod tests {
                 f64::NAN,
             ] {
                 let (value, _) = quantile_with_info(&histogram, q);
-                let expected =
+                let (expected, _) =
                     native::quantile(q, &view(&histogram, &positive, &negative), &mut Vec::new())
                         .unwrap();
                 assert_eq!(
@@ -433,7 +433,18 @@ mod tests {
         custom.positive_spans = vec![span(0, 2)];
         custom.positive_buckets = vec![1.0, 8.0];
 
+        assert_eq!(quantile_with_info(&custom, 0.5), (1.0, None));
         assert_eq!(quantile_with_info(&custom, 0.95), (1.0, None));
+    }
+
+    #[test]
+    fn custom_first_bucket_nonpositive_bound_answers_without_a_nan_note() {
+        let mut custom = empty(CUSTOM_BUCKETS_SCHEMA, 0.0, 10.0, f64::NAN, 0.0);
+        custom.custom_values = vec![-1.0, 1.0];
+        custom.positive_spans = vec![span(0, 3)];
+        custom.positive_buckets = vec![1.0, 5.0, 3.0];
+
+        assert_eq!(quantile_with_info(&custom, 0.1), (-1.0, None));
     }
 
     #[test]
