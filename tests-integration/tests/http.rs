@@ -11197,18 +11197,9 @@ pub async fn test_prometheus_narthex_metadata_without_samples(store_type: Storag
     instance.guard.remove_all().await;
 }
 
-pub async fn test_prometheus_narthex_partitioned_metadata(store_type: StorageType) {
-    common_telemetry::init_default_ut_logging();
-    let mut instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
-        "prom_narthex_partitioned_metadata",
-    )
-    .with_default_store_type(store_type)
-    .build()
-    .await;
-    let client = prom_client(&instance).await;
-
+async fn setup_narthex_partitioned_metadata(client: &TestClient) {
     let response = execute_sql(
-        &client,
+        client,
         "CREATE TABLE nx_part_phy (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, \
          job STRING, pod STRING, greptime_value DOUBLE, PRIMARY KEY(host, job, pod)) \
          PARTITION ON COLUMNS (host) (host < 'm', host >= 'm') ENGINE=metric \
@@ -11216,7 +11207,7 @@ pub async fn test_prometheus_narthex_partitioned_metadata(store_type: StorageTyp
     )
     .await;
     assert!(response.status().is_success(), "{}", response.text().await);
-    let (status, ddl) = get(&client, "/v1/sql?sql=SHOW CREATE TABLE nx_part_phy").await;
+    let (status, ddl) = get(client, "/v1/sql?sql=SHOW CREATE TABLE nx_part_phy").await;
     assert_eq!(StatusCode::OK, status, "{ddl}");
     assert!(
         ddl.contains("sst_format = 'narthex'") && ddl.contains("PARTITION ON COLUMNS"),
@@ -11224,7 +11215,7 @@ pub async fn test_prometheus_narthex_partitioned_metadata(store_type: StorageTyp
     );
 
     prom_write(
-        &client,
+        client,
         "/v1/prometheus/write?physical_table=nx_part_phy&experimental_narthex=true",
         vec![
             prom_series(
@@ -11248,7 +11239,9 @@ pub async fn test_prometheus_narthex_partitioned_metadata(store_type: StorageTyp
         ],
     )
     .await;
+}
 
+async fn check_narthex_partitioned_metadata(client: &TestClient) {
     let req_a = label_map(&[
         ("__name__", "nx_part_requests"),
         ("host", "a"),
@@ -11270,47 +11263,154 @@ pub async fn test_prometheus_narthex_partitioned_metadata(store_type: StorageTyp
     let mut demo = vec![req_a, req_b.clone()];
     demo.sort();
 
-    let check = async |client: &TestClient| {
-        let (status, body) = get(
-            client,
-            r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=0&end=10000&experimental_narthex=true"#,
-        )
-        .await;
-        assert_eq!(StatusCode::OK, status, "{body}");
-        assert_eq!(demo, series_of(&body), "{body}");
+    let (status, body) = get(
+        client,
+        r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=0&end=10000&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(demo, series_of(&body), "{body}");
 
-        let (status, body) = get(
-            client,
-            r#"/v1/prometheus/api/v1/series?match[]=nx_part_requests{pod="pod_b"}&start=0&end=10000&experimental_narthex=true"#,
-        )
-        .await;
-        assert_eq!(StatusCode::OK, status, "{body}");
-        assert_eq!(vec![req_b.clone()], series_of(&body), "{body}");
+    let (status, body) = get(
+        client,
+        r#"/v1/prometheus/api/v1/series?match[]=nx_part_requests{pod="pod_b"}&start=0&end=10000&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(vec![req_b], series_of(&body), "{body}");
 
-        let (status, body) = get(
-            client,
-            r#"/v1/prometheus/api/v1/series?match[]={job="other"}&start=0&end=10000&experimental_narthex=true"#,
-        )
-        .await;
-        assert_eq!(StatusCode::OK, status, "{body}");
-        assert_eq!(vec![err_a.clone()], series_of(&body), "{body}");
+    let (status, body) = get(
+        client,
+        r#"/v1/prometheus/api/v1/series?match[]={job="other"}&start=0&end=10000&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(vec![err_a], series_of(&body), "{body}");
 
-        let (status, body) = get(
-            client,
-            r#"/v1/prometheus/api/v1/label/pod/values?match[]=nx_part_requests&start=0&end=10000&experimental_narthex=true"#,
-        )
-        .await;
-        assert_eq!(StatusCode::OK, status, "{body}");
-        assert_eq!(
-            r#"{"status":"success","data":["pod_a","pod_b"]}"#, body,
-            "{body}"
-        );
-    };
+    let (status, body) = get(
+        client,
+        r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&start=0&end=10000&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(
+        r#"{"status":"success","data":["__name__","host","job","pod"]}"#, body,
+        "{body}"
+    );
 
-    check(&client).await;
+    let (status, body) = get(
+        client,
+        r#"/v1/prometheus/api/v1/label/pod/values?match[]=nx_part_requests&start=0&end=10000&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(
+        r#"{"status":"success","data":["pod_a","pod_b"]}"#, body,
+        "{body}"
+    );
+}
+
+pub async fn test_prometheus_narthex_partitioned_metadata(store_type: StorageType) {
+    common_telemetry::init_default_ut_logging();
+    let mut instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+        "prom_narthex_partitioned_metadata",
+    )
+    .with_default_store_type(store_type)
+    .build()
+    .await;
+    let client = prom_client(&instance).await;
+
+    setup_narthex_partitioned_metadata(&client).await;
+    check_narthex_partitioned_metadata(&client).await;
     flush_table(&client, "nx_part_phy").await;
-    check(&client).await;
+    check_narthex_partitioned_metadata(&client).await;
     instance.guard.remove_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_prometheus_narthex_partitioned_metadata_cluster() {
+    common_telemetry::init_default_ut_logging();
+    let mut instance = MockInstanceImpl::Distributed(
+        tests_integration::cluster::GreptimeDbClusterBuilder::new(
+            "prom_narthex_partitioned_metadata_cluster",
+        )
+        .await
+        .with_datanodes(2)
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
+        .build(false)
+        .await,
+    );
+    let server = build_test_prom_server(instance.frontend(), false, None).build();
+    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+
+    setup_narthex_partitioned_metadata(&client).await;
+    check_narthex_partitioned_metadata(&client).await;
+    flush_table(&client, "nx_part_phy").await;
+
+    {
+        let MockInstanceImpl::Distributed(cluster) = &instance else {
+            unreachable!();
+        };
+        let data_roots = cluster
+            .datanode_options
+            .iter()
+            .map(|opts| std::path::Path::new(&opts.storage.data_home).join("data"))
+            .collect::<Vec<_>>();
+        assert_eq!(2, data_roots.len(), "{data_roots:?}");
+        assert_ne!(data_roots[0], data_roots[1], "{data_roots:?}");
+        let samples = data_roots
+            .iter()
+            .map(|root| {
+                let series = narthex_parts(root, "series");
+                let samples = narthex_parts(root, "samples");
+                assert!(
+                    !series.is_empty(),
+                    "{root:?} has no .series files: {series:?}"
+                );
+                assert!(
+                    !samples.is_empty(),
+                    "{root:?} has no .samples files: {samples:?}"
+                );
+                samples
+            })
+            .collect::<Vec<_>>();
+
+        let datanode_ids = cluster
+            .datanode_options
+            .iter()
+            .map(|opts| opts.node_id.unwrap())
+            .collect::<Vec<_>>();
+        let requests = |datanode_id| {
+            cluster
+                .datanode_rpc_stats(datanode_id)
+                .expect("real datanode grpc stats")
+                .requests()
+        };
+        let before = datanode_ids
+            .iter()
+            .map(|datanode_id| requests(*datanode_id))
+            .collect::<Vec<_>>();
+
+        let hidden_samples = samples
+            .into_iter()
+            .map(|samples| hide_narthex_parts(&samples))
+            .collect::<Vec<_>>();
+        check_narthex_partitioned_metadata(&client).await;
+        for hidden in &hidden_samples {
+            restore_narthex_parts(hidden);
+        }
+
+        for (datanode_id, before) in datanode_ids.iter().zip(before) {
+            let after = requests(*datanode_id);
+            assert!(
+                after > before,
+                "datanode {datanode_id} served no metadata DoGet with samples hidden: before {before}, after {after}"
+            );
+        }
+    }
+
+    instance.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
