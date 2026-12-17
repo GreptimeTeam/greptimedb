@@ -261,6 +261,148 @@ async fn physical_export_distributed_roundtrip() {
     roundtrip(cluster.fe_instance()).await;
 }
 
+/// Exports more regions than the query has partitions, so that the rows of all tables
+/// arrive interleaved.
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_region_export_returns_current_rows() {
+    const TABLES: usize = 7;
+    const HOSTS: usize = 40;
+    let cluster = GreptimeDbClusterBuilder::new("multi_region_export")
+        .await
+        .with_datanodes(3)
+        .with_local_file_access(
+            common_datasource::object_store::LocalFileAccess::sandboxed(
+                common_test_util::find_workspace_path("."),
+            )
+            .unwrap(),
+        )
+        .build(false)
+        .await;
+    let instance = cluster.fe_instance();
+    let partitions = "(host < 'h05', host >= 'h05' AND host < 'h10', host >= 'h10' AND host < 'h15', \
+        host >= 'h15' AND host < 'h20', host >= 'h20' AND host < 'h25', host >= 'h25' AND host < 'h30', \
+        host >= 'h30' AND host < 'h35', host >= 'h35')";
+    sql(instance, &format!("CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY) PARTITION ON COLUMNS (host) {partitions} ENGINE=metric WITH (physical_metric_table='')")).await;
+    for schema in ["files", "packed"] {
+        sql(instance, &format!("CREATE DATABASE {schema}")).await;
+        sql(instance, &format!("CREATE TABLE {schema}.phy (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY) ENGINE=metric WITH (physical_metric_table='')")).await;
+    }
+    for index in 0..TABLES {
+        for schema in ["public", "files", "packed"] {
+            sql(instance, &format!("CREATE TABLE {schema}.t{index} (host STRING, tag_{index} STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host, tag_{index})) ENGINE=metric WITH (on_physical_table='phy')")).await;
+        }
+    }
+    // The last table stays empty. Newer files and the memtable overwrite and delete
+    // rows of older files.
+    let mut expected_rows = 0;
+    for index in 0..TABLES - 1 {
+        for (round, value) in [(0, "1.5"), (1, "NULL"), (2, "'NaN'::DOUBLE")] {
+            let rows = (0..HOSTS)
+                .filter(|host| host % (round + 1) == 0)
+                .flat_map(|host| {
+                    (0..5).map(move |ts| {
+                        format!("SELECT 'h{host:02}', 'tag-{ts}', {value}, {ts}::TIMESTAMP")
+                    })
+                })
+                .collect::<Vec<_>>();
+            sql(
+                instance,
+                &format!(
+                    "INSERT INTO t{index} (host, tag_{index}, val, ts) {}",
+                    rows.join(" UNION ALL ")
+                ),
+            )
+            .await;
+            if round < 2 {
+                sql(instance, "ADMIN flush_table('phy')").await;
+            }
+        }
+        sql(
+            instance,
+            &format!("DELETE FROM t{index} WHERE host = 'h{index:02}'"),
+        )
+        .await;
+        expected_rows += (HOSTS - 1) * 5;
+    }
+
+    let destination = tempfile::tempdir_in(common_test_util::find_workspace_path(".")).unwrap();
+    let mut ctx = QueryContext::with("greptime", "public");
+    ctx.set_extension(query::datafusion::QUERY_PARALLELISM_HINT, "2".to_string());
+    let ctx = Arc::new(ctx);
+    let names = (0..TABLES).map(|t| format!("t{t}")).collect::<Vec<_>>();
+    let request = |name: &str, packed: bool| {
+        let mut request = database_export_request(&destination.path().join(name));
+        request.time_range = None;
+        if packed {
+            request
+                .with
+                .insert("metric_data_layout".into(), "packed".into());
+        }
+        request
+    };
+
+    // Exports that are cancelled while they run must not keep later ones from running.
+    for (attempt, delay) in [0, 5, 20, 60].into_iter().enumerate() {
+        for packed in [false, true] {
+            let name = format!("cancelled_{attempt}_{packed}");
+            let token = CancellationToken::new();
+            let export = instance.export_database_for_test(
+                request(&name, packed),
+                Some(&names),
+                &token,
+                ctx.clone(),
+            );
+            let cancel = async {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                token.cancel();
+            };
+            let (result, ()) = tokio::join!(export, cancel);
+            if result.is_err() {
+                assert!(
+                    matches!(
+                        result,
+                        Err(frontend::error::Error::TableOperation {
+                            source: operator::error::Error::DatabaseExportCancelled { .. },
+                            ..
+                        })
+                    ),
+                    "{name}: {result:?}"
+                );
+                let index = common_datasource::packed_snapshot::PACK_INDEX_FILE;
+                assert!(!destination.path().join(name).join(index).exists());
+            }
+        }
+    }
+
+    for (schema, layout) in [("files", ""), ("packed", ", metric_data_layout='packed'")] {
+        let summary = instance
+            .export_database_for_test(
+                request(schema, !layout.is_empty()),
+                Some(&names),
+                &CancellationToken::new(),
+                ctx.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(summary.rows, expected_rows);
+        let directory = destination.path().join(schema);
+        sql(
+            instance,
+            &format!(
+                "COPY DATABASE {schema} FROM '{}/' WITH (FORMAT='parquet'{layout})",
+                directory.display()
+            ),
+        )
+        .await;
+        for name in &names {
+            let rows = |schema: &str| format!("SELECT * FROM {schema}.{name} ORDER BY host, ts");
+            let expected = values(instance, &rows("public")).await;
+            let restored = values(instance, &rows(schema)).await;
+            assert_eq!(format!("{restored:?}"), format!("{expected:?}"));
+        }
+    }
+}
+
 /// Number of cached range-scan entries across the given datanode cache managers.
 fn range_cache_entries(caches: &[mito2::cache::CacheManagerRef]) -> u64 {
     caches
