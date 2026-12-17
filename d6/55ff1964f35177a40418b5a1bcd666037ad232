@@ -2,6 +2,7 @@ src/common/function/src/handlers.rs
   s_65c3d8db9d2f8f::t_a01ea6ef9059f2 20,143-147
 src/operator/src/procedure.rs
   s_65c3d8db9d2f8f::t_bbab2c4ff3d653 18,22,145-151,185-186,297-325
+  s_65c3d8db9d2f8f::t_2188bc7ba88d17 59-63
 ---
 {
   "schema_version": "authorship/3.0.0",
