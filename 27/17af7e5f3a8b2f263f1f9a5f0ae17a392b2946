@@ -1,0 +1,25 @@
+Cargo.lock
+  s_72ce3abc64830e::t_eda153b8aba318 2091
+src/cli/Cargo.toml
+  s_72ce3abc64830e::t_659991dddcef23 41
+src/cli/src/common/store.rs
+  s_72ce3abc64830e::t_7f08624bc0f482 22,220-221
+src/cli/src/metadata/snapshot.rs
+  s_72ce3abc64830e::t_7ee31590f67beb 322,557,559,574,576
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2717af7e5f3a8b2f263f1f9a5f0ae17a392b2946",
+  "prompts": {},
+  "sessions": {
+    "s_72ce3abc64830e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28226-cc99-7871-9475-22c4464fa486",
+        "model": "unknown"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
