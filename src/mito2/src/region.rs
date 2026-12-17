@@ -677,6 +677,21 @@ impl MitoRegion {
         self.manifest_ctx.state.load() == RegionRoleState::Leader(RegionLeaderState::Staging)
     }
 
+    /// Identifies the current EnterStaging while this instance can serve a local snapshot.
+    /// A direct promotion to StagingLeader does not establish a staging directive.
+    pub(crate) fn remap_staging_epoch(&self) -> Option<Instant> {
+        let ctx = &self.manifest_ctx;
+        let fence = ctx.promotion_fence.lock().unwrap();
+        if !self.is_staging()
+            || fence.stopped
+            || (ctx.node_lease.is_enabled() && ctx.must_verify_commit())
+            || ctx.staging_partition_info.lock().unwrap().is_none()
+        {
+            return None;
+        }
+        Some(fence.staging_started_at)
+    }
+
     /// Returns whether background flush triggers must skip the region: a staging region keeps
     /// its rows in the WAL until staging ends, and a region that awaits its Leader lease cannot
     /// commit a flush yet.
