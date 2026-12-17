@@ -372,6 +372,117 @@ async fn test_split_reuses_only_current_committed_manifest() {
     );
 }
 
+#[rstest::rstest]
+#[case::enter_staging(false)]
+#[case::direct_promotion(true)]
+#[tokio::test]
+async fn test_merge_replay_cannot_overwrite_new_staging_session(#[case] direct: bool) {
+    use object_store::layers::mock;
+
+    use crate::test_util::Gate;
+
+    struct HeldLister {
+        inner: mock::Lister,
+        gate: Arc<Gate>,
+    }
+
+    impl mock::List for HeldLister {
+        async fn next(&mut self) -> mock::Result<Option<mock::Entry>> {
+            self.gate.pass().await;
+            self.inner.next().await
+        }
+    }
+
+    let gate = Arc::new(Gate::default());
+    let replay = gate.clone();
+    let layer = MockLayerBuilder::default()
+        .lister_factory(Arc::new(move |path, _, inner| {
+            if path.contains("/manifest/") {
+                Box::new(HeldLister {
+                    inner,
+                    gate: replay.clone(),
+                })
+            } else {
+                inner
+            }
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(layer);
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let source = RegionId::new(1, 1);
+    let other = RegionId::new(1, 2);
+    let target = RegionId::new(1, 3);
+    for id in [source, other] {
+        engine
+            .handle_request(
+                id,
+                RegionRequest::Create(CreateRequestBuilder::new().build()),
+            )
+            .await
+            .unwrap();
+    }
+    let enter = async || {
+        if direct {
+            engine
+                .set_region_role_state_gracefully(source, SettableRegionRoleState::StagingLeader)
+                .await
+                .unwrap();
+        } else {
+            engine
+                .handle_request(
+                    source,
+                    RegionRequest::EnterStaging(EnterStagingRequest {
+                        partition_directive: StagingPartitionDirective::RejectAllWrites,
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+    };
+    let request = |end| RemapManifestsRequest {
+        validate_only: false,
+        region_id: source,
+        input_regions: vec![source, other],
+        region_mapping: [(source, vec![target]), (other, vec![target])].into(),
+        new_partition_exprs: [(target, range_expr("tag_0", 0, end).as_json_str().unwrap())].into(),
+    };
+    enter().await;
+    gate.arm();
+    let old = request(50);
+    let old_engine = engine.clone();
+    let stale = tokio::spawn(async move { old_engine.remap_manifests(old).await });
+    gate.wait_entered().await;
+
+    // Publish a different expression at the same key before the old replay resumes.
+    engine
+        .set_region_role_state_gracefully(source, SettableRegionRoleState::Leader)
+        .await
+        .unwrap();
+    let region = engine.get_region(source).unwrap();
+    assert!(!region.is_staging());
+    enter().await;
+    let current = engine.remap_manifests(request(100)).await.unwrap();
+    gate.release();
+    let err = stale.await.unwrap().unwrap_err();
+    assert_matches!(
+        err.into_inner().as_any().downcast_ref::<Error>().unwrap(),
+        Error::RegionBusy { .. }
+    );
+    let store = region.manifest_ctx.manifest_manager.read().await.store();
+    let bytes = store
+        .staging_storage()
+        .blob_storage()
+        .get(&current.manifest_paths[&target])
+        .await
+        .unwrap();
+    let manifest = RegionManifest::decode(&bytes).unwrap();
+    assert_eq!(
+        manifest.metadata.partition_expr,
+        Some(range_expr("tag_0", 0, 100).as_json_str().unwrap())
+    );
+}
+
 #[tokio::test]
 async fn test_remap_replays_lost_response_before_later_commit() {
     let faults = DeltaFaults::default();

@@ -78,10 +78,9 @@ impl<S> RegionWorkerLoop<S> {
             return;
         }
 
-        let staging_session = if request.input_regions == [region_id] {
-            region.staging_session()
-        } else {
-            None
+        let Some(staging_session) = region.staging_session() else {
+            let _ = sender.send(error::RegionBusySnafu { region_id }.fail());
+            return;
         };
         let region_metadata_loader = RegionMetadataLoader::new(
             self.config.clone(),
@@ -111,14 +110,16 @@ impl<S> RegionWorkerLoop<S> {
     async fn fetch_and_remap_manifests(
         region: MitoRegionRef,
         region_metadata_loader: RegionMetadataLoader,
-        staging_session: Option<Instant>,
+        staging_session: u64,
         input_regions: Vec<RegionId>,
         new_partition_exprs: HashMap<RegionId, PartitionExpr>,
         region_mapping: HashMap<RegionId, Vec<RegionId>>,
     ) -> Result<HashMap<RegionId, String>> {
         let now = Instant::now();
-        let local = if let Some(session) = staging_session {
-            local_remap_manifest(&region, session, &new_partition_exprs).await
+        let local = if input_regions == [region.region_id]
+            && region.manifest_ctx.has_valid_leader_lease()
+        {
+            local_remap_manifest(&region, staging_session, &new_partition_exprs).await
         } else {
             None
         };
@@ -151,14 +152,18 @@ impl<S> RegionWorkerLoop<S> {
         // Write new manifests to staging blob storage.
         let manifest_manager = region.manifest_ctx.manifest_manager.write().await;
         // Staging may have ended while the mapper was building the targets.
-        if let Some(session) = staging_session {
+        ensure!(
+            region.staging_session() == Some(staging_session),
+            error::RegionBusySnafu {
+                region_id: region.region_id
+            }
+        );
+        if let Some(version) = local_version {
             ensure!(
-                region.staging_session() == Some(session)
-                    && local_version.is_none_or(|version| {
-                        manifest_manager
-                            .committed_manifest_if_certain()
-                            .is_some_and(|m| m.manifest_version == version)
-                    }),
+                region.manifest_ctx.has_valid_leader_lease()
+                    && manifest_manager
+                        .committed_manifest_if_certain()
+                        .is_some_and(|m| m.manifest_version == version),
                 error::RegionBusySnafu {
                     region_id: region.region_id
                 }
@@ -197,7 +202,7 @@ impl<S> RegionWorkerLoop<S> {
 /// ahead of the installed manifest even though the region is now staging.
 async fn local_remap_manifest(
     region: &MitoRegionRef,
-    session: Instant,
+    session: u64,
     targets: &HashMap<RegionId, PartitionExpr>,
 ) -> Option<Arc<RegionManifest>> {
     let info = region.manifest_ctx.staging_partition_info()?;
@@ -218,6 +223,7 @@ async fn local_remap_manifest(
         .has_version_after(snapshot.manifest_version)
         .await
         .ok()?
+        || !region.manifest_ctx.has_valid_leader_lease()
     {
         return None;
     }

@@ -677,19 +677,10 @@ impl MitoRegion {
         self.manifest_ctx.state.load() == RegionRoleState::Leader(RegionLeaderState::Staging)
     }
 
-    /// Identifies the current EnterStaging while this instance can serve a local snapshot.
-    /// A direct promotion to StagingLeader does not establish a staging directive.
-    pub(crate) fn staging_session(&self) -> Option<Instant> {
-        let ctx = &self.manifest_ctx;
-        let fence = ctx.promotion_fence.lock().unwrap();
-        if !self.is_staging()
-            || fence.stopped
-            || (ctx.node_lease.is_enabled() && ctx.must_verify_commit())
-            || ctx.staging_partition_info.lock().unwrap().is_none()
-        {
-            return None;
-        }
-        Some(fence.staging_started_at)
+    /// Identifies the staging session on this instance, even without a partition directive.
+    pub(crate) fn staging_session(&self) -> Option<u64> {
+        let fence = self.manifest_ctx.promotion_fence.lock().unwrap();
+        (self.is_staging() && !fence.stopped).then_some(fence.staging_session)
     }
 
     /// Returns whether background flush triggers must skip the region: a staging region keeps
@@ -829,10 +820,13 @@ impl MitoRegion {
     ) -> Result<()> {
         manager.clear_staging_manifest_and_dir().await?;
 
+        let mut fence = self.manifest_ctx.promotion_fence.lock().unwrap();
         self.compare_exchange_state(
             RegionLeaderState::Writable,
             RegionRoleState::Leader(RegionLeaderState::Staging),
-        )
+        )?;
+        fence.staging_session += 1;
+        Ok(())
     }
 
     /// Sets the entering staging state. A Leader lease from a heartbeat sent before this point
@@ -845,11 +839,9 @@ impl MitoRegion {
         )?;
         // A Leader lease keeps EnteringStaging, so raising the fence after the switch still
         // precedes the Staging state.
-        self.manifest_ctx
-            .promotion_fence
-            .lock()
-            .unwrap()
-            .staging_started_at = Instant::now();
+        let mut fence = self.manifest_ctx.promotion_fence.lock().unwrap();
+        fence.staging_started_at = Instant::now();
+        fence.staging_session += 1;
         Ok(())
     }
 
@@ -870,6 +862,7 @@ impl MitoRegion {
             return StagingReentry::Conflicts(info);
         }
         fence.staging_started_at = Instant::now();
+        fence.staging_session += 1;
         StagingReentry::Refreshed
     }
 
@@ -1928,6 +1921,7 @@ impl ManifestContext {
             promotion_fence: Mutex::new(PromotionFence {
                 downgrade_started_at: Instant::now(),
                 staging_started_at: Instant::now(),
+                staging_session: 0,
                 reload_pending: false,
                 catching_up: false,
                 stopped: false,
@@ -2720,6 +2714,11 @@ impl ManifestContext {
         Ok(())
     }
 
+    /// Returns whether the region holds a current Leader lease or does not require one.
+    pub(crate) fn has_valid_leader_lease(&self) -> bool {
+        !self.node_lease.is_enabled() || !self.must_verify_commit()
+    }
+
     /// Returns whether a commit, once written, checks that no checkpoint covers its version: a
     /// region past its Leader deadline may no longer hold the region, and one that [awaits its
     /// Leader lease](Self::awaits_leader_lease) may not hold it yet, so either may have written a
@@ -3233,6 +3232,9 @@ struct PromotionFence {
     /// metasrv marks the route staging before it asks the region to enter staging, so a Leader
     /// lease from an earlier heartbeat may predate the staging route and would end staging.
     staging_started_at: Instant,
+    /// Identifies each staging entry even if the clock has not advanced. A direct promotion to
+    /// StagingLeader starts a new session without changing the heartbeat fence above.
+    staging_session: u64,
     /// Whether another writer advanced the manifest, so this instance stays a Follower until a
     /// reload replaces it.
     reload_pending: bool,
