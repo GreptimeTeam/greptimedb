@@ -108,7 +108,7 @@ fn bulk_part_skips_blocks_rejected_by_primary_key() {
     use crate::memtable::bulk::part_reader::{BatchSource, BulkPartBatchIter};
 
     let metadata = metadata();
-    let undecodable = new_sparse_primary_key(&["b", "x"], &metadata, 1, 2);
+
     let mut keys = Vec::new();
     let mut times = Vec::new();
     for (tsid, tags, rows) in [
@@ -130,10 +130,7 @@ fn bulk_part_skips_blocks_rejected_by_primary_key() {
     let corrupted = artifact
         .blocks
         .iter_mut()
-        .filter(|(_, block)| {
-            let start = block.key.offset as usize;
-            artifact.keys[start..start + block.key.length as usize] == undecodable[..]
-        })
+        .filter(|(_, block)| block.id.tsid == 2)
         .flat_map(|(_, block)| block.columns.iter_mut().filter(|c| c.role == 4))
         .map(|column| column.payload.encoding = u16::MAX)
         .count();
@@ -336,7 +333,7 @@ impl ColumnarSamplesFormat {
         prefix: &str,
         file_id: FileId,
     ) -> Result<Box<dyn FormatWriter<Output = (u64, NarthexSamplesMeta)>>> {
-        Ok(Box::new(writer::SamplesWriter::new(
+        Ok(Box::new(writer::SamplesWriter::legacy(
             self.clone(),
             metadata,
             store,
@@ -1134,13 +1131,9 @@ async fn lossless_round_trip_all_units_and_input_batches(#[values(false, true)] 
             }
             let part = writer.finish_memory().unwrap();
             assert!(part.parts().len() > 1);
-            let mut keys = part.primary_keys().collect::<Vec<_>>();
-            keys.dedup();
-            let expected: Vec<Bytes> = [1, 2]
-                .into_iter()
-                .map(|table_id| new_sparse_primary_key(&["a", "b"], &m, table_id, 42).into())
-                .collect();
-            assert_eq!(expected, keys);
+            assert_eq!(part.series().ids.len(), 2);
+            assert_eq!(part.series().tags.len(), 2);
+            assert!(part.0.blocks.iter().all(|(_, block)| block.key.length == 0));
             upload_memory_part(&store, m.region_id, &part).await
         } else {
             build(&format, &store, m.clone(), &batches).await
@@ -1590,7 +1583,9 @@ async fn empty_selection_and_validation() {
     req.end = Some(1);
     assert!(reader.read(req).is_err());
     let mut req = request(&[]);
-    req.keys = Some(Arc::new(SampleKeySelection::from_iter(std::iter::empty::<MetricSeriesId>())));
+    req.keys = Some(Arc::new(SampleKeySelection::from_iter(std::iter::empty::<
+        MetricSeriesId,
+    >())));
     assert!(
         reader
             .read(req)
@@ -1781,11 +1776,8 @@ impl mock::Read for RecordingRead {
         self.inner.read(range).await
     }
 }
-#[rstest::rstest]
-#[case::object_store(false)]
-#[case::direct_upload(true)]
 #[tokio::test]
-async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges(#[case] direct: bool) {
+async fn legacy_group_pruning_preserves_colliding_keys_and_skips_unselected_ranges() {
     let store = store();
     let meta = metadata();
     let format = ColumnarSamplesFormat {
@@ -1798,14 +1790,7 @@ async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges(#[ca
     let other = exact(&meta, &["a", "d"], 1, 8);
     let keys = [&selected, &selected, &partner, &other].map(|key| key.bytes().to_vec());
     let batch = keyed_batch(&meta, &keys, &[10, 50, 50, 50], true);
-    let handle = if direct {
-        let mut writer = writer::SamplesWriter::memory(meta.clone(), format.clone()).unwrap();
-        writer.push_memory(&batch).unwrap();
-        let part = writer.finish_memory().unwrap();
-        upload_memory_part(&store, meta.region_id, &part).await
-    } else {
-        build(&format, &store, meta, &[batch]).await
-    };
+    let handle = build(&format, &store, meta, &[batch]).await;
     let manifest = manifest(&store, &handle).await;
     assert_eq!(1, manifest.files.len());
     let path = sample_part_path(&handle, 0);
@@ -3786,9 +3771,14 @@ async fn native_histogram_fields_round_trip_and_split_by_chunk_limit(#[case] ipc
         };
         let file_id = FileId::random();
         let prefix = location::narthex_samples_dir(REGION_DIR, file_id);
-        let mut writer =
-            writer::SamplesWriter::new(format.clone(), m.clone(), store.clone(), &prefix, file_id)
-                .unwrap();
+        let mut writer = writer::SamplesWriter::legacy(
+            format.clone(),
+            m.clone(),
+            store.clone(),
+            &prefix,
+            file_id,
+        )
+        .unwrap();
         // The first attempt crosses the series boundary and exceeds the cap.
         // Each individual row fits, so nothing should be lost during retry.
         writer.set_ipc_sample_bytes_limit(256 * 1024);
@@ -4198,5 +4188,85 @@ async fn streamed_sst_selects_ipc_at_short_series_cutoff() {
             .await
             .unwrap();
         assert_eq!(rows, collect_rows(&batches));
+    }
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn narthex_id_layout_and_legacy_selection(#[values(false, true)] ipc_pages: bool) {
+    let store = store();
+    let meta = metadata();
+    let format = ColumnarSamplesFormat {
+        ipc_pages,
+        ..Default::default()
+    };
+    let rows = [(1, 1, 0, 1, 1, Some(42))];
+    let input = batch(&meta, &rows, true);
+    let id = MetricSeriesId {
+        table_id: 1,
+        tsid: 1,
+    };
+    for legacy in [false, true] {
+        let file_id = FileId::random();
+        let prefix = location::narthex_samples_dir(REGION_DIR, file_id);
+        let mut writer = if legacy {
+            writer::SamplesWriter::legacy(
+                format.clone(),
+                meta.clone(),
+                store.clone(),
+                &prefix,
+                file_id,
+            )
+        } else {
+            writer::SamplesWriter::new(
+                format.clone(),
+                meta.clone(),
+                store.clone(),
+                &prefix,
+                file_id,
+            )
+        }
+        .unwrap();
+        writer.write(&input).await.unwrap();
+        let (_, samples) = Box::new(writer).finish().await.unwrap();
+        let handle = samples_handle(RegionFileId::new(meta.region_id, file_id), samples.parts);
+        let path = sample_part_path(&handle, 0);
+        let mut bytes = store.read(&path).await.unwrap().to_vec();
+        let group = part_groups(&bytes).remove(0);
+        if legacy {
+            // Poison just the historical key frames. An ID scan must never decode them.
+            assert!(group.payload_end < group.key_end);
+            bytes[group.payload_end as usize..group.key_end as usize].fill(0xff);
+            store.write(&path, bytes).await.unwrap();
+        } else {
+            assert_eq!(group.payload_end, group.key_end);
+            assert_eq!(group.payload_end, group.logical_key_end);
+            let start = bytes.len() - part_tail_size(&bytes);
+            let (_, descriptor) = metadata::decode_part_tail(&bytes[start..]).unwrap();
+            let actual: serde_json::Value = serde_json::from_slice(descriptor).unwrap();
+            let fixture = if ipc_pages {
+                include_str!(
+                    "../../../../../tests/compatibility/manifest/narthex/arrow_ipc_id.json"
+                )
+            } else {
+                include_str!(
+                    "../../../../../tests/compatibility/manifest/narthex/series_blocks_id.json"
+                )
+            };
+            let mut expected: serde_json::Value = serde_json::from_str(fixture).unwrap();
+            expected["file_id"] = serde_json::json!(file_id);
+            assert_eq!(actual, expected);
+        }
+        let reader = format.reader(store.clone(), handle).await.unwrap();
+        let mut req = full_request();
+        req.keys = Some(Arc::new(SampleKeySelection::from_iter([id])));
+        let batches = reader
+            .read(req)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_rows(&batches), rows);
+        assert!(matches!(&batches[..], [SamplesBatch::Metric { id: actual, .. }] if *actual == id));
     }
 }

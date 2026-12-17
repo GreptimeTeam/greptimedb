@@ -30,8 +30,7 @@ use common_recordbatch::filter::SimpleFilterEvaluator;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion_expr::{Expr, utils::split_conjunction};
 use datatypes::arrow::array::{
-    Array, ArrayRef, BooleanArray, DictionaryArray, StringArray, UInt32Array,
-    UInt64Array,
+    Array, ArrayRef, BooleanArray, DictionaryArray, StringArray, UInt32Array, UInt64Array,
 };
 
 use datatypes::arrow::compute::{cast, filter_record_batch, max, min, take_record_batch};
@@ -40,8 +39,8 @@ use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::series::raw::RawSeriesChunk;
 use datatypes::series::{SeriesLabelBatch, SeriesLabels, SeriesOrdering};
 use datatypes::value::Value;
-use futures::stream::BoxStream;
 use futures::TryStreamExt;
+use futures::stream::BoxStream;
 #[cfg(test)]
 use mito_codec::row_converter::SparsePrimaryKeyCodec;
 use snafu::{IntoError, ResultExt};
@@ -61,6 +60,7 @@ use crate::error::{
 };
 use crate::read::BoxedRecordBatchStream;
 use crate::read::flat_merge::raw_output::{RawInput, RawInputStream, merge_raw_float};
+use crate::read::flat_merge::{metric_id, metric_number, metric_schema};
 use crate::read::range_cache::implied_time_range_from_exprs;
 use crate::read::scan_region::StreamContext;
 use crate::read::scan_util::PartitionMetrics;
@@ -72,11 +72,10 @@ use crate::series_index::format::{
     self, FormatReader, MergeSamples, SampleKeySelection, SamplesBatch, SamplesFormatReader,
     SamplesReadRequest, SeriesReadRequest,
 };
-use crate::read::flat_merge::{metric_number,metric_id,metric_schema};
-use datatypes::series::raw::SeriesIdentity;
-use datatypes::arrow::array::Decimal128Array;
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN};
 use crate::sst::file::FileTimeRange;
+use datatypes::arrow::array::Decimal128Array;
+use datatypes::series::raw::SeriesIdentity;
 
 fn invalid(reason: impl Into<String>) -> Error {
     InvalidRecordBatchSnafu {
@@ -407,6 +406,23 @@ impl ColumnarPreparedSource {
             Some(rule) => (None, Some(SamplePartitionFilter::try_new(&rule, metadata)?)),
             None => (None, None),
         };
+        // Only retain columns used for output, residual predicates, or partition routing.
+        // Pushed predicates may still read other columns inside the series reader.
+        let mut required = HashSet::new();
+        if let Some(rule) = narthex_partition_filter(metadata.partition_expr.as_deref(), None)? {
+            rule.collect_column_names(&mut required);
+        }
+        let output = input.mapper.input_arrow_schema(input.compaction);
+        if batch_output || sample_schema.is_none() {
+            required.extend(output.fields().iter().map(|field| field.name().clone()));
+        }
+        if let RawLabelSource::PrimaryKey { logical_tags, .. } = &labels {
+            for tag in logical_tags.iter() {
+                if let Some(column) = metadata.column_by_id(tag.column_id) {
+                    required.insert(column.column_schema.name.clone());
+                }
+            }
+        }
         let mut retained_rows = 0_usize;
         let mut candidates = candidates::CandidateRuns::default();
         let prepare_reader = |reader: &dyn FormatReader,
@@ -417,6 +433,18 @@ impl ColumnarPreparedSource {
             let schema = reader.schema();
             format::validate_series_schema(&schema, metadata)?;
             let (mut request, accepted) = series_read_request(&schema, &conjuncts);
+            let mut projected = required.clone();
+            for (expr, pushed) in conjuncts.iter().zip(&accepted) {
+                if !pushed {
+                    projected.extend(expr.column_refs().iter().map(|column| column.name.clone()));
+                }
+            }
+            request.projection.retain(|name| {
+                matches!(
+                    name.as_str(),
+                    DATA_SCHEMA_TABLE_ID_COLUMN_NAME | DATA_SCHEMA_TSID_COLUMN_NAME
+                ) || projected.contains(name)
+            });
             request.discovered_keys = discovered_keys;
             // Every row of an index lies inside its time range, so an index the scan range
             // covers cannot prune anything and its bounds are not read.
@@ -442,7 +470,7 @@ impl ColumnarPreparedSource {
                     .map_err(|e| invalid(e.to_string()))?,
             );
             let projected_positions = format::column_positions(&projected_schema);
-            let mut tag_fields = schema.fields().iter().skip(3).collect::<Vec<_>>();
+            let mut tag_fields = projected_schema.fields().iter().skip(2).collect::<Vec<_>>();
             tag_fields.sort_unstable_by(|a, b| a.name().cmp(b.name()));
             let tags = tag_fields
                 .into_iter()
@@ -493,7 +521,7 @@ impl ColumnarPreparedSource {
                 && !candidates.is_empty()
             {
                 // Snapshot the selected keys when the index readers have finished. The
-                // snapshot shares key bytes with the candidates. Merge first so the merge
+                // snapshot contains only numeric IDs. Merge first so the merge
                 // buffer is released before the optional snapshot is charged.
                 candidates.collapse(&reservation)?;
                 let bytes = candidates
@@ -633,7 +661,10 @@ impl ColumnarPreparedSource {
                     .collect::<Result<Vec<_>>>()?;
                 let mut fresh = Vec::new();
                 for row in 0..batch.num_rows() {
-                    let id = MetricSeriesId { table_id: table.value(row), tsid: tsid.value(row) };
+                    let id = MetricSeriesId {
+                        table_id: table.value(row),
+                        tsid: tsid.value(row),
+                    };
                     if candidates.contains(id) {
                         duplicate_rows += 1;
                     } else {
@@ -882,7 +913,11 @@ impl ColumnarPreparedSource {
             return Err(invalid("series range out of bounds"));
         }
         let context = self.context.clone();
-        let sample_schema = self.sample_schema.as_ref().map(metric_schema).or_else(|| Some(metric_schema(&context.input.mapper.input_arrow_schema(false))));
+        let sample_schema = self.sample_schema.as_ref().map(metric_schema).or_else(|| {
+            Some(metric_schema(
+                &context.input.mapper.input_arrow_schema(false),
+            ))
+        });
         let candidates = self.candidates.clone();
         let samples = self.samples.clone();
         let metrics = self.metrics.clone();
@@ -1166,7 +1201,13 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
                 yield attach(last)?;
             }
         };
-        Ok(raw::from_stream(self.raw.schema.clone(), self.labels.clone(), SeriesOrdering::KeyThenTime, true, Box::pin(chunks)))
+        Ok(raw::from_stream(
+            self.raw.schema.clone(),
+            self.labels.clone(),
+            SeriesOrdering::KeyThenTime,
+            true,
+            Box::pin(chunks),
+        ))
     }
 }
 
@@ -1293,7 +1334,10 @@ fn sample_to_flat(
     let mut arrays = Vec::<ArrayRef>::new();
     for field in schema.fields() {
         let array: ArrayRef = match field.name().as_str() {
-            "__primary_key" => Arc::new(Decimal128Array::from(vec![metric_number(*key); batch.num_rows()])),
+            "__primary_key" => Arc::new(Decimal128Array::from(vec![
+                metric_number(*key);
+                batch.num_rows()
+            ])),
             "__sequence" | "__op_type" => batch
                 .column_by_name(field.name())
                 .ok_or_else(|| invalid("missing sample internal column"))?
@@ -1571,10 +1615,7 @@ impl SamplePartitionFilter {
             .zip(&self.inputs)
             .map(|(field, input)| match input {
                 PartitionInput::TableId => {
-                    Ok(
-                        Arc::new(UInt32Array::from(vec![candidate.key.table_id; rows]))
-                            as ArrayRef,
-                    )
+                    Ok(Arc::new(UInt32Array::from(vec![candidate.key.table_id; rows])) as ArrayRef)
                 }
                 PartitionInput::Tag(column_id) => {
                     let value = candidate

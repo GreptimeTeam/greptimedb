@@ -47,6 +47,7 @@ use crate::series_index::format::{
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::bulk::NarthexBulkPart;
+use crate::series_index::samples::ipc_pages;
 use crate::series_index::samples::metadata::{
     self, Areas, Block, BlockOrder, Bounds, Column, Page, PageReference,
 };
@@ -54,7 +55,6 @@ use crate::series_index::samples::{
     FLOAT64_ENCODING, Manifest, MetricSeriesId, PartDescriptor, SHUFFLED_FLOAT64_ENCODING,
     SamplesSchema, TimestampUnit, ValueColumn, codec, histogram, invalid, require, unsupported,
 };
-use crate::series_index::samples::ipc_pages;
 use crate::sst::file::{FileFormat, FileHandle, NarthexSamplePartMeta, NarthexSamplesMeta};
 use crate::sst::location;
 
@@ -122,6 +122,7 @@ pub(crate) struct NarthexBlocks {
     part: NarthexBulkPart,
     schema: SchemaRef,
     next: usize,
+    raw_key: Vec<u8>,
 }
 
 impl NarthexBlocks {
@@ -132,7 +133,8 @@ impl NarthexBlocks {
         keep: &mut dyn FnMut(&[u8], usize) -> Result<bool>,
     ) -> Result<bool> {
         while let Some((_, block)) = self.part.0.blocks.get(self.next) {
-            match keep(self.part.key_bytes(block), block.rows as usize) {
+            self.raw_key = self.part.series().raw_key(block.id)?;
+            match keep(&self.raw_key, block.rows as usize) {
                 Ok(true) => return Ok(true),
                 Ok(false) => self.next += 1,
                 Err(e) => {
@@ -148,13 +150,7 @@ impl NarthexBlocks {
     pub(crate) fn decode(&mut self) -> Result<RecordBatch> {
         let (i, block) = &self.part.0.blocks[self.next];
         self.next += 1;
-        decode_block(
-            &self.part,
-            &self.schema,
-            *i,
-            block,
-            self.part.key_bytes(block),
-        )
+        decode_block(&self.part, &self.schema, *i, block, &self.raw_key)
     }
 }
 
@@ -164,7 +160,34 @@ impl NarthexBulkPart {
             part: self.clone(),
             schema,
             next: 0,
+            raw_key: Vec::new(),
         }
+    }
+
+    /// Decode only the selected blocks. The schema excludes the raw primary key.
+    pub(crate) fn selected(
+        &self,
+        schema: SchemaRef,
+        request: SamplesReadRequest,
+    ) -> impl Iterator<Item = Result<SamplesBatch>> + use<> {
+        let part = self.clone();
+        (0..part.0.blocks.len()).filter_map(move |idx| {
+            let (i, block) = &part.0.blocks[idx];
+            if request.table_id.is_some_and(|id| id != block.id.table_id)
+                || request
+                    .keys
+                    .as_ref()
+                    .is_some_and(|keys| !keys.contains(block.id))
+            {
+                return None;
+            }
+            Some(
+                decode_block(&part, &schema, *i, block, &[]).map(|batch| SamplesBatch::Metric {
+                    batch,
+                    id: block.id,
+                }),
+            )
+        })
     }
 
     /// Decodes the in-memory sample blocks one batch at a time.
@@ -539,7 +562,10 @@ impl SamplesReader {
         allow_float_put: bool,
     ) -> Result<BoxStream<'static, Result<MergeSamples>>> {
         let id_layout = self.manifest.schema.layout.by_id();
-        require(!KEYS_ONLY || !id_layout, "Narthex series index unavailable for ID-only samples")?;
+        require(
+            !KEYS_ONLY || !id_layout,
+            "Narthex series index unavailable for ID-only samples",
+        )?;
         let by_id = id_layout || request.keys.as_ref().is_some_and(|keys| keys.by_id());
         let schema = self.schema();
         let mut projection = Vec::new();
@@ -1457,7 +1483,9 @@ async fn read_block(
     // cannot add output rows, so no per-row term is needed for identity at all.
     let key_bytes = if block.key.length == 0 || request.keys.as_ref().is_some_and(|k| k.by_id()) {
         std::mem::size_of::<MetricSeriesId>()
-    } else { std::mem::size_of::<ExactSeriesKey>() + block.key.length as usize + BUFFER_ALIGNMENT };
+    } else {
+        std::mem::size_of::<ExactSeriesKey>() + block.key.length as usize + BUFFER_ALIGNMENT
+    };
     let bytes = payload_bytes
         + block.rows as usize * (32 * (projection.len() + 1) + std::mem::size_of::<usize>())
         + key_bytes

@@ -274,8 +274,12 @@ enum SamplesLayout {
 }
 
 impl SamplesLayout {
-    fn by_id(self) -> bool { matches!(self, Self::SeriesBlocksId | Self::ArrowIpcId) }
-    fn ipc(self) -> bool { matches!(self, Self::ArrowIpc | Self::ArrowIpcId) }
+    fn by_id(self) -> bool {
+        matches!(self, Self::SeriesBlocksId | Self::ArrowIpcId)
+    }
+    fn ipc(self) -> bool {
+        matches!(self, Self::ArrowIpc | Self::ArrowIpcId)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,8 +330,7 @@ struct MemoryArtifact {
     /// Series file and sidecar published together on a retry of this encoded part.
     flush_series_index: Mutex<Option<FileMeta>>,
     parts: Vec<MemorySamplePart>,
-    /// Decoded keys addressed by the resident block descriptors.
-    keys: Bytes,
+    series: bulk::MemorySeries,
     blocks: Vec<(usize, metadata::Block)>,
     fields: Vec<ValueColumn>,
 }
@@ -413,7 +416,10 @@ fn valid_rows(rows: usize, fields: usize) -> bool {
 /// write path has a sparse key, and only its fixed-size prefix is needed.
 pub(crate) enum SampleIds<'a> {
     Numeric(&'a datatypes::arrow::array::Decimal128Array),
-    Sparse(&'a datatypes::arrow::array::BinaryArray, Option<&'a datatypes::arrow::array::UInt32Array>),
+    Sparse(
+        &'a datatypes::arrow::array::BinaryArray,
+        Option<&'a datatypes::arrow::array::UInt32Array>,
+    ),
 }
 
 impl<'a> SampleIds<'a> {
@@ -425,7 +431,10 @@ impl<'a> SampleIds<'a> {
             return Ok(Self::Numeric(ids));
         }
         let dict = keys.as_any().downcast_ref::<DictionaryArray<UInt32Type>>();
-        let binary = dict.map_or(keys, |d| d.values().as_ref()).as_any().downcast_ref()
+        let binary = dict
+            .map_or(keys, |d| d.values().as_ref())
+            .as_any()
+            .downcast_ref()
             .ok_or_else(|| invalid("unsupported sample primary key"))?;
         Ok(Self::Sparse(binary, dict.map(|d| d.keys())))
     }
@@ -436,7 +445,10 @@ impl<'a> SampleIds<'a> {
             return Err(invalid("expected sparse primary key"));
         };
         let index = dict.map_or(row, |keys| keys.value(row) as usize);
-        require(index < values.len() && values.is_valid(index), "invalid sample dictionary entry")?;
+        require(
+            index < values.len() && values.is_valid(index),
+            "invalid sample dictionary entry",
+        )?;
         Ok(values.value(index))
     }
 
@@ -444,8 +456,9 @@ impl<'a> SampleIds<'a> {
         if let Self::Numeric(ids) = self {
             return Ok(crate::read::flat_merge::metric_id(ids.value(row)));
         }
-        let (table_id, tsid) = mito_codec::row_converter::sparse::read_prevalidated_series_ids(self.bytes(row)?)
-            .ok_or_else(|| invalid("truncated sample key prefix"))?;
+        let (table_id, tsid) =
+            mito_codec::row_converter::sparse::read_prevalidated_series_ids(self.bytes(row)?)
+                .ok_or_else(|| invalid("truncated sample key prefix"))?;
         Ok(MetricSeriesId { table_id, tsid })
     }
 }

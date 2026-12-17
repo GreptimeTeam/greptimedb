@@ -1185,7 +1185,12 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
             &compacted.access_layer,
             None,
             version.metadata.clone(),
-            std::slice::from_ref(sample),
+            &version
+                .ssts
+                .series_indexes()
+                .values()
+                .cloned()
+                .collect::<Vec<_>>(),
         )
         .await
         .unwrap();

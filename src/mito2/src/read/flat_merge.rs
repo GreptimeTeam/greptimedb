@@ -575,12 +575,14 @@ impl<T: NodeCmp> MergeAlgo<T> {
 /// Adapts the internal identity slot without changing field offsets.
 pub(crate) fn metric_schema(schema: &SchemaRef) -> SchemaRef {
     let mut fields = schema.fields().to_vec();
-    let index = primary_key_column_index(fields.len());
+    let index = schema
+        .index_of(PRIMARY_KEY_COLUMN_NAME)
+        .expect("metric identity column");
     fields[index] = Arc::new(
         fields[index]
             .as_ref()
             .clone()
-            .with_data_type(Decimal128Array::from(Vec::<i128>::new()).data_type().clone()),
+            .with_data_type(<datatypes::arrow::datatypes::Decimal128Type as datatypes::arrow::datatypes::ArrowPrimitiveType>::DATA_TYPE),
     );
     Arc::new(datatypes::arrow::datatypes::Schema::new_with_metadata(
         fields,

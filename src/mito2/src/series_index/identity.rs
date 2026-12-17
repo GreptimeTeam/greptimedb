@@ -24,7 +24,6 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 
 use bytes::Bytes;
-use datatypes::arrow::buffer::Buffer;
 use mito_codec::row_converter::SparseOffsetsCache;
 use mito_codec::row_converter::sparse::SparsePrimaryKeyView;
 use snafu::ResultExt;
@@ -33,7 +32,7 @@ use store_api::storage::ColumnId;
 use crate::error::{DecodeSnafu, Result};
 use crate::series_index::MetricSeriesId;
 
-/// The exact identity of one series: its canonical sparse primary-key bytes.
+/// Legacy sample key for repair and discovery when a series index is unavailable.
 ///
 /// The key is the SST's own encoding of
 /// `(table_id, tsid, label column-id/value pairs sorted by name, non-null only)`,
@@ -123,11 +122,6 @@ impl ExactSeriesKey {
     /// The canonical bytes; the only thing that decides identity.
     pub(crate) fn bytes(&self) -> &[u8] {
         self.key.as_ref()
-    }
-
-    /// Shares the canonical key bytes with Arrow output.
-    pub(crate) fn buffer(&self) -> Buffer {
-        Buffer::from(self.key.clone())
     }
 
     /// Builds the key from a view already validated against `key`.

@@ -19,6 +19,7 @@ use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::series_index::MetricSeriesId;
 use common_time::Timestamp;
 use datatypes::arrow::array::Array;
 #[cfg(test)]
@@ -26,7 +27,6 @@ use datatypes::arrow::array::{BinaryArray, DictionaryArray};
 use datatypes::arrow::compute::{max, min};
 #[cfg(test)]
 use datatypes::arrow::datatypes::UInt32Type;
-use crate::series_index::MetricSeriesId;
 use datatypes::arrow::record_batch::RecordBatch;
 use futures::{StreamExt, TryStreamExt};
 use object_store::{ErrorKind, ObjectStore};
@@ -367,7 +367,6 @@ async fn write_samples_inner(
         &prefix,
         id,
     )?);
-    writer.use_series_ids();
     if let Some(cache) = target.cache {
         writer.set_upload(NarthexUpload::new(
             cache,
@@ -615,9 +614,13 @@ pub(crate) async fn write_bulk_series(
     )
     .await?;
     // The part was encoded under the same metadata, so its block bounds use this unit.
-    for (key, count, min, max) in part.series_keys() {
+    for (row, (count, min, max)) in part.series_bounds().enumerate() {
         let (min, max) = (Timestamp::new(min, unit), Timestamp::new(max, unit));
-        if let Err(error) = index.writer.append_key(&key, count, min, max).await {
+        if let Err(error) = index
+            .writer
+            .append_series(part.series(), row, count, min, max)
+            .await
+        {
             return Err(abort_narthex_write(index.writer, error).await);
         }
     }
@@ -791,10 +794,12 @@ mod key_count_tests {
     fn counts_runs_across_dictionary_changes() {
         let key = |tsid| {
             let mut bytes = Vec::new();
-            mito_codec::row_converter::SparsePrimaryKeyCodec::schemaless().encode_internal(7, tsid, &mut bytes).unwrap();
+            mito_codec::row_converter::SparsePrimaryKeyCodec::schemaless()
+                .encode_internal(7, tsid, &mut bytes)
+                .unwrap();
             bytes
         };
-        let (a,b,c) = (key(1), key(2), key(3));
+        let (a, b, c) = (key(1), key(2), key(3));
         let first = DictionaryArray::<UInt32Type>::new(
             UInt32Array::from(vec![0, 0, 1, 2, 2]),
             Arc::new(BinaryArray::from_vec(vec![a.as_slice(), &a, &b])),

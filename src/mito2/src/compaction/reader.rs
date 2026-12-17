@@ -54,6 +54,7 @@ pub(crate) struct CompactionSstReaderBuilder<'a> {
     pub(crate) inputs: &'a [FileHandle],
     pub(crate) append_mode: bool,
     pub(crate) narthex_format: bool,
+    pub(crate) series_indexes: Vec<FileHandle>,
     pub(crate) filter_deleted: bool,
     pub(crate) time_range: Option<TimestampRange>,
     pub(crate) merge_mode: MergeMode,
@@ -139,6 +140,7 @@ impl CompactionSstReaderBuilder<'_> {
             .with_files(self.inputs.to_vec())
             .with_compaction(true)
             .with_narthex_format(self.narthex_format)
+            .with_narthex_series_indexes(self.series_indexes)
             .with_compaction_read_parallelism(self.read_parallelism)
             .with_batch_size(batch_size)
             .with_append_mode(self.append_mode)
@@ -432,6 +434,7 @@ mod tests {
                 merge_mode: MergeMode::LastRow,
                 read_parallelism: 1,
                 narthex_format: false,
+                series_indexes: vec![],
                 ignore_file_not_found: false,
             }
             .build_flat_sst_reader()
@@ -615,6 +618,7 @@ mod tests {
             merge_mode: MergeMode::LastRow,
             read_parallelism: 1,
             narthex_format: false,
+            series_indexes: vec![],
             ignore_file_not_found: false,
         }
         .build_flat_sst_reader()
@@ -707,6 +711,7 @@ mod tests {
             merge_mode: MergeMode::LastRow,
             read_parallelism: 1,
             narthex_format: false,
+            series_indexes: vec![],
             ignore_file_not_found: false,
         }
         .build_flat_sst_reader_and_row_group_size(102_400)
@@ -798,6 +803,7 @@ mod tests {
             merge_mode: MergeMode::LastRow,
             read_parallelism: 1,
             narthex_format: false,
+            series_indexes: vec![],
             ignore_file_not_found: false,
         }
         .build_flat_sst_reader()
@@ -906,6 +912,7 @@ mod tests {
             merge_mode: MergeMode::LastRow,
             read_parallelism: 1,
             narthex_format: false,
+            series_indexes: vec![],
             ignore_file_not_found: true,
         }
         .build_flat_sst_reader()

@@ -517,7 +517,7 @@ async fn test_narthex_flush_and_reopen_with_large_label() {
 }
 
 #[tokio::test]
-async fn test_narthex_flush_and_rebuild_record_series_time_bounds() {
+async fn test_narthex_flush_and_merge_record_series_time_bounds() {
     let mut env = TestEnv::new().await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let id = RegionId::new(1024, 0);
@@ -546,18 +546,11 @@ async fn test_narthex_flush_and_rebuild_record_series_time_bounds() {
         .next()
         .unwrap()
         .clone();
-    let sample = version
-        .ssts
-        .levels()
-        .iter()
-        .flat_map(|level| level.files.values())
-        .next()
-        .unwrap();
     let rebuilt = crate::sst::narthex::write_series(
         &region.access_layer,
         None,
         version.metadata.clone(),
-        std::slice::from_ref(sample),
+        std::slice::from_ref(&flushed),
     )
     .await
     .unwrap();

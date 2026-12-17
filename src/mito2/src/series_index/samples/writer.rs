@@ -19,8 +19,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use datatypes::arrow::array::{
-    Array, ArrayRef, AsArray, Float64Array, StructArray, UInt8Array,
-    UInt64Array,
+    Array, ArrayRef, AsArray, Float64Array, StructArray, UInt8Array, UInt64Array,
 };
 use datatypes::arrow::compute::concat;
 use datatypes::arrow::datatypes::DataType;
@@ -63,7 +62,7 @@ enum Destination {
         current: Option<Vec<u8>>,
         parts: Vec<MemorySamplePart>,
         blocks: Vec<(usize, Block)>,
-        keys: Vec<u8>,
+        series: Box<super::bulk::SeriesBuilder>,
     },
 }
 
@@ -257,12 +256,23 @@ pub(crate) struct SamplesWriter {
     failed: bool,
 }
 impl SamplesWriter {
-    /// Writes samples whose labels live in the accompanying series index.
-    pub(crate) fn use_series_ids(&mut self) {
-        self.manifest.schema.layout = if let Some(encoder) = &mut self.ipc_encoder {
-            encoder.by_id = true;
-            SamplesLayout::ArrowIpcId
-        } else { SamplesLayout::SeriesBlocksId };
+    /// Generates historical fixtures for compatibility and corruption tests.
+    #[cfg(test)]
+    pub(super) fn legacy(
+        options: ColumnarSamplesFormat,
+        metadata: RegionMetadataRef,
+        store: ObjectStore,
+        prefix: &str,
+        file_id: FileId,
+    ) -> Result<Self> {
+        let mut writer = Self::new(options, metadata, store, prefix, file_id)?;
+        writer.manifest.schema.layout = if let Some(encoder) = &mut writer.ipc_encoder {
+            encoder.by_id = false;
+            SamplesLayout::ArrowIpc
+        } else {
+            SamplesLayout::SeriesBlocks
+        };
+        Ok(writer)
     }
 
     pub(crate) fn set_upload(&mut self, upload: crate::cache::write_cache::NarthexUpload) {
@@ -330,9 +340,9 @@ impl SamplesWriter {
             file_id,
             schema: SamplesSchema {
                 layout: if options.ipc_pages {
-                    SamplesLayout::ArrowIpc
+                    SamplesLayout::ArrowIpcId
                 } else {
-                    SamplesLayout::SeriesBlocks
+                    SamplesLayout::SeriesBlocksId
                 },
                 timestamp: TimestampColumn {
                     column_id: timestamp.column_id,
@@ -387,7 +397,7 @@ impl SamplesWriter {
                 current: None,
                 parts: Vec::new(),
                 blocks: Vec::new(),
-                keys: Vec::new(),
+                series: Default::default(),
             },
             "memory/",
             id,
@@ -407,7 +417,7 @@ impl SamplesWriter {
             .expect("memory writer is synchronous")?;
         let Destination::Memory {
             parts,
-            keys,
+            series,
             blocks,
             ..
         } = self.outputs
@@ -418,7 +428,7 @@ impl SamplesWriter {
             file_id: self.manifest.file_id,
             flush_series_index: Default::default(),
             parts,
-            keys: Bytes::from(keys.into_boxed_slice()),
+            series: series.finish(),
             blocks,
             fields: self.manifest.schema.fields,
         }))
@@ -553,19 +563,31 @@ impl SamplesWriter {
             let new_series = if by_id {
                 self.last.is_none_or(|(previous, _, _)| id != previous)
             } else {
-                self.series_key.as_ref().is_none_or(|current| current.bytes() != key)
+                self.series_key
+                    .as_ref()
+                    .is_none_or(|current| current.bytes() != key)
             };
             if let Some((previous, last_time, last_seq)) = self.last {
                 if new_series {
-                    let ordered = if by_id { previous < id } else {
-                        self.series_key.as_ref().is_some_and(|prior| prior.bytes() < key)
+                    let ordered = if by_id {
+                        previous < id
+                    } else {
+                        self.series_key
+                            .as_ref()
+                            .is_some_and(|prior| prior.bytes() < key)
                     };
                     require(ordered, "sample input is not sorted by primary key")?;
                     self.flush_block().await?;
                     self.ordinal = 0;
                 } else {
-                    require(time > last_time || (time == last_time && seq <= last_seq), "sample input is not sorted")?;
+                    require(
+                        time > last_time || (time == last_time && seq <= last_seq),
+                        "sample input is not sorted",
+                    )?;
                 }
+            }
+            if new_series && let Destination::Memory { series, .. } = &mut self.outputs {
+                series.push(id, ids.bytes(i)?)?;
             }
             if !by_id && new_series {
                 self.series_key = ExactSeriesKey::from_prevalidated_sparse_key(key);
@@ -691,17 +713,17 @@ impl SamplesWriter {
             .write(&mut self.outputs, &self.scratch.encoded)
             .await?;
         if !self.manifest.schema.layout.by_id() {
-        if !new_series && let Some(previous) = self.leaves.last().and_then(|leaf| leaf.last()) {
-            block.key = previous.key;
-        } else {
-            let key = self
-                .series_key
-                .as_ref()
-                .ok_or_else(|| invalid("sample block has no series key"))?
-                .bytes();
-            block.key.offset = self.keys.len() as u64;
-            self.keys.extend_from_slice(key);
-        }
+            if !new_series && let Some(previous) = self.leaves.last().and_then(|leaf| leaf.last()) {
+                block.key = previous.key;
+            } else {
+                let key = self
+                    .series_key
+                    .as_ref()
+                    .ok_or_else(|| invalid("sample block has no series key"))?
+                    .bytes();
+                block.key.offset = self.keys.len() as u64;
+                self.keys.extend_from_slice(key);
+            }
         }
         if self.leaves.is_empty() || self.leaf_bytes + size > self.options.page_bytes {
             self.leaves.push(Vec::new());
@@ -744,21 +766,19 @@ impl SamplesWriter {
         let logical_key_end = payload_end
             .checked_add(self.keys.len() as u64)
             .ok_or_else(|| invalid("sample key offset overflow"))?;
-        let frames = if self.manifest.schema.layout.by_id() { Vec::new() } else { super::key_pages::encode(&self.keys, &mut self.compressor)? };
-        if let Destination::Memory {
-            blocks,
-            parts,
-            keys,
-            ..
-        } = &mut self.outputs
-        {
-            // Resident descriptors index the concatenated decoded keys across all groups.
-            let base = keys.len() as u64;
-            keys.extend_from_slice(&self.keys);
-            blocks.extend(self.leaves.iter().flatten().cloned().map(|mut block| {
-                block.key.offset += base;
-                (parts.len(), block)
-            }));
+        let frames = if self.manifest.schema.layout.by_id() {
+            Vec::new()
+        } else {
+            super::key_pages::encode(&self.keys, &mut self.compressor)?
+        };
+        if let Destination::Memory { blocks, parts, .. } = &mut self.outputs {
+            blocks.extend(
+                self.leaves
+                    .iter()
+                    .flatten()
+                    .cloned()
+                    .map(|block| (parts.len(), block)),
+            );
         }
         self.keys.clear();
         let key_end = payload_end

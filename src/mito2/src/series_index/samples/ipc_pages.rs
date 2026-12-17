@@ -136,7 +136,9 @@ impl Encoder {
             raw: Vec::new(),
             stored: Vec::new(),
             key_area: Vec::new(),
-            previous_key: Vec::new(), previous_id: None, by_id: false,
+            previous_key: Vec::new(),
+            previous_id: None,
+            by_id: true,
             #[cfg(test)]
             sample_bytes_limit: MAX_SAMPLE_BYTES,
         })
@@ -168,46 +170,52 @@ impl Encoder {
                 let end = (row - first + 1) as u16;
                 if let Some(last) = runs.last_mut() {
                     require(last.id <= id, "unsorted IPC page IDs")?;
-                    if last.id == id { last.end = end; continue; }
+                    if last.id == id {
+                        last.end = end;
+                        continue;
+                    }
                 }
                 runs.push(Run { id, end });
             }
-            require(self.previous_id.is_none_or(|id| id <= runs[0].id), "unsorted IPC page boundary")?;
+            require(
+                self.previous_id.is_none_or(|id| id <= runs[0].id),
+                "unsorted IPC page boundary",
+            )?;
         } else {
-        let binary = if let Some(dictionary) = dictionary {
-            dictionary.values().as_any().downcast_ref::<BinaryArray>()
-        } else {
-            keys.as_any().downcast_ref::<BinaryArray>()
-        }
-        .ok_or_else(|| invalid("unsupported IPC key array"))?;
-        let mut prior_index = None;
-        for row in first..first + samples.num_rows() {
-            require(keys.is_valid(row), "null IPC sample key")?;
-            let index = dictionary.map_or(row, |dict| dict.keys().value(row) as usize);
-            let end = (row - first + 1) as u16;
-            if dictionary.is_some() && prior_index == Some(index) {
-                keys_in_page.last_mut().unwrap().1 = end;
-                continue;
+            let binary = if let Some(dictionary) = dictionary {
+                dictionary.values().as_any().downcast_ref::<BinaryArray>()
+            } else {
+                keys.as_any().downcast_ref::<BinaryArray>()
+            }
+            .ok_or_else(|| invalid("unsupported IPC key array"))?;
+            let mut prior_index = None;
+            for row in first..first + samples.num_rows() {
+                require(keys.is_valid(row), "null IPC sample key")?;
+                let index = dictionary.map_or(row, |dict| dict.keys().value(row) as usize);
+                let end = (row - first + 1) as u16;
+                if dictionary.is_some() && prior_index == Some(index) {
+                    keys_in_page.last_mut().unwrap().1 = end;
+                    continue;
+                }
+                require(
+                    index < binary.len() && binary.is_valid(index),
+                    "invalid IPC key dictionary entry",
+                )?;
+                let key = binary.value(index);
+                match keys_in_page.last_mut() {
+                    Some((last, count)) if *last == key => *count = end,
+                    Some((last, _)) => {
+                        require(*last < key, "unsorted IPC page keys")?;
+                        keys_in_page.push((key, end));
+                    }
+                    None => keys_in_page.push((key, end)),
+                }
+                prior_index = Some(index);
             }
             require(
-                index < binary.len() && binary.is_valid(index),
-                "invalid IPC key dictionary entry",
+                self.previous_key.as_slice() <= keys_in_page[0].0,
+                "unsorted IPC page boundary",
             )?;
-            let key = binary.value(index);
-            match keys_in_page.last_mut() {
-                Some((last, count)) if *last == key => *count = end,
-                Some((last, _)) => {
-                    require(*last < key, "unsorted IPC page keys")?;
-                    keys_in_page.push((key, end));
-                }
-                None => keys_in_page.push((key, end)),
-            }
-            prior_index = Some(index);
-        }
-        require(
-            self.previous_key.as_slice() <= keys_in_page[0].0,
-            "unsorted IPC page boundary",
-        )?;
         }
         let (dictionaries, data) = IpcDataGenerator::default()
             .encode(
@@ -311,7 +319,8 @@ impl Encoder {
             self.previous_id = Some(bounds.last);
         } else {
             self.previous_key.clear();
-            self.previous_key.extend_from_slice(keys_in_page.last().unwrap().0);
+            self.previous_key
+                .extend_from_slice(keys_in_page.last().unwrap().0);
         }
         Ok(Some(EncodedPage {
             sample: data,
@@ -407,7 +416,8 @@ impl Decoder {
         } else {
             group.payload_end
         };
-        let by_id = group.payload_end == group.key_end || request.keys.as_ref().is_some_and(|keys| keys.by_id());
+        let by_id = group.payload_end == group.key_end
+            || request.keys.as_ref().is_some_and(|keys| keys.by_id());
         let full_scan = ids.is_none() && request.table_id.is_none();
         // Cap extra key bytes independently of the full-scan window. Coalesce a small
         // group if several selected IDs would use its chunks.
@@ -419,7 +429,8 @@ impl Decoder {
                     ids.get(first + 3)
                         .is_some_and(|id| *id <= group.root.bounds.last)
                 }));
-        let whole = (!by_id || group.payload_end == group.key_end) && (full_scan || selected_group)
+        let whole = (!by_id || group.payload_end == group.key_end)
+            && (full_scan || selected_group)
             && request.start.is_none()
             && request.end.is_none()
             && end
@@ -522,7 +533,8 @@ impl Decoder {
         }
         // The prepared merge can express a full scan as an exact-key set. A group whose
         // every directory run survives coarse pruning can still read a single payload window.
-        let grouped_payload = if !by_id && !whole
+        let grouped_payload = if !by_id
+            && !whole
             && selected.len() == run_count
             && group.key_end - start <= MAX_COALESCED_GROUP
         {
@@ -648,7 +660,10 @@ impl Decoder {
             let payload = if let Some(bytes) = payload_window {
                 bytes.slice(..len as usize)
             } else if by_id {
-                let payload = reader.read(group.start..group.payload_end).await.context(OpenDalSnafu)?;
+                let payload = reader
+                    .read(group.start..group.payload_end)
+                    .await
+                    .context(OpenDalSnafu)?;
                 *metrics.bytes.entry("fetched").or_default() += payload.len() as u64;
                 *metrics.counts.entry("payload_reads").or_default() += 1;
                 record_group_io(metrics, 1, payload.len(), sample_started);
@@ -717,10 +732,17 @@ impl Decoder {
                 let count = high - low;
                 let offset = usize::from(*start) + low;
                 if page_batches {
-                    metric_ids.extend(std::iter::repeat_n(crate::read::flat_merge::metric_number(run.id), count));
+                    metric_ids.extend(std::iter::repeat_n(
+                        crate::read::flat_merge::metric_number(run.id),
+                        count,
+                    ));
                     row_indices.extend(offset as u32..(offset + count) as u32);
-                    if want_table { tables.extend(std::iter::repeat_n(run.id.table_id, count)); }
-                    if want_tsid { tsids.extend(std::iter::repeat_n(run.id.tsid, count)); }
+                    if want_table {
+                        tables.extend(std::iter::repeat_n(run.id.table_id, count));
+                    }
+                    if want_tsid {
+                        tsids.extend(std::iter::repeat_n(run.id.tsid, count));
+                    }
                     continue;
                 }
                 let arrays = projection
@@ -741,7 +763,10 @@ impl Decoder {
                     &RecordBatchOptions::new().with_row_count(Some(count)),
                 )
                 .map_err(failure)?;
-                output.push(SamplesBatch::Metric { batch: output_batch, id: run.id });
+                output.push(SamplesBatch::Metric {
+                    batch: output_batch,
+                    id: run.id,
+                });
             }
         }
         for (index, chunk) in chunks.iter().enumerate() {
@@ -904,17 +929,21 @@ impl Decoder {
                     }
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let schema = page_schema.ok_or_else(|| invalid("missing IPC page schema"))?.clone();
+            let schema = page_schema
+                .ok_or_else(|| invalid("missing IPC page schema"))?
+                .clone();
             let schema = if let Some(mut keys) = keys {
-            let dictionary = DictionaryArray::<UInt32Type>::try_new(
-                UInt32Array::from(key_indices),
-                Arc::new(keys.finish()),
-            )
-            .map_err(failure)?;
-            columns.push(Arc::new(dictionary));
-            schema
+                let dictionary = DictionaryArray::<UInt32Type>::try_new(
+                    UInt32Array::from(key_indices),
+                    Arc::new(keys.finish()),
+                )
+                .map_err(failure)?;
+                columns.push(Arc::new(dictionary));
+                schema
             } else {
-                columns.push(Arc::new(datatypes::arrow::array::Decimal128Array::from(metric_ids)));
+                columns.push(Arc::new(datatypes::arrow::array::Decimal128Array::from(
+                    metric_ids,
+                )));
                 crate::read::flat_merge::metric_schema(&schema)
             };
             *metrics.counts.entry("ipc_flat_batches").or_default() += 1;

@@ -224,6 +224,36 @@ impl ColumnarWriter {
         Ok(())
     }
 
+    /// Append one already aggregated row of an encoded bulk part.
+    pub(crate) async fn append_series(
+        &mut self,
+        series: &crate::series_index::samples::bulk::MemorySeries,
+        index: usize,
+        count: u64,
+        min: Timestamp,
+        max: Timestamp,
+    ) -> Result<()> {
+        let id = series.ids[index];
+        let stats = SeriesStats::new(self.time_bounds, count, (min, max))?;
+        let bytes = series.labels(index).map(|(_, value)| value.len() + 8).sum();
+        let pending = self
+            .block
+            .prepare_row(&self.tags, &self.options, id.table_id, bytes)?;
+        let row = self.block.tsids.len();
+        for (column, value) in series.labels(index) {
+            if let Some(&ordinal) = self.ordinals.get(&column) {
+                self.block.columns[ordinal]
+                    .get_or_insert_with(Default::default)
+                    .append(row, value);
+            }
+        }
+        self.block.push(id.tsid, stats);
+        if let Some((block, chunks)) = pending {
+            self.write_block(block, chunks).await?;
+        }
+        Ok(())
+    }
+
     async fn write_batch(&mut self, batch: &RecordBatch) -> Result<()> {
         require(batch.num_columns() >= 4, "series input is not a flat batch")?;
         let pk = batch.column(crate::sst::parquet::flat_format::primary_key_column_index(

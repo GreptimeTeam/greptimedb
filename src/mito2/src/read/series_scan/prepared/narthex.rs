@@ -193,18 +193,22 @@ pub(crate) async fn open_sources(
                 continue;
             }
             for range in context.input.build_mem_ranges(*index) {
+                let encoded = match range.encoded().map(|range| range.data) {
+                    Some(crate::memtable::EncodedData::Narthex(part)) => Some(part),
+                    _ => None,
+                };
                 let reader: Arc<dyn SamplesFormatReader> = Arc::new(NarthexMemtableReader {
                     range,
+                    encoded: encoded.clone(),
                     schema: context.input.mapper.input_arrow_schema(false),
                 });
-                series.readers.push_back((
-                    Box::new(NarthexSeriesReader::new(
-                        context.input.region_metadata().clone(),
-                        reader.clone(),
-                        pool.clone(),
-                    )?),
-                    None,
-                ));
+                let mut discovery = NarthexSeriesReader::new(
+                    context.input.region_metadata().clone(),
+                    reader.clone(),
+                    pool.clone(),
+                )?;
+                discovery.encoded = encoded;
+                series.readers.push_back((Box::new(discovery), None));
                 samples.push(PreparedSamplesSource {
                     reader,
                     clips_time_range: false,
@@ -287,6 +291,7 @@ impl SamplesFormatReader for NarthexSamplesReader {
 /// projection discovers keys without reading sample payloads. Actual sample reads enforce
 /// time/sequence visibility, so discovery may conservatively retain empty series.
 struct NarthexSeriesReader {
+    encoded: Option<crate::series_index::samples::bulk::NarthexBulkPart>,
     metadata: RegionMetadataRef,
     pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     schema: SchemaRef,
@@ -321,6 +326,7 @@ impl NarthexSeriesReader {
             metadata,
             schema,
             tags,
+            encoded: None,
             samples,
             pool,
         })
@@ -335,6 +341,35 @@ impl FormatReader for NarthexSeriesReader {
     fn read(&self, request: SeriesReadRequest) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         let schema = self.schema.clone();
         let tags = self.tags.clone();
+        if let Some(part) = &self.encoded {
+            let part = part.clone();
+            return Ok(Box::pin(async_stream::try_stream! {
+                let series = part.series();
+                for (page, ids) in series.ids.chunks(1024).enumerate() {
+                    let start = page * 1024;
+                    let mask = datatypes::arrow::array::BooleanArray::from_iter(ids.iter().map(|id| Some(
+                        request.table_id.is_none_or(|table| id.table_id == table)
+                        && request.ids.as_ref().is_none_or(|selected| selected.contains(id))
+                        && request.discovered_keys.as_ref().is_none_or(|seen| seen.binary_search(id).is_err())
+                    )));
+                    if mask.true_count() == 0 { continue; }
+                    let mut columns: Vec<ArrayRef> = vec![
+                        Arc::new(UInt32Array::from_iter_values(ids.iter().map(|id| id.table_id))),
+                        Arc::new(UInt64Array::from_iter_values(ids.iter().map(|id| id.tsid))),
+                        Arc::new(UInt64Array::from(vec![1; ids.len()])),
+                    ];
+                    for (tag, _) in &tags {
+                        let column = series.tags.iter().find(|(id, _)| tag == id)
+                            .map(|(_, column)| Arc::new(column.slice(start, ids.len())) as ArrayRef)
+                            .unwrap_or_else(|| datatypes::arrow::array::new_null_array(&DataType::Utf8, ids.len()));
+                        columns.push(column);
+                    }
+                    let batch = RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)?;
+                    let batch = filter_record_batch(&batch, &mask).context(ComputeArrowSnafu)?;
+                    yield project_series(batch, &request)?;
+                }
+            }));
+        }
         // Equality on stored string tags can reject sparse keys before decoding the label set.
         // Keep the Arrow predicates for the surviving keys and for other filter types.
         let key_filters = request
@@ -427,7 +462,12 @@ fn series_batch(
             .iter_mut()
             .map(|column| Arc::new(column.finish()) as ArrayRef),
     );
-    let mut batch = RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)?;
+    let batch = RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)?;
+    project_series(batch, request)
+}
+
+fn project_series(mut batch: RecordBatch, request: &SeriesReadRequest) -> Result<RecordBatch> {
+    let schema = batch.schema();
     for filter in &request.filters {
         let column = batch
             .column_by_name(filter.column_name())
@@ -455,6 +495,7 @@ fn series_batch(
 /// projects only keys at this boundary; no rows are merged or deduplicated before the
 /// prepared source combines memory and persisted samples.
 struct NarthexMemtableReader {
+    encoded: Option<crate::series_index::samples::bulk::NarthexBulkPart>,
     range: crate::memtable::MemtableRange,
     schema: SchemaRef,
 }
@@ -468,6 +509,25 @@ impl SamplesFormatReader for NarthexMemtableReader {
         &self,
         request: SamplesReadRequest,
     ) -> Result<BoxStream<'static, Result<SamplesBatch>>> {
+        if let Some(part) = &self.encoded {
+            let projection = request
+                .projection
+                .iter()
+                .map(|name| {
+                    self.schema
+                        .index_of(name)
+                        .map_err(|e| invalid(e.to_string()))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let schema = Arc::new(
+                self.schema
+                    .project(&projection)
+                    .context(ComputeArrowSnafu)?,
+            );
+            return Ok(Box::pin(futures::stream::iter(
+                part.selected(schema, request),
+            )));
+        }
         if request.projection.is_empty()
             && let Some(keys) = self.range.primary_keys()
         {
@@ -488,27 +548,21 @@ impl SamplesFormatReader for NarthexMemtableReader {
         }
         let iter = self.range.build_record_batch_iter(None, None)?;
         Ok(Box::pin(async_stream::try_stream! {
-            use datatypes::arrow::array::{Array, BinaryArray};
-            use crate::sst::parquet::format::PrimaryKeyArray;
-            let mut offsets = mito_codec::row_converter::SparseOffsetsCache::new();
             for batch in iter {
                 let batch = batch?;
                 let keys = batch.column_by_name(store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME)
-                    .and_then(|array| array.as_any().downcast_ref::<PrimaryKeyArray>())
-                    .ok_or_else(|| invalid("narthex memtable requires dictionary primary keys"))?;
-                let values = keys.values().as_any().downcast_ref::<BinaryArray>()
-                    .ok_or_else(|| invalid("narthex memtable requires binary primary keys"))?;
+                    .ok_or_else(|| invalid("narthex memtable requires a primary key"))?;
+                let ids = crate::series_index::samples::SampleIds::new(keys.as_ref())?;
                 let projection = request.projection.iter().map(|name| batch.schema().index_of(name).map_err(|error| invalid(error.to_string()))).collect::<Result<Vec<_>>>()?;
                 let projected = batch.project(&projection).context(ComputeArrowSnafu)?;
                 let mut start = 0;
                 while start < batch.num_rows() {
-                    let bytes = values.value(keys.keys().value(start) as usize);
+                    let id = ids.id(start)?;
                     let mut end = start + 1;
-                    while end < batch.num_rows() && values.value(keys.keys().value(end) as usize) == bytes { end += 1; }
-                    let key = ExactSeriesKey::from_sparse_key(bytes, &mut offsets)?;
-                    if request.table_id.is_none_or(|table| key.id().table_id == table)
-                        && request.keys.as_ref().is_none_or(|keys| keys.contains(key.id())) {
-                        yield SamplesBatch::Metric { batch: projected.slice(start, end-start), id: key.id() };
+                    while end < batch.num_rows() && ids.id(end)? == id { end += 1; }
+                    if request.table_id.is_none_or(|table| id.table_id == table)
+                        && request.keys.as_ref().is_none_or(|keys| keys.contains(id)) {
+                        yield SamplesBatch::Metric { batch: projected.slice(start, end-start), id };
                     }
                     start = end;
                 }

@@ -1491,13 +1491,6 @@ impl EncodedBulkPart {
         })
     }
 
-    pub(crate) fn primary_keys(&self) -> Option<crate::memtable::BoxedPrimaryKeyIterator> {
-        match &self.payload {
-            EncodedBulkPayload::Narthex(part) => Some(part.primary_keys()),
-            EncodedBulkPayload::Parquet(_) => None,
-        }
-    }
-
     pub(crate) fn read(
         &self,
         context: BulkIterContextRef,

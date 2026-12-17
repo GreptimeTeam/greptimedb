@@ -106,15 +106,24 @@ impl FromIterator<ExactSeriesKey> for SampleKeySelection {
 impl FromIterator<MetricSeriesId> for SampleKeySelection {
     fn from_iter<T: IntoIterator<Item = MetricSeriesId>>(keys: T) -> Self {
         let mut ids: Vec<_> = keys.into_iter().collect();
-        if !ids.is_sorted() { ids.sort_unstable(); }
+        if !ids.is_sorted() {
+            ids.sort_unstable();
+        }
         ids.dedup();
-        Self { keys: BTreeSet::new(), ids: ids.into_boxed_slice() }
+        Self {
+            keys: BTreeSet::new(),
+            ids: ids.into_boxed_slice(),
+        }
     }
 }
 
 impl SampleKeySelection {
-    pub(crate) fn by_id(&self) -> bool { self.keys.is_empty() }
-    pub(crate) fn contains(&self, id: MetricSeriesId) -> bool { self.ids.binary_search(&id).is_ok() }
+    pub(crate) fn by_id(&self) -> bool {
+        self.keys.is_empty()
+    }
+    pub(crate) fn contains(&self, id: MetricSeriesId) -> bool {
+        self.ids.binary_search(&id).is_ok()
+    }
 
     pub(crate) fn keys(&self) -> &BTreeSet<ExactSeriesKey> {
         &self.keys
@@ -128,7 +137,10 @@ impl SampleKeySelection {
 /// Series blocks carry a key once. Page batches carry keys in the Arrow dictionary.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SamplesBatch {
-    Metric { batch: RecordBatch, id: MetricSeriesId },
+    Metric {
+        batch: RecordBatch,
+        id: MetricSeriesId,
+    },
     /// Legacy samples used by series-index repair and key discovery.
     Series {
         batch: RecordBatch,

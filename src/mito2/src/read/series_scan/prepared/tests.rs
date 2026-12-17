@@ -248,7 +248,11 @@ fn scan_input(region: &MitoRegionRef, use_indexes: bool, projection: Vec<usize>)
 
 fn id_bytes(chunk: &RawSeriesChunk) -> Vec<u8> {
     match &chunk.identity {
-        SeriesIdentity::Metric(id) => [id.table_id.to_be_bytes().as_slice(), id.tsid.to_be_bytes().as_slice()].concat(),
+        SeriesIdentity::Metric(id) => [
+            id.table_id.to_be_bytes().as_slice(),
+            id.tsid.to_be_bytes().as_slice(),
+        ]
+        .concat(),
         SeriesIdentity::PrimaryKey(bytes) => bytes.to_vec(),
     }
 }
@@ -265,7 +269,11 @@ fn rows(chunks: &[RawSeriesChunk]) -> Vec<(Vec<u8>, i64, f64)> {
                     {
                         let (table, tsid) = match &chunk.identity {
                             SeriesIdentity::Metric(id) => (id.table_id, id.tsid),
-                            SeriesIdentity::PrimaryKey(bytes) => SparsePrimaryKeyCodec::schemaless().decode_ids(bytes).unwrap(),
+                            SeriesIdentity::PrimaryKey(bytes) => {
+                                SparsePrimaryKeyCodec::schemaless()
+                                    .decode_ids(bytes)
+                                    .unwrap()
+                            }
                         };
                         [
                             table.to_be_bytes().as_slice(),
@@ -443,10 +451,10 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
     write(&engine, &region, 0, 2000, None).await;
     flush_region(&engine, region.region_id, None).await;
     build(&engine, &region).await;
-    let make_scan = |use_indexes| {
+    let make_scan = || {
         let mut input = scan_input(
             &region,
-            use_indexes,
+            true,
             (0..region.version().metadata.column_metadatas.len()).collect(),
         );
         // Bounds in a finer unit must round up for both inclusive start and exclusive end.
@@ -456,17 +464,17 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
         );
         SeriesScan::new(input)
     };
-    let samples_only = make_scan(false);
+    let reference = make_scan();
     let ctx = QueryScanContext::default();
     let metrics = ExecutionPlanMetricsSet::new();
-    let oracle = samples_only
-        .scan_series_partition(&ctx, &metrics, 0, &labels(samples_only.metadata()))
+    let oracle = reference
+        .scan_series_partition(&ctx, &metrics, 0, &labels(reference.metadata()))
         .unwrap()
         .unwrap()
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
-    let scan = make_scan(true);
+    let scan = make_scan();
     scan.prepare_series(&ctx, &metrics, &labels(scan.metadata()))
         .await
         .unwrap()
@@ -1028,11 +1036,10 @@ async fn residual_conjuncts_still_filter_discovered_series() {
     let predicate = col("tag_0")
         .eq(lit("a"))
         .and(Expr::Not(Box::new(col("tag_1").eq(lit("x")))));
-    let mut results = Vec::new();
-    for use_indexes in [false, true] {
+    {
         let mut input = scan_input(
             &region,
-            use_indexes,
+            true,
             (0..region.version().metadata.column_metadatas.len()).collect(),
         );
         input.predicate =
@@ -1050,16 +1057,14 @@ async fn residual_conjuncts_still_filter_discovered_series() {
             .unwrap()
             .unwrap();
         let chunks = stream.try_collect::<Vec<_>>().await.unwrap();
-        if use_indexes {
+        {
             let prepared = scanner.prepared.source.get().unwrap().as_ref().unwrap();
             // `tag_0 = 'a'` matches both series; only the residual drops `tag_1 = 'x'`.
             assert_eq!(1, prepared.candidates.len());
             assert_eq!(2, prepared.candidates[0].key.tsid);
         }
-        results.push(samples(&chunks));
+        assert_eq!(vec![(3000, 2.0)], samples(&chunks));
     }
-    assert_eq!(vec![(3000, 2.0)], results[0]);
-    assert_eq!(results[0], results[1]);
     engine.stop().await.unwrap();
 }
 
@@ -1142,11 +1147,10 @@ async fn identity_merge_preserves_tag_and_mixed_predicates(#[case] last_non_null
         ),
     ];
     for (predicate, identity_only) in cases {
-        let mut results = Vec::new();
-        for use_indexes in [false, true] {
+        {
             let mut input = scan_input(
                 &region,
-                use_indexes,
+                true,
                 (0..region.version().metadata.column_metadatas.len()).collect(),
             );
             input.predicate =
@@ -1156,7 +1160,7 @@ async fn identity_merge_preserves_tag_and_mixed_predicates(#[case] last_non_null
             let binding = labels(scanner.metadata());
             let schema = scanner.raw_series_schema(&binding).unwrap().unwrap();
             let explicit = scanner.raw_series_has_explicit_labels(&binding).unwrap();
-            assert_eq!(identity_only, explicit);
+            assert!(explicit);
             let stream = scanner
                 .scan_series_partition(
                     &QueryScanContext::default(),
@@ -1177,7 +1181,7 @@ async fn identity_merge_preserves_tag_and_mixed_predicates(#[case] last_non_null
                     .iter()
                     .all(|chunk| chunk.metric.is_some() == explicit)
             );
-            if use_indexes {
+            {
                 let prepared = scanner
                     .prepared
                     .source
@@ -1188,9 +1192,12 @@ async fn identity_merge_preserves_tag_and_mixed_predicates(#[case] last_non_null
                     prepared.as_ref().unwrap().sample_schema.is_some()
                 );
             }
-            results.push(rows(&chunks));
+            if predicate == col("tag_0").is_null().or(col("tag_0").eq(lit(""))) {
+                assert!(chunks.is_empty());
+            } else {
+                assert_eq!(samples(&chunks), vec![(1000, 1.0), (2000, 1.0)]);
+            }
         }
-        assert_eq!(results[0], results[1]);
     }
     engine.stop().await.unwrap();
 }
@@ -1263,7 +1270,19 @@ async fn overlapping_indexes_deduplicate_by_id() {
         flush_region(&engine, region.region_id, None).await;
     }
     let chunks = prepared_raw_chunks(&engine, region.region_id).await;
-    let rows = chunks.iter().filter(|chunk| matches!(chunk.identity, SeriesIdentity::Metric(MetricSeriesId { table_id: 10, tsid: 7 }))).map(|chunk| chunk.time.len()).sum::<usize>();
+    let rows = chunks
+        .iter()
+        .filter(|chunk| {
+            matches!(
+                chunk.identity,
+                SeriesIdentity::Metric(MetricSeriesId {
+                    table_id: 10,
+                    tsid: 7
+                })
+            )
+        })
+        .map(|chunk| chunk.time.len())
+        .sum::<usize>();
     assert_eq!(rows, 2);
     engine.stop().await.unwrap();
 }
@@ -1301,7 +1320,13 @@ async fn long_keys_prepare_and_read() {
         .unwrap();
     let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
     let ordinal = (0..source.num_series())
-        .find(|ordinal| source.series_info(*ordinal).unwrap().identity == SeriesIdentity::Metric(MetricSeriesId {table_id:10,tsid:0}))
+        .find(|ordinal| {
+            source.series_info(*ordinal).unwrap().identity
+                == SeriesIdentity::Metric(MetricSeriesId {
+                    table_id: 10,
+                    tsid: 0,
+                })
+        })
         .expect("preparation must keep the series whose key is longer than 8 KiB");
     let chunks = source
         .read_series(ordinal..ordinal + 1)
@@ -1658,7 +1683,7 @@ async fn authoritative_narthex_preparation_without_sidecars(
         engine.stop().await.unwrap();
         return;
     }
-    write_with_tags(&engine, &region, 7, 1000, Some(20.0), &["b", "x"]).await;
+    write_with_tags(&engine, &region, 8, 1000, Some(20.0), &["b", "x"]).await;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     let pool = Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
     let ctx = QueryScanContext {
@@ -1753,7 +1778,7 @@ async fn authoritative_narthex_preparation_without_sidecars(
 #[case::open(false)]
 #[case::stream(true)]
 #[tokio::test]
-async fn narthex_index_open_error_falls_back_to_samples(#[case] stream_failure: bool) {
+async fn narthex_id_only_samples_require_a_readable_series_index(#[case] stream_failure: bool) {
     use crate::test_util::{sparse_metric_create_request, sparse_metric_put};
 
     use object_store::layers::mock::{self, MockLayerBuilder, oio};
@@ -1858,16 +1883,15 @@ async fn narthex_index_open_error_falls_back_to_samples(#[case] stream_failure: 
         std::sync::atomic::Ordering::Relaxed,
     );
     *failed_path.lock().unwrap() = path;
-    let stream = engine
-        .scan_to_stream(id, ScanRequest::default())
-        .await
-        .unwrap();
-    let rows = common_recordbatch::RecordBatches::try_collect(stream)
-        .await
-        .unwrap();
-    assert_eq!(2, rows.iter().map(|b| b.num_rows()).sum::<usize>());
-    let formatted = rows.pretty_print().unwrap();
-    assert!(formatted.contains("east") && formatted.contains("west"));
+    let result = async {
+        let stream = engine.scan_to_stream(id, ScanRequest::default()).await?;
+        Ok::<_, crate::error::Error>(common_recordbatch::RecordBatches::try_collect(stream).await)
+    }
+    .await;
+    assert!(
+        !matches!(result, Ok(Ok(_))),
+        "ID-only samples cannot recover missing labels"
+    );
     assert!(failures.load(std::sync::atomic::Ordering::Relaxed) > 0);
     engine.stop().await.unwrap();
 }
@@ -2151,6 +2175,7 @@ async fn authoritative_compaction_and_raw_reads_use_last_non_null() {
         cache: engine.cache_manager(),
         inputs: &inputs,
         append_mode: false,
+        series_indexes: version.ssts.series_indexes().values().cloned().collect(),
         narthex_format: true,
         filter_deleted: false,
         time_range: None,
@@ -2445,11 +2470,7 @@ fn keyed_rows(chunks: &[RawSeriesChunk]) -> Vec<(Vec<u8>, i64, f64)> {
                 let SampleRef::Float(value) = chunk.fields.get(0).unwrap().sample(i) else {
                     panic!("expected float");
                 };
-                (
-                    id_bytes(chunk),
-                    chunk.time.timestamp(i).unwrap(),
-                    value,
-                )
+                (id_bytes(chunk), chunk.time.timestamp(i).unwrap(), value)
             })
         })
         .collect()
@@ -2500,10 +2521,7 @@ async fn narthex_prepared_raw_closes_each_series_at_its_last_chunk() {
     let chunks = prepared_raw_chunks(&engine, region.region_id).await;
     let mut series = BTreeMap::<Vec<u8>, Vec<usize>>::new();
     for (index, chunk) in chunks.iter().enumerate() {
-        series
-            .entry(id_bytes(chunk))
-            .or_default()
-            .push(index);
+        series.entry(id_bytes(chunk)).or_default().push(index);
     }
     assert_eq!(2, series.len(), "two series are written");
     assert!(
@@ -2667,7 +2685,9 @@ fn constant_tag_array_holds_one_value_per_row() {
     );
 }
 
-fn candidate_key(tsid: u64) -> MetricSeriesId { MetricSeriesId { table_id:1, tsid } }
+fn candidate_key(tsid: u64) -> MetricSeriesId {
+    MetricSeriesId { table_id: 1, tsid }
+}
 
 /// Feeds readers the way `prepare_inner` does and returns the candidate TSIDs.
 fn collect_candidates(readers: &[Vec<u64>]) -> Vec<u64> {
