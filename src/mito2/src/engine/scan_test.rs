@@ -61,7 +61,7 @@ use store_api::region_request::{
 };
 use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 use store_api::storage::{
-    FileId, RegionId, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector,
+    FileId, RegionId, ScanReadPolicy, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector,
 };
 use table::table::scan::RegionScanExec;
 
@@ -5405,6 +5405,62 @@ async fn test_range_cache_key_separates_sequence_ranges() {
         second,
         "different (C, H] shared a range-cache entry"
     );
+}
+
+#[tokio::test]
+async fn test_bulk_once_scan_leaves_range_cache_untouched() {
+    for distribution in [None, Some(TimeSeriesDistribution::PerSeries)] {
+        check_bulk_once_scan_leaves_range_cache_untouched(distribution).await;
+    }
+}
+
+async fn check_bulk_once_scan_leaves_range_cache_untouched(
+    distribution: Option<TimeSeriesDistribution>,
+) {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            default_flat_format: true,
+            range_result_cache_size: ReadableSize::mb(64),
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let schema = test_util::rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let rows = test_util::build_rows(0, 6);
+    test_util::put_rows(&engine, region_id, Rows { schema, rows }).await;
+    test_util::flush_region(&engine, region_id, None).await;
+
+    // Returns the rows and how many scans and results the range cache has seen so far.
+    let scan = async |read_policy| {
+        let request = ScanRequest {
+            filters: vec![col("tag_0").gt_eq(lit("2"))],
+            read_policy,
+            distribution,
+            ..Default::default()
+        };
+        let scanner = engine.scanner(region_id, request).await.unwrap();
+        let cache_strategy = match &scanner {
+            Scanner::Seq(scanner) => scanner.input().cache_strategy.clone(),
+            Scanner::Series(scanner) => scanner.input().cache_strategy.clone(),
+            Scanner::Unordered(_) => panic!("unexpected unordered scan"),
+        };
+        let stream = scanner.scan().await.unwrap();
+        let batches = RecordBatches::try_collect(stream).await.unwrap();
+        let cache = cache_strategy.range_result_cache().unwrap();
+        (batches.pretty_print().unwrap(), cache.generation())
+    };
+
+    let (bulk_rows, generation) = scan(ScanReadPolicy::BulkOnce).await;
+    assert_eq!(0, generation);
+    let (rows, generation) = scan(ScanReadPolicy::Default).await;
+    assert!(generation > 0);
+    assert_eq!(rows, bulk_rows);
 }
 
 #[tokio::test]

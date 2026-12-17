@@ -60,8 +60,8 @@ use store_api::region_engine::{
     TimeRangeFingerprint, TimeRangeRows,
 };
 use store_api::storage::{
-    ColumnId, RegionId, ScanRequest, SequenceNumber, SequenceRange, TimeSeriesDistribution,
-    TimeSeriesRowSelector,
+    ColumnId, RegionId, ScanReadPolicy, ScanRequest, SequenceNumber, SequenceRange,
+    TimeSeriesDistribution, TimeSeriesRowSelector,
 };
 use table::predicate::{
     Predicate, build_time_range_predicate, extract_time_range_without_bucketing,
@@ -668,6 +668,7 @@ impl ScanRegion {
             .with_merge_mode(self.version.options.merge_mode())
             .with_series_row_selector(self.request.series_row_selector)
             .with_distribution(self.request.distribution)
+            .with_read_policy(self.request.read_policy)
             .with_explain_flat_format(
                 self.version.options.sst_format == Some(crate::sst::FormatType::Flat),
             )
@@ -1128,6 +1129,7 @@ struct ScanAnalysis {
 /// Builder for a finalized [ScanInput].
 pub(crate) struct ScanInputBuilder {
     input: ScanInput,
+    read_policy: ScanReadPolicy,
 }
 
 impl ScanInput {
@@ -1233,6 +1235,7 @@ impl ScanInput {
                 #[cfg(feature = "enterprise")]
                 extension_ranges: Vec::new(),
             },
+            read_policy: ScanReadPolicy::Default,
         }
     }
 
@@ -1295,6 +1298,7 @@ impl ScanInputBuilder {
         }
         let input = &self.input;
         let eligible = !input.compaction
+            && self.read_policy == ScanReadPolicy::Default
             && !input.files.is_empty()
             && matches!(input.cache_strategy, CacheStrategy::EnableAll(_));
 
@@ -1349,7 +1353,7 @@ impl ScanInputBuilder {
                     .is_some()
             {
                 time_only_exprs.push(expr);
-            } else {
+            } else if eligible {
                 filters.push(expr.to_string());
             }
         }
@@ -1527,6 +1531,13 @@ impl ScanInputBuilder {
     #[must_use]
     pub(crate) fn with_merge_mode(mut self, merge_mode: MergeMode) -> Self {
         self.input.merge_mode = merge_mode;
+        self
+    }
+
+    /// Sets how the scan uses the range result cache.
+    #[must_use]
+    pub(crate) fn with_read_policy(mut self, read_policy: ScanReadPolicy) -> Self {
+        self.read_policy = read_policy;
         self
     }
 
@@ -3467,6 +3478,12 @@ mod tests {
         .with_predicate(PredicateGroup::new(metadata.as_ref(), &filters).unwrap())
         .build();
         assert!(disabled.scan_fingerprint().is_none());
+
+        let bulk_once = new_scan_input(metadata.clone(), filters.clone())
+            .await
+            .with_read_policy(ScanReadPolicy::BulkOnce)
+            .build();
+        assert!(bulk_once.scan_fingerprint().is_none());
 
         let compaction = new_scan_input(metadata.clone(), filters.clone())
             .await
