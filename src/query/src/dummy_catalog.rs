@@ -53,7 +53,7 @@ use table::table::scan::RegionScanExec;
 
 use crate::error::{GetRegionMetadataSnafu, Result};
 use crate::optimizer::slice_agg_cache::{slice_agg_cache_enabled, slicing_range};
-use crate::options::{FlowIncrementalMode, FlowQueryExtensions};
+use crate::options::{FlowIncrementalMode, FlowQueryExtensions, scan_read_policy};
 
 /// Resolve to the given region (specified by [RegionId]) unconditionally.
 #[derive(Clone, Debug)]
@@ -556,6 +556,7 @@ fn build_scan_request(
         exact_sequence_range: decision.exact_sequence_range,
         memtable_min_sequence: decision.memtable_min_sequence,
         memtable_max_sequence: decision.memtable_max_sequence,
+        read_policy: scan_read_policy(query_ctx),
         ..Default::default()
     }
 }
@@ -746,12 +747,13 @@ mod tests {
     use common_error::ext::ErrorExt;
     use common_error::status_code::StatusCode;
     use session::context::QueryContextBuilder;
+    use store_api::storage::ScanReadPolicy;
 
     use super::*;
     use crate::error::Error;
     use crate::options::{
         FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE,
-        FLOW_RETURN_REGION_SEQ, FLOW_SINK_TABLE_ID,
+        FLOW_RETURN_REGION_SEQ, FLOW_SINK_TABLE_ID, with_bulk_once_scans,
     };
 
     #[test]
@@ -808,6 +810,29 @@ mod tests {
 
     fn test_region_id() -> RegionId {
         RegionId::new(1024, 1)
+    }
+
+    #[test]
+    fn test_scan_request_reads_policy_from_wire_query_context() {
+        use session::hints::SCAN_READ_POLICY_EXTENSION_KEY;
+
+        let read_policy = |query_ctx: &QueryContext| {
+            // Region queries carry the context in its wire format.
+            let wire = api::v1::QueryContext::from(query_ctx);
+            let query_ctx = QueryContext::try_from(wire).unwrap();
+            query_ctx.effective_query_options().unwrap();
+            let request = scan_request_from_query_context(test_region_id(), &query_ctx);
+            request.unwrap().read_policy
+        };
+
+        let query_ctx = QueryContext::with("greptime", "public");
+        let bulk_once = with_bulk_once_scans(&query_ctx);
+        assert_eq!(ScanReadPolicy::BulkOnce, read_policy(&bulk_once));
+        assert_eq!(ScanReadPolicy::Default, read_policy(&query_ctx));
+
+        let mut unknown = query_ctx;
+        unknown.set_extension(SCAN_READ_POLICY_EXTENSION_KEY, "from_a_newer_frontend");
+        assert_eq!(ScanReadPolicy::Default, read_policy(&unknown));
     }
 
     #[test]

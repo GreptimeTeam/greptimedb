@@ -22,8 +22,9 @@ use common_base::readable_size::ReadableSize;
 use common_stat::get_total_memory_readable;
 use datafusion::config::{ConfigEntry, ConfigExtension, ExtensionOptions};
 use serde::{Deserialize, Serialize};
-use session::context::QueryContextRef;
-use store_api::storage::RegionId;
+use session::context::{QueryContext, QueryContextRef};
+use session::hints::SCAN_READ_POLICY_EXTENSION_KEY;
+use store_api::storage::{RegionId, ScanReadPolicy};
 use table::metadata::TableId;
 
 use crate::error::{Error, InvalidQueryContextExtensionSnafu, Result};
@@ -383,6 +384,27 @@ pub fn remote_dyn_filter_pushdown_enabled_from_extensions(
         .map(|value| parse_bool(QUERY_ENABLE_REMOTE_DYNAMIC_FILTER_PUSHDOWN, value.as_str()))
         .transpose()
         .map(|value| value.unwrap_or(true))
+}
+
+/// Value of [`SCAN_READ_POLICY_EXTENSION_KEY`] for [`ScanReadPolicy::BulkOnce`].
+const SCAN_READ_POLICY_BULK_ONCE: &str = "bulk_once";
+
+/// Returns a copy of `query_ctx` whose region scans use [`ScanReadPolicy::BulkOnce`].
+pub fn with_bulk_once_scans(query_ctx: &QueryContext) -> QueryContextRef {
+    let mut query_ctx = query_ctx.clone();
+    query_ctx.set_extension(SCAN_READ_POLICY_EXTENSION_KEY, SCAN_READ_POLICY_BULK_ONCE);
+    query_ctx.into()
+}
+
+/// Returns the read policy for the region scans of a query.
+///
+/// The policy is advisory, so a value this version does not know, sent by a newer
+/// node, falls back to the default.
+pub fn scan_read_policy(query_ctx: &QueryContext) -> ScanReadPolicy {
+    match query_ctx.extension(SCAN_READ_POLICY_EXTENSION_KEY) {
+        Some(SCAN_READ_POLICY_BULK_ONCE) => ScanReadPolicy::BulkOnce,
+        _ => ScanReadPolicy::Default,
+    }
 }
 
 /// Returns whether raw Flow query extensions request terminal region watermark collection.
