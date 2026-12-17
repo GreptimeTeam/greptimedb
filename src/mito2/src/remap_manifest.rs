@@ -841,12 +841,10 @@ mod tests {
             panic!("Expected a Narthex edit");
         };
         for file in &edit.files_to_add {
-            manifest.files.insert(file.file_id, file.clone().into());
+            manifest.files.insert(file.file_id, file.clone());
         }
         for index in &edit.series_indexes_to_add {
-            manifest
-                .series_indexes
-                .insert(index.file_id, index.clone().into());
+            manifest.series_indexes.insert(index.file_id, index.clone());
         }
 
         let mut mapper = RemapManifest::new(
