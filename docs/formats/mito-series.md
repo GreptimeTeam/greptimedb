@@ -21,10 +21,11 @@ into the destination region.
 
 Flush publishes samples and their series files together. Sample compaction and
 series-file merging rewrite their own files independently. Prepared scans
-assume live series files contain all live sample keys and read the union of
+assume live series files contain all live series IDs and read the union of
 series files whose time bounds overlap the assigned sample SSTs.
-They discover keys from samples when no applicable series file is available or
-an applicable file fails to read. Sample reads determine row visibility.
+If an applicable index is missing or unreadable, legacy samples can supply
+labels from their sparse key frames. ID-only samples require the series index.
+Sample reads determine row visibility.
 
 The reader supplies null for newly added nullable labels absent from the
 build-time dictionary.
@@ -33,11 +34,9 @@ build-time dictionary.
 
 The header and `NXSERIES` trailer both carry the file version, 2 for current
 writers. Region manifests containing series indexes must record
-`catalog_tail_size`. Rebuild indexes
-after [reingesting the samples](mito-samples.md#json-descriptor).
+`catalog_tail_size`. Keep each series index with the samples it covers.
 
-Each row represents one canonical sparse primary key. Two series that share
-`(table_id, tsid)` retain separate rows and labels. The Arrow schema consists of
+Each row represents one `(table_id, tsid)` pair. The Arrow schema consists of
 `__table_id`, `__tsid`, `__series_row_count`, and the nullable UTF-8 labels in
 build-time dictionary order. For samples, see the [samples format](mito-samples.md).
 
@@ -62,8 +61,7 @@ their ordinals. The descriptor has the following fields.
 `time_bounds` describes the per-series time bounds. `unit` is one of `Second`,
 `Millisecond`, `Microsecond`, or `Nanosecond`, and `granularity` is a positive
 number of units. Part summaries hold
-inclusive coarse series bounds for pruning. Adjacent parts
-may share a bound when distinct exact keys have the same TSID. The empty summary
+inclusive series bounds for pruning. Adjacent legacy parts may share a bound. The empty summary
 uses zero bounds. The part count must match the region inventory, and readers
 check the bounds against each accessed part's trailer. The per-part series count
 identifies an empty part and is checked against the block counts on a full scan.
@@ -138,15 +136,11 @@ Readers must not assume that blocks contain 8,192 rows. Write each stored column
 as an independent encoded and compressed chunk, then continue with the next
 block. Chunks have no inline header: their locations, lengths, and codecs are recorded in the later [metadata pages](#metadata-pages).
 
-`(__table_id, __tsid)` is the coarse, hash-based prefix of the identity, not the
-identity. Equal TSIDs in different tables are distinct, and different label sets
-inside one table may hash to the same TSID. Records are ordered by the canonical
-sparse key, which groups equal prefixes together, and a record repeats only for
-the same exact key. The block's `first`/`last` identifier bounds stay coarse, so
-they overlap for colliding series and only ever over-select.
-
-There is no stored `__primary_key` column: identity is reconstructed by encoding
-the record's own tags in the artifact order, which reproduces the SST key.
+Records are ordered numerically by `(__table_id, __tsid)`. The first ID
+distinguishes logical tables. Within a table, Narthex assumes that TSIDs
+uniquely identify label sets. An ID collision can combine samples with different
+labels. Index merges retain the first matching label set and combine counts
+and time bounds. Prepared scans read the requested tag columns directly.
 
 The row count records input rows aggregated for each identifier. Tags are constant
 for that identifier under the uniqueness assumption. The count is not necessarily
