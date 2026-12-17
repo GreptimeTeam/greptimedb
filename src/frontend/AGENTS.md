@@ -108,7 +108,7 @@ including caches owned by pipeline and protocol handlers.
   Confirm source metric writes before inserting their exemplars; unrelated
   metric writes remain concurrent and their completions must still be observed.
 
-- **Logical-table batching** (`instance/logical_batcher.rs`): `Services` initializes
+- **Logical-table batching** (`instance/logical_batcher.rs`): `FrontendServerBuilder` initializes
   one shared batcher for opted-in Prom remote-write (HTTP and PostgreSQL COPY)
   and OTLP metric-engine writes. Downstream routers can initialize it when enabling replacement endpoints.
   `Instance::handle_otlp_metric_row_inserts` shares OTLP eligibility and dispatch
