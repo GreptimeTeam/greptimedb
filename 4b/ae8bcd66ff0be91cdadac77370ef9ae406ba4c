@@ -1,0 +1,19 @@
+tests/compatibility/ci.toml
+  s_15b02f1dcfa7d3::t_fcbe69d276bb63 9
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4bae8bcd66ff0be91cdadac77370ef9ae406ba4c",
+  "prompts": {},
+  "sessions": {
+    "s_15b02f1dcfa7d3": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28387-ec5b-7810-b5d4-239c801898ff",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
