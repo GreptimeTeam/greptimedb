@@ -145,10 +145,11 @@ start_server() {
     cid=$(docker run -d --init --name "$name$phase" --label "o11ybench.owner=$OWNER" \
         --add-host host.docker.internal:host-gateway \
         -p 127.0.0.1:4000:4000 -p 127.0.0.1:4001:4001 "${docker_env[@]}" ${mounts[@]+"${mounts[@]}"} \
+        ${limits[@]+"${limits[@]}"} \
         "$GREPTIMEDB_IMAGE" standalone start --http-addr=0.0.0.0:4000 --grpc-bind-addr=0.0.0.0:4001)
     local deadline=$((SECONDS + 300))
     until curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:4000/health >/dev/null 2>&1; do
-        [[ $(docker inspect --format '{{.State.Running}}' "$cid") == true ]] || { echo "$id: server$phase exited" >&2; exit 1; }
+        [[ $(docker inspect --format '{{.State.Running}}' "$cid") == true ]] || { echo "$id: server$phase exited, $(docker inspect --format 'OOMKilled={{.State.OOMKilled}} code={{.State.ExitCode}}' "$cid")" >&2; exit 1; }
         ((SECONDS < deadline)) || { echo "$id: server$phase not healthy in 300s" >&2; exit 1; }
         sleep 0.2
     done
@@ -181,6 +182,10 @@ restart() {
     indexed_before_kill=$(awk '/^greptime_logstore_object_store_wal_indexed_objects / {print $2}' "$dir/metrics.prom")
     stop_server kill
     phase=-restart started=$(now)
+    # Only the restarted server runs under the cell's OSWAL_RESTART_MEMORY, without swap.
+    local limits=() memory
+    memory=$(jq -r '.env.OSWAL_RESTART_MEMORY // ""' <<< "$spec")
+    [[ -z "$memory" ]] || limits=(--memory "$memory" --memory-swap "$memory")
     start_server
     restart_seconds=$(elapsed "$started")
     deadline=$((SECONDS + 300))
@@ -192,6 +197,10 @@ restart() {
     done
     restart_query_seconds=$(elapsed "$started") restart_count=$count
     [[ "$count" == "$(jq .rows <<< "$spec")" ]] || { echo "$id: $count rows after restart" >&2; exit 5; }
+    # Peak and current memory of the server process, and what its cgroup holds.
+    docker exec "$cid" sh -c 'for f in /proc/[0-9]*/status; do if grep -q "^Name:.greptime" "$f"; then cat "$f"; fi; done
+        for f in memory.max memory.peak memory.events memory.stat; do echo "## $f"; cat "/sys/fs/cgroup/$f"; done' \
+        > "$dir/restart-memory.txt" 2>&1 || true
     table_id=$(sql "SELECT table_id FROM information_schema.tables WHERE table_schema = 'public' AND table_name = '$table'" \
         | jq -er '.output[0].records.rows[0][0]')
     scrape_metrics || { echo "$id: metrics scrape failed" >&2; stop_server || true; exit 4; }
