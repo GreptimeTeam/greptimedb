@@ -236,13 +236,13 @@ async fn stage_manifests(
 ) -> Result<HashMap<RegionId, String>> {
     let can_stream = storage.object_store().info().capability().write_can_multi();
     match manifests {
-        StagingManifests::Mapped(targets) => {
+        StagingManifests::PerTarget(targets) => {
             let uploads = targets.into_iter().map(|(region_id, manifest)| {
                 stage_manifest(storage, region_id, manifest, can_stream)
             });
             run_remap_targets(uploads).await
         }
-        StagingManifests::Split(blobs) => {
+        StagingManifests::Shared(blobs) => {
             let uploads = blobs.into_iter().map(|(region_id, blob)| async move {
                 let key = remap_manifest_key(&region_id);
                 let mut writer = storage.writer(&key).await?;

@@ -27,8 +27,8 @@ use crate::sst::file::FileFormat;
 
 /// A split shares encoded file bytes. Other mappings need a separate encoder per target.
 pub(crate) enum StagingManifests {
-    Split(Vec<(RegionId, Buffer)>),
-    Mapped(HashMap<RegionId, RegionManifest>),
+    Shared(Vec<(RegionId, Buffer)>),
+    PerTarget(HashMap<RegionId, RegionManifest>),
 }
 
 /// Remaps file references from old region manifests to new region manifests.
@@ -89,7 +89,7 @@ impl RemapManifest {
     /// Keeps the inventory separate when all staging targets will receive it unchanged.
     pub(crate) fn into_staging_manifests(mut self) -> Result<StagingManifests> {
         let Some(source_id) = self.split_source() else {
-            return Ok(StagingManifests::Mapped(
+            return Ok(StagingManifests::PerTarget(
                 self.remap_manifests()?.new_manifests,
             ));
         };
@@ -109,7 +109,7 @@ impl RemapManifest {
             self.warn_empty_regions(&self.new_manifests.keys().copied().collect::<Vec<_>>());
         }
 
-        Ok(StagingManifests::Split(
+        Ok(StagingManifests::Shared(
             source.encode_split(self.new_manifests)?,
         ))
     }
@@ -855,7 +855,7 @@ mod tests {
             HashMap::from([(source, vec![source, child])]),
         );
         let expected = mapper.remap_manifests().unwrap().new_manifests;
-        let StagingManifests::Split(blobs) = mapper.into_staging_manifests().unwrap() else {
+        let StagingManifests::Shared(blobs) = mapper.into_staging_manifests().unwrap() else {
             panic!("expected shared split inventory")
         };
         assert_eq!(blobs.len(), expected.len());
@@ -890,7 +890,8 @@ mod tests {
             HashMap::from([(left, vec![left, child]), (right, vec![right])]),
         );
 
-        let StagingManifests::Mapped(manifests) = mapper.into_staging_manifests().unwrap() else {
+        let StagingManifests::PerTarget(manifests) = mapper.into_staging_manifests().unwrap()
+        else {
             panic!("disjoint splits cannot share files")
         };
         assert_eq!(manifests[&left].files, manifests[&child].files);
@@ -1499,7 +1500,8 @@ mod tests {
             .get_mut(&old_region_id)
             .unwrap()
             .push(new_region_id_1);
-        let StagingManifests::Mapped(manifests) = remapper.into_staging_manifests().unwrap() else {
+        let StagingManifests::PerTarget(manifests) = remapper.into_staging_manifests().unwrap()
+        else {
             panic!("an unmapped target cannot share files")
         };
         assert_eq!(manifests, result.new_manifests);
