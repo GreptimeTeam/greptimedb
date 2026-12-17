@@ -258,7 +258,20 @@ mod tests {
         let rebuilt = overflow.for_rows(2).unwrap();
         assert_eq!(rebuilt.row_count(), 2);
         assert!(!rebuilt.is_tracked());
-        assert!(overflow.try_row_count().is_err());
+        let error = overflow.try_row_count().unwrap_err();
+        assert!(
+            matches!(error, common_meta::error::Error::Unexpected { .. }),
+            "unexpected error: {error}"
+        );
+        assert_eq!(overflow.spans.len(), 2);
+        assert_eq!(overflow.spans[0].0, usize::MAX);
+        assert_eq!(overflow.spans[1].0, 1);
+        assert!(
+            overflow
+                .spans
+                .iter()
+                .all(|(_, progress)| progress.is_none())
+        );
     }
 
     #[test]
@@ -405,12 +418,22 @@ mod tests {
 
         let error = attribution.for_rows(3).unwrap_err();
 
-        assert!(matches!(
-            error,
-            common_meta::error::Error::Unexpected { .. }
-        ));
+        assert!(
+            matches!(error, common_meta::error::Error::Unexpected { .. }),
+            "unexpected error: {error}"
+        );
         assert_eq!(first.written(), 0);
         assert_eq!(second.written(), 0);
+        assert_eq!(attribution.spans.len(), 2);
+        assert_eq!(attribution.row_count(), 3);
+        assert!(Arc::ptr_eq(
+            attribution.spans[0].1.as_ref().unwrap(),
+            &first
+        ));
+        assert!(Arc::ptr_eq(
+            attribution.spans[1].1.as_ref().unwrap(),
+            &second
+        ));
     }
 
     #[test]
@@ -419,14 +442,36 @@ mod tests {
         let mut attribution = WriteAttribution::new(2, Some(Arc::clone(&owner)));
         attribution.extend(WriteAttribution::new(3, None));
 
-        assert!(attribution.for_rows(5).is_err());
+        let error = attribution.for_rows(5).unwrap_err();
+        assert!(
+            matches!(error, common_meta::error::Error::Unexpected { .. }),
+            "unexpected error: {error}"
+        );
         assert_eq!(owner.written(), 0);
+        assert_eq!(attribution.spans.len(), 2);
+        assert_eq!(attribution.row_count(), 5);
+        assert!(Arc::ptr_eq(
+            attribution.spans[0].1.as_ref().unwrap(),
+            &owner
+        ));
+        assert!(attribution.spans[1].1.is_none());
 
         // An untracked span before the tracked one is rejected the same way.
         let mut untracked_first = WriteAttribution::new(3, None);
         untracked_first.extend(WriteAttribution::new(2, Some(Arc::clone(&owner))));
-        assert!(untracked_first.for_rows(5).is_err());
+        let error = untracked_first.for_rows(5).unwrap_err();
+        assert!(
+            matches!(error, common_meta::error::Error::Unexpected { .. }),
+            "unexpected error: {error}"
+        );
         assert_eq!(owner.written(), 0);
+        assert_eq!(untracked_first.spans.len(), 2);
+        assert_eq!(untracked_first.row_count(), 5);
+        assert!(untracked_first.spans[0].1.is_none());
+        assert!(Arc::ptr_eq(
+            untracked_first.spans[1].1.as_ref().unwrap(),
+            &owner
+        ));
     }
 
     #[test]
@@ -435,8 +480,23 @@ mod tests {
         let mut attribution = WriteAttribution::new(usize::MAX, Some(Arc::clone(&owner)));
         attribution.extend(WriteAttribution::new(1, Some(Arc::clone(&owner))));
 
-        assert!(attribution.for_rows(3).is_err());
+        let error = attribution.for_rows(3).unwrap_err();
+        assert!(
+            matches!(error, common_meta::error::Error::Unexpected { .. }),
+            "unexpected error: {error}"
+        );
         assert_eq!(owner.written(), 0);
+        assert_eq!(attribution.spans.len(), 2);
+        assert_eq!(attribution.spans[0].0, usize::MAX);
+        assert_eq!(attribution.spans[1].0, 1);
+        assert!(Arc::ptr_eq(
+            attribution.spans[0].1.as_ref().unwrap(),
+            &owner
+        ));
+        assert!(Arc::ptr_eq(
+            attribution.spans[1].1.as_ref().unwrap(),
+            &owner
+        ));
     }
 
     #[test]
@@ -670,21 +730,39 @@ mod tests {
         attribution.extend(WriteAttribution::new(1, None));
 
         // Each span fits in `usize`, but their sum does not.
-        assert!(attribution.try_row_count().is_err());
+        let error = attribution.try_row_count().unwrap_err();
+        assert!(
+            matches!(error, common_meta::error::Error::Unexpected { .. }),
+            "unexpected error: {error}"
+        );
+        assert_eq!(attribution.spans.len(), 2);
+        assert_eq!(attribution.spans[0].0, usize::MAX);
+        assert_eq!(attribution.spans[1].0, 1);
     }
 
     #[test]
     fn test_filter_rejects_overflowing_attribution() {
-        let mut attribution =
-            WriteAttribution::new(usize::MAX, Some(Arc::new(WriteProgress::default())));
+        let owner = Arc::new(WriteProgress::default());
+        let mut attribution = WriteAttribution::new(usize::MAX, Some(Arc::clone(&owner)));
         attribution.extend(WriteAttribution::new(1, None));
 
         // The overflowing total is rejected before any span indexes the mask.
+        let error = attribution
+            .filter(&RegionMask::new(BooleanArray::from(vec![true, false]), 1))
+            .unwrap_err();
         assert!(
-            attribution
-                .filter(&RegionMask::new(BooleanArray::from(vec![true, false]), 1))
-                .is_err()
+            matches!(error, common_meta::error::Error::Unexpected { .. }),
+            "unexpected error: {error}"
         );
+        assert_eq!(owner.written(), 0);
+        assert_eq!(attribution.spans.len(), 2);
+        assert_eq!(attribution.spans[0].0, usize::MAX);
+        assert_eq!(attribution.spans[1].0, 1);
+        assert!(Arc::ptr_eq(
+            attribution.spans[0].1.as_ref().unwrap(),
+            &owner
+        ));
+        assert!(attribution.spans[1].1.is_none());
     }
 
     #[test]
@@ -726,8 +804,23 @@ mod tests {
         let mut attribution = WriteAttribution::new(usize::MAX, Some(first.clone()));
         attribution.extend(WriteAttribution::new(1, Some(second.clone())));
 
-        assert!(attribution.record(0).is_err());
+        let error = attribution.record(0).unwrap_err();
+        assert!(
+            matches!(error, common_meta::error::Error::Unexpected { .. }),
+            "unexpected error: {error}"
+        );
         assert_eq!(first.written(), 0);
         assert_eq!(second.written(), 0);
+        assert_eq!(attribution.spans.len(), 2);
+        assert_eq!(attribution.spans[0].0, usize::MAX);
+        assert_eq!(attribution.spans[1].0, 1);
+        assert!(Arc::ptr_eq(
+            attribution.spans[0].1.as_ref().unwrap(),
+            &first
+        ));
+        assert!(Arc::ptr_eq(
+            attribution.spans[1].1.as_ref().unwrap(),
+            &second
+        ));
     }
 }

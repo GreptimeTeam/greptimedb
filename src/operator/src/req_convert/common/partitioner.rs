@@ -1061,6 +1061,7 @@ fn restore_partition_tags_for_columns(
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error as _;
     use std::sync::Arc;
 
     use api::v1::region::{
@@ -1070,7 +1071,7 @@ mod tests {
     use api::v1::{ArrowIpc, PartitionExprVersion};
     use api::v1::{ColumnDataType, ColumnSchema, Row, Rows, Value};
     use common_catalog::consts::{MITO_ENGINE, MITO2_ENGINE};
-    use common_error::ext::{ErrorExt, RetryHint};
+    use common_error::ext::{BoxedError, ErrorExt, RetryHint};
     use common_error::status_code::StatusCode;
     use common_grpc::flight;
     use common_meta::cache::{self, TableInfoCache};
@@ -2980,6 +2981,27 @@ mod tests {
         attribution
     }
 
+    fn assert_external_unexpected_attribution_error(error: &Error) {
+        assert!(
+            matches!(error, Error::External { .. }),
+            "unexpected error: {error}"
+        );
+        // The external wrapper carries the attribution violation as its boxed
+        // source; match the concrete error instead of its display text.
+        let boxed = error
+            .source()
+            .and_then(|source| source.downcast_ref::<BoxedError>())
+            .expect("external error wraps the attribution failure");
+        let violation = boxed
+            .as_any()
+            .downcast_ref::<common_meta::error::Error>()
+            .expect("boxed error wraps the attribution violation");
+        assert!(
+            matches!(violation, common_meta::error::Error::Unexpected { .. }),
+            "unexpected error: {violation}"
+        );
+    }
+
     fn bulk_payload_values(request: &BulkInsertRequest) -> Vec<i32> {
         let Some(bulk_insert_request::Body::ArrowIpc(ipc)) = &request.body else {
             panic!("expected Arrow IPC")
@@ -3110,6 +3132,57 @@ mod tests {
         }
         assert_eq!(low.written(), 1);
         assert_eq!(high.written(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_partition_attributed_bulk_requests_preserve_mixed_ownership() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(vec![1, 20, 70, 30, 80, 2]))],
+        )
+        .unwrap();
+        let owner_a = Arc::new(WriteProgress::default());
+        let owner_b = Arc::new(WriteProgress::default());
+        // Rows 0/1 are tracked by A, rows 2/3 are untracked, and rows 4/5 are
+        // tracked by B. Values route to regions 3, 2, 1, 2, 1, 3 respectively.
+        let mut attribution = WriteAttribution::new(2, Some(Arc::clone(&owner_a)));
+        attribution.extend(WriteAttribution::new(2, None));
+        attribution.extend(WriteAttribution::new(2, Some(Arc::clone(&owner_b))));
+
+        let mut requests = partitioner
+            .partition_attributed_bulk_requests(batch, true, attribution)
+            .unwrap();
+        requests.sort_by_key(|(request, _)| RegionId::from_u64(request.region_id).region_number());
+        assert_eq!(requests.len(), 3);
+
+        let expected = [
+            (vec![70, 80], [0, 1]),
+            (vec![20, 30], [1, 0]),
+            (vec![1, 2], [1, 1]),
+        ];
+        for (index, (request, attribution)) in requests.iter().enumerate() {
+            let region = index as u32 + 1;
+            assert_eq!(request.region_id, RegionId::new(1, region).as_u64());
+            let payload = bulk_payload_values(request);
+            assert_eq!(payload, expected[index].0);
+            assert_eq!(attribution.row_count(), payload.len());
+            assert!(attribution.is_tracked());
+
+            let before = [owner_a.written(), owner_b.written()];
+            attribution.record(payload.len()).unwrap();
+            let after = [owner_a.written(), owner_b.written()];
+            assert_eq!(
+                [after[0] - before[0], after[1] - before[1]],
+                expected[index].1
+            );
+        }
+        assert_eq!(owner_a.written(), 2);
+        assert_eq!(owner_b.written(), 2);
     }
 
     #[tokio::test]
@@ -3379,26 +3452,11 @@ mod tests {
         attribution.extend(WriteAttribution::new(1, Some(Arc::clone(&second))));
         let request = build_row_request(build_rows(&[1, 20, 70]), insert, 99, Some(0));
 
-        use common_error::ext::BoxedError;
-        use std::error::Error as _;
         let error = partitioner
             .rebuild_attributed_write_with_notification(request, &table_info, attribution, None)
             .err()
             .expect("expected the rebuild to reject shared ownership");
-        // The external wrapper carries the attribution violation as its boxed
-        // source; match the concrete error instead of its display text.
-        let boxed = error
-            .source()
-            .and_then(|source| source.downcast_ref::<BoxedError>())
-            .expect("external error wraps the rebuild failure");
-        let violation = boxed
-            .as_any()
-            .downcast_ref::<common_meta::error::Error>()
-            .expect("boxed error wraps the attribution violation");
-        assert!(
-            matches!(violation, common_meta::error::Error::Unexpected { .. }),
-            "unexpected error: {violation}"
-        );
+        assert_external_unexpected_attribution_error(&error);
         assert_eq!(first.written(), 0);
         assert_eq!(second.written(), 0);
     }
@@ -3505,6 +3563,29 @@ mod tests {
             "unexpected error: {error}"
         );
         assert_eq!(progress.written(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_attributed_row_request_rejects_overflowing_attribution_row_count() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let first = Arc::new(WriteProgress::default());
+        let second = Arc::new(WriteProgress::default());
+        let mut attribution = WriteAttribution::new(usize::MAX, Some(Arc::clone(&first)));
+        attribution.extend(WriteAttribution::new(1, Some(Arc::clone(&second))));
+        let request = build_row_request(build_rows(&[1, 20, 70]), true, 99, Some(0));
+
+        let error = partitioner
+            .rebuild_attributed_write_with_notification(request, &table_info, attribution, None)
+            .err()
+            .expect("expected rebuild to reject overflowing attribution row count");
+
+        assert_external_unexpected_attribution_error(&error);
+        assert_eq!(first.written(), 0);
+        assert_eq!(second.written(), 0);
     }
 
     #[tokio::test]
