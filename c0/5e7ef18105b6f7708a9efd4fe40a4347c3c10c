@@ -1,0 +1,27 @@
+src/common/error/src/lib.rs
+  s_65c3d8db9d2f8f::t_abf629b12d3f10 25
+src/servers-api/AGENTS.md
+  s_65c3d8db9d2f8f::t_abf629b12d3f10 1-4
+src/frontend/AGENTS.md
+  s_65c3d8db9d2f8f::t_abf629b12d3f10 111
+src/frontend/src/instance/otlp/README.md
+  s_65c3d8db9d2f8f::t_abf629b12d3f10 68,86-88,105,263-264
+AGENTS.md
+  s_65c3d8db9d2f8f::t_abf629b12d3f10 63
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c05e7ef18105b6f7708a9efd4fe40a4347c3c10c",
+  "prompts": {},
+  "sessions": {
+    "s_65c3d8db9d2f8f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a62-47be-7b83-b16c-0214dccc49a8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
