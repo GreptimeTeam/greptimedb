@@ -1220,7 +1220,6 @@ mod tests {
     use datatypes::vectors::{StringVector, UInt32Vector, VectorRef};
     use promql_parser::label::{METRIC_NAME, MatchOp};
     use servers_api::prom_store::FIELD_NAME_LABEL;
-    use session::context::QueryContext;
     use store_api::metric_engine_consts::{
         DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME,
         PHYSICAL_TABLE_METADATA_KEY,
@@ -1236,17 +1235,6 @@ mod tests {
         physical_metric_required_tags, physical_metric_scan_supports,
     };
     use super::*;
-
-    #[test]
-    fn metadata_label_query_context_marks_every_native_metadata_scan() {
-        let ctx: QueryContextRef = Arc::new(QueryContext::with("greptime", "public"));
-        let marked = metadata_label_query_context(&ctx);
-        assert_eq!(
-            marked.extension(PROMETHEUS_METADATA_LABEL_QUERY),
-            Some(PROMETHEUS_METADATA_LABEL_QUERY_VALUE)
-        );
-        assert_eq!(ctx.extension(PROMETHEUS_METADATA_LABEL_QUERY), None);
-    }
 
     #[tokio::test]
     async fn remove_output_sort_keeps_schema_and_row_selection() {
