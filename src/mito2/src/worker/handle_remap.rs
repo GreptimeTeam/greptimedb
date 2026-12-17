@@ -242,7 +242,12 @@ async fn stage_manifests(
             });
             run_remap_targets(uploads).await
         }
-        StagingManifests::Shared(blobs) => {
+        StagingManifests::Shared { source, targets } => {
+            // A retry waiting for the same region must not retain another encoded inventory.
+            let blobs =
+                common_runtime::spawn_blocking_compact(move || source.encode_split(targets))
+                    .await
+                    .context(error::JoinSnafu)??;
             let uploads = blobs.into_iter().map(|(region_id, blob)| async move {
                 let key = remap_manifest_key(&region_id);
                 let mut writer = storage.writer(&key).await?;

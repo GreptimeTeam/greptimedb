@@ -15,7 +15,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use object_store::Buffer;
 use partition::expr::PartitionExpr;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::storage::{FileId, RegionId};
@@ -25,9 +24,12 @@ pub use crate::error::{Error, Result};
 use crate::manifest::action::{RegionManifest, RemovedFilesRecord};
 use crate::sst::file::FileFormat;
 
-/// A split shares encoded file bytes. Other mappings need a separate encoder per target.
+/// Keep the split inventory unencoded until the worker owns the staging lock.
 pub(crate) enum StagingManifests {
-    Shared(Vec<(RegionId, Buffer)>),
+    Shared {
+        source: Arc<RegionManifest>,
+        targets: HashMap<RegionId, RegionManifest>,
+    },
     PerTarget(HashMap<RegionId, RegionManifest>),
 }
 
@@ -109,9 +111,10 @@ impl RemapManifest {
             self.warn_empty_regions(&self.new_manifests.keys().copied().collect::<Vec<_>>());
         }
 
-        Ok(StagingManifests::Shared(
-            source.encode_split(self.new_manifests)?,
-        ))
+        Ok(StagingManifests::Shared {
+            source,
+            targets: self.new_manifests,
+        })
     }
 
     /// Unlike [`Self::is_split`], sharing requires one input and exactly its mapped
@@ -855,9 +858,17 @@ mod tests {
             HashMap::from([(source, vec![source, child])]),
         );
         let expected = mapper.remap_manifests().unwrap().new_manifests;
-        let StagingManifests::Shared(blobs) = mapper.into_staging_manifests().unwrap() else {
+        let inventory = mapper.old_manifests[&source].clone();
+        let StagingManifests::Shared { source, targets } = mapper.into_staging_manifests().unwrap()
+        else {
             panic!("expected shared split inventory")
         };
+        assert!(Arc::ptr_eq(&source, &inventory));
+        for target in targets.values() {
+            assert!(target.files.is_empty());
+            assert!(target.series_indexes.is_empty());
+        }
+        let blobs = source.encode_split(targets).unwrap();
         assert_eq!(blobs.len(), expected.len());
         for (id, blob) in blobs {
             let actual = RegionManifest::decode(&blob.to_vec()).unwrap();
