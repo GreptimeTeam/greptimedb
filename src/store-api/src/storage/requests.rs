@@ -143,8 +143,23 @@ impl MetadataAggrHint {
     }
 }
 
+/// Requests a metadata-only tag projection from live series metadata.
+///
+/// The engine derives the tag column ids from the scan's transformed
+/// projection and must not fall back to scanning samples when it cannot answer
+/// the request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MetadataTagScan {
+    /// A logical metric region; the value is its table id.
+    Logical(u32),
+    /// A physical metric region restricted to these authorized table ids.
+    Physical(Vec<u32>),
+}
+
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct ScanRequest {
+    /// Requests a metadata-only tag scan; see [`MetadataTagScan`].
+    pub metadata_tag_scan: Option<MetadataTagScan>,
     /// Requests bounded asynchronous statistics preparation for metadata
     /// aggregation. Unsupported scans retain normal execution.
     pub metadata_aggr_hint: Option<MetadataAggrHint>,

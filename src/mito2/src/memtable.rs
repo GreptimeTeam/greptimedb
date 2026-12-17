@@ -495,6 +495,15 @@ pub trait Memtable: Send + Sync + fmt::Debug {
         options: RangesOptions,
     ) -> Result<MemtableRanges>;
 
+    /// Returns the ranges needed to discover primary keys without reading samples.
+    ///
+    /// Metadata tag scans only consume [`MemtableRange::primary_keys`]. The ranges keep
+    /// all keys and the memtable's approximate time bounds, without materializing or
+    /// sorting sample columns.
+    fn metadata_ranges(&self) -> Result<MemtableRanges> {
+        self.ranges(None, RangesOptions::default())
+    }
+
     /// Returns true if the memtable is empty.
     fn is_empty(&self) -> bool;
 

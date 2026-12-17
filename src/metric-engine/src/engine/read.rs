@@ -372,7 +372,6 @@ mod test {
     use api::v1::{ColumnSchema, Row, Rows, Value};
     use common_error::ext::ErrorExt;
     use common_error::status_code::StatusCode;
-    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use datafusion::physical_plan::DisplayFormatType;
     use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use datatypes::series::samples::SampleRef;
@@ -383,7 +382,7 @@ mod test {
     use store_api::region_engine::{BoundTag, RawLabelSource};
     use store_api::region_engine::{PrepareRequest, QueryScanContext};
     use store_api::region_request::{RegionFlushRequest, RegionPutRequest, RegionRequest};
-    use store_api::storage::{TimeSeriesDistribution, TimeSeriesRowSelector};
+    use store_api::storage::{MetadataTagScan, TimeSeriesDistribution, TimeSeriesRowSelector};
 
     use super::*;
     use crate::config::EngineConfig;
@@ -651,10 +650,12 @@ mod test {
 
         // check explicit projection
         let projection = Some(vec![0, 1, 2, 3, 4, 5, 6]);
+        let tag_scan = Some(MetadataTagScan::Logical(logical_region_id.table_id()));
         let scan_req = ScanRequest {
             projection,
             filters: vec![],
             series_row_selector: Some(TimeSeriesRowSelector::LastRow { after_merge: true }),
+            metadata_tag_scan: tag_scan.clone(),
             ..Default::default()
         };
 
@@ -674,6 +675,7 @@ mod test {
             scan_req.series_row_selector,
             Some(TimeSeriesRowSelector::LastRow { after_merge: true })
         );
+        assert_eq!(scan_req.metadata_tag_scan, tag_scan);
         assert_eq!(
             scan_req.filters[0],
             logical_expr::col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
@@ -681,7 +683,14 @@ mod test {
         );
 
         // check default projection
-        let scan_req = ScanRequest::default();
+        let physical_scan = Some(MetadataTagScan::Physical(vec![
+            logical_region_id.table_id(),
+            logical_region_id2.table_id(),
+        ]));
+        let scan_req = ScanRequest {
+            metadata_tag_scan: physical_scan.clone(),
+            ..Default::default()
+        };
         let scan_req = env
             .metric()
             .inner
@@ -692,6 +701,7 @@ mod test {
             scan_req.projection.as_deref().unwrap(),
             &[11, 10, 9, 8, 0, 1, 4]
         );
+        assert_eq!(scan_req.metadata_tag_scan, physical_scan);
     }
 
     #[tokio::test]
@@ -774,15 +784,10 @@ mod test {
         assert!(explain.contains("\"mode\":\"legacy\""), "{explain}");
     }
 
-    #[tokio::test]
-    async fn test_narthex_logical_scan_reads_live_series_tags_with_exact_table_id() {
-        use datafusion::logical_expr::{col, lit};
-        use datatypes::arrow::array::{StringArray, UInt32Array};
-
+    async fn narthex_test_env() -> TestEnv {
         let env = TestEnv::new().await;
-        let physical_region_id = env.default_physical_region_id();
         env.create_narthex_physical_region(
-            physical_region_id,
+            env.default_physical_region_id(),
             &TestEnv::default_table_dir(),
             vec![
                 ("sst_format".to_string(), "narthex".to_string()),
@@ -797,186 +802,115 @@ mod test {
             ],
         )
         .await;
-        let logical_region_id = env.default_logical_region_id();
-        env.metric()
-            .handle_request(
-                logical_region_id,
-                RegionRequest::Create(create_logical_region_request(
-                    &["job"],
-                    physical_region_id,
-                    &format!("logical/{}", logical_region_id.table_id()),
-                )),
-            )
-            .await
-            .unwrap();
+        env
+    }
 
-        let schema = row_schema_with_tags(&["job"]);
-        let rows: Vec<Row> = ["a", "b"]
-            .into_iter()
-            .enumerate()
-            .map(|(index, job)| Row {
-                values: vec![
-                    Value {
-                        value_data: Some(ValueData::TimestampMillisecondValue(index as i64)),
-                    },
-                    Value {
-                        value_data: Some(ValueData::F64Value(index as f64)),
-                    },
-                    Value {
-                        value_data: Some(ValueData::StringValue(job.to_string())),
-                    },
-                ],
-            })
-            .collect();
+    async fn put_job_row(env: &TestEnv, logical_region_id: RegionId, job: &str, ts: i64) {
         env.metric()
             .handle_request(
                 logical_region_id,
                 RegionRequest::Put(RegionPutRequest {
                     skip_wal: false,
-                    rows: Rows { schema, rows },
+                    rows: Rows {
+                        schema: row_schema_with_tags(&["job"]),
+                        rows: vec![Row {
+                            values: vec![
+                                Value {
+                                    value_data: Some(ValueData::TimestampMillisecondValue(ts)),
+                                },
+                                Value {
+                                    value_data: Some(ValueData::F64Value(ts as f64)),
+                                },
+                                Value {
+                                    value_data: Some(ValueData::StringValue(job.to_string())),
+                                },
+                            ],
+                        }],
+                    },
                     hint: None,
                     partition_expr_version: None,
                 }),
             )
             .await
             .unwrap();
-        env.metric()
-            .handle_request(
-                physical_region_id,
-                RegionRequest::Flush(RegionFlushRequest::default()),
-            )
-            .await
-            .unwrap();
+    }
 
-        let logical_metadata = env
-            .metric()
-            .inner
-            .logical_region_metadata(physical_region_id, logical_region_id)
-            .await
-            .unwrap();
-        let job_index = logical_metadata.column_index_by_name("job").unwrap();
-        let scanner = env
-            .metric()
-            .handle_query(
-                logical_region_id,
-                ScanRequest {
-                    projection: Some(vec![job_index]),
-                    filters: vec![col("job").eq(lit("a"))],
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        let job_id = scanner.metadata().column_by_name("job").unwrap().column_id;
-        assert_eq!(
-            job_id,
-            logical_metadata.column_by_name("job").unwrap().column_id
-        );
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
-        let max_bytes = 1024 * 1024;
-        let wrong_table = scanner
-            .read_live_series_tags(
-                &[job_id],
-                logical_region_id.table_id() + 1,
-                &pool,
-                max_bytes,
-            )
-            .await
-            .unwrap();
-        assert!(
-            wrong_table.is_none(),
-            "the injected table id restriction must match exactly"
-        );
-        assert_eq!(0, pool.reserved());
-        let materialized = scanner
-            .read_live_series_tags(&[job_id], logical_region_id.table_id(), &pool, max_bytes)
-            .await
-            .unwrap()
-            .expect("live narthex series indexes answer the metadata-only scan");
-        let store_api::region_engine::LiveSeriesTagBatches {
-            batches,
-            reservation,
-        } = materialized;
-        assert_eq!(pool.reserved(), reservation.size());
-        assert_eq!(batches.len(), 1);
-        let batch = &batches[0].batch;
-        assert_eq!(batch.num_rows(), 1);
-        let table_ids = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<UInt32Array>()
-            .unwrap();
-        let jobs = batch
-            .column(1)
+    async fn collect_metadata_tag_batches(
+        env: &TestEnv,
+        region_id: RegionId,
+        request: ScanRequest,
+    ) -> std::result::Result<Vec<common_recordbatch::RecordBatch>, BoxedError> {
+        let mut scanner = env.metric().handle_query(region_id, request).await?;
+        let ranges = scanner
+            .properties()
+            .partitions
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        let prepared = if ranges.len() >= 2 {
+            let mid = ranges.len() / 2;
+            vec![ranges[..mid].to_vec(), ranges[mid..].to_vec()]
+        } else {
+            vec![ranges]
+        };
+        let partitions = prepared.len();
+        scanner.prepare(
+            PrepareRequest::default()
+                .with_ranges(prepared)
+                .with_target_partitions(partitions),
+        )?;
+        let metrics = ExecutionPlanMetricsSet::default();
+        let context = QueryScanContext::default();
+        let mut batches = Vec::new();
+        for partition in 0..partitions {
+            let stream = scanner.scan_partition(&context, &metrics, partition)?;
+            batches.extend(
+                stream
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .map_err(BoxedError::new)?,
+            );
+        }
+        Ok(batches)
+    }
+
+    fn string_tag_values(batch: &common_recordbatch::RecordBatch, name: &str) -> Vec<String> {
+        use datatypes::arrow::array::StringArray;
+        use datatypes::arrow::compute::cast;
+        use datatypes::arrow::datatypes::DataType;
+
+        let array = batch.column_by_name(name).unwrap();
+        let array = cast(array.as_ref(), &DataType::Utf8).unwrap();
+        array
             .as_any()
             .downcast_ref::<StringArray>()
-            .unwrap();
-        assert_eq!(table_ids.value(0), logical_region_id.table_id());
-        assert_eq!(jobs.value(0), "a");
-        drop(batches);
-        drop(reservation);
-        assert_eq!(0, pool.reserved());
-
-        let materialized = scanner
-            .read_live_series_tags_by_table_ids(
-                &[job_id],
-                &[logical_region_id.table_id()],
-                &pool,
-                max_bytes,
-            )
-            .await
             .unwrap()
-            .expect("the exact allowed table id answers from live indexes");
-        assert_eq!(materialized.batches.len(), 1);
-        assert_eq!(materialized.batches[0].batch.num_rows(), 1);
-        drop(materialized);
-        assert_eq!(0, pool.reserved());
-        assert!(
-            scanner
-                .read_live_series_tags_by_table_ids(
-                    &[job_id],
-                    &[logical_region_id.table_id() + 1],
-                    &pool,
-                    max_bytes,
-                )
-                .await
-                .unwrap()
-                .is_none(),
-            "an allowed table id set that does not match the restriction must refuse"
-        );
-        assert!(
-            scanner
-                .read_live_series_tags_by_table_ids(&[job_id], &[], &pool, max_bytes)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(0, pool.reserved());
+            .iter()
+            .map(|value| value.unwrap().to_string())
+            .collect()
+    }
+
+    fn u32_values(batch: &common_recordbatch::RecordBatch, name: &str) -> Vec<u32> {
+        use datatypes::arrow::array::UInt32Array;
+
+        batch
+            .column_by_name(name)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .unwrap()
+            .values()
+            .to_vec()
     }
 
     #[tokio::test]
-    async fn test_narthex_logical_scan_reads_unflushed_live_series_tags() {
+    async fn test_narthex_logical_metadata_tag_scan_reads_live_series_tags() {
         use datafusion::logical_expr::{col, lit};
-        use datatypes::arrow::array::{StringArray, UInt32Array};
+        use datatypes::arrow::datatypes::DataType;
 
-        let env = TestEnv::new().await;
+        let env = narthex_test_env().await;
         let physical_region_id = env.default_physical_region_id();
-        env.create_narthex_physical_region(
-            physical_region_id,
-            &TestEnv::default_table_dir(),
-            vec![
-                ("sst_format".to_string(), "narthex".to_string()),
-                (
-                    "memtable.bulk.encode_row_threshold".to_string(),
-                    "1000".to_string(),
-                ),
-                (
-                    "memtable.bulk.encode_bytes_threshold".to_string(),
-                    "1000000".to_string(),
-                ),
-            ],
-        )
-        .await;
         let logical_a = env.default_logical_region_id();
         let logical_b = RegionId::new(1024, logical_a.region_number());
         for logical in [logical_a, logical_b] {
@@ -992,34 +926,8 @@ mod test {
                 .await
                 .unwrap();
         }
-        let put = |job: &str, ts: i64| {
-            RegionRequest::Put(RegionPutRequest {
-                skip_wal: false,
-                rows: Rows {
-                    schema: row_schema_with_tags(&["job"]),
-                    rows: vec![Row {
-                        values: vec![
-                            Value {
-                                value_data: Some(ValueData::TimestampMillisecondValue(ts)),
-                            },
-                            Value {
-                                value_data: Some(ValueData::F64Value(ts as f64)),
-                            },
-                            Value {
-                                value_data: Some(ValueData::StringValue(job.to_string())),
-                            },
-                        ],
-                    }],
-                },
-                hint: None,
-                partition_expr_version: None,
-            })
-        };
-        for (logical, job, ts) in [(logical_a, "a", 0i64), (logical_b, "b", 0i64)] {
-            env.metric()
-                .handle_request(logical, put(job, ts))
-                .await
-                .unwrap();
+        for (logical, job) in [(logical_a, "a"), (logical_b, "b")] {
+            put_job_row(&env, logical, job, 0).await;
         }
         let logical_metadata = env
             .metric()
@@ -1028,53 +936,39 @@ mod test {
             .await
             .unwrap();
         let job_index = logical_metadata.column_index_by_name("job").unwrap();
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
-        let max_bytes = 1024 * 1024;
-        let mut scanner = env
-            .metric()
-            .handle_query(
-                logical_a,
-                ScanRequest {
-                    projection: Some(vec![job_index]),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        let job_id = scanner.metadata().column_by_name("job").unwrap().column_id;
-        let materialized = scanner
-            .read_live_series_tags(&[job_id], logical_a.table_id(), &pool, max_bytes)
-            .await
-            .unwrap()
-            .expect("unflushed memtable keys answer without any flushed file or index");
-        let store_api::region_engine::LiveSeriesTagBatches {
-            batches,
-            reservation,
-        } = materialized;
-        assert_eq!(pool.reserved(), reservation.size());
-        let mut jobs = Vec::new();
-        for materialized in &batches {
-            let batch = &materialized.batch;
-            let table_ids = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<UInt32Array>()
-                .unwrap();
-            let job_values = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            for row in 0..batch.num_rows() {
-                assert_eq!(table_ids.value(row), logical_a.table_id());
-                jobs.push(job_values.value(row).to_string());
-            }
-        }
-        assert_eq!(vec!["a".to_string()], jobs);
-        drop(batches);
-        drop(reservation);
-        drop(scanner);
-        assert_eq!(0, pool.reserved());
+
+        // Unflushed memtable keys answer the logical metadata read before any flush.
+        let batches = collect_metadata_tag_batches(
+            &env,
+            logical_a,
+            ScanRequest {
+                projection: Some(vec![job_index]),
+                metadata_tag_scan: Some(MetadataTagScan::Logical(logical_a.table_id())),
+                preserve_pk_dictionary_encoding: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let schema = batches[0].df_record_batch().schema();
+        assert_eq!(
+            schema
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str())
+                .collect::<Vec<_>>(),
+            vec!["job"]
+        );
+        assert_eq!(
+            schema.field_with_name("job").unwrap().data_type(),
+            &DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8))
+        );
+        let mut jobs = batches
+            .iter()
+            .flat_map(|batch| string_tag_values(batch, "job"))
+            .collect::<Vec<_>>();
+        jobs.sort();
+        assert_eq!(jobs, vec!["a".to_string()]);
 
         env.metric()
             .handle_request(
@@ -1083,134 +977,230 @@ mod test {
             )
             .await
             .unwrap();
-        for (logical, job, ts) in [(logical_a, "c", 1i64), (logical_b, "d", 1i64)] {
+        for (logical, job, ts) in [(logical_a, "c", 1), (logical_b, "d", 1)] {
+            put_job_row(&env, logical, job, ts).await;
+        }
+
+        // The flushed index and unflushed memtable keys answer together, split
+        // across two nonempty prepared partitions and read once each.
+        let batches = collect_metadata_tag_batches(
+            &env,
+            logical_a,
+            ScanRequest {
+                projection: Some(vec![job_index]),
+                metadata_tag_scan: Some(MetadataTagScan::Logical(logical_a.table_id())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            batches[0]
+                .df_record_batch()
+                .schema()
+                .field_with_name("job")
+                .unwrap()
+                .data_type(),
+            &DataType::Utf8
+        );
+        let mut jobs = batches
+            .iter()
+            .flat_map(|batch| string_tag_values(batch, "job"))
+            .collect::<Vec<_>>();
+        jobs.sort();
+        assert_eq!(jobs, vec!["a".to_string(), "c".to_string()]);
+
+        let batches = collect_metadata_tag_batches(
+            &env,
+            logical_a,
+            ScanRequest {
+                projection: Some(vec![job_index]),
+                filters: vec![col("job").eq(lit("c"))],
+                metadata_tag_scan: Some(MetadataTagScan::Logical(logical_a.table_id())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let jobs = batches
+            .iter()
+            .flat_map(|batch| string_tag_values(batch, "job"))
+            .collect::<Vec<_>>();
+        assert_eq!(jobs, vec!["c".to_string()]);
+
+        // Zero tag projection enumerates distinct series without output columns.
+        let batches = collect_metadata_tag_batches(
+            &env,
+            logical_a,
+            ScanRequest {
+                projection: Some(vec![]),
+                metadata_tag_scan: Some(MetadataTagScan::Logical(logical_a.table_id())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(batches.iter().all(|batch| batch.num_columns() == 0));
+        assert_eq!(
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            2
+        );
+
+        let error = collect_metadata_tag_batches(
+            &env,
+            logical_a,
+            ScanRequest {
+                projection: Some(vec![job_index]),
+                metadata_tag_scan: Some(MetadataTagScan::Logical(logical_a.table_id() + 1)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("a mismatched logical table id must not fall back to sample rows");
+        assert!(
+            matches!(
+                error.status_code(),
+                StatusCode::InvalidArguments | StatusCode::Unsupported
+            ),
+            "unexpected metadata tag scan refusal: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_narthex_physical_metadata_tag_scan_reads_live_series_tags() {
+        use datafusion::logical_expr::{col, lit};
+        use datatypes::arrow::datatypes::DataType;
+
+        let env = narthex_test_env().await;
+        let physical_region_id = env.default_physical_region_id();
+        let logical_a = env.default_logical_region_id();
+        let logical_b = RegionId::new(1024, logical_a.region_number());
+        for logical in [logical_a, logical_b] {
             env.metric()
-                .handle_request(logical, put(job, ts))
+                .handle_request(
+                    logical,
+                    RegionRequest::Create(create_logical_region_request(
+                        &["job"],
+                        physical_region_id,
+                        &format!("logical/{}", logical.table_id()),
+                    )),
+                )
                 .await
                 .unwrap();
         }
-        let mut scanner = env
-            .metric()
-            .handle_query(
-                logical_a,
-                ScanRequest {
-                    projection: Some(vec![job_index]),
-                    ..Default::default()
-                },
+        for (logical, job, ts) in [(logical_a, "a", 0), (logical_b, "b", 0)] {
+            put_job_row(&env, logical, job, ts).await;
+        }
+        env.metric()
+            .handle_request(
+                physical_region_id,
+                RegionRequest::Flush(RegionFlushRequest::default()),
             )
             .await
             .unwrap();
-        let materialized = scanner
-            .read_live_series_tags(&[job_id], logical_a.table_id(), &pool, max_bytes)
-            .await
-            .unwrap()
-            .expect("the flushed index and unflushed memtable keys answer together");
-        let store_api::region_engine::LiveSeriesTagBatches {
-            batches,
-            reservation,
-        } = materialized;
-        assert_eq!(pool.reserved(), reservation.size());
-        let mut jobs = Vec::new();
-        for materialized in &batches {
-            let batch = &materialized.batch;
-            let table_ids = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<UInt32Array>()
-                .unwrap();
-            let job_values = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            for row in 0..batch.num_rows() {
-                assert_eq!(table_ids.value(row), logical_a.table_id());
-                jobs.push(job_values.value(row).to_string());
-            }
-        }
-        jobs.sort();
-        assert_eq!(vec!["a".to_string(), "c".to_string()], jobs);
-        drop(batches);
-        drop(reservation);
-        assert_eq!(0, pool.reserved());
 
-        let mut scanner = env
+        let physical_metadata = env
             .metric()
-            .handle_query(
-                logical_a,
-                ScanRequest {
-                    projection: Some(vec![job_index]),
-                    filters: vec![col("job").eq(lit("c"))],
-                    ..Default::default()
-                },
-            )
+            .inner
+            .load_region_metadata(physical_region_id)
             .await
             .unwrap();
-        let materialized = scanner
-            .read_live_series_tags(&[job_id], logical_a.table_id(), &pool, max_bytes)
-            .await
-            .unwrap()
-            .expect("the tag matcher evaluates unflushed memtable keys");
-        let store_api::region_engine::LiveSeriesTagBatches {
-            batches,
-            reservation,
-        } = materialized;
-        assert_eq!(pool.reserved(), reservation.size());
-        let mut jobs = Vec::new();
-        for materialized in &batches {
-            let batch = &materialized.batch;
-            let job_values = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            for row in 0..batch.num_rows() {
-                jobs.push(job_values.value(row).to_string());
-            }
-        }
-        assert_eq!(vec!["c".to_string()], jobs);
-        drop(batches);
-        drop(reservation);
-        assert_eq!(0, pool.reserved());
+        let table_id_index = physical_metadata
+            .column_index_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+            .unwrap();
+        let job_index = physical_metadata.column_index_by_name("job").unwrap();
+        let table_id_column = col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME);
+        let table_a = logical_a.table_id();
+        let table_b = logical_b.table_id();
 
-        let mut scanner = env
-            .metric()
-            .handle_query(
-                logical_a,
-                ScanRequest {
-                    projection: Some(vec![job_index]),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        let materialized = scanner
-            .read_live_series_tags(&[], logical_a.table_id(), &pool, max_bytes)
-            .await
-            .unwrap()
-            .expect("zero tags work for unflushed and flushed keys");
-        let store_api::region_engine::LiveSeriesTagBatches {
-            batches,
-            reservation,
-        } = materialized;
-        let mut rows = 0;
-        for materialized in &batches {
-            let batch = &materialized.batch;
-            assert_eq!(1, batch.schema().fields().len());
-            let table_ids = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<UInt32Array>()
-                .unwrap();
-            for row in 0..batch.num_rows() {
-                assert_eq!(table_ids.value(row), logical_a.table_id());
-                rows += 1;
-            }
-        }
-        assert_eq!(2, rows);
-        drop(batches);
-        drop(reservation);
-        assert_eq!(0, pool.reserved());
+        // An exact `__table_id == id` filter pairs with `Physical(vec![id])`.
+        let batches = collect_metadata_tag_batches(
+            &env,
+            physical_region_id,
+            ScanRequest {
+                projection: Some(vec![table_id_index, job_index]),
+                filters: vec![table_id_column.clone().eq(lit(table_a))],
+                metadata_tag_scan: Some(MetadataTagScan::Physical(vec![table_a])),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut rows = batches
+            .iter()
+            .flat_map(|batch| {
+                u32_values(batch, DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                    .into_iter()
+                    .zip(string_tag_values(batch, "job"))
+            })
+            .collect::<Vec<_>>();
+        rows.sort();
+        assert_eq!(rows, vec![(table_a, "a".to_string())]);
+
+        // Multiple allowed table ids pair with an `IN` restriction.
+        let batches = collect_metadata_tag_batches(
+            &env,
+            physical_region_id,
+            ScanRequest {
+                projection: Some(vec![table_id_index, job_index]),
+                filters: vec![
+                    table_id_column
+                        .clone()
+                        .in_list(vec![lit(table_a), lit(table_b)], false),
+                ],
+                metadata_tag_scan: Some(MetadataTagScan::Physical(vec![table_a, table_b])),
+                preserve_pk_dictionary_encoding: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let schema = batches[0].df_record_batch().schema();
+        assert_eq!(
+            schema
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str())
+                .collect::<Vec<_>>(),
+            vec![DATA_SCHEMA_TABLE_ID_COLUMN_NAME, "job"]
+        );
+        assert_eq!(
+            schema.field_with_name("job").unwrap().data_type(),
+            &DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8))
+        );
+        let mut rows = batches
+            .iter()
+            .flat_map(|batch| {
+                u32_values(batch, DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                    .into_iter()
+                    .zip(string_tag_values(batch, "job"))
+            })
+            .collect::<Vec<_>>();
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec![(table_a, "a".to_string()), (table_b, "b".to_string())]
+        );
+
+        let error = collect_metadata_tag_batches(
+            &env,
+            physical_region_id,
+            ScanRequest {
+                projection: Some(vec![table_id_index, job_index]),
+                filters: vec![table_id_column.eq(lit(table_a))],
+                metadata_tag_scan: Some(MetadataTagScan::Physical(vec![table_b])),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("a mismatched physical table id set must not fall back to sample rows");
+        assert!(
+            matches!(
+                error.status_code(),
+                StatusCode::InvalidArguments | StatusCode::Unsupported
+            ),
+            "unexpected metadata tag scan refusal: {error}"
+        );
     }
 
     /// Writes the same rows to every logical region in four flushes, then

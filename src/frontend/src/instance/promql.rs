@@ -763,7 +763,8 @@ impl Instance {
             end,
         )
         .context(PrometheusLabelValuesQueryPlanSnafu)?;
-        self.execute_distinct_query(logical_plan, ctx).await
+        self.execute_distinct_query(logical_plan, &metadata_label_query_context(ctx))
+            .await
     }
 
     async fn scan_physical_label_names(
@@ -788,7 +789,8 @@ impl Instance {
             end,
         )
         .context(PrometheusLabelValuesQueryPlanSnafu)?;
-        self.execute_distinct_query(logical_plan, ctx).await
+        self.execute_distinct_query(logical_plan, &metadata_label_query_context(ctx))
+            .await
     }
 
     /// Returns the `__table_id`s of `physical` carrying a row that matches every

@@ -55,8 +55,8 @@ use crate::error::{Result, UnsupportedOperationSnafu};
 use crate::flush::WriteBufferManagerRef;
 use crate::memtable::bulk::context::BulkIterContext;
 use crate::memtable::bulk::part::{
-    BulkPart, BulkPartEncodeMetrics, BulkPartEncoder, MultiBulkPart, UnorderedPart,
-    should_prune_bulk_part,
+    BulkMetadataKeySource, BulkPart, BulkPartEncodeMetrics, BulkPartEncoder, MultiBulkPart,
+    UnorderedPart, should_prune_bulk_part,
 };
 use crate::memtable::bulk::part_reader::BulkPartBatchIter;
 use crate::memtable::stats::WriteMetrics;
@@ -68,6 +68,7 @@ use crate::memtable::{
 };
 use crate::read::flat_dedup::{FlatDedupIterator, FlatLastNonNull, FlatLastRow};
 use crate::read::flat_merge::FlatMergeIterator;
+use crate::read::scan_region::PredicateGroup;
 use crate::region::options::MergeMode;
 use crate::sst::parquet::flat_format::field_column_start;
 use crate::sst::parquet::{DEFAULT_ROW_GROUP_SIZE, row_group_size_for};
@@ -749,6 +750,40 @@ impl Memtable for BulkMemtable {
         Ok(MemtableRanges { ranges })
     }
 
+    fn metadata_ranges(&self) -> Result<MemtableRanges> {
+        let mut ranges = BTreeMap::new();
+        let mut range_id = 0;
+        let bulk_parts = self.parts.read().unwrap();
+        if !bulk_parts.unordered_part.is_empty() {
+            let stats = bulk_parts.unordered_part.to_memtable_stats(&self.metadata);
+            let builder = MetadataRangeIterBuilder {
+                keys: bulk_parts.unordered_part.metadata_key_sources(),
+                _charges: bulk_parts.unordered_charges.clone(),
+            };
+            ranges.insert(
+                range_id,
+                metadata_range(self.id, builder, stats, self.append_mode),
+            );
+            range_id += 1;
+        }
+        for part_wrapper in &bulk_parts.parts {
+            if part_wrapper.part.num_rows() == 0 {
+                continue;
+            }
+            let stats = part_wrapper.part.to_memtable_stats(&self.metadata);
+            let builder = MetadataRangeIterBuilder {
+                keys: part_wrapper.part.metadata_key_sources(),
+                _charges: vec![part_wrapper.charge.clone()],
+            };
+            ranges.insert(
+                range_id,
+                metadata_range(self.id, builder, stats, self.append_mode),
+            );
+            range_id += 1;
+        }
+        Ok(MemtableRanges { ranges })
+    }
+
     fn is_empty(&self) -> bool {
         let bulk_parts = self.parts.read().unwrap();
         bulk_parts.is_empty()
@@ -1147,6 +1182,51 @@ impl IterBuilder for MultiBulkRangeIterBuilder {
     }
 }
 
+/// Iterator builder for metadata-only bulk ranges.
+struct MetadataRangeIterBuilder {
+    keys: Option<Vec<BulkMetadataKeySource>>,
+    /// Keeps the write buffer charged for the parts while the range is alive.
+    _charges: Vec<Arc<MemoryCharge>>,
+}
+
+impl IterBuilder for MetadataRangeIterBuilder {
+    fn primary_keys(&self) -> Option<crate::memtable::BoxedPrimaryKeyIterator> {
+        let iterators = self
+            .keys
+            .as_ref()?
+            .iter()
+            .map(BulkMetadataKeySource::primary_keys)
+            .collect::<Option<Vec<_>>>()?;
+        Some(Box::new(iterators.into_iter().flatten()))
+    }
+
+    fn build(&self, _metrics: Option<MemScanMetrics>) -> Result<BoxedBatchIterator> {
+        UnsupportedOperationSnafu {
+            err_msg: "BatchIterator is not supported for metadata-only bulk ranges",
+        }
+        .fail()
+    }
+}
+
+fn metadata_range(
+    id: MemtableId,
+    builder: MetadataRangeIterBuilder,
+    stats: MemtableStats,
+    has_fixed_rows: bool,
+) -> MemtableRange {
+    let captured = stats.time_range();
+    let context = Arc::new(MemtableRangeContext::new(
+        id,
+        Box::new(builder),
+        PredicateGroup::default(),
+    ));
+    let range = MemtableRange::new(context, stats).with_has_fixed_rows(has_fixed_rows);
+    match captured {
+        Some(time_range) => range.with_captured_time_range(time_range),
+        None => range,
+    }
+}
+
 /// Iterator builder for encoded bulk range
 struct EncodedBulkRangeIterBuilder {
     file_id: FileId,
@@ -1398,6 +1478,17 @@ impl PartToMerge {
             PartToMerge::Bulk { part, .. } => part.to_memtable_stats(region_metadata),
             PartToMerge::Multi { part, .. } => part.to_memtable_stats(region_metadata),
             PartToMerge::Encoded { part, .. } => part.to_memtable_stats(),
+        }
+    }
+
+    /// Returns the primary-key-only sources of this part.
+    fn metadata_key_sources(&self) -> Option<Vec<BulkMetadataKeySource>> {
+        match self {
+            PartToMerge::Bulk { part, .. } => part.metadata_key_sources(),
+            PartToMerge::Multi { part, .. } => part.metadata_key_sources(),
+            PartToMerge::Encoded { part, .. } => {
+                Some(vec![BulkMetadataKeySource::Encoded(part.clone())])
+            }
         }
     }
 
@@ -3477,6 +3568,62 @@ mod tests {
             assert!(batch.num_rows() > 0);
         }
         assert_eq!(3, total_rows);
+    }
+
+    #[test]
+    fn test_metadata_ranges_keep_unordered_keys_without_sorting_or_samples() {
+        let metadata = metadata_for_test();
+        let memtable = BulkMemtable::new(
+            1006,
+            BulkMemtableConfig::default(),
+            metadata,
+            None,
+            None,
+            false,
+            MergeMode::LastRow,
+        );
+        memtable.set_unordered_part_threshold(10);
+        memtable.set_unordered_part_compact_threshold(usize::MAX);
+
+        let first =
+            create_bulk_part_with_converter("z", 1, vec![2000], vec![Some(1.0)], 10).unwrap();
+        let second =
+            create_bulk_part_with_converter("a", 2, vec![1000], vec![Some(2.0)], 20).unwrap();
+        let first_keys = crate::memtable::bulk::part::bulk_primary_keys(&first.batch)
+            .unwrap()
+            .collect::<Vec<_>>();
+        let second_keys = crate::memtable::bulk::part::bulk_primary_keys(&second.batch)
+            .unwrap()
+            .collect::<Vec<_>>();
+        memtable.write_bulk(first).unwrap();
+        memtable.write_bulk(second).unwrap();
+
+        let ranges = memtable.metadata_ranges().unwrap();
+        assert_eq!(1, ranges.ranges.len());
+        let range = ranges.ranges.values().next().unwrap();
+        assert_eq!(2, range.stats().num_rows());
+        assert_eq!(
+            Some((
+                Timestamp::new_millisecond(1000),
+                Timestamp::new_millisecond(2000)
+            )),
+            range.stats().time_range()
+        );
+        assert_eq!(range.stats().time_range(), range.captured_time_range());
+        let mut expected = first_keys;
+        expected.extend(second_keys);
+        let keys = range.primary_keys().unwrap().collect::<Vec<_>>();
+        assert_eq!(
+            expected, keys,
+            "metadata keys keep every unordered part key"
+        );
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_ne!(sorted, keys, "metadata keys are not sorted");
+
+        let parts = memtable.parts.read().unwrap();
+        assert_eq!(2, parts.unordered_part.num_parts());
+        assert!(parts.parts.is_empty());
     }
 
     /// Helper to create a BulkPartWrapper from a BulkPart.
