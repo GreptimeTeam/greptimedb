@@ -209,25 +209,27 @@ fn time_range_to_predicate(
         .unwrap()
         .unit();
 
+    // These are schema column names, not SQL identifiers: `col` would re-parse and
+    // lowercase them, so a mixed-case time index column would not be found.
     let exprs = match (range.start(), range.end()) {
         (Some(start), Some(end)) => {
             vec![
-                datafusion_expr::col(ts_col.column_schema.name.clone())
+                datafusion_expr::ident(ts_col.column_schema.name.clone())
                     .gt_eq(ts_to_lit(*start, ts_col_unit)?),
-                datafusion_expr::col(ts_col.column_schema.name.clone())
+                datafusion_expr::ident(ts_col.column_schema.name.clone())
                     .lt(ts_to_lit(*end, ts_col_unit)?),
             ]
         }
         (Some(start), None) => {
             vec![
-                datafusion_expr::col(ts_col.column_schema.name.clone())
+                datafusion_expr::ident(ts_col.column_schema.name.clone())
                     .gt_eq(ts_to_lit(*start, ts_col_unit)?),
             ]
         }
 
         (None, Some(end)) => {
             vec![
-                datafusion_expr::col(ts_col.column_schema.name.clone())
+                datafusion_expr::ident(ts_col.column_schema.name.clone())
                     .lt(ts_to_lit(*end, ts_col_unit)?),
             ]
         }
@@ -260,12 +262,229 @@ fn ts_to_lit(ts: Timestamp, ts_col_unit: TimeUnit) -> Result<Expr> {
 #[cfg(test)]
 mod tests {
     use api::v1::Rows;
+    use common_recordbatch::RecordBatches;
+    use datatypes::arrow::array::AsArray;
+    use datatypes::arrow::datatypes::TimestampMillisecondType;
     use store_api::region_engine::RegionEngine;
-    use store_api::region_request::{RegionFlushRequest, RegionRequest};
-    use store_api::storage::RegionId;
+    use store_api::region_request::{
+        RegionCompactRequest, RegionCreateRequest, RegionFlushRequest, RegionRequest,
+    };
+    use store_api::storage::{RegionId, ScanRequest};
 
     use super::*;
     use crate::test_util::{CreateRequestBuilder, TestEnv, put_rows, rows_schema};
+
+    fn rename_time_index_column(
+        mut request: RegionCreateRequest,
+        name: &str,
+    ) -> RegionCreateRequest {
+        use api::v1::SemanticType;
+
+        request
+            .column_metadatas
+            .iter_mut()
+            .find(|column| column.semantic_type == SemanticType::Timestamp)
+            .unwrap()
+            .column_schema
+            .name = name.to_string();
+        request
+    }
+
+    /// One row per timestamp, all under tag `"a"`.
+    fn rows_at(timestamps_millis: &[i64]) -> Vec<api::v1::Row> {
+        use api::v1::helper::row;
+        use api::v1::value::ValueData;
+
+        timestamps_millis
+            .iter()
+            .map(|ts| {
+                row(vec![
+                    ValueData::StringValue("a".to_string()),
+                    ValueData::F64Value(1.0),
+                    ValueData::TimestampMillisecondValue(*ts),
+                ])
+            })
+            .collect()
+    }
+
+    /// Reads one flushed SST once per window and asserts each read returns only its window.
+    async fn assert_window_reads_split_by_ts_name(ts_name: &str) {
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(Default::default()).await;
+        let region_id = RegionId::new(1, 1);
+        let request = rename_time_index_column(CreateRequestBuilder::new().build(), ts_name);
+        let schema = rows_schema(&request);
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        // 3599s and 3600s, in one row group.
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema,
+                rows: rows_at(&[3_599_000, 3_600_000]),
+            },
+        )
+        .await;
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Flush(RegionFlushRequest::default()),
+            )
+            .await
+            .unwrap();
+
+        let region = engine.get_region(region_id).unwrap();
+        let version = region.version();
+        let inputs: Vec<_> = version.ssts.levels()[0].files().cloned().collect();
+        assert_eq!(1, inputs.len());
+        assert_eq!(1, inputs[0].meta_ref().num_row_groups);
+
+        for (window, expected) in [((0, 3_600), vec![3_599]), ((3_600, 7_200), vec![3_600])] {
+            let mut source = CompactionSstReaderBuilder {
+                metadata: version.metadata.clone(),
+                sst_layer: region.access_layer.clone(),
+                cache: engine.cache_manager(),
+                inputs: &inputs,
+                append_mode: false,
+                filter_deleted: true,
+                time_range: TimestampRange::new(
+                    Timestamp::new_second(window.0),
+                    Timestamp::new_second(window.1),
+                ),
+                merge_mode: MergeMode::LastRow,
+            }
+            .build_flat_sst_reader()
+            .await
+            .unwrap();
+
+            let mut seconds = Vec::new();
+            while let Some(batch) = source.next_batch().await.unwrap() {
+                let ts_col = batch
+                    .column_by_name(ts_name)
+                    .unwrap()
+                    .as_primitive::<TimestampMillisecondType>();
+                seconds.extend(ts_col.values().iter().map(|value| value / 1_000));
+            }
+            assert_eq!(
+                expected, seconds,
+                "window {window:?} of a time index column named {ts_name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_compaction_reader_window_bounds_mixed_case_ts_name() {
+        assert_window_reads_split_by_ts_name("ARCHITeCTO").await;
+    }
+
+    #[tokio::test]
+    async fn test_strict_window_outputs_are_disjoint() {
+        const HOUR_MILLIS: i64 = 3_600_000;
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(Default::default()).await;
+        let region_id = RegionId::new(1, 1);
+        let request = rename_time_index_column(
+            CreateRequestBuilder::new()
+                .insert_option("append_mode", "true")
+                .build(),
+            "ARCHITeCTO",
+        );
+        let schema = rows_schema(&request);
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        // 10:10, 11:10 and 12:10 UTC in one flushed SST.
+        let keys = [36_600_000_i64, 40_200_000, 43_800_000];
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema,
+                rows: rows_at(&keys),
+            },
+        )
+        .await;
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Flush(RegionFlushRequest::default()),
+            )
+            .await
+            .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+        assert_eq!(1, region.version().ssts.levels()[0].files().count());
+
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Compact(RegionCompactRequest {
+                    options: api::v1::region::compact_request::Options::StrictWindow(
+                        api::v1::region::StrictWindow {
+                            window_seconds: 3_600,
+                        },
+                    ),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+        let version = region.version();
+        assert!(version.ssts.levels()[0].files.is_empty());
+        let outputs: Vec<_> = version.ssts.levels()[1].files().cloned().collect();
+        assert_eq!(3, outputs.len(), "{outputs:?}");
+        let mut hours = Vec::with_capacity(outputs.len());
+        let mut ranges = Vec::with_capacity(outputs.len());
+        for file in &outputs {
+            let (min, max) = file.time_range();
+            let min = min.convert_to(TimeUnit::Millisecond).unwrap().value();
+            let max = max.convert_to(TimeUnit::Millisecond).unwrap().value();
+            assert_eq!(
+                min.div_euclid(HOUR_MILLIS),
+                max.div_euclid(HOUR_MILLIS),
+                "{file:?} spans two window hours"
+            );
+            hours.push(min.div_euclid(HOUR_MILLIS));
+            ranges.push((min, max));
+        }
+        hours.sort_unstable();
+        assert_eq!(vec![10, 11, 12], hours, "each output holds one hour");
+        ranges.sort_unstable();
+        assert!(
+            ranges.windows(2).all(|pair| pair[0].1 <= pair[1].0),
+            "output windows overlap: {ranges:?}"
+        );
+
+        let stream = engine
+            .scan_to_stream(region_id, ScanRequest::default())
+            .await
+            .unwrap();
+        let batches = RecordBatches::try_collect(stream).await.unwrap();
+        let mut read_back = Vec::new();
+        for batch in batches {
+            let tags = batch.column_by_name("tag_0").unwrap();
+            let ts_col = batch
+                .column_by_name("ARCHITeCTO")
+                .unwrap()
+                .as_primitive::<TimestampMillisecondType>();
+            for row in 0..batch.num_rows() {
+                read_back.push((
+                    datatypes::arrow_array::string_array_value_at_index(tags, row)
+                        .unwrap()
+                        .to_string(),
+                    ts_col.value(row),
+                ));
+            }
+        }
+        read_back.sort_unstable();
+        let mut expected: Vec<_> = keys.iter().map(|ts| ("a".to_string(), *ts)).collect();
+        expected.sort_unstable();
+        assert_eq!(expected, read_back, "each key must be read back once");
+    }
 
     #[tokio::test]
     async fn test_compaction_counts_decoded_values() {
