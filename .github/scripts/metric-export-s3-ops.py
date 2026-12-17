@@ -22,10 +22,13 @@
 
 import argparse
 from decimal import Decimal, InvalidOperation
+import http.client
 import json
 import os
 from pathlib import Path
 import re
+import stat
+import sys
 import time
 import urllib.request
 
@@ -34,6 +37,7 @@ OTHER_RESERVE_USD = Decimal("1.50")
 PROVISION_MINUTES = 45
 QUEUE_MINUTES = 10
 CLEANUP_MINUTES = 20
+MAX_API_ERRORS = 5
 # Local NVMe instance store, GiB.
 INSTANCE_DISK_GIB = {"c6id.2xlarge": 441, "c6id.4xlarge": 884}
 SPILL_LIMIT_GIB = 200
@@ -93,8 +97,8 @@ def plan(env):
         return result
     if env["INSTANCE_TYPE"] not in INSTANCE_DISK_GIB:
         raise ValueError("instance type must be one of " + ", ".join(INSTANCE_DISK_GIB))
-    # The disk holds the dataset, one local export and the spill directory at once; ext4 reserves about 5%.
-    if 2 * result["target_gib"] + SPILL_LIMIT_GIB > INSTANCE_DISK_GIB[env["INSTANCE_TYPE"]] * 0.95:
+    # The disk holds the dataset, one local export and the spill directory at once; ext4 keeps almost 7%.
+    if 2 * result["target_gib"] + SPILL_LIMIT_GIB > INSTANCE_DISK_GIB[env["INSTANCE_TYPE"]] * 0.93:
         raise ValueError("target_gib does not fit the instance's NVMe disk")
     ttl = bounded(env, "JANITOR_TTL_HOURS", 2, 24)
     if ttl * 60 < minutes + 120:
@@ -125,12 +129,17 @@ def client(region, endpoint=None):
 
 
 def entries(s3, bucket, prefix, scope=""):
+    """Every object and every incomplete multipart upload, whose parts no object listing shows."""
     listed = owned_prefix(prefix) + scope
-    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=listed):
-        for item in page.get("Contents", []):
-            if not item["Key"].startswith(listed):
-                raise ValueError("S3 returned an object outside the owned prefix")
-            yield item
+
+    def collect(operation, field):
+        items = [item for page in s3.get_paginator(operation).paginate(Bucket=bucket, Prefix=listed)
+                 for item in page.get(field, [])]
+        if not all(item["Key"].startswith(listed) for item in items):
+            raise ValueError("S3 returned a key outside the owned prefix")
+        return items
+
+    return collect("list_objects_v2", "Contents"), collect("list_multipart_uploads", "Uploads")
 
 
 def inventory(s3, bucket, prefix, cell=None):
@@ -138,13 +147,15 @@ def inventory(s3, bucket, prefix, cell=None):
     if cell is not None and not re.fullmatch(r"[a-z0-9_]+", cell):
         raise ValueError("cell must be lowercase letters, digits and underscores")
     scope = cell + "/" if cell else ""
-    objects = list(entries(s3, bucket, prefix, scope))
+    objects, uploads = entries(s3, bucket, prefix, scope)
     return {"prefix": prefix + scope, "objects": len(objects), "bytes": sum(item["Size"] for item in objects),
+            "incomplete_uploads": len(uploads),
             "measurement": "S3 listing inventory; not request counts or transferred bytes."}
 
 
 def probe(s3, bucket, prefix):
-    if inventory(s3, bucket, prefix)["objects"]:
+    before = inventory(s3, bucket, prefix)
+    if before["objects"] or before["incomplete_uploads"]:
         raise ValueError("run prefix is already occupied; use a fresh workflow attempt")
     key = prefix + "_probe"
     s3.put_object(Bucket=bucket, Key=key, Body=PROBE_BODY)
@@ -161,29 +172,52 @@ def probe(s3, bucket, prefix):
 
 
 def cleanup(s3, bucket, prefix):
-    for item in entries(s3, bucket, prefix):
+    objects, uploads = entries(s3, bucket, prefix)
+    for upload in uploads:
+        s3.abort_multipart_upload(Bucket=bucket, Key=upload["Key"], UploadId=upload["UploadId"])
+    for item in objects:
         s3.delete_object(Bucket=bucket, Key=item["Key"])
     after = inventory(s3, bucket, prefix)
-    if after["objects"]:
+    if after["objects"] or after["incomplete_uploads"]:
         raise RuntimeError("owned S3 prefix is not empty after cleanup")
     return after
 
 
+def result_files(root):
+    def fail(error):
+        raise error
+
+    # Unlike Path.rglob, this fails on a missing root or an unreadable directory.
+    for parent, directories, files in os.walk(root, onerror=fail):
+        for name in directories + files:
+            path = Path(parent, name)
+            mode = path.lstat().st_mode
+            if stat.S_ISREG(mode):
+                yield path
+            elif not stat.S_ISDIR(mode):
+                # The artifact upload follows symlinks, so one could publish a file this scan never read.
+                raise ValueError(f"{path} is neither a regular file nor a directory")
+
+
 def scrub(root, env):
+    """Raises unless every result file was read and holds no credential."""
+    if not env.get("AWS_ACCESS_KEY_ID") or not env.get("AWS_SECRET_ACCESS_KEY"):
+        raise ValueError("credential scan requires both the access key ID and the secret access key")
     secrets = [env[name].encode() for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
                if env.get(name)]
-    if not secrets:
-        raise ValueError("credential scan requires the CI credential environment")
     overlap = max(map(len, secrets)) - 1
-    for result in Path(root).rglob("*"):
-        if result.is_file():
-            with result.open("rb") as stream:
-                previous = b""
-                while chunk := stream.read(1024 * 1024):
-                    data = previous + chunk
-                    if any(secret in data for secret in secrets):
-                        raise ValueError("credential detected in results; artifact upload is blocked")
-                    previous = data[-overlap:] if overlap else b""
+    scanned = 0
+    for result in result_files(root):
+        with result.open("rb") as stream:
+            previous = b""
+            while chunk := stream.read(1024 * 1024):
+                data = previous + chunk
+                if any(secret in data for secret in secrets):
+                    raise ValueError("credential detected in results; artifact upload is blocked")
+                previous = data[-overlap:] if overlap else b""
+        scanned += 1
+    if not scanned:
+        raise ValueError("credential scan found no result files")
 
 
 def wait_for_benchmark(env, started_at):
@@ -197,8 +231,11 @@ def wait_for_benchmark(env, started_at):
         raise ValueError("invalid benchmark allocation start")
     # The allocation timestamp keeps a delayed or retried watcher from extending the deadline. This job starts
     # with the benchmark, so counting from now as well leaves time for cleanup within its own limit.
+    now = time.time()
     deadline = min(started_at + (PROVISION_MINUTES + minutes + QUEUE_MINUTES) * 60,
-                   time.time() + (minutes + QUEUE_MINUTES) * 60)
+                   now + (minutes + QUEUE_MINUTES) * 60)
+    queue_deadline = min(deadline, now + QUEUE_MINUTES * 60)
+    errors = 0
     request = urllib.request.Request(
         f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
         headers={"Authorization": f"Bearer {env['GH_TOKEN']}", "Accept": "application/vnd.github+json",
@@ -207,15 +244,26 @@ def wait_for_benchmark(env, started_at):
         remaining = deadline - time.time()
         if remaining <= 0:
             raise TimeoutError("benchmark allocation deadline reached; proceeding to resource cleanup")
-        # API errors deliberately fail this step: subsequent always() steps clean up immediately.
-        with urllib.request.urlopen(request, timeout=min(15, remaining)) as response:
-            jobs = json.load(response)["jobs"]
-        benchmark = next((job for job in jobs if job["name"] == "benchmark"), None)
-        if benchmark and benchmark["status"] == "completed":
-            return {"benchmark_conclusion": benchmark["conclusion"], "owned_attempt": attempt}
-        remaining = deadline - time.time()
-        if remaining > 0:
-            time.sleep(min(30, remaining))
+        delay = 30
+        try:
+            with urllib.request.urlopen(request, timeout=min(15, remaining)) as response:
+                jobs = json.load(response)["jobs"]
+        except (OSError, http.client.HTTPException, ValueError) as error:
+            errors += 1
+            # Failing this step lets the always() steps after it clean up, which ends a healthy benchmark too.
+            if errors == MAX_API_ERRORS:
+                raise
+            delay = 5 * 2 ** errors
+            print(f"GitHub API error {errors}/{MAX_API_ERRORS}: {error}", file=sys.stderr)
+        else:
+            errors = 0
+            benchmark = next((job for job in jobs if job["name"] == "benchmark"), {})
+            if benchmark.get("status") == "completed":
+                return {"benchmark_conclusion": benchmark["conclusion"], "owned_attempt": attempt}
+            if benchmark.get("status") != "in_progress" and time.time() >= queue_deadline:
+                raise TimeoutError(f"no runner took the benchmark job within {QUEUE_MINUTES} minutes; "
+                                   "proceeding to resource cleanup")
+        time.sleep(max(0, min(delay, deadline - time.time())))
 
 
 def cost(env, started_at):

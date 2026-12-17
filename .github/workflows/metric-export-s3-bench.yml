@@ -27,7 +27,7 @@ on:
         type: number
         default: 183
       target_gib:
-        description: 'Compressed SST size to generate in GiB, 1..200 (at most 109 on c6id.2xlarge); ignored by smoke'
+        description: 'Compressed SST size to generate in GiB, 1..200 (at most 105 on c6id.2xlarge); ignored by smoke'
         type: number
         default: 64
       baseline_timeout_minutes:
@@ -87,6 +87,7 @@ jobs:
       instance_type: ${{ steps.runner.outputs.instance_type }}
       run_id: ${{ steps.identity.outputs.run_id }}
       run_prefix: ${{ steps.identity.outputs.run_prefix }}
+      prefix_owned: ${{ steps.probe.outputs.prefix_owned }}
     steps:
     - uses: actions/checkout@v4
       with:
@@ -106,12 +107,15 @@ jobs:
         echo "run_id=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
         echo "run_prefix=$RUN_PREFIX" >> "$GITHUB_OUTPUT"
     - uses: astral-sh/setup-uv@v6
-    - name: Check S3 access before allocating EC2
+    - name: Check S3 access and claim the empty run prefix before allocating EC2
+      id: probe
       if: ${{ !inputs.smoke }}
       env:
         AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
         AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-      run: uv run greptimedb/.github/scripts/metric-export-s3-ops.py probe
+      run: |
+        uv run greptimedb/.github/scripts/metric-export-s3-ops.py probe
+        echo "prefix_owned=true" >> "$GITHUB_OUTPUT"
     - name: Resolve the benchmark runner
       id: runner
       run: python3 greptimedb/.github/scripts/ci-runner-config.py --provider AWS --instance-type "$INSTANCE_TYPE"
@@ -181,6 +185,16 @@ jobs:
       run: |
         bash greptimedb/.github/scripts/pull-benchmark-image.sh greptime/minio:2024
         docker compose -f greptimedb/tests-integration/fixtures/docker-compose.yml up -d --wait minio
+        for attempt in {1..30}; do
+          if timeout 10 docker compose -f greptimedb/tests-integration/fixtures/docker-compose.yml exec -T minio sh -c '
+            mc alias set local http://127.0.0.1:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" &&
+            mc mb --ignore-existing "local/$1" && mc ls "local/$1"' sh "$S3_BUCKET"; then
+            exit 0
+          fi
+          sleep 2
+        done
+        echo "MinIO did not serve bucket $S3_BUCKET" >&2
+        exit 1
     - name: Mount the temporary local NVMe disk
       if: ${{ !inputs.smoke }}
       run: |
@@ -273,7 +287,7 @@ jobs:
         AWS_EC2_RUN_ID: ${{ needs.validate.outputs.run_id }}
       run: uv run greptimedb/.github/scripts/aws-ec2-runner-teardown.py
     - name: Remove and verify only this run's S3 prefix
-      if: always()
+      if: ${{ always() && needs.validate.outputs.prefix_owned == 'true' }}
       env:
         AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
         AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}

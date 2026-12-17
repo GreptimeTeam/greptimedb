@@ -17,6 +17,7 @@
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import http.client
@@ -31,6 +32,7 @@ import shutil
 import signal
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -50,20 +52,44 @@ SMOKE_TABLES, SMOKE_DAYS, SMOKE_ROWS_PER_UNIT = 50, 7, 500
 ESTIMATED_BYTES_PER_ROW = 9
 ROWS_PER_REQUEST = 50_000
 DDL_BATCH = 100
+SPILL_LIMIT_GIB = 200
+CREDENTIALS_MOUNT = "/run/secrets/aws"
+# One row's hash: the first 17 hex digits of an MD5 over every column, read as decimal so that SQL can sum them.
+# `||` turns a NULL column into a NULL hash, which the sum leaves out.
+ROW_HASH = ("CAST(translate(substr(md5(CAST(ts AS BIGINT) || '|' || host || '|' || instance || '|' || chart || '|' || "
+            "dimension || '|' || greptime_value), 1, 17), 'abcdef', '012345') AS BIGINT)")
 LOCAL_REFERENCE, S3_REFERENCE = "baseline_packed_p1_local", "baseline_packed_7d_c4_s3"
 RESTORE_SOURCE = "candidate_packed_p1_s3"
+
+
+class AbortRun(RuntimeError):
+    """The next cell's result could not be trusted."""
 
 
 def command(args, **kwargs):
     result = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs)
     if result.returncode:
-        # CLI argv and error output can contain storage credentials.
         raise RuntimeError(f"{args[0]} exited with status {result.returncode}")
     return result.stdout
 
 
 def write_json(path, value):
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+
+
+@contextmanager
+def aws_credentials_file(env):
+    """A 0600 AWS credentials file for the containers: `docker create -e` would keep the values in their config."""
+    descriptor, name = tempfile.mkstemp(prefix="metric-export-aws-")
+    try:
+        with os.fdopen(descriptor, "w") as stream:
+            stream.write(f"[default]\naws_access_key_id = {env['AWS_ACCESS_KEY_ID']}\n"
+                         f"aws_secret_access_key = {env['AWS_SECRET_ACCESS_KEY']}\n")
+            if env.get("AWS_SESSION_TOKEN"):
+                stream.write(f"aws_session_token = {env['AWS_SESSION_TOKEN']}\n")
+        yield Path(name)
+    finally:
+        os.unlink(name)
 
 
 # Dataset generation
@@ -86,18 +112,24 @@ def calibrated_rows_per_unit(target_bytes, day_bytes, day_rows, num_days, units)
     return max(1, round((target_bytes - day_bytes) / (num_days - 1) / (day_bytes / day_rows) / units))
 
 
+def span_rows(spans):
+    return sum((stop - start) * (last - first) for _, start, stop, first, last in spans)
+
+
 def plan_requests(weights, series, samples):
-    """Yields lists of (table, first series, last series) holding about ROWS_PER_REQUEST rows."""
+    """Yields lists of (table, series start, series stop, sample start, sample stop), each at most ROWS_PER_REQUEST."""
     step = max(1, ROWS_PER_REQUEST // samples)
     spans, rows = [], 0
     for table, weight in enumerate(weights):
         for start in range(0, weight * series, step):
             stop = min(start + step, weight * series)
-            if spans and rows + (stop - start) * samples > ROWS_PER_REQUEST:
-                yield spans
-                spans, rows = [], 0
-            spans.append((table, start, stop))
-            rows += (stop - start) * samples
+            for first in range(0, samples, ROWS_PER_REQUEST):
+                span = (table, start, stop, first, min(first + ROWS_PER_REQUEST, samples))
+                if spans and rows + span_rows([span]) > ROWS_PER_REQUEST:
+                    yield spans
+                    spans, rows = [], 0
+                spans.append(span)
+                rows += span_rows([span])
     yield spans
 
 
@@ -132,19 +164,22 @@ def labels(table, series):
 
 
 def remote_write_body(day, samples, spans):
-    """Prometheus remote write request with each series' labels once and its samples for one day."""
-    stamps = [b"\x10" + varint(START_MS + day * DAY_MS + sample * DAY_MS // samples) for sample in range(samples)]
-    heads = [bytes([0x12, 9 + len(stamp), 0x09]) for stamp in stamps]
-    request = []
-    for table, start, stop in spans:
-        generator = random.Random(f"{day}/{table}/{start}")
+    """Prometheus remote write request with each span's series and their share of the day's `samples`."""
+    request, window = [], None
+    for table, start, stop, first, last in spans:
+        if window != (first, last):
+            window, count = (first, last), last - first
+            stamps = [b"\x10" + varint(START_MS + day * DAY_MS + sample * DAY_MS // samples)
+                      for sample in range(first, last)]
+            heads = [bytes([0x12, 9 + len(stamp), 0x09]) for stamp in stamps]
+        generator = random.Random(f"{day}/{table}/{start}/{first}")
         for series in range(start, stop):
             encoded = b"".join(field(1, field(1, name.encode()) + field(2, value.encode()))
                                for name, value in labels(table, series).items())
             # A gauge quantized to 1/1000 over 24 random bits: its double does not compress away.
             level = generator.randrange(100_000_000)
-            noise = struct.unpack(f"<{samples}I", generator.randbytes(samples * 4))
-            values = struct.pack(f"<{samples}d", *[(level + (word >> 8)) / 1000 for word in noise])
+            noise = struct.unpack(f"<{count}I", generator.randbytes(count * 4))
+            values = struct.pack(f"<{count}d", *[(level + (word >> 8)) / 1000 for word in noise])
             request.append(field(1, encoded + b"".join(
                 [head + values[at * 8:at * 8 + 8] + stamps[at] for at, head in enumerate(heads)])))
     return snappy(b"".join(request))
@@ -163,11 +198,19 @@ def send_request(port, day, samples, spans):
         finally:
             connection.close()
         if response.status < 300:
-            return sum(stop - start for _, start, stop in spans) * samples
+            return span_rows(spans)
         if response.status < 500 and response.status != 429:
             break
         time.sleep(2 ** attempt)
     raise RuntimeError(f"remote write failed (HTTP {response.status}): {detail[:500]!r}")
+
+
+def fingerprint_query(table):
+    # Offsetting timestamps keeps their sum within 64 bits. The sum of row hashes may wrap: it stays independent of
+    # row order, and unlike the other columns it changes when two rows swap their values.
+    return ("SELECT count(*), CAST(min(ts) AS BIGINT), CAST(max(ts) AS BIGINT), "
+            f"sum(CAST(ts AS BIGINT) - {START_MS}), min(greptime_value), max(greptime_value), sum(greptime_value), "
+            f"sum({ROW_HASH}) FROM {table}")
 
 
 def table_ddl(table):
@@ -319,6 +362,15 @@ def fingerprint_mismatches(source, target):
                   or not all(map(equal, source[table], target[table])))
 
 
+def dataset_warnings(dataset):
+    warnings = []
+    if dataset["sst_count"] != dataset["num_days"]:
+        warnings.append(f"{dataset['sst_count']} SSTs instead of one for each of {dataset['num_days']} days")
+    if dataset["target_ratio"] is not None and abs(dataset["target_ratio"] - 1) > 0.1:
+        warnings.append(f"the dataset is {dataset['target_ratio']:.0%} of its target size")
+    return warnings
+
+
 def throughput(cell):
     if not cell.get("output_bytes") or not cell.get("wall_seconds"):
         return None
@@ -351,9 +403,12 @@ def render_summary(result):
         lines.append(f"- {role}: `{image['reference']}` ({image['version']}, `{image['digest']}`)")
     dataset = result.get("dataset")
     if dataset:
+        target = "" if dataset["target_ratio"] is None else (
+            f" ({dataset['target_ratio']:.1%} of the {dataset['target_gib']:.0f} GiB target)")
         lines.append(f"- dataset: {dataset['num_tables']} logical tables, {dataset['row_count']:,} rows, "
-                     f"{format_bytes(dataset['disk_bytes'])} in {dataset['sst_count']} SSTs, "
-                     f"{dataset['start_time']} to {dataset['end_time']}")
+                     f"{format_bytes(dataset['disk_bytes'])}{target} in {dataset['sst_count']} SSTs for "
+                     f"{dataset['num_days']} days, {dataset['start_time']} to {dataset['end_time']}")
+        lines += [f"- **dataset check failed**: {warning}" for warning in dataset_warnings(dataset)]
     cells = result["cells"]
     by_name = {cell["name"]: cell for cell in cells}
     lines += ["", f"| Cell | Result | Wall s | Output | MiB/s | vs `{LOCAL_REFERENCE}` | vs `{S3_REFERENCE}` | "
@@ -432,7 +487,8 @@ def benchmark_cells(smoke, baseline_minutes, start_time, end_time):
 
 
 class Benchmark:
-    def __init__(self, env):
+    def __init__(self, env, credentials):
+        self.credentials = credentials
         self.smoke = env["SMOKE"] == "true"
         self.num_tables = SMOKE_TABLES if self.smoke else int(env["NUM_TABLES"])
         self.num_days = SMOKE_DAYS if self.smoke else int(env["NUM_DAYS"])
@@ -443,7 +499,7 @@ class Benchmark:
         self.prefix = env["RUN_PREFIX"]
         if not re.fullmatch(r"metric-export-bench/[0-9]+-[0-9]+/", self.prefix):
             raise ValueError("RUN_PREFIX must be metric-export-bench/<run>-<attempt>/")
-        self.bucket = env["S3_BUCKET"]
+        self.bucket, self.region = env["S3_BUCKET"], env["S3_REGION"]
         self.container_endpoint = env.get("S3_CONTAINER_ENDPOINT", "")
         if self.container_endpoint and not self.smoke:
             raise ValueError("Custom S3 endpoints are restricted to smoke runs")
@@ -512,9 +568,14 @@ class Benchmark:
         except OSError:
             return ""
 
-    def start_server(self, role, data):
+    def credential_mount(self, s3):
+        # Greptime falls back to this file when neither the CLI flags nor the COPY statement carry credentials.
+        return ["-v", f"{self.credentials}:{CREDENTIALS_MOUNT}:ro",
+                "-e", f"AWS_SHARED_CREDENTIALS_FILE={CREDENTIALS_MOUNT}"] if s3 else []
+
+    def start_server(self, role, data, s3):
         config = data / "config.toml"
-        config.write_text('''enable_telemetry = false
+        config.write_text(f'''enable_telemetry = false
 [http]
 addr = "0.0.0.0:4000"
 [grpc]
@@ -532,7 +593,7 @@ copy_root = "/exports"
 memory_pool_size = "50%"
 experimental_spill_mode = "custom"
 experimental_spill_path = "/spill"
-experimental_spill_max_temp_directory_size = "200GiB"
+experimental_spill_max_temp_directory_size = "{SPILL_LIMIT_GIB}GiB"
 [logging]
 dir = "/data/logs"
 level = "info"
@@ -540,7 +601,7 @@ level = "info"
         self.docker("run", "-d", "--name", self.server, "--network", self.network, "--network-alias", "metric-db",
                     "--user", f"{os.getuid()}:{os.getgid()}", "--add-host", "host.docker.internal:host-gateway",
                     "-p", f"127.0.0.1:{self.port}:4000", "-v", f"{data}:/data", "-v", f"{self.exports}:/exports",
-                    "-v", f"{self.spill}:/spill", self.result["images"][role]["id"],
+                    "-v", f"{self.spill}:/spill", *self.credential_mount(s3), self.result["images"][role]["id"],
                     "standalone", "start", "-c", "/data/config.toml")
         self.server_pid = int(self.docker("inspect", "-f", "{{.State.Pid}}", self.server))
         deadline = time.monotonic() + 300
@@ -573,19 +634,14 @@ level = "info"
 
     def run_cli(self, role, args, s3, timeout_seconds, evidence, on_timeout=lambda: None):
         """Runs one CLI container; a timeout is an outcome, not an error."""
-        script = 'exec greptime "$@"'
-        environment = []
         if s3:
-            # Expand credentials only inside the container. Never persist argv or env.
-            script += (' --s3 --s3-region "$S3_REGION" --s3-access-key-id "$AWS_ACCESS_KEY_ID"'
-                       ' --s3-secret-access-key "$AWS_SECRET_ACCESS_KEY"')
-            environment = ["-e", "AWS_ACCESS_KEY_ID", "-e", "AWS_SECRET_ACCESS_KEY", "-e", "S3_REGION"]
+            args = [*args, "--s3", "--s3-region", self.region]
             if self.container_endpoint:
                 args = [*args, "--s3-endpoint", self.container_endpoint]
         self.docker("create", "--name", self.client, "--network", self.network,
                     "--user", f"{os.getuid()}:{os.getgid()}", "--add-host", "host.docker.internal:host-gateway",
-                    *environment, "-v", f"{evidence}:/evidence", "-v", f"{self.exports}:/exports",
-                    "--entrypoint", "/bin/sh", self.result["images"][role]["id"], "-c", script, "sh",
+                    *self.credential_mount(s3), "-v", f"{evidence}:/evidence", "-v", f"{self.exports}:/exports",
+                    "--entrypoint", "greptime", self.result["images"][role]["id"],
                     "--log-dir", "/evidence/cli-logs", "cli", "data", *args)
         try:
             started = time.monotonic()
@@ -595,7 +651,8 @@ level = "info"
             except subprocess.TimeoutExpired:
                 wall = time.monotonic() - started
                 on_timeout()
-                self.docker("kill", self.client)
+                # Unlike `docker kill`, this accepts a CLI that has just exited by itself.
+                self.docker("stop", "-t", "0", self.client)
                 return {"outcome": "timed_out", "wall_seconds": wall,
                         "error": f"stopped at its {timeout_seconds:.0f} s limit"}
             state = json.loads(self.docker("inspect", "-f", "{{json .State}}", self.client))
@@ -623,11 +680,19 @@ level = "info"
         self.sql(f"ADMIN flush_table('{PHYSICAL_TABLE}')")
         return rows
 
+    def check_disk_space(self):
+        # The dataset, one local export and the spill directory share the disk.
+        needed, free = 2 * self.target_bytes + SPILL_LIMIT_GIB * GIB, shutil.disk_usage(self.data).free
+        if not self.smoke and free < needed:
+            raise RuntimeError(f"{self.data} has {format_bytes(free)} free; the run needs {format_bytes(needed)}")
+
     def prepare_dataset(self):
+        self.check_disk_space()
         weights = table_weights(self.num_tables)
         self.sql(f"CREATE DATABASE {DATABASE}", "public")
         self.sql(f"CREATE TABLE {PHYSICAL_TABLE} (ts TIMESTAMP(3) TIME INDEX, greptime_value DOUBLE) "
-                 "ENGINE=metric WITH (physical_metric_table='')")
+                 "ENGINE=metric WITH (physical_metric_table='', 'compaction.type'='twcs', "
+                 "'compaction.twcs.time_window'='1d')")
         for base in range(0, self.num_tables, DDL_BATCH):
             self.sql(";".join(map(table_ddl, range(base, min(base + DDL_BATCH, self.num_tables)))),
                      path="/v1/ddl/logical-tables")
@@ -666,26 +731,26 @@ level = "info"
             "num_tables": self.num_tables, "num_days": self.num_days, "row_count": rows,
             "disk_bytes": stats["disk_bytes"], "disk_gib": round(stats["disk_bytes"] / GIB, 3),
             "target_gib": None if self.smoke else self.target_bytes / GIB, "sst_count": stats["sst_count"],
+            "target_ratio": None if self.smoke else stats["disk_bytes"] / self.target_bytes,
             "start_time": self.start_time, "end_time": self.end_time}
         print(json.dumps(self.result["dataset"]), flush=True)
 
     def fingerprints(self):
-        # Offsetting timestamps keeps their sum within 64 bits.
-        def query(table):
-            return self.rows("SELECT count(*), CAST(min(ts) AS BIGINT), CAST(max(ts) AS BIGINT), "
-                             f"sum(CAST(ts AS BIGINT) - {START_MS}), min(greptime_value), max(greptime_value), "
-                             f"sum(greptime_value) FROM m_{table:04d}")[0]
-
+        """One aggregate row for every logical table the server has, whether or not the benchmark created it."""
+        tables = [name for (name,) in self.rows(
+            f"SELECT table_name FROM information_schema.tables WHERE table_schema = '{DATABASE}'")
+                  if name != PHYSICAL_TABLE]
         with ThreadPoolExecutor(8) as pool:
-            return {f"m_{table:04d}": row for table, row in enumerate(pool.map(query, range(self.num_tables)))}
+            return dict(zip(tables, pool.map(lambda table: self.rows(fingerprint_query(table))[0], tables)))
 
     def drop_caches(self):
         if self.smoke:
             return "not dropped"
         status = subprocess.run(["sudo", "-n", "sh", "-c", "sync && echo 3 > /proc/sys/vm/drop_caches"],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
-        print("drop_caches " + ("succeeded" if status == 0 else f"FAILED with status {status}"), flush=True)
-        return "dropped" if status == 0 else "drop failed"
+        if status:
+            raise AbortRun(f"could not drop the page cache (status {status}); timings would not be cold")
+        return "dropped"
 
     def empty_spill(self):
         for path in self.spill.iterdir():
@@ -711,7 +776,7 @@ level = "info"
             partial["bytes"] = directory_bytes(local)
 
         try:
-            self.start_server(cell.role, self.data)
+            self.start_server(cell.role, self.data, cell.s3)
             before = self.metrics()
             monitor = Monitor(self.server_pid, self.spill)
             try:
@@ -730,10 +795,9 @@ level = "info"
         finally:
             unclean = self.stop_server(evidence / "server.log")
             record["export_jobs"] = parse_export_jobs((evidence / "server.log").read_text(errors="replace"))
-            if unclean and record["outcome"] == "passed":
-                record.update(outcome="failed", error=unclean)
-            elif unclean:
-                record["server_exit"] = unclean
+            if unclean:
+                # Every later cell reads the same data directory.
+                raise AbortRun("; ".join(filter(None, [unclean, record.get("error")])))
         if cell.s3:
             record["output_bytes"] = self.inventory(cell.name, evidence)
             if record["outcome"] == "timed_out":
@@ -752,11 +816,13 @@ level = "info"
         evidence = self.results / cell.name
         evidence.mkdir()
         self.empty_spill()
-        record["drop_caches"] = self.drop_caches()
         try:
+            record["drop_caches"] = self.drop_caches()
             self.export(cell, evidence, record)
         except Exception as error:  # One cell's failure must not lose the other cells.
             record.update(outcome="failed", error=f"{type(error).__name__}: {error}")
+            if isinstance(error, AbortRun):
+                raise
         finally:
             shutil.rmtree(self.exports / cell.name, ignore_errors=True)
             self.publish()
@@ -776,7 +842,7 @@ level = "info"
         server_log = self.results / "restore-server.log"
         self.empty_spill()
         try:
-            self.start_server("baseline", self.restored)
+            self.start_server("baseline", self.restored, True)
             for step, args in steps:
                 evidence = self.results / f"restore_{step}"
                 evidence.mkdir()
@@ -805,7 +871,7 @@ level = "info"
         self.prepare_images()
         self.docker("network", "create", self.network)
         try:
-            self.start_server("baseline", self.data)
+            self.start_server("baseline", self.data, False)
             self.prepare_dataset()
             source = self.fingerprints() if self.run_restore else None
         finally:
@@ -839,17 +905,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["run"])
     parser.parse_args()
-    benchmark = Benchmark(os.environ)
 
     def cancelled(signum, frame):
         # Not an Exception, so a cancelled cell does not let the next one start.
         raise SystemExit(128 + signum)
 
     signal.signal(signal.SIGTERM, cancelled)
-    try:
-        benchmark.run()
-    finally:
-        benchmark.cleanup()
+    with aws_credentials_file(os.environ) as credentials:
+        benchmark = Benchmark(os.environ, credentials)
+        try:
+            benchmark.run()
+        finally:
+            benchmark.cleanup()
 
 
 if __name__ == "__main__":
