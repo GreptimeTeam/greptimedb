@@ -2109,6 +2109,7 @@ dependencies = [
  "futures",
  "humantime",
  "indicatif",
+ "log-store",
  "meta-srv",
  "object-store",
  "operator",
@@ -2121,7 +2122,6 @@ dependencies = [
  "servers",
  "snafu 0.8.6",
  "sql",
- "standalone",
  "store-api",
  "table",
  "tempfile",
@@ -8517,6 +8517,7 @@ dependencies = [
  "store-api",
  "tokio",
  "tokio-util",
+ "url",
  "uuid",
 ]
 
