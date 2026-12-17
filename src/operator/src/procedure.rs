@@ -56,6 +56,11 @@ impl ProcedureServiceOperator {
             table_metadata_manager,
         }
     }
+
+    /// Returns the catalog associated with this operator.
+    pub fn catalog_manager(&self) -> &CatalogManagerRef {
+        &self.catalog_manager
+    }
 }
 
 #[async_trait]
@@ -142,10 +147,6 @@ impl ProcedureServiceHandler for ProcedureServiceOperator {
             .as_any()
             .downcast_ref::<KvBackendCatalogManager>()
             .map(|catalog| catalog.table_metadata_manager_ref().table_name_manager())
-    }
-
-    fn catalog_manager(&self) -> &CatalogManagerRef {
-        &self.catalog_manager
     }
 
     async fn gc_regions(

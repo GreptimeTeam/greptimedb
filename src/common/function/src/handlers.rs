@@ -16,7 +16,6 @@ use std::sync::Arc;
 
 use api::v1::meta::ReconcileRequest;
 use async_trait::async_trait;
-use catalog::CatalogManagerRef;
 use common_base::AffectedRows;
 use common_meta::key::table_name::TableNameManager;
 use common_meta::rpc::procedure::{
@@ -145,9 +144,6 @@ pub trait ProcedureServiceHandler: Send + Sync {
     fn table_name_manager(&self) -> Option<&TableNameManager> {
         None
     }
-
-    /// Get the catalog manager
-    fn catalog_manager(&self) -> &CatalogManagerRef;
 
     /// Manually trigger GC for specific regions.
     async fn gc_regions(
