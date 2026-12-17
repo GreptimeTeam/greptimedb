@@ -234,9 +234,9 @@ async fn stage_manifests(
     storage: &StagingBlobStorage,
     manifests: StagingManifests,
 ) -> Result<HashMap<RegionId, String>> {
-    let can_stream = storage.object_store().info().capability().write_can_multi();
     match manifests {
         StagingManifests::PerTarget(targets) => {
+            let can_stream = storage.object_store().info().capability().write_can_multi();
             let uploads = targets.into_iter().map(|(region_id, manifest)| {
                 stage_manifest(storage, region_id, manifest, can_stream)
             });
