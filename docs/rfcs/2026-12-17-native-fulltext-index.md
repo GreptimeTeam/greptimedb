@@ -84,7 +84,7 @@ For `SELECT count(*) FROM t WHERE <fulltext predicate> AND <time range>`, the sc
 - If the predicate is exact for the file, the file contributes the cardinality of its posting expression. No data page is read.
 - Otherwise, the file is scanned and filtered.
 
-Index-only counting accepts predicates on one column that combine exact terms with `AND` and `AND NOT`, with at least one positive term. Excluding a term needs the column's non-null rows, so that `NULL` rows are not counted. `OR`, predicates with only excluded terms, memtables, and `count(column)` take the normal path.
+A predicate is answered from the index when it reduces to set operations over the postings of exact terms in one column. Excluding a term needs the column's non-null rows, so that `NULL` rows are not counted. Memtables and `count(column)` take the normal path. The accepted predicate shapes are settled in the implementing changes and can grow without changing the blob format.
 
 Partial counts are summed like other partial aggregates, including across datanodes.
 
@@ -169,6 +169,8 @@ Store positions by default. With positions, phrase queries can skip the recheck.
 - Optional per-column positions for exact phrase queries.
 - `GROUP BY` over fulltext predicates that reads only the grouping columns of matching rows.
 - Counting over files cut by the time range, reading only the time column of matching rows.
+- `OR` of exact terms in one column, answered as the union of their postings.
+- `lower(column) LIKE '%p%'` for a lowercase ASCII alphanumeric `p`, answered as the union of the postings of dictionary terms that contain `p`.
 - Choosing between Bloom and the native index from data and query history.
 
 # References
