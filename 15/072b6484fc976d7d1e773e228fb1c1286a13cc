@@ -1,0 +1,21 @@
+tests-fuzz/targets/ddl/fuzz_repartition_metric_table.rs
+  s_15b02f1dcfa7d3::t_624b00031d6589 62,359-361,363-364,368-402
+tests-fuzz/src/validator/row.rs
+  s_15b02f1dcfa7d3::t_624b00031d6589 157-172
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "15072b6484fc976d7d1e773e228fb1c1286a13cc",
+  "prompts": {},
+  "sessions": {
+    "s_15b02f1dcfa7d3": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28387-ec5b-7810-b5d4-239c801898ff",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
