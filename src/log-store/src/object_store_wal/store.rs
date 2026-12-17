@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
-use async_stream::try_stream;
+use async_stream::{stream, try_stream};
 use bytes::Bytes;
 use common_base::readable_size::ReadableSize;
 use common_telemetry::{debug, error, info, warn};
@@ -38,7 +38,7 @@ use store_api::logstore::entry::{Entry, NaiveEntry};
 use store_api::logstore::provider::{ObjectStoreProvider, Provider};
 use store_api::logstore::{
     AppendBatchResponse, AppendTicket, EntryId, LogStore, ObjectStoreWalIoPermit,
-    SendableEntryStream,
+    SendableEntryStream, SendableRegionEntryStream,
 };
 use store_api::storage::RegionId;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
@@ -78,7 +78,7 @@ use crate::object_store_wal::index::{
     FetchedObject, FetchedObjects, ensure_vanished_below, fetch_footers, select_chain,
 };
 use crate::object_store_wal::io::{ObjectStoreIo, PutResult, WalObjectIo};
-use crate::object_store_wal::prefetch::READ_PREFETCH_BYTES;
+use crate::object_store_wal::prefetch::{READ_PREFETCH_BYTES, SegmentRange};
 use crate::object_store_wal::{
     NodeWalPrefix, ObjectStoreWalReaders, WalReadUpperBound, history, prefetch,
 };
@@ -624,6 +624,95 @@ impl ObjectStoreLogStore {
         Ok(provider.region_id)
     }
 
+    /// Reads `regions`, each from the entry id paired with it, hiding obsolete
+    /// entries and fetching up to `depth` ranges at a time.
+    fn read_segments(
+        &self,
+        regions: Vec<(RegionId, EntryId)>,
+        depth: usize,
+    ) -> Result<SendableRegionEntryStream<'static, Entry, Error>> {
+        let mut region_starts = HashMap::with_capacity(regions.len());
+        let mut objects: BTreeMap<u64, Vec<FooterEntry>> = BTreeMap::new();
+        {
+            let catalog = self.catalog.read().unwrap_or_else(PoisonError::into_inner);
+            for (region_id, entry_id) in regions {
+                let obsolete = catalog.watermark(region_id);
+                let start_entry_id =
+                    entry_id.max(obsolete.map_or(0, |obsolete| obsolete.saturating_add(1)));
+                region_starts.insert(region_id, (self.provider(region_id), start_entry_id));
+                if let Some(max_entry_id) = catalog.region_max_entry_id(region_id)
+                    && start_entry_id <= max_entry_id
+                    && obsolete != Some(EntryId::MAX)
+                {
+                    let segments =
+                        catalog.objects_for_entry_range(region_id, start_entry_id, max_entry_id)?;
+                    for (object_seq, entry) in segments {
+                        objects.entry(object_seq).or_default().push(entry.clone());
+                    }
+                }
+            }
+        }
+        let ranges = objects
+            .into_iter()
+            .flat_map(|(object_seq, segments)| SegmentRange::plan(object_seq, segments));
+
+        let io = self.io.clone();
+        let catalog = self.catalog.clone();
+        let deleting = self.deleting.clone();
+        let on_corrupted_segment = self.on_corrupted_segment;
+        let wal_holes = self.wal_holes.clone();
+        let prefetch_budget = self.read_prefetch_budget.clone();
+        Ok(Box::pin(stream! {
+            let started_at = Instant::now();
+            let mut segments = prefetch::ranges(io.clone(), ranges, depth, prefetch_budget);
+            while let Some((object_seq, footer_entry, fetched)) = segments.next().await {
+                let region_id = footer_entry.region_id;
+                // The read of the region ended with its error.
+                let Some((provider, start_entry_id)) = region_starts.get(&region_id) else {
+                    continue;
+                };
+                let records = match fetched {
+                    Ok(records) => records,
+                    Err(error) if is_collected(&catalog, &deleting, object_seq).await => {
+                        debug!(
+                            "Skipped WAL object {} (sequence {}), collected after the read listed it: {error}",
+                            io.object_path(object_seq),
+                            object_seq
+                        );
+                        continue;
+                    }
+                    Err(error @ Error::InvalidWalObject { .. })
+                        if on_corrupted_segment == CorruptedSegmentAction::Skip =>
+                    {
+                        record_skipped_segment(&catalog, &wal_holes, io.as_ref(), object_seq, &footer_entry, &error);
+                        continue;
+                    }
+                    Err(error) => {
+                        region_starts.remove(&region_id);
+                        yield (region_id, Err(error));
+                        continue;
+                    }
+                };
+                let entries = records
+                    .into_iter()
+                    .filter(|record| record.entry_id >= *start_entry_id)
+                    .map(|record| {
+                        Entry::Naive(NaiveEntry {
+                            provider: provider.clone(),
+                            region_id,
+                            entry_id: record.entry_id,
+                            data: record.payload.into(),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                if !entries.is_empty() {
+                    yield (region_id, Ok(entries));
+                }
+            }
+            METRIC_OBJECT_STORE_WAL_READ_SECONDS.observe(started_at.elapsed().as_secs_f64());
+        }))
+    }
+
     fn check_region(&self, provider: &Provider, region_id: RegionId) -> Result<()> {
         self.check_terminal()?;
         let provider_region = self.region_of(provider)?;
@@ -1063,73 +1152,38 @@ impl LogStore for ObjectStoreLogStore {
     ) -> Result<SendableEntryStream<'static, Entry, Error>> {
         self.check_terminal()?;
         let region_id = self.region_of(provider)?;
-        let (start_entry_id, objects) = {
-            let catalog = self.catalog.read().unwrap_or_else(PoisonError::into_inner);
-            let obsolete = catalog.watermark(region_id);
-            let start_entry_id =
-                entry_id.max(obsolete.map_or(0, |obsolete| obsolete.saturating_add(1)));
-            let objects = match catalog.region_max_entry_id(region_id) {
-                Some(max_entry_id)
-                    if start_entry_id <= max_entry_id && obsolete != Some(EntryId::MAX) =>
-                {
-                    catalog
-                        .objects_for_entry_range(region_id, start_entry_id, max_entry_id)?
-                        .into_iter()
-                        .map(|(object_seq, entry)| (object_seq, entry.clone()))
-                        .collect::<Vec<_>>()
-                }
-                _ => Vec::new(),
-            };
-            (start_entry_id, objects)
-        };
-
-        let io = self.io.clone();
-        let catalog = self.catalog.clone();
-        let deleting = self.deleting.clone();
-        let provider = provider.clone();
-        let on_corrupted_segment = self.on_corrupted_segment;
-        let wal_holes = self.wal_holes.clone();
-        let prefetch_budget = self.read_prefetch_budget.clone();
+        let regions = vec![(region_id, entry_id)];
+        let mut entries = self.read_segments(regions, prefetch::READ_PREFETCH_DEPTH)?;
         Ok(Box::pin(try_stream! {
-            let started_at = Instant::now();
-            let mut segments = prefetch::segments(io.clone(), objects, prefetch_budget);
-            while let Some((object_seq, footer_entry, fetched)) = segments.next().await {
-                let records = match fetched {
-                    Ok(records) => records,
-                    Err(error) if is_collected(&catalog, &deleting, object_seq).await => {
-                        debug!(
-                            "Skipped WAL object {} (sequence {}), collected after the read listed it: {error}",
-                            io.object_path(object_seq),
-                            object_seq
-                        );
-                        continue;
-                    }
-                    Err(error @ Error::InvalidWalObject { .. })
-                        if on_corrupted_segment == CorruptedSegmentAction::Skip =>
-                    {
-                        record_skipped_segment(&catalog, &wal_holes, io.as_ref(), object_seq, &footer_entry, &error);
-                        continue;
-                    }
-                    Err(error) => Err(error)?,
-                };
-                let entries = records
-                    .into_iter()
-                    .filter(|record| record.entry_id >= start_entry_id)
-                    .map(|record| {
-                        Entry::Naive(NaiveEntry {
-                            provider: provider.clone(),
-                            region_id,
-                            entry_id: record.entry_id,
-                            data: record.payload.into(),
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                if !entries.is_empty() {
-                    yield entries;
-                }
+            while let Some((_, entries)) = entries.next().await {
+                yield entries?;
             }
-            METRIC_OBJECT_STORE_WAL_READ_SECONDS.observe(started_at.elapsed().as_secs_f64());
         }))
+    }
+
+    /// Gives every region the entries, and every segment the handling, that
+    /// [`read`](LogStore::read) gives it. The segments of an object are
+    /// fetched with one request unless a gap over
+    /// [`prefetch::MAX_UNUSED_GAP_BYTES`] splits them, and a segment that does
+    /// not decode is fetched once more on its own. A failed request fails every
+    /// region with a segment in it, unless the object was collected after the
+    /// read listed it.
+    async fn read_regions(
+        &self,
+        regions: Vec<(RegionId, Provider, EntryId)>,
+    ) -> Result<SendableRegionEntryStream<'static, Entry, Error>> {
+        let mut checked_regions = Vec::with_capacity(regions.len());
+        let mut rejected_regions = Vec::new();
+        for (region_id, provider, entry_id) in regions {
+            match self.check_region(&provider, region_id) {
+                Ok(()) => checked_regions.push((region_id, entry_id)),
+                Err(error) => rejected_regions.push((region_id, Err(error))),
+            }
+        }
+        let entries = self.read_segments(checked_regions, prefetch::REGIONS_PREFETCH_DEPTH)?;
+        Ok(futures::stream::iter(rejected_regions)
+            .chain(entries)
+            .boxed())
     }
 
     async fn create_namespace(&self, ns: &Provider) -> Result<()> {
@@ -3867,6 +3921,8 @@ mod tests {
     use object_store::layers::mock::{self, MockLayerBuilder, oio};
     use object_store::services::Memory;
     use object_store::util::with_retry_layers;
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
     use store_api::logstore::entry::{MultiplePartEntry, MultiplePartHeader};
     use tokio::time::timeout;
 
@@ -6569,6 +6625,191 @@ mod tests {
         store.stop().await.unwrap();
     }
 
+    /// The entries of each of `regions` that one read of all of them yields, or
+    /// the error of the region.
+    async fn collect_regions(
+        mut stream: SendableRegionEntryStream<'static, Entry, Error>,
+        regions: impl IntoIterator<Item = u32>,
+    ) -> Vec<Result<Vec<Entry>>> {
+        let mut read: BTreeMap<_, _> = regions
+            .into_iter()
+            .map(|n| (region(n), Ok(vec![])))
+            .collect();
+        while let Some((region_id, entries)) = timeout(WAIT, stream.next()).await.unwrap() {
+            let all = read.get_mut(&region_id).unwrap();
+            match (all.as_mut(), entries) {
+                (Ok(all), Ok(entries)) => all.extend(entries),
+                (Ok(_), Err(error)) => *all = Err(error),
+                (Err(_), _) => {}
+            }
+        }
+        read.into_values().collect()
+    }
+
+    /// The regions 1 to `regions`, each to read from entry `start`.
+    fn starts_of(regions: u32, start: EntryId) -> Vec<(RegionId, Provider, EntryId)> {
+        let regions = (1..=regions).map(region);
+        regions.map(|id| (id, provider(id), start)).collect()
+    }
+
+    /// Reads `objects` objects that each hold a segment of each of `regions`
+    /// regions with probability `density`, once every region that `is_obsolete`
+    /// names is obsolete.
+    async fn assert_reads_regions_as_single_reads_do(
+        (regions, objects, density): (u32, u64, f64),
+        is_obsolete: fn(u32) -> bool,
+    ) {
+        let object_store = memory_store();
+        let mut rng = StdRng::seed_from_u64(0);
+        for seq in 0..objects {
+            let records = (1..=regions)
+                .filter(|_| rng.random_bool(density))
+                .flat_map(|number| (1..=3).map(move |i| (region(number), seq * 10 + i)))
+                .map(|(region_id, entry_id)| Record {
+                    region_id,
+                    entry_id,
+                    payload: Bytes::from(format!("{region_id}-{entry_id}")),
+                })
+                .collect::<Vec<_>>();
+            put_records(&object_store, seq, &records).await;
+        }
+        let (io, reads) = RecordingIo::over(object_store);
+        let store = open_io(io, &eager()).await.unwrap();
+        for number in (1..=regions).filter(|number| is_obsolete(*number)) {
+            let provider = provider(region(number));
+            store
+                .obsolete(&provider, region(number), objects * 10)
+                .await
+                .unwrap();
+        }
+        for start in [0, objects / 2 * 10 + 1] {
+            // The regions start at different entries of a segment.
+            let mut starts = starts_of(regions, start);
+            for (region_id, _, start) in &mut starts {
+                *start += EntryId::from(region_id.region_number() % 3);
+            }
+            reads.lock().unwrap().clear();
+            let mut expected = Vec::new();
+            for (region_id, _, start) in &starts {
+                expected.push(read_entries(&store, *region_id, *start).await);
+            }
+            let objects = reads
+                .lock()
+                .unwrap()
+                .drain(..)
+                .map(|read| read.0)
+                .collect::<BTreeSet<_>>();
+            let stream = store.read_regions(starts).await;
+            let entries = collect_regions(stream.unwrap(), 1..=regions).await;
+            assert_eq!(
+                expected,
+                entries.into_iter().map(Result::unwrap).collect::<Vec<_>>()
+            );
+            // Each object that single reads fetch from is fetched from once.
+            let mut reads = reads
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|read| read.0)
+                .collect::<Vec<_>>();
+            reads.sort_unstable();
+            assert_eq!(objects.into_iter().collect::<Vec<_>>(), reads);
+        }
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_store_reads_regions_as_single_reads_do() {
+        let _serialized = SERIALIZED.lock().await;
+        assert_reads_regions_as_single_reads_do((225, 3, 1.0), |n| n % 2 == 0).await;
+        assert_reads_regions_as_single_reads_do((12, 40, 0.3), |n| n == 5).await;
+        assert_reads_regions_as_single_reads_do((5, 40, 0.8), |_| false).await;
+    }
+
+    #[tokio::test]
+    async fn test_store_read_of_regions_fails_only_regions_in_a_bad_segment() {
+        let _serialized = SERIALIZED.lock().await;
+        assert_bad_segments_fail_their_regions(CorruptedSegmentAction::Skip, false).await;
+        assert_bad_segments_fail_their_regions(CorruptedSegmentAction::Fail, true).await;
+    }
+
+    async fn assert_bad_segments_fail_their_regions(
+        on_corrupted: CorruptedSegmentAction,
+        panics: bool,
+    ) {
+        let object_store = memory_store();
+        // The segment of region 2 in object 0 is corrupted.
+        let corrupted = write_corrupted_segment(&object_store).await.1.remove(1);
+        // Regions 3 and 6 share the object whose request fails.
+        let shared = [3, 6].map(|number| Record {
+            region_id: region(number),
+            entry_id: 20,
+            payload: Bytes::from_static(b"e20"),
+        });
+        put_records(&object_store, 2, &shared).await;
+        put_object(&object_store, 3, region(4), &[30]).await;
+        put_object(&object_store, 4, region(1), &[40]).await;
+        // The read of region 3 ends before its corrupted segment in object 5.
+        put_object(&object_store, 5, region(3), &[50]).await;
+        corrupt_object(&object_store, &object_path(&object_store, 5), |bytes| {
+            bytes[HEADER_LEN] ^= 1;
+        })
+        .await;
+        let (io, reads) = RecordingIo::over(object_store);
+        let store = open_over(io.clone(), &on_corruption(on_corrupted, eager())).await;
+        reads.lock().unwrap().clear();
+        if panics {
+            *io.panic_range_read_of.lock().unwrap() = Some(2);
+        } else {
+            *io.fail_range_read_at.lock().unwrap() = Some((2, HEADER_LEN as u64));
+        }
+        let mut starts = starts_of(6, 0);
+        starts[4].1 = Provider::object_store_provider(region(5), "another/prefix".to_string());
+        let stream = store.read_regions(starts).await.unwrap();
+        let mut read = collect_regions(stream, 1..=6).await;
+        for error in [read.remove(5), read.remove(2)].map(Result::unwrap_err) {
+            let Error::ObjectStoreWal { source, .. } = &error else {
+                panic!("unexpected error: {error:?}");
+            };
+            let (is_cause, hint) = if panics {
+                let is_cause = matches!(**source, Error::WalSegmentFetch { .. });
+                (is_cause, RetryHint::NonRetryable)
+            } else {
+                let is_cause = matches!(**source, Error::WalObjectStore { .. });
+                (is_cause, RetryHint::Retryable)
+            };
+            assert!(is_cause, "{error:?}");
+            assert_eq!(hint, error.retry_hint());
+        }
+        assert!(store.wal_holes(&provider(region(3))).unwrap().is_empty());
+        let mismatched = read.pop().unwrap();
+        assert!(matches!(mismatched, Err(Error::MismatchedWalPrefix { .. })));
+        assert_eq!(
+            expected_entries(region(4), &[(30, "e30")]),
+            read.pop().unwrap().unwrap()
+        );
+        let skipped = read.pop().unwrap();
+        let holes = store.wal_holes(&provider(region(2))).unwrap();
+        if on_corrupted == CorruptedSegmentAction::Skip {
+            assert_eq!(
+                expected_entries(region(2), &[(10, "e10")]),
+                skipped.unwrap()
+            );
+            assert_eq!(1, holes.len());
+        } else {
+            assert!(matches!(skipped, Err(Error::InvalidWalObject { .. })));
+            assert!(holes.is_empty());
+        }
+        assert_eq!(
+            expected_entries(region(1), &[(1, "a1"), (40, "e40")]),
+            read.pop().unwrap().unwrap()
+        );
+        // Only the corrupted segment is fetched again.
+        let refetched = (0, corrupted.segment_offset, corrupted.segment_len);
+        assert_eq!([refetched], range_reads_of(&reads, 0)[1..]);
+        store.stop().await.unwrap();
+    }
+
     /// The range reads of object `object_seq` among `reads`, in the order
     /// they were issued.
     fn range_reads_of(reads: &RangeReads, object_seq: u64) -> Vec<(u64, u64, u64)> {
@@ -6918,6 +7159,18 @@ mod tests {
             reads + 1,
             METRIC_OBJECT_STORE_WAL_READ_SECONDS.get_sample_count()
         );
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_store_read_of_regions_fetches_up_to_its_depth() {
+        let _serialized = SERIALIZED.lock().await;
+        let depth = prefetch::REGIONS_PREFETCH_DEPTH;
+        let (store, _, mut parked) = open_parking_range_reads(depth as u64 + 1).await;
+        let mut stream = store.read_regions(starts_of(1, 0)).await.unwrap();
+        assert!(stream.next().now_or_never().is_none());
+        parked_operations(&mut parked, depth).await;
+        assert_nothing_parks(&mut parked).await;
         store.stop().await.unwrap();
     }
 
@@ -10633,6 +10886,7 @@ mod tests {
 
         // The read lists objects 1 and 2 before a collection deletes object 1.
         let stream = store.read(&provider(region_id), 0).await.unwrap();
+        let regions = store.read_regions(starts_of(1, 0)).await.unwrap();
         store
             .obsolete(&provider(region_id), region_id, id(1, 1))
             .await
@@ -10648,6 +10902,10 @@ mod tests {
             .flatten()
             .collect::<Vec<_>>();
         assert_eq!(expected_entries(region_id, &[(id(2, 1), "a2")]), entries);
+        assert_eq!(
+            entries,
+            collect_regions(regions, [1]).await.remove(0).unwrap()
+        );
         assert!(store.wal_holes(&provider(region_id)).unwrap().is_empty());
         assert_eq!(
             skipped,
