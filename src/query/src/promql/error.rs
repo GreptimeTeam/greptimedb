@@ -256,6 +256,16 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
     },
+
+    #[snafu(display(
+        "Legacy PromQL cannot query Narthex-backed table `{table}`; \
+         use Native PromQL with experimental_narthex=true"
+    ))]
+    NarthexTableUnsupported {
+        table: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
 }
 
 impl ErrorExt for Error {
@@ -295,7 +305,9 @@ impl ErrorExt for Error {
 
             MultipleMetricMatchers { .. } | NoMetricMatcher { .. } => StatusCode::InvalidSyntax,
 
-            MultiFieldsNotSupported { .. } => StatusCode::Unsupported,
+            MultiFieldsNotSupported { .. } | NarthexTableUnsupported { .. } => {
+                StatusCode::Unsupported
+            }
             NativeDeclined { .. } => StatusCode::Unsupported,
             Catalog { source, .. } => source.status_code(),
         }

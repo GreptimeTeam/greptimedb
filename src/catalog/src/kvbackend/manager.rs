@@ -231,15 +231,12 @@ impl KvBackendCatalogManager {
             return Ok(table);
         }
 
-        if let Some(table_route_value) = table_route_cache
-            .get(table.table_info().table_id())
-            .await
-            .context(TableMetadataManagerSnafu)?
-            && let TableRoute::Logical(logical_route) = &*table_route_value
-            && let Some(physical_table_info) = table_info_cache
-                .get(logical_route.physical_table_id())
-                .await
-                .context(TableMetadataManagerSnafu)?
+        if let Some(physical_table_info) = Self::logical_table_physical_info(
+            table_route_cache,
+            table_info_cache,
+            table.table_info().table_id(),
+        )
+        .await?
         {
             return Ok(Self::logical_table(
                 table.table_info(),
@@ -247,6 +244,36 @@ impl KvBackendCatalogManager {
             ));
         }
         Ok(table)
+    }
+
+    async fn logical_table_physical_info(
+        table_route_cache: &TableRouteCacheRef,
+        table_info_cache: &TableInfoCacheRef,
+        table_id: TableId,
+    ) -> Result<Option<TableInfoRef>> {
+        let Some(table_route) = table_route_cache
+            .get(table_id)
+            .await
+            .context(TableMetadataManagerSnafu)?
+        else {
+            return Ok(None);
+        };
+        let TableRoute::Logical(logical_route) = &*table_route else {
+            return Ok(None);
+        };
+        table_info_cache
+            .get(logical_route.physical_table_id())
+            .await
+            .context(TableMetadataManagerSnafu)
+    }
+
+    /// Resolves the physical table backing a logical table by its table route.
+    pub(crate) async fn physical_table_info(
+        &self,
+        table_id: TableId,
+    ) -> Result<Option<TableInfoRef>> {
+        let (table_info_cache, table_route_cache) = self.table_caches()?;
+        Self::logical_table_physical_info(&table_route_cache, &table_info_cache, table_id).await
     }
 
     async fn load_tables(

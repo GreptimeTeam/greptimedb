@@ -106,6 +106,7 @@ use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
     METRIC_ENGINE_NAME, is_metric_engine_internal_column,
 };
+use store_api::mito_engine_options::SST_FORMAT_KEY;
 use table::table::adapter::DfTableProviderAdapter;
 
 use crate::parser::{
@@ -116,11 +117,11 @@ use crate::promql::error::{
     CatalogSnafu, ColumnNotFoundSnafu, DataFusionPlanningSnafu, ExpectRangeSelectorSnafu,
     FunctionInvalidArgumentSnafu, InvalidDestinationLabelNameSnafu, InvalidLabelNameSnafu,
     InvalidRegularExpressionSnafu, InvalidTimeRangeSnafu, MultiFieldsNotSupportedSnafu,
-    MultipleMetricMatchersSnafu, MultipleVectorSnafu, NoMetricMatcherSnafu,
-    RangeVectorInRangeQuerySnafu, Result, SubqueryTimestampOutOfRangeSnafu, TableNameNotFoundSnafu,
-    TimeIndexNotFoundSnafu, UnexpectedPlanExprSnafu, UnexpectedTokenSnafu, UnknownTableSnafu,
-    UnsupportedExprSnafu, UnsupportedMatcherOpSnafu, ValueNotFoundSnafu, ZeroRangeSelectorSnafu,
-    ZeroSubqueryStepSnafu,
+    MultipleMetricMatchersSnafu, MultipleVectorSnafu, NarthexTableUnsupportedSnafu,
+    NoMetricMatcherSnafu, RangeVectorInRangeQuerySnafu, Result, SubqueryTimestampOutOfRangeSnafu,
+    TableNameNotFoundSnafu, TimeIndexNotFoundSnafu, UnexpectedPlanExprSnafu, UnexpectedTokenSnafu,
+    UnknownTableSnafu, UnsupportedExprSnafu, UnsupportedMatcherOpSnafu, ValueNotFoundSnafu,
+    ZeroRangeSelectorSnafu, ZeroSubqueryStepSnafu,
 };
 use crate::promql::label_values::signed_millis_since_epoch;
 use crate::query_engine::QueryEngineState;
@@ -172,6 +173,8 @@ const MAX_SCATTER_POINTS: i64 = 400;
 /// Interval 1 hour in millisecond
 const INTERVAL_1H: i64 = 60 * 60 * 1000;
 
+const NARTHEX_SST_FORMAT: &str = "narthex";
+
 #[derive(Default, Debug, Clone)]
 struct PromPlannerContext {
     // query parameters
@@ -211,6 +214,8 @@ struct PromPlannerContext {
     /// The matcher for selectors (normal matchers).
     selector_matcher: Vec<Matcher>,
     schema_name: Option<String>,
+    /// Native PromQL was requested for this query, even while a legacy layout is planned inside it.
+    native_promql_requested: bool,
     /// The range in millisecond of range selector. None if there is no range selector.
     range: Option<Millisecond>,
     /// The offset in milliseconds the window of the last planned range selector is folded with,
@@ -386,9 +391,30 @@ impl PromPlanner {
         promql_annotations: Option<PromqlAnnotationCollector>,
         native_fused: bool,
     ) -> Result<LogicalPlan> {
+        Self::stmt_to_plan_with_native_policy(
+            table_provider,
+            stmt,
+            query_engine_state,
+            promql_annotations,
+            native_fused,
+            native_fused,
+        )
+        .await
+    }
+
+    pub(crate) async fn stmt_to_plan_with_native_policy(
+        table_provider: DfTableSourceProvider,
+        stmt: &EvalStmt,
+        query_engine_state: &QueryEngineState,
+        promql_annotations: Option<PromqlAnnotationCollector>,
+        native_fused: bool,
+        native_promql_requested: bool,
+    ) -> Result<LogicalPlan> {
+        let mut ctx = PromPlannerContext::from_eval_stmt(stmt)?;
+        ctx.native_promql_requested = native_promql_requested;
         let mut planner = Self {
             table_provider,
-            ctx: PromPlannerContext::from_eval_stmt(stmt)?,
+            ctx,
             promql_annotations,
             native_fused,
             // The statement's own expression is offered below before anything else is planned, so
@@ -3315,6 +3341,7 @@ impl PromPlanner {
             .context(CatalogSnafu)?;
 
         let logical_table = self.table_from_source(&provider)?;
+        let logical_info = logical_table.table_info();
 
         // Try to rewrite the table scan to physical table scan if possible.
         let mut maybe_phy_table_ref = table_ref.clone();
@@ -3323,18 +3350,29 @@ impl PromPlanner {
 
         // If it's a metric engine logical table, scan its physical table directly and filter by
         // `__table_id = logical_table_id` to get access to internal columns like `__tsid`.
-        if logical_table.table_info().meta.engine == METRIC_ENGINE_NAME
-            && let Some(physical_table_name) = logical_table
-                .table_info()
+        if logical_info.meta.engine == METRIC_ENGINE_NAME
+            && let Some(physical_table_name) = logical_info
                 .meta
                 .options
                 .extra_options
                 .get(LOGICAL_TABLE_METADATA_KEY)
         {
+            let physical_table_info = self
+                .table_provider
+                .physical_table_info(logical_info.table_id())
+                .await
+                .context(CatalogSnafu)?;
+            if let Some(info) = physical_table_info.as_ref() {
+                self.ensure_legacy_backing_supported(&logical_info.name, info.as_ref())?;
+            }
+
+            let physical_name = physical_table_info
+                .as_ref()
+                .map_or(physical_table_name.as_str(), |info| info.name.as_str());
             let physical_table_ref = if let Some(schema_name) = &self.ctx.schema_name {
-                TableReference::partial(schema_name.as_str(), physical_table_name.as_str())
+                TableReference::partial(schema_name.as_str(), physical_name)
             } else {
-                TableReference::bare(physical_table_name.as_str())
+                TableReference::bare(physical_name)
             };
 
             let physical_provider = match self
@@ -3354,6 +3392,10 @@ impl PromPlanner {
             if !Arc::ptr_eq(&physical_provider, &scan_provider) {
                 // Only rewrite when internal columns exist in physical schema.
                 let physical_table = self.table_from_source(&physical_provider)?;
+                self.ensure_legacy_backing_supported(
+                    &logical_info.name,
+                    physical_table.table_info().as_ref(),
+                )?;
 
                 let has_table_id = physical_table
                     .schema()
@@ -3367,9 +3409,13 @@ impl PromPlanner {
                 if has_table_id && has_tsid {
                     scan_provider = physical_provider;
                     maybe_phy_table_ref = physical_table_ref;
-                    table_id_filter = Some(logical_table.table_info().ident.table_id);
+                    table_id_filter = Some(logical_info.ident.table_id);
                 }
+            } else if physical_table_info.is_none() {
+                self.ensure_legacy_backing_supported(&logical_info.name, logical_info.as_ref())?;
             }
+        } else {
+            self.ensure_legacy_backing_supported(&logical_info.name, logical_info.as_ref())?;
         }
 
         let scan_table = self.table_from_source(&scan_provider)?;
@@ -3539,6 +3585,20 @@ impl PromPlanner {
             .build()
             .context(DataFusionPlanningSnafu)?;
         Ok(result)
+    }
+
+    fn ensure_legacy_backing_supported(
+        &self,
+        logical_table: &str,
+        backing_table: &table::metadata::TableInfo,
+    ) -> Result<()> {
+        ensure!(
+            self.ctx.native_promql_requested || !is_narthex_table_info(backing_table),
+            NarthexTableUnsupportedSnafu {
+                table: logical_table.to_string(),
+            }
+        );
+        Ok(())
     }
 
     fn collect_row_key_tag_columns_from_plan(
@@ -6925,6 +6985,15 @@ impl PromPlanner {
             .build()
             .context(DataFusionPlanningSnafu)
     }
+}
+
+fn is_narthex_table_info(table_info: &table::metadata::TableInfo) -> bool {
+    table_info
+        .meta
+        .options
+        .extra_options
+        .get(SST_FORMAT_KEY)
+        .is_some_and(|format| format.eq_ignore_ascii_case(NARTHEX_SST_FORMAT))
 }
 
 #[derive(Default, Debug)]
