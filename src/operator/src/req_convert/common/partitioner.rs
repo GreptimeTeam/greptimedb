@@ -126,8 +126,9 @@ impl TablePartitioner {
     /// Untracked requests rebuild with untracked attribution. Tracked row
     /// writes carry their single owner onto each rebuilt request, and tracked
     /// bulk inserts select payload and attribution with the same masks. A
+    /// tracked attribution whose row count does not match the request, or a
     /// tracked row attribution that cannot be rebuilt without loss (for
-    /// example, one with multiple owners) returns an error.
+    /// example, one with multiple owners), returns an error.
     pub(crate) fn rebuild_attributed_write_with_notification(
         &self,
         request: RegionRequest,
@@ -142,6 +143,19 @@ impl TablePartitioner {
                 .map(|(request, notification)| (request, WriteAttribution::default(), notification))
                 .collect());
         }
+        let attribution_rows = attribution
+            .try_row_count()
+            .map_err(BoxedError::new)
+            .context(error::ExternalSnafu)?;
+        let request_rows = write_request::write_row_count(&request);
+        ensure!(
+            attribution_rows == request_rows,
+            error::UnexpectedSnafu {
+                violated: format!(
+                    "Write attribution row count {attribution_rows} does not match original request row count {request_rows}"
+                ),
+            }
+        );
         let RegionRequest { header, body } = request;
         if let Some(Body::BulkInsert(bulk)) = body {
             return Ok(self
@@ -3231,6 +3245,60 @@ mod tests {
         assert_rebuild_attributed_rows_preserves_ownership(false).await;
     }
 
+    #[tokio::test]
+    async fn test_rebuild_attributed_insert_rejects_attribution_row_count_mismatch() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let progress = Arc::new(WriteProgress::default());
+        let request = build_row_request(build_rows(&[1, 20, 70]), true, 99, Some(0));
+
+        let error = partitioner
+            .rebuild_attributed_write_with_notification(
+                request,
+                &table_info,
+                WriteAttribution::new(2, Some(Arc::clone(&progress))),
+                None,
+            )
+            .err()
+            .expect("expected rebuild to reject mismatched attribution row count");
+
+        assert!(
+            matches!(error, Error::Unexpected { .. }),
+            "unexpected error: {error}"
+        );
+        assert_eq!(progress.written(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_attributed_delete_rejects_attribution_row_count_mismatch() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let progress = Arc::new(WriteProgress::default());
+        let request = build_row_request(build_rows(&[1, 20, 70]), false, 99, Some(0));
+
+        let error = partitioner
+            .rebuild_attributed_write_with_notification(
+                request,
+                &table_info,
+                WriteAttribution::new(2, Some(Arc::clone(&progress))),
+                None,
+            )
+            .err()
+            .expect("expected rebuild to reject mismatched attribution row count");
+
+        assert!(
+            matches!(error, Error::Unexpected { .. }),
+            "unexpected error: {error}"
+        );
+        assert_eq!(progress.written(), 0);
+    }
+
     /// Rebuilds a stale six-row insert or delete through the real partitioner
     /// with several non-zero attribution spans sharing one owner. Each rebuilt
     /// request must keep its own rows in payload order and acknowledge only
@@ -3403,6 +3471,40 @@ mod tests {
         assert_eq!(attribution.row_count(), 3);
         attribution.record(3).unwrap();
         assert_eq!(progress.written(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_attributed_unchanged_bulk_insert_rejects_attribution_row_count_mismatch()
+    {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let (_, versions) = manager
+            .find_table_partition_rule(&table_info)
+            .await
+            .unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let progress = Arc::new(WriteProgress::default());
+        // Region 1 at its current partition-expression version takes the
+        // unchanged-route branch.
+        let request = build_bulk_request(1, versions[&1], vec![70, 70, 70]);
+
+        let error = partitioner
+            .rebuild_attributed_write_with_notification(
+                request,
+                &table_info,
+                WriteAttribution::new(2, Some(Arc::clone(&progress))),
+                None,
+            )
+            .err()
+            .expect("expected rebuild to reject mismatched attribution row count");
+
+        assert!(
+            matches!(error, Error::Unexpected { .. }),
+            "unexpected error: {error}"
+        );
+        assert_eq!(progress.written(), 0);
     }
 
     #[tokio::test]
