@@ -2192,7 +2192,7 @@ impl ManifestContext {
 
     /// Enters [RegionLeaderState::Editing]. The source state records whether the edit
     /// publishes into staging or the normal manifest; the two change atomically.
-    pub(crate) fn set_editing(&self, expect: RegionLeaderState, region_id: RegionId) -> Result<()> {
+    fn set_editing(&self, expect: RegionLeaderState, region_id: RegionId) -> Result<()> {
         let editing = if expect == RegionLeaderState::Staging {
             ManifestState::EditingStaged
         } else {
@@ -2215,7 +2215,7 @@ impl ManifestContext {
     ///
     /// [RegionLeaderState::Editing] is stored as [ManifestState::EditingOrdinary].
     #[cfg(test)]
-    pub(crate) fn store_state_for_test(&self, state: RegionRoleState) {
+    fn store_state_for_test(&self, state: RegionRoleState) {
         self.state.store(ManifestState::new(state));
     }
 
