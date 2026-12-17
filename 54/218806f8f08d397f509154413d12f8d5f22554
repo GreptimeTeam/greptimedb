@@ -1,0 +1,22 @@
+src/cli/src/metadata/snapshot.rs
+  s_65c3d8db9d2f8f::t_afa0f6e2c99f06 317-318,507-525
+  s_65c3d8db9d2f8f::t_62454278bdaee2 526-527
+src/standalone/src/metadata.rs
+  s_65c3d8db9d2f8f::t_afa0f6e2c99f06 77-94
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "54218806f8f08d397f509154413d12f8d5f22554",
+  "prompts": {},
+  "sessions": {
+    "s_65c3d8db9d2f8f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a62-47be-7b83-b16c-0214dccc49a8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}

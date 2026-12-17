@@ -1,0 +1,37 @@
+Cargo.lock
+  s_72ce3abc64830e::t_f027c507ea75fc 8474
+src/log-store/Cargo.toml
+  s_9cfc0f2d83c87f::t_f0127614b1f495 50
+src/log-store/src/error.rs
+  s_9cfc0f2d83c87f::t_9a2406d3f55c1b 18,28-65
+src/log-store/src/raft_engine/backend.rs
+  s_72ce3abc64830e::t_875e5d1c3d3db5 37,39-40,42-45,58-72,96-113,115-118
+src/standalone/src/error.rs
+  s_72ce3abc64830e::t_d23d6e2b5dbf9f 20,72-91
+src/standalone/src/metadata.rs
+  s_9cfc0f2d83c87f::t_399015c3b78457 21,23,42,44
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f748843178a5b69054d1fca3eb9fb731a85d2a31",
+  "prompts": {},
+  "sessions": {
+    "s_72ce3abc64830e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28226-cc99-7871-9475-22c4464fa486",
+        "model": "unknown"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    },
+    "s_9cfc0f2d83c87f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28238-b4d3-7d41-a12d-4498a13f6125",
+        "model": "unknown"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
