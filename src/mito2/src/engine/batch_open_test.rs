@@ -13,7 +13,9 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::future::ready;
 use std::sync::Arc;
+use std::time::Duration;
 
 use api::v1::{Mutation, OpType, Rows, WalEntry};
 use common_error::ext::{ErrorExt, RetryHint};
@@ -34,6 +36,7 @@ use store_api::region_request::{
     PathType, RegionCatchupRequest, RegionCloseRequest, RegionOpenRequest, RegionRequest,
 };
 use store_api::storage::{RegionId, ScanRequest};
+use tokio::sync::{Notify, Semaphore};
 
 use super::MitoEngine;
 use crate::config::MitoConfig;
@@ -416,4 +419,69 @@ async fn test_early_end_of_topic_fails_its_regions(#[case] catchup: bool, #[case
     results.remove(&healthy).unwrap().unwrap();
     assert!(results.is_empty());
     assert_eq!(2, count_rows(&engine, healthy).await);
+}
+
+/// Reads a topic without entries that ends once the semaphore has a permit.
+struct HeldTopicReader {
+    entered: Arc<Notify>,
+    release: Arc<Semaphore>,
+}
+
+impl RawEntryReader for HeldTopicReader {
+    fn read(&self, _provider: &Provider, _start_id: EntryId) -> Result<EntryStream<'static>> {
+        let (entered, release) = (self.entered.clone(), self.release.clone());
+        let end = async move {
+            entered.notify_one();
+            let _permit = release.acquire().await.unwrap();
+        };
+        Ok(stream::once(end).filter_map(|_| ready(None)).boxed())
+    }
+}
+
+/// The regions of a topic hold a permit until the read of the topic ends.
+#[tokio::test]
+async fn test_topic_replay_holds_its_permit() {
+    let mut env = TestEnv::with_prefix("topic-replay-permit").await;
+    let engine = env
+        .create_engine_with_log_store(MitoConfig::default(), Arc::new(NoopLogStore))
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let topic = "topic".to_string();
+    let request = CreateRequestBuilder::new()
+        .kafka_topic(Some(topic.clone()))
+        .build();
+    let open = RegionOpenRequest {
+        engine: String::new(),
+        table_dir: request.table_dir.clone(),
+        options: request.options.clone(),
+        skip_wal_replay: false,
+        path_type: PathType::Bare,
+        checkpoint: None,
+        requirements: Default::default(),
+    };
+    let close = RegionRequest::Close(RegionCloseRequest::default());
+    for request in [RegionRequest::Create(request), close] {
+        engine.handle_request(region_id, request).await.unwrap();
+    }
+
+    let (entered, release) = (Arc::new(Notify::new()), Arc::new(Semaphore::new(0)));
+    *engine.inner.wal_raw_entry_reader.write().unwrap() = Some(Arc::new(HeldTopicReader {
+        entered: entered.clone(),
+        release: release.clone(),
+    }));
+    let permits = Arc::new(Semaphore::new(1));
+    let replay =
+        engine
+            .inner
+            .open_regions_together(Some(topic), vec![(region_id, open)], permits.clone());
+    let check = async {
+        entered.notified().await;
+        assert_eq!(0, permits.available_permits());
+        release.add_permits(1);
+    };
+    let replay = async { tokio::join!(replay, check).0 };
+    let responses = tokio::time::timeout(Duration::from_secs(10), replay).await;
+    responses.unwrap().unwrap().remove(0).1.unwrap();
+    assert!(engine.is_region_exists(region_id));
+    assert_eq!(1, permits.available_permits());
 }

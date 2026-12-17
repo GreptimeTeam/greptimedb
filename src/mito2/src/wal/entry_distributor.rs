@@ -482,7 +482,7 @@ mod tests {
         let mut other = receivers[1].read(&provider, 0).unwrap();
         let mut distribution = Box::pin(distributor.distribute());
         assert!(distribution.as_mut().now_or_never().is_none());
-        slow.next().await.unwrap().unwrap();
+        slow.next().now_or_never().unwrap().unwrap().unwrap();
         // The slow region still writes its entry, so nothing more is sent.
         assert!(distribution.as_mut().now_or_never().is_none());
         assert!(other.next().now_or_never().is_none());
@@ -527,8 +527,8 @@ mod tests {
         let mut distribution = Box::pin(distributor.distribute());
         assert!(distribution.as_mut().now_or_never().is_none());
         // Both small entries are sent, and the large one waits for both to be written.
-        slow.next().await.unwrap().unwrap();
-        other.next().await.unwrap().unwrap();
+        slow.next().now_or_never().unwrap().unwrap().unwrap();
+        other.next().now_or_never().unwrap().unwrap().unwrap();
         assert!(other.next().now_or_never().is_none());
         assert!(distribution.as_mut().now_or_never().is_none());
         assert!(other.next().now_or_never().is_none());
