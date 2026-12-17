@@ -195,7 +195,7 @@ use crate::sst::index::puffin_manager::PuffinManagerFactory;
 use crate::sst::index::sketch_reader::SketchReadHandlerRef;
 use crate::sst::location::region_dir_from_table_dir;
 use crate::wal::entry_distributor::{
-    DEFAULT_ENTRY_RECEIVER_BUFFER_SIZE, build_wal_entry_distributor_and_receivers,
+    DEFAULT_ENTRY_RECEIVER_BUFFER_SIZE, WalSource, build_wal_entry_distributor_and_receivers,
 };
 use crate::wal::raw_entry_reader::{LogStoreRawEntryReader, RawEntryReader};
 use crate::wal::{DurabilityBarrierFactory, Wal};
@@ -1195,36 +1195,38 @@ struct EngineInner {
 }
 
 type RegionOpenRequests = Vec<(RegionId, RegionOpenRequest)>;
-type TopicGroupedRegionOpenRequests = HashMap<String, RegionOpenRequests>;
 
-/// Returns requests([TopicGroupedRegionOpenRequests]) grouped by topic, requests of regions that
-/// use the object store WAL and remaining requests.
-fn prepare_batch_open_requests(
-    requests: RegionOpenRequests,
-) -> Result<(
-    TopicGroupedRegionOpenRequests,
-    RegionOpenRequests,
-    RegionOpenRequests,
-)> {
-    let mut topic_to_regions = TopicGroupedRegionOpenRequests::new();
-    let mut object_store_regions = RegionOpenRequests::new();
-    let mut remaining_regions = RegionOpenRequests::new();
+/// The requests of a batch open, grouped by how the regions read their WAL.
+#[derive(Default)]
+struct BatchOpenRequests {
+    /// Requests of regions that use the Kafka WAL, by topic.
+    topic_regions: HashMap<String, RegionOpenRequests>,
+    /// Requests of regions that use the object store WAL.
+    object_store_regions: RegionOpenRequests,
+    /// Requests of regions that each read their own WAL, or have none.
+    remaining_regions: RegionOpenRequests,
+}
+
+/// Groups `requests` by the WAL of their regions.
+fn prepare_batch_open_requests(requests: RegionOpenRequests) -> Result<BatchOpenRequests> {
+    let mut batch = BatchOpenRequests::default();
     for (region_id, request) in requests {
         match parse_wal_options(&request.options).context(SerdeJsonSnafu)? {
             WalOptions::Kafka(options) => {
-                topic_to_regions
+                batch
+                    .topic_regions
                     .entry(options.topic)
                     .or_default()
                     .push((region_id, request));
             }
-            WalOptions::ObjectStore(_) => object_store_regions.push((region_id, request)),
+            WalOptions::ObjectStore(_) => batch.object_store_regions.push((region_id, request)),
             WalOptions::RaftEngine | WalOptions::Noop => {
-                remaining_regions.push((region_id, request));
+                batch.remaining_regions.push((region_id, request));
             }
         }
     }
 
-    Ok((topic_to_regions, object_store_regions, remaining_regions))
+    Ok(batch)
 }
 
 impl EngineInner {
@@ -1287,31 +1289,30 @@ impl EngineInner {
         Ok(region.metadata())
     }
 
-    /// Opens regions whose entries one read of the WAL distributes: the regions of `topic`, which
-    /// together hold one of `permits`, or without a topic regions that use the object store WAL,
-    /// each of which holds one until it waits for entries.
+    /// Opens regions whose entries one read of `source` distributes. Regions that share a log hold
+    /// one of `permits` together; otherwise each holds one until it waits for entries.
     async fn open_regions_together(
         &self,
-        topic: Option<String>,
+        source: WalSource,
         region_requests: RegionOpenRequests,
         permits: Arc<Semaphore>,
     ) -> Result<Vec<(RegionId, Result<AffectedRows>)>> {
         // Safety: the semaphore is never closed.
-        let topic_permit = match &topic {
-            Some(_) => Some(permits.acquire().await.unwrap()),
-            None => None,
+        let shared_permit = match &source {
+            WalSource::Shared(_) => Some(permits.acquire().await.unwrap()),
+            WalSource::PerRegion => None,
         };
         let now = Instant::now();
         let region_ids = region_requests
             .iter()
             .map(|(region_id, _)| *region_id)
             .collect::<Vec<_>>();
-        let wal = match &topic {
-            Some(topic) => format!("topic '{topic}'"),
-            None => "the object store WAL".to_string(),
+        let wal = match &source {
+            WalSource::Shared(provider) => provider.to_string(),
+            WalSource::PerRegion => "the object store WAL".to_string(),
         };
         let (distributor, entry_receivers) = build_wal_entry_distributor_and_receivers(
-            topic.map(Provider::kafka_provider),
+            source,
             self.wal_raw_entry_reader()?,
             &region_ids,
             DEFAULT_ENTRY_RECEIVER_BUFFER_SIZE,
@@ -1321,7 +1322,7 @@ impl EngineInner {
         for ((region_id, request), mut entry_receiver) in
             region_requests.into_iter().zip(entry_receivers)
         {
-            if topic_permit.is_none() {
+            if shared_permit.is_none() {
                 // Safety: the semaphore is never closed.
                 entry_receiver.open_permit = Some(permits.clone().acquire_owned().await.unwrap());
             }
@@ -1362,22 +1363,22 @@ impl EngineInner {
     ) -> Result<Vec<(RegionId, Result<AffectedRows>)>> {
         let semaphore = Arc::new(Semaphore::new(parallelism));
         let num_requests = requests.len();
-        let (
-            topic_to_region_requests,
-            mut object_store_region_requests,
-            mut remaining_region_requests,
-        ) = prepare_batch_open_requests(requests)?;
+        let BatchOpenRequests {
+            topic_regions,
+            mut object_store_regions,
+            mut remaining_regions,
+        } = prepare_batch_open_requests(requests)?;
         // A lone region reads its WAL directly.
-        if object_store_region_requests.len() < 2 {
-            remaining_region_requests.append(&mut object_store_region_requests);
+        if object_store_regions.len() < 2 {
+            remaining_regions.append(&mut object_store_regions);
         }
         let mut responses = Vec::with_capacity(num_requests);
 
-        if !topic_to_region_requests.is_empty() {
-            let mut tasks = Vec::with_capacity(topic_to_region_requests.len());
-            for (topic, region_requests) in topic_to_region_requests {
+        if !topic_regions.is_empty() {
+            let mut tasks = Vec::with_capacity(topic_regions.len());
+            for (topic, region_requests) in topic_regions {
                 tasks.push(self.open_regions_together(
-                    Some(topic),
+                    WalSource::Shared(Provider::kafka_provider(topic)),
                     region_requests,
                     semaphore.clone(),
                 ))
@@ -1386,17 +1387,21 @@ impl EngineInner {
             responses.extend(r.into_iter().flatten());
         }
 
-        if !object_store_region_requests.is_empty() {
+        if !object_store_regions.is_empty() {
             let r = self
-                .open_regions_together(None, object_store_region_requests, semaphore.clone())
+                .open_regions_together(
+                    WalSource::PerRegion,
+                    object_store_regions,
+                    semaphore.clone(),
+                )
                 .await?;
             responses.extend(r);
         }
 
-        if !remaining_region_requests.is_empty() {
-            let mut tasks = Vec::with_capacity(remaining_region_requests.len());
-            let mut region_ids = Vec::with_capacity(remaining_region_requests.len());
-            for (region_id, request) in remaining_region_requests {
+        if !remaining_regions.is_empty() {
+            let mut tasks = Vec::with_capacity(remaining_regions.len());
+            let mut region_ids = Vec::with_capacity(remaining_regions.len());
+            for (region_id, request) in remaining_regions {
                 let semaphore_moved = semaphore.clone();
                 region_ids.push(region_id);
                 tasks.push(async move {
@@ -1514,7 +1519,7 @@ impl EngineInner {
             .map(|(region_id, _)| *region_id)
             .collect::<Vec<_>>();
         let (distributor, entry_receivers) = build_wal_entry_distributor_and_receivers(
-            Some(provider.clone()),
+            WalSource::Shared(provider.clone()),
             self.wal_raw_entry_reader()?,
             &region_ids,
             DEFAULT_ENTRY_RECEIVER_BUFFER_SIZE,

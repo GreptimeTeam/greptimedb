@@ -38,7 +38,7 @@ pub(crate) const READ_PREFETCH_DEPTH: usize = 8;
 pub(crate) const REGIONS_PREFETCH_DEPTH: usize = 32;
 /// Most unused bytes between two segments of one object that one request
 /// downloads along with them.
-pub(crate) const MAX_UNUSED_GAP: u64 = 1024 * 1024;
+pub(crate) const MAX_UNUSED_GAP_BYTES: u64 = 1024 * 1024;
 /// Bytes of decoded segments that all reads of one store, or of one remote
 /// source prefix, together fetch ahead. A range counts as its length, which
 /// bounds its payloads, plus a [`Record`] per entry. A read always fetches the
@@ -60,12 +60,12 @@ pub(crate) struct SegmentRange {
 
 impl SegmentRange {
     /// Splits `segments` of the object `object_seq` into as few ranges as
-    /// [`MAX_UNUSED_GAP`] allows.
+    /// [`MAX_UNUSED_GAP_BYTES`] allows.
     pub(crate) fn plan(object_seq: u64, mut segments: Vec<FooterEntry>) -> Vec<Self> {
         segments.sort_unstable_by_key(|entry| entry.segment_offset);
         segments
             .chunk_by(|entry, next| {
-                next.segment_offset.saturating_sub(segment_end(entry)) <= MAX_UNUSED_GAP
+                next.segment_offset.saturating_sub(segment_end(entry)) <= MAX_UNUSED_GAP_BYTES
             })
             .map(|segments| Self {
                 object_seq,

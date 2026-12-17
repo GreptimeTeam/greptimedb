@@ -48,6 +48,7 @@ use crate::test_util::{
     raft_engine_log_store_factory, rows_schema,
 };
 use crate::wal::EntryId;
+use crate::wal::entry_distributor::WalSource;
 use crate::wal::raw_entry_reader::{EntryStream, RawEntryReader};
 
 #[apply(multiple_log_store_factories)]
@@ -470,10 +471,11 @@ async fn test_topic_replay_holds_its_permit() {
         release: release.clone(),
     }));
     let permits = Arc::new(Semaphore::new(1));
-    let replay =
-        engine
-            .inner
-            .open_regions_together(Some(topic), vec![(region_id, open)], permits.clone());
+    let replay = engine.inner.open_regions_together(
+        WalSource::Shared(Provider::kafka_provider(topic)),
+        vec![(region_id, open)],
+        permits.clone(),
+    );
     let check = async {
         entered.notified().await;
         assert_eq!(0, permits.available_permits());

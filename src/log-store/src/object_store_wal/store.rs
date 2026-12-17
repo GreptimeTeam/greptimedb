@@ -631,7 +631,7 @@ impl ObjectStoreLogStore {
         regions: Vec<(RegionId, EntryId)>,
         depth: usize,
     ) -> Result<SendableRegionEntryStream<'static, Entry, Error>> {
-        let mut starts = HashMap::with_capacity(regions.len());
+        let mut region_starts = HashMap::with_capacity(regions.len());
         let mut objects: BTreeMap<u64, Vec<FooterEntry>> = BTreeMap::new();
         {
             let catalog = self.catalog.read().unwrap_or_else(PoisonError::into_inner);
@@ -639,7 +639,7 @@ impl ObjectStoreLogStore {
                 let obsolete = catalog.watermark(region_id);
                 let start_entry_id =
                     entry_id.max(obsolete.map_or(0, |obsolete| obsolete.saturating_add(1)));
-                starts.insert(region_id, (self.provider(region_id), start_entry_id));
+                region_starts.insert(region_id, (self.provider(region_id), start_entry_id));
                 if let Some(max_entry_id) = catalog.region_max_entry_id(region_id)
                     && start_entry_id <= max_entry_id
                     && obsolete != Some(EntryId::MAX)
@@ -668,7 +668,7 @@ impl ObjectStoreLogStore {
             while let Some((object_seq, footer_entry, fetched)) = segments.next().await {
                 let region_id = footer_entry.region_id;
                 // The read of the region ended with its error.
-                let Some((provider, start_entry_id)) = starts.get(&region_id) else {
+                let Some((provider, start_entry_id)) = region_starts.get(&region_id) else {
                     continue;
                 };
                 let records = match fetched {
@@ -688,7 +688,7 @@ impl ObjectStoreLogStore {
                         continue;
                     }
                     Err(error) => {
-                        starts.remove(&region_id);
+                        region_starts.remove(&region_id);
                         yield (region_id, Err(error));
                         continue;
                     }
@@ -1163,22 +1163,24 @@ impl LogStore for ObjectStoreLogStore {
 
     /// Gives every region the entries, and every segment the handling, that
     /// [`read`](LogStore::read) gives it, with one request for the segments of
-    /// an object unless a gap over [`prefetch::MAX_UNUSED_GAP`] splits them. A
+    /// an object unless a gap over [`prefetch::MAX_UNUSED_GAP_BYTES`] splits them. A
     /// failed request fails every region with a segment in it.
     async fn read_regions(
         &self,
         regions: Vec<(RegionId, Provider, EntryId)>,
     ) -> Result<SendableRegionEntryStream<'static, Entry, Error>> {
-        let mut checked = Vec::with_capacity(regions.len());
-        let mut rejected = Vec::new();
+        let mut checked_regions = Vec::with_capacity(regions.len());
+        let mut rejected_regions = Vec::new();
         for (region_id, provider, entry_id) in regions {
             match self.check_region(&provider, region_id) {
-                Ok(()) => checked.push((region_id, entry_id)),
-                Err(error) => rejected.push((region_id, Err(error))),
+                Ok(()) => checked_regions.push((region_id, entry_id)),
+                Err(error) => rejected_regions.push((region_id, Err(error))),
             }
         }
-        let entries = self.read_segments(checked, prefetch::REGIONS_PREFETCH_DEPTH)?;
-        Ok(futures::stream::iter(rejected).chain(entries).boxed())
+        let entries = self.read_segments(checked_regions, prefetch::REGIONS_PREFETCH_DEPTH)?;
+        Ok(futures::stream::iter(rejected_regions)
+            .chain(entries)
+            .boxed())
     }
 
     async fn create_namespace(&self, ns: &Provider) -> Result<()> {

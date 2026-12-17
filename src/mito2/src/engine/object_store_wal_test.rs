@@ -77,6 +77,7 @@ use crate::test_util::{
 use crate::time_provider::StdTimeProvider;
 use crate::time_provider::mock::MockTimeProvider;
 use crate::wal::EntryId;
+use crate::wal::entry_distributor::WalSource;
 use crate::wal::raw_entry_reader::{EntryStream, RawEntryReader, RegionEntryStream};
 use crate::worker::CHECK_REGION_INTERVAL;
 
@@ -576,10 +577,11 @@ async fn test_batch_open_holds_regions_back_without_a_permit() {
     let (first, request) = &requests[0];
     let dir = region_dir_from_table_dir(&request.table_dir, *first, PathType::Bare);
     *held.lock().unwrap() = Some(dir);
-    let batch =
-        engine
-            .inner
-            .open_regions_together(None, requests.clone(), Arc::new(Semaphore::new(1)));
+    let batch = engine.inner.open_regions_together(
+        WalSource::PerRegion,
+        requests.clone(),
+        Arc::new(Semaphore::new(1)),
+    );
     let mut batch = Box::pin(batch);
     assert!(batch.as_mut().now_or_never().is_none());
 

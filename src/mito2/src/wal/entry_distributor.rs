@@ -32,8 +32,8 @@ use crate::wal::entry_reader::{WalEntryReader, decode_raw_entry};
 use crate::wal::raw_entry_reader::RawEntryReader;
 use crate::wal::{EntryId, WalEntryStream};
 
-/// What [WalEntryDistributor] sends to a [WalEntryReceiver]. `End` or `Failed` comes last, so a
-/// channel that closes without one of them was cut short.
+/// What [WalEntryDistributor] sends to a [WalEntryReceiver]. [WalDelivery::End] or
+/// [WalDelivery::Failed] comes last, so a channel that closes without one of them was cut short.
 #[derive(Debug)]
 pub(crate) enum WalDelivery {
     /// An entry and its share of the distributor's budget, which the receiver gives back once the
@@ -45,11 +45,19 @@ pub(crate) enum WalDelivery {
     Failed(Arc<Error>),
 }
 
+/// Where a [WalEntryDistributor] reads the entries of its regions.
+#[derive(Debug)]
+pub(crate) enum WalSource {
+    /// One log that all the regions share.
+    Shared(Provider),
+    /// The log of each region, all read with one [RawEntryReader::read_regions].
+    PerRegion,
+}
+
 /// [WalEntryDistributor] distributes Wal entries to specific [WalEntryReceiver]s based on [RegionId].
 pub(crate) struct WalEntryDistributor {
     raw_wal_reader: Arc<dyn RawEntryReader>,
-    /// The log the regions share, or None to read them with [RawEntryReader::read_regions].
-    provider: Option<Provider>,
+    source: WalSource,
     /// Most bytes of entries sent and not yet written by the regions. A larger entry counts as
     /// this many.
     budget_bytes: usize,
@@ -81,10 +89,10 @@ impl WalEntryDistributor {
             return;
         }
         info!(
-            "Start distributing WAL entries to {} regions, waited {:?} for them to ask, topic: {:?}",
+            "Start distributing WAL entries to {} regions, waited {:?} for them to ask, source: {:?}",
             args.len(),
             self.created_at.elapsed(),
-            self.provider
+            self.source
         );
         let mut receivers: HashMap<_, _> = args
             .iter()
@@ -123,8 +131,8 @@ impl WalEntryDistributor {
         args: Vec<(RegionId, Provider, EntryId)>,
         receivers: &mut HashMap<RegionId, EntryReceiver>,
     ) -> Result<()> {
-        let mut stream = match &self.provider {
-            Some(provider) => {
+        let mut stream = match &self.source {
+            WalSource::Shared(provider) => {
                 // Safety: must exist
                 let min_start_id = args.iter().map(|(_, _, start_id)| *start_id).min().unwrap();
                 self.raw_wal_reader
@@ -132,7 +140,7 @@ impl WalEntryDistributor {
                     .map_ok(|entry| (entry.region_id(), Ok(vec![entry])))
                     .boxed()
             }
-            None => self
+            WalSource::PerRegion => self
                 .raw_wal_reader
                 .read_regions(args)
                 .await?
@@ -269,9 +277,8 @@ const DISTRIBUTION_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 /// The default buffer size of the [Entry] receiver.
 pub const DEFAULT_ENTRY_RECEIVER_BUFFER_SIZE: usize = 2048;
 
-/// Returns [WalEntryDistributor] and batch [WalEntryReceiver]s of distinct regions. `provider`
-/// names the log the regions share; without it, the log store reads them with
-/// [RawEntryReader::read_regions].
+/// Returns [WalEntryDistributor] and batch [WalEntryReceiver]s of distinct regions, whose entries
+/// come from `source`.
 ///
 /// ### Note:
 /// Ensures `receiver.read` is called before the `distributor.distribute` in the same thread.
@@ -288,7 +295,7 @@ pub const DEFAULT_ENTRY_RECEIVER_BUFFER_SIZE: usize = 2048;
 /// ```
 ///
 pub fn build_wal_entry_distributor_and_receivers(
-    provider: Option<Provider>,
+    source: WalSource,
     raw_wal_reader: Arc<dyn RawEntryReader>,
     region_ids: &[RegionId],
     buffer_size: usize,
@@ -309,7 +316,7 @@ pub fn build_wal_entry_distributor_and_receivers(
 
     (
         WalEntryDistributor {
-            provider,
+            source,
             budget_bytes: DISTRIBUTION_BUDGET_BYTES,
             raw_wal_reader,
             senders,
@@ -438,7 +445,7 @@ mod tests {
         };
         let yielded = Arc::new(AtomicUsize::new(0));
         let (distributor, mut receivers) = build_wal_entry_distributor_and_receivers(
-            Some(provider.clone()),
+            WalSource::Shared(provider.clone()),
             Arc::new(LongRawEntryReader {
                 entry,
                 rest,
@@ -476,7 +483,7 @@ mod tests {
             })
         };
         let (mut distributor, mut receivers) = build_wal_entry_distributor_and_receivers(
-            Some(provider.clone()),
+            WalSource::Shared(provider.clone()),
             Arc::new(MockRawEntryReader::new(regions.map(entry).to_vec())),
             &regions,
             8,
@@ -520,7 +527,7 @@ mod tests {
         let budget = entries[2].estimated_size();
         assert!(budget > 2 * entries[0].estimated_size());
         let (mut distributor, mut receivers) = build_wal_entry_distributor_and_receivers(
-            Some(provider.clone()),
+            WalSource::Shared(provider.clone()),
             Arc::new(MockRawEntryReader::new(entries)),
             &regions,
             8,
@@ -553,7 +560,7 @@ mod tests {
         })]));
 
         let (distributor, receivers) = build_wal_entry_distributor_and_receivers(
-            Some(provider),
+            WalSource::Shared(provider),
             reader,
             &[RegionId::new(1024, 1), RegionId::new(1025, 1)],
             128,
@@ -619,7 +626,7 @@ mod tests {
 
         // Builds distributor and receivers
         let (distributor, mut receivers) = build_wal_entry_distributor_and_receivers(
-            Some(provider.clone()),
+            WalSource::Shared(provider.clone()),
             reader,
             &[
                 RegionId::new(1024, 1),
@@ -740,7 +747,7 @@ mod tests {
         let corrupted_stream = MockRawEntryReader { entries };
         // Builds distributor and receivers
         let (distributor, mut receivers) = build_wal_entry_distributor_and_receivers(
-            Some(provider.clone()),
+            WalSource::Shared(provider.clone()),
             Arc::new(corrupted_stream),
             &[region1, region2, region3],
             128,
@@ -827,7 +834,7 @@ mod tests {
         let corrupted_stream = MockRawEntryReader { entries };
         // Builds distributor and receivers
         let (distributor, mut receivers) = build_wal_entry_distributor_and_receivers(
-            Some(provider.clone()),
+            WalSource::Shared(provider.clone()),
             Arc::new(corrupted_stream),
             &[region1, region2],
             128,
@@ -927,7 +934,7 @@ mod tests {
 
         // Builds distributor and receivers
         let (distributor, mut receivers) = build_wal_entry_distributor_and_receivers(
-            Some(provider.clone()),
+            WalSource::Shared(provider.clone()),
             reader,
             &[RegionId::new(1024, 1), RegionId::new(1024, 2)],
             128,
