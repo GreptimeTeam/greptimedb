@@ -1421,9 +1421,11 @@ impl ExecutionPlan for RegionScanExec {
 impl DisplayAs for RegionScanExec {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         // The scanner contains all information needed to display the plan.
-        match self.scanner.try_lock() {
+        // Wait for concurrent partition startup (`scan_partition`) rather than
+        // emitting a transient `<locked>` placeholder during live/early-stop metrics.
+        match self.scanner.lock() {
             Ok(scanner) => scanner.fmt_as(t, f),
-            Err(_) => write!(f, "RegionScanExec <locked>"),
+            Err(_) => write!(f, "RegionScanExec <poisoned>"),
         }
     }
 }
@@ -3013,5 +3015,161 @@ mod test {
         let narrowed = Arc::new(reordered.with_new_partitions(vec![vec![r0]], 1).unwrap());
         let reset_narrowed = narrowed.reset_state().unwrap();
         assert_eq!(num_rows(reset_narrowed.as_ref()), Precision::Absent);
+    }
+
+    #[test]
+    fn test_region_scan_exec_fmt_as_waits_for_concurrent_scan_partition() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        #[derive(Debug)]
+        struct BlockingScanScanner {
+            schema: SchemaRef,
+            metadata: store_api::metadata::RegionMetadataRef,
+            properties: ScannerProperties,
+            entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+            release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        }
+
+        impl DisplayAs for BlockingScanScanner {
+            fn fmt_as(
+                &self,
+                _t: DisplayFormatType,
+                f: &mut std::fmt::Formatter,
+            ) -> std::fmt::Result {
+                write!(f, "BlockingScanScanner")
+            }
+        }
+
+        impl RegionScanner for BlockingScanScanner {
+            fn name(&self) -> &str {
+                "BlockingScanScanner"
+            }
+
+            fn properties(&self) -> &ScannerProperties {
+                &self.properties
+            }
+
+            fn schema(&self) -> SchemaRef {
+                self.schema.clone()
+            }
+
+            fn metadata(&self) -> store_api::metadata::RegionMetadataRef {
+                self.metadata.clone()
+            }
+
+            fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
+                self.properties.prepare(request);
+                Ok(())
+            }
+
+            fn scan_partition(
+                &self,
+                _ctx: &QueryScanContext,
+                _metrics_set: &ExecutionPlanMetricsSet,
+                _partition: usize,
+            ) -> Result<SendableRecordBatchStream, BoxedError> {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+                Ok(RecordBatches::try_new(self.schema.clone(), vec![])
+                    .unwrap()
+                    .as_stream())
+            }
+
+            fn has_predicate_without_region(&self) -> bool {
+                false
+            }
+
+            fn add_dyn_filter_to_predicate(
+                &mut self,
+                filters: Vec<Arc<dyn PhysicalExpr>>,
+            ) -> Vec<bool> {
+                vec![false; filters.len()]
+            }
+
+            fn set_logical_region(&mut self, logical_region: bool) {
+                self.properties.set_logical_region(logical_region);
+            }
+
+            fn set_query_load_region_id(&mut self, region_id: RegionId) {
+                self.properties.set_query_load_region_id(region_id);
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new("a", ConcreteDataType::int32_datatype(), false),
+            ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            ),
+        ]));
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(100, 1));
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new("a", ConcreteDataType::int32_datatype(), false),
+                semantic_type: SemanticType::Tag,
+                column_id: 1,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 2,
+            })
+            .primary_key(vec![1]);
+        let metadata = Arc::new(builder.build().unwrap());
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let scanner = Box::new(BlockingScanScanner {
+            schema,
+            metadata,
+            properties: ScannerProperties::new(vec![vec![]], false, 0),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+        });
+        let plan = Arc::new(RegionScanExec::new(scanner, ScanRequest::default(), None).unwrap());
+
+        let exec_plan = Arc::clone(&plan);
+        let ctx = SessionContext::new();
+        let task_ctx = ctx.task_ctx();
+        let exec_thread = std::thread::spawn(move || exec_plan.execute(0, task_ctx).unwrap());
+
+        // Wait until `execute()` holds `plan.scanner`'s mutex inside `scan_partition()`.
+        entered_rx.recv().unwrap();
+
+        let (fmt_started_tx, fmt_started_rx) = mpsc::channel();
+        let (formatted_tx, formatted_rx) = mpsc::channel();
+        let fmt_plan = Arc::clone(&plan);
+        let fmt_thread = std::thread::spawn(move || {
+            fmt_started_tx.send(()).unwrap();
+            let rendered = datafusion::physical_plan::displayable(fmt_plan.as_ref())
+                .one_line()
+                .to_string();
+            formatted_tx.send(rendered).unwrap();
+        });
+
+        fmt_started_rx.recv().unwrap();
+        // `fmt_as` must block until `scan_partition` releases the mutex instead of
+        // returning a transient `RegionScanExec <locked>` placeholder.
+        assert!(matches!(
+            formatted_rx.recv_timeout(Duration::from_millis(20)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+
+        release_tx.send(()).unwrap();
+        let rendered = formatted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(rendered.trim(), "BlockingScanScanner");
+
+        let _stream = exec_thread.join().unwrap();
+        fmt_thread.join().unwrap();
     }
 }
