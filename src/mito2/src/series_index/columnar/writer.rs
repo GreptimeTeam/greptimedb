@@ -107,7 +107,6 @@ pub(crate) struct ColumnarWriter {
     offsets: SparseOffsetsCache,
     buffer: Vec<u8>,
     ordinals: HashMap<u32, usize>,
-    last_key: Vec<u8>,
     block: SeriesBlock,
     leaves: Vec<Vec<Block>>,
     leaf_bytes: usize,
@@ -168,7 +167,6 @@ impl ColumnarWriter {
             tags,
             offsets: SparseOffsetsCache::new(),
             buffer: Vec::new(),
-            last_key: Vec::new(),
             leaves: Vec::new(),
             leaf_bytes: 12,
             descriptor_bytes: 0,
@@ -191,8 +189,10 @@ impl ColumnarWriter {
         max: Timestamp,
     ) -> Result<()> {
         let stats = SeriesStats::new(self.time_bounds, count, (min, max))?;
+        let mut view = SparsePrimaryKeyView::new(key, &mut self.offsets).context(DecodeSnafu)?;
         if let Some(row) = self.block.counts.len().checked_sub(1) {
-            match key.cmp(&self.last_key) {
+            let last = (self.block.table_id, self.block.tsids[row]);
+            match (view.table_id(), view.tsid()).cmp(&last) {
                 std::cmp::Ordering::Equal => return self.block.aggregate(row, stats),
                 std::cmp::Ordering::Less => {
                     return Err(invalid("series input is not sorted by primary key"));
@@ -201,7 +201,6 @@ impl ColumnarWriter {
             }
         }
 
-        let mut view = SparsePrimaryKeyView::new(key, &mut self.offsets).context(DecodeSnafu)?;
         let block = &mut self.block;
         let pending = block.prepare_row(&self.tags, &self.options, view.table_id(), key.len())?;
         let row = block.tsids.len();
@@ -216,8 +215,6 @@ impl ColumnarWriter {
             },
         )?;
         block.push(view.tsid(), stats);
-        self.last_key.clear();
-        self.last_key.extend_from_slice(key);
         if let Some((block, chunks)) = pending {
             self.write_block(block, chunks).await?;
         }

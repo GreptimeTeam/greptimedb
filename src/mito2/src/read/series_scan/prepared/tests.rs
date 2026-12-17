@@ -1295,7 +1295,7 @@ async fn long_keys_prepare_and_read() {
     let (_env, engine, region) = fixture().await;
     let metadata = region.version().metadata.clone();
     let label = "x".repeat(8 * 1024);
-    let key = new_sparse_primary_key(&[label.as_str(), "z"], &metadata, 10, 0);
+    let key = new_sparse_primary_key(&[label.as_str(), "z"], &metadata, 10, 1);
     assert!(key.len() > 8 * 1024, "{}", key.len());
     for (timestamp, value) in [(1000, 1.0), (2000, 2.0)] {
         write_primary_key(&engine, &region, key.clone(), timestamp, Some(value)).await;
@@ -1324,7 +1324,7 @@ async fn long_keys_prepare_and_read() {
             source.series_info(*ordinal).unwrap().identity
                 == SeriesIdentity::Metric(MetricSeriesId {
                     table_id: 10,
-                    tsid: 0,
+                    tsid: 1,
                 })
         })
         .expect("preparation must keep the series whose key is longer than 8 KiB");
@@ -1883,15 +1883,15 @@ async fn narthex_id_only_samples_require_a_readable_series_index(#[case] stream_
         std::sync::atomic::Ordering::Relaxed,
     );
     *failed_path.lock().unwrap() = path;
-    let result = async {
-        let stream = engine.scan_to_stream(id, ScanRequest::default()).await?;
-        Ok::<_, crate::error::Error>(common_recordbatch::RecordBatches::try_collect(stream).await)
-    }
-    .await;
-    assert!(
-        !matches!(result, Ok(Ok(_))),
-        "ID-only samples cannot recover missing labels"
-    );
+    let error = match engine.scan_to_stream(id, ScanRequest::default()).await {
+        Err(error) => error.to_string(),
+        Ok(stream) => common_recordbatch::RecordBatches::try_collect(stream)
+            .await
+            .err()
+            .expect("ID-only samples cannot recover missing labels")
+            .to_string(),
+    };
+    assert!(error.contains("series index unavailable"), "{error}");
     assert!(failures.load(std::sync::atomic::Ordering::Relaxed) > 0);
     engine.stop().await.unwrap();
 }

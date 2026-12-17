@@ -747,7 +747,10 @@ impl SamplesWriter {
     }
     async fn write_page(&mut self, page: Page) -> Result<PageReference> {
         let bounds = page.bounds()?;
-        page.encode_into(&mut self.descriptor.raw);
+        page.encode_into(
+            &mut self.descriptor.raw,
+            self.manifest.schema.layout.by_id(),
+        );
         let (payload, bytes) = metadata::pack_page_into(
             &mut self.compressor,
             &self.descriptor.raw,

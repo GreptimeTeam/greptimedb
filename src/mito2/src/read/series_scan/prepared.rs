@@ -913,11 +913,12 @@ impl ColumnarPreparedSource {
             return Err(invalid("series range out of bounds"));
         }
         let context = self.context.clone();
-        let sample_schema = self.sample_schema.as_ref().map(metric_schema).or_else(|| {
-            Some(metric_schema(
-                &context.input.mapper.input_arrow_schema(false),
-            ))
-        });
+        let sample_schema = metric_schema(
+            &self
+                .sample_schema
+                .clone()
+                .unwrap_or_else(|| context.input.mapper.input_arrow_schema(false)),
+        );
         let candidates = self.candidates.clone();
         let samples = self.samples.clone();
         let metrics = self.metrics.clone();
@@ -982,12 +983,12 @@ impl ColumnarPreparedSource {
                                 && (range.end().is_none() || end.is_some())
                         });
                     let page_batches = reader.supports_page_batches() && sample_partition.is_none()
-                        && sample_schema.as_ref().is_some_and(|schema| schema.fields().iter().all(|field| {
+                        && sample_schema.fields().iter().all(|field| {
                             metadata.column_by_name(field.name()).is_none_or(|column| column.semantic_type != SemanticType::Tag)
-                        }));
+                        });
                     let mut projection = sample_projection(&schema, &context);
-                    if page_batches && let Some(merge_schema) = &sample_schema {
-                        projection.retain(|name| merge_schema.index_of(name).is_ok());
+                    if page_batches {
+                        projection.retain(|name| sample_schema.index_of(name).is_ok());
                     }
                     let bounds_applied = bounds.is_none_or(|range| {
                         range.start().is_none_or(|_| start.is_some())
@@ -999,9 +1000,9 @@ impl ColumnarPreparedSource {
                         && context.input.snapshot_sequence.is_none()
                         && context.input.sequence_range.is_none()
                     {
-                        sample_schema.as_ref().and_then(|target| {
+                        {
                             let slots = [0, 1, 3, 4].map(|i| {
-                                let field = target.field(i);
+                                let field = sample_schema.field(i);
                                 let index = projection.iter().position(|name| name == field.name())?;
                                 let source = schema.field_with_name(field.name()).ok()?;
                                 (source.data_type() == field.data_type()).then_some(index)
@@ -1010,7 +1011,7 @@ impl ColumnarPreparedSource {
                                 [Some(value), Some(time), Some(sequence), Some(operation)] => Some([value, time, sequence, operation]),
                                 _ => None,
                             }
-                        })
+                        }
                     } else {
                         None
                     };
@@ -1051,7 +1052,7 @@ impl ColumnarPreparedSource {
                         let flat = match samples {
                             SamplesBatch::Page(batch) => sample_page_to_flat(
                                 batch,
-                                sample_schema.as_ref().ok_or_else(|| invalid("missing page merge schema"))?,
+                                &sample_schema,
                             )?,
                             SamplesBatch::Series { .. } => Err(invalid("expected ID-selected samples"))?,
                             SamplesBatch::Metric { batch, id: key } => {
@@ -1071,7 +1072,7 @@ impl ColumnarPreparedSource {
                                     reservation.shrink(bytes);
                                     continue;
                                 }
-                                let flat = sample_to_flat(batch, &candidates[ordinal], &context, sample_schema.as_ref())?;
+                                let flat = sample_to_flat(batch, &candidates[ordinal], &context, &sample_schema)?;
                                 match &sample_partition {
                                     Some(filter) => filter.filter(flat, &candidates[ordinal])?,
                                     None => flat,
@@ -1103,11 +1104,9 @@ impl ColumnarPreparedSource {
             let sources = sources.into_iter()
                 .map(|stream| Box::pin(stream.and_then(|page| async move { page.into_flat() })) as BoxedRecordBatchStream)
                 .collect();
-            let mut merged = if let Some(schema) = sample_schema {
-                SeqScan::merge_flat_sources(&context, sources, Some(&metrics), false, schema, field_column_start).await?
-            } else {
-                SeqScan::build_flat_reader_from_sources(&context, sources, None, Some(&metrics), false, 1).await?
-            };
+            let mut merged = SeqScan::merge_flat_sources(
+                &context, sources, Some(&metrics), false, sample_schema, field_column_start,
+            ).await?;
             // Append mode skips dedup in the merge reader, but raw series reads
             // require unique timestamps. Non-append reads use the configured merge
             // mode above; batch reads retain append semantics.
@@ -1324,11 +1323,9 @@ fn sample_to_flat(
     batch: RecordBatch,
     candidate: &Candidate,
     context: &StreamContext,
-    sample_schema: Option<&SchemaRef>,
+    schema: &SchemaRef,
 ) -> Result<RecordBatch> {
-    let schema = sample_schema
-        .cloned()
-        .unwrap_or_else(|| context.input.mapper.input_arrow_schema(false));
+    let schema = schema.clone();
     let key = &candidate.key;
     let metadata = context.input.region_metadata();
     let mut arrays = Vec::<ArrayRef>::new();
@@ -1503,6 +1500,11 @@ fn sample_projection(
         .enumerate()
         .filter(|(index, field)| {
             field.name() != store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME
+                && context
+                    .input
+                    .region_metadata()
+                    .column_by_name(field.name())
+                    .is_none_or(|column| column.semantic_type != SemanticType::Tag)
                 && (*index < 5 || input.index_of(field.name()).is_ok())
         })
         .map(|(_, field)| field.name().clone())
@@ -1553,6 +1555,7 @@ enum PartitionInput {
     /// Logical table ID of the series. Repartitioning a metric table may route on it, and the
     /// series index keeps it outside the tag columns.
     TableId,
+    Tsid,
     /// A tag column, by column ID, valued from the series.
     Tag(u32),
     /// A column the sample rows carry.
@@ -1581,6 +1584,8 @@ impl SamplePartitionFilter {
             ));
             inputs.push(if column.column_id == ReservedColumnId::table_id() {
                 PartitionInput::TableId
+            } else if column.column_id == ReservedColumnId::tsid() {
+                PartitionInput::Tsid
             } else if column.semantic_type == SemanticType::Tag {
                 PartitionInput::Tag(column.column_id)
             } else {
@@ -1616,6 +1621,9 @@ impl SamplePartitionFilter {
             .map(|(field, input)| match input {
                 PartitionInput::TableId => {
                     Ok(Arc::new(UInt32Array::from(vec![candidate.key.table_id; rows])) as ArrayRef)
+                }
+                PartitionInput::Tsid => {
+                    Ok(Arc::new(UInt64Array::from(vec![candidate.key.tsid; rows])) as ArrayRef)
                 }
                 PartitionInput::Tag(column_id) => {
                     let value = candidate

@@ -40,7 +40,7 @@ pub(crate) struct MergeCursor {
 }
 
 impl ColumnarWriter {
-    /// All inputs are series indexes. Only the first occurrence of each exact key
+    /// All inputs are series indexes. Only the first occurrence of each series ID
     /// writes labels; duplicates contribute their counts and time bounds only.
     pub(crate) async fn merge_series(&mut self, mut inputs: Vec<MergeCursor>) -> Result<()> {
         while !inputs.is_empty() {
@@ -87,7 +87,7 @@ fn minimum_group(inputs: &[MergeCursor]) -> SmallVec<[usize; 4]> {
     group.push(0);
     for (index, input) in inputs.iter().enumerate().skip(1) {
         let best = &inputs[group[0]];
-        match input.head.compare(&input.block, best.head, &best.block) {
+        match input.head.id.cmp(&best.head.id) {
             Ordering::Less => group.clear(),
             Ordering::Equal => (),
             Ordering::Greater => continue,
@@ -119,49 +119,6 @@ impl Head {
             labels,
         }
     }
-
-    /// The labels the exact key keeps, which `sparse_key_size` bounds.
-    fn labels<'a>(self, block: &'a MergeBlock) -> impl Iterator<Item = (u32, &'a str)> + 'a {
-        block.labels(self.row).take(self.labels)
-    }
-
-    fn compare(self, block: &MergeBlock, other: Self, right: &MergeBlock) -> Ordering {
-        // The prefix and column IDs are big-endian, so numeric order is byte order.
-        // Memcomparable strings have the same order as their UTF-8 bytes. Codes and
-        // ordinals are local to one file.
-        self.id
-            .cmp(&other.id)
-            .then_with(|| self.labels(block).cmp(other.labels(right)))
-    }
-}
-
-/// The last row of a block, copied out so the block can be released before its
-/// successor is decoded. It holds only the labels the exact key keeps.
-struct Tail {
-    id: MetricSeriesId,
-    labels: Vec<(u32, Box<str>)>,
-}
-
-impl Tail {
-    fn new(block: &MergeBlock, head: Head) -> Self {
-        Self {
-            id: head.id,
-            labels: head
-                .labels(block)
-                .map(|(id, label)| (id, Box::from(label)))
-                .collect(),
-        }
-    }
-
-    /// Orders the last row of one block against the first row of the next.
-    fn compare(&self, block: &MergeBlock, head: Head) -> Ordering {
-        self.id.cmp(&head.id).then_with(|| {
-            self.labels
-                .iter()
-                .map(|(id, label)| (*id, label.as_ref()))
-                .cmp(head.labels(block))
-        })
-    }
 }
 
 impl MergeCursor {
@@ -185,8 +142,7 @@ impl MergeCursor {
         SeriesStats::new(bounds, self.block.counts[row], self.block.time_range(row))
     }
 
-    /// Consumes a run even if it straddles blocks. Descriptors check coarse order
-    /// only, so a descending label suffix must still fail the merge.
+    /// Consumes an ID run even when it straddles blocks.
     async fn advance(
         &mut self,
         output: &mut SeriesBlock,
@@ -197,20 +153,20 @@ impl MergeCursor {
             let next_row = self.head.row + 1;
             let order = if next_row < self.block.tsids.len() {
                 let next = Head::new(&self.block, next_row);
-                let order = self.head.compare(&self.block, next, &self.block);
+                let order = self.head.id.cmp(&next.id);
                 self.head = next;
                 order
             } else {
                 // An input holds one decoded block at a time: copy out the row the next
                 // block is ordered against, then release this block before reading it.
-                let tail = Tail::new(&self.block, self.head);
+                let tail = self.head.id;
                 self.block = MergeBlock::default();
                 self.columns.clear();
                 let Some(block) = self.blocks.try_next().await? else {
                     return Ok(false);
                 };
                 let next = Head::new(&block, 0);
-                let order = tail.compare(&block, next);
+                let order = tail.cmp(&next.id);
                 self.block = block;
                 self.head = next;
                 order

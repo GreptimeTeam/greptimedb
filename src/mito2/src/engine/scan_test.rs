@@ -357,7 +357,7 @@ async fn test_narthex_series_index_survives_added_label() -> WhateverResult<()> 
             }),
         )
         .await?;
-    let new = new_sparse_primary_key(&["new", "west"], &region.metadata(), 42, 7);
+    let new = new_sparse_primary_key(&["new", "west"], &region.metadata(), 42, 8);
     engine
         .handle_request(id, test_util::sparse_metric_put(new, 2000, Some(2.0)))
         .await?;

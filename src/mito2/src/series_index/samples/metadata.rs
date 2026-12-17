@@ -481,10 +481,10 @@ impl Block {
             max: self.max,
         }
     }
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    fn encode(&self, out: &mut Vec<u8>, by_id: bool) {
         put_u32(out, self.id.table_id);
         put_u64(out, self.id.tsid);
-        if self.key.length != 0 {
+        if !by_id {
             self.key.encode(out);
         }
         put_u64(out, self.min as u64);
@@ -654,18 +654,18 @@ impl Page {
     #[cfg(test)]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        self.encode_into(&mut out);
+        self.encode_into(&mut out, false);
         out
     }
 
-    pub(super) fn encode_into(&self, out: &mut Vec<u8>) {
+    pub(super) fn encode_into(&self, out: &mut Vec<u8>, by_id: bool) {
         out.clear();
         match self {
             Self::Leaf(v) => {
                 put_u32(out, 0);
                 put_u64(out, v.len() as u64);
                 for block in v {
-                    block.encode(out);
+                    block.encode(out, by_id);
                 }
             }
             Self::Internal(v) => {
