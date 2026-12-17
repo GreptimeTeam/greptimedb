@@ -34,7 +34,7 @@ use crate::cache::columnar::{
     self as metadata_cache, MetadataCache, MetadataIdentity, MetadataPart, ObjectReader, PartArea,
 };
 use crate::error::{NewRecordBatchSnafu, OpenDalSnafu, RecordBatchSnafu, Result};
-use crate::metrics::SeriesReadMetrics;
+use crate::metrics::{SeriesReadMetrics, columnar_timer};
 use crate::series_index::columnar::codec::{self, Dictionary};
 use crate::series_index::columnar::metadata::{self, Block, Column, Page, PageReference, Trailer};
 use crate::series_index::columnar::{
@@ -545,7 +545,7 @@ impl ColumnarReader {
             for part in &manifest.files {
                 if part.num_series == 0 || !matches_range(part.first, part.last, &request) { continue; }
                 metrics.series_parts += 1;
-                let timer = metrics.columnar_series_metadata_wall.timer();
+                let timer = columnar_timer(&mut metrics.columnar_series_metadata_wall);
                 let path = location::narthex_part_path(&prefix, part.part_id as usize, "series");
                 let size = part.file_size;
                 let object = MetadataPart { samples_location: None, generation: manifest.generation, part_id: part.part_id };
@@ -590,7 +590,7 @@ impl ColumnarReader {
                     let page = if let Some(page) = active.take() { page } else {
                         let Some(child) = child_iter.next() else { break; };
                         if !matches_range(child.first, child.last, &request) { continue; }
-                        let timer = metrics.columnar_series_metadata_wall.timer();
+                        let timer = columnar_timer(&mut metrics.columnar_series_metadata_wall);
                         let page = load_metadata_page(cache.as_ref(), &reader, object.clone(), &child, 1, trailer.payload_end, &manifest).await?;
                         drop(timer);
                         page
@@ -835,7 +835,7 @@ impl PayloadWindow {
         // that a chunk larger than the window is covered whole.
         let length = (range.end - from).max(MERGE_READ_WINDOW);
         let window = from..(from + length).min(self.end);
-        let timer = metrics.columnar_series_fetch_wall.timer();
+        let timer = columnar_timer(&mut metrics.columnar_series_fetch_wall);
         let fetched = self
             .area
             .reader
@@ -882,7 +882,7 @@ impl PayloadWindow {
     ) -> Result<Decoded> {
         let bytes = self.chunk(column, metrics).await?;
         metrics.series_columns_served += 1;
-        let timer = metrics.columnar_series_decode.timer();
+        let timer = columnar_timer(&mut metrics.columnar_series_decode);
         let decoded =
             decode_column_bytes(column, block.rows as usize, block.first, block.last, &bytes);
         drop(timer);
@@ -934,7 +934,7 @@ async fn decode_column_chunk(
     last: u64,
     metrics: &mut SeriesReadMetrics,
 ) -> Result<Decoded> {
-    let timer = metrics.columnar_series_fetch_wall.timer();
+    let timer = columnar_timer(&mut metrics.columnar_series_fetch_wall);
     let range = column.payload.offset..column.payload.end()?;
     let (bytes, reads, fetched) = if let Some((mut bytes, stats)) = area
         .cached_ranges(std::slice::from_ref(&range), None)
@@ -953,7 +953,7 @@ async fn decode_column_chunk(
     drop(timer);
     metrics.series_column_reads += reads;
     metrics.series_payload_fetched_bytes += fetched;
-    let timer = metrics.columnar_series_decode.timer();
+    let timer = columnar_timer(&mut metrics.columnar_series_decode);
     let decoded = decode_column_bytes(column, rows, first, last, &bytes);
     drop(timer);
     decoded
@@ -1094,7 +1094,7 @@ async fn prefetch_projection(
     if columns.len() <= 1 {
         return Ok(());
     }
-    let timer = metrics.columnar_series_fetch_wall.timer();
+    let timer = columnar_timer(&mut metrics.columnar_series_fetch_wall);
     let (payloads, read_count, fetched) = match area.cached_ranges(&ranges, None).await? {
         Some((payloads, stats)) => (
             payloads,
@@ -1115,7 +1115,7 @@ async fn prefetch_projection(
     metrics.series_column_reads += read_count;
     metrics.series_payload_fetched_bytes += fetched;
     metrics.series_projection_columns += columns.len() as u64;
-    let timer = metrics.columnar_series_decode.timer();
+    let timer = columnar_timer(&mut metrics.columnar_series_decode);
     for (column, payload) in columns.into_iter().zip(payloads) {
         let decoded_column = decode_column_bytes(
             column,

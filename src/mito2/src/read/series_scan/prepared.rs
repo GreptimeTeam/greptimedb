@@ -58,7 +58,7 @@ use tokio::sync::OnceCell;
 use crate::error::{
     ComputeArrowSnafu, Error, InvalidRecordBatchSnafu, NewRecordBatchSnafu, Result,
 };
-use crate::metrics::{PreparationMetrics, SamplesReadMetrics};
+use crate::metrics::{PreparationMetrics, SamplesReadMetrics, columnar_timer};
 use crate::read::flat_merge::raw_output::{RawInput, RawInputStream, merge_raw_float};
 use crate::read::range_cache::implied_time_range_from_exprs;
 use crate::read::scan_region::StreamContext;
@@ -98,7 +98,7 @@ impl Preparation {
         scan_pool: Arc<dyn MemoryPool>,
     ) -> Result<Arc<ColumnarPreparedSource>> {
         let mut acquire = PreparationMetrics::for_scan(Some(&metrics));
-        let timer = acquire.data.columnar_prepare_acquire_wall.timer();
+        let timer = columnar_timer(&mut acquire.data.columnar_prepare_acquire_wall);
         let result = self
             .source
             .get_or_init(|| async {
@@ -151,7 +151,7 @@ impl Preparation {
         metrics.on_first_poll();
         let expected = labels.clone();
         let mut acquire = PreparationMetrics::for_scan(Some(&metrics));
-        let timer = acquire.data.columnar_prepare_acquire_wall.timer();
+        let timer = columnar_timer(&mut acquire.data.columnar_prepare_acquire_wall);
         let result = self
             .source
             .get_or_init(|| async {
@@ -375,8 +375,8 @@ impl ColumnarPreparedSource {
     ) -> Result<Self> {
         let mut reporter = PreparationMetrics::for_scan(Some(&metrics));
         let preparation_metrics = &mut reporter.data;
-        let _timer = preparation_metrics.columnar_prepare_wall.timer();
-        preparation_metrics.prepare_executions.set(1);
+        let _timer = columnar_timer(&mut preparation_metrics.columnar_prepare_wall);
+        preparation_metrics.prepare_executions = 1;
         let started = Instant::now();
         let input = &context.input;
         let metadata = input.region_metadata();
@@ -384,12 +384,8 @@ impl ColumnarPreparedSource {
             narthex::open_sources(&context, &ranges, &metrics, &scan_pool).await?;
         let preparation_start = started;
         preparation_metrics.columnar_prepare_coverage += started.elapsed();
-        preparation_metrics
-            .prepare_sample_readers
-            .set(samples.len() as u64);
-        preparation_metrics
-            .prepare_series_indexes
-            .set(series.readers.len() as u64);
+        preparation_metrics.prepare_sample_readers = samples.len() as u64;
+        preparation_metrics.prepare_series_indexes = series.readers.len() as u64;
         let reservation = MemoryConsumer::new("ColumnarPreparedSource").register(&scan_pool);
         let started = Instant::now();
         let mut raw = raw;
@@ -417,8 +413,6 @@ impl ColumnarPreparedSource {
             },
         );
         preparation_metrics.columnar_prepare_schema += started.elapsed();
-        preparation_metrics.prepare_encoded_keys_bytes.set(0);
-        preparation_metrics.prepare_batch_series.set(0);
         let direct_labels = !batch_output && sample_schema.is_some();
         let conjuncts = predicate_conjuncts(input.predicate_group().predicate());
         let partition = narthex_partition_filter(metadata.partition_expr.as_deref(), None)?;
@@ -579,7 +573,8 @@ impl ColumnarPreparedSource {
                 prefetched = Some((prepared, task));
             }
             loop {
-                let timer = preparation_metrics.columnar_prepare_discovery_wall.timer();
+                let timer =
+                    columnar_timer(&mut preparation_metrics.columnar_prepare_discovery_wall);
                 let batch = if let Some((task, _abort)) = head.take() {
                     match task.await.context(crate::error::JoinSnafu) {
                         Ok((batch, stream)) => {
@@ -788,15 +783,9 @@ impl ColumnarPreparedSource {
         drop(discovered_key_reservation);
         let started = Instant::now();
         candidates.finish_run(&reservation)?;
-        preparation_metrics
-            .prepare_unsorted_runs
-            .set(candidates.unsorted_runs());
-        preparation_metrics
-            .prepare_unique_series
-            .set(candidates.len() as u64);
-        preparation_metrics
-            .prepare_retained_rows
-            .set(retained_rows as u64);
+        preparation_metrics.prepare_unsorted_runs = candidates.unsorted_runs();
+        preparation_metrics.prepare_unique_series = candidates.len() as u64;
+        preparation_metrics.prepare_retained_rows = retained_rows as u64;
         let candidates = candidates.into_sorted(&reservation)?;
         preparation_metrics.columnar_prepare_sort += started.elapsed();
         // Each uncovered SST contributes one key reader, even if several indexes failed.
@@ -804,9 +793,8 @@ impl ColumnarPreparedSource {
             .iter()
             .filter(|source| source.file_id.is_some())
             .count();
-        preparation_metrics
-            .prepare_fallback_readers
-            .set((files - series.covered_samples.len()) as u64);
+        preparation_metrics.prepare_fallback_readers =
+            (files - series.covered_samples.len()) as u64;
         metrics.inc_build_parts_cost(preparation_start.elapsed());
         Ok(Self {
             context,

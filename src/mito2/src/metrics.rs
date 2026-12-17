@@ -21,6 +21,8 @@ use lazy_static::lazy_static;
 use prometheus::*;
 use puffin::puffin_manager::stager::StagerNotifier;
 
+use crate::read::scan_util::PartitionMetrics;
+
 /// Stage label.
 pub const STAGE_LABEL: &str = "stage";
 /// Type label.
@@ -872,44 +874,10 @@ impl StagerNotifier for StagerMetrics {
     }
 }
 
-/// A reader can explicitly record zero. Keep untouched measurements out of
-/// verbose output and avoid publishing observations for stages that didn't run.
-#[derive(Default)]
-pub(crate) struct Measurement<T>(Option<T>);
-
-impl<T> Measurement<T> {
-    pub(crate) fn set(&mut self, value: T) {
-        self.0 = Some(value);
-    }
-}
-
-impl<T: Default + std::ops::AddAssign> std::ops::AddAssign<T> for Measurement<T> {
-    fn add_assign(&mut self, value: T) {
-        *self.0.get_or_insert_default() += value;
-    }
-}
-
-#[cfg(test)]
-impl<T: Copy> Measurement<T> {
-    pub(crate) fn value(&self) -> Option<T> {
-        self.0
-    }
-}
-
-impl<T: Copy + Default + std::ops::AddAssign> Measurement<T> {
-    fn merge(&mut self, other: &Self) {
-        if let Some(value) = other.0 {
-            *self += value;
-        }
-    }
-}
-
-impl Measurement<Duration> {
-    pub(crate) fn timer(&mut self) -> ColumnarStageTimer<'_> {
-        ColumnarStageTimer {
-            elapsed: self.0.get_or_insert_default(),
-            started: Instant::now(),
-        }
+pub(crate) fn columnar_timer(elapsed: &mut Duration) -> ColumnarStageTimer<'_> {
+    ColumnarStageTimer {
+        elapsed,
+        started: Instant::now(),
     }
 }
 
@@ -938,140 +906,111 @@ impl std::fmt::Debug for NarthexMetrics {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(r#"{"counts":"#)?;
         let mut counts = f.debug_map();
-        counts.entries(self.preparation.counts());
-        counts.entries(self.series.counts());
-        counts.entries(self.samples.counts());
+        self.preparation.fmt_counts(&mut counts);
+        self.series.fmt_counts(&mut counts);
+        self.samples.fmt_counts(&mut counts);
         counts.finish()?;
 
         f.write_str(r#","bytes":"#)?;
         let mut bytes = f.debug_map();
-        bytes.entries(self.preparation.bytes());
-        bytes.entries(self.series.bytes());
-        bytes.entries(self.samples.bytes());
+        self.preparation.fmt_bytes(&mut bytes);
+        self.series.fmt_bytes(&mut bytes);
+        self.samples.fmt_bytes(&mut bytes);
         bytes.finish()?;
 
         f.write_str(r#","elapsed":"#)?;
         let mut elapsed = f.debug_map();
-        for (label, value) in self
-            .preparation
-            .elapsed()
-            .chain(self.series.elapsed())
-            .chain(self.samples.elapsed())
-        {
-            elapsed.entry(&label, &format_args!("\"{value:?}\""));
-        }
+        self.preparation.fmt_elapsed(&mut elapsed);
+        self.series.fmt_elapsed(&mut elapsed);
+        self.samples.fmt_elapsed(&mut elapsed);
         elapsed.finish()?;
         f.write_str("}")
     }
 }
 
-pub(crate) trait ColumnarGroup: Default {
-    fn merge_into(&self, totals: &mut NarthexMetrics);
-    fn counts(&self) -> impl Iterator<Item = (&'static str, u64)>;
-    fn bytes(&self) -> impl Iterator<Item = (&'static str, u64)>;
-    fn elapsed(&self) -> impl Iterator<Item = (&'static str, Duration)>;
-}
-
-pub(crate) struct ColumnarReporter<T: ColumnarGroup> {
-    pub(crate) data: T,
-    partition: Option<crate::read::scan_util::PartitionMetrics>,
-}
-
-impl<T: ColumnarGroup> Drop for ColumnarReporter<T> {
-    fn drop(&mut self) {
-        if let Some(partition) = &self.partition {
-            partition.report_columnar(|totals| self.data.merge_into(totals));
-        }
-
-        // Keep detailed reader diagnostics in verbose explain. Prometheus tracks
-        // throughput, cache effectiveness, fallback work and major stage timings.
-        for (label, value) in self.data.counts() {
-            if matches!(
-                label,
-                "prepare_executions"
-                    | "prepare_unique_series"
-                    | "prepare_fallback_readers"
-                    | "prepare_fallback_duplicate_keys"
-                    | "series_rows_examined"
-                    | "series_rows_output"
-                    | "decoded_rows"
-                    | "output_rows"
-                    | "payload_reads"
-                    | "payload_cache_hits"
-                    | "payload_cache_misses"
-            ) {
-                COLUMNAR_READ_COUNT
-                    .with_label_values(&[label])
-                    .inc_by(value);
-            }
-        }
-        for (label, value) in self.data.bytes() {
-            COLUMNAR_READ_BYTES
-                .with_label_values(&[label])
-                .inc_by(value);
-        }
-        for (label, value) in self.data.elapsed() {
-            if matches!(
-                label,
-                "columnar_prepare_wall"
-                    | "columnar_prepare_acquire_wall"
-                    | "columnar_prepare_discovery_wall"
-                    | "columnar_series_fetch_wall"
-                    | "columnar_series_decode"
-                    | "columnar_metadata_wall"
-                    | "columnar_payload_fetch_wall"
-                    | "columnar_decode"
-                    | "columnar_sample_adapt"
-            ) {
-                READ_STAGE_ELAPSED
-                    .with_label_values(&[label])
-                    .observe(value.as_secs_f64());
-            }
-        }
+fn observe_count(label: &str, value: u64) {
+    if value != 0 {
+        COLUMNAR_READ_COUNT
+            .with_label_values(&[label])
+            .inc_by(value);
     }
 }
 
+fn observe_bytes(label: &str, value: u64) {
+    if value != 0 {
+        COLUMNAR_READ_BYTES
+            .with_label_values(&[label])
+            .inc_by(value);
+    }
+}
+
+fn observe_elapsed(label: &str, value: Duration) {
+    if !value.is_zero() {
+        READ_STAGE_ELAPSED
+            .with_label_values(&[label])
+            .observe(value.as_secs_f64());
+    }
+}
+
+// Keep field declarations, partition sums and verbose output in sync.
 // Byte labels are explicit because ipc_group_read is also a count.
 macro_rules! columnar_metrics {
-    ($name:ident, $group:ident {
+    ($name:ident, $reporter:ident, $group:ident {
         counts: [$($count:ident),* $(,)?],
         bytes: [$($bytes:ident => $label:literal),* $(,)?],
         elapsed: [$($time:ident),* $(,)?],
     }) => {
         #[derive(Default)]
         pub(crate) struct $name {
-            $(pub(crate) $count: Measurement<u64>,)*
-            $(pub(crate) $bytes: Measurement<u64>,)*
-            $(pub(crate) $time: Measurement<Duration>,)*
+            $(pub(crate) $count: u64,)*
+            $(pub(crate) $bytes: u64,)*
+            $(pub(crate) $time: Duration,)*
         }
 
         impl $name {
-            pub(crate) fn for_scan(metrics: Option<&crate::read::scan_util::PartitionMetrics>) -> ColumnarReporter<Self> {
-                ColumnarReporter {
+            pub(crate) fn for_scan(metrics: Option<&PartitionMetrics>) -> $reporter {
+                $reporter {
                     data: Self::default(),
                     partition: metrics.filter(|m| m.explain_verbose()).cloned(),
                 }
             }
+
+            fn merge(&mut self, other: &Self) {
+                $(self.$count += other.$count;)*
+                $(self.$bytes += other.$bytes;)*
+                $(self.$time += other.$time;)*
+            }
+
+            fn fmt_counts(&self, map: &mut std::fmt::DebugMap<'_, '_>) {
+                $(if self.$count != 0 {
+                    map.entry(&stringify!($count), &self.$count);
+                })*
+            }
+
+            fn fmt_bytes(&self, map: &mut std::fmt::DebugMap<'_, '_>) {
+                $(if self.$bytes != 0 {
+                    map.entry(&$label, &self.$bytes);
+                })*
+            }
+
+            fn fmt_elapsed(&self, map: &mut std::fmt::DebugMap<'_, '_>) {
+                $(if !self.$time.is_zero() {
+                    map.entry(&stringify!($time), &format_args!(r#""{:?}""#, self.$time));
+                })*
+            }
         }
 
-        impl ColumnarGroup for $name {
-            fn merge_into(&self, totals: &mut NarthexMetrics) {
-                let group = &mut totals.$group;
-                $(group.$count.merge(&self.$count);)*
-                $(group.$bytes.merge(&self.$bytes);)*
-                $(group.$time.merge(&self.$time);)*
-            }
+        pub(crate) struct $reporter {
+            pub(crate) data: $name,
+            partition: Option<PartitionMetrics>,
+        }
 
-            fn counts(&self) -> impl Iterator<Item = (&'static str, u64)> {
-                [$(self.$count.0.map(|v| (stringify!($count), v)),)*].into_iter().flatten()
-            }
-
-            fn bytes(&self) -> impl Iterator<Item = (&'static str, u64)> {
-                [$(self.$bytes.0.map(|v| ($label, v)),)*].into_iter().flatten()
-            }
-
-            fn elapsed(&self) -> impl Iterator<Item = (&'static str, Duration)> {
-                [$(self.$time.0.map(|v| (stringify!($time), v)),)*].into_iter().flatten()
+        impl Drop for $reporter {
+            fn drop(&mut self) {
+                if let Some(partition) = &self.partition {
+                    partition.report_columnar(|totals| totals.$group.merge(&self.data));
+                }
+                self.data.observe();
             }
         }
     };
@@ -1088,7 +1027,7 @@ macro_rules! columnar_metrics {
 // includes dictionary expansion into projected Arrow arrays. Counters are aggregated
 // per stream/preparation, never labeled by query, file, column name, or series ID.
 columnar_metrics! {
-    PreparationMetrics, preparation {
+    PreparationMetrics, PreparationReporter, preparation {
         counts: [
             prepare_batch_series,
             prepare_discovered_rows,
@@ -1124,8 +1063,30 @@ columnar_metrics! {
     }
 }
 
+impl PreparationMetrics {
+    fn observe(&self) {
+        observe_count("prepare_executions", self.prepare_executions);
+        observe_count(
+            "prepare_fallback_duplicate_keys",
+            self.prepare_fallback_duplicate_keys,
+        );
+        observe_count("prepare_fallback_readers", self.prepare_fallback_readers);
+        observe_count("prepare_unique_series", self.prepare_unique_series);
+        observe_bytes("prepare_encoded_keys", self.prepare_encoded_keys_bytes);
+        observe_elapsed(
+            "columnar_prepare_acquire_wall",
+            self.columnar_prepare_acquire_wall,
+        );
+        observe_elapsed(
+            "columnar_prepare_discovery_wall",
+            self.columnar_prepare_discovery_wall,
+        );
+        observe_elapsed("columnar_prepare_wall", self.columnar_prepare_wall);
+    }
+}
+
 columnar_metrics! {
-    SeriesReadMetrics, series {
+    SeriesReadMetrics, SeriesReadReporter, series {
         counts: [
             series_block_projection,
             series_blocks_considered,
@@ -1153,8 +1114,21 @@ columnar_metrics! {
     }
 }
 
+impl SeriesReadMetrics {
+    fn observe(&self) {
+        observe_count("series_rows_examined", self.series_rows_examined);
+        observe_count("series_rows_output", self.series_rows_output);
+        observe_bytes("series_payload_fetched", self.series_payload_fetched_bytes);
+        observe_elapsed("columnar_series_decode", self.columnar_series_decode);
+        observe_elapsed(
+            "columnar_series_fetch_wall",
+            self.columnar_series_fetch_wall,
+        );
+    }
+}
+
 columnar_metrics! {
-    SamplesReadMetrics, samples {
+    SamplesReadMetrics, SamplesReadReporter, samples {
         counts: [
             batches,
             blocks,
@@ -1187,6 +1161,26 @@ columnar_metrics! {
             samples_part_index_decode,
             samples_part_reader,
         ],
+    }
+}
+
+impl SamplesReadMetrics {
+    fn observe(&self) {
+        observe_count("decoded_rows", self.decoded_rows);
+        observe_count("output_rows", self.output_rows);
+        observe_count("payload_cache_hits", self.payload_cache_hits);
+        observe_count("payload_cache_misses", self.payload_cache_misses);
+        observe_count("payload_reads", self.payload_reads);
+        observe_bytes("fetched", self.fetched_bytes);
+        observe_bytes("ipc_group_read", self.ipc_group_read_bytes);
+        observe_bytes("requested", self.requested_bytes);
+        observe_elapsed("columnar_decode", self.columnar_decode);
+        observe_elapsed("columnar_metadata_wall", self.columnar_metadata_wall);
+        observe_elapsed(
+            "columnar_payload_fetch_wall",
+            self.columnar_payload_fetch_wall,
+        );
+        observe_elapsed("columnar_sample_adapt", self.columnar_sample_adapt);
     }
 }
 
@@ -1274,7 +1268,7 @@ mod tests {
     async fn stage_timer_retains_failed_and_cancelled_waits() {
         let mut metrics = SeriesReadMetrics::default();
         let result = async {
-            let mut timer = metrics.columnar_series_fetch_wall.timer();
+            let mut timer = columnar_timer(&mut metrics.columnar_series_fetch_wall);
             // Backdate the clock to keep the lifetime test deterministic without sleeping.
             timer.started -= Duration::from_secs(1);
             std::future::ready(Err::<(), ()>(())).await?;
@@ -1282,20 +1276,18 @@ mod tests {
         }
         .await;
         assert!(result.is_err());
-        let failed = metrics.columnar_series_fetch_wall.value().unwrap();
+        let failed = metrics.columnar_series_fetch_wall;
         assert!(failed >= Duration::from_secs(1));
 
         let mut wait = Box::pin(async {
-            let mut timer = metrics.columnar_series_fetch_wall.timer();
+            let mut timer = columnar_timer(&mut metrics.columnar_series_fetch_wall);
             timer.started -= Duration::from_secs(1);
             std::future::pending::<()>().await;
         });
         assert!(futures::poll!(&mut wait).is_pending());
         drop(wait);
         // Dropping the suspended future must add to, rather than replace, earlier work.
-        assert!(
-            metrics.columnar_series_fetch_wall.value().unwrap() >= failed + Duration::from_secs(1)
-        );
+        assert!(metrics.columnar_series_fetch_wall >= failed + Duration::from_secs(1));
     }
 
     #[test]

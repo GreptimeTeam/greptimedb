@@ -689,7 +689,7 @@ mod tests {
                 .unwrap();
             assert!(matches!(*value, Decoded::Null(n) if n == rows));
         }
-        assert_eq!(metrics.series_column_reads.value(), Some(4));
+        assert_eq!(metrics.series_column_reads, 4);
         let block = cache
             .load_series_block(key, async {
                 Ok(DecodedProjection::from([(
