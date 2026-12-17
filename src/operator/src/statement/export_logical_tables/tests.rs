@@ -374,6 +374,37 @@ async fn narrow_batches_share_row_groups() {
 }
 
 #[tokio::test]
+async fn expanded_dictionary_values_bound_row_groups() {
+    // The scan has the value once, but it counts for every row that refers to it.
+    let host = "x".repeat(4096);
+    let input = batch(vec![Some(1025); 100], vec![Some(host.as_str()); 100]);
+    let limits = LogicalTableExportLimits {
+        conversion_bytes: 64 * 1024,
+        ..Default::default()
+    };
+    let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
+    export_stream(
+        &unit(),
+        stream(vec![input]),
+        &store,
+        limits,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let bytes = store.read("cpu.v1.parquet").await.unwrap().to_bytes();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+    let row_groups = reader.metadata().row_groups().iter();
+    let rows = row_groups.map(|group| group.num_rows()).collect::<Vec<_>>();
+    assert_eq!(rows, [15, 15, 15, 15, 15, 15, 10]);
+    for batch in reader.build().unwrap() {
+        let batch = batch.unwrap();
+        let hosts = batch.column(0).as_string::<i32>();
+        assert!(hosts.iter().all(|value| value == Some(host.as_str())));
+    }
+}
+
+#[tokio::test]
 async fn packed_destination_reuses_backend_with_local_access_disabled() {
     use common_datasource::packed_snapshot::{PACK_INDEX_FILE, PackIndex};
     use common_datasource::packed_writer::PackedWriter;

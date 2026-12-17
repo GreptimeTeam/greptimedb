@@ -1244,7 +1244,7 @@ mod tests {
         rows
     }
 
-    /// Counts the open object writers, and calls `on_open` for each one.
+    /// Counts of object writers.
     #[derive(Default)]
     struct OpenWriters {
         open: AtomicUsize,
@@ -1275,6 +1275,7 @@ mod tests {
         }
     }
 
+    /// Returns a store that counts its writers and calls `on_open` for each new one.
     fn counted_store(
         on_open: impl Fn() + Send + Sync + 'static,
     ) -> (ObjectStore, Arc<OpenWriters>) {
