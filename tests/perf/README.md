@@ -295,7 +295,7 @@ discovery, and a literal-selector control on the native fused-series route.
 `ADMIN FLUSH_TABLE('<physical_table>')` before `measure`, so every timed query
 reads flushed Narthex SSTs and their series index. The case is selected by the
 automated `nightly` group rather than `all`. Manual `/query-regression` and
-release validation keep the nine routine cases. Release validation compares
+release validation keep the routine default cases. Release validation compares
 against the previous release, which may predate the native PromQL route.
 
 ### Rollup cache case
@@ -762,8 +762,8 @@ The workflow runs when an allowlisted repository admin comments
 ready-for-review, or reopen events. `/query-regression` runs the nine routine
 default cases, including `sst_float_bss`, `promql_instant_last_row_9034`, and
 `mito_prefilter_all_match`; the automated Query Regression Nightly selects the
-`nightly` group, which adds `promql_discovery_shared_narthex` to those nine
-cases. `/query-regression heavy` runs the heavy set: the
+`nightly` group, which adds `promql_discovery_shared_narthex` to the routine
+default cases. `/query-regression heavy` runs the heavy set: the
 high-cardinality remote-write #7913 case, the two constant-tag concat cases, and
 `many_short_series`. PR runs build base/candidate once and
 use `--allow-large-fixture`. Manual `workflow_dispatch` runs can pass `all`,
