@@ -1457,6 +1457,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         break;
                     } else {
                         self.handle_flush_notification().await;
+                        // Notifications reset the loop's sleep, so they must also check
+                        // periodic work. Otherwise a worker that keeps receiving another
+                        // worker's notifications never reaches its own auto flush.
+                        self.handle_periodical_tasks();
                         continue;
                     }
                 }
@@ -1783,6 +1787,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
     /// Handle periodical tasks such as region auto flush.
     fn handle_periodical_tasks(&mut self) {
+        self.listener.on_periodical_tasks(self.id);
         let interval = CHECK_REGION_INTERVAL.as_millis() as i64;
         if self
             .time_provider
@@ -2317,6 +2322,16 @@ impl WorkerListener {
         if let Some(listener) = &self.listener {
             listener.on_write_stall();
         }
+    }
+
+    /// The worker checked its periodical tasks.
+    pub(crate) fn on_periodical_tasks(&self, worker_id: u32) {
+        #[cfg(any(test, feature = "test"))]
+        if let Some(listener) = &self.listener {
+            listener.on_periodical_tasks(worker_id);
+        }
+        // Avoid compiler warning.
+        let _ = worker_id;
     }
 
     /// A batch of writes is appended to the WAL.

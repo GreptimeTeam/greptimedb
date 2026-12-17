@@ -38,7 +38,7 @@ use crate::worker::handle_write::StallMode;
 
 /// Write admission under one region's buffer limits, before applying engine-wide limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum WriteBufferDecision {
+pub(crate) enum WriteBufferDecision {
     Admit,
     Stall,
     Reject,
@@ -238,7 +238,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     }
 
     /// Checks only buffer pressure. Preparing the write context still validates the region state.
-    pub(super) fn maybe_flush_write_region(&mut self, region_id: RegionId) -> WriteBufferDecision {
+    pub(crate) fn maybe_flush_write_region(&mut self, region_id: RegionId) -> WriteBufferDecision {
         let Some(region) = self.regions.get_region(region_id) else {
             return WriteBufferDecision::Admit;
         };

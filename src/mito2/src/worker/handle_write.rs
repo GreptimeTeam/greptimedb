@@ -232,11 +232,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     ) {
         if retry != StalledWriteRetry::Flush {
             let queued = self.stalled_requests.requests.contains_key(region_id);
-            // A full buffer may have been reported during Editing. Use the writable window
-            // before the next edit, even if no writes remain after admission checks.
-            if queued
-                || (retry == StalledWriteRetry::Edit && self.write_buffer_manager.should_stall())
-            {
+            // A full buffer may have been reported while this region could not flush. Each retry
+            // source is the region's chance to flush even when nothing is queued: edit
+            // completion before the next edit, and an alteration or the end of staging once the
+            // region is writable again.
+            if queued || self.write_buffer_manager.should_stall() {
                 self.maybe_flush_worker();
             }
             if !queued {

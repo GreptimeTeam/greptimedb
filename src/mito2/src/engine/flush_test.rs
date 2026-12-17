@@ -3472,6 +3472,107 @@ async fn test_empty_wal_notifications_do_not_defer_auto_flush() {
     engine.stop().await.unwrap();
 }
 
+/// Counts the periodical checks of each worker.
+#[derive(Default)]
+struct PeriodicalCheckListener {
+    checks: std::sync::Mutex<HashMap<u32, usize>>,
+}
+
+impl PeriodicalCheckListener {
+    fn count(&self, worker_id: u32) -> usize {
+        *self.checks.lock().unwrap().get(&worker_id).unwrap_or(&0)
+    }
+}
+
+#[async_trait]
+impl EventListener for PeriodicalCheckListener {
+    fn on_periodical_tasks(&self, worker_id: u32) {
+        *self.checks.lock().unwrap().entry(worker_id).or_default() += 1;
+    }
+}
+
+/// A worker that only receives the group's flush notifications must still check its periodical
+/// tasks: every notification resets the loop's sleep, so skipping the check there would postpone
+/// its own auto flush until the next request arrives.
+#[tokio::test]
+async fn test_flush_notification_checks_periodical_tasks() {
+    let mut env = TestEnv::new().await;
+    let now = current_time_millis();
+    let clock = Arc::new(PeriodicFlushClock {
+        now: AtomicI64::new(now),
+    });
+    let listener = Arc::new(PeriodicalCheckListener::default());
+    // Region A maps to worker 0 and region B to worker 1. Only B receives requests after both
+    // have written, so worker 0 learns about the group's flushes through notifications alone.
+    let engine = env
+        .create_engine_with_time(
+            MitoConfig {
+                num_workers: 2,
+                auto_flush_interval: Duration::from_secs(60),
+                ..Default::default()
+            },
+            None,
+            Some(listener.clone()),
+            clock.clone(),
+        )
+        .await;
+    let idle_id = RegionId::new(1, 1);
+    let active_id = RegionId::new(1, 2);
+    let idle_worker = 0;
+    let mut schema = Vec::new();
+    for region_id in [idle_id, active_id] {
+        let request = CreateRequestBuilder::new().build();
+        schema = rows_schema(&request);
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: schema.clone(),
+                rows: build_rows_for_key("a", 0, 2, 0),
+            },
+        )
+        .await;
+    }
+
+    // Make every worker due. This flush reaches the idle worker through the shared WAL candidate
+    // snapshot as well, which runs its periodical tasks once.
+    clock.now.store(now + 600_000, Ordering::Relaxed);
+    flush_region(&engine, active_id, None).await;
+    // Real time stays well below the loop's 60-second sleep, so only the notifications below can
+    // wake the idle worker again.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let checks = listener.count(idle_worker);
+    assert!(
+        checks > 0,
+        "the idle worker should check its periodical tasks"
+    );
+
+    // The clock did not move, so no WAL snapshot is republished: this flush only sends the
+    // group's flush notification.
+    put_rows(
+        &engine,
+        active_id,
+        Rows {
+            schema,
+            rows: build_rows_for_key("b", 0, 2, 0),
+        },
+    )
+    .await;
+    flush_region(&engine, active_id, None).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while listener.count(idle_worker) == checks {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a flush notification must also check the worker's periodical tasks");
+    engine.stop().await.unwrap();
+}
+
 #[tokio::test]
 async fn test_flush_bounds_row_group_bytes_of_wide_rows() {
     use api::v1::SemanticType;
