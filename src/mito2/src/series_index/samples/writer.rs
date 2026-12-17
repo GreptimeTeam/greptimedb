@@ -63,6 +63,7 @@ enum Destination {
         parts: Vec<MemorySamplePart>,
         blocks: Vec<(usize, Block)>,
         series: Box<super::bulk::SeriesBuilder>,
+        metadata: RegionMetadataRef,
     },
 }
 
@@ -392,8 +393,9 @@ impl SamplesWriter {
         let id = FileId::random();
         Self::with_destination(
             options,
-            metadata,
+            metadata.clone(),
             Destination::Memory {
+                metadata,
                 current: None,
                 parts: Vec::new(),
                 blocks: Vec::new(),
@@ -418,6 +420,7 @@ impl SamplesWriter {
         let Destination::Memory {
             parts,
             series,
+            metadata,
             blocks,
             ..
         } = self.outputs
@@ -428,7 +431,7 @@ impl SamplesWriter {
             file_id: self.manifest.file_id,
             flush_series_index: Default::default(),
             parts,
-            series: series.finish(),
+            series: series.finish(&metadata),
             blocks,
             fields: self.manifest.schema.fields,
         }))

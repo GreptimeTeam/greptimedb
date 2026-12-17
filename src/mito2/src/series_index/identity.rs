@@ -12,11 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The exact series identity that SSTs already store.
+//! Sparse keys at the raw ingestion and legacy sample boundaries.
 //!
-//! `tsid` is a hash, so two distinct series can share one [`MetricSeriesId`]. The
-//! sparse primary key stored by the SST is exact, so every place that decides
-//! whether two rows belong to the same series decides it on [`ExactSeriesKey`].
+//! Prepared Narthex scans compare [`MetricSeriesId`] and resolve labels from
+//! series columns. Legacy repair can still require byte-exact keys.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -109,12 +108,12 @@ impl ExactSeriesKey {
         })
     }
 
-    /// Wraps an exact key with the ID stored alongside it by the IPC writer.
-    pub(crate) fn from_ipc_directory(id: MetricSeriesId, key: Bytes) -> Self {
+    /// Borrows the backing bytes from a raw batch or legacy IPC key page.
+    pub(crate) fn from_encoded(id: MetricSeriesId, key: Bytes) -> Self {
         Self { id, key }
     }
 
-    /// The reserved `(table_id, tsid)` prefix. It is a coarse bucket, not identity.
+    /// The numeric ID used by Narthex scans.
     pub(crate) fn id(&self) -> MetricSeriesId {
         self.id
     }

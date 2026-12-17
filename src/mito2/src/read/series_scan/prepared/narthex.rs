@@ -392,12 +392,12 @@ impl FormatReader for NarthexSeriesReader {
             .samples
             .read_series_keys(request.table_id, Some(self.pool.clone()))?;
         Ok(Box::pin(async_stream::try_stream! {
-            let mut previous: Option<ExactSeriesKey> = None;
+            let mut previous = None;
             let mut keys = Vec::with_capacity(1024);
             let mut duplicates = 0;
             while let Some(key) = stream.try_next().await? {
-                if previous.as_ref() == Some(&key) { continue; }
-                previous = Some(key.clone());
+                if previous == Some(key.id()) { continue; }
+                previous = Some(key.id());
                 if request.ids.as_ref().is_some_and(|ids| !ids.contains(&key.id())) { continue; }
                 if request.discovered_keys.as_ref().is_some_and(|keys| keys.binary_search(&key.id()).is_ok()) {
                     duplicates += 1;
@@ -532,10 +532,11 @@ impl SamplesFormatReader for NarthexMemtableReader {
             && let Some(keys) = self.range.primary_keys()
         {
             return Ok(Box::pin(async_stream::try_stream! {
-                let mut offsets = mito_codec::row_converter::SparseOffsetsCache::new();
                 let schema = Arc::new(Schema::empty());
                 for bytes in keys {
-                    let key = ExactSeriesKey::from_sparse_key(&bytes, &mut offsets)?;
+                    let (table_id, tsid) = mito_codec::row_converter::sparse::read_prevalidated_series_ids(&bytes)
+                        .ok_or_else(|| invalid("truncated raw series ID"))?;
+                    let key = ExactSeriesKey::from_encoded(crate::series_index::MetricSeriesId { table_id, tsid }, bytes);
                     if request.table_id.is_none_or(|table| key.id().table_id == table)
                         && request.keys.as_ref().is_none_or(|keys| keys.contains(key.id())) {
                         let batch = RecordBatch::try_new_with_options(schema.clone(), vec![],

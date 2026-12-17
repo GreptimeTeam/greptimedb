@@ -2304,25 +2304,38 @@ pub(crate) fn bulk_primary_keys(
         } else {
             (column.as_any().downcast_ref::<BinaryArray>()?.clone(), None)
         };
+    // Narthex discovery can borrow the original buffers. Only read the fixed
+    // prefix to skip repetitions, even when the dictionary repeats a value.
+    let data = bytes::Bytes::from_owner(values.values().clone());
     let rows = batch.num_rows();
     let mut row = 0;
     Some(Box::new(std::iter::from_fn(move || {
         if row == rows {
             return None;
         }
-        let value = |row| {
-            values.value(
-                indices
-                    .as_ref()
-                    .map_or(row, |keys| keys.value(row) as usize),
-            )
+        let index = |row| {
+            indices
+                .as_ref()
+                .map_or(row, |keys| keys.value(row) as usize)
         };
-        let bytes = value(row);
+        let first = index(row);
+        let id =
+            mito_codec::row_converter::sparse::read_prevalidated_series_ids(values.value(first));
         row += 1;
-        while row < rows && value(row) == bytes {
+        while row < rows {
+            let next = index(row);
+            if next != first
+                && (id.is_none()
+                    || mito_codec::row_converter::sparse::read_prevalidated_series_ids(
+                        values.value(next),
+                    ) != id)
+            {
+                break;
+            }
             row += 1;
         }
-        Some(bytes::Bytes::copy_from_slice(bytes))
+        let offsets = values.value_offsets();
+        Some(data.slice(offsets[first] as usize..offsets[first + 1] as usize))
     })))
 }
 

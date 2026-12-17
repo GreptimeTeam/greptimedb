@@ -877,7 +877,7 @@ impl Decoder {
                     Some(chunk) => chunk.slice(cursor + 4..cursor + 4 + len),
                     None => Bytes::copy_from_slice(key),
                 };
-                let key = ExactSeriesKey::from_ipc_directory(run.id, key);
+                let key = ExactSeriesKey::from_encoded(run.id, key);
                 let arrays = projection
                     .iter()
                     .map(|&index| match index {

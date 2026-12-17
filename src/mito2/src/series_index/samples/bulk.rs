@@ -260,7 +260,14 @@ impl SeriesBuilder {
         .context(DecodeSnafu)
     }
 
-    pub(super) fn finish(self) -> MemorySeries {
+    pub(super) fn finish(mut self, metadata: &store_api::metadata::RegionMetadata) -> MemorySeries {
+        // A label first encountered on a later series can precede the earlier
+        // labels in the canonical ordering required by raw batch consumers.
+        self.tags.sort_unstable_by_key(|(id, _)| {
+            metadata
+                .column_by_id(*id)
+                .map(|column| column.column_schema.name.as_str())
+        });
         let tags = self
             .tags
             .into_iter()

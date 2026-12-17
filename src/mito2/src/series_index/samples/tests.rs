@@ -194,7 +194,25 @@ fn bulk_blocks_seek_moves_past_a_filter_error() {
 }
 
 #[test]
-fn memory_block_keeps_one_large_primary_key() {
+fn encoded_bulk_preserves_sparse_label_order_for_raw_consumers() {
+    let metadata = metadata();
+    // The first series has only tag_1. A newly encountered tag_0 precedes it
+    // when the generic bulk iterator needs a raw dictionary for the second row.
+    let mut first = Vec::new();
+    mito_codec::row_converter::SparsePrimaryKeyCodec::schemaless()
+        .encode_raw(1, 1, [(1, b"b".as_slice())], &mut first)
+        .unwrap();
+    let second = new_sparse_primary_key(&["a", "b"], &metadata, 1, 2);
+    let batch = keyed_batch(&metadata, &[first, second.clone()], &[1, 2], true);
+    let mut writer = writer::SamplesWriter::memory(metadata, Default::default()).unwrap();
+    writer.push_memory(&batch).unwrap();
+    let part = writer.finish_memory().unwrap();
+    assert_eq!(part.series().raw_key(part.series().ids[1]).unwrap(), second);
+    assert!(part.0.blocks.iter().all(|(_, block)| block.key.length == 0));
+}
+
+#[test]
+fn memory_block_keeps_one_large_label_and_materializes_a_raw_dictionary_on_demand() {
     use datatypes::arrow::array::{DictionaryArray, UInt32Array};
     use datatypes::arrow::compute::take_record_batch;
 
