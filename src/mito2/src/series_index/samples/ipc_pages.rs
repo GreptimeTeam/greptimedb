@@ -112,6 +112,8 @@ pub(super) struct Encoder {
     stored: Vec<u8>,
     key_area: Vec<u8>,
     previous_key: Vec<u8>,
+    previous_id: Option<MetricSeriesId>,
+    pub(super) by_id: bool,
     #[cfg(test)]
     pub(crate) sample_bytes_limit: usize,
 }
@@ -134,7 +136,7 @@ impl Encoder {
             raw: Vec::new(),
             stored: Vec::new(),
             key_area: Vec::new(),
-            previous_key: Vec::new(),
+            previous_key: Vec::new(), previous_id: None, by_id: false,
             #[cfg(test)]
             sample_bytes_limit: MAX_SAMPLE_BYTES,
         })
@@ -157,13 +159,27 @@ impl Encoder {
         start: u64,
     ) -> Result<Option<EncodedPage>> {
         let dictionary = keys.as_any().downcast_ref::<DictionaryArray<UInt32Type>>();
+        let mut runs = Vec::<Run>::new();
+        let mut keys_in_page = Vec::<(&[u8], u16)>::new();
+        if self.by_id {
+            let ids = super::SampleIds::new(keys)?;
+            for row in first..first + samples.num_rows() {
+                let id = ids.id(row)?;
+                let end = (row - first + 1) as u16;
+                if let Some(last) = runs.last_mut() {
+                    require(last.id <= id, "unsorted IPC page IDs")?;
+                    if last.id == id { last.end = end; continue; }
+                }
+                runs.push(Run { id, end });
+            }
+            require(self.previous_id.is_none_or(|id| id <= runs[0].id), "unsorted IPC page boundary")?;
+        } else {
         let binary = if let Some(dictionary) = dictionary {
             dictionary.values().as_any().downcast_ref::<BinaryArray>()
         } else {
             keys.as_any().downcast_ref::<BinaryArray>()
         }
         .ok_or_else(|| invalid("unsupported IPC key array"))?;
-        let mut keys_in_page = Vec::<(&[u8], u16)>::new();
         let mut prior_index = None;
         for row in first..first + samples.num_rows() {
             require(keys.is_valid(row), "null IPC sample key")?;
@@ -192,6 +208,7 @@ impl Encoder {
             self.previous_key.as_slice() <= keys_in_page[0].0,
             "unsorted IPC page boundary",
         )?;
+        }
         let (dictionaries, data) = IpcDataGenerator::default()
             .encode(
                 samples,
@@ -214,7 +231,7 @@ impl Encoder {
         let payload_end = start + size as u64;
         self.key_area.clear();
         let mut chunks = Vec::new();
-        let mut runs = Vec::with_capacity(keys_in_page.len());
+        runs.reserve(keys_in_page.len());
         let mut offset = 0;
         while offset < keys_in_page.len() {
             self.raw.clear();
@@ -290,9 +307,12 @@ impl Encoder {
             min,
             max,
         };
-        self.previous_key.clear();
-        self.previous_key
-            .extend_from_slice(keys_in_page.last().unwrap().0);
+        if self.by_id {
+            self.previous_id = Some(bounds.last);
+        } else {
+            self.previous_key.clear();
+            self.previous_key.extend_from_slice(keys_in_page.last().unwrap().0);
+        }
         Ok(Some(EncodedPage {
             sample: data,
             key_area: std::mem::take(&mut self.key_area),
@@ -387,7 +407,7 @@ impl Decoder {
         } else {
             group.payload_end
         };
-        let by_id = request.keys.as_ref().is_some_and(|keys| keys.by_id());
+        let by_id = group.payload_end == group.key_end || request.keys.as_ref().is_some_and(|keys| keys.by_id());
         let full_scan = ids.is_none() && request.table_id.is_none();
         // Cap extra key bytes independently of the full-scan window. Coalesce a small
         // group if several selected IDs would use its chunks.
@@ -441,7 +461,7 @@ impl Decoder {
         require(
             run_count > 0
                 && run_count as u64 == group.blocks
-                && chunk_count > 0
+                && (chunk_count == 0) == (group.payload_end == group.key_end)
                 && index.len() == 4 + run_count * 14 + chunk_count * 18,
             "invalid IPC directory length",
         )?;

@@ -390,7 +390,7 @@ impl BlockOrder {
             "sample key references compared across groups",
         )?;
         require(self.id <= next.id, "unordered sample series keys")?;
-        if next.key == self.key {
+        if next.key == self.key && next.id == self.id {
             self.continues(next, adjacent)?;
         } else {
             // A different series must place its one key copy after the previous series' copy.
@@ -484,7 +484,7 @@ impl Block {
     pub fn encode(&self, out: &mut Vec<u8>) {
         put_u32(out, self.id.table_id);
         put_u64(out, self.id.tsid);
-        self.key.encode(out);
+        if self.key.length != 0 { self.key.encode(out); }
         put_u64(out, self.min as u64);
         put_u64(out, self.max as u64);
         put_u64(out, self.ordinal);
@@ -511,8 +511,14 @@ impl Block {
         // descriptor never grows with the key and a request that prunes this block never
         // reads it; the reader validates the reference and its `(table_id, tsid)` prefix
         // when it fetches the key for a block it actually selects.
-        let key = KeyRef::decode(c)?;
-        key.validate(areas.keys)?;
+        let key = if manifest.schema.layout.by_id() {
+            require(areas.keys.start == areas.keys.end, "unexpected sample keys")?;
+            KeyRef { offset: 0, length: 0 }
+        } else {
+            let key = KeyRef::decode(c)?;
+            key.validate(areas.keys)?;
+            key
+        };
         let min = c.u64()? as i64;
         let max = c.u64()? as i64;
         let ordinal = c.u64()?;
@@ -686,7 +692,7 @@ impl Page {
         let page = match (kind, depth) {
             (0, 1) => {
                 require(
-                    count <= c.remaining() / MIN_BLOCK_BYTES,
+                    count <= c.remaining() / if manifest.schema.layout.by_id() { MIN_BLOCK_BYTES - 12 } else { MIN_BLOCK_BYTES },
                     "sample block count exceeds page",
                 )?;
                 let mut blocks: Vec<Block> = Vec::with_capacity(count);
@@ -896,8 +902,7 @@ fn decode_group(entry: &[u8; GROUP_BYTES], start: u64, end: u64) -> Result<Group
             && rows >= blocks
             && blocks > 0
             && start < payload_end
-            && payload_end < key_end
-            && payload_end < logical_key_end
+            && ((payload_end < key_end && payload_end < logical_key_end) || (payload_end == key_end && payload_end == logical_key_end))
             && next <= end,
         "invalid sample group boundaries",
     )?;

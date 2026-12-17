@@ -269,6 +269,13 @@ impl Part {
 enum SamplesLayout {
     SeriesBlocks,
     ArrowIpc,
+    SeriesBlocksId,
+    ArrowIpcId,
+}
+
+impl SamplesLayout {
+    fn by_id(self) -> bool { matches!(self, Self::SeriesBlocksId | Self::ArrowIpcId) }
+    fn ipc(self) -> bool { matches!(self, Self::ArrowIpc | Self::ArrowIpcId) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -400,4 +407,45 @@ fn valid_rows(rows: usize, fields: usize) -> bool {
     (1..=MAX_ROWS).contains(&rows)
         && (1..=MAX_FIELDS).contains(&fields)
         && rows * (17 + 8 * fields) + fields * rows.div_ceil(8) <= BLOCK_BYTES
+}
+
+/// Borrow the physical identity column once per batch. Only input from the raw
+/// write path has a sparse key, and only its fixed-size prefix is needed.
+pub(crate) enum SampleIds<'a> {
+    Numeric(&'a datatypes::arrow::array::Decimal128Array),
+    Sparse(&'a datatypes::arrow::array::BinaryArray, Option<&'a datatypes::arrow::array::UInt32Array>),
+}
+
+impl<'a> SampleIds<'a> {
+    pub(crate) fn new(keys: &'a dyn datatypes::arrow::array::Array) -> Result<Self> {
+        use datatypes::arrow::array::{Decimal128Array, DictionaryArray};
+        use datatypes::arrow::datatypes::UInt32Type;
+        require(keys.null_count() == 0, "null sample primary key")?;
+        if let Some(ids) = keys.as_any().downcast_ref::<Decimal128Array>() {
+            return Ok(Self::Numeric(ids));
+        }
+        let dict = keys.as_any().downcast_ref::<DictionaryArray<UInt32Type>>();
+        let binary = dict.map_or(keys, |d| d.values().as_ref()).as_any().downcast_ref()
+            .ok_or_else(|| invalid("unsupported sample primary key"))?;
+        Ok(Self::Sparse(binary, dict.map(|d| d.keys())))
+    }
+
+    fn bytes(&self, row: usize) -> Result<&'a [u8]> {
+        use datatypes::arrow::array::Array;
+        let Self::Sparse(values, dict) = self else {
+            return Err(invalid("expected sparse primary key"));
+        };
+        let index = dict.map_or(row, |keys| keys.value(row) as usize);
+        require(index < values.len() && values.is_valid(index), "invalid sample dictionary entry")?;
+        Ok(values.value(index))
+    }
+
+    pub(crate) fn id(&self, row: usize) -> Result<MetricSeriesId> {
+        if let Self::Numeric(ids) = self {
+            return Ok(crate::read::flat_merge::metric_id(ids.value(row)));
+        }
+        let (table_id, tsid) = mito_codec::row_converter::sparse::read_prevalidated_series_ids(self.bytes(row)?)
+            .ok_or_else(|| invalid("truncated sample key prefix"))?;
+        Ok(MetricSeriesId { table_id, tsid })
+    }
 }

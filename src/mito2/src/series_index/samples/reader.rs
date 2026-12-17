@@ -54,7 +54,7 @@ use crate::series_index::samples::{
     FLOAT64_ENCODING, Manifest, MetricSeriesId, PartDescriptor, SHUFFLED_FLOAT64_ENCODING,
     SamplesSchema, TimestampUnit, ValueColumn, codec, histogram, invalid, require, unsupported,
 };
-use crate::series_index::samples::{SamplesLayout, ipc_pages};
+use crate::series_index::samples::ipc_pages;
 use crate::sst::file::{FileFormat, FileHandle, NarthexSamplePartMeta, NarthexSamplesMeta};
 use crate::sst::location;
 
@@ -477,7 +477,7 @@ impl SamplesReader {
 }
 impl SamplesFormatReader for SamplesReader {
     fn supports_page_batches(&self) -> bool {
-        self.manifest.schema.layout == SamplesLayout::ArrowIpc
+        self.manifest.schema.layout.ipc()
     }
 
     fn schema(&self) -> SchemaRef {
@@ -538,7 +538,9 @@ impl SamplesReader {
         request: SamplesReadRequest,
         allow_float_put: bool,
     ) -> Result<BoxStream<'static, Result<MergeSamples>>> {
-        let by_id = request.keys.as_ref().is_some_and(|keys| keys.by_id());
+        let id_layout = self.manifest.schema.layout.by_id();
+        require(!KEYS_ONLY || !id_layout, "Narthex series index unavailable for ID-only samples")?;
+        let by_id = id_layout || request.keys.as_ref().is_some_and(|keys| keys.by_id());
         let schema = self.schema();
         let mut projection = Vec::new();
         let mut seen = HashSet::new();
@@ -582,7 +584,7 @@ impl SamplesReader {
         let handle = self.handle.clone();
         let parts = self.parts.clone();
         let tail_groups = self.tail_groups.clone();
-        if manifest.schema.layout == SamplesLayout::ArrowIpc {
+        if manifest.schema.layout.ipc() {
             let disk_schema = ipc_pages::disk_schema(&schema);
             let page_schema = request
                 .page_batches
@@ -782,7 +784,11 @@ impl SamplesReader {
                             block_count += 1;
                             let order = block.order(group_id);
                             if let Some(prior) = &previous {
-                                if prior.group() == order.group() {
+                                if by_id {
+                                    require(prior.id() <= order.id(), "unordered sample series IDs")?;
+                                    if prior.id() == order.id() { prior.continues(&order, adjacent)?; }
+                                    else if adjacent { require(block.ordinal == 0, "first sample block has nonzero ordinal")?; }
+                                } else if prior.group() == order.group() {
                                     // References name one group’s key area: only a block of the same
                                     // group may be compared with the previous block's reference.
                                     prior.precedes(&order, adjacent)?;
@@ -1449,8 +1455,9 @@ async fn read_block(
     // The block's exact key is returned with the batch, once per block rather than once per
     // row, so it costs one key regardless of how many rows the block holds. Time pruning
     // cannot add output rows, so no per-row term is needed for identity at all.
-    let key_bytes =
-        std::mem::size_of::<ExactSeriesKey>() + block.key.length as usize + BUFFER_ALIGNMENT;
+    let key_bytes = if block.key.length == 0 || request.keys.as_ref().is_some_and(|k| k.by_id()) {
+        std::mem::size_of::<MetricSeriesId>()
+    } else { std::mem::size_of::<ExactSeriesKey>() + block.key.length as usize + BUFFER_ALIGNMENT };
     let bytes = payload_bytes
         + block.rows as usize * (32 * (projection.len() + 1) + std::mem::size_of::<usize>())
         + key_bytes

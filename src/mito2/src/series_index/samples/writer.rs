@@ -19,11 +19,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use datatypes::arrow::array::{
-    Array, ArrayRef, AsArray, BinaryArray, DictionaryArray, Float64Array, StructArray, UInt8Array,
+    Array, ArrayRef, AsArray, Float64Array, StructArray, UInt8Array,
     UInt64Array,
 };
 use datatypes::arrow::compute::concat;
-use datatypes::arrow::datatypes::{DataType, UInt32Type};
+use datatypes::arrow::datatypes::DataType;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::prelude::DataType as _;
 use datatypes::timestamp::timestamp_array_to_primitive;
@@ -257,6 +257,14 @@ pub(crate) struct SamplesWriter {
     failed: bool,
 }
 impl SamplesWriter {
+    /// Writes samples whose labels live in the accompanying series index.
+    pub(crate) fn use_series_ids(&mut self) {
+        self.manifest.schema.layout = if let Some(encoder) = &mut self.ipc_encoder {
+            encoder.by_id = true;
+            SamplesLayout::ArrowIpcId
+        } else { SamplesLayout::SeriesBlocksId };
+    }
+
     pub(crate) fn set_upload(&mut self, upload: crate::cache::write_cache::NarthexUpload) {
         if let Destination::Store { outputs, .. } = &mut self.outputs {
             outputs.upload = Some(upload);
@@ -533,73 +541,35 @@ impl SamplesWriter {
             })
             .collect::<Result<Vec<_>>>()?;
         let keys = column(consts::PRIMARY_KEY_COLUMN_NAME)?;
-        require(keys.null_count() == 0, "null sample primary key")?;
-        let binary = keys.as_any().downcast_ref::<BinaryArray>();
-        let dictionary = keys.as_any().downcast_ref::<DictionaryArray<UInt32Type>>();
-        let values = dictionary.and_then(|d| d.values().as_any().downcast_ref::<BinaryArray>());
-        require(
-            binary.is_some() || values.is_some(),
-            "samples require binary or UInt32 dictionary primary keys",
-        )?;
+        let ids = super::SampleIds::new(keys.as_ref())?;
         for i in 0..batch.num_rows() {
-            let key = if let Some(binary) = binary {
-                binary.value(i)
-            } else {
-                let dictionary = dictionary.ok_or_else(|| invalid("missing sample dictionary"))?;
-                let values = values.ok_or_else(|| invalid("invalid sample dictionary values"))?;
-                let index = dictionary.keys().value(i) as usize;
-                require(
-                    index < values.len() && !values.is_null(index),
-                    "invalid sample dictionary key",
-                )?;
-                values.value(index)
-            };
             let time = times.value(i);
             let seq = sequence.value(i);
             let op = operations.value(i);
             require(op <= 1, "unknown sample operation")?;
-            // Identity is the exact sparse key, not `(table_id, tsid)`: two distinct
-            // series may share a `tsid`, and every block records which exact key owns it.
-            let new_series = self
-                .series_key
-                .as_ref()
-                .is_none_or(|current| current.bytes() != key);
-            if new_series {
-                let exact = ExactSeriesKey::from_prevalidated_sparse_key(key)
-                    .ok_or_else(|| invalid("truncated sample key prefix"))?;
-                if self.last.is_some() {
-                    // Rows arrive in canonical sparse-key order.
-                    let previous = self
-                        .series_key
-                        .as_ref()
-                        .ok_or_else(|| invalid("missing sample series key"))?;
-                    require(
-                        exact > *previous,
-                        "sample input is not sorted by primary key",
-                    )?;
-                    // A different key that shares `(table_id, tsid)` is a different
-                    // series: it opens its own block, which records its exact key, so
-                    // timestamps and ordinals may restart.
+            let id = ids.id(i)?;
+            let by_id = self.manifest.schema.layout.by_id();
+            let key = if by_id { &[][..] } else { ids.bytes(i)? };
+            let new_series = if by_id {
+                self.last.is_none_or(|(previous, _, _)| id != previous)
+            } else {
+                self.series_key.as_ref().is_none_or(|current| current.bytes() != key)
+            };
+            if let Some((previous, last_time, last_seq)) = self.last {
+                if new_series {
+                    let ordered = if by_id { previous < id } else {
+                        self.series_key.as_ref().is_some_and(|prior| prior.bytes() < key)
+                    };
+                    require(ordered, "sample input is not sorted by primary key")?;
                     self.flush_block().await?;
                     self.ordinal = 0;
+                } else {
+                    require(time > last_time || (time == last_time && seq <= last_seq), "sample input is not sorted")?;
                 }
-                self.series_key = Some(exact);
             }
-            let id = match self.last {
-                Some((id, last_time, last_seq)) if !new_series => {
-                    // The same exact series continues: the existing monotonic rules hold.
-                    require(
-                        time > last_time || (time == last_time && seq <= last_seq),
-                        "sample input is not sorted",
-                    )?;
-                    id
-                }
-                _ => self
-                    .series_key
-                    .as_ref()
-                    .ok_or_else(|| invalid("missing series key"))?
-                    .id(),
-            };
+            if !by_id && new_series {
+                self.series_key = ExactSeriesKey::from_prevalidated_sparse_key(key);
+            }
             let mut bounds = self.histogram_bounds(&fields, i);
             if self.rows.len() == self.options.block_rows
                 || !valid_rows(self.rows.len() + 1, fields.len())
@@ -660,14 +630,11 @@ impl SamplesWriter {
         if self.rows.is_empty() {
             return Ok(());
         }
-        let key = self
-            .series_key
-            .as_ref()
-            .ok_or_else(|| invalid("sample block has no series key"))?;
+        let key_len = self.series_key.as_ref().map_or(0, |key| key.bytes().len());
         let mut block = encode_block(
             &self.rows,
             &self.fields,
-            key,
+            key_len,
             &self.manifest,
             self.ordinal,
             &mut self.compressor,
@@ -675,7 +642,7 @@ impl SamplesWriter {
         )?;
         self.rows.clear();
         self.fields.iter_mut().for_each(PendingField::clear);
-        let key_len = key.bytes().len() as u64;
+        let key_len = key_len as u64;
         self.ordinal = self
             .ordinal
             .checked_add(1)
@@ -723,6 +690,7 @@ impl SamplesWriter {
         self.output_buffer
             .write(&mut self.outputs, &self.scratch.encoded)
             .await?;
+        if !self.manifest.schema.layout.by_id() {
         if !new_series && let Some(previous) = self.leaves.last().and_then(|leaf| leaf.last()) {
             block.key = previous.key;
         } else {
@@ -733,6 +701,7 @@ impl SamplesWriter {
                 .bytes();
             block.key.offset = self.keys.len() as u64;
             self.keys.extend_from_slice(key);
+        }
         }
         if self.leaves.is_empty() || self.leaf_bytes + size > self.options.page_bytes {
             self.leaves.push(Vec::new());
@@ -775,7 +744,7 @@ impl SamplesWriter {
         let logical_key_end = payload_end
             .checked_add(self.keys.len() as u64)
             .ok_or_else(|| invalid("sample key offset overflow"))?;
-        let frames = super::key_pages::encode(&self.keys, &mut self.compressor)?;
+        let frames = if self.manifest.schema.layout.by_id() { Vec::new() } else { super::key_pages::encode(&self.keys, &mut self.compressor)? };
         if let Destination::Memory {
             blocks,
             parts,
@@ -940,7 +909,7 @@ const MIN_SHUFFLED_FLOAT_ROWS: usize = 32;
 fn encode_block(
     rows: &[Row],
     fields: &[PendingField],
-    key: &ExactSeriesKey,
+    key_len: usize,
     manifest: &Manifest,
     ordinal: u64,
     compressor: &mut zstd::bulk::Compressor<'_>,
@@ -949,14 +918,14 @@ fn encode_block(
     let first = rows.first().ok_or_else(|| invalid("empty sample block"))?;
     let last = rows.last().ok_or_else(|| invalid("empty sample block"))?;
     require(
-        rows.iter().all(|row| row.id == key.id()),
+        rows.iter().all(|row| row.id == first.id),
         "sample block mixes series",
     )?;
     let mut block = Block {
-        id: key.id(),
+        id: first.id,
         key: KeyRef {
             offset: 0,
-            length: u32::try_from(key.bytes().len())
+            length: u32::try_from(key_len)
                 .map_err(|_| invalid("sample series key exceeds 4 GiB"))?,
         },
         min: first.time,

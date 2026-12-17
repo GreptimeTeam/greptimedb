@@ -20,9 +20,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use common_time::Timestamp;
-use datatypes::arrow::array::{Array, BinaryArray, DictionaryArray};
-use datatypes::arrow::compute::{cast, max, min};
-use datatypes::arrow::datatypes::{DataType, UInt32Type};
+use datatypes::arrow::array::Array;
+#[cfg(test)]
+use datatypes::arrow::array::{BinaryArray, DictionaryArray};
+use datatypes::arrow::compute::{max, min};
+#[cfg(test)]
+use datatypes::arrow::datatypes::UInt32Type;
+use crate::series_index::MetricSeriesId;
 use datatypes::arrow::record_batch::RecordBatch;
 use futures::{StreamExt, TryStreamExt};
 use object_store::{ErrorKind, ObjectStore};
@@ -34,7 +38,7 @@ use crate::access_layer::{
     AccessLayer, EncodedSstIndexBuildParams, OperationType, SstInfoArray, SstWriteRequest,
 };
 use crate::cache::write_cache::{NarthexUpload, WriteCacheRef};
-use crate::error::{ComputeArrowSnafu, InvalidRecordBatchSnafu, Result};
+use crate::error::{InvalidRecordBatchSnafu, Result};
 use crate::metrics::SERIES_INDEX_BUILD_ELAPSED;
 use crate::read::FlatSource;
 use crate::series_index::columnar::reader::ColumnarReader;
@@ -55,48 +59,17 @@ use crate::sst::parquet::flat_format::replace_sequence_column;
 use crate::sst::parquet::writer::{SstWriteContext, SstWriteGuard};
 
 /// Counts changes in a sorted key stream, including across independent Arrow dictionaries.
-fn count_series(keys: &dyn Array, previous_key: &mut Vec<u8>) -> Result<u64> {
+fn count_series(keys: &dyn Array, previous: &mut Option<MetricSeriesId>) -> Result<u64> {
     let mut count = 0;
-    let mut count_key = |key: &[u8]| {
-        if key != previous_key.as_slice() {
+    let mut count_id = |id| {
+        if Some(id) != *previous {
             count += 1;
-            previous_key.clear();
-            previous_key.extend_from_slice(key);
+            *previous = Some(id);
         }
     };
-    if let Some(dictionary) = keys.as_any().downcast_ref::<DictionaryArray<UInt32Type>>()
-        && let Some(values) = dictionary.values().as_any().downcast_ref::<BinaryArray>()
-    {
-        // Indices only carry meaning within this batch. Distinct indices may also hold
-        // equal bytes, so check the bytes at each transition.
-        let mut previous_index = None;
-        for index in dictionary.keys().iter().flatten() {
-            if previous_index == Some(index) {
-                continue;
-            }
-            previous_index = Some(index);
-            let index = index as usize;
-            if index >= values.len() {
-                return Err(invalid("invalid narthex dictionary key index"));
-            }
-            if values.is_valid(index) {
-                count_key(values.value(index));
-            }
-        }
-    } else if let Some(keys) = keys.as_any().downcast_ref::<BinaryArray>() {
-        keys.iter().flatten().for_each(count_key);
-    } else {
-        let binary = cast(keys, &DataType::Binary).context(ComputeArrowSnafu)?;
-        let keys = binary
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .ok_or_else(|| {
-                InvalidRecordBatchSnafu {
-                    reason: "invalid narthex primary key".to_string(),
-                }
-                .build()
-            })?;
-        keys.iter().flatten().for_each(count_key);
+    let ids = crate::series_index::samples::SampleIds::new(keys)?;
+    for row in 0..keys.len() {
+        count_id(ids.id(row)?);
     }
     Ok(count)
 }
@@ -356,7 +329,7 @@ async fn write_samples_inner(
     let mut exhausted = false;
     let mut sampled_rows = 0usize;
     let mut sampled_series = 0u64;
-    let mut sampled_key = Vec::new();
+    let mut sampled_key = None;
     while sampled_rows < LAYOUT_SAMPLE_ROWS {
         let Some(batch) = next_samples_batch(&mut source, cancellation.as_ref()).await? else {
             exhausted = true;
@@ -394,6 +367,7 @@ async fn write_samples_inner(
         &prefix,
         id,
     )?);
+    writer.use_series_ids();
     if let Some(cache) = target.cache {
         writer.set_upload(NarthexUpload::new(
             cache,
@@ -434,7 +408,7 @@ async fn write_samples_inner(
     };
     let mut rows = 0;
     let mut series = 0;
-    let mut previous_key = Vec::new();
+    let mut previous_key = None;
     let mut lower = i64::MAX;
     let mut upper = i64::MIN;
     let timestamp = &metadata.time_index_column().column_schema.name;
@@ -815,17 +789,23 @@ mod key_count_tests {
 
     #[test]
     fn counts_runs_across_dictionary_changes() {
+        let key = |tsid| {
+            let mut bytes = Vec::new();
+            mito_codec::row_converter::SparsePrimaryKeyCodec::schemaless().encode_internal(7, tsid, &mut bytes).unwrap();
+            bytes
+        };
+        let (a,b,c) = (key(1), key(2), key(3));
         let first = DictionaryArray::<UInt32Type>::new(
             UInt32Array::from(vec![0, 0, 1, 2, 2]),
-            Arc::new(BinaryArray::from_vec(vec![b"a", b"a", b"b"])),
+            Arc::new(BinaryArray::from_vec(vec![a.as_slice(), &a, &b])),
         );
         let second = DictionaryArray::<UInt32Type>::new(
             UInt32Array::from(vec![0, 0, 1]),
-            Arc::new(BinaryArray::from_vec(vec![b"b", b"c"])),
+            Arc::new(BinaryArray::from_vec(vec![b.as_slice(), &c])),
         );
-        let mut previous = Vec::new();
+        let mut previous = None;
         assert_eq!(count_series(&first, &mut previous).unwrap(), 2);
         assert_eq!(count_series(&second, &mut previous).unwrap(), 1);
-        assert_eq!(previous, b"c");
+        assert_eq!(previous.unwrap().tsid, 3);
     }
 }
