@@ -169,24 +169,38 @@ pub(crate) struct SpillReader {
 }
 
 impl SpillReader {
-    /// Reads all extents in order. This blocks on file I/O.
+    /// Reads one batch for each extent, in order. This blocks on file I/O.
     pub(crate) fn read(self) -> Result<Vec<RecordBatch>> {
         let path = self.file.path().context(error::UnexpectedSnafu {
             violated: "export spill file is not local",
         })?;
-        let read = || {
-            let mut file = File::open(path)?;
-            let mut batches = Vec::with_capacity(self.extents.len());
-            for extent in &self.extents {
-                file.seek(SeekFrom::Start(extent.offset))?;
-                let stream = BufReader::new((&file).take(extent.length));
-                for batch in StreamReader::try_new(stream, None)? {
-                    batches.push(batch?);
-                }
-            }
-            Ok::<_, ArrowError>(batches)
+        let file = File::open(path)
+            .map_err(ArrowError::from)
+            .context(error::ComputeArrowSnafu)?;
+        let read = |extent: &SpillExtent| {
+            (&file).seek(SeekFrom::Start(extent.offset))?;
+            let stream = BufReader::new((&file).take(extent.length));
+            let mut stream = StreamReader::try_new(stream, None)?;
+            let batch = stream.next().transpose()?;
+            // A stream that is cut off between two messages ends without an error.
+            let is_complete =
+                stream.next().transpose()?.is_none() && stream.get_ref().get_ref().limit() == 0;
+            Ok::<_, ArrowError>(batch.filter(|_| is_complete))
         };
-        read().context(error::ComputeArrowSnafu)
+        self.extents
+            .iter()
+            .map(|extent| {
+                read(extent)
+                    .context(error::ComputeArrowSnafu)?
+                    .filter(|batch| batch.num_rows() == extent.size.rows)
+                    .with_context(|| error::UnexpectedSnafu {
+                        violated: format!(
+                            "export spill file is damaged, expected one batch of {} rows",
+                            extent.size.rows
+                        ),
+                    })
+            })
+            .collect()
     }
 }
 
@@ -220,4 +234,55 @@ fn merge(rows: &[ChargedBatch]) -> Result<RecordBatch> {
         .collect::<std::result::Result<Vec<_>, _>>()
         .context(error::ComputeArrowSnafu)?;
     RecordBatch::try_new(schema, columns).context(error::ComputeArrowSnafu)
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::array::{ArrayRef, DictionaryArray};
+    use arrow::datatypes::UInt32Type;
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::statement::export_logical_tables::tests::TestResources;
+
+    #[tokio::test]
+    async fn damaged_files_are_rejected() {
+        let resources = TestResources::default();
+        let tags = ["a", "b", "a"].into_iter();
+        let tags = tags.collect::<DictionaryArray<UInt32Type>>();
+        let batch = RecordBatch::try_from_iter([("tag", Arc::new(tags) as ArrayRef)]).unwrap();
+        let bytes = batch_memory_size(&batch);
+        let permit = resources
+            .memory
+            .admit_batch(bytes, &CancellationToken::new())
+            .await
+            .unwrap();
+        let rows = vec![ChargedBatch::new(batch.clone(), permit)];
+        let size = RowGroupSize {
+            rows: 3,
+            ..Default::default()
+        };
+        let compression = SpillCompression::Uncompressed;
+        let mut spill = SpillBuckets::new(resources.disk.clone(), compression, 1);
+        let extent = spill.write(1, rows, size).unwrap();
+        let read = |extent| spill.reader(1, vec![extent]).unwrap().read();
+        assert_eq!(read(extent).unwrap(), [batch]);
+
+        let mut more_rows = extent;
+        more_rows.size.rows += 1;
+        let error = read(more_rows).unwrap_err().to_string();
+        assert!(
+            error.contains("damaged, expected one batch of 4 rows"),
+            "{error}"
+        );
+
+        // Some of these lengths are right after the schema, the dictionary or the rows,
+        // where Arrow reports the end of the stream and no error.
+        let path = spill.buckets[0].as_ref().unwrap().file.path().unwrap();
+        let file = File::options().write(true).open(path).unwrap();
+        for length in (0..extent.length).rev() {
+            file.set_len(length).unwrap();
+            assert!(read(extent).is_err(), "{length} of {} bytes", extent.length);
+        }
+    }
 }
