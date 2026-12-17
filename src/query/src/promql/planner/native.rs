@@ -699,23 +699,22 @@ impl PromPlanner {
             };
             plans.push(plan);
         }
-        let mut plans = plans.into_iter();
-        let Some(first) = plans.next() else {
-            return Err(DataFusionError::Internal(
+        match plans.len() {
+            0 => Err(DataFusionError::Internal(
                 "discovered selector has no source plan".into(),
             ))
-            .context(DataFusionPlanningSnafu);
-        };
-        let rest = plans.collect::<Vec<_>>();
-        if rest.is_empty() {
-            return Ok(first);
+            .context(DataFusionPlanningSnafu),
+            1 => plans
+                .pop()
+                .ok_or_else(|| {
+                    DataFusionError::Internal("discovered selector has no source plan".into())
+                })
+                .context(DataFusionPlanningSnafu),
+            _ => Ok(LogicalPlan::Union(
+                Union::try_new_with_loose_types(plans.into_iter().map(Arc::new).collect())
+                    .context(DataFusionPlanningSnafu)?,
+            )),
         }
-        let mut inputs = Vec::with_capacity(rest.len() + 1);
-        inputs.push(Arc::new(first));
-        inputs.extend(rest.into_iter().map(Arc::new));
-        Ok(LogicalPlan::Union(
-            Union::try_new_with_loose_types(inputs).context(DataFusionPlanningSnafu)?,
-        ))
     }
 
     /// Builds the one physical table scan for a group of compatible discovered logical metrics.

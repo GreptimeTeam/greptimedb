@@ -87,7 +87,7 @@ const WIRE_VERSION: u32 = 1;
 const METRIC_NAME: &str = "__name__";
 
 /// The logical node: one table scan bound to one metric name or several bound metric names.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq, Hash)]
 pub struct RawSeriesSource {
     metric_name: Arc<str>,
     /// Logical table id to metric name bindings sorted by table id, query-side only. Empty for a
@@ -107,6 +107,20 @@ pub struct RawSeriesSource {
     merges_label_sets: bool,
     input: LogicalPlan,
     schema: DFSchemaRef,
+}
+
+impl fmt::Debug for RawSeriesSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawSeriesSource")
+            .field("metric_name", &self.metric_name)
+            .field("bindings", &self.bindings.len())
+            .field("tags", &self.tags)
+            .field("fields", &self.fields)
+            .field("merges_label_sets", &self.merges_label_sets)
+            .field("input", &self.input)
+            .field("schema", &self.schema)
+            .finish()
+    }
 }
 
 impl RawSeriesSource {
@@ -372,14 +386,7 @@ impl UserDefinedLogicalNodeCore for RawSeriesSource {
             write!(f, ", identity=label_set")?;
         }
         if !self.bindings.is_empty() {
-            write!(f, ", bindings=[")?;
-            for (index, (id, name)) in self.bindings.iter().enumerate() {
-                if index > 0 {
-                    write!(f, ", ")?;
-                }
-                write!(f, "{id}:{name}")?;
-            }
-            write!(f, "]")?;
+            write!(f, ", bindings={}", self.bindings.len())?;
         }
         Ok(())
     }
@@ -613,7 +620,6 @@ fn restore_chunk_bound_name(
 ///
 /// Local consumers can hand over the scan's validated chunks directly. Frame inputs are decoded
 /// when the child requires frame execution.
-#[derive(Debug)]
 pub struct RawSeriesSourceExec {
     input: Arc<dyn ExecutionPlan>,
     metric_name: Arc<str>,
@@ -627,6 +633,22 @@ pub struct RawSeriesSourceExec {
     properties: Arc<PlanProperties>,
     ordering: SeriesOrdering,
     per_series_scan: bool,
+}
+
+impl fmt::Debug for RawSeriesSourceExec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawSeriesSourceExec")
+            .field("input", &self.input)
+            .field("metric_name", &self.metric_name)
+            .field("bindings", &self.bindings.len())
+            .field("series_schema", &self.series_schema)
+            .field("frame_schema", &self.frame_schema)
+            .field("pass_through", &self.pass_through)
+            .field("properties", &self.properties)
+            .field("ordering", &self.ordering)
+            .field("per_series_scan", &self.per_series_scan)
+            .finish()
+    }
 }
 
 /// The child's frame schema when the child already publishes this node's frame.

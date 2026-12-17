@@ -2634,6 +2634,19 @@ async fn native_scalar_roots_declare_no_name_column() {
     );
 }
 
+/// The one source a discovered selector planned under its fused node.
+fn fused_raw_source(plan: &LogicalPlan) -> &RawSeriesSource {
+    let fused = find_fused_series(plan).unwrap_or_else(|| panic!("fused plan: {plan:?}"));
+    let [LogicalPlan::Extension(extension)] = fused.children() else {
+        panic!("the discovered metrics should share one source: {plan:?}");
+    };
+    extension
+        .node
+        .as_any()
+        .downcast_ref::<RawSeriesSource>()
+        .expect("the discovered input is a raw source")
+}
+
 /// The scope is the authority on which of the discovered metrics a caller may see. A denied table
 /// never becomes a source, so its name reaches neither the plan nor the answer.
 #[tokio::test]
@@ -2654,46 +2667,13 @@ async fn native_metric_discovery_reads_only_what_the_scope_allows() {
     let formatted = format!("{plan:?}");
     assert!(formatted.contains("alpha_total"), "{formatted}");
     assert!(!formatted.contains("beta_total"), "{formatted}");
-    SCOPE.with(|scope| *scope.borrow_mut() = None);
-}
-
-/// Compatible discovered metrics on one physical table share one scan and one source carrying
-/// their logical table-id to name bindings.
-#[tokio::test]
-async fn native_metric_discovery_shares_compatible_physical_scan() {
-    let plan = build_native_fused_plan_with_provider(
-        "{tag_0=\"x\"}",
-        true,
-        metric_discovery_provider(&["alpha_total", "beta_total"]).await,
-    )
-    .await;
-    let formatted = format!("{plan:?}");
-    for name in ["alpha_total", "beta_total"] {
-        assert!(formatted.contains(name), "{name} missing from {formatted}");
-    }
-    let fused = find_fused_series(&plan).expect("fused plan");
-    let [LogicalPlan::Extension(extension)] = fused.children() else {
-        panic!("the discovered metrics are not under one source: {plan:?}");
-    };
-    let source = extension
-        .node
-        .as_any()
-        .downcast_ref::<RawSeriesSource>()
-        .expect("the discovered input is a raw source");
-    let names = source
-        .bindings()
-        .iter()
-        .map(|(_, name)| name.to_string())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        names,
-        vec!["alpha_total".to_string(), "beta_total".to_string()],
-        "{plan:?}"
-    );
+    let source = fused_raw_source(&plan);
+    assert_eq!("alpha_total", source.metric_name(), "{plan:?}");
     assert!(
-        source.tags().iter().any(|tag| tag == "__name__"),
-        "{source:?}"
+        source.bindings().is_empty(),
+        "the denied metric is not bound to the source: {plan:?}"
     );
+    SCOPE.with(|scope| *scope.borrow_mut() = None);
 }
 
 /// A dense physical metric table keeps one unbound source per discovered metric: the shared scan
@@ -2740,35 +2720,31 @@ async fn native_metric_discovery_keeps_dense_physical_table_per_metric() {
     }
 }
 
-/// Explicit sparse physical tables share one scan, including a case-insensitive value and the
-/// legacy partition-tree option, matching the metric engine's default sparse encoding.
+/// Compatible discovered metrics on one physical table share one scan and one source carrying
+/// their logical table-id to name bindings: with no encoding option, or an explicit sparse one,
+/// including a case-insensitive value and the legacy partition-tree option, matching the metric
+/// engine's default sparse encoding.
 #[tokio::test]
 async fn native_metric_discovery_groups_explicit_sparse_physical_table() {
-    for (key, value) in [
-        (PRIMARY_KEY_ENCODING, "sparse"),
-        (PRIMARY_KEY_ENCODING, "SPARSE"),
-        (MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING, "sparse"),
+    for encoding in [
+        None,
+        Some((PRIMARY_KEY_ENCODING, "sparse")),
+        Some((PRIMARY_KEY_ENCODING, "SPARSE")),
+        Some((MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING, "sparse")),
     ] {
-        let plan = build_native_fused_plan_with_provider(
-            "{tag_0=\"x\"}",
-            true,
-            metric_discovery_provider_with_physical_encoding(
-                &["alpha_total", "beta_total"],
-                key,
-                value,
-            )
-            .await,
-        )
-        .await;
-        let fused = find_fused_series(&plan).expect("fused plan");
-        let [LogicalPlan::Extension(extension)] = fused.children() else {
-            panic!("{key}: the discovered metrics should share one source: {plan:?}");
+        let provider = match encoding {
+            Some((key, value)) => {
+                metric_discovery_provider_with_physical_encoding(
+                    &["alpha_total", "beta_total"],
+                    key,
+                    value,
+                )
+                .await
+            }
+            None => metric_discovery_provider(&["alpha_total", "beta_total"]).await,
         };
-        let source = extension
-            .node
-            .as_any()
-            .downcast_ref::<RawSeriesSource>()
-            .expect("the discovered input is a raw source");
+        let plan = build_native_fused_plan_with_provider("{tag_0=\"x\"}", true, provider).await;
+        let source = fused_raw_source(&plan);
         let names = source
             .bindings()
             .iter()
@@ -2777,7 +2753,11 @@ async fn native_metric_discovery_groups_explicit_sparse_physical_table() {
         assert_eq!(
             vec!["alpha_total".to_string(), "beta_total".to_string()],
             names,
-            "{key}={value}: {plan:?}"
+            "{encoding:?}: {plan:?}"
+        );
+        assert!(
+            source.tags().iter().any(|tag| tag == "__name__"),
+            "{encoding:?}: {source:?}"
         );
     }
 }
@@ -2809,15 +2789,7 @@ async fn native_metric_discovery_marks_only_partial_union_tags_nullable() {
         provider,
     )
     .await;
-    let fused = find_fused_series(&plan).expect("fused plan");
-    let [LogicalPlan::Extension(extension)] = fused.children() else {
-        panic!("the discovered metrics should share one source: {plan:?}");
-    };
-    let source = extension
-        .node
-        .as_any()
-        .downcast_ref::<RawSeriesSource>()
-        .expect("the discovered input is a raw source");
+    let source = fused_raw_source(&plan);
     assert_eq!(2, source.bindings().len(), "{plan:?}");
     let scans = table_scans(&plan);
     assert_eq!(1, scans.len(), "{plan:?}");
@@ -2858,15 +2830,7 @@ async fn native_metric_discovery_limit_counts_grouped_scan_as_one() {
         metric_discovery_provider(&name_refs).await,
     )
     .await;
-    let fused = find_fused_series(&plan).expect("fused plan");
-    let [LogicalPlan::Extension(extension)] = fused.children() else {
-        panic!("the discovered metrics should share one source: {plan:?}");
-    };
-    let source = extension
-        .node
-        .as_any()
-        .downcast_ref::<RawSeriesSource>()
-        .expect("the discovered input is a raw source");
+    let source = fused_raw_source(&plan);
     assert_eq!(1025, source.bindings().len(), "{plan:?}");
 }
 
