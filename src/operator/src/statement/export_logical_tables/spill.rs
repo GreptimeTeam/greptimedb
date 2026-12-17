@@ -21,7 +21,7 @@
 //! are thus written and read once, however many tables share a file.
 
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 
 use arrow::array::{Array, AsArray, RecordBatch};
@@ -40,6 +40,9 @@ use crate::statement::export_logical_tables::demux::RowGroupSize;
 use crate::statement::export_logical_tables::memory::{ChargedBatch, batch_memory_size};
 
 const MAX_BUCKETS: usize = 64;
+
+/// The last bytes of every stream that [`StreamWriter`] finishes.
+const END_OF_STREAM: [u8; 8] = [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0];
 
 /// Rows of one table in the file of its bucket.
 #[derive(Clone, Copy, Debug)]
@@ -185,13 +188,20 @@ impl SpillReader {
             .map_err(ArrowError::from)
             .context(error::ComputeArrowSnafu)?;
         let read = |extent: &SpillExtent| {
+            // Arrow may panic on a stream whose end is overwritten.
+            let mut end = END_OF_STREAM;
+            let end_offset = extent.offset + extent.length - end.len() as u64;
+            (&file).seek(SeekFrom::Start(end_offset))?;
+            (&file).read_exact(&mut end)?;
+            if end != END_OF_STREAM {
+                return Ok(None);
+            }
             (&file).seek(SeekFrom::Start(extent.offset))?;
-            let stream = BufReader::new((&file).take(extent.length));
-            let mut stream = StreamReader::try_new(stream, None)?;
+            // Read without a buffer, so that the limit tells what the stream consumed.
+            let mut stream = StreamReader::try_new((&file).take(extent.length), None)?;
             let batch = stream.next().transpose()?;
-            // A stream that is cut off between two messages ends without an error.
-            let is_complete =
-                stream.next().transpose()?.is_none() && stream.get_ref().get_ref().limit() == 0;
+            // Arrow reports no error if bytes follow the end of the stream.
+            let is_complete = stream.next().transpose()?.is_none() && stream.get_ref().limit() == 0;
             Ok::<_, ArrowError>(batch.filter(|_| is_complete))
         };
         self.extents
@@ -264,16 +274,25 @@ mod tests {
             .admit_batch(bytes, &CancellationToken::new())
             .await
             .unwrap();
-        let rows = vec![ChargedBatch::new(batch.clone(), permit)];
+        let rows = || vec![ChargedBatch::new(batch.clone(), permit.clone())];
         let size = RowGroupSize {
             rows: 3,
             ..Default::default()
         };
         let compression = SpillCompression::Uncompressed;
         let mut spill = SpillBuckets::new(resources.disk.clone(), compression, 1);
-        let extent = spill.write(1, rows, size).unwrap();
+        let extent = spill.write(1, rows(), size).unwrap();
+        let second = spill.write(1, rows(), size).unwrap();
         let read = |extent| spill.reader(1, vec![extent]).unwrap().read();
-        assert_eq!(read(extent).unwrap(), [batch]);
+        assert_eq!(read(extent).unwrap(), std::slice::from_ref(&batch));
+        assert_eq!(read(second).unwrap(), std::slice::from_ref(&batch));
+
+        // The bytes after the first stream are the start of the second one.
+        for trailing in [1, 4, 8, second.length] {
+            let mut longer = extent;
+            longer.length += trailing;
+            assert!(read(longer).is_err(), "{trailing} trailing bytes");
+        }
 
         let mut more_rows = extent;
         more_rows.size.rows += 1;
@@ -290,6 +309,14 @@ mod tests {
         for length in (0..extent.length).rev() {
             file.set_len(length).unwrap();
             assert!(read(extent).is_err(), "{length} of {} bytes", extent.length);
+            // This fills the rest with zeros. Arrow takes four of them for the end of
+            // the stream. They are also the last four bytes of an intact one.
+            file.set_len(extent.length).unwrap();
+            assert!(
+                read(extent).is_err() || length >= extent.length - 4,
+                "zeros after {length} of {} bytes",
+                extent.length
+            );
         }
     }
 }
