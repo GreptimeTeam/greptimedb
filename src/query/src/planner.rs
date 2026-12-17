@@ -2419,6 +2419,85 @@ mod tests {
         );
     }
 
+    /// A bare same-table pair that no matching key routes together requires the complete
+    /// physical route to have one region. A flow node plans without a distributed planner,
+    /// so the frontend places the encoded pair; a two-region route must reject it even when
+    /// the route still matches the captured layout, rather than falling back locally.
+    #[tokio::test]
+    async fn test_native_non_admitted_bare_pair_requires_single_region_route() {
+        use common_error::ext::{ErrorExt, RetryHint};
+        use common_error::status_code::StatusCode;
+        use common_meta::instruction::CacheIdent;
+        use common_meta::key::table_route::{TableRouteKey, TableRouteValue};
+        use common_meta::key::{MetadataKey, MetadataValue};
+        use common_meta::kv_backend::KvBackend;
+        use common_meta::rpc::store::PutRequest;
+
+        let query_options = crate::options::QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        };
+        let (engine, backend, routes) =
+            create_routed_promql_test_engine(query_options.clone()).await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+        let flow_engine = create_promql_test_engine_with(query_options, false);
+        let mut plans = Vec::new();
+        for query in [
+            "rerouted_metric + rerouted_metric offset 1m",
+            "rerouted_metric - ignoring(tag_0) rerouted_metric",
+        ] {
+            let plan = plan_remote_native_promql(&flow_engine, &query_ctx, query).await;
+            let fused = fused_series_nodes(&plan);
+            assert_eq!(1, fused.len(), "{query}: {}", plan.display_indent());
+            let children = fused[0].children();
+            assert_eq!(2, children.len(), "{query}: {}", plan.display_indent());
+            assert!(
+                children
+                    .iter()
+                    .all(|child| matches!(child, LogicalPlan::TableScan(_))),
+                "{query}: {}",
+                plan.display_indent()
+            );
+            plans.push(plan);
+        }
+
+        let state = engine.engine_state().session_state();
+        for plan in &plans {
+            state.create_physical_plan(plan).await.unwrap();
+        }
+
+        // Both legacy bounds match the unpartitioned captured layout, so the route layout check
+        // passes and only the single-region requirement can reject the pair.
+        let mut first = test_region_route(1029, 1, None);
+        first.region.partition_expr = r#"{"Value":{"UInt32":10}}"#.to_string();
+        let mut second = test_region_route(1029, 2, None);
+        second.region.partition_expr = r#""MaxValue""#.to_string();
+        let two_regions = TableRouteValue::physical(vec![first, second]);
+        backend
+            .put(
+                PutRequest::new()
+                    .with_key(TableRouteKey::new(1029).to_bytes())
+                    .with_value(two_regions.try_as_raw_value().unwrap()),
+            )
+            .await
+            .unwrap();
+        routes
+            .invalidate(&[CacheIdent::TableId(1029)])
+            .await
+            .unwrap();
+
+        for plan in &plans {
+            let error =
+                crate::error::Error::from(state.create_physical_plan(plan).await.unwrap_err());
+            assert_eq!(error.status_code(), StatusCode::RequestOutdated, "{error}");
+            assert_eq!(error.retry_hint(), RetryHint::Retryable, "{error}");
+        }
+    }
+
     /// A query context that asks for the native route and states what a nameless selector may
     /// discover; the default context declines discovery altogether.
     fn native_query_ctx(scope: MetricDiscoveryScope) -> QueryContextRef {
