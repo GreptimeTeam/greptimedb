@@ -306,11 +306,14 @@ async fn test_split_reuses_only_current_committed_manifest() {
     // A previous Apply can already have changed the staging view on a retry.
     let add_file = |file_id| {
         RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
-            files_to_add: vec![FileMeta {
-                region_id: source,
-                file_id,
-                ..Default::default()
-            }],
+            files_to_add: vec![
+                FileMeta {
+                    region_id: source,
+                    file_id,
+                    ..Default::default()
+                }
+                .into(),
+            ],
             ..Default::default()
         }))
     };
@@ -504,11 +507,14 @@ async fn test_remap_replays_lost_response_before_later_commit() {
     let region = engine.get_region(region_id).unwrap();
     let file_id = FileId::random();
     let edit = RegionEdit {
-        files_to_add: vec![FileMeta {
-            region_id,
-            file_id,
-            ..Default::default()
-        }],
+        files_to_add: vec![
+            FileMeta {
+                region_id,
+                file_id,
+                ..Default::default()
+            }
+            .into(),
+        ],
         ..Default::default()
     };
     let (version, store) = {
