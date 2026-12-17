@@ -6677,11 +6677,16 @@ mod tests {
                 .await
                 .unwrap();
         }
-        for start in [0, objects / 2 * 10 + 2] {
+        for start in [0, objects / 2 * 10 + 1] {
+            // The regions start at different entries of a segment.
+            let mut starts = starts_of(regions, start);
+            for (region_id, _, start) in &mut starts {
+                *start += EntryId::from(region_id.region_number() % 3);
+            }
             reads.lock().unwrap().clear();
             let mut expected = Vec::new();
-            for number in 1..=regions {
-                expected.push(read_entries(&store, region(number), start).await);
+            for (region_id, _, start) in &starts {
+                expected.push(read_entries(&store, *region_id, *start).await);
             }
             let objects = reads
                 .lock()
@@ -6689,7 +6694,7 @@ mod tests {
                 .drain(..)
                 .map(|read| read.0)
                 .collect::<BTreeSet<_>>();
-            let stream = store.read_regions(starts_of(regions, start)).await;
+            let stream = store.read_regions(starts).await;
             let entries = collect_regions(stream.unwrap(), 1..=regions).await;
             assert_eq!(
                 expected,

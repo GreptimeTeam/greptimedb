@@ -296,8 +296,9 @@ object_store_wal_metrics! {
 
     /// How long a read stream of the object store logstore took to serve the
     /// replay of one region, or of a batch of regions as one sample, recorded
-    /// once the stream has been read to its end. A read of one region that
-    /// fails and any read dropped part way record nothing. The time includes
+    /// once the stream has been read to its end. `read` ends at its first error
+    /// and then records nothing, as does a stream dropped part way, while
+    /// `read_regions` goes on after the errors of regions. The time includes
     /// what the reader does between two items, but not what it does with their
     /// entries after the end of the stream.
     ///

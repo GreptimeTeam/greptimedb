@@ -413,7 +413,7 @@ mod tests {
             }
             let rest = match self.rest {
                 Rest::Nothing => stream::pending().boxed(),
-                _ => stream::iter(vec![Entry::Naive(entry); Self::LEN]).boxed(),
+                _ => stream::repeat(Entry::Naive(entry)).take(Self::LEN).boxed(),
             };
             let yielded = self.yielded.clone();
             let entries = first.chain(rest).inspect(move |_| {
@@ -484,6 +484,52 @@ mod tests {
         assert!(distribution.as_mut().now_or_never().is_none());
         slow.next().await.unwrap().unwrap();
         // The slow region still writes its entry, so nothing more is sent.
+        assert!(distribution.as_mut().now_or_never().is_none());
+        assert!(other.next().now_or_never().is_none());
+
+        let rest = async { tokio::join!(slow.count(), other.count(), distribution) };
+        let rest = tokio::time::timeout(Duration::from_secs(10), rest).await;
+        assert_eq!((0, 1, ()), rest.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_entries_take_their_size_from_the_budget() {
+        let provider = Provider::kafka_provider("my_topic".to_string());
+        let regions = [RegionId::new(1024, 1), RegionId::new(1024, 2)];
+        let entry = |region_id, entry_id, entry: &WalEntry| {
+            Entry::Naive(NaiveEntry {
+                provider: provider.clone(),
+                region_id,
+                entry_id,
+                data: entry.encode_to_vec(),
+            })
+        };
+        let large = WalEntry {
+            mutations: vec![Mutation::default(); 1024],
+            bulk_entries: vec![],
+        };
+        let entries = vec![
+            entry(regions[0], 1, &WalEntry::default()),
+            entry(regions[1], 1, &WalEntry::default()),
+            entry(regions[1], 2, &large),
+        ];
+        let budget = entries[2].estimated_size();
+        assert!(budget > 2 * entries[0].estimated_size());
+        let (mut distributor, mut receivers) = build_wal_entry_distributor_and_receivers(
+            Some(provider.clone()),
+            Arc::new(MockRawEntryReader::new(entries)),
+            &regions,
+            8,
+        );
+        distributor.budget_bytes = budget;
+        let mut slow = receivers[0].read(&provider, 0).unwrap();
+        let mut other = receivers[1].read(&provider, 0).unwrap();
+        let mut distribution = Box::pin(distributor.distribute());
+        assert!(distribution.as_mut().now_or_never().is_none());
+        // Both small entries are sent, and the large one waits for both to be written.
+        slow.next().await.unwrap().unwrap();
+        other.next().await.unwrap().unwrap();
+        assert!(other.next().now_or_never().is_none());
         assert!(distribution.as_mut().now_or_never().is_none());
         assert!(other.next().now_or_never().is_none());
 

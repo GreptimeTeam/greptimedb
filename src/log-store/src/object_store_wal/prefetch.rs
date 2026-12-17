@@ -99,16 +99,22 @@ async fn fetch_range(
     let bytes = io
         .get_range(range.object_seq, range.offset(), range.len())
         .await?;
-    let mut fetched = Vec::with_capacity(range.segments.len());
-    for entry in &range.segments {
-        // A download cut short gives a shorter segment, which does not decode.
-        let position = |offset: u64| {
-            usize::try_from(offset - range.offset()).map_or(bytes.len(), |at| at.min(bytes.len()))
-        };
+    // A download cut short gives a shorter segment, which does not decode.
+    let position = |offset: u64| {
+        usize::try_from(offset - range.offset()).map_or(bytes.len(), |at| at.min(bytes.len()))
+    };
+    let decode = |entry: &FooterEntry| {
         let segment = &bytes[position(entry.segment_offset)..position(segment_end(entry))];
-        fetched.push(match decode_segment(segment, entry) {
-            Ok(records) => Ok(records),
-            Err(_) => refetch_segment(io, range.object_seq, entry).await,
+        decode_segment(segment, entry).ok()
+    };
+    let decoded = range.segments.iter().map(decode).collect::<Vec<_>>();
+    // Frees the download before any segment is fetched again.
+    drop(bytes);
+    let mut fetched = Vec::with_capacity(decoded.len());
+    for (entry, records) in range.segments.iter().zip(decoded) {
+        fetched.push(match records {
+            Some(records) => Ok(records),
+            None => refetch_segment(io, range.object_seq, entry).await,
         });
     }
     Ok(fetched)
@@ -244,6 +250,7 @@ mod tests {
 
     #[test]
     fn test_plan_splits_at_a_wide_gap() {
+        const MIB: u64 = 1_048_576;
         let segment = |segment_offset| FooterEntry {
             region_id: RegionId::new(1, 1),
             min_entry_id: 1,
@@ -253,11 +260,8 @@ mod tests {
             segment_len: 10,
             segment_crc32: 0,
         };
-        let wide = 30 + 2 * MAX_UNUSED_GAP + 1;
-        let ranges = SegmentRange::plan(
-            1,
-            vec![segment(wide), segment(20 + MAX_UNUSED_GAP), segment(10)],
-        );
+        let wide = 30 + 2 * MIB + 1;
+        let ranges = SegmentRange::plan(1, vec![segment(wide), segment(20 + MIB), segment(10)]);
         // A range takes the gap in it and a record per entry from the budget.
         let budget = Arc::new(Semaphore::new(READ_PREFETCH_BYTES));
         let reserved = |range| {
@@ -268,7 +272,7 @@ mod tests {
         let ranges = ranges
             .iter()
             .map(|range| (range.offset(), range.len(), reserved(range)));
-        let first = 20 + MAX_UNUSED_GAP;
+        let first = 20 + MIB;
         assert_eq!(
             vec![(10, first, first + 2 * record), (wide, 10, 10 + record)],
             ranges.collect::<Vec<_>>()
