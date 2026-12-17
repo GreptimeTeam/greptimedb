@@ -526,9 +526,9 @@ impl SeriesIndexTask {
 
     async fn maintain_region(&mut self, region: MitoRegionRef, periodic: bool) {
         let version = region.version();
-        // Ordinary edits append files or update samples independently of series indexes, so an
-        // Editing region still admits maintenance. Staged edits belong to another manifest and
-        // are excluded by the stored edit kind.
+        // Ordinary edits may add series indexes, but publication revalidates the pinned
+        // inputs against the manifest under the manifest write lock. Staged edits publish
+        // to another manifest and are excluded by the stored edit kind.
         if version.options.sst_format != Some(crate::sst::FormatType::Narthex)
             || version.has_pending_tails()
             || !region.can_run_series_index_maintenance()
