@@ -1,0 +1,35 @@
+src/common/grpc/src/channel_manager.rs
+  s_e58fab988c6ba5::t_acb3fc41054d01 36-37,123-137,156,164,182,543,572,576,590-594,843-855,882-884
+src/meta-client/Cargo.toml
+  s_e58fab988c6ba5::t_acb3fc41054d01 23-24,37
+src/meta-client/src/client/util.rs
+  s_e58fab988c6ba5::t_acb3fc41054d01 21-39
+src/common/grpc/src/error.rs
+  s_e58fab988c6ba5::t_acb3fc41054d01 22,26-64,192-242
+src/meta-client/src/client.rs
+  s_e58fab988c6ba5::t_acb3fc41054d01 20
+src/meta-client/src/client/load_balance.rs
+  s_e58fab988c6ba5::t_acb3fc41054d01 15-16,18-101,119-127,130-236
+src/meta-client/src/client/metrics.rs
+  s_e58fab988c6ba5::t_acb3fc41054d01 1-24
+src/common/grpc/Cargo.toml
+  s_e58fab988c6ba5::t_acb3fc41054d01 25
+src/meta-client/src/client/store.rs
+  s_e58fab988c6ba5::t_acb3fc41054d01 26,154-159,182-187,253-258,272-273,284-292,295-357
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ac8c3f628e539eaffaef5b95aee43f0f249ebf47",
+  "prompts": {},
+  "sessions": {
+    "s_e58fab988c6ba5": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28218-5f62-74e1-906e-f52a17a1bce4",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
