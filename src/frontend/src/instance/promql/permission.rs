@@ -17,9 +17,9 @@ use auth::{
     PermissionTableTargets,
 };
 use common_error::ext::ErrorExt;
-use servers::error::{self as server_error, AuthSnafu};
-use servers::prom_store::is_database_selection_label;
-use servers::prometheus_handler::{MetadataPurpose, MetadataSelector, PrometheusHandler};
+use servers_api::error::{self as server_error, AuthSnafu};
+use servers_api::prom_store::is_database_selection_label;
+use servers_api::prometheus_handler::{MetadataPurpose, MetadataSelector, PrometheusHandler};
 use session::context::QueryContextRef;
 use snafu::ResultExt;
 
