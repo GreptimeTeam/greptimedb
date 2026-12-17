@@ -32,7 +32,8 @@ use tokio::time::Instant;
 
 use crate::compaction::find_dynamic_options;
 use crate::error::{
-    BuildIndexAsyncSnafu, Error, InvalidRequestSnafu, RegionBusySnafu, Result, WorkerStoppedSnafu,
+    BuildIndexAsyncSnafu, Error, InvalidRequestSnafu, RegionBusySnafu, Result, UnexpectedSnafu,
+    WorkerStoppedSnafu,
 };
 use crate::manifest::action::RegionEdit;
 use crate::metrics::SERIES_INDEX_FAILURES_TOTAL;
@@ -48,6 +49,13 @@ use crate::sst::index::handler::PlanContext;
 use crate::sst::index::registry::IndexRegistryRef;
 use crate::sst::narthex;
 use crate::time_provider::TimeProviderRef;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MaintenanceTrigger {
+    Flush,
+    Periodic,
+    Manual,
+}
 
 /// Commands serialized with periodic series-index maintenance.
 #[derive(Debug)]
@@ -293,7 +301,8 @@ impl SeriesIndexTask {
             } else {
                 for id in pending {
                     if let Some(region) = self.regions.get_region(id) {
-                        self.maintain_region(region, false).await;
+                        self.maintain_region(region, MaintenanceTrigger::Flush)
+                            .await;
                     }
                 }
             }
@@ -352,13 +361,18 @@ impl SeriesIndexTask {
     async fn reconcile_manual(&mut self, region: MitoRegionRef) -> Result<()> {
         self.validate_manual_region(&region)?;
         region.version().ensure_no_pending_tails()?;
-        self.merge_indexes(&region, true).await?;
+        self.merge_indexes(&region, MaintenanceTrigger::Manual)
+            .await?;
         self.validate_manual_region(&region)
     }
 
     /// Flush wakes only run regular merges. Periodic and manual maintenance
     /// can also repair stale files when no group is eligible.
-    async fn merge_indexes(&mut self, region: &MitoRegionRef, repair_idle: bool) -> Result<()> {
+    async fn merge_indexes(
+        &mut self,
+        region: &MitoRegionRef,
+        trigger: MaintenanceTrigger,
+    ) -> Result<()> {
         let version = region.version();
         let ssts = version.ssts.clone();
         let metadata = version.metadata.clone();
@@ -372,7 +386,7 @@ impl SeriesIndexTask {
         } else {
             None
         };
-        if picked.is_none() && (!repair_idle || files.is_empty()) {
+        if picked.is_none() && (trigger == MaintenanceTrigger::Flush || files.is_empty()) {
             return Ok(());
         }
         let region_id = region.region_id;
@@ -405,11 +419,18 @@ impl SeriesIndexTask {
         } else {
             return Ok(());
         };
-        self.registry
-            .validate_required_kinds(&metadata, inputs.iter().map(FileHandle::meta_ref))
-            .context(crate::error::ExternalSnafu {
-                context: "series index maintenance",
-            })?;
+        let metas = inputs.iter().map(FileHandle::meta_ref);
+        if trigger == MaintenanceTrigger::Manual {
+            self.registry
+                .validate_required_kinds(&metadata, metas)
+                .context(crate::error::ExternalSnafu {
+                    context: "series index maintenance",
+                })?;
+        } else {
+            // Like sample compaction, background merges must progress after a downgrade.
+            self.registry
+                .warn_missing_compaction_handlers(&metadata, metas);
+        }
         drop(ssts);
         let id = RegionFileId::new(region_id, FileId::random());
         let layer = &region.access_layer;
@@ -447,9 +468,10 @@ impl SeriesIndexTask {
                         .context(BuildIndexAsyncSnafu { region_id })?;
                     ensure!(
                         current(&file),
-                        InvalidRequestSnafu {
-                            region_id,
-                            reason: "incomplete series index coverage"
+                        UnexpectedSnafu {
+                            reason: format!(
+                                "incomplete series index coverage for region {region_id}"
+                            )
                         }
                     );
                     Ok(())
@@ -592,11 +614,12 @@ impl SeriesIndexTask {
             if !self.state.is_running() {
                 break;
             }
-            self.maintain_region(region, true).await;
+            self.maintain_region(region, MaintenanceTrigger::Periodic)
+                .await;
         }
     }
 
-    async fn maintain_region(&mut self, region: MitoRegionRef, periodic: bool) {
+    async fn maintain_region(&mut self, region: MitoRegionRef, trigger: MaintenanceTrigger) {
         let version = region.version();
         if version.options.sst_format != Some(crate::sst::FormatType::Narthex)
             || version.has_pending_tails()
@@ -607,13 +630,13 @@ impl SeriesIndexTask {
         }
         drop(version);
         let region_id = region.region_id;
-        if periodic {
+        if trigger == MaintenanceTrigger::Periodic {
             let ttl = self.region_ttl(&region).await;
             if let Err(error) = self.expire_indexes(&region, ttl).await {
                 warn!(error; "Failed to expire series indexes in region {region_id}");
             }
         }
-        if let Err(error) = self.merge_indexes(&region, periodic).await {
+        if let Err(error) = self.merge_indexes(&region, trigger).await {
             warn!(error; "Failed to compact series indexes in region {region_id}");
         }
     }

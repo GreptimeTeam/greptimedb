@@ -3511,6 +3511,165 @@ async fn test_narthex_series_merge_sketch_coverage(#[case] first_indexed: bool) 
     engine.stop().await.unwrap();
 }
 
+async fn install_series_partition(
+    region: &crate::region::MitoRegion,
+    rule: &partition::expr::PartitionExpr,
+) {
+    use crate::manifest::action::{
+        RegionMetaAction, RegionMetaActionList, RegionPartitionExprChange,
+    };
+    use crate::region::RegionLeaderState;
+    let change = RegionMetaAction::PartitionExprChange(RegionPartitionExprChange {
+        partition_expr: Some(rule.as_json_str().unwrap()),
+    });
+    region
+        .manifest_ctx
+        .update_manifest(
+            RegionLeaderState::Writable,
+            RegionMetaActionList::with_action(change),
+            false,
+        )
+        .await
+        .unwrap();
+    region
+        .version_control
+        .alter_metadata(region.manifest_ctx.manifest().await.metadata.clone());
+}
+
+#[tokio::test]
+async fn test_narthex_series_maintenance_without_provider() {
+    use crate::test_util::sst_util::new_sparse_primary_key;
+    use crate::test_util::{build_series_index_request, sparse_metric_put};
+    use datatypes::value::Value;
+    use partition::expr::col;
+
+    let mut env = TestEnv::new().await;
+    let (request, plugins, _) = narthex_sketch_setup(true);
+    let table_dir = request.table_dir.clone();
+    let options = request.options.clone();
+    let id = RegionId::new(1024, 0);
+    let engine = env
+        .create_engine_with_plugins(MitoConfig::default(), plugins)
+        .await;
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let region = engine.get_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    engine
+        .handle_request(id, sparse_metric_put(key, 60_000, Some(1.0)))
+        .await
+        .unwrap();
+    flush_region(&engine, id, None).await;
+    let version = region.version();
+    let original = version.ssts.series_indexes().values().next().unwrap();
+    assert!(original.meta_ref().exists_index());
+    let original_id = original.meta_ref().file_id;
+    drop(version);
+    drop(region);
+    engine.stop().await.unwrap();
+
+    let engine = env.new_mito_engine(MitoConfig::default()).await;
+    reopen_region(&engine, id, table_dir.clone(), true, options.clone()).await;
+    let region = engine.get_region(id).unwrap();
+    let rule = col("tag_0").eq(Value::String("api".into()));
+    install_series_partition(&region, &rule).await;
+    let err = engine
+        .handle_request(id, build_series_index_request())
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:?}").contains("no registered handler"),
+        "{err:?}"
+    );
+    assert!(
+        region
+            .version()
+            .ssts
+            .series_indexes()
+            .contains_key(&original_id)
+    );
+    drop(region);
+    engine.stop().await.unwrap();
+
+    // Periodic maintenance can still filter the parent file after a downgrade.
+    let engine = env
+        .new_mito_engine(MitoConfig {
+            experimental_series_index_maintenance_interval: Duration::from_millis(20),
+            ..Default::default()
+        })
+        .await;
+    reopen_region(&engine, id, table_dir, true, options).await;
+    let region = engine.get_region(id).unwrap();
+    crate::engine::object_store_wal_test::wait_until(|| {
+        !region
+            .version()
+            .ssts
+            .series_indexes()
+            .contains_key(&original_id)
+    })
+    .await;
+    let version = region.version();
+    let files = version.ssts.series_indexes();
+    assert_eq!(files.len(), 1);
+    let file = files.values().next().unwrap().meta_ref();
+    assert_eq!(file.partition_expr.as_deref(), Some(&rule));
+    assert!(!file.exists_index());
+    assert_eq!(file.num_series, 1);
+    assert_eq!(scan_timestamps(&engine, id).await, [60_000]);
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_narthex_series_incomplete_coverage_preserves_input() {
+    use crate::test_util::sst_util::new_sparse_primary_key;
+    use crate::test_util::{build_series_index_request, sparse_metric_put};
+
+    let mut env = TestEnv::new().await;
+    let (request, _, _) = narthex_sketch_setup(true);
+    let plugins = Plugins::new();
+    plugins.insert::<IndexKindProviderRef>(Arc::new(RebuildSketchProvider {
+        series_updates: true,
+        memory_limit: Some(1),
+        ..Default::default()
+    }));
+    let engine = env
+        .create_engine_with_plugins(MitoConfig::default(), plugins)
+        .await;
+    let id = RegionId::new(1024, 0);
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let region = engine.get_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    engine
+        .handle_request(id, sparse_metric_put(key, 60_000, Some(1.0)))
+        .await
+        .unwrap();
+    flush_region(&engine, id, None).await;
+    let before = region.version();
+    let err = engine
+        .handle_request(id, build_series_index_request())
+        .await
+        .unwrap_err();
+    assert_eq!(err.status_code(), StatusCode::Unexpected, "{err:?}");
+    assert!(
+        err.to_string().contains("incomplete series index coverage"),
+        "{err:?}"
+    );
+    let after = region.version();
+    assert_eq!(after.ssts.series_indexes().len(), 1);
+    assert!(
+        after
+            .ssts
+            .series_indexes()
+            .contains_key(before.ssts.series_indexes().keys().next().unwrap())
+    );
+    engine.stop().await.unwrap();
+}
+
 #[rstest::rstest]
 #[case::tag("api", vec![60_000, 120_000, 180_000], true)]
 #[case::peer("peer", vec![120_000], true)]
@@ -3522,10 +3681,6 @@ async fn test_narthex_rebuild_inherited_series(
     #[case] expected: Vec<i64>,
     #[case] series_updates: bool,
 ) {
-    use crate::manifest::action::{
-        RegionMetaAction, RegionMetaActionList, RegionPartitionExprChange,
-    };
-    use crate::region::RegionLeaderState;
     use crate::test_util::sst_util::new_sparse_primary_key;
     use crate::test_util::{build_series_index_request, sparse_metric_put};
     use common_time::Timestamp;
@@ -3565,21 +3720,7 @@ async fn test_narthex_rebuild_inherited_series(
     flush_region(&engine, id, None).await;
     // Install the child's rule while retaining a single parent index.
     let rule = col("tag_0").eq(Value::String(tag.into()));
-    let change = RegionMetaAction::PartitionExprChange(RegionPartitionExprChange {
-        partition_expr: Some(rule.as_json_str().unwrap()),
-    });
-    region
-        .manifest_ctx
-        .update_manifest(
-            RegionLeaderState::Writable,
-            RegionMetaActionList::with_action(change),
-            false,
-        )
-        .await
-        .unwrap();
-    region
-        .version_control
-        .alter_metadata(region.manifest_ctx.manifest().await.metadata.clone());
+    install_series_partition(&region, &rule).await;
 
     assert_eq!(scan_timestamps(&engine, id).await, expected);
     engine
