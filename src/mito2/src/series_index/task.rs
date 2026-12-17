@@ -402,7 +402,7 @@ impl SeriesIndexTask {
             .await?;
         }
         let edit = RegionEdit {
-            series_indexes_to_add: vec![new_index],
+            series_indexes_to_add: vec![new_index.into()],
             series_indexes_to_remove: inputs.iter().map(FileHandle::file_id).collect(),
             ..Default::default()
         };
@@ -457,9 +457,10 @@ impl SeriesIndexTask {
         region: &MitoRegionRef,
         truncated: Option<crate::wal::EntryId>,
         metadata: &RegionMetadataRef,
-        edit: RegionEdit,
+        mut edit: RegionEdit,
         inputs: &[FileHandle],
     ) -> Result<()> {
+        region.manifest_ctx.intern_edit_partition_exprs(&mut edit);
         let handles: Vec<_> = edit
             .series_indexes_to_add
             .iter()

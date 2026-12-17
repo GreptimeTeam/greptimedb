@@ -311,7 +311,7 @@ async fn checkpoint_with_different_compression_types() {
             ..Default::default()
         };
         let action = RegionMetaActionList::new(vec![RegionMetaAction::Edit(RegionEdit {
-            files_to_add: vec![file_meta],
+            files_to_add: vec![file_meta.into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: None,
@@ -378,7 +378,7 @@ fn generate_action_lists(num: usize) -> (Vec<FileId>, Vec<RegionMetaActionList>)
             ..Default::default()
         };
         let action = RegionMetaActionList::new(vec![RegionMetaAction::Edit(RegionEdit {
-            files_to_add: vec![file_meta],
+            files_to_add: vec![file_meta.into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: None,

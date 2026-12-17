@@ -2331,7 +2331,7 @@ async fn test_catchup_again_fires_the_hook_without_manifest_locks() {
 
 fn edit_files(files_to_add: Vec<FileMeta>, files_to_remove: Vec<FileMeta>) -> RegionEdit {
     RegionEdit {
-        files_to_add,
+        files_to_add: files_to_add.into_iter().map(Into::into).collect(),
         files_to_remove,
         ..Default::default()
     }
