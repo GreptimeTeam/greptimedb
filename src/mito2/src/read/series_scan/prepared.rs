@@ -399,6 +399,10 @@ impl ColumnarPreparedSource {
         let direct_labels = !batch_output;
         let conjuncts = predicate_conjuncts(input.predicate_group().predicate());
         let partition = narthex_partition_filter(metadata.partition_expr.as_deref(), None)?;
+        let mut required = HashSet::new();
+        if let Some(rule) = &partition {
+            rule.collect_column_names(&mut required);
+        }
         // Series rows carry tags only, so a rule over any other column, such as the time index,
         // filters sample rows instead.
         let (series_partition, sample_partition) = match partition {
@@ -408,10 +412,6 @@ impl ColumnarPreparedSource {
         };
         // Only retain columns used for output, residual predicates, or partition routing.
         // Pushed predicates may still read other columns inside the series reader.
-        let mut required = HashSet::new();
-        if let Some(rule) = narthex_partition_filter(metadata.partition_expr.as_deref(), None)? {
-            rule.collect_column_names(&mut required);
-        }
         let output = input.mapper.input_arrow_schema(input.compaction);
         if batch_output || sample_schema.is_none() {
             required.extend(output.fields().iter().map(|field| field.name().clone()));
@@ -713,7 +713,7 @@ impl ColumnarPreparedSource {
                 };
                 let mut tag_values = 0_u64;
                 let mut batch_series = 0_u64;
-                for (retained_row, (exact, row)) in fresh.into_iter().enumerate() {
+                for (retained_row, (id, row)) in fresh.into_iter().enumerate() {
                     let mut values = HashMap::new();
                     if sample_schema.is_none() || (batch_output && !input.compaction) {
                         values.reserve(tag_arrays.len());
@@ -754,7 +754,7 @@ impl ColumnarPreparedSource {
                         None
                     };
                     let candidate = Candidate {
-                        key: exact,
+                        key: id,
                         tags: values,
                         metric,
                     };
@@ -1179,7 +1179,8 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
                     batch = common_recordbatch::filter::batch_filter(&batch, predicate)
                         .map_err(|e| BoxedError::new(invalid(e.to_string())))?;
                 }
-                let ids = batch.column(batch.num_columns()-3).as_any().downcast_ref::<Decimal128Array>()
+                let index = crate::sst::parquet::flat_format::primary_key_column_index(batch.num_columns());
+                let ids = batch.column(index).as_any().downcast_ref::<Decimal128Array>()
                     .ok_or_else(|| BoxedError::new(invalid("missing metric IDs")))?;
                 let mut start = 0;
                 while start < batch.num_rows() {
@@ -1486,9 +1487,8 @@ fn filter_visibility(
     filter_record_batch(&batch, &filter).context(ComputeArrowSnafu)
 }
 
-/// The mapper includes projected and residual-filter columns. Identity/time and
-/// merge visibility columns are always needed by the narthex source adapter. The exact
-/// series key is not projected: the samples reader returns it once per batch.
+/// Read the projected values, time, and visibility columns. The reader supplies
+/// numeric series IDs separately and discovery supplies all tag values.
 fn sample_projection(
     schema: &datatypes::arrow::datatypes::Schema,
     context: &StreamContext,

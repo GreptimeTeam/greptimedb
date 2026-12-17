@@ -1887,7 +1887,8 @@ async fn narthex_id_only_samples_require_a_readable_series_index(#[case] stream_
         Err(error) => format!("{error:?}"),
         Ok(stream) => {
             let error = common_recordbatch::RecordBatches::try_collect(stream)
-                .await.err().expect("ID-only samples cannot recover missing labels");
+                .await
+                .expect_err("ID-only samples cannot recover missing labels");
             format!("{error:?}")
         }
     };

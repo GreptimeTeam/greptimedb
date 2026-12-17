@@ -74,7 +74,7 @@ pub(crate) struct SamplesReadRequest {
     pub(crate) memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
     pub(crate) projection: Vec<String>,
     pub(crate) table_id: Option<u32>,
-    /// Allow the reader to return multiple series with an Arrow key dictionary.
+    /// Allow the reader to return multiple series with an Arrow identity column.
     pub(crate) page_batches: bool,
     /// Shared, sorted selection for this scan.
     pub(crate) keys: Option<Arc<SampleKeySelection>>,
@@ -82,7 +82,7 @@ pub(crate) struct SamplesReadRequest {
     pub(crate) end: Option<i64>,
 }
 
-/// The exact and coarse keys a query shares among its sample readers.
+/// A shared ID selection. Legacy readers may also request byte-exact matches.
 #[derive(Debug)]
 pub(crate) struct SampleKeySelection {
     keys: BTreeSet<ExactSeriesKey>,
@@ -134,7 +134,7 @@ impl SampleKeySelection {
     }
 }
 
-/// Series blocks carry a key once. Page batches carry keys in the Arrow dictionary.
+/// A single series carries its ID once. A page has a numeric ID column or a legacy key dictionary.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SamplesBatch {
     Metric {
