@@ -363,12 +363,30 @@ fn process_resource_attrs(attrs: &mut Vec<KeyValue>, metric_ctx: &OtlpMetricCtx)
         });
     }
 
+    // Generated identity labels take precedence over user-provided attributes
+    // with the same key, so a promoted `job` / `instance` attribute does not
+    // collide with the generated one when labels are flattened.
     if let Some(job) = job {
+        remove_shadowed_attrs(attrs, JOB_KEY);
         attrs.push(string_key_value(JOB_KEY, job));
     }
     if let Some(instance) = instance {
+        remove_shadowed_attrs(attrs, INSTANCE_KEY);
         attrs.push(string_key_value(INSTANCE_KEY, instance));
     }
+}
+
+/// Drops attributes whose label would be exactly `key`, so generated metadata
+/// appended under `key` wins. Map values are kept: they flatten to `key.*`
+/// labels and cannot collide with `key` itself.
+fn remove_shadowed_attrs(attrs: &mut Vec<KeyValue>, key: &str) {
+    attrs.retain(|kv| {
+        kv.key != key
+            || matches!(
+                kv.value.as_ref().and_then(|value| value.value.as_ref()),
+                Some(any_value::Value::KvlistValue(_))
+            )
+    });
 }
 
 fn process_scope_attrs(scope: &ScopeMetrics, metric_ctx: &OtlpMetricCtx) -> Option<Vec<KeyValue>> {
@@ -379,6 +397,11 @@ fn process_scope_attrs(scope: &ScopeMetrics, metric_ctx: &OtlpMetricCtx) -> Opti
     // persist scope attrs with name, version and schema_url
     scope.scope.as_ref().map(|s| {
         let mut attrs = s.attributes.clone();
+        // Generated scope metadata takes precedence over scope attributes with
+        // the same key, so they do not collide when labels are flattened.
+        for key in [OTEL_SCOPE_NAME, OTEL_SCOPE_VERSION, OTEL_SCOPE_SCHEMA_URL] {
+            remove_shadowed_attrs(&mut attrs, key);
+        }
         attrs.push(KeyValue {
             key: OTEL_SCOPE_NAME.to_string(),
             value: Some(AnyValue {
@@ -1899,6 +1922,97 @@ mod tests {
         process_resource_attrs(&mut attrs, &OtlpMetricCtx::default());
         assert_eq!(attr_value(&attrs, "job"), None);
         assert_eq!(attr_value(&attrs, "instance").as_deref(), Some("inst-1"));
+    }
+
+    #[test]
+    fn test_generated_identity_overrides_promoted_resource_attrs() {
+        let ctx = OtlpMetricCtx {
+            promote_all_resource_attrs: true,
+            ..Default::default()
+        };
+        let mut attrs = vec![
+            keyvalue("job", "user-job"),
+            keyvalue("service.name", "api"),
+            keyvalue("instance", "user-instance"),
+            keyvalue("service.instance.id", "inst-1"),
+            kvlist_keyvalue("job", vec![keyvalue("team", "core")]),
+            keyvalue("region", "us"),
+        ];
+        process_resource_attrs(&mut attrs, &ctx);
+        let values = |key: &str| -> Vec<String> {
+            attrs
+                .iter()
+                .filter(|kv| kv.key == key)
+                .filter_map(|kv| scalar_value_string(kv.value.as_ref()))
+                .collect()
+        };
+        assert_eq!(values("job"), vec!["api".to_string()]);
+        assert_eq!(values("instance"), vec!["inst-1".to_string()]);
+        assert_eq!(attr_value(&attrs, "region").as_deref(), Some("us"));
+
+        let tags = flatten_metric_attributes(
+            &attrs,
+            OtlpMetricTranslationStrategy::UnderscoreEscapingWithSuffixes,
+            None,
+        )
+        .unwrap();
+        assert!(tags.contains(&("job".to_string(), "api".to_string())));
+        assert!(tags.contains(&("instance".to_string(), "inst-1".to_string())));
+        assert!(tags.contains(&("job_team".to_string(), "core".to_string())));
+        assert_eq!(tags.iter().filter(|(name, _)| name == "job").count(), 1);
+        assert_eq!(
+            tags.iter().filter(|(name, _)| name == "instance").count(),
+            1
+        );
+
+        // Without a generated identity, user-provided keys are kept.
+        let mut attrs = vec![keyvalue("job", "user-job"), keyvalue("instance", "user")];
+        process_resource_attrs(&mut attrs, &ctx);
+        assert_eq!(attr_value(&attrs, "job").as_deref(), Some("user-job"));
+        assert_eq!(attr_value(&attrs, "instance").as_deref(), Some("user"));
+    }
+
+    #[test]
+    fn test_generated_scope_metadata_overrides_scope_attrs() {
+        let ctx = OtlpMetricCtx {
+            promote_scope_attrs: true,
+            ..Default::default()
+        };
+        let scope = ScopeMetrics {
+            scope: Some(InstrumentationScope {
+                name: "lib".to_string(),
+                version: "1.2.3".to_string(),
+                attributes: vec![
+                    keyvalue("name", "user-name"),
+                    keyvalue("version", "user-version"),
+                    keyvalue("schema_url", "user-schema"),
+                    keyvalue("team", "core"),
+                ],
+                ..Default::default()
+            }),
+            schema_url: "https://example.com/schema".to_string(),
+            ..Default::default()
+        };
+        let attrs = process_scope_attrs(&scope, &ctx).unwrap();
+        let tags = flatten_metric_attributes(
+            &attrs,
+            OtlpMetricTranslationStrategy::UnderscoreEscapingWithSuffixes,
+            Some(OTEL_SCOPE_LABEL_PREFIX),
+        )
+        .unwrap();
+        let mut expected = vec![
+            ("otel_scope_team".to_string(), "core".to_string()),
+            ("otel_scope_name".to_string(), "lib".to_string()),
+            ("otel_scope_version".to_string(), "1.2.3".to_string()),
+            (
+                "otel_scope_schema_url".to_string(),
+                "https://example.com/schema".to_string(),
+            ),
+        ];
+        let mut tags_sorted = tags.clone();
+        tags_sorted.sort();
+        expected.sort();
+        assert_eq!(tags_sorted, expected);
     }
 
     #[test]
