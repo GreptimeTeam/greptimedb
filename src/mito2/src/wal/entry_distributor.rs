@@ -61,7 +61,7 @@ pub(crate) struct WalEntryDistributor {
     /// Most bytes of entries sent and not yet written by the regions. A larger entry counts as
     /// this many.
     budget_bytes: usize,
-    /// Sends [Entry] to receivers based on [RegionId]
+    /// Sends [WalDelivery] to receivers based on [RegionId]
     senders: HashMap<RegionId, Sender<WalDelivery>>,
     /// Waits for the arg from the [WalEntryReader].
     arg_receivers: Vec<(RegionId, oneshot::Receiver<(Provider, EntryId)>)>,
@@ -193,7 +193,7 @@ impl WalEntryDistributor {
 /// Receives the Wal entries from [WalEntryDistributor].
 #[derive(Debug)]
 pub(crate) struct WalEntryReceiver {
-    /// Receives the [Entry] from the [WalEntryDistributor].
+    /// Receives the [WalDelivery] from the [WalEntryDistributor].
     entry_receiver: Option<Receiver<WalDelivery>>,
     /// Sends the provider of the region and the `start_id` to the [WalEntryDistributor].
     arg_sender: Option<oneshot::Sender<(Provider, EntryId)>>,
@@ -274,7 +274,7 @@ struct EntryReceiver {
 /// Most bytes of entries a [WalEntryDistributor] has sent and the regions have not written.
 const DISTRIBUTION_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
-/// The default buffer size of the [Entry] receiver.
+/// The default buffer size of the [WalDelivery] receiver.
 pub const DEFAULT_ENTRY_RECEIVER_BUFFER_SIZE: usize = 2048;
 
 /// Returns [WalEntryDistributor] and batch [WalEntryReceiver]s of distinct regions, whose entries
