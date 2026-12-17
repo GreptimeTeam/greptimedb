@@ -19,6 +19,7 @@ use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
+use common_telemetry::warn;
 use common_time::Timestamp;
 use datatypes::arrow::array::{Array, BinaryArray, DictionaryArray};
 use datatypes::arrow::compute::{cast, max, min};
@@ -190,9 +191,22 @@ pub(crate) async fn merge_series_sidecars(
     let scope =
         crate::region::parse_partition_expr(metadata.partition_expr.as_deref())?.map(Into::into);
     // A sketch covering only some inputs cannot describe the merged series index.
-    if sources.iter().any(|source| {
-        source.meta_ref().partition_expr != scope || !source.meta_ref().exists_index()
-    }) {
+    let scope_mismatch = sources
+        .iter()
+        .filter(|source| source.meta_ref().partition_expr != scope)
+        .count();
+    let missing = sources
+        .iter()
+        .filter(|source| !source.meta_ref().exists_index())
+        .count();
+    if scope_mismatch > 0 || missing > 0 {
+        warn!(
+            "Skipping merged series-index sidecar for region {}, inputs: {}, missing sketch: {}, partition scope mismatch: {}",
+            metadata.region_id,
+            sources.len(),
+            missing,
+            scope_mismatch,
+        );
         return Ok(());
     }
     let inputs = IndexBuildInputs {
@@ -664,12 +678,24 @@ fn batch_time_bounds(batch: &RecordBatch) -> Result<(Timestamp, Timestamp)> {
     Ok((Timestamp::new(min, unit), Timestamp::new(max, unit)))
 }
 
-/// Merges sorted sample keys or index rows into one series index.
+/// Merges sorted sample keys or index rows into one series index with a new file id.
+#[cfg(test)]
 pub(crate) async fn write_series(
     layer: &AccessLayer,
     cache: Option<&WriteCacheRef>,
     metadata: store_api::metadata::RegionMetadataRef,
     sources: &[FileHandle],
+) -> Result<FileMeta> {
+    write_series_with_id(layer, cache, metadata, sources, FileId::random()).await
+}
+
+/// Merges sorted sample keys or index rows into one series index under `output_file_id`.
+pub(crate) async fn write_series_with_id(
+    layer: &AccessLayer,
+    cache: Option<&WriteCacheRef>,
+    metadata: store_api::metadata::RegionMetadataRef,
+    sources: &[FileHandle],
+    output_file_id: FileId,
 ) -> Result<FileMeta> {
     require(!sources.is_empty(), "narthex series index requires inputs")?;
     let operation = if matches!(
@@ -691,7 +717,7 @@ pub(crate) async fn write_series(
             region_dir: &layer.build_region_dir(metadata.region_id),
             cache,
         },
-        FileId::random(),
+        output_file_id,
         metadata.clone(),
         time_range,
         OperationType::Compact,

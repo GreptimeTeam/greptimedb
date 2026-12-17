@@ -57,6 +57,7 @@ use crate::region::options::{MergeMode, RegionOptions};
 use crate::region::version::VersionRef;
 use crate::region::{ManifestContext, RegionLeaderState, RegionRoleState};
 use crate::schedule::scheduler::LocalScheduler;
+use crate::series_index::SeriesIndexMergeRegion;
 use crate::sst::FormatType;
 use crate::sst::file::{
     FileFormat, FileHandle, FileMeta, RegionFileId, RowSequenceProvenance, UncommittedSsts,
@@ -284,12 +285,16 @@ impl CompactionRegionOpener {
         })
     }
 
-    /// Opens a region without reinitializing or cleaning shared index resources.
-    pub async fn open(
+    /// Opens the access layer and manifest shared by region-opening entry points.
+    async fn open_manifest(
         &self,
         req: &OpenCompactionRegionRequest,
-        ttl_provider: Either<TimeToLive, SchemaMetadataManagerRef>,
-    ) -> Result<CompactionRegion> {
+    ) -> Result<(
+        AccessLayerRef,
+        RegionManifestManager,
+        RegionMetadataRef,
+        RegionOptions,
+    )> {
         let mito_config = &self.mito_config;
         let object_store = {
             let name = &req.region_options.storage;
@@ -338,6 +343,50 @@ impl CompactionRegionOpener {
         let mut region_options = req.region_options.clone();
         crate::region::opener::sanitize_region_options(&manifest, &mut region_options);
         let region_metadata = manifest.metadata.clone();
+        Ok((
+            access_layer,
+            manifest_manager,
+            region_metadata,
+            region_options,
+        ))
+    }
+
+    /// Opens a minimal target for one remote series-index merge without loading samples.
+    pub async fn open_series_index_merge(
+        &self,
+        req: &OpenCompactionRegionRequest,
+    ) -> Result<SeriesIndexMergeRegion> {
+        let (access_layer, manifest_manager, region_metadata, region_options) =
+            self.open_manifest(req).await?;
+        let hook: Option<RegionHookRef> = req.plugins.get();
+        let manifest_ctx = Arc::new(ManifestContext::new(
+            manifest_manager,
+            RegionRoleState::Leader(RegionLeaderState::Writable),
+            hook,
+            Default::default(),
+        ));
+        Ok(SeriesIndexMergeRegion::new(
+            req.region_id,
+            region_metadata,
+            region_options,
+            self.mito_config.clone(),
+            access_layer,
+            manifest_ctx,
+            req.plugins.clone(),
+        ))
+    }
+
+    /// Opens a region without reinitializing or cleaning shared index resources.
+    pub async fn open(
+        &self,
+        req: &OpenCompactionRegionRequest,
+        ttl_provider: Either<TimeToLive, SchemaMetadataManagerRef>,
+    ) -> Result<CompactionRegion> {
+        let mito_config = &self.mito_config;
+        let (access_layer, manifest_manager, region_metadata, region_options) =
+            self.open_manifest(req).await?;
+        let manifest = manifest_manager.manifest();
+        let compaction_time_window = manifest.compaction_time_window;
         let hook: Option<RegionHookRef> = req.plugins.get();
         let manifest_ctx = Arc::new(ManifestContext::new(
             manifest_manager,
@@ -365,7 +414,7 @@ impl CompactionRegionOpener {
                 // Remote execution uses an already picked output. A manifest-only
                 // opener cannot prove that a new LastNonNull pick is memtable-safe.
                 memtable_min_sequence: Some(0),
-                compaction_time_window: manifest.compaction_time_window,
+                compaction_time_window,
             }
         };
 

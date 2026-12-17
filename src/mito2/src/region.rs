@@ -57,10 +57,12 @@ use crate::access_layer::AccessLayerRef;
 use crate::compaction::CompactionStateRef;
 use crate::engine::region_hook::{PendingManifestHook, RegionHookRef};
 use crate::error::{
-    CatchupAbandonedSnafu, EndStagingSnafu, Error, FlushableRegionStateSnafu,
-    InvalidPartitionExprSnafu, PartitionExprVersionMismatchSnafu, RegionBusySnafu,
-    RegionLeaseExpiredSnafu, RegionLeaseNotReceivedSnafu, RegionNotFoundSnafu, RegionStateSnafu,
-    RegionStoppedSnafu, RegionTruncatedSnafu, Result, UnexpectedSnafu, UpdateManifestSnafu,
+    CatchupAbandonedSnafu, CompactionCancelledSnafu, EndStagingSnafu, Error,
+    FlushableRegionStateSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu,
+    PartitionExprVersionMismatchSnafu, RegionBusySnafu, RegionLeaseExpiredSnafu,
+    RegionLeaseNotReceivedSnafu, RegionNotFoundSnafu, RegionStateSnafu, RegionStoppedSnafu,
+    RegionTruncatedSnafu, Result, SeriesIndexMergeExpiredSnafu, UnexpectedSnafu,
+    UpdateManifestSnafu,
 };
 use crate::lease::{Deadline, NodeLease, lease_nanos};
 use crate::manifest::action::{
@@ -2320,16 +2322,50 @@ impl ManifestContext {
     }
 
     /// Validates the pinned inputs and publishes a maintenance edit under one lock.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn publish_series_indexes(
         &self,
         edit: &RegionEdit,
         truncated: Option<crate::wal::EntryId>,
         metadata: &RegionMetadataRef,
         inputs: &[FileHandle],
+        active_region: Option<(&RegionMapRef, &MitoRegionRef)>,
+        deadline: Option<tokio::time::Instant>,
+        task: Option<&crate::schedule::CancellableTaskState>,
     ) -> Result<()> {
-        let mut manager = self.manifest_manager.write().await;
+        let region_id = metadata.region_id;
+        let mut manager = if let Some(task) = task {
+            let cancel = task.cancel_token();
+            if let Some(deadline) = deadline {
+                let cancelled = cancel.cancelled();
+                tokio::select! {
+                    biased;
+                    _ = cancelled => return CompactionCancelledSnafu.fail(),
+                    _ = tokio::time::sleep_until(deadline) => {
+                        return SeriesIndexMergeExpiredSnafu { region_id }.fail();
+                    }
+                    guard = self.manifest_manager.write() => guard,
+                }
+            } else {
+                let cancelled = cancel.cancelled();
+                tokio::select! {
+                    biased;
+                    _ = cancelled => return CompactionCancelledSnafu.fail(),
+                    guard = self.manifest_manager.write() => guard,
+                }
+            }
+        } else if let Some(deadline) = deadline {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => {
+                    return SeriesIndexMergeExpiredSnafu { region_id }.fail();
+                }
+                guard = self.manifest_manager.write() => guard,
+            }
+        } else {
+            self.manifest_manager.write().await
+        };
         let manifest = manager.manifest();
-        let region_id = manifest.metadata.region_id;
         ensure!(
             !manager.is_stopped()
                 && self.state.load() == RegionRoleState::Leader(RegionLeaderState::Writable)
@@ -2337,6 +2373,27 @@ impl ManifestContext {
                 && manifest.pending_tails.is_empty()
                 && manifest.metadata == *metadata,
             RegionBusySnafu { region_id }
+        );
+        let input_ids: HashSet<_> = inputs.iter().map(FileHandle::file_id).collect();
+        ensure!(
+            input_ids.len() == inputs.len(),
+            InvalidRequestSnafu {
+                region_id,
+                reason: "Duplicate series-index publication input",
+            }
+        );
+        let mut removed_ids = HashSet::new();
+        ensure!(
+            edit.series_indexes_to_remove.len() == inputs.len()
+                && edit
+                    .series_indexes_to_remove
+                    .iter()
+                    .all(|id| removed_ids.insert(*id))
+                && removed_ids == input_ids,
+            InvalidRequestSnafu {
+                region_id,
+                reason: "Series-index publication must remove exactly its pinned inputs",
+            }
         );
         for input in inputs {
             ensure!(
@@ -2347,6 +2404,47 @@ impl ManifestContext {
                     == Some(input.meta_ref()),
                 RegionBusySnafu { region_id }
             );
+        }
+        if !edit.series_indexes_to_add.is_empty() {
+            let input_metas: Vec<_> = inputs
+                .iter()
+                .map(|input| input.meta_ref().clone())
+                .collect();
+            let mut added_ids = HashSet::new();
+            for file in &edit.series_indexes_to_add {
+                ensure!(
+                    added_ids.insert(file.file_id)
+                        && !manifest.files.contains_key(&file.file_id)
+                        && !manifest.series_indexes.contains_key(&file.file_id),
+                    InvalidRequestSnafu {
+                        region_id,
+                        reason: "Series-index merge output file id conflicts with the manifest",
+                    }
+                );
+                crate::series_index::validate_merged_series_index(
+                    &manifest,
+                    file,
+                    None,
+                    &input_metas,
+                )?;
+            }
+        }
+        if let Some((regions, expected)) = active_region {
+            ensure!(
+                regions
+                    .get_region(region_id)
+                    .is_some_and(|current| Arc::ptr_eq(&current, expected)),
+                RegionBusySnafu { region_id }
+            );
+        }
+        if let Some(deadline) = deadline {
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                SeriesIndexMergeExpiredSnafu { region_id }
+            );
+        }
+        if let Some(task) = task {
+            ensure!(task.mark_commit_started(), CompactionCancelledSnafu);
         }
         let actions = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         match self.update_locked(&mut manager, actions, false).await {

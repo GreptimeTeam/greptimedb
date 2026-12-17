@@ -1457,6 +1457,13 @@ pub enum Error {
     #[snafu(display("Compaction is cancelled."))]
     CompactionCancelled {},
 
+    #[snafu(display("Series index merge for region {region_id} exceeded its deadline."))]
+    SeriesIndexMergeExpired {
+        region_id: RegionId,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("SST write is cancelled."))]
     SstWriteCancelled {},
 
@@ -1683,6 +1690,7 @@ impl Error {
             | Error::RegionLeaseNotReceived { .. }
             | Error::EndStagingPending { .. }
             | Error::CatchupAbandoned { .. }
+            | Error::SeriesIndexMergeExpired { .. }
             | Error::SerdeJson { .. }
             | Error::CompressObject { .. } => false,
             Error::OpenDal { error, .. } => !matches!(
@@ -1886,6 +1894,7 @@ impl ErrorExt for Error {
 
             ManualCompactionOverride {}
             | CompactionCancelled {}
+            | SeriesIndexMergeExpired { .. }
             | FlushCancelled {}
             | SstWriteCancelled {} => StatusCode::Cancelled,
 
