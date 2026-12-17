@@ -1,0 +1,37 @@
+src/query/src/datafusion.rs
+  s_15b02f1dcfa7d3::t_e939bc2801dd48 1424
+src/common/function/src/admin/flush_compact_region.rs
+  s_15b02f1dcfa7d3::t_e939bc2801dd48 15,20,26,29,71-90,103-167,175,260-448
+src/common/function/src/admin/flush_compact_table.rs
+  s_15b02f1dcfa7d3::t_e939bc2801dd48 42,194
+src/common/function/src/handlers.rs
+  s_15b02f1dcfa7d3::t_e939bc2801dd48 29,71
+src/common/function/src/state.rs
+  s_15b02f1dcfa7d3::t_e939bc2801dd48 50,186
+src/operator/src/table.rs
+  s_15b02f1dcfa7d3::t_e939bc2801dd48 24,129,133
+src/operator/src/request.rs
+  s_15b02f1dcfa7d3::t_e939bc2801dd48 37,227,230-233,236-238
+tests-fuzz/src/utils.rs
+  s_15b02f1dcfa7d3::t_f354360d7b4475 39,134-336,418-465
+tests-fuzz/targets/ddl/fuzz_repartition_metric_table.rs
+  s_15b02f1dcfa7d3::t_f354360d7b4475 58-60,441-442,556,577-584,586,651-654
+tests-fuzz/targets/ddl/fuzz_repartition_table.rs
+  s_15b02f1dcfa7d3::t_f354360d7b4475 51-52,297,310-317,362-365,403-404
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "73d34f47af45792d2a3ab78f2df1f11118fd2000",
+  "prompts": {},
+  "sessions": {
+    "s_15b02f1dcfa7d3": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28387-ec5b-7810-b5d4-239c801898ff",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
