@@ -4398,7 +4398,7 @@ mod tests {
             .update_manifest(
                 RegionLeaderState::Writable,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
-                    series_indexes_to_add: vec![input.clone().into()],
+                    series_indexes_to_add: vec![input.clone()],
                     ..Default::default()
                 })),
                 false,
@@ -4434,7 +4434,7 @@ mod tests {
             .update_manifest(
                 RegionLeaderState::Editing,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
-                    series_indexes_to_add: vec![ingested.clone().into()],
+                    series_indexes_to_add: vec![ingested.clone()],
                     ..Default::default()
                 })),
                 false,
@@ -4454,7 +4454,7 @@ mod tests {
             .manifest_ctx
             .publish_series_indexes(
                 &RegionEdit {
-                    series_indexes_to_add: vec![output.clone().into()],
+                    series_indexes_to_add: vec![output.clone()],
                     series_indexes_to_remove: vec![input_id],
                     ..Default::default()
                 },
@@ -4500,7 +4500,7 @@ mod tests {
             .manifest_ctx
             .publish_series_indexes(
                 &RegionEdit {
-                    series_indexes_to_add: vec![output.clone().into()],
+                    series_indexes_to_add: vec![output.clone()],
                     series_indexes_to_remove: vec![input_id],
                     ..Default::default()
                 },
@@ -4545,7 +4545,7 @@ mod tests {
             .manifest_ctx
             .publish_series_indexes(
                 &RegionEdit {
-                    series_indexes_to_add: vec![output.clone().into()],
+                    series_indexes_to_add: vec![output.clone()],
                     series_indexes_to_remove: vec![input_id],
                     ..Default::default()
                 },
