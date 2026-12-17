@@ -178,28 +178,20 @@ pub(crate) async fn build_part_indexes(
     Ok(indexer.finish().await)
 }
 
-/// Imports persisted extension sketches from the complete set of series merge inputs.
-pub(crate) async fn merge_series_sidecars(
+/// Only pass series inputs when the entire output can reuse their sketches.
+pub(crate) async fn series_indexer(
     layer: &AccessLayer,
-    metadata: store_api::metadata::RegionMetadataRef,
+    metadata: RegionMetadataRef,
     index_options: crate::region::options::IndexOptions,
     plan: crate::sst::index::registry::IndexBuildPlan,
     sources: &[FileHandle],
-    output: &mut FileMeta,
-) -> Result<()> {
-    let scope =
-        crate::region::parse_partition_expr(metadata.partition_expr.as_deref())?.map(Into::into);
-    // A sketch covering only some inputs cannot describe the merged series index.
-    if sources.iter().any(|source| {
-        source.meta_ref().partition_expr != scope || !source.meta_ref().exists_index()
-    }) {
-        return Ok(());
-    }
+    output: RegionFileId,
+) -> Indexer {
     let inputs = IndexBuildInputs {
         plan: Arc::new(plan),
         inputs: Arc::from(sources),
         input_puffin_manager: layer.build_puffin_manager(),
-        can_merge_inputs: true,
+        can_merge_inputs: !sources.is_empty(),
         memory_limit: None,
         output_rows: None,
     };
@@ -210,17 +202,7 @@ pub(crate) async fn merge_series_sidecars(
         fulltext_index_config: Default::default(),
         bloom_filter_index_config: Default::default(),
     };
-    let mut indexer = build_sample_indexer(
-        layer,
-        params,
-        inputs,
-        output.file_id(),
-        IndexBuildType::Compact,
-    )
-    .await;
-    indexer.finish().await.apply_to(output)?;
-    output.partition_expr = scope;
-    Ok(())
+    build_sample_indexer(layer, params, inputs, output, IndexBuildType::Compact).await
 }
 
 #[derive(Clone, Copy)]
@@ -664,12 +646,77 @@ fn batch_time_bounds(batch: &RecordBatch) -> Result<(Timestamp, Timestamp)> {
     Ok((Timestamp::new(min, unit), Timestamp::new(max, unit)))
 }
 
+/// Rebuild the series rows and their sketches from the same partition-filtered batches.
+pub(crate) async fn rebuild_series(
+    layer: &AccessLayer,
+    cache: Option<&WriteCacheRef>,
+    metadata: RegionMetadataRef,
+    id: FileId,
+    mut samples: FlatSource,
+    indexer: &mut Indexer,
+) -> Result<Option<FileMeta>> {
+    let mut index = SeriesSstWriter::new(
+        NarthexTarget {
+            store: layer.object_store(),
+            region_dir: &layer.build_region_dir(metadata.region_id),
+            cache,
+        },
+        id,
+        metadata.clone(),
+        Default::default(),
+        OperationType::Compact,
+        None,
+    )
+    .await?;
+    let mut lower = i64::MAX;
+    let mut upper = i64::MIN;
+    let result: Result<()> = async {
+        while let Some(batch) = samples.next_batch().await? {
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            let (values, _) = timestamp_values(batch.column(
+                crate::sst::parquet::flat_format::time_index_column_index(batch.num_columns()),
+            ))?;
+            lower = lower.min(min(&values).unwrap_or(lower));
+            upper = upper.max(max(&values).unwrap_or(upper));
+            index.writer.write(&batch).await?;
+            indexer.update_flat(&batch).await;
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = result {
+        return Err(abort_narthex_write(index.writer, error).await);
+    }
+    if lower > upper {
+        index.writer.abort().await?;
+        return Ok(None);
+    }
+    let unit = metadata.time_index_type().unit();
+    index
+        .finish((Timestamp::new(lower, unit), Timestamp::new(upper, unit)))
+        .await
+        .map(Some)
+}
+
 /// Merges sorted sample keys or index rows into one series index.
+#[cfg(test)]
 pub(crate) async fn write_series(
     layer: &AccessLayer,
     cache: Option<&WriteCacheRef>,
     metadata: store_api::metadata::RegionMetadataRef,
     sources: &[FileHandle],
+) -> Result<FileMeta> {
+    merge_series(layer, cache, metadata, sources, FileId::random()).await
+}
+
+pub(crate) async fn merge_series(
+    layer: &AccessLayer,
+    cache: Option<&WriteCacheRef>,
+    metadata: store_api::metadata::RegionMetadataRef,
+    sources: &[FileHandle],
+    id: FileId,
 ) -> Result<FileMeta> {
     require(!sources.is_empty(), "narthex series index requires inputs")?;
     let operation = if matches!(
@@ -691,7 +738,7 @@ pub(crate) async fn write_series(
             region_dir: &layer.build_region_dir(metadata.region_id),
             cache,
         },
-        FileId::random(),
+        id,
         metadata.clone(),
         time_range,
         OperationType::Compact,

@@ -2326,6 +2326,7 @@ impl ManifestContext {
         truncated: Option<crate::wal::EntryId>,
         metadata: &RegionMetadataRef,
         inputs: &[FileHandle],
+        samples: &[FileHandle],
     ) -> Result<()> {
         let mut manager = self.manifest_manager.write().await;
         let manifest = manager.manifest();
@@ -2338,6 +2339,16 @@ impl ManifestContext {
                 && manifest.metadata == *metadata,
             RegionBusySnafu { region_id }
         );
+        for sample in samples {
+            ensure!(
+                manifest
+                    .files
+                    .get(&sample.file_id().file_id())
+                    .map(AsRef::as_ref)
+                    == Some(sample.meta_ref()),
+                RegionBusySnafu { region_id }
+            );
+        }
         for input in inputs {
             ensure!(
                 manifest

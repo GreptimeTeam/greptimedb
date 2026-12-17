@@ -2937,7 +2937,10 @@ impl PlannedIndex for RebuildSketchProvider {
         }]
     }
     fn is_current(&self, file: &FileMeta, _: &PlanContext<'_>) -> bool {
-        self.manual_finished.load(Ordering::Relaxed)
+        (matches!(
+            file.format,
+            crate::sst::file::FileFormat::NarthexSeriesIndex(_)
+        ) || self.manual_finished.load(Ordering::Relaxed))
             && file
                 .indexes
                 .iter()
@@ -3001,6 +3004,7 @@ impl PlannedIndex for RebuildSketchProvider {
         self.creates.fetch_add(1, Ordering::Relaxed);
         Ok(Some(Box::new(RebuildSketchCreator {
             rows: imported_rows,
+            imported: imported_rows > 0,
             manual_finished: self.manual_build.then(|| self.manual_finished.clone()),
         })))
     }
@@ -3008,12 +3012,17 @@ impl PlannedIndex for RebuildSketchProvider {
 
 #[derive(Debug)]
 struct RebuildSketchCreator {
+    imported: bool,
     rows: usize,
     manual_finished: Option<Arc<AtomicBool>>,
 }
 
 #[async_trait]
 impl IndexCreator for RebuildSketchCreator {
+    fn requires_row_scan(&self) -> bool {
+        !self.imported
+    }
+
     async fn update(&mut self, batch: &mut Batch) -> Result<(), BoxedError> {
         self.rows += batch.num_rows();
         Ok(())
@@ -3431,18 +3440,6 @@ async fn test_narthex_series_merge_sketch_coverage(#[case] first_indexed: bool) 
             .await
             .unwrap();
         flush_region(&engine, id, None).await;
-        if ts < 3 {
-            let version = region.version();
-            let files = version.ssts.series_indexes();
-            assert_eq!(files.len(), ts as usize + 1);
-            assert_eq!(
-                files
-                    .values()
-                    .filter(|file| file.meta_ref().exists_index())
-                    .count(),
-                ts as usize + usize::from(first_indexed)
-            );
-        }
     }
     let index = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -3458,10 +3455,104 @@ async fn test_narthex_series_merge_sketch_coverage(#[case] first_indexed: bool) 
     .unwrap();
     assert_eq!(index.meta_ref().num_rows, 1);
     assert_eq!(index.meta_ref().num_series, 1);
-    if first_indexed {
-        assert_sketch_rows(&region.access_layer, index.index_id(), 4).await;
+    assert_sketch_rows(&region.access_layer, index.index_id(), 4).await;
+    engine.stop().await.unwrap();
+}
+
+#[rstest::rstest]
+#[case::tag("api", vec![60_000, 120_000, 180_000])]
+#[case::time("ts", vec![120_000, 180_000])]
+#[case::empty("absent", vec![])]
+#[tokio::test]
+async fn test_narthex_rebuild_inherited_series(#[case] split: &str, #[case] expected: Vec<i64>) {
+    use crate::manifest::action::{
+        RegionMetaAction, RegionMetaActionList, RegionPartitionExprChange,
+    };
+    use crate::region::RegionLeaderState;
+    use crate::test_util::sst_util::new_sparse_primary_key;
+    use crate::test_util::{build_series_index_request, sparse_metric_put};
+    use common_time::Timestamp;
+    use datatypes::value::Value;
+    use futures::TryStreamExt;
+    use partition::expr::col;
+
+    let mut env = TestEnv::new().await;
+    let (request, plugins, _) = narthex_sketch_setup();
+    let engine = env
+        .create_engine_with_plugins(MitoConfig::default(), plugins)
+        .await;
+    let id = RegionId::new(1024, 0);
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let region = engine.get_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    let peer = new_sparse_primary_key(&["peer"], &region.metadata(), 42, 8);
+    for (pk, ts) in [
+        (&key, 60_000),
+        (&key, 180_000),
+        (&peer, 90_000),
+        (&key, 120_000),
+    ] {
+        engine
+            .handle_request(id, sparse_metric_put(pk.clone(), ts, Some(1.0)))
+            .await
+            .unwrap();
+        if ts == 180_000 || ts == 120_000 {
+            flush_region(&engine, id, None).await;
+        }
+    }
+    // Keep both overlapping parent files when installing the child's partition rule.
+    let ms = Timestamp::new_millisecond;
+    let rule = match split {
+        "ts" => col("ts").gt_eq(Value::Timestamp(ms(120_000))),
+        tag => col("tag_0").eq(Value::String(tag.into())),
+    };
+    let change = RegionMetaAction::PartitionExprChange(RegionPartitionExprChange {
+        partition_expr: Some(rule.as_json_str().unwrap()),
+    });
+    region
+        .manifest_ctx
+        .update_manifest(
+            RegionLeaderState::Writable,
+            RegionMetaActionList::with_action(change),
+            false,
+        )
+        .await
+        .unwrap();
+    region
+        .version_control
+        .alter_metadata(region.manifest_ctx.manifest().await.metadata.clone());
+
+    assert_eq!(scan_timestamps(&engine, id).await, expected);
+    engine
+        .handle_request(id, build_series_index_request())
+        .await
+        .unwrap();
+    assert_eq!(scan_timestamps(&engine, id).await, expected);
+    let version = region.version();
+    let indexes = version.ssts.series_indexes();
+    if expected.is_empty() {
+        assert!(indexes.is_empty());
     } else {
-        assert_eq!(index.meta_ref().index_version(), None);
+        assert_eq!(indexes.len(), 1);
+        let file = indexes.values().next().unwrap();
+        assert_eq!(file.meta_ref().partition_expr.as_deref(), Some(&rule));
+        let rows =
+            crate::sst::narthex::open_series(&region.access_layer, None, file, &version.metadata)
+                .await
+                .unwrap()
+                .read_full_keys(file.time_range())
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+        assert_eq!(rows.len(), 1);
+        let (actual, count, min, max) = &rows[0];
+        assert_eq!(actual.bytes(), key.as_slice());
+        assert_eq!(*count, expected.len() as u64);
+        assert_eq!((*min, *max), (ms(expected[0]), ms(180_000)));
+        assert_sketch_rows(&region.access_layer, file.index_id(), expected.len()).await;
     }
     engine.stop().await.unwrap();
 }
