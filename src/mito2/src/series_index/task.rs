@@ -34,7 +34,7 @@ use crate::compaction::find_dynamic_options;
 use crate::error::{Error, InvalidRequestSnafu, RegionBusySnafu, Result, WorkerStoppedSnafu};
 use crate::manifest::action::RegionEdit;
 use crate::metrics::SERIES_INDEX_FAILURES_TOTAL;
-use crate::region::{MitoRegion, MitoRegionRef, RegionLeaderState, RegionMapRef, RegionRoleState};
+use crate::region::{MitoRegion, MitoRegionRef, RegionMapRef};
 use crate::request::{
     BackgroundNotify, RegionEditOutcome, RegionEditResult, Waiters, WorkerRequest,
     WorkerRequestWithTime,
@@ -527,9 +527,13 @@ impl SeriesIndexTask {
 
     async fn maintain_region(&mut self, region: MitoRegionRef, periodic: bool) {
         let version = region.version();
+        // Ordinary edits may add series indexes, but publication revalidates the pinned
+        // inputs against the manifest under the manifest write lock. Staged edits publish
+        // to another manifest and are excluded by the stored edit kind.
         if version.options.sst_format != Some(crate::sst::FormatType::Narthex)
             || version.has_pending_tails()
-            || region.state() != RegionRoleState::Leader(RegionLeaderState::Writable)
+            || !region.can_run_series_index_maintenance()
+            || region.manifest_ctx.awaits_leader_lease()
             || !self.state.is_running()
         {
             return;
@@ -553,11 +557,16 @@ mod tests {
     use super::*;
     use crate::config::MitoConfig;
     use crate::engine::MitoEngine;
+    use crate::manifest::action::{RegionMetaAction, RegionMetaActionList};
+    use crate::region::{RegionLeaderState, RegionMap};
+    use crate::sst::file::FileMeta;
+    use crate::sst::index::registry::IndexRegistry;
     use crate::test_util::sst_util::new_sparse_primary_key;
     use crate::test_util::{
         TestEnv, build_series_index_request, flush_region, sparse_metric_create_request,
         sparse_metric_put,
     };
+    use crate::time_provider::StdTimeProvider;
     use store_api::region_engine::RegionEngine;
     use store_api::region_request::RegionRequest;
 
@@ -682,6 +691,88 @@ mod tests {
                 .0
                 == first
         );
+    }
+
+    #[tokio::test]
+    async fn test_maintain_region_skips_awaiting_leader_lease() {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                schedule_compaction_after_edit: false,
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Create(sparse_metric_create_request("narthex")),
+            )
+            .await
+            .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+
+        let edit = RegionEdit {
+            series_indexes_to_add: (0..MERGE_FAN_IN)
+                .map(|_| {
+                    FileMeta {
+                        region_id,
+                        file_id: FileId::random(),
+                        file_size: 1024,
+                        time_range: (
+                            common_time::Timestamp::new_second(0),
+                            common_time::Timestamp::new_second(0),
+                        ),
+                        ..Default::default()
+                    }
+                    .into()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        region
+            .manifest_ctx
+            .update_manifest(
+                RegionLeaderState::Writable,
+                RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
+                false,
+            )
+            .await
+            .unwrap();
+        region.apply_published_edit(edit, &[]).await;
+
+        let (state, receiver) = SeriesIndexTaskState::new(0, 1);
+        let regions = Arc::new(RegionMap::default());
+        regions.insert_region(region.clone());
+        let mut task = SeriesIndexTask {
+            write_cache: None,
+            regions,
+            schema_metadata_manager: env.get_schema_metadata_manager(),
+            failed_merge: std::collections::HashMap::new(),
+            worker_id: 0,
+            state: Arc::new(state),
+            receiver,
+            registry: Arc::new(IndexRegistry::from_config(&MitoConfig::default(), None).unwrap()),
+            interval: Duration::from_secs(60),
+            time_provider: Arc::new(StdTimeProvider),
+        };
+
+        region
+            .manifest_ctx
+            .start_leader_lease_wait_for_test(region_id, None);
+        assert!(region.manifest_ctx.awaits_leader_lease());
+        task.maintain_region(region.clone(), false).await;
+        assert!(task.failed_merge.is_empty());
+
+        region
+            .manifest_ctx
+            .record_leader_lease(std::time::Instant::now());
+        assert!(!region.manifest_ctx.awaits_leader_lease());
+        task.maintain_region(region.clone(), false).await;
+        assert!(task.failed_merge.contains_key(&region_id));
+
+        engine.stop().await.unwrap();
     }
 
     #[tokio::test]
