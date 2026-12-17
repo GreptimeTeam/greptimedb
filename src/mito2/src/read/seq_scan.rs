@@ -43,9 +43,7 @@ use crate::read::flat_merge::FlatMergeReader;
 use crate::read::last_row::FlatLastRowReader;
 use crate::read::pruner::{PartitionPruner, Pruner};
 use crate::read::range::RangeMeta;
-use crate::read::range_cache::{
-    CachedRangeReader, RangeSource, build_range_cache_key, may_cache_range_results,
-};
+use crate::read::range_cache::{CachedRangeReader, build_range_cache_key, may_cache_range_results};
 use crate::read::read_ahead::read_ahead_enabled;
 use crate::read::scan_region::{ScanInput, StatisticsSplitPlan, StreamContext};
 use crate::read::scan_util::{
@@ -405,27 +403,34 @@ impl SeqScan {
         let ctx = stream_ctx.clone();
         let range = *part_range;
         let metrics = part_metrics.clone();
-        let (stream, batch_size) = CachedRangeReader {
+        let pruner = partition_pruner.clone();
+        let mut built = false;
+        let source = CachedRangeReader {
             stream_ctx,
             part_range,
             key: cache_key,
             metrics: part_metrics,
         }
-        .build(move || async move {
-            Self::build_uncached_partition_range(
-                &ctx,
-                &range,
-                read_mode,
-                &metrics,
-                partition_pruner,
-                file_scan_semaphore,
-                merge_semaphore,
-            )
-            .await
+        .build(|| {
+            built = true;
+            async move {
+                Self::build_uncached_partition_range(
+                    &ctx,
+                    &range,
+                    read_mode,
+                    &metrics,
+                    pruner,
+                    file_scan_semaphore,
+                    merge_semaphore,
+                )
+                .await
+            }
         })
         .await?;
-        let stream = stream.unwrap_or_else(|| Box::pin(futures::stream::empty()));
-        Ok((stream, batch_size))
+        if !built {
+            partition_pruner.skip_partition_range(part_range, part_metrics);
+        }
+        Ok(source)
     }
 
     async fn build_uncached_partition_range(
@@ -436,7 +441,7 @@ impl SeqScan {
         partition_pruner: Arc<PartitionPruner>,
         file_scan_semaphore: Option<Arc<Semaphore>>,
         merge_semaphore: Option<Arc<Semaphore>>,
-    ) -> Result<RangeSource> {
+    ) -> Result<(BoxedRecordBatchStream, usize)> {
         let mut sources = Vec::new();
         let split_batch_size = build_flat_sources(
             stream_ctx,
@@ -449,9 +454,6 @@ impl SeqScan {
         )
         .await?;
         let estimated_rows_per_batch = split_batch_size.unwrap_or(DEFAULT_READ_BATCH_SIZE);
-        if sources.is_empty() {
-            return Ok((None, estimated_rows_per_batch));
-        }
         let channel_size = compute_parallel_channel_size(estimated_rows_per_batch);
         let stream = Self::build_flat_reader_from_sources(
             stream_ctx,
@@ -463,7 +465,7 @@ impl SeqScan {
         )
         .await?;
 
-        Ok((Some(stream), estimated_rows_per_batch))
+        Ok((stream, estimated_rows_per_batch))
     }
 
     /// Scans the given partition when the part list is set properly.
@@ -924,7 +926,7 @@ pub(crate) async fn build_flat_sources(
                         partition_pruner,
                     )
                     .await?;
-                    Ok((position, stream))
+                    Ok((position, Box::pin(stream) as _))
                 });
             } else {
                 // no semaphore, run sequentially
@@ -936,7 +938,7 @@ pub(crate) async fn build_flat_sources(
                     partition_pruner.clone(),
                 )
                 .await?;
-                ordered_sources[position] = stream;
+                ordered_sources[position] = Some(Box::pin(stream) as _);
             }
         } else {
             let stream = scan_util::maybe_scan_flat_other_ranges(
@@ -953,7 +955,7 @@ pub(crate) async fn build_flat_sources(
     if !file_scan_tasks.is_empty() {
         let results = futures::future::try_join_all(file_scan_tasks).await?;
         for (position, stream) in results {
-            ordered_sources[position] = stream;
+            ordered_sources[position] = Some(stream);
         }
     }
 

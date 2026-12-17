@@ -245,13 +245,26 @@ impl PartitionPruner {
             .row_group_indices
             .iter()
             .all(|index| self.is_known_pruned(*index, &mut reader_metrics));
+        part_metrics.merge_reader_metrics(&reader_metrics, None);
         if pruned {
-            for index in &range_meta.row_group_indices {
-                self.pruner.skip_file_range(*index, &mut reader_metrics);
-            }
+            self.skip_partition_range(part_range, part_metrics);
+        }
+        pruned
+    }
+
+    /// Consumes the references that `part_range` holds on its files without building
+    /// their ranges.
+    pub(crate) fn skip_partition_range(
+        &self,
+        part_range: &PartitionRange,
+        part_metrics: &PartitionMetrics,
+    ) {
+        let range_meta = &self.pruner.inner.stream_ctx.ranges[part_range.identifier];
+        let mut reader_metrics = ReaderMetrics::default();
+        for index in &range_meta.row_group_indices {
+            self.pruner.skip_file_range(*index, &mut reader_metrics);
         }
         part_metrics.merge_reader_metrics(&reader_metrics, None);
-        pruned
     }
 
     fn is_known_pruned(&self, index: RowGroupIndex, reader_metrics: &mut ReaderMetrics) -> bool {
@@ -839,7 +852,7 @@ impl Pruner {
     }
 
     /// Returns whether a cached builder exists for a file (test-only).
-    fn test_has_builder(&self, file_index: usize) -> bool {
+    pub(crate) fn test_has_builder(&self, file_index: usize) -> bool {
         self.inner.file_entries[file_index]
             .lock()
             .unwrap()

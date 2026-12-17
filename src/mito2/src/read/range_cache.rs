@@ -328,12 +328,6 @@ pub(crate) fn build_range_cache_key(
     })
 }
 
-/// The rows of a partition range and their estimated batch size.
-///
-/// The stream is `None` if pruning left nothing to read. The range result cache does not
-/// store such a range, since a hit would save no read.
-pub(crate) type RangeSource = (Option<BoxedRecordBatchStream>, usize);
-
 /// Cache access for one range, including the SST handles that guard publication.
 pub(crate) struct CachedRangeReader<'a> {
     pub(crate) stream_ctx: &'a StreamContext,
@@ -343,10 +337,10 @@ pub(crate) struct CachedRangeReader<'a> {
 }
 
 impl CachedRangeReader<'_> {
-    pub(crate) async fn build<F, Fut>(self, build: F) -> Result<RangeSource>
+    pub(crate) async fn build<F, Fut>(self, build: F) -> Result<(BoxedRecordBatchStream, usize)>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<RangeSource>>,
+        Fut: Future<Output = Result<(BoxedRecordBatchStream, usize)>>,
     {
         let Some(key) = self.key else {
             return build().await;
@@ -379,13 +373,7 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<(BoxedRecordBatchStream, usize)>>,
 {
-    let (stream, batch_size) =
-        load_shared_range(strategy, key, part_metrics, Vec::new(), || async {
-            let (stream, batch_size) = build().await?;
-            Ok((Some(stream), batch_size))
-        })
-        .await?;
-    Ok((stream.unwrap(), batch_size))
+    load_shared_range(strategy, key, part_metrics, Vec::new(), build).await
 }
 
 async fn load_shared_range<F, Fut>(
@@ -394,10 +382,10 @@ async fn load_shared_range<F, Fut>(
     part_metrics: &PartitionMetrics,
     files: Vec<crate::sst::file::FileHandle>,
     build: F,
-) -> Result<RangeSource>
+) -> Result<(BoxedRecordBatchStream, usize)>
 where
     F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<RangeSource>>,
+    Fut: Future<Output = Result<(BoxedRecordBatchStream, usize)>>,
 {
     let Some(cache) = strategy.range_result_cache() else {
         return build().await;
@@ -487,7 +475,7 @@ mod tests {
     use datafusion_common::ScalarValue;
     use datafusion_expr::{Between, Expr, col, ident, lit};
     use smallvec::smallvec;
-    use store_api::storage::{FileId, RegionId};
+    use store_api::storage::{FileId, RegionId, ScanReadPolicy};
 
     use super::*;
     use crate::cache::CacheManager;
@@ -637,14 +625,14 @@ mod tests {
         .build(move || async move {
             count.fetch_add(1, Ordering::Relaxed);
             Ok((
-                Some(Box::pin(futures::stream::iter(batches.into_iter().map(Ok)))
-                    as BoxedRecordBatchStream),
+                Box::pin(futures::stream::iter(batches.into_iter().map(Ok)))
+                    as BoxedRecordBatchStream,
                 DEFAULT_READ_BATCH_SIZE,
             ))
         })
         .await
         .unwrap();
-        let actual: Vec<_> = stream.unwrap().try_collect().await.unwrap();
+        let actual: Vec<_> = stream.try_collect().await.unwrap();
         assert_eq!(actual, expected);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         if cached {
@@ -704,10 +692,10 @@ mod tests {
         let build = move || async move {
             count.fetch_add(1, Ordering::Relaxed);
             Ok((
-                Some(Box::pin(try_stream! {
+                Box::pin(try_stream! {
                     let _permit = loader_gate.acquire().await.unwrap();
                     yield make_batch(&[1, 2, 3]);
-                }) as BoxedRecordBatchStream),
+                }) as BoxedRecordBatchStream,
                 DEFAULT_READ_BATCH_SIZE,
             ))
         };
@@ -730,14 +718,12 @@ mod tests {
         .await
         .unwrap();
         gate.add_permits(1);
-        let second_batches: Vec<_> = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            second.unwrap().try_collect(),
-        )
-        .await
-        .expect("a follower must not depend on polling the first query")
-        .unwrap();
-        let first_batches: Vec<_> = first.unwrap().try_collect().await.unwrap();
+        let second_batches: Vec<_> =
+            tokio::time::timeout(std::time::Duration::from_secs(5), second.try_collect())
+                .await
+                .expect("a follower must not depend on polling the first query")
+                .unwrap();
+        let first_batches: Vec<_> = first.try_collect().await.unwrap();
         assert_eq!(first_batches, second_batches);
         assert_eq!(second_batches, vec![make_batch(&[1, 2, 3])]);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
@@ -1565,88 +1551,210 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_pruned_row_groups_stay_out_of_range_cache() {
-        // Reads the ranges in order with a new pruner, as one query does. Returns the
-        // number of rows, range cache hits, range cache misses and file ranges.
-        async fn scan(context: &Arc<StreamContext>, ranges: &[PartitionRange]) -> [u64; 4] {
-            let pruner = Arc::new(Pruner::new(context.clone(), 1));
-            pruner.add_partition_ranges(ranges);
-            let partition = Arc::new(PartitionPruner::new(pruner.clone(), ranges));
-            let (_, metrics) = test_cache_context(&test_cache_strategy());
-            let mut rows = 0;
-            for range in ranges {
-                let batches: Vec<_> =
-                    sst_range_stream(context, range, &metrics, partition.clone(), None)
-                        .await
-                        .try_collect()
-                        .await
-                        .unwrap();
-                rows += batches.iter().map(|batch| batch.num_rows()).sum::<usize>();
-            }
-            let metrics: serde_json::Value = serde_json::from_str(&format!("{metrics:?}")).unwrap();
-            let metric = |name: &str| metrics["metrics"][name].as_u64().unwrap_or(0);
-            if metric("range_cache_hit") == 0 {
-                // Every range released its file, whether it was read or skipped.
-                assert_eq!(0, pruner.test_remaining_ranges(0));
-            }
-            [
-                rows as u64,
-                metric("range_cache_hit"),
-                metric("range_cache_miss"),
-                metric("num_file_ranges"),
-            ]
+    /// What one query observed while reading partition ranges.
+    #[derive(Debug, PartialEq)]
+    struct RangeScanStats {
+        rows: u64,
+        cache_hits: u64,
+        cache_misses: u64,
+        /// File builders that had to load metadata and prune a file.
+        builder_misses: u64,
+    }
+
+    /// Reads the ranges of a single file in order with a new pruner, as one query does.
+    async fn scan_file_ranges(
+        context: &Arc<StreamContext>,
+        ranges: &[PartitionRange],
+    ) -> RangeScanStats {
+        let pruner = Arc::new(Pruner::new(context.clone(), 1));
+        pruner.add_partition_ranges(ranges);
+        let partition = Arc::new(PartitionPruner::new(pruner.clone(), ranges));
+        let (_, metrics) = test_cache_context(&test_cache_strategy());
+        let mut rows = 0;
+        for (i, range) in ranges.iter().enumerate() {
+            let stream = sst_range_stream(context, range, &metrics, partition.clone(), None).await;
+            assert_eq!(ranges.len() - i - 1, pruner.test_remaining_ranges(0));
+            let batches: Vec<_> = stream.try_collect().await.unwrap();
+            rows += batches.iter().map(|batch| batch.num_rows()).sum::<usize>();
         }
+        assert!(!pruner.test_has_builder(0));
 
-        let env = SchedulerEnv::new().await;
-        let (metadata, mut files) = write_overlapping_sst_files(&env).await;
+        let metrics: serde_json::Value = serde_json::from_str(&format!("{metrics:?}")).unwrap();
+        let metric = |name: &str| metrics["metrics"][name].as_u64().unwrap_or(0);
+        RangeScanStats {
+            rows: rows as u64,
+            cache_hits: metric("range_cache_hit"),
+            cache_misses: metric("range_cache_miss"),
+            builder_misses: metric("pruner_cache_miss"),
+        }
+    }
+
+    /// Returns a scan with a new cache over one file, whose two row groups cover the
+    /// timestamps [0, 1] and [2, 3].
+    async fn new_file_scan(
+        env: &SchedulerEnv,
+        min_ts: i64,
+        read_policy: ScanReadPolicy,
+    ) -> (Arc<StreamContext>, [PartitionRange; 2]) {
+        let (metadata, mut files) = write_overlapping_sst_files(env).await;
         files.truncate(1);
-        // Returns a scan of the two row groups, which cover [0, 1] and [2, 3].
-        let new_context = |min_ts: i64| {
-            let mapper =
-                FlatProjectionMapper::new(&metadata, 0..metadata.column_metadatas.len()).unwrap();
-            let filters = [col("tag_0").eq(lit("a")), col("ts").gt_eq(ts_lit(min_ts))];
-            let input = ScanInput::builder(env.access_layer.clone(), mapper)
-                .with_files(files.clone())
-                .with_cache(test_cache_strategy())
-                .with_predicate(PredicateGroup::new(&metadata, &filters).unwrap())
-                .build();
-            let context = Arc::new(StreamContext::seq_scan_ctx(input));
-            let ranges = context.partition_ranges();
-            assert_eq!(2, ranges.len());
-            (context, ranges)
-        };
-        let generation = |context: &Arc<StreamContext>| {
-            let strategy = &context.input.cache_strategy;
-            strategy.range_result_cache().unwrap().generation()
-        };
+        let mapper =
+            FlatProjectionMapper::new(&metadata, 0..metadata.column_metadatas.len()).unwrap();
+        let filters = [col("tag_0").eq(lit("a")), col("ts").gt_eq(ts_lit(min_ts))];
+        let input = ScanInput::builder(env.access_layer.clone(), mapper)
+            .with_files(files)
+            .with_cache(test_cache_strategy())
+            .with_predicate(PredicateGroup::new(&metadata, &filters).unwrap())
+            .with_read_policy(read_policy)
+            .build();
+        let context = Arc::new(StreamContext::seq_scan_ctx(input));
+        let ranges = context.partition_ranges().try_into().unwrap();
+        (context, ranges)
+    }
 
-        // The first row group is pruned, but only its miss builds the file builder that
-        // tells so. The miss registers a scan and publishes nothing.
-        let (context, ranges) = new_context(2);
-        let [pruned, kept] = [ranges[0], ranges[1]];
-        assert_eq!([2, 0, 2, 1], scan(&context, &[pruned, kept]).await);
-        let kept_key = build_range_cache_key(&context, &kept, None).unwrap();
+    fn range_cache_generation(context: &StreamContext) -> u64 {
+        let strategy = &context.input.cache_strategy;
+        strategy.range_result_cache().unwrap().generation()
+    }
+
+    #[tokio::test]
+    async fn test_pruned_range_found_by_a_miss_is_cached() {
+        let env = SchedulerEnv::new().await;
+        let (context, [pruned, kept]) = new_file_scan(&env, 2, ScanReadPolicy::Default).await;
+        let first = scan_file_ranges(&context, &[pruned, kept]).await;
+        assert_eq!(
+            RangeScanStats {
+                rows: 2,
+                cache_hits: 0,
+                cache_misses: 2,
+                builder_misses: 1,
+            },
+            first
+        );
+        let strategy = &context.input.cache_strategy;
         let pruned_key = build_range_cache_key(&context, &pruned, None).unwrap();
+        let kept_key = build_range_cache_key(&context, &kept, None).unwrap();
+        assert!(
+            wait_cached(strategy, &pruned_key)
+                .await
+                .cached_batches()
+                .next()
+                .is_none()
+        );
+        wait_cached(strategy, &kept_key).await;
+
+        let second = scan_file_ranges(&context, &[pruned, kept]).await;
+        assert_eq!(
+            RangeScanStats {
+                rows: 2,
+                cache_hits: 2,
+                cache_misses: 0,
+                builder_misses: 0,
+            },
+            second
+        );
+    }
+
+    #[tokio::test]
+    async fn test_known_pruned_ranges_skip_range_cache_lookup() {
+        let env = SchedulerEnv::new().await;
+        // Reading the kept row group leaves a ready file builder that prunes the other one.
+        let (context, [pruned, kept]) = new_file_scan(&env, 2, ScanReadPolicy::Default).await;
+        let stats = scan_file_ranges(&context, &[kept, pruned]).await;
+        assert_eq!(
+            RangeScanStats {
+                rows: 2,
+                cache_hits: 0,
+                cache_misses: 1,
+                builder_misses: 1,
+            },
+            stats
+        );
+        let pruned_key = build_range_cache_key(&context, &pruned, None).unwrap();
+        let kept_key = build_range_cache_key(&context, &kept, None).unwrap();
         let strategy = &context.input.cache_strategy;
         wait_cached(strategy, &kept_key).await;
         assert!(strategy.get_range_result(&pruned_key).is_none());
-        assert_eq!(3, generation(&context));
+        assert_eq!(2, range_cache_generation(&context));
 
-        // A cached range is replayed without a file builder.
-        assert_eq!([2, 1, 0, 0], scan(&context, &[kept]).await);
-        assert_eq!(3, generation(&context));
+        // The manifest prunes the whole file.
+        let (context, ranges) = new_file_scan(&env, 100, ScanReadPolicy::Default).await;
+        let stats = scan_file_ranges(&context, &ranges).await;
+        assert_eq!(
+            RangeScanStats {
+                rows: 0,
+                cache_hits: 0,
+                cache_misses: 0,
+                builder_misses: 0,
+            },
+            stats
+        );
+        assert_eq!(0, range_cache_generation(&context));
+    }
 
-        // Once the builder is ready, the pruned row group skips the lookup.
-        let (context, ranges) = new_context(2);
-        assert_eq!([2, 0, 1, 1], scan(&context, &[ranges[1], ranges[0]]).await);
+    #[tokio::test]
+    async fn test_cache_hit_releases_file_builder_of_pruned_range() {
+        let env = SchedulerEnv::new().await;
+        let (context, [pruned, kept]) = new_file_scan(&env, 2, ScanReadPolicy::Default).await;
+        scan_file_ranges(&context, &[kept]).await;
+        let kept_key = build_range_cache_key(&context, &kept, None).unwrap();
         wait_cached(&context.input.cache_strategy, &kept_key).await;
-        assert_eq!(2, generation(&context));
 
-        // The manifest prunes the whole file, so no row group looks up the cache.
-        let (context, ranges) = new_context(100);
-        assert_eq!([0, 0, 0, 0], scan(&context, &ranges).await);
-        assert_eq!(0, generation(&context));
+        // The pruned row group misses and builds the file builder, then the kept one hits.
+        // scan_file_ranges() checks that the hit releases the builder.
+        let stats = scan_file_ranges(&context, &[pruned, kept]).await;
+        assert_eq!(
+            RangeScanStats {
+                rows: 2,
+                cache_hits: 1,
+                cache_misses: 1,
+                builder_misses: 1,
+            },
+            stats
+        );
+    }
+
+    #[tokio::test]
+    async fn test_shared_load_follower_releases_its_file_ranges() {
+        let env = SchedulerEnv::new().await;
+        let (context, [_, kept]) = new_file_scan(&env, 2, ScanReadPolicy::Default).await;
+        let (_, metrics) = test_cache_context(&test_cache_strategy());
+        let ranges = [kept, kept];
+        let pruner = Arc::new(Pruner::new(context.clone(), 1));
+        pruner.add_partition_ranges(&ranges);
+        let partition = Arc::new(PartitionPruner::new(pruner.clone(), &ranges));
+
+        let owner = sst_range_stream(&context, &kept, &metrics, partition.clone(), None).await;
+        assert_eq!(1, pruner.test_remaining_ranges(0));
+        assert!(pruner.test_has_builder(0));
+        let follower = sst_range_stream(&context, &kept, &metrics, partition, None).await;
+        assert_eq!(1, range_cache_generation(&context));
+        assert_eq!(0, pruner.test_remaining_ranges(0));
+        assert!(!pruner.test_has_builder(0));
+
+        let owner: Vec<_> = owner.try_collect().await.unwrap();
+        let follower: Vec<_> = follower.try_collect().await.unwrap();
+        assert_eq!(owner, follower);
+    }
+
+    #[tokio::test]
+    async fn test_bulk_once_ranges_bypass_range_cache() {
+        let env = SchedulerEnv::new().await;
+        let (context, ranges) = new_file_scan(&env, 2, ScanReadPolicy::BulkOnce).await;
+        assert!(context.input.scan_fingerprint().is_none());
+        for _ in 0..2 {
+            let stats = scan_file_ranges(&context, &ranges).await;
+            assert_eq!(
+                RangeScanStats {
+                    rows: 2,
+                    cache_hits: 0,
+                    cache_misses: 0,
+                    builder_misses: 1,
+                },
+                stats
+            );
+        }
+        assert_eq!(0, range_cache_generation(&context));
     }
 
     fn range_cache_strategy(capacity: u64) -> CacheStrategy {
