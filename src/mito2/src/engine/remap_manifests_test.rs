@@ -13,12 +13,16 @@
 // limitations under the License.
 
 use std::assert_matches;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use api::v1::Rows;
 use datatypes::value::Value;
-use object_store::layers::mock::MockLayerBuilder;
+use object_store::layers::mock::{
+    Buffer, Error as MockError, ErrorKind, Metadata, MockLayerBuilder, Result as MockResult, Write,
+    Writer,
+};
 use partition::expr::{PartitionExpr, col};
 use store_api::region_engine::{RegionEngine, RemapManifestsRequest, SettableRegionRoleState};
 use store_api::region_request::{
@@ -29,10 +33,11 @@ use store_api::storage::{FileId, RegionId};
 use crate::config::MitoConfig;
 use crate::error::Error;
 use crate::manifest::action::{RegionEdit, RegionManifest, RegionMetaAction, RegionMetaActionList};
+use crate::remap_manifest::RemapManifest;
 use crate::sst::file::FileMeta;
 use crate::test_util::{
-    CreateRequestBuilder, DeltaFaults, TestEnv, build_rows, encode_delta, publish_delta, put_rows,
-    rows_schema,
+    CreateRequestBuilder, DeltaFaults, Gate, TestEnv, build_rows, encode_delta, flush_region,
+    publish_delta, put_rows, rows_schema,
 };
 
 #[tokio::test]
@@ -653,4 +658,131 @@ async fn test_remap_manifests_success_with_format(flat_format: bool) {
     let new_manifest_2 = serde_json::from_slice::<RegionManifest>(&new_manifest_2).unwrap();
     assert_eq!(new_manifest_1.files.len(), 3);
     assert_eq!(new_manifest_2.files.len(), 3);
+}
+
+struct FailStagingClose {
+    inner: Writer,
+    gate: Arc<Gate>,
+    aborted: Arc<AtomicBool>,
+}
+
+impl Write for FailStagingClose {
+    async fn write(&mut self, bytes: Buffer) -> MockResult<()> {
+        self.inner.write(bytes).await
+    }
+
+    async fn close(&mut self) -> MockResult<Metadata> {
+        self.gate.pass().await;
+        Err(MockError::new(
+            ErrorKind::Unexpected,
+            "staging close failed",
+        ))
+    }
+
+    async fn abort(&mut self) -> MockResult<()> {
+        self.aborted.store(true, Ordering::Relaxed);
+        self.inner.abort().await
+    }
+}
+
+#[tokio::test]
+async fn test_remap_manifests_retry_after_failed_upload() {
+    let gate = Arc::new(Gate::default());
+    gate.arm();
+    let aborted = Arc::new(AtomicBool::new(false));
+    let layer = MockLayerBuilder::default()
+        .writer_factory(Arc::new({
+            let gate = gate.clone();
+            let aborted = aborted.clone();
+            let fail = AtomicBool::new(true);
+            move |path, _, inner| {
+                if path.contains("/staging/blob/") && fail.swap(false, Ordering::Relaxed) {
+                    Box::new(FailStagingClose {
+                        inner,
+                        gate: gate.clone(),
+                        aborted: aborted.clone(),
+                    })
+                } else {
+                    inner
+                }
+            }
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(layer);
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema,
+            rows: build_rows(0, 10),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+    engine
+        .set_region_role_state_gracefully(region_id, SettableRegionRoleState::StagingLeader)
+        .await
+        .unwrap();
+
+    let region = engine.get_region(region_id).unwrap();
+    let source = region.manifest_ctx.manifest().await;
+    let targets = (1..=6).map(|n| RegionId::new(1, n)).collect::<Vec<_>>();
+    let exprs = targets
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| (id, range_expr("tag_0", i as i64, i as i64 + 1)))
+        .collect::<HashMap<_, _>>();
+    let mapping = HashMap::from([(region_id, targets)]);
+    let request = || RemapManifestsRequest {
+        validate_only: false,
+        region_id,
+        input_regions: vec![region_id],
+        region_mapping: mapping.clone(),
+        new_partition_exprs: exprs
+            .iter()
+            .map(|(&id, expr)| (id, expr.as_json_str().unwrap()))
+            .collect(),
+    };
+
+    let (failed, ()) = tokio::join!(engine.remap_manifests(request()), async {
+        gate.wait_entered().await;
+        // Staging cleanup cannot run while an upload is still outstanding.
+        assert!(region.manifest_ctx.manifest_manager.try_write().is_err());
+        gate.release();
+    });
+    assert_matches!(
+        failed
+            .unwrap_err()
+            .into_inner()
+            .as_any()
+            .downcast_ref::<Error>(),
+        Some(Error::OpenDal { .. })
+    );
+    assert!(aborted.load(Ordering::Relaxed));
+
+    let paths = engine
+        .remap_manifests(request())
+        .await
+        .unwrap()
+        .manifest_paths;
+    let expected = RemapManifest::new(HashMap::from([(region_id, source)]), exprs, mapping)
+        .remap_manifests()
+        .unwrap();
+    let manager = region.manifest_ctx.manifest_manager.read().await;
+    let storage = manager.store();
+    let blobs = storage.staging_storage().blob_storage();
+    assert_eq!(paths.len(), expected.new_manifests.len());
+    for (id, manifest) in expected.new_manifests {
+        let bytes = blobs.get(&paths[&id]).await.unwrap();
+        assert_eq!(RegionManifest::decode(&bytes).unwrap(), manifest);
+    }
 }

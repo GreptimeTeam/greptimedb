@@ -23,7 +23,7 @@ use store_api::ManifestVersion;
 use crate::cache::manifest_cache::ManifestCache;
 use crate::error::{OpenDalSnafu, Result};
 
-const CHUNK_SIZE: usize = 64 * 1024 * 1024; // 64MB
+pub(crate) const CHUNK_SIZE: usize = 64 * 1024 * 1024; // 64 MiB
 const DEFAULT_TRANSFER_CONCURRENCY: usize = 8;
 
 /// Maximum concurrent parts per manifest read or write, read once on first use.
