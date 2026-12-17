@@ -945,12 +945,13 @@ impl EditPreloadPermit {
     }
 }
 
-/// A token bucket denominated in bytes with reserve-before-wait semantics.
+/// A token bucket denominated in bytes with an ordered reservation queue.
 ///
-/// Every request deducts its bytes under the lock. A request that drives the balance negative
-/// sleeps for the time that balance needs to refill, so later requests reserve behind it
-/// instead of racing for the refilled tokens. This avoids the thundering herd and keeps a large
-/// read from being starved by a stream of small reads.
+/// The bucket only counts bytes it can actually grant, and waiting requests reserve their place
+/// in arrival order instead of each computing a deadline against a negative balance. That keeps
+/// a large read from being starved by a stream of small reads, and lets a refund, or a cancelled
+/// request, hand the next waiter a recomputed deadline instead of leaving the link idle until a
+/// deadline that is no longer valid.
 #[derive(Debug)]
 struct ByteBucket {
     /// Bytes the bucket refills per second.
@@ -962,10 +963,19 @@ struct ByteBucket {
 
 #[derive(Debug)]
 struct BucketState {
-    /// Bytes available to spend; negative while reservations are queued ahead.
+    /// Bytes available to grant; never negative because waiting requests take no tokens.
     tokens: f64,
     /// When the tokens were last refilled.
     last: Instant,
+    /// Requests waiting for their turn, in arrival order.
+    waiters: VecDeque<QueuedWaiter>,
+    next_waiter_id: u64,
+}
+
+#[derive(Debug)]
+struct QueuedWaiter {
+    id: u64,
+    notify: Arc<Notify>,
 }
 
 impl ByteBucket {
@@ -982,50 +992,67 @@ impl ByteBucket {
             state: Mutex::new(BucketState {
                 tokens: burst as f64,
                 last: Instant::now(),
+                waiters: VecDeque::new(),
+                next_waiter_id: 0,
             }),
         })
     }
 
-    async fn acquire(&self, bytes: u64) -> Duration {
-        let bytes = (bytes as f64).min(self.burst);
-        let wait = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.refill(&mut state);
-            state.tokens -= bytes;
-            if state.tokens >= 0.0 {
-                return Duration::ZERO;
-            }
-            Duration::from_secs_f64(-state.tokens / self.rate)
-        };
-
-        // Refund the reservation if this task is cancelled before the wait completes.
-        let mut reservation = Reservation {
-            bucket: self,
-            bytes,
-            armed: true,
-        };
-        tokio::time::sleep(wait).await;
-        reservation.armed = false;
-        wait
+    fn lock(&self) -> std::sync::MutexGuard<'_, BucketState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Reserves `bytes`, returning how long the reservation waited.
+    async fn acquire(&self, bytes: u64) -> Duration {
+        let start = Instant::now();
+        let bytes = (bytes as f64).min(self.burst);
+        let Some(waiter) = self.queue(bytes) else {
+            return Duration::ZERO;
+        };
+        waiter.wait_for_turn().await;
+        start.elapsed()
+    }
+
+    /// Takes the bytes when nothing waits ahead, or queues a waiter behind the requests that do.
+    fn queue(&self, bytes: f64) -> Option<Waiter<'_>> {
+        let mut state = self.lock();
+        self.refill(&mut state);
+        if state.waiters.is_empty() && state.tokens >= bytes {
+            state.tokens -= bytes;
+            return None;
+        }
+
+        let id = state.next_waiter_id;
+        state.next_waiter_id += 1;
+        let notify = Arc::new(Notify::new());
+        state.waiters.push_back(QueuedWaiter {
+            id,
+            notify: notify.clone(),
+        });
+        Some(Waiter {
+            bucket: self,
+            id,
+            bytes,
+            notify,
+        })
+    }
+
+    /// Hands back bandwidth a read reserved but did not use.
+    ///
+    /// The front waiter recomputes its deadline from the larger balance, so refunded bytes are
+    /// spent as soon as they are available.
     fn refund(&self, bytes: u64) {
         if bytes == 0 {
             return;
         }
-        self.credit(bytes as f64);
-    }
-
-    fn credit(&self, bytes: f64) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.lock();
         self.refill(&mut state);
-        state.tokens = (state.tokens + bytes).min(self.burst);
+        state.tokens = (state.tokens + bytes as f64).min(self.burst);
+        if let Some(front) = state.waiters.front() {
+            front.notify.notify_one();
+        }
     }
 
     fn refill(&self, state: &mut BucketState) {
@@ -1036,16 +1063,73 @@ impl ByteBucket {
     }
 }
 
-struct Reservation<'a> {
+/// One queued reservation. Dropping it before it is granted leaves the queue.
+struct Waiter<'a> {
     bucket: &'a ByteBucket,
+    id: u64,
     bytes: f64,
-    armed: bool,
+    notify: Arc<Notify>,
 }
 
-impl Drop for Reservation<'_> {
+impl Waiter<'_> {
+    /// Waits until this reservation is at the front of the queue and the bucket holds its bytes.
+    async fn wait_for_turn(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let wait = {
+                let mut state = self.bucket.lock();
+                self.bucket.refill(&mut state);
+                if !state
+                    .waiters
+                    .front()
+                    .is_some_and(|front| front.id == self.id)
+                {
+                    // A request ahead of this one owns the bucket until it hands over the turn.
+                    None
+                } else if state.tokens >= self.bytes {
+                    state.tokens -= self.bytes;
+                    state.waiters.pop_front();
+                    let next = state.waiters.front().map(|next| next.notify.clone());
+                    drop(state);
+                    if let Some(next) = next {
+                        next.notify_one();
+                    }
+                    return;
+                } else {
+                    Some(Duration::from_secs_f64(
+                        (self.bytes - state.tokens) / self.bucket.rate,
+                    ))
+                }
+            };
+
+            match wait {
+                Some(wait) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {}
+                        _ = &mut notified => {}
+                    }
+                }
+                None => notified.await,
+            }
+        }
+    }
+}
+
+impl Drop for Waiter<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            self.bucket.credit(self.bytes);
+        let mut state = self.bucket.lock();
+        let Some(position) = state.waiters.iter().position(|waiter| waiter.id == self.id) else {
+            // Already granted and dequeued.
+            return;
+        };
+        state.waiters.remove(position);
+        if position == 0
+            && let Some(next) = state.waiters.front()
+        {
+            next.notify.notify_one();
         }
     }
 }
@@ -1291,5 +1375,50 @@ mod tests {
         let start = Instant::now();
         bucket.acquire(PACED_PRELOAD_CHUNK as u64).await;
         assert!(start.elapsed() <= Duration::from_millis(1_100));
+    }
+
+    /// Cancelling a queued reservation hands the turn to the waiter behind it instead of leaving
+    /// the link idle until the cancelled deadline, so a later request cannot slot into the gap
+    /// and read together with the surviving waiter.
+    #[tokio::test(start_paused = true)]
+    async fn test_cancelled_reservation_passes_the_turn_to_the_next_waiter() {
+        let bucket = Arc::new(ByteBucket::new(ReadableSize::mb(1)).unwrap());
+        // Consume the burst so both later reservations have to wait.
+        bucket.acquire(PACED_PRELOAD_CHUNK as u64).await;
+        let start = Instant::now();
+
+        let first_bucket = bucket.clone();
+        let first =
+            tokio::spawn(async move { first_bucket.acquire(PACED_PRELOAD_CHUNK as u64).await });
+        tokio::task::yield_now().await;
+        let second_bucket = bucket.clone();
+        let second = tokio::spawn(async move {
+            second_bucket.acquire(PACED_PRELOAD_CHUNK as u64).await;
+            Instant::now()
+        });
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        // The hosting region of the first reservation closes, so its waiter leaves the queue.
+        first.abort();
+        let _ = first.await;
+
+        // A new reservation joins behind the survivor.
+        let third_bucket = bucket.clone();
+        let third = tokio::spawn(async move {
+            third_bucket.acquire(PACED_PRELOAD_CHUNK as u64).await;
+            Instant::now()
+        });
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        let second_finished = second.await.unwrap();
+        let third_finished = third.await.unwrap();
+        // The survivor is released after one refill cycle instead of waiting out the cancelled
+        // reservation's deadline.
+        assert!(second_finished.duration_since(start) <= Duration::from_millis(1_100));
+        // The newcomer therefore reads a whole cycle later, never alongside the survivor.
+        assert!(third_finished.duration_since(start) >= Duration::from_millis(1_900));
+        assert!(third_finished > second_finished);
     }
 }
