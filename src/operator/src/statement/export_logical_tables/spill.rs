@@ -28,7 +28,7 @@ use arrow::array::{Array, AsArray, RecordBatch};
 use arrow::compute::concat_batches;
 use arrow::error::ArrowError;
 use arrow_ipc::reader::StreamReader;
-use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
+use arrow_ipc::writer::{IpcWriteOptions, StreamEncoder, StreamWriter};
 use arrow_select::dictionary::garbage_collect_any_dictionary;
 use datafusion::execution::{DiskManager, SpillFile, SpillWriter};
 use datafusion_common::config::SpillCompression;
@@ -38,7 +38,7 @@ use table::metadata::TableId;
 
 use crate::error::{self, Result};
 use crate::statement::export_logical_tables::demux::RowGroupSize;
-use crate::statement::export_logical_tables::memory::{ChargedBatch, batch_memory_size};
+use crate::statement::export_logical_tables::memory::{ChargedBatch, batch_header_size};
 
 const MAX_BUCKETS: usize = 64;
 
@@ -125,7 +125,7 @@ impl SpillBuckets {
                 .context(error::ComputeArrowSnafu)?;
         stream.write(&batch).context(error::ComputeArrowSnafu)?;
         let stream = stream.into_inner().context(error::ComputeArrowSnafu)?;
-        let memory_bytes = self.read_memory_size(&batch, stream.len());
+        let memory_bytes = self.read_memory_size(&batch, stream.len())?;
         drop(batch);
         drop(shared_rows);
 
@@ -159,16 +159,26 @@ impl SpillBuckets {
     }
 
     /// Returns the most memory that `batch` uses once it is read back from a stream of
-    /// `stream_bytes`.
-    fn read_memory_size(&self, batch: &RecordBatch, stream_bytes: usize) -> usize {
-        let batch_bytes = batch_memory_size(batch);
-        match self.compression {
+    /// `stream_bytes`. What `batch` uses now may be much more, since it may be a slice.
+    fn read_memory_size(&self, batch: &RecordBatch, stream_bytes: usize) -> Result<usize> {
+        let buffers = match self.compression {
             // All columns share the memory of the stream.
-            SpillCompression::Uncompressed => batch_bytes.max(stream_bytes),
+            SpillCompression::Uncompressed => stream_bytes,
             // Arrow does not compress buffers that would grow. They share the memory of
             // the stream, and the others are decompressed next to it.
-            SpillCompression::Lz4Frame | SpillCompression::Zstd => batch_bytes + stream_bytes,
-        }
+            SpillCompression::Lz4Frame | SpillCompression::Zstd => {
+                // This encodes without copying any buffer.
+                let uncompressed = StreamEncoder::try_new(batch.schema_ref())
+                    .and_then(|mut encoder| encoder.encode(batch))
+                    .context(error::ComputeArrowSnafu)?;
+                stream_bytes
+                    + uncompressed
+                        .iter()
+                        .map(|buffer| buffer.len())
+                        .sum::<usize>()
+            }
+        };
+        Ok(buffers + batch_header_size(batch))
     }
 
     /// Returns a reader of `extents`, which are in the bucket of `table_id`. It keeps
@@ -286,11 +296,15 @@ fn merge(rows: &[ChargedBatch]) -> Result<RecordBatch> {
 
 #[cfg(test)]
 mod tests {
-    use arrow::array::{ArrayRef, DictionaryArray, Int64Array};
-    use arrow::datatypes::UInt32Type;
+    use arrow::array::{
+        ArrayRef, BooleanArray, DictionaryArray, Int64Array, ListArray, StringArray,
+    };
+    use arrow::buffer::OffsetBuffer;
+    use arrow::datatypes::{Field, UInt32Type};
     use tokio_util::sync::CancellationToken;
 
     use super::*;
+    use crate::statement::export_logical_tables::memory::batch_memory_size;
     use crate::statement::export_logical_tables::tests::TestResources;
 
     const COMPRESSIONS: [SpillCompression; 3] = [
@@ -420,6 +434,70 @@ mod tests {
                 assert!(read[0] == batch);
                 let (used, reported) = (batch_memory_size(&read[0]), extent.size.memory_bytes);
                 assert!(used <= reported, "{compression}: {used} {reported}");
+            }
+        }
+    }
+
+    /// Returns a batch whose columns share the memory of one message, like those that
+    /// remote regions send.
+    fn message(rows: usize) -> RecordBatch {
+        let dictionary = |rows: usize, values: usize| {
+            let values = (0..values).map(|value| format!("a-long-tag-value-{value:08}"));
+            let values = values.collect::<Vec<_>>();
+            let tags = (0..rows).map(|row| Some(values[row % values.len()].as_str()));
+            Arc::new(tags.collect::<DictionaryArray<UInt32Type>>()) as ArrayRef
+        };
+        let labels = dictionary(3 * rows, 10);
+        let labels = ListArray::new(
+            Arc::new(Field::new_list_field(labels.data_type().clone(), true)),
+            OffsetBuffer::from_lengths(std::iter::repeat_n(3, rows)),
+            labels,
+            None,
+        );
+        let texts = (0..rows).map(|row| (row % 3 > 0).then(|| format!("text-{row}")));
+        let flags = (0..rows).map(|row| (row % 5 > 0).then_some(row % 2 == 0));
+        let batch = RecordBatch::try_from_iter([
+            ("few_tags", dictionary(rows, 10)),
+            ("many_tags", dictionary(rows, rows)),
+            ("labels", Arc::new(labels) as ArrayRef),
+            ("text", Arc::new(texts.collect::<StringArray>())),
+            ("flag", Arc::new(flags.collect::<BooleanArray>())),
+        ])
+        .unwrap();
+        let mut stream = StreamWriter::try_new(Vec::new(), batch.schema_ref()).unwrap();
+        stream.write(&batch).unwrap();
+        let stream = stream.into_inner().unwrap();
+        let mut reader = StreamReader::try_new(stream.as_slice(), None).unwrap();
+        reader.next().unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn slices_report_only_the_rows_they_select() {
+        const ROWS: usize = 20_000;
+        let resources = TestResources::default();
+        let batch = message(ROWS);
+        for compression in COMPRESSIONS {
+            let spill = SpillBuckets::new(resources.disk.clone(), compression, 1);
+            for slices in [1, 3] {
+                let mut rows = Vec::new();
+                for slice in 0..slices {
+                    let slice = batch.slice(1003 + slice * 4000, 100);
+                    assert!(batch_memory_size(&slice) >= batch_memory_size(&batch) / 2);
+                    rows.push(charged(&resources, &slice).await);
+                }
+                let batches = rows.iter().map(|rows| &rows.batch).collect::<Vec<_>>();
+                let expected = concat_batches(&batch.schema(), batches).unwrap();
+                let size = RowGroupSize {
+                    rows: slices * 100,
+                    ..Default::default()
+                };
+                let extent = spill.write(1, rows, size).unwrap();
+                let read = spill.reader(1, vec![extent]).unwrap().read().unwrap();
+                assert!(read[0] == expected);
+                let (used, reported) = (batch_memory_size(&read[0]), extent.size.memory_bytes);
+                assert!(used <= reported, "{compression}: {used} {reported}");
+                let limit = batch_memory_size(&batch) / 20;
+                assert!(reported < limit, "{compression}: {reported} {limit}");
             }
         }
     }

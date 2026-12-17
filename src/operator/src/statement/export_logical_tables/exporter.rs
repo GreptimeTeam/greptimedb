@@ -619,16 +619,20 @@ impl TableExporter {
     }
 
     async fn close_spilled_table(&mut self, table_id: TableId) -> Result<()> {
-        let (buffered, spilled) = self.spilled_size(table_id);
-        if !(buffered + spilled).exceeds(&self.row_group) {
-            let (permit, size) = loop {
-                let (_, size) = self.spilled_size(table_id);
-                let permit = self.admit(size.memory_bytes).await?;
-                // The wait may have spilled the buffer of this table too.
-                if self.spilled_size(table_id).1.rows == size.rows {
-                    break (permit, size);
-                }
-            };
+        let small = loop {
+            let (buffered, spilled) = self.spilled_size(table_id);
+            if (buffered + spilled).exceeds(&self.row_group) {
+                break None;
+            }
+            // The pool has room for several row groups, so this never asks for too much.
+            let permit = self.admit(spilled.memory_bytes).await?;
+            // The wait may have spilled the buffer of this table too, and its rows may
+            // need more memory once they are read back.
+            if self.spilled_size(table_id).1.rows == spilled.rows {
+                break Some((permit, spilled));
+            }
+        };
+        if let Some((permit, size)) = small {
             let extents = self.take_extents(table_id)?;
             let reader = self.spill.reader(table_id, extents)?;
             let spilled = SpilledRows {
@@ -1913,6 +1917,80 @@ mod tests {
             assert_eq!(temp_files(directory.path()), 0);
             assert_eq!(async_deletions.load(Ordering::SeqCst), 0);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn small_table_may_outgrow_a_row_group_while_it_is_closed() {
+        const LARGE: usize = 1024 * KIB;
+        const ROWS: usize = 1000;
+        let table_id = PHYSICAL_TABLE + 1;
+        let text = Field::new("text", DataType::Utf8, true);
+        let id = Field::new(TABLE_ID, DataType::UInt32, false);
+        let unit = LogicalTableExport::try_new(
+            table(PHYSICAL_TABLE, "physical", vec![id, text.clone()], true),
+            &[table(table_id, "t", vec![text], false)],
+        )
+        .unwrap();
+        let mut random = Random(71);
+        let mut batch = |ids: Vec<TableId>, last_bytes: usize| {
+            // Random letters do not compress.
+            let mut text = |bytes| {
+                let letters = (0..bytes).map(|_| char::from(b' ' + random.below(95) as u8));
+                letters.collect::<String>()
+            };
+            let mut texts = (1..ids.len()).map(|_| text(1)).collect::<Vec<_>>();
+            texts.push(text(last_bytes));
+            RecordBatch::try_from_iter_with_nullable([
+                (
+                    TABLE_ID,
+                    Arc::new(UInt32Array::from(ids)) as ArrayRef,
+                    false,
+                ),
+                ("text", Arc::new(StringArray::from(texts)), true),
+            ])
+            .unwrap()
+        };
+        let spilled = batch(vec![table_id; 10], 16 * KIB);
+        // The table has one row of this batch, which counts as a thousandth of its memory
+        // although it uses nearly all of it.
+        let mut ids = vec![SKIPPED_TABLE; ROWS];
+        ids[ROWS - 1] = table_id;
+        let shared = batch(ids, LARGE);
+
+        // The pool has no room to copy the row out of the batch, or to read back the
+        // spilled rows before the batch is released. Another export holds some memory
+        // until the file of the table is open.
+        const OTHER: usize = 64 * KIB;
+        let limits = ExportMemoryLimits {
+            batch_bytes: OTHER + batch_memory_size(&shared),
+            ..AMPLE
+        };
+        let mut resources = TestResources::new(limits, DiskManagerBuilder::default());
+        resources.compression = SpillCompression::Lz4Frame;
+        let token = CancellationToken::new();
+        let other = resources.memory.admit_batch(OTHER, &token).await.unwrap();
+        let other = Mutex::new(Some(other));
+        let (store, _) = counted_store(move || drop(other.lock().take()));
+        let output = Output::new(store, false);
+        let row_groups = LogicalTableExportLimits::default();
+        let mut exporter = resources
+            .exporter(&unit, output.destination(), row_groups, &token)
+            .await
+            .unwrap();
+        exporter.scan(stream(vec![spilled.clone()])).await.unwrap();
+        exporter.spill_buffers(vec![table_id]).await.unwrap();
+        exporter.scan(stream(vec![shared.clone()])).await.unwrap();
+        let (buffered_size, spilled_size) = exporter.spilled_size(table_id);
+        assert_eq!((buffered_size.rows, spilled_size.rows), (1, 10));
+        assert!(!(buffered_size + spilled_size).exceeds(&exporter.row_group));
+        assert!(resources.memory.in_use().0 + spilled_size.memory_bytes > limits.batch_bytes);
+
+        let no_rows = lazy_stream(futures::stream::empty(), shared.schema());
+        let summary = tokio::time::timeout(TIMEOUT, exporter.export(no_rows));
+        let summary = summary.await.expect("export hangs").unwrap();
+        assert_eq!(summary.files, 1);
+        resources.assert_idle();
+        output.assert_tables(&unit, &[spilled, shared]).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -334,7 +334,11 @@ impl ChargedBatch {
 /// Returns the memory that `batch` retains. Buffers that columns share count once,
 /// which [`RecordBatch::get_array_memory_size`] does not ensure.
 pub(crate) fn batch_memory_size(batch: &RecordBatch) -> usize {
-    // Array headers and the schema dominate the memory of tiny batches.
+    get_record_batch_memory_size(batch) + batch_header_size(batch)
+}
+
+/// Returns the memory of the array headers and the schema, which dominate tiny batches.
+pub(crate) fn batch_header_size(batch: &RecordBatch) -> usize {
     let headers = batch
         .columns()
         .iter()
@@ -345,7 +349,7 @@ pub(crate) fn batch_memory_size(batch: &RecordBatch) -> usize {
                     .saturating_sub(array.get_buffer_memory_size())
         })
         .sum::<usize>();
-    get_record_batch_memory_size(batch) + headers + size_of::<Schema>()
+    headers + size_of::<Schema>()
 }
 
 /// Upper bounds for the memory one row group needs while it is encoded.
