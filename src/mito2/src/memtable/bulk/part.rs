@@ -2306,7 +2306,8 @@ pub(crate) fn bulk_primary_keys(
         };
     // Narthex discovery can borrow the original buffers. Only read the fixed
     // prefix to skip repetitions, even when the dictionary repeats a value.
-    let data = bytes::Bytes::from_owner(values.values().clone());
+    let buffer = datatypes::arrow::buffer::ScalarBuffer::<u8>::from(values.values().clone());
+    let data = bytes::Bytes::from_owner(buffer);
     let rows = batch.num_rows();
     let mut row = 0;
     Some(Box::new(std::iter::from_fn(move || {

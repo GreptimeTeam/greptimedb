@@ -115,7 +115,7 @@ impl CandidateRuns {
         self.last_input = None;
         let mut run = std::mem::take(&mut self.run);
         if std::mem::take(&mut self.run_unsorted) {
-            run.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+            run.sort_unstable_by_key(|candidate| candidate.key);
             let mut released = 0;
             run.dedup_by(|dropped, kept| {
                 let duplicate = dropped.key == kept.key;

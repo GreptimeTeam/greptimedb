@@ -205,7 +205,8 @@ impl MemorySeries {
     pub(crate) fn labels(&self, row: usize) -> impl Iterator<Item = (u32, &str)> {
         self.tags
             .iter()
-            .filter_map(move |(id, column)| column.is_valid(row).then(|| (*id, column.value(row))))
+            .filter(move |(_, column)| column.is_valid(row))
+            .map(move |(id, column)| (*id, column.value(row)))
     }
 
     /// Only the generic bulk iterator's raw record batches require a sparse dictionary.
