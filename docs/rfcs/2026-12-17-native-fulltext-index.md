@@ -7,33 +7,33 @@ Author: "Dennis Zhuang <killme2008@gmail.com>"
 
 # Summary
 
-Replace the Tantivy fulltext backend with a native inverted index that stores, for each term, the exact set of row ids in an SST. The index uses the same tokenizer and the same term semantics as `matches_term`, so it can answer a predicate exactly instead of only pruning. Exact postings also make index-only aggregation possible: `COUNT(*)` with fulltext predicates over fully covered files is answered from the postings without reading any data page. Bloom stays the default fulltext backend. The native index replaces Tantivy wherever Tantivy is configured today, and the Tantivy dependency is removed.
+Replace the Tantivy fulltext backend with a native inverted index that stores, for each term, the row ids in an SST that contain it. The index uses the tokenizer and term semantics of `matches_term`, so for supported terms it returns the matching rows instead of candidates. For files that a query covers completely, `COUNT(*)` with such a predicate is computed from the postings without reading data pages. Bloom remains the default fulltext backend. The native index is selected with `backend = 'inverted'`; `'tantivy'` becomes an alias for it, and the Tantivy dependency is removed. Rolling back to v1.2 stays supported.
 
 # Motivation
 
-GreptimeDB has two fulltext backends. Bloom is the default: it is small and cheap to build, and it skips row ranges that cannot contain a term. Tantivy is opt-in: it builds a Lucene-style index per SST and is used to prune rows before the predicate is evaluated again.
+GreptimeDB has two fulltext backends. Bloom is the default. It is small, cheap to build, and skips row ranges that cannot contain a term. Tantivy is opt-in. It builds a Lucene-style index per SST, and the rows it returns are evaluated again by the predicate.
 
-Tantivy does not fit how GreptimeDB evaluates fulltext predicates.
+Tantivy's analyzers and the `matches` function use different rules, so a query can return different rows depending on whether a file has a Tantivy index. GreptimeTeam/greptimedb#10111 reports this. On a 15-row sample, one predicate returned 3, 4, or 6 rows depending on file layout and compaction state, while the unindexed table returned 6.
 
-- **Results depend on the index.** Tantivy tokenizes with its own analyzers, while `matches` evaluates a different rule on the rows. The same query can return different rows depending on whether a file has a Tantivy index, which is the inconsistency reported in GreptimeTeam/greptimedb#10111. On a 15-row sample, one predicate returned 3, 4 or 6 rows depending on file layout and compaction state; the unindexed table returned 6.
-- **It cannot answer queries on its own.** Because its terms do not match the query semantics, every candidate row must be re-read and re-evaluated. An index that is only a filter cannot answer `COUNT(*)`, which is the most common query shape on logs.
-- **It is a large, foreign subsystem.** Tantivy brings its own directory abstraction, segment model, merge policy, and roughly ten crates into the build. Storage, caching and memory accounting must be bridged into it rather than reusing what mito already has for the inverted index and Bloom.
+For the same reason, the Tantivy result is only a set of candidates. Every candidate row is read and evaluated again, and the index cannot answer `COUNT(*)` by itself. Counting rows that contain a term over a time range is a common log query, and it always reads data pages.
 
-Most log queries ask how many rows mention a term, or fetch a few such rows, over a time range. An index whose postings are exact row ids answers the first directly and narrows the second to the matching rows.
+Tantivy also brings its own directory abstraction, segment model, and merge policy, and about ten crates. Mito bridges its storage, cache, and memory accounting into Tantivy instead of reusing the code it has for the inverted index and Bloom.
+
+An index that stores exact row ids per term answers a count directly and limits a row fetch to the matching rows.
 
 # Goals
 
-- An exact fulltext index: for a supported predicate, the index result equals the row-by-row result, for every file.
+- For a supported predicate, the index result equals the row-by-row result in every file.
 - Index-only `COUNT(*)` for fulltext predicates over files the query fully covers.
-- Removing the Tantivy dependency without changing the results of existing queries beyond the semantic fixes stated here.
-- Bounded build memory, independent of file size.
+- Remove the Tantivy dependency. Query results change only as described in [Query semantics](#query-semantics).
+- Index build memory does not grow with file size.
 
 # Non-Goals
 
-- Changing the default backend. Bloom stays the default because it is much smaller.
+- Changing the default backend. Bloom remains the default because it is much smaller.
 - Relevance scoring, ranking, or language-specific analyzers such as stemming or dictionary-based Chinese segmentation.
-- Phrase queries answered without a recheck. Positions are possible future work; see below.
-- Persistent pre-aggregation or materialized term statistics. Counts are derived from the postings.
+- Answering phrase queries without a recheck. See [Future Work](#future-work).
+- Persisted pre-aggregation or term statistics. Counts come from the postings.
 
 # Proposal
 
@@ -46,48 +46,49 @@ Most log queries ask how many rows mention a term, or fetch a few such rows, ove
                   Bloom and      buffer, spilled)       ├─ yes: row ids from postings
                   matches_term)        │                │     COUNT(*) → cardinality
                                        ▼                │     row fetch → selection
-                         Puffin blob per column         └─ no: today's path (prune + recheck)
+                         Puffin blob per column         └─ no: existing path (prune + recheck)
 ```
 
-The native index is one Puffin blob per indexed column per SST, next to the Bloom and inverted index blobs that mito already writes. It is built in the same index creation pass, during flush, compaction and background index builds, and it is read through the same Puffin and index cache machinery.
+The native index is one Puffin blob per indexed column per SST, stored next to the Bloom and inverted index blobs. Mito builds it in the same index creation pass as the other indexes, during flush, compaction, and background index builds, and reads it through the same Puffin reader and index cache.
 
-Every decision is made per file. A file with a native index answers exactly; a file without one, an older file, or a memtable takes the existing path. A query can mix both kinds of files.
+The planner decides per file. A file with a native index is answered from the postings. Files without one and memtables take the existing path. One query can read both kinds of files.
 
 ## Query semantics
 
-`matches_term(column, term)` is the only primitive the index and the planner need to understand. The tokenizer emits maximal runs of ASCII alphanumerics and of other alphanumerics, and Han runs as overlapping character pairs. It is already shared with the Bloom backend, so a term is in a row's postings exactly when `matches_term` is true for that row, for the term shapes the planner accepts.
+The index and the planner work with one primitive, `matches_term(column, term)`. The tokenizer emits each maximal run of ASCII alphanumerics or of other alphanumerics as a token, and emits each pair of adjacent characters in a Han run. The Bloom backend uses the same tokenizer. For the terms the planner accepts, a row is in a term's postings if and only if `matches_term` is true for that row.
 
-Case-insensitive search is `matches_term(lower(column), term)`. The index tokenizes the lowercased row as a whole, the same way DataFusion's `lower` produces it, because lowercasing token by token differs on characters such as `İ` and `K` (U+212A).
+Case-insensitive search is written `matches_term(lower(column), term)`. The index lowercases the whole row before tokenizing, as DataFusion's `lower` does. Lowercasing each token separately gives different tokens for characters such as `İ` and `K` (U+212A).
 
-`matches(column, query)` becomes a query-string syntax over the same primitive: each leaf term expands to `matches_term(lower(column), lower(term))`, and `AND`, `OR` and `NOT` are kept. It no longer has its own evaluation rule. This changes some `matches` results, as #10111 requested, and its deprecation is withdrawn.
+`matches(column, query)` becomes query-string syntax for the same primitive. Each leaf term expands to `matches_term(lower(column), lower(term))`, and `AND`, `OR`, and `NOT` are kept. `matches` no longer has its own evaluation rule, so some of its results change, as #10111 requested. Its deprecation is withdrawn.
 
-The planner treats a predicate as exact only when every leaf is a term the tokenizer would produce whole: lowercase ASCII alphanumerics today, plus Han terms of exactly two characters. Other terms, such as single Han characters, longer Han words, terms with mixed scripts, and `LIKE` patterns, still use the postings to prune, and the rows are rechecked. Negation needs the column's non-null rows so that `NULL` stays out of `NOT`.
+A predicate is exact only when every leaf is a whole token: lowercase ASCII alphanumerics, or exactly two Han characters. Other terms, such as single Han characters, longer Han words, mixed-script terms, and `LIKE` patterns, use the postings to prune, and the rows are evaluated again. `NOT` also needs the column's non-null rows, so that `NULL` rows are not counted.
 
 ## Postings
 
-Postings are row ids within the SST, stored as a term dictionary (an FST) over compressed posting blocks. Frequent terms are stored as Roaring bitmaps; rare terms share compressed blocks so that the dictionary does not dominate the blob. Each frame is checksummed, and the reader rejects unknown versions and out-of-range rows.
+A posting is a list of row ids within the SST. A term dictionary (an FST) points to compressed posting frames. A frequent term has its own frame, a Roaring bitmap. Rare terms share compressed blocks, so each rare term does not pay for a frame of its own. Every frame has a checksum, and the reader rejects unknown versions and row ids beyond the file.
 
-The writer collects terms in a hash map, sorts them only when a memory budget is reached, and writes a sorted segment, the way Lucene sorts at flush time. Encoded segments are spilled to an intermediate file as they are produced. Build memory is bounded by the budget plus the segment directories, not by the size of the index.
+The writer collects terms in a hash map. When the map reaches a memory budget, the writer sorts it and writes a segment, as Lucene sorts its in-memory postings at flush. Encoded segments go to an intermediate file as soon as they are written. Build memory is the budget plus the segment directories, independent of the index size.
 
-The exact frame layout is settled in the implementing change and versioned by the blob type. It is not fixed by this RFC.
+The frame layout is decided in the implementing change and versioned by the blob type.
 
 ## Index-only COUNT
 
 For `SELECT count(*) FROM t WHERE <fulltext predicate> AND <time range>`, the scan decides per SST:
 
 - If the table is append-only, the time range covers the whole file, and the predicate is exact for the file, the file contributes the cardinality of its posting expression. No data page is read.
-- Otherwise the file is scanned and filtered as today.
+- Otherwise, the file is scanned and filtered.
 
-Partial counts are summed like any other partial aggregate, including across datanodes. Tables with deduplication or deletes, memtables, files cut by the time range, and `count(column)` all keep the normal path, so the optimization never changes a result.
+Partial counts are summed like other partial aggregates, including across datanodes. Tables with deduplication or deletes, memtables, files that the time range cuts, and `count(column)` take the normal path, so results are the same with or without the index.
 
-## Compatibility and rollout
+## Backend name and compatibility
 
-The native index uses a new Puffin blob type. Older versions ignore unknown blobs, so they can open a file written with it, but they scan the column and evaluate `matches` with the old rule. After a rollback, a query could then return different rows than before the upgrade. Readers must therefore ship before writers:
+`backend = 'inverted'` selects the native index, and `backend = 'tantivy'` is an alias for it. Column metadata keeps storing the existing `tantivy` value for both names, so v1.2 can still open the table schema after a rollback.
 
-1. Version N reads native postings and keeps writing Tantivy where it is configured.
-2. A later version writes native postings for columns configured with `backend = 'tantivy'`, once every version it can roll back to reads them, and drops the Tantivy dependency. Existing Tantivy blobs are then ignored; those files are scanned and filtered until compaction rewrites them with native postings.
+Rollback to v1.2 is supported. The native index uses its own Puffin blob type, and v1.2 ignores blobs it does not know. When v1.2 finds no Tantivy blob for a column, it skips index pruning and filters the rows, so it returns the same rows as a v1.2 table without the index. `matches` is evaluated with the v1.2 rule. Queries on these columns are slower on v1.2 until compaction rewrites the files.
 
-Columns configured with `backend = 'bloom'` or no backend are unaffected. The `analyzer = 'Chinese'` option already tokenizes the same way as `'English'` in the Bloom backend, and it does the same in the native one.
+The version that adds the native reader also writes it. Existing Tantivy blobs are ignored after the upgrade. Those files are scanned and filtered until compaction rewrites them with native postings.
+
+Columns configured with `backend = 'bloom'` or without a backend don't change. In the Bloom backend, `analyzer = 'Chinese'` tokenizes the same way as `'English'`. The native backend does the same.
 
 ## Worked example
 
@@ -97,7 +98,7 @@ An application log table with one fulltext column:
 CREATE TABLE app_logs (
   ts TIMESTAMP TIME INDEX,
   service STRING,
-  message STRING FULLTEXT INDEX WITH (backend = 'tantivy')
+  message STRING FULLTEXT INDEX WITH (backend = 'inverted')
 ) WITH (append_mode = 'true');
 
 SELECT count(*) FROM app_logs
@@ -105,9 +106,9 @@ WHERE matches_term(lower(message), 'error')
   AND ts >= '2026-12-01' AND ts < '2026-12-08';
 ```
 
-`error` is a lowercase ASCII term, so the predicate is exact. Files that lie inside the week contribute the cardinality of their `error` postings, read from the index cache. Files that straddle a range boundary, and the memtable, are scanned and filtered. The result equals the unindexed result.
+`error` is a lowercase ASCII term, so the predicate is exact. Each file inside the week contributes the cardinality of its `error` postings, read through the index cache. Files that cross a range boundary and the memtable are scanned and filtered. The result equals the result without the index.
 
-A prototype was measured on 10 million log rows with two indexed text columns in 20 SSTs, using the 34 queries whose results matched the unindexed table on both sides. Cold numbers are first queries after a restart with engine caches cleared; the baseline drifted between runs, so they show direction, not a ratio.
+A prototype was measured on 10 million log rows with two indexed text columns in 20 SSTs. The table uses the 34 queries whose results matched the unindexed table on both sides. A cold query is the first query after a restart with engine caches cleared. The cold baseline drifted between runs, so cold numbers show direction, not a ratio.
 
 | Query group | v1.2.1 with Tantivy | Native |
 |---|---:|---:|
@@ -116,47 +117,45 @@ A prototype was measured on 10 million log rows with two indexed text columns in
 | Row fetch (8), hot | 120 ms | 103 ms |
 | All 34, cold | 16,172 ms | 1,541 ms |
 
-About 96% of the hot-query saving comes from index-only counting. Queries that still read rows gain little, which is the expected shape: the index changes how much is read, not how fast a row is filtered.
+Index-only counting accounts for about 96% of the hot-query saving. Queries that still read rows gain little, because the index reduces the rows read, not the cost of filtering a row.
 
 # Benefits and Drawbacks
 
 Benefits:
 
-- **One semantics.** The index, the planner and row evaluation agree on what a term match is, so the presence of an index never changes a result.
-- **Queries answered by the index.** Counting over logs stops depending on data size. Object storage requests fall with it: 9,117 → 3,170 GETs over the 34 queries above.
-- **Less to own.** The Tantivy crates, its directory bridge, and its separate cache and memory accounting go away. The native index reuses Puffin, the index cache, intermediate files and the tokenizer that Bloom already uses.
-- **Faster writes than Tantivy.** In the same SQL insert-and-flush test, throughput rose 20% and server CPU fell 17%.
+- The index, the planner, and row evaluation use the same definition of a term match, so an index never changes a result.
+- Counts over covered files read no data pages. Over the 34 queries in the [Worked example](#worked-example), object storage GETs fell from 9,117 to 3,170.
+- The Tantivy crates, the directory bridge, and the separate cache and memory accounting are removed. The native index uses Puffin, the index cache, intermediate files, and the tokenizer that Bloom already uses.
+- Writes are faster than with Tantivy. In a SQL insert-and-flush test, throughput rose 20% and server CPU fell 17%.
 
 Drawbacks:
 
-- **Size.** Exact postings are much larger than a Bloom filter. On a 64-million-row application log, the native index was 46% of the Parquet size, against 2.5% for Bloom. This is why Bloom stays the default and the native index is opt-in per column.
-- **Compaction memory.** Large compactions build large indexes. Spilling bounds the posting buffer, but the term directories and concurrent builds still need a global memory budget, as Bloom has.
-- **Limited exactness.** Only whole tokenizer terms are exact. Substrings, single Han characters, and phrases are rechecked, and users must know that `matches_term(lower(col), ...)` is the fast form.
-- **A semantic change.** `matches` results change where the old rule disagreed with term semantics. Users relying on substring behavior must use `LIKE`.
-- **A two-version rollout.** The write switch waits one release after the read support ships.
+- Postings are much larger than a Bloom filter. On a 64-million-row application log, the native index was 46% of the Parquet size, and Bloom was 2.5%. Bloom therefore remains the default, and the native index is configured per column.
+- Large compactions build large indexes. Spilling limits the posting buffer, but the term directories and concurrent builds still need a global memory budget, as Bloom has.
+- Only whole tokens are exact. Substrings, single Han characters, and phrases are evaluated again, and users need to write `matches_term(lower(col), ...)` to get the exact path.
+- `matches` results change where the old rule disagreed with term semantics. Queries that rely on substring matching need `LIKE`.
+- After a rollback to v1.2, queries on native-indexed columns scan the column until the files are rewritten.
 
 # Implementation Plan
 
-1. Fix the semantics in tests first: `matches_term`, `matches`, `NULL`, case, Unicode and Han terms, checked against unindexed results across old files, mixed files, memtables, compaction, and rollback.
-2. Ship the native reader and its cache, with per-file fallback, while still writing Tantivy.
-3. Switch columns configured with `backend = 'tantivy'` to write native postings with a bounded writer, then remove the Tantivy writer and dependency.
+1. Fix the semantics in tests first: `matches_term`, `matches`, `NULL`, case, Unicode, and Han terms, checked against unindexed results across old files, mixed files, memtables, and compaction.
+2. Add the native reader, writer, and cache with per-file fallback, and the `inverted` backend name. Add a compatibility test that rolls back to v1.2 and checks that it opens the tables and returns its unindexed results.
+3. Remove the Tantivy writer, reader, and dependency.
 4. Add index-only `COUNT` behind the per-file exactness checks, with distributed partial counts and row-level tests.
 
 # Alternatives
 
-**Keep Tantivy and fix its semantics.** Tantivy's tokenizer could be replaced with ours, and its doc ids mapped to row ids. The index would then be exact, but GreptimeDB would still own a second storage, segment and merge model inside every SST, bridged into Puffin and the cache. The native postings needed for exactness are a small part of Tantivy; the rest is what we would be maintaining for nothing.
+Keep Tantivy and change its semantics. Tantivy can use our tokenizer, and its document ids can map to row ids. The index would then be exact, but every SST would still carry a second storage, segment, and merge model, bridged into Puffin and the cache. Exactness needs only the postings, which are a small part of Tantivy.
 
-**Use Bloom only.** Bloom answers "may contain" per range of rows. It cannot be made exact and cannot count. Keeping only Bloom leaves every log count proportional to the data scanned.
+Use Bloom only. Bloom tells whether a range of rows may contain a term. It can't be exact and can't count, so every count still reads the data.
 
-**Store term counts instead of postings.** A per-file table of term counts is smaller and answers single-term `COUNT`, and an early prototype did this. It cannot combine terms with `AND` or `NOT`, cannot narrow a row fetch, and must be dropped when its budget overflows. Postings give counts by cardinality and serve every other query too.
+Store term counts instead of postings. A per-file table of term counts is smaller and answers a single-term `COUNT`. An early prototype did this. Counts can't combine terms with `AND` or `NOT`, can't narrow a row fetch, and are dropped when they exceed their budget. Postings give counts as cardinalities and serve the other queries as well.
 
-**Store positions by default.** Positions would let phrase queries skip the recheck. A prototype showed exact phrase answers, but the index grew by 15% to 31% and build time by 19%. Phrase queries are rare enough that this should be an opt-in per column, decided separately.
+Store positions by default. With positions, phrase queries can skip the recheck. A prototype answered the tested phrases exactly, but the index grew by 15% to 31% and build time by 19%. Positions are better left as a per-column option, decided separately.
 
 # Open Questions
 
-- Should the native index get its own backend name, such as `backend = 'inverted'`, with `'tantivy'` kept as an alias, or should `'tantivy'` simply mean the native index from now on?
-- Which rollback floor do we commit to before the write switch, and how is it enforced?
-- Should Han terms of other lengths become exact once positions exist, or stay rechecked?
+- With positions, should Han terms of other lengths become exact?
 
 # Future Work
 
