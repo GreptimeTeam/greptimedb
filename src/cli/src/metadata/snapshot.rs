@@ -319,6 +319,7 @@ mod tests {
     use common_meta::kv_backend::KvBackend;
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use common_meta::rpc::store::PutRequest;
+    use log_store::raft_engine::RaftEngineBackend;
     use object_store::ObjectStore;
 
     use super::*;
@@ -553,9 +554,9 @@ mod tests {
         }
         // Waits for the raft engine release the file lock.
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let kv = standalone::build_metadata_kvbackend(
+        let kv = RaftEngineBackend::try_open_with_cfg(
             metadata_path.display().to_string(),
-            Default::default(),
+            &Default::default(),
         )
         .unwrap();
 
@@ -570,9 +571,9 @@ mod tests {
         let root = temp_dir.path().display().to_string();
         let metadata_path = temp_dir.path().join("metadata");
         {
-            let kv = standalone::build_metadata_kvbackend(
+            let kv = RaftEngineBackend::try_open_with_cfg(
                 metadata_path.to_string_lossy().to_string(),
-                Default::default(),
+                &Default::default(),
             )
             .unwrap();
             kv.put(
