@@ -1984,8 +1984,13 @@ mod tests {
             let (disk, async_deletions) = tracked_disk(directory.path(), {
                 let token = token.clone();
                 move || {
-                    if barrier.wait().is_leader() && cancel {
-                        token.cancel();
+                    let is_leader = barrier.wait().is_leader();
+                    if cancel {
+                        if is_leader {
+                            token.cancel();
+                        }
+                        // No worker may take another table before the cancellation.
+                        barrier.wait();
                     }
                 }
             });
