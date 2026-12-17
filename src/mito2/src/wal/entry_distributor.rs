@@ -459,6 +459,10 @@ mod tests {
         assert!(yielded.load(Ordering::Relaxed) < LongRawEntryReader::LEN);
     }
 
+    async fn entry_ids(entries: WalEntryStream<'_>) -> Vec<EntryId> {
+        entries.map_ok(|(id, _)| id).try_collect().await.unwrap()
+    }
+
     #[tokio::test]
     async fn test_entries_over_the_budget_wait_for_the_region_to_write() {
         let provider = Provider::kafka_provider("my_topic".to_string());
@@ -487,9 +491,9 @@ mod tests {
         assert!(distribution.as_mut().now_or_never().is_none());
         assert!(other.next().now_or_never().is_none());
 
-        let rest = async { tokio::join!(slow.count(), other.count(), distribution) };
+        let rest = async { tokio::join!(entry_ids(slow), entry_ids(other), distribution) };
         let rest = tokio::time::timeout(Duration::from_secs(10), rest).await;
-        assert_eq!((0, 1, ()), rest.unwrap());
+        assert_eq!((vec![], vec![1], ()), rest.unwrap());
     }
 
     #[tokio::test]
@@ -533,9 +537,9 @@ mod tests {
         assert!(distribution.as_mut().now_or_never().is_none());
         assert!(other.next().now_or_never().is_none());
 
-        let rest = async { tokio::join!(slow.count(), other.count(), distribution) };
+        let rest = async { tokio::join!(entry_ids(slow), entry_ids(other), distribution) };
         let rest = tokio::time::timeout(Duration::from_secs(10), rest).await;
-        assert_eq!((0, 1, ()), rest.unwrap());
+        assert_eq!((vec![], vec![2], ()), rest.unwrap());
     }
 
     #[tokio::test]
