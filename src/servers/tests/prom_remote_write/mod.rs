@@ -75,7 +75,7 @@ fn check_deserialized(
 
 #[test]
 fn test_decode_write_request() {
-    let data = include_bytes!("../benches/write_request.pb.data").as_slice();
+    let data = include_bytes!("../../benches/write_request.pb.data").as_slice();
 
     let (expected_rows, expected_samples) =
         to_grpc_row_insert_requests(&WriteRequest::decode(data).unwrap()).unwrap();

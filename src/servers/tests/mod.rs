@@ -47,7 +47,7 @@ mod http;
 mod interceptor;
 mod mysql;
 mod postgres;
-mod prom_remote_write_test;
+mod prom_remote_write;
 mod prom_remote_write_v2_test;
 mod tls;
 
