@@ -79,7 +79,8 @@ pub struct JoinScanBoundsOptions {
 impl Default for JoinScanBoundsOptions {
     fn default() -> Self {
         Self {
-            enabled: true,
+            // Planning pays for the RPCs even when the join keeps its original build side.
+            enabled: false,
             timeout: DEFAULT_JOIN_SCAN_BOUNDS_TIMEOUT,
             max_work_units: DEFAULT_JOIN_SCAN_BOUNDS_MAX_WORK_UNITS,
             max_concurrent_peers: DEFAULT_JOIN_SCAN_BOUNDS_MAX_CONCURRENT_PEERS,
@@ -322,11 +323,7 @@ pub(crate) fn build_join_scan_bounds_query_scope(
     session_state: &SessionState,
 ) -> Option<Arc<JoinScanBoundsQueryScope>> {
     let config = session_state.config_options();
-    let options = config
-        .extensions
-        .get::<JoinScanBoundsOptions>()
-        .cloned()
-        .unwrap_or_default();
+    let options = config.extensions.get::<JoinScanBoundsOptions>()?;
     if !options.enabled || options.timeout.is_zero() || options.max_work_units == 0 {
         return None;
     }
@@ -1288,8 +1285,18 @@ mod tests {
         .with_remote_dyn_filter_producer_id(RemoteDynFilterProducerId::new(1))
         .into_logical_plan();
 
-        let cfg = SessionConfig::new().with_target_partitions(4);
-        let state = SessionStateBuilder::new().with_config(cfg).build();
+        let mut cfg = SessionConfig::new().with_target_partitions(4);
+        let mut enabled = cfg.clone();
+        enabled
+            .options_mut()
+            .extensions
+            .insert(JoinScanBoundsOptions {
+                enabled: true,
+                ..Default::default()
+            });
+        let state = SessionStateBuilder::new()
+            .with_config(enabled.clone())
+            .build();
         assert!(build_join_scan_bounds_query_scope(&plain_select, &state).is_none());
 
         // Build a valid 2-occurrence Self-Join plan.
@@ -1332,7 +1339,16 @@ mod tests {
             .build()
             .unwrap();
 
-        // Enabled by default -> admits both self-join occurrences.
+        // Both an absent extension and the default options must skip planning RPCs.
+        let unset = SessionStateBuilder::new().with_config(cfg.clone()).build();
+        assert!(build_join_scan_bounds_query_scope(&self_join, &unset).is_none());
+        cfg.options_mut()
+            .extensions
+            .insert(JoinScanBoundsOptions::default());
+        let disabled = SessionStateBuilder::new().with_config(cfg).build();
+        assert!(build_join_scan_bounds_query_scope(&self_join, &disabled).is_none());
+
+        // Explicit opt-in admits both self-join occurrences.
         let scope = build_join_scan_bounds_query_scope(&self_join, &state)
             .expect("self-join should be admitted");
         assert!(scope.contains(MergeScanOccurrenceKey::ProducerId(
@@ -1345,26 +1361,14 @@ mod tests {
         for (parallelism, reorder, repartition) in
             [(1, true, true), (4, false, true), (4, true, false)]
         {
-            let mut cfg = SessionConfig::new().with_target_partitions(parallelism);
+            let mut cfg = enabled.clone().with_target_partitions(parallelism);
             cfg.options_mut().optimizer.join_reordering = reorder;
             cfg.options_mut().optimizer.repartition_joins = repartition;
             let state = SessionStateBuilder::new().with_config(cfg).build();
             assert!(build_join_scan_bounds_query_scope(&self_join, &state).is_none());
         }
 
-        // 2. Option disabled -> None (0 RPCs).
-        let mut disabled_cfg = SessionConfig::new().with_target_partitions(4);
-        disabled_cfg
-            .options_mut()
-            .extensions
-            .insert(JoinScanBoundsOptions {
-                enabled: false,
-                ..Default::default()
-            });
-        let disabled_state = SessionStateBuilder::new().with_config(disabled_cfg).build();
-        assert!(build_join_scan_bounds_query_scope(&self_join, &disabled_state).is_none());
-
-        // 3. CTE Aggregate + LIMIT 5 join (`cte_join_build_side`) -> None (0 RPCs).
+        // 2. CTE Aggregate + LIMIT 5 join (`cte_join_build_side`) -> None (0 RPCs).
         let cte_agg = MergeScanLogicalPlan::new(
             LogicalPlanBuilder::scan("events", src.clone(), None)
                 .unwrap()
@@ -1405,7 +1409,7 @@ mod tests {
             .unwrap();
         assert!(build_join_scan_bounds_query_scope(&cte_join, &state).is_none());
 
-        // 4. Read fences: snapshot_seqs, sst_min_sequences, FlowQueryExtensions, malformed flow ext -> None!
+        // 3. Read fences must skip collection even when the option is enabled.
         let snap_ctx = QueryContext::arc();
         snap_ctx.set_snapshot(RegionId::new(100, 0).as_u64(), 99);
         assert!(query_context_has_read_fences(&snap_ctx));
