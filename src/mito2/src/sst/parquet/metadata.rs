@@ -60,7 +60,7 @@ const DEFAULT_PREFETCH_SIZE: u64 = 64 * 1024;
 /// Original byte ranges retained between Skip and Optional for a single SST scan.
 /// The tail may also contain the offset index, which the Parquet reader can reuse.
 #[derive(Default)]
-pub(super) struct FooterReads {
+pub(crate) struct FooterReads {
     file_size: Option<u64>,
     ranges: Vec<(Range<u64>, Bytes)>,
 }
@@ -112,7 +112,7 @@ impl<'a> MetadataLoader<'a> {
         self.load_with_footer(cache_metrics, None).await
     }
 
-    pub(super) async fn load_with_footer(
+    pub(crate) async fn load_with_footer(
         &self,
         cache_metrics: &mut MetadataCacheMetrics,
         mut footer: Option<&mut FooterReads>,
