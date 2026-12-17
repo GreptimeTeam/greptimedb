@@ -1,0 +1,21 @@
+src/servers/tests/mod.rs
+  s_65c3d8db9d2f8f::t_21fca7391ff5d5 50
+src/servers/tests/prom_remote_write/mod.rs
+  s_65c3d8db9d2f8f::t_94a687d6f55467 78
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c1e6d89aaabba12c0af10a05ddb2cdcf5aa3412f",
+  "prompts": {},
+  "sessions": {
+    "s_65c3d8db9d2f8f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a62-47be-7b83-b16c-0214dccc49a8",
+        "model": "unknown"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
