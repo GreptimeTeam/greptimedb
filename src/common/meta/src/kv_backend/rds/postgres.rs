@@ -20,10 +20,10 @@ use std::sync::Arc;
 use common_telemetry::debug;
 use deadpool_postgres::{Config, Pool, Runtime};
 // TLS-related imports (feature-gated)
-use rustls::ClientConfig;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::ParsedCertificate;
+use rustls::{ClientConfig, ConfigBuilder, WantsVerifier};
 use rustls::{DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use rustls_pemfile::{certs, private_key};
 use snafu::ResultExt;
@@ -335,6 +335,19 @@ pub type PgStore = RdsStore<PgClient, PgExecutorFactory, PgSqlTemplateSet>;
 
 /// Creates a PostgreSQL TLS connector based on the provided configuration.
 ///
+/// Starts a `ClientConfig` with the aws-lc-rs crypto provider instead of the
+/// process-level default; rustls 0.23.49 deprecates `ClientConfig::builder()`.
+fn client_config_builder() -> Result<ConfigBuilder<ClientConfig, WantsVerifier>> {
+    ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| {
+            PostgresTlsConfigSnafu {
+                reason: format!("Failed to build TLS client config: {e}"),
+            }
+            .build()
+        })
+}
+
 /// This function creates a rustls-based TLS connector for PostgreSQL connections,
 /// following PostgreSQL's TLS mode specifications exactly:
 ///
@@ -363,7 +376,7 @@ pub fn create_postgres_tls_connector(tls_config: &TlsOption) -> Result<MakeRustl
         TlsMode::Prefer | TlsMode::Require => {
             // For Prefer/Require: Accept any certificate (no verification)
             let verifier = Arc::new(AcceptAnyVerifier);
-            ClientConfig::builder()
+            client_config_builder()?
                 .dangerous()
                 .with_custom_certificate_verifier(verifier)
         }
@@ -371,13 +384,13 @@ pub fn create_postgres_tls_connector(tls_config: &TlsOption) -> Result<MakeRustl
             // For VerifyCa: Verify server cert against CA store, but skip hostname verification
             let ca_store = load_ca(&tls_config.ca_cert_path)?;
             let verifier = Arc::new(NoHostnameVerification { roots: ca_store });
-            ClientConfig::builder()
+            client_config_builder()?
                 .dangerous()
                 .with_custom_certificate_verifier(verifier)
         }
         TlsMode::VerifyFull => {
             let ca_store = load_ca(&tls_config.ca_cert_path)?;
-            ClientConfig::builder().with_root_certificates(ca_store)
+            client_config_builder()?.with_root_certificates(ca_store)
         }
     };
 

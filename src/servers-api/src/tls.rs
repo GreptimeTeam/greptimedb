@@ -174,10 +174,18 @@ impl TlsOption {
         };
 
         // TODO(SSebo): with_client_cert_verifier if TlsMode is Required.
-        let config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(cert, key)
-            .map_err(|err| std::io::Error::new(ErrorKind::InvalidInput, err))?;
+        //
+        // The provider is passed explicitly instead of relying on the process-level
+        // default (vrl still compiles `ring` in as a second provider), and rustls 0.23.49
+        // deprecates `ServerConfig::builder()`.
+        let config = ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|err| std::io::Error::new(ErrorKind::InvalidInput, err))?
+        .with_no_client_auth()
+        .with_single_cert(cert, key)
+        .map_err(|err| std::io::Error::new(ErrorKind::InvalidInput, err))?;
 
         Ok(Some(config))
     }

@@ -283,7 +283,7 @@ rust_decimal = "1.33"
 # `ClientConfig::builder()` rely on the process-level default installed by
 # `servers_api::install_default_crypto_provider()`; workspace code passes the provider
 # explicitly.
-rustls = { version = "0.23.46", default-features = false, features = [
+rustls = { version = "0.23.49", default-features = false, features = [
     "aws_lc_rs",
     "logging",
     "std",
