@@ -934,6 +934,114 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum CancelIndex {
+        BeforeClose,
+        AfterClose,
+    }
+
+    struct CancellingWriter {
+        writer: ObservedWriter,
+        token: CancellationToken,
+        cancel: CancelIndex,
+        arrays: usize,
+    }
+
+    impl oio::Write for CancellingWriter {
+        async fn write(&mut self, bytes: object_store::Buffer) -> object_store::Result<()> {
+            // The `tables` array is the second and last one, so its end follows the
+            // last check before the one that guards the close.
+            self.arrays += usize::from(bytes.to_bytes().as_ref() == b"]");
+            if self.cancel == CancelIndex::BeforeClose && self.arrays == 2 {
+                self.token.cancel();
+            }
+            self.writer.write(bytes).await
+        }
+
+        async fn close(&mut self) -> object_store::Result<Metadata> {
+            let metadata = self.writer.close().await?;
+            self.token.cancel();
+            Ok(metadata)
+        }
+
+        async fn abort(&mut self) -> object_store::Result<()> {
+            self.writer.abort().await
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_around_index_close_removes_only_an_unpublished_index() {
+        for cancel in [CancelIndex::BeforeClose, CancelIndex::AfterClose] {
+            let directory = common_test_util::temp_dir::create_temp_dir("packed-index-cancel");
+            let observations = Arc::new(std::sync::Mutex::new(WriterObservations::default()));
+            let token = CancellationToken::new();
+            let factory: MockWriterFactory = Arc::new({
+                let observations = Arc::downgrade(&observations);
+                let token = token.clone();
+                move |path, _, writer| {
+                    if path.trim_start_matches('/') != PACK_INDEX_FILE {
+                        return writer;
+                    }
+                    Box::new(CancellingWriter {
+                        writer: ObservedWriter::new(writer, observations.upgrade().unwrap()),
+                        token: token.clone(),
+                        cancel,
+                        arrays: 0,
+                    })
+                }
+            });
+            let store = object_store::secure_fs::SecureFsRoot::open(directory.path())
+                .unwrap()
+                .build_operator()
+                .layer(
+                    MockLayerBuilder::default()
+                        .writer_factory(factory)
+                        .build()
+                        .unwrap(),
+                );
+            // Parts of one byte submit the index while it is written.
+            let limits = UploadLimits {
+                part: 1,
+                object: 1024,
+            };
+            let shared = PackedWriter::with_limits(store.clone(), limits);
+            let mut table = PackedTableWriter::new(shared.clone(), "t".into(), 0, false);
+            table.write(Bytes::from_static(&[7; 12])).await.unwrap();
+            table.finish(1, None).await.unwrap();
+
+            let error = shared.finish(&token).await.unwrap_err();
+            assert!(
+                matches!(error, error::Error::ParquetWriteCancelled { .. }),
+                "{error:?}"
+            );
+            {
+                let observations = observations.lock().unwrap();
+                let calls = (observations.close_calls, observations.abort_calls);
+                match cancel {
+                    CancelIndex::BeforeClose => assert_eq!(calls, (0, 1)),
+                    CancelIndex::AfterClose => assert_eq!(calls, (1, 0)),
+                }
+            }
+            match cancel {
+                CancelIndex::BeforeClose => assert!(!store.exists(PACK_INDEX_FILE).await.unwrap()),
+                CancelIndex::AfterClose => {
+                    let index = store.read(PACK_INDEX_FILE).await.unwrap().to_bytes();
+                    let index: PackIndex = serde_json::from_slice(&index).unwrap();
+                    index.validate_membership(["t"]).unwrap();
+                }
+            }
+
+            // Neither the index writer nor a lock outlives the failed finish.
+            assert_eq!(Arc::strong_count(&observations), 1);
+            assert!(shared.index.try_lock().is_ok());
+            shared.abort().await.unwrap();
+            assert_eq!(
+                store.read("pack-000000.bin").await.unwrap().to_bytes(),
+                Bytes::from_static(&[7; 12])
+            );
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn upload_open_does_not_block_independent_table_writers() {
         for (paused_path, first_ordinary) in [("table-1.parquet", true), ("pack-000000.bin", false)]
