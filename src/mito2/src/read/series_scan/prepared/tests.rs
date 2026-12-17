@@ -1884,12 +1884,12 @@ async fn narthex_id_only_samples_require_a_readable_series_index(#[case] stream_
     );
     *failed_path.lock().unwrap() = path;
     let error = match engine.scan_to_stream(id, ScanRequest::default()).await {
-        Err(error) => error.to_string(),
-        Ok(stream) => common_recordbatch::RecordBatches::try_collect(stream)
-            .await
-            .err()
-            .expect("ID-only samples cannot recover missing labels")
-            .to_string(),
+        Err(error) => format!("{error:?}"),
+        Ok(stream) => {
+            let error = common_recordbatch::RecordBatches::try_collect(stream)
+                .await.err().expect("ID-only samples cannot recover missing labels");
+            format!("{error:?}")
+        }
     };
     assert!(error.contains("series index unavailable"), "{error}");
     assert!(failures.load(std::sync::atomic::Ordering::Relaxed) > 0);

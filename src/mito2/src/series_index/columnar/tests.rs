@@ -325,8 +325,8 @@ async fn full_key_reader_reconstructs_sparse_keys_and_counts() {
         .unwrap();
     let keys = [
         new_sparse_primary_key(&[], &meta, 1, 7),
-        new_sparse_primary_key(&[""], &meta, 1, 7),
-        new_sparse_primary_key(&["", "west"], &meta, 1, 7),
+        new_sparse_primary_key(&[""], &meta, 1, 8),
+        new_sparse_primary_key(&["", "west"], &meta, 1, 9),
         // The next table has a whole block without a tag_1 chunk.
         new_sparse_primary_key(&["api"], &meta, 2, 7),
     ];
