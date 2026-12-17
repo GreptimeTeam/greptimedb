@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::ops::Range;
 use std::result::Result as StdResult;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -55,6 +56,14 @@ pub fn has_deduped_sst_marker(metadata: &ParquetMetaData) -> bool {
 
 /// The estimated size of the footer and metadata need to read from the end of parquet file.
 const DEFAULT_PREFETCH_SIZE: u64 = 64 * 1024;
+
+/// Original byte ranges retained between Skip and Optional for a single SST scan.
+/// The tail may also contain the offset index, which the Parquet reader can reuse.
+#[derive(Default)]
+pub(super) struct FooterReads {
+    file_size: Option<u64>,
+    ranges: Vec<(Range<u64>, Bytes)>,
+}
 
 pub struct MetadataLoader<'a> {
     // An object store that supports async read
@@ -100,8 +109,22 @@ impl<'a> MetadataLoader<'a> {
     }
 
     pub async fn load(&self, cache_metrics: &mut MetadataCacheMetrics) -> Result<ParquetMetaData> {
+        self.load_with_footer(cache_metrics, None).await
+    }
+
+    pub(super) async fn load_with_footer(
+        &self,
+        cache_metrics: &mut MetadataCacheMetrics,
+        mut footer: Option<&mut FooterReads>,
+    ) -> Result<ParquetMetaData> {
         let path = self.file_path;
-        let file_size = self.get_file_size().await?;
+        let file_size = match &mut footer {
+            Some(f) => match f.file_size {
+                Some(size) => size,
+                None => *f.file_size.insert(self.get_file_size().await?),
+            },
+            None => self.get_file_size().await?,
+        };
         let reader = ParquetMetaDataReader::new()
             .with_prefetch_hint(Some(DEFAULT_PREFETCH_SIZE as usize))
             // Mito uses offset indexes to translate row selections into byte ranges. It does not
@@ -111,11 +134,18 @@ impl<'a> MetadataLoader<'a> {
 
         let num_reads = AtomicUsize::new(0);
         let bytes_read = AtomicU64::new(0);
+        let replay = if self.page_index_policy == PageIndexPolicy::Optional {
+            footer.take().map(std::mem::take)
+        } else {
+            None
+        };
         let fetch = ObjectStoreFetch {
             object_store: &self.object_store,
             file_path: self.file_path,
             num_reads: &num_reads,
             bytes_read: &bytes_read,
+            replay,
+            capture: footer,
         };
 
         let metadata = reader
@@ -304,21 +334,32 @@ struct ObjectStoreFetch<'a> {
     file_path: &'a str,
     num_reads: &'a AtomicUsize,
     bytes_read: &'a AtomicU64,
+    replay: Option<FooterReads>,
+    capture: Option<&'a mut FooterReads>,
 }
 
 impl MetadataFetch for ObjectStoreFetch<'_> {
-    fn fetch(&mut self, range: std::ops::Range<u64>) -> BoxFuture<'_, ParquetResult<Bytes>> {
+    fn fetch(&mut self, range: Range<u64>) -> BoxFuture<'_, ParquetResult<Bytes>> {
         let bytes_to_read = range.end - range.start;
         async move {
+            if let Some(footer) = &self.replay
+                && let Some((_, bytes)) = footer.ranges.iter().find(|(r, _)| r == &range)
+            {
+                return Ok(bytes.clone());
+            }
             let data = self
                 .object_store
                 .read_with(self.file_path)
-                .range(range)
+                .range(range.clone())
                 .await
                 .map_err(|e| ParquetError::External(Box::new(e)))?;
             self.num_reads.fetch_add(1, Ordering::Relaxed);
             self.bytes_read.fetch_add(bytes_to_read, Ordering::Relaxed);
-            Ok(data.to_bytes())
+            let bytes = data.to_bytes();
+            if let Some(footer) = &mut self.capture {
+                footer.ranges.push((range, bytes.clone()));
+            }
+            Ok(bytes)
         }
         .boxed()
     }

@@ -83,7 +83,7 @@ use crate::sst::parquet::file_range::{
 use crate::sst::parquet::flat_format::{FlatReadFormat, primary_key_column_index};
 use crate::sst::parquet::format::{INTERNAL_COLUMN_NUM, need_override_sequence};
 use crate::sst::parquet::json_align::{AlignMode, JsonSchemaAligner, ProjectedRecordBatchStream};
-use crate::sst::parquet::metadata::MetadataLoader;
+use crate::sst::parquet::metadata::{FooterReads, MetadataLoader};
 use crate::sst::parquet::prefilter::{
     PrefilterContextBuilder, build_reader_filter_plan, execute_prefilter,
     has_cached_prefilter_result, identity_row_selection, prefilter_read_projection,
@@ -448,19 +448,21 @@ impl ParquetReaderBuilder {
         let file_size = self.file_handle.meta_ref().file_size;
 
         // Loads parquet metadata of the file.
-        let initial_page_index_policy = if self.defer_optional_page_index
-            && self.page_index_policy == PageIndexPolicy::Optional
-        {
+        let deferred =
+            self.defer_optional_page_index && self.page_index_policy == PageIndexPolicy::Optional;
+        let mut footer = deferred.then(FooterReads::default);
+        let initial_page_index_policy = if deferred {
             PageIndexPolicy::Skip
         } else {
             self.page_index_policy
         };
         let (sst_meta, mut cache_miss) = self
-            .read_parquet_metadata(
+            .read_parquet_metadata_with_footer(
                 &file_path,
                 file_size,
                 &mut metrics.metadata_cache_metrics,
                 initial_page_index_policy,
+                footer.as_mut(),
             )
             .await?;
         let mut parquet_meta = sst_meta.parquet_metadata();
@@ -575,23 +577,25 @@ impl ParquetReaderBuilder {
             &parquet_meta,
         );
 
-        if self.defer_optional_page_index
-            && self.page_index_policy == PageIndexPolicy::Optional
+        if deferred
             && (filter_plan.prefilter_builder.is_some()
                 || has_row_level_selection(&selection, &parquet_meta))
         {
             let (sst_meta, page_index_cache_miss) = self
-                .read_parquet_metadata(
+                .read_parquet_metadata_with_footer(
                     &file_path,
                     file_size,
                     &mut metrics.metadata_cache_metrics,
                     PageIndexPolicy::Optional,
+                    footer.as_mut(),
                 )
                 .await?;
             parquet_meta = sst_meta.parquet_metadata();
             parquet_metadata_size = sst_meta.parquet_metadata_size();
             cache_miss |= page_index_cache_miss;
         }
+
+        drop(footer);
 
         // Trigger background download if metadata had a cache miss and selection is not empty
         if cache_miss && !selection.is_empty() {
@@ -798,6 +802,24 @@ impl ParquetReaderBuilder {
         cache_metrics: &mut MetadataCacheMetrics,
         page_index_policy: PageIndexPolicy,
     ) -> Result<(Arc<CachedSstMeta>, bool)> {
+        self.read_parquet_metadata_with_footer(
+            file_path,
+            file_size,
+            cache_metrics,
+            page_index_policy,
+            None,
+        )
+        .await
+    }
+
+    async fn read_parquet_metadata_with_footer(
+        &self,
+        file_path: &str,
+        file_size: u64,
+        cache_metrics: &mut MetadataCacheMetrics,
+        page_index_policy: PageIndexPolicy,
+        footer: Option<&mut FooterReads>,
+    ) -> Result<(Arc<CachedSstMeta>, bool)> {
         let start = Instant::now();
         let _t = READ_STAGE_ELAPSED
             .with_label_values(&["read_parquet_metadata"])
@@ -826,6 +848,7 @@ impl ParquetReaderBuilder {
                         &mut loader_metrics,
                         page_index_policy,
                         observation,
+                        footer,
                     )
                     .await;
                 (
@@ -855,6 +878,7 @@ impl ParquetReaderBuilder {
         cache_metrics: &mut MetadataCacheMetrics,
         page_index_policy: PageIndexPolicy,
         observation: SstMetaObservation,
+        footer: Option<&mut FooterReads>,
     ) -> Result<(Arc<CachedSstMeta>, bool)> {
         let file_id = self.file_handle.file_id();
         // Tries to get from cache with metrics tracking.
@@ -870,7 +894,9 @@ impl ParquetReaderBuilder {
         let mut metadata_loader =
             MetadataLoader::new(self.object_store.clone(), file_path, file_size);
         metadata_loader.with_page_index_policy(page_index_policy);
-        let metadata = metadata_loader.load(cache_metrics).await?;
+        let metadata = metadata_loader
+            .load_with_footer(cache_metrics, footer)
+            .await?;
 
         let decoded = if self.cache_strategy.sst_meta_cache_enabled() {
             let metadata = prepare_sst_meta(
@@ -2746,6 +2772,87 @@ mod tests {
         new_record_batch_with_custom_sequence, sst_file_handle, sst_region_metadata,
     };
 
+    #[rstest::rstest]
+    #[case(true, true, 0, 1)]
+    #[case(false, true, 0, 1)]
+    #[case(true, false, 0, 1)]
+    #[case(true, true, 65536, 3)]
+    #[tokio::test]
+    async fn test_deferred_offset_index_reuses_footer(
+        #[case] cache_enabled: bool,
+        #[case] has_index: bool,
+        #[case] padding: usize,
+        #[case] expected_reads: usize,
+    ) {
+        use parquet::file::metadata::KeyValue;
+        use parquet::file::properties::EnabledStatistics;
+
+        let source = crate::test_util::sst_util::sst_region_metadata_with_encoding(
+            PrimaryKeyEncoding::Sparse,
+        );
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .set_offset_index_disabled(!has_index)
+            .set_key_value_metadata(Some(vec![
+                KeyValue::new(
+                    crate::sst::parquet::PARQUET_METADATA_KEY.to_string(),
+                    source.to_json().unwrap(),
+                ),
+                KeyValue::new("padding".to_string(), "x".repeat(padding)),
+            ]))
+            .build();
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let predicate = Predicate::new(vec![
+            col("tag_1").eq(lit("x")),
+            col("field_0").gt(lit(1_u64)),
+        ]);
+        let (fixture, metadata) = prefilter_test_builder_with(
+            store.clone(),
+            3,
+            2,
+            PageIndexPolicy::Skip,
+            Some(props),
+            predicate.clone(),
+            CacheStrategy::Disabled,
+        )
+        .await;
+        let cache = if cache_enabled {
+            CacheStrategy::EnableAll(Arc::new(
+                CacheManager::builder()
+                    .sst_meta_cache_size(1024 * 1024)
+                    .build(),
+            ))
+        } else {
+            CacheStrategy::Disabled
+        };
+        let builder = ParquetReaderBuilder::new(
+            "prefilter_test".into(),
+            PathType::Bare,
+            fixture.file_handle.clone(),
+            store,
+        )
+        .expected_metadata(Some(metadata))
+        .cache(cache)
+        .predicate(Some(predicate))
+        .enable_predicate_prefilter(true)
+        .deferred_optional_page_index();
+
+        let mut metrics = ReaderMetrics::default();
+        let (context, _) = builder
+            .build_reader_input(&mut metrics)
+            .await
+            .unwrap()
+            .unwrap();
+        let reader = context.reader_builder();
+        assert!(reader.has_predicate_prefilter());
+        assert_eq!(
+            has_index,
+            reader.parquet_metadata().offset_index().is_some()
+        );
+        // Small files fit in the tail. Large footers need the tail, metadata and offset index.
+        assert_eq!(expected_reads, metrics.metadata_cache_metrics.num_reads);
+    }
+
     #[tokio::test]
     async fn test_shared_file_metadata_resolution_counts_without_duplicate_io() {
         use crate::cache::file_cache::{FileType, IndexKey, IndexValue};
@@ -2947,6 +3054,7 @@ mod tests {
                                         &mut metrics,
                                         PageIndexPolicy::Skip,
                                         observation,
+                                        None,
                                     )
                                     .await
                             };
