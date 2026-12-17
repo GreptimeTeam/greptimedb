@@ -53,7 +53,8 @@ use crate::test_util::{TestEnv, new_noop_file_purger};
 
 #[test]
 fn reuse_only_small_level_one_encoders() {
-    let limit = 256 * 1024;
+    assert_eq!(ColumnarSeriesFormat::default().zstd_level, 1);
+    let limit = codec::REUSABLE_INPUT_BYTES;
     let before = codec::encoders_built();
     for (level, len, created) in [
         (3, 1024, 0),

@@ -14,7 +14,7 @@
 
 //! Bounded, explicit wire codecs. Encoding and compression have independent IDs.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use crate::error::Result;
@@ -41,6 +41,8 @@ pub(crate) fn compress(bytes: &[u8], compression: Compression, level: i32) -> Re
         Compression::None => Ok(bytes.to_vec()),
         Compression::Zstd => {
             let encode = || -> std::io::Result<Vec<u8>> {
+                // Level 1 matches ColumnarSeriesFormat::default().zstd_level.
+                // Other levels must not reuse a compressor configured for level 1.
                 if level != 1 || bytes.len() > REUSABLE_INPUT_BYTES {
                     let mut encoder = zstd::stream::Encoder::new(Vec::new(), level)?;
                     encoder.include_checksum(false)?;
@@ -96,21 +98,23 @@ pub(crate) const MODERN_FRAME_MAGIC: &[u8] = &[0x28, 0xB5, 0x2F, 0xFD];
 const RETAINED_CONTEXT_BYTES: usize = 256 * 1024;
 
 // Only reuse the default level for small columns to bound retained workspace.
-const REUSABLE_INPUT_BYTES: usize = 256 * 1024;
+pub(super) const REUSABLE_INPUT_BYTES: usize = 256 * 1024;
 
 std::thread_local! {
     static ENCODER: Cell<Option<zstd::bulk::Compressor<'static>>> = const { Cell::new(None) };
-    static PAYLOAD_CONTEXT: std::cell::RefCell<Option<zstd::zstd_safe::DCtx<'static>>> =
-        const { std::cell::RefCell::new(None) };
+    static PAYLOAD_CONTEXT: RefCell<Option<zstd::zstd_safe::DCtx<'static>>> =
+        const { RefCell::new(None) };
 }
 
 #[cfg(test)]
 std::thread_local! {
+    /// Compression contexts created on the current test thread.
     static ENCODERS_BUILT: Cell<usize> = const { Cell::new(0) };
     /// Decompression contexts created on the current test thread.
-    static CONTEXTS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CONTEXTS_BUILT: Cell<usize> = const { Cell::new(0) };
 }
 
+/// Test-only: compression contexts this thread has built so far.
 #[cfg(test)]
 pub(crate) fn encoders_built() -> usize {
     ENCODERS_BUILT.get()
@@ -119,7 +123,7 @@ pub(crate) fn encoders_built() -> usize {
 /// Test-only: decompression contexts this thread has built so far.
 #[cfg(test)]
 pub(crate) fn contexts_built() -> usize {
-    CONTEXTS_BUILT.with(std::cell::Cell::get)
+    CONTEXTS_BUILT.with(Cell::get)
 }
 
 /// Output scratch for decoding series and sample payloads. The decompression context is
