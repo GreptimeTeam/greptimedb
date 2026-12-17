@@ -4502,6 +4502,7 @@ mod tests {
         );
         // The edit kind is recorded with the state, even without staging partition info.
         assert!(region.in_staging_session());
+        assert!(region.should_abort_index());
         assert!(!region.can_run_series_index_maintenance());
 
         let output = FileMeta {
