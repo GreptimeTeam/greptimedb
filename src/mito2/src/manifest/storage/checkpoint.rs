@@ -59,6 +59,13 @@ impl CheckpointMetadata {
     }
 }
 
+/// The encoded checkpoint and its pointer, neither written to storage yet.
+pub(crate) struct PreparedCheckpoint {
+    path: String,
+    data: Vec<u8>,
+    metadata: CheckpointMetadata,
+}
+
 /// Handle checkpoint storage operations.
 #[derive(Debug, Clone)]
 pub(crate) struct CheckpointStorage<T: Tracker> {
@@ -303,24 +310,45 @@ impl<T: Tracker> CheckpointStorage<T> {
         Ok(())
     }
 
-    /// Save the checkpoint manifest file.
-    pub(crate) async fn save_checkpoint(
+    /// Prepares a checkpoint without making it visible to recovery.
+    pub(crate) async fn prepare_checkpoint(
         &self,
         version: ManifestVersion,
-        bytes: &[u8],
-    ) -> Result<()> {
+        bytes: Vec<u8>,
+    ) -> Result<PreparedCheckpoint> {
         let path = self.checkpoint_file_path(version);
-        let data = self
-            .compress_type
-            .encode(bytes)
-            .await
-            .context(CompressObjectSnafu {
-                compress_type: self.compress_type,
-                path: &path,
-            })?;
-        let checkpoint_size = data.len();
-        let checksum = checkpoint_checksum(bytes);
+        let metadata = CheckpointMetadata {
+            size: bytes.len(),
+            version,
+            checksum: Some(checkpoint_checksum(&bytes)),
+            extend_metadata: HashMap::new(),
+        };
+        let data = if self.compress_type.is_compressed() {
+            self.compress_type
+                .encode(bytes.as_slice())
+                .await
+                .context(CompressObjectSnafu {
+                    compress_type: self.compress_type,
+                    path: &path,
+                })?
+        } else {
+            bytes
+        };
+        Ok(PreparedCheckpoint {
+            path,
+            data,
+            metadata,
+        })
+    }
 
+    /// Writes the checkpoint object, then updates the checkpoint pointer.
+    pub(crate) async fn publish_checkpoint(&self, checkpoint: PreparedCheckpoint) -> Result<()> {
+        let PreparedCheckpoint {
+            path,
+            data,
+            metadata,
+        } = checkpoint;
+        let checkpoint_size = data.len();
         write_and_put_cache(
             &self.object_store,
             self.manifest_cache.as_ref(),
@@ -329,28 +357,20 @@ impl<T: Tracker> CheckpointStorage<T> {
         )
         .await?;
 
-        // Because last checkpoint file only contain size and version, which is tiny, so we don't compress it.
         let last_checkpoint_path = self.last_checkpoint_path();
-
-        let checkpoint_metadata = CheckpointMetadata {
-            size: bytes.len(),
-            version,
-            checksum: Some(checksum),
-            extend_metadata: HashMap::new(),
-        };
-
         debug!(
             "Save checkpoint in path: {},  metadata: {:?}",
-            last_checkpoint_path, checkpoint_metadata
+            last_checkpoint_path, metadata
         );
 
-        let bytes = checkpoint_metadata.encode()?;
+        let bytes = metadata.encode()?;
         self.object_store
             .write(&last_checkpoint_path, bytes)
             .await
             .context(OpenDalSnafu)?;
 
-        self.size_tracker.record(version, checkpoint_size as u64);
+        self.size_tracker
+            .record(metadata.version, checkpoint_size as u64);
         Ok(())
     }
 }

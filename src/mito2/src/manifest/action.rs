@@ -15,6 +15,7 @@
 //! Defines [RegionMetaAction] related structs and [RegionCheckpoint].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -720,10 +721,16 @@ impl RegionCheckpoint {
         self.last_version
     }
 
+    /// Encodes this checkpoint as JSON.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let json = serde_json::to_string(&self).context(SerdeJsonSnafu)?;
+        let mut bytes = Vec::new();
+        self.encode_to(&mut bytes)?;
+        Ok(bytes)
+    }
 
-        Ok(json.into_bytes())
+    /// Writes the checkpoint to a sink that can stop a long encode.
+    pub(crate) fn encode_to(&self, writer: impl Write) -> Result<()> {
+        serde_json::to_writer(writer, self).context(SerdeJsonSnafu)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
