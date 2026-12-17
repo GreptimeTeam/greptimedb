@@ -180,7 +180,7 @@ pub struct RegionManifestManager {
     stopped: bool,
     /// A delta may have landed without being installed. A later successful commit
     /// can advance past it, so version equality alone no longer proves replay equivalence.
-    may_have_unapplied_delta: bool,
+    may_have_unapplied_manifest_update: bool,
 }
 
 /// Actions appended while a region is staging. They take no version and write nothing until
@@ -306,7 +306,7 @@ impl RegionManifestManager {
             staged: StagedActions::default(),
             stats: stats.clone(),
             stopped: false,
-            may_have_unapplied_delta: false,
+            may_have_unapplied_manifest_update: false,
         };
         Ok(manager)
     }
@@ -482,7 +482,7 @@ impl RegionManifestManager {
             staged: StagedActions::default(),
             stats: stats.clone(),
             stopped: false,
-            may_have_unapplied_delta: false,
+            may_have_unapplied_manifest_update: false,
         };
         Ok(Some(manager))
     }
@@ -761,7 +761,8 @@ impl RegionManifestManager {
             self.increase_version()
         };
         // Set this before awaiting storage: dropping the future can also lose a response.
-        let previous_uncertainty = std::mem::replace(&mut self.may_have_unapplied_delta, true);
+        let previous_uncertainty =
+            std::mem::replace(&mut self.may_have_unapplied_manifest_update, true);
         self.store.save(version, bytes).await?;
         if conditional {
             if must_verify() {
@@ -784,7 +785,7 @@ impl RegionManifestManager {
             .checkpointer
             .update_manifest_removed_files(new_manifest)?;
         self.manifest = Arc::new(updated_manifest);
-        self.may_have_unapplied_delta = previous_uncertainty;
+        self.may_have_unapplied_manifest_update = previous_uncertainty;
         if allow_checkpoint {
             self.checkpointer
                 .maybe_do_checkpoint(self.manifest.as_ref())
@@ -943,8 +944,8 @@ impl RegionManifestManager {
     }
 
     /// Returns the committed view only if no publication was left unresolved since open.
-    pub(crate) fn remap_snapshot(&self) -> Option<Arc<RegionManifest>> {
-        (!self.stopped && !self.may_have_unapplied_delta).then(|| self.manifest())
+    pub(crate) fn committed_manifest_if_certain(&self) -> Option<Arc<RegionManifest>> {
+        (!self.stopped && !self.may_have_unapplied_manifest_update).then(|| self.manifest())
     }
 
     /// Returns the manifest with the staged actions applied, or `None` if nothing is staged.

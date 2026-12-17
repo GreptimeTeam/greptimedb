@@ -679,7 +679,7 @@ impl MitoRegion {
 
     /// Identifies the current EnterStaging while this instance can serve a local snapshot.
     /// A direct promotion to StagingLeader does not establish a staging directive.
-    pub(crate) fn remap_staging_epoch(&self) -> Option<Instant> {
+    pub(crate) fn staging_session(&self) -> Option<Instant> {
         let ctx = &self.manifest_ctx;
         let fence = ctx.promotion_fence.lock().unwrap();
         if !self.is_staging()

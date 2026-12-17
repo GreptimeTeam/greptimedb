@@ -78,8 +78,8 @@ impl<S> RegionWorkerLoop<S> {
             return;
         }
 
-        let staging_epoch = if request.input_regions == [region_id] {
-            region.remap_staging_epoch()
+        let staging_session = if request.input_regions == [region_id] {
+            region.staging_session()
         } else {
             None
         };
@@ -93,7 +93,7 @@ impl<S> RegionWorkerLoop<S> {
             let result = Self::fetch_and_remap_manifests(
                 region,
                 region_metadata_loader,
-                staging_epoch,
+                staging_session,
                 request.input_regions,
                 request.new_partition_exprs,
                 request.region_mapping,
@@ -111,14 +111,14 @@ impl<S> RegionWorkerLoop<S> {
     async fn fetch_and_remap_manifests(
         region: MitoRegionRef,
         region_metadata_loader: RegionMetadataLoader,
-        staging_epoch: Option<Instant>,
+        staging_session: Option<Instant>,
         input_regions: Vec<RegionId>,
         new_partition_exprs: HashMap<RegionId, PartitionExpr>,
         region_mapping: HashMap<RegionId, Vec<RegionId>>,
     ) -> Result<HashMap<RegionId, String>> {
         let now = Instant::now();
-        let local = if let Some(epoch) = staging_epoch {
-            local_remap_manifest(&region, epoch, &new_partition_exprs).await
+        let local = if let Some(session) = staging_session {
+            local_remap_manifest(&region, session, &new_partition_exprs).await
         } else {
             None
         };
@@ -151,12 +151,12 @@ impl<S> RegionWorkerLoop<S> {
         // Write new manifests to staging blob storage.
         let manifest_manager = region.manifest_ctx.manifest_manager.write().await;
         // Staging may have ended while the mapper was building the targets.
-        if let Some(epoch) = staging_epoch {
+        if let Some(session) = staging_session {
             ensure!(
-                region.remap_staging_epoch() == Some(epoch)
+                region.staging_session() == Some(session)
                     && local_version.is_none_or(|version| {
                         manifest_manager
-                            .remap_snapshot()
+                            .committed_manifest_if_certain()
                             .is_some_and(|m| m.manifest_version == version)
                     }),
                 error::RegionBusySnafu {
@@ -197,7 +197,7 @@ impl<S> RegionWorkerLoop<S> {
 /// ahead of the installed manifest even though the region is now staging.
 async fn local_remap_manifest(
     region: &MitoRegionRef,
-    epoch: Instant,
+    session: Instant,
     targets: &HashMap<RegionId, PartitionExpr>,
 ) -> Option<Arc<RegionManifest>> {
     let info = region.manifest_ctx.staging_partition_info()?;
@@ -212,7 +212,7 @@ async fn local_remap_manifest(
 
     let (snapshot, store) = {
         let manager = region.manifest_ctx.manifest_manager.read().await;
-        (manager.remap_snapshot()?, manager.store())
+        (manager.committed_manifest_if_certain()?, manager.store())
     };
     if store
         .has_version_after(snapshot.manifest_version)
@@ -221,7 +221,7 @@ async fn local_remap_manifest(
     {
         return None;
     }
-    (region.remap_staging_epoch() == Some(epoch)).then_some(snapshot)
+    (region.staging_session() == Some(session)).then_some(snapshot)
 }
 
 fn remap_manifest_key(region_id: &RegionId) -> String {
