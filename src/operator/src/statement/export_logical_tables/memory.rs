@@ -40,6 +40,10 @@
 //! group that waits in its file for an earlier one thus never waits for memory, and
 //! the encode pool always drains.
 //!
+//! Rows are encoded by a limited number of workers, for row groups and for spill files.
+//! Tasks wait for a worker last, and whoever has one waits for nothing but file I/O, so
+//! workers always become free again.
+//!
 //! An export coordinator must not wait for memory while it holds a
 //! [`CompletedRowGroup`], and must keep consuming
 //! [`RowGroupEncoderPool::next_completed`] while it waits.
@@ -230,8 +234,15 @@ impl ExportMemory {
         Ok(EncodeReservation(charge))
     }
 
-    /// Waits for an encode worker. Workers are acquired last, so a worker slot is
-    /// only held by a task that has everything it needs.
+    /// Waits for a worker that encodes row groups or rows to spill. Workers are acquired
+    /// last, so only a task that has everything it needs holds one.
+    pub(crate) async fn acquire_worker(
+        &self,
+        token: &CancellationToken,
+    ) -> Result<OwnedSemaphorePermit> {
+        acquire_permits(&self.workers, 1, token).await
+    }
+
     async fn start_encode(
         &self,
         reservation: EncodeReservation,
@@ -239,7 +250,7 @@ impl ExportMemory {
     ) -> Result<EncodeLease> {
         Ok(EncodeLease {
             charge: reservation.0,
-            worker: acquire_permits(&self.workers, 1, token).await?,
+            worker: self.acquire_worker(token).await?,
         })
     }
 

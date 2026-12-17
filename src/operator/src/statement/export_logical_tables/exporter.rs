@@ -459,9 +459,9 @@ impl TableExporter {
         Ok(())
     }
 
-    /// Moves the buffers of tables to disk, on as many threads as there are encode
-    /// workers. Each thread holds a copy of one buffer that is not charged. Returns
-    /// once all threads are done, also after an error.
+    /// Moves the buffers of tables to disk, on up to all encode workers. Each worker
+    /// holds a copy of one buffer that is not charged. Returns once all workers are done,
+    /// also after an error.
     async fn spill_buffers(&mut self, tables: Vec<TableId>) -> Result<()> {
         let mut buffers = Vec::with_capacity(tables.len());
         for table_id in tables {
@@ -483,15 +483,21 @@ impl TableExporter {
         let workers = buffers.len().min(self.memory.encode_workers());
         let queue = Arc::new(Mutex::new(buffers.into_iter()));
         let workers = (0..workers).map(|_| {
-            let (queue, token) = (queue.clone(), self.token.clone());
-            common_runtime::spawn_blocking_global(move || {
-                let spilled = spill_queue(&queue, &token);
-                if spilled.is_err() {
-                    // The other workers end with the buffer they are writing.
-                    queue.lock().by_ref().for_each(drop);
-                }
-                spilled
-            })
+            let (memory, queue, token) = (self.memory.clone(), queue.clone(), self.token.clone());
+            async move {
+                let worker = memory.acquire_worker(&token).await?;
+                common_runtime::spawn_blocking_global(move || {
+                    let _worker = worker;
+                    let spilled = spill_queue(&queue, &token);
+                    if spilled.is_err() {
+                        // The other workers end with the buffer they are writing.
+                        queue.lock().by_ref().for_each(drop);
+                    }
+                    spilled
+                })
+                .await
+                .context(error::JoinTaskSnafu)?
+            }
         });
         let workers = futures::future::join_all(workers.collect::<Vec<_>>());
         let extents = self
@@ -499,7 +505,7 @@ impl TableExporter {
                 let mut extents = Vec::new();
                 let mut first_error = None;
                 for spilled in workers.await {
-                    match spilled.context(error::JoinTaskSnafu).flatten() {
+                    match spilled {
                         Ok(spilled) => extents.extend(spilled),
                         Err(error) => retain_error(&mut first_error, error),
                     }
@@ -2013,6 +2019,58 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn buffers_spill_on_the_workers_that_encoders_leave() {
+        let unit = unit(40);
+        let scan = interleaved(79, 60, 1000, 40);
+        let (buffered_scan, rest) = scan.split_at(59);
+        let limits = ExportMemoryLimits {
+            encode_workers: 2,
+            ..AMPLE
+        };
+        for cancel in [false, true] {
+            let directory = common_test_util::temp_dir::create_temp_dir("export_spill_workers");
+            let counts = SpillCounts::default();
+            let disk = counted_disk(directory.path(), &counts, || {});
+            let resources = TestResources::new(limits, disk);
+            let output = Output::in_memory(false);
+            let token = CancellationToken::new();
+            let (mut exporter, tables) =
+                scanned(&resources, &unit, &output, buffered_scan, &token).await;
+
+            // Encoders of other exports have all workers.
+            let first = resources.memory.acquire_worker(&token).await.unwrap();
+            let second = resources.memory.acquire_worker(&token).await.unwrap();
+            let mut spilled = Box::pin(exporter.spill_buffers(tables));
+            let waiting = tokio::time::timeout(Duration::from_millis(50), &mut spilled).await;
+            assert!(waiting.is_err());
+            assert_eq!(counts.writers.peak.load(Ordering::SeqCst), 0);
+            if cancel {
+                token.cancel();
+            } else {
+                drop(first);
+            }
+            // One worker spills all buffers, so nothing waits for the other one.
+            let spilled = tokio::time::timeout(TIMEOUT, spilled).await;
+            let spilled = spilled.expect("buffers wait for all workers");
+            assert_eq!(resources.memory.in_use().0, 0);
+            drop(second);
+            if cancel {
+                let error = exporter.abort(spilled.unwrap_err()).await;
+                assert!(matches!(
+                    error,
+                    error::Error::LogicalTableExportCancelled { .. }
+                ));
+            } else {
+                spilled.unwrap();
+                assert_eq!(counts.writers.peak.load(Ordering::SeqCst), 1);
+                exporter.export(stream(rest.to_vec())).await.unwrap();
+                output.assert_tables(&unit, &scan).await;
+            }
+            resources.assert_idle();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn small_table_may_outgrow_a_row_group_while_it_is_closed() {
         const LARGE: usize = 1024 * KIB;
         const ROWS: usize = 1000;
@@ -2432,6 +2490,8 @@ mod tests {
             (2 * EXPORTS..=MAX_OPEN_FDS).contains(&peak),
             "{peak} of {MAX_OPEN_FDS}"
         );
+        let writers = counts.writers.peak.load(Ordering::SeqCst);
+        assert!(writers <= limits.encode_workers, "{writers}");
         assert_eq!(counts.async_deletions.load(Ordering::SeqCst), 0);
         for (unit, scan) in &scans {
             output.assert_tables(unit, scan).await;
@@ -2445,11 +2505,17 @@ mod tests {
         let scans = (0..EXPORTS)
             .map(|export| interleaved(41 + export, 30, 500, 28))
             .collect::<Vec<_>>();
-        // The pool has room for one to three files, so most exports wait for others.
+        // The pool has room for one to three files, so most exports wait for others. All
+        // of them encode and spill on as many workers, and have few file descriptors.
         for files in 1..=3 {
             let mut limits = tight(&scans[0][0]);
             limits.output_bytes = files * MAX_RETAINED_BYTES;
-            let resources = TestResources::new(limits, DiskManagerBuilder::default());
+            limits.encode_workers = files;
+            limits.max_open_fds = 5 * files;
+            let directory = common_test_util::temp_dir::create_temp_dir("export_spill_shared");
+            let counts = SpillCounts::default();
+            let disk = counted_disk(directory.path(), &counts, || {});
+            let resources = TestResources::new(limits, disk);
             let outputs = (0..EXPORTS)
                 .map(|export| Output::in_memory(export % 2 == 0))
                 .collect::<Vec<_>>();
@@ -2459,6 +2525,10 @@ mod tests {
             });
             futures::future::try_join_all(exports).await.unwrap();
             resources.assert_idle();
+            let writers = counts.writers.peak.load(Ordering::SeqCst);
+            assert!((1..=files).contains(&writers), "{writers} of {files}");
+            let fds = counts.fds.peak.load(Ordering::SeqCst);
+            assert!(fds < limits.max_open_fds, "{fds} of {files}");
             for (output, scan) in outputs.iter().zip(&scans) {
                 output.assert_tables(&unit, scan).await;
             }
