@@ -45,8 +45,10 @@ pub(crate) fn write_row_count(request: &RegionRequest) -> usize {
             .map(|rows| rows.rows.len())
             .sum(),
         // The record-batch header length is the payload's row count, so the payload is not
-        // decoded. Headers come from `record_batch_to_ipc`; storage cannot write a batch whose
-        // header does not parse, so the 0 fallback never meets a successful acknowledgement.
+        // decoded. Bulk insert headers may be reused from the incoming FlightData or
+        // re-encoded when partitioning rewrites the batch. Storage validates that the header
+        // decodes to a RecordBatch, so an invalid header cannot reach a successful
+        // acknowledgement and this 0 fallback does not turn a successful write into zero rows.
         Some(Body::BulkInsert(BulkInsertRequest {
             body: Some(bulk_insert_request::Body::ArrowIpc(data)),
             ..
