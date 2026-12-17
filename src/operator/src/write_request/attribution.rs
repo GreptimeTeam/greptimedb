@@ -41,8 +41,28 @@ impl WriteAttribution {
 
     /// Returns the total number of rows across all ownership spans, including
     /// untracked spans.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cumulative row count overflows `usize`. Correctness-critical
+    /// callers must use [`Self::try_row_count`].
     pub fn row_count(&self) -> usize {
-        self.spans.iter().map(|(rows, _)| rows).sum()
+        self.try_row_count()
+            .expect("Write attribution row count overflows usize")
+    }
+
+    /// Returns the total number of rows across all ownership spans, including
+    /// untracked spans, or an error if the cumulative row count overflows
+    /// `usize`.
+    pub fn try_row_count(&self) -> Result<usize> {
+        self.spans.iter().try_fold(0usize, |total, (rows, _)| {
+            total.checked_add(*rows).ok_or_else(|| {
+                UnexpectedSnafu {
+                    err_msg: "Write attribution row count overflows usize",
+                }
+                .build()
+            })
+        })
     }
 
     /// Returns whether any span carries a progress owner.
@@ -58,7 +78,7 @@ impl WriteAttribution {
     /// spans with no selected rows are omitted.
     pub fn filter(&self, mask: &RegionMask) -> Result<Self> {
         ensure!(
-            self.row_count() == mask.array().len(),
+            self.try_row_count()? == mask.array().len(),
             UnexpectedSnafu {
                 err_msg: "Write ownership does not match the partition mask",
             }
@@ -82,19 +102,21 @@ impl WriteAttribution {
     ///
     /// Successful writes must acknowledge every input row, including duplicates,
     /// as Mito's `RegionWriteCtx::push_bulk` does. A partial count cannot
-    /// identify owners. Untracked ownership is a no-op. For tracked ownership,
-    /// returns an error unless `affected_rows` matches [`Self::row_count`]; on
-    /// success, each span with progress advances its [`WriteProgress`].
+    /// identify owners. Untracked ownership advances no progress and does not
+    /// reconcile `affected_rows`; an overflowing row count is still rejected.
+    /// For tracked ownership, returns an error unless `affected_rows` matches
+    /// [`Self::try_row_count`]; on success, each span with progress advances its
+    /// [`WriteProgress`].
     pub(crate) fn record(&self, affected_rows: usize) -> Result<()> {
+        let row_count = self.try_row_count()?;
         if !self.is_tracked() {
             return Ok(());
         }
         ensure!(
-            affected_rows == self.row_count(),
+            affected_rows == row_count,
             UnexpectedSnafu {
                 err_msg: format!(
-                    "Write affected {affected_rows} rows, expected {}; cannot attribute the result",
-                    self.row_count()
+                    "Write affected {affected_rows} rows, expected {row_count}; cannot attribute the result"
                 ),
             }
         );
@@ -402,6 +424,74 @@ mod tests {
         assert!(untracked.record(3).is_ok());
         assert!(untracked.record(5).is_ok());
         assert!(untracked.record(usize::MAX).is_ok());
+    }
+
+    #[test]
+    fn test_try_row_count_accumulates_multiple_spans() {
+        let owner = Arc::new(WriteProgress::default());
+        let mut attribution = WriteAttribution::new(2, Some(Arc::clone(&owner)));
+        attribution.extend(WriteAttribution::new(0, None));
+        attribution.extend(WriteAttribution::new(3, Some(owner)));
+
+        assert_eq!(attribution.try_row_count().unwrap(), 5);
+        assert_eq!(attribution.row_count(), 5);
+    }
+
+    #[test]
+    fn test_try_row_count_rejects_overflow() {
+        let owner = Arc::new(WriteProgress::default());
+        let mut attribution = WriteAttribution::new(usize::MAX, Some(Arc::clone(&owner)));
+        attribution.extend(WriteAttribution::new(1, Some(Arc::clone(&owner))));
+
+        let error = attribution.try_row_count().unwrap_err();
+
+        assert!(
+            matches!(error, common_meta::error::Error::Unexpected { .. }),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.to_string().contains("overflows"),
+            "expected overflow error, got: {error}"
+        );
+        assert_eq!(owner.written(), 0);
+    }
+
+    #[test]
+    fn test_filter_and_record_reject_overflow_without_advancing_progress() {
+        let owner = Arc::new(WriteProgress::default());
+        let mut attribution = WriteAttribution::new(usize::MAX, Some(Arc::clone(&owner)));
+        attribution.extend(WriteAttribution::new(1, Some(Arc::clone(&owner))));
+
+        let filter_error = attribution
+            .filter(&RegionMask::new(BooleanArray::from(vec![true]), 1))
+            .unwrap_err();
+        assert!(
+            matches!(filter_error, common_meta::error::Error::Unexpected { .. }),
+            "unexpected error: {filter_error}"
+        );
+        assert!(
+            filter_error.to_string().contains("overflows"),
+            "expected overflow error, got: {filter_error}"
+        );
+        assert_eq!(owner.written(), 0);
+
+        let record_error = attribution.record(0).unwrap_err();
+        assert!(
+            matches!(record_error, common_meta::error::Error::Unexpected { .. }),
+            "unexpected error: {record_error}"
+        );
+        assert!(
+            record_error.to_string().contains("overflows"),
+            "expected overflow error, got: {record_error}"
+        );
+        assert_eq!(owner.written(), 0);
+
+        let record_error = attribution.record(usize::MAX).unwrap_err();
+        assert!(
+            matches!(record_error, common_meta::error::Error::Unexpected { .. }),
+            "unexpected error: {record_error}"
+        );
+        assert_eq!(owner.written(), 0);
     }
 
     #[test]

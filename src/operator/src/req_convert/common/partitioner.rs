@@ -143,8 +143,13 @@ impl TablePartitioner {
                 .map(|(request, notification)| (request, WriteAttribution::default(), notification))
                 .collect());
         }
-        let attribution_rows = attribution.row_count();
-        let request_rows = write_request::write_row_count(&request);
+        let attribution_rows = attribution
+            .try_row_count()
+            .map_err(BoxedError::new)
+            .context(error::ExternalSnafu)?;
+        let request_rows = write_request::write_row_count(&request)
+            .map_err(BoxedError::new)
+            .context(error::ExternalSnafu)?;
         ensure!(
             attribution_rows == request_rows,
             error::UnexpectedSnafu {
@@ -177,8 +182,11 @@ impl TablePartitioner {
         )?
         .into_iter()
         .map(|(request, notification)| {
+            let request_rows = write_request::write_row_count(&request)
+                .map_err(BoxedError::new)
+                .context(error::ExternalSnafu)?;
             let attribution = attribution
-                .for_rows(write_request::write_row_count(&request))
+                .for_rows(request_rows)
                 .map_err(BoxedError::new)
                 .context(error::ExternalSnafu)?;
             Ok((request, attribution, notification))
@@ -205,6 +213,19 @@ impl TablePartitioner {
                 .map(|request| (request, WriteAttribution::default()))
                 .collect());
         }
+        let attribution_rows = attribution
+            .try_row_count()
+            .map_err(BoxedError::new)
+            .context(error::ExternalSnafu)?;
+        ensure!(
+            attribution_rows == batch.num_rows(),
+            error::UnexpectedSnafu {
+                violated: format!(
+                    "Write attribution row count {attribution_rows} does not match bulk insert row count {}",
+                    batch.num_rows()
+                ),
+            }
+        );
         let masks = self.split_bulk_batch(&batch)?;
         self.build_attributed_bulk_requests(batch, masks, None, skip_wal, attribution)
     }
@@ -3127,7 +3148,9 @@ mod tests {
 
         for (request, attribution) in &requests {
             assert!(request.skip_wal);
-            attribution.record(attribution.row_count()).unwrap();
+            attribution
+                .record(attribution.try_row_count().unwrap())
+                .unwrap();
         }
         assert_eq!(low.written(), 1);
         assert_eq!(high.written(), 2);
@@ -3231,6 +3254,118 @@ mod tests {
         let mut expected_values = values;
         expected_values.sort_unstable();
         assert_eq!(assigned, expected_values);
+    }
+
+    #[tokio::test]
+    async fn test_partition_attributed_bulk_requests_rejects_fewer_attribution_rows() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(vec![1, 20]))],
+        )
+        .unwrap();
+        let progress = Arc::new(WriteProgress::default());
+
+        let error = partitioner
+            .partition_attributed_bulk_requests(
+                batch,
+                true,
+                WriteAttribution::new(1, Some(Arc::clone(&progress))),
+            )
+            .expect_err("expected partition to reject fewer attribution rows");
+
+        assert!(
+            matches!(error, Error::Unexpected { .. }),
+            "unexpected error: {error}"
+        );
+        assert_eq!(progress.written(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_partition_attributed_bulk_requests_rejects_more_attribution_rows() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(vec![1, 20]))],
+        )
+        .unwrap();
+        let progress = Arc::new(WriteProgress::default());
+
+        let error = partitioner
+            .partition_attributed_bulk_requests(
+                batch,
+                true,
+                WriteAttribution::new(3, Some(Arc::clone(&progress))),
+            )
+            .expect_err("expected partition to reject more attribution rows");
+
+        assert!(
+            matches!(error, Error::Unexpected { .. }),
+            "unexpected error: {error}"
+        );
+        assert_eq!(progress.written(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_partition_attributed_bulk_requests_rejects_non_empty_attribution_for_empty_batch()
+    {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(Vec::<i32>::new()))],
+        )
+        .unwrap();
+        let progress = Arc::new(WriteProgress::default());
+
+        let error = partitioner
+            .partition_attributed_bulk_requests(
+                batch,
+                true,
+                WriteAttribution::new(1, Some(Arc::clone(&progress))),
+            )
+            .expect_err("expected partition to reject non-empty attribution for empty batch");
+
+        assert!(
+            matches!(error, Error::Unexpected { .. }),
+            "unexpected error: {error}"
+        );
+        assert_eq!(progress.written(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_partition_attributed_bulk_requests_rejects_overflowing_attribution() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(vec![1]))],
+        )
+        .unwrap();
+        let progress = Arc::new(WriteProgress::default());
+        let mut attribution = WriteAttribution::new(usize::MAX, Some(Arc::clone(&progress)));
+        attribution.extend(WriteAttribution::new(1, Some(Arc::clone(&progress))));
+
+        let error = partitioner
+            .partition_attributed_bulk_requests(batch, true, attribution)
+            .expect_err("expected partition to reject overflowing attribution");
+
+        assert_external_unexpected_attribution_error(&error);
+        assert_eq!(progress.written(), 0);
     }
 
     #[tokio::test]
@@ -3348,7 +3483,7 @@ mod tests {
 
         for (request, attribution, _) in rebuilt {
             attribution
-                .record(write_request::write_row_count(&request))
+                .record(write_request::write_row_count(&request).unwrap())
                 .unwrap();
         }
         // The rebuilt attributions all kept the original owner, and the
@@ -3439,7 +3574,7 @@ mod tests {
         // duplicating or reordering rows within a region is observable.
         let request = build_row_request(build_rows(&[70, 1, 20, 80, 2, 30]), insert, 99, Some(0));
         let header = request.header.clone();
-        let original_rows = write_request::write_row_count(&request);
+        let original_rows = write_request::write_row_count(&request).unwrap();
         let mut attribution = WriteAttribution::new(2, Some(Arc::clone(&progress)));
         attribution.extend(WriteAttribution::new(1, Some(Arc::clone(&progress))));
         attribution.extend(WriteAttribution::new(3, Some(Arc::clone(&progress))));

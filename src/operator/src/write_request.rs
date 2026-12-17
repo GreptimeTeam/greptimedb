@@ -30,34 +30,49 @@ pub use self::attribution::WriteAttribution;
 ///
 /// Each row-based entry contributes the number of rows it carries, and entries
 /// without row data are skipped. Other requests return zero.
-pub(crate) fn write_row_count(request: &RegionRequest) -> usize {
+pub(crate) fn write_row_count(request: &RegionRequest) -> Result<usize> {
     match &request.body {
-        Some(Body::Inserts(inserts)) => inserts
-            .requests
-            .iter()
-            .filter_map(|request| request.rows.as_ref())
-            .map(|rows| rows.rows.len())
-            .sum(),
-        Some(Body::Deletes(deletes)) => deletes
-            .requests
-            .iter()
-            .filter_map(|request| request.rows.as_ref())
-            .map(|rows| rows.rows.len())
-            .sum(),
+        Some(Body::Inserts(inserts)) => checked_sum_rows(
+            inserts
+                .requests
+                .iter()
+                .filter_map(|request| request.rows.as_ref())
+                .map(|rows| rows.rows.len()),
+        ),
+        Some(Body::Deletes(deletes)) => checked_sum_rows(
+            deletes
+                .requests
+                .iter()
+                .filter_map(|request| request.rows.as_ref())
+                .map(|rows| rows.rows.len()),
+        ),
         // The record-batch header length is the payload's row count, so the payload is not
         // decoded. Bulk insert headers may be reused from the incoming FlightData or
         // re-encoded when partitioning rewrites the batch. Storage validates that the header
         // decodes to a RecordBatch, so an invalid header cannot reach a successful
         // acknowledgement and this 0 fallback does not turn a successful write into zero rows.
+        // A negative header length is also treated as unknown instead of being converted to a
+        // huge positive row count.
         Some(Body::BulkInsert(BulkInsertRequest {
             body: Some(bulk_insert_request::Body::ArrowIpc(data)),
             ..
-        })) => ipc::root_as_message(&data.data_header)
+        })) => Ok(ipc::root_as_message(&data.data_header)
             .ok()
             .and_then(|message| message.header_as_record_batch())
-            .map_or(0, |batch| batch.length() as usize),
-        _ => 0,
+            .map_or(0, |batch| usize::try_from(batch.length()).unwrap_or(0))),
+        _ => Ok(0),
     }
+}
+
+fn checked_sum_rows(rows: impl IntoIterator<Item = usize>) -> Result<usize> {
+    rows.into_iter().try_fold(0usize, |total, rows| {
+        total.checked_add(rows).ok_or_else(|| {
+            UnexpectedSnafu {
+                err_msg: "Write request row count overflows usize",
+            }
+            .build()
+        })
+    })
 }
 
 /// Extracts the [`RegionId`] from a single-region [`RegionRequest`].
@@ -283,50 +298,82 @@ mod tests {
     }
 
     #[test]
+    fn test_checked_sum_rows_rejects_overflow() {
+        assert_eq!(checked_sum_rows([2, 3]).unwrap(), 5);
+        assert_eq!(checked_sum_rows([usize::MAX, 0]).unwrap(), usize::MAX);
+
+        let error = checked_sum_rows([usize::MAX, 1]).unwrap_err();
+
+        assert!(matches!(error, Error::Unexpected { .. }));
+        assert!(
+            error.to_string().contains("overflows"),
+            "expected overflow error, got: {error}"
+        );
+    }
+
+    #[test]
     fn test_write_row_count_sums_all_insert_entries() {
-        assert_eq!(write_row_count(&insert_request_with_rows(&[2, 3])), 5);
+        assert_eq!(
+            write_row_count(&insert_request_with_rows(&[2, 3])).unwrap(),
+            5
+        );
     }
 
     #[test]
     fn test_write_row_count_sums_all_delete_entries() {
-        assert_eq!(write_row_count(&delete_request_with_rows(&[4, 1])), 5);
+        assert_eq!(
+            write_row_count(&delete_request_with_rows(&[4, 1])).unwrap(),
+            5
+        );
     }
 
     #[test]
     fn test_write_row_count_is_zero_for_insert_without_rows() {
-        assert_eq!(write_row_count(&insert_request(&[region(1), region(2)])), 0);
+        assert_eq!(
+            write_row_count(&insert_request(&[region(1), region(2)])).unwrap(),
+            0
+        );
     }
 
     #[test]
     fn test_write_row_count_is_zero_for_delete_without_rows() {
-        assert_eq!(write_row_count(&delete_request(&[region(1), region(2)])), 0);
+        assert_eq!(
+            write_row_count(&delete_request(&[region(1), region(2)])).unwrap(),
+            0
+        );
     }
 
     #[test]
     fn test_write_row_count_is_zero_for_empty_rows() {
-        assert_eq!(write_row_count(&insert_request_with_rows(&[0])), 0);
-        assert_eq!(write_row_count(&delete_request_with_rows(&[0])), 0);
+        assert_eq!(write_row_count(&insert_request_with_rows(&[0])).unwrap(), 0);
+        assert_eq!(write_row_count(&delete_request_with_rows(&[0])).unwrap(), 0);
     }
 
     #[test]
     fn test_write_row_count_is_zero_for_empty_batches() {
-        assert_eq!(write_row_count(&insert_request(&[])), 0);
-        assert_eq!(write_row_count(&delete_request(&[])), 0);
+        assert_eq!(write_row_count(&insert_request(&[])).unwrap(), 0);
+        assert_eq!(write_row_count(&delete_request(&[])).unwrap(), 0);
     }
 
     #[test]
     fn test_write_row_count_counts_arrow_ipc_bulk_insert_rows() {
-        assert_eq!(write_row_count(&bulk_request_with_ipc(region(1), 3)), 3);
+        assert_eq!(
+            write_row_count(&bulk_request_with_ipc(region(1), 3)).unwrap(),
+            3
+        );
     }
 
     #[test]
     fn test_write_row_count_is_zero_for_empty_arrow_ipc_bulk_insert() {
-        assert_eq!(write_row_count(&bulk_request_with_ipc(region(1), 0)), 0);
+        assert_eq!(
+            write_row_count(&bulk_request_with_ipc(region(1), 0)).unwrap(),
+            0
+        );
     }
 
     #[test]
     fn test_write_row_count_is_zero_for_bulk_insert_without_body() {
-        assert_eq!(write_row_count(&bulk_request(region(1))), 0);
+        assert_eq!(write_row_count(&bulk_request(region(1))).unwrap(), 0);
     }
 
     #[test]
@@ -340,7 +387,7 @@ mod tests {
         };
         ipc.data_header = "invalid".into();
 
-        assert_eq!(write_row_count(&request), 0);
+        assert_eq!(write_row_count(&request).unwrap(), 0);
     }
 
     #[test]
@@ -373,7 +420,63 @@ mod tests {
         };
         ipc.data_header = header;
 
-        assert_eq!(write_row_count(&request), 0);
+        assert_eq!(write_row_count(&request).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_write_row_count_is_zero_for_negative_record_batch_ipc_length() {
+        let mut request = bulk_request_with_ipc(region(1), 3);
+        let header = {
+            let Some(Body::BulkInsert(bulk)) = &mut request.body else {
+                unreachable!()
+            };
+            let Some(bulk_insert_request::Body::ArrowIpc(ipc)) = &mut bulk.body else {
+                unreachable!()
+            };
+            let mut header = ipc.data_header.to_vec();
+            set_record_batch_length(&mut header, -1);
+            header
+        };
+        let message = ipc::root_as_message(&header).unwrap();
+        assert_eq!(message.header_type(), ipc::MessageHeader::RecordBatch);
+        let batch = message.header_as_record_batch().unwrap();
+        assert_eq!(batch.length(), -1);
+
+        let Some(Body::BulkInsert(bulk)) = &mut request.body else {
+            unreachable!()
+        };
+        let Some(bulk_insert_request::Body::ArrowIpc(ipc)) = &mut bulk.body else {
+            unreachable!()
+        };
+        ipc.data_header = header.into();
+
+        assert_eq!(write_row_count(&request).unwrap(), 0);
+    }
+
+    fn set_record_batch_length(header: &mut [u8], length: i64) {
+        fn u16_at(bytes: &[u8], offset: usize) -> usize {
+            u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap()) as usize
+        }
+
+        fn u32_at(bytes: &[u8], offset: usize) -> usize {
+            u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize
+        }
+
+        fn i32_at(bytes: &[u8], offset: usize) -> isize {
+            i32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as isize
+        }
+
+        fn table_at(bytes: &[u8], offset: usize) -> usize {
+            (offset as isize - i32_at(bytes, offset)) as usize
+        }
+
+        let message = u32_at(header, 0);
+        let message_vtable = table_at(header, message);
+        let header_field = message + u16_at(header, message_vtable + 8);
+        let record_batch = header_field + u32_at(header, header_field);
+        let record_batch_vtable = table_at(header, record_batch);
+        let length_field = record_batch + u16_at(header, record_batch_vtable + 4);
+        header[length_field..length_field + 8].copy_from_slice(&length.to_le_bytes());
     }
 
     #[test]
@@ -382,13 +485,13 @@ mod tests {
         if let Some(Body::Inserts(inserts)) = &mut insert.body {
             inserts.requests[1].rows = None;
         }
-        assert_eq!(write_row_count(&insert), 6);
+        assert_eq!(write_row_count(&insert).unwrap(), 6);
 
         let mut delete = delete_request_with_rows(&[4, 2, 1]);
         if let Some(Body::Deletes(deletes)) = &mut delete.body {
             deletes.requests[1].rows = None;
         }
-        assert_eq!(write_row_count(&delete), 5);
+        assert_eq!(write_row_count(&delete).unwrap(), 5);
     }
 
     #[test]
@@ -399,12 +502,12 @@ mod tests {
                 region_id: region(1).as_u64(),
             })),
         };
-        assert_eq!(write_row_count(&request), 0);
+        assert_eq!(write_row_count(&request).unwrap(), 0);
 
         let empty_request = RegionRequest {
             header: None,
             body: None,
         };
-        assert_eq!(write_row_count(&empty_request), 0);
+        assert_eq!(write_row_count(&empty_request).unwrap(), 0);
     }
 }
