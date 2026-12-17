@@ -581,13 +581,14 @@ mod tests {
 
         let scope = col("shard").lt(Value::UInt32(1));
         let json = scope.as_json_str().unwrap();
-        let file = |id, current: bool, columns: u32| {
+        let file = |id, current: bool, columns: &[u32]| {
             let meta = FileMeta {
                 file_id: FileId::from_bytes([id; 16]),
                 file_size: 1024,
                 partition_expr: current.then(|| scope.clone().into()),
-                indexes: (0..columns)
-                    .map(|column_id| ColumnIndexMetadata {
+                indexes: columns
+                    .iter()
+                    .map(|&column_id| ColumnIndexMetadata {
                         column_id,
                         created_indexes: smallvec::smallvec![IndexType::KllIndex],
                         ..Default::default()
@@ -597,16 +598,26 @@ mod tests {
             };
             FileHandle::new(meta, crate::test_util::new_noop_file_purger())
         };
-        let mut files = vec![file(1, true, 2), file(3, true, 2), file(5, true, 2)];
-        for other in [file(2, false, 2), file(4, true, 0), file(6, true, 1)] {
+        let columns = &[0, 1];
+        let files = [
+            file(1, true, columns),
+            file(3, true, columns),
+            file(5, true, columns),
+            file(2, false, columns),
+            file(4, true, &[]),
+            file(6, true, &[0, 2]),
+            file(7, true, columns),
+            file(8, false, columns),
+            file(9, true, &[]),
+        ];
+        let partial = file(10, true, &[0]);
+        for other in [&files[3], &files[4], &files[5], &partial] {
             assert!(
-                pick_index_merge(files.iter().chain([&other]), Some(&json), None)
+                pick_index_merge(files[..3].iter().chain([other]), Some(&json), None)
                     .unwrap()
                     .is_none()
             );
-            files.push(other);
         }
-        files.push(file(7, true, 2));
         let (first, inputs) = pick_index_merge(files.iter(), Some(&json), None)
             .unwrap()
             .unwrap();
@@ -614,7 +625,6 @@ mod tests {
             inputs.map(|file| file.meta_ref().file_id.as_bytes()[0]),
             [1, 3, 5, 7]
         );
-        files.extend([file(8, false, 2), file(9, true, 0)]);
         let (_, inputs) = pick_index_merge(files.iter(), Some(&json), Some(first))
             .unwrap()
             .unwrap();
