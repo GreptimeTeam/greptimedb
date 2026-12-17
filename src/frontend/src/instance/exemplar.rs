@@ -52,8 +52,16 @@ use table::metadata::TableInfo;
 use crate::instance::Instance;
 
 type Labels = BTreeMap<String, String>;
+// Group exemplars by the public series labels. Physical series that share a label
+// set are one Prometheus series, so their observations merge into a single entry.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SeriesKey {
+    labels: Labels,
+}
 // Retain NaN payloads and signed zero as distinct observations, using their stored bits.
-type Observations = BTreeMap<Labels, BTreeMap<(i64, u64, Labels), Observation>>;
+// The source IDs stay in the observation key so rows from different physical series
+// are not mistaken for duplicates of each other.
+type Observations = BTreeMap<SeriesKey, BTreeMap<(u32, u64, i64, u64, Labels), Observation>>;
 
 impl Instance {
     pub(super) async fn query_exemplars_inner(
@@ -205,8 +213,8 @@ impl Instance {
             }
             Ok(observations
                 .into_iter()
-                .map(|(series_labels, observations)| Series {
-                    series_labels,
+                .map(|(key, observations)| Series {
+                    series_labels: key.labels,
                     exemplars: observations.into_values().collect(),
                 })
                 .collect())
@@ -497,19 +505,15 @@ fn collect(
             skipped += 1;
             continue;
         };
-        let mut series = BTreeMap::from([
-            (METRIC_NAME.to_string(), metric.into_string()),
-            (
-                DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string(),
-                table_id.to_string(),
-            ),
-            (DATA_SCHEMA_TSID_COLUMN_NAME.to_string(), tsid.to_string()),
-        ]);
+        let mut series = Labels::from([(METRIC_NAME.to_string(), metric.into_string())]);
         for (name, values) in &tags {
             if let Value::String(value) = values.get(row) {
                 series.insert((*name).to_string(), value.into_string());
             }
         }
+        // The source IDs stay out of the reported labels; series that share a label
+        // set merge into one entry, matching the single label set /api/v1/series reports.
+        let series = SeriesKey { labels: series };
         let labels = JsonArray::from(&labels)
             .try_get_value(row)
             .map_err(BoxedError::new)
@@ -527,7 +531,7 @@ fn collect(
             string_labels.insert(name, value);
         }
         let labels = string_labels;
-        let key = (timestamp, value.0.to_bits(), labels.clone());
+        let key = (table_id, tsid, timestamp, value.0.to_bits(), labels.clone());
         if observations
             .get(&series)
             .is_some_and(|items| items.contains_key(&key))
@@ -536,6 +540,7 @@ fn collect(
         }
         let bytes = 256
             + series
+                .labels
                 .iter()
                 .chain(&labels)
                 .map(|(name, value)| name.len() + value.len() + 128)
@@ -574,7 +579,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_exemplar_projection_prunes_tags_and_preserves_source_ids() {
+    fn test_exemplar_projection_prunes_tags_and_merges_matching_series() {
         let labels = StructArray::from(vec![(
             Arc::new(Field::new("trace_id", DataType::Utf8, false)),
             Arc::new(StringArray::from(vec!["trace"; 4])) as ArrayRef,
@@ -678,26 +683,39 @@ mod tests {
             collect(projected, &tags, &mut narrow, &mut reservation).unwrap(),
             0
         );
-        assert_eq!(full.len(), 3);
+        // The two physical series with `job=""` share one public label set, so their
+        // observations merge into a single series keyed by labels alone.
+        assert_eq!(full.len(), 2);
         assert_eq!(full.values().map(BTreeMap::len).sum::<usize>(), 3);
         assert_eq!(full, narrow);
-        for table_id in ["1", "2"] {
-            assert!(narrow.keys().any(|labels| {
-                labels[DATA_SCHEMA_TABLE_ID_COLUMN_NAME] == table_id
-                    && labels[DATA_SCHEMA_TSID_COLUMN_NAME] == u64::MAX.to_string()
-                    && labels.get("job").is_some_and(String::is_empty)
-            }));
+        let merged = narrow
+            .iter()
+            .find(|(key, _)| key.labels.get("job").is_some_and(String::is_empty))
+            .expect("merged series with empty job");
+        assert_eq!(merged.1.len(), 2);
+        for table_id in [1u32, 2u32] {
+            assert!(
+                merged
+                    .1
+                    .keys()
+                    .any(|(id, tsid, _, _, _)| { *id == table_id && *tsid == u64::MAX })
+            );
         }
-        assert!(narrow.keys().any(|labels| {
-            labels[DATA_SCHEMA_TABLE_ID_COLUMN_NAME] == "2"
-                && labels[DATA_SCHEMA_TSID_COLUMN_NAME] == "2"
-                && !labels.contains_key("job")
+        assert!(narrow.iter().any(|(key, items)| {
+            !key.labels.contains_key("job")
+                && items
+                    .keys()
+                    .any(|(id, tsid, _, _, _)| *id == 2 && *tsid == 2)
         }));
         assert!(
             narrow
                 .keys()
-                .all(|labels| !labels.contains_key("unrelated_tag"))
+                .all(|key| !key.labels.contains_key("unrelated_tag"))
         );
+        assert!(narrow.keys().all(|key| {
+            !key.labels.contains_key(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                && !key.labels.contains_key(DATA_SCHEMA_TSID_COLUMN_NAME)
+        }));
     }
 
     #[test]
