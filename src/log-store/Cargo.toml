@@ -12,7 +12,8 @@ protoc-bin-vendored.workspace = true
 workspace = true
 
 [features]
-default = ["kafka-wal"]
+default = ["kafka-wal", "object-store-wal"]
+object-store-wal = []
 kafka-wal = ["common-wal/kafka-wal", "dep:rskafka"]
 testing = []
 

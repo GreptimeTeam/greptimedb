@@ -37,7 +37,7 @@ use snafu::ensure;
 use store_api::storage::{RegionId, RegionNumber};
 
 use crate::ddl::allocator::wal_options::WalOptionsAllocator;
-#[cfg(feature = "enterprise")]
+#[cfg(all(feature = "enterprise", feature = "object-store-wal"))]
 use crate::error::InvalidObjectStoreWalPrefixSnafu;
 #[cfg(feature = "kafka-wal")]
 use crate::error::InvalidTopicNamePrefixSnafu;
@@ -337,7 +337,12 @@ pub async fn build_wal_provider(
         }
         .fail(),
         MetasrvWalConfig::RaftEngine => Ok(WalProvider::RaftEngine),
-        #[cfg(feature = "enterprise")]
+        #[cfg(all(feature = "enterprise", not(feature = "object-store-wal")))]
+        MetasrvWalConfig::ObjectStore(_) => crate::error::WalFeatureDisabledSnafu {
+            feature: "object-store-wal",
+        }
+        .fail(),
+        #[cfg(all(feature = "enterprise", feature = "object-store-wal"))]
         MetasrvWalConfig::ObjectStore(config) => {
             config.validate_prefix().map_err(|reason| {
                 InvalidObjectStoreWalPrefixSnafu {
@@ -605,7 +610,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "enterprise")]
+    #[cfg(all(feature = "enterprise", feature = "object-store-wal"))]
     #[tokio::test]
     async fn test_build_object_store_provider() {
         let config =
@@ -636,7 +641,7 @@ mod tests {
         assert!(remote_wal_topics(&options).is_empty());
     }
 
-    #[cfg(feature = "enterprise")]
+    #[cfg(all(feature = "enterprise", feature = "object-store-wal"))]
     #[tokio::test]
     async fn test_build_object_store_provider_rejects_invalid_prefix() {
         use common_error::ext::ErrorExt;

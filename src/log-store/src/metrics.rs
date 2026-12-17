@@ -93,6 +93,7 @@ lazy_static! {
 
 /// Declares the object store WAL metrics together with
 /// `init_object_store_wal_metrics`, which registers every one of them.
+#[cfg(feature = "object-store-wal")]
 macro_rules! object_store_wal_metrics {
     ($($(#[$attr:meta])* pub static ref $name:ident: $ty:ty = $init:expr;)*) => {
         lazy_static! {
@@ -110,6 +111,7 @@ macro_rules! object_store_wal_metrics {
     };
 }
 
+#[cfg(feature = "object-store-wal")]
 object_store_wal_metrics! {
     /// Counter of segments a read of the object store logstore skipped because
     /// they did not decode.

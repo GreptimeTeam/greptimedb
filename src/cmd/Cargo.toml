@@ -30,7 +30,8 @@ default = [
     "meta-srv/mysql_kvbackend",
 ]
 # Builds that disable defaults can retain every WAL backend with --features all-wal.
-all-wal = ["kafka-wal"]
+all-wal = ["kafka-wal", "object-store-wal"]
+object-store-wal = ["datanode/object-store-wal", "meta-srv/object-store-wal"]
 kafka-wal = ["datanode/kafka-wal", "log-store/kafka-wal", "meta-srv/kafka-wal"]
 ai_functions = ["query/ai_functions"]
 enterprise = [

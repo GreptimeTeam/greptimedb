@@ -42,12 +42,14 @@ use common_telemetry::{error, info, warn};
 use common_wal::config::DatanodeWalConfig;
 #[cfg(feature = "kafka-wal")]
 use common_wal::config::kafka::DatanodeKafkaConfig;
+#[cfg(feature = "object-store-wal")]
 use common_wal::config::object_store::{
     EnableObjectStoreWal, FIXED_DIRECTORY_GENERATION, ObjectStoreWalConfig,
 };
 use common_wal::config::raft_engine::RaftEngineConfig;
 use file_engine::engine::FileRegionEngine;
 use futures::future::join_all;
+#[cfg(feature = "object-store-wal")]
 use log_store::ObjectStoreLogStore;
 #[cfg(feature = "kafka-wal")]
 use log_store::kafka::log_store::KafkaLogStore;
@@ -79,11 +81,12 @@ use tokio::sync::Notify;
 use crate::config::{DatanodeOptions, RegionEngineConfig, StorageConfig};
 use crate::error::{
     self, BuildDatanodeSnafu, BuildMetricEngineSnafu, BuildMitoEngineSnafu, CreateDirSnafu,
-    DataFusionSnafu, DuplicateRegionEngineConfigSnafu, GetMetadataSnafu,
-    InvalidObjectStoreWalConfigSnafu, MissingCacheSnafu, MissingNodeIdSnafu,
-    ObjectStoreWalNotStandaloneSnafu, OpenLogStoreSnafu, Result, ShutdownInstanceSnafu,
-    ShutdownServerSnafu, StartServerSnafu,
+    DataFusionSnafu, DuplicateRegionEngineConfigSnafu, GetMetadataSnafu, MissingCacheSnafu,
+    MissingNodeIdSnafu, OpenLogStoreSnafu, Result, ShutdownInstanceSnafu, ShutdownServerSnafu,
+    StartServerSnafu,
 };
+#[cfg(feature = "object-store-wal")]
+use crate::error::{InvalidObjectStoreWalConfigSnafu, ObjectStoreWalNotStandaloneSnafu};
 use crate::event_listener::{
     NoopRegionServerEventListener, RegionServerEventListenerRef, RegionServerEventReceiver,
     new_region_server_event_channel,
@@ -105,6 +108,7 @@ pub struct Datanode {
     greptimedb_telemetry_task: Arc<GreptimeDBTelemetryTask>,
     leases_notifier: Option<Arc<Notify>>,
     plugins: Plugins,
+    #[cfg(feature = "object-store-wal")]
     object_store_log_store: Option<Arc<ObjectStoreLogStore>>,
     /// The raft-engine WAL, if any. Stopped after the region server, see [Datanode::shutdown].
     raft_engine_log_store: Option<Arc<RaftEngineLogStore>>,
@@ -171,6 +175,7 @@ impl Datanode {
         // uploads the backlog or drops it, and answers every wait for its
         // entries, so a flush that waits for the WAL, queued or run by the
         // close of a region, cannot hold up the shutdown.
+        #[cfg(feature = "object-store-wal")]
         if let Some(log_store) = &self.object_store_log_store {
             record_shutdown_error(
                 &mut first_error,
@@ -208,6 +213,7 @@ impl Datanode {
 
     /// Returns the object store log store when the datanode runs on the object
     /// store WAL.
+    #[cfg(feature = "object-store-wal")]
     pub fn object_store_log_store(&self) -> Option<Arc<ObjectStoreLogStore>> {
         self.object_store_log_store.clone()
     }
@@ -232,6 +238,7 @@ pub struct DatanodeBuilder {
     #[cfg(feature = "enterprise")]
     extension_range_provider_factory: Option<mito2::extension::BoxedExtensionRangeProviderFactory>,
     /// Set as soon as the object store log store exists so that a failed build can stop it.
+    #[cfg(feature = "object-store-wal")]
     object_store_log_store: Option<Arc<ObjectStoreLogStore>>,
     /// Set as soon as the region server exists so that a failed build can stop its engines,
     /// which hold the log stores.
@@ -254,6 +261,7 @@ impl DatanodeBuilder {
             #[cfg(feature = "enterprise")]
             extension_range_provider_factory: None,
             topic_stats_reporter: None,
+            #[cfg(feature = "object-store-wal")]
             object_store_log_store: None,
         }
     }
@@ -330,6 +338,7 @@ impl DatanodeBuilder {
     async fn try_build(&mut self) -> Result<Datanode> {
         let result = self.build_inner().await;
         if result.is_err() {
+            #[cfg(feature = "object-store-wal")]
             if let Some(log_store) = &self.object_store_log_store
                 && let Err(err) = log_store.stop().await
             {
@@ -362,6 +371,7 @@ impl DatanodeBuilder {
         // Otherwise the region server is self-controlled, meaning no heartbeat and immediately
         // writable upon open.
         let controlled_by_metasrv = meta_client.is_some();
+        #[cfg(feature = "object-store-wal")]
         if let DatanodeWalConfig::ObjectStore(config) = &self.opts.wal {
             ensure!(
                 !controlled_by_metasrv || self.plugins.get::<EnableObjectStoreWal>().is_some(),
@@ -413,6 +423,7 @@ impl DatanodeBuilder {
         // the metasrv.
         if controlled_by_metasrv && let Some(mito) = region_server.mito_engine() {
             mito.require_write_lease();
+            #[cfg(feature = "object-store-wal")]
             if let Some(log_store) = &self.object_store_log_store {
                 log_store
                     .set_io_permit(mito.object_store_wal_io_permit())
@@ -499,6 +510,7 @@ impl DatanodeBuilder {
             region_event_receiver,
             leases_notifier,
             plugins: self.plugins.clone(),
+            #[cfg(feature = "object-store-wal")]
             object_store_log_store: self.object_store_log_store.take(),
             raft_engine_log_store: self.raft_engine_log_store.take(),
         })
@@ -879,6 +891,14 @@ impl DatanodeBuilder {
 
                 builder.try_build().await.context(BuildMitoEngineSnafu)?
             }
+            #[cfg(not(feature = "object-store-wal"))]
+            DatanodeWalConfig::ObjectStore(_) => {
+                return error::WalFeatureDisabledSnafu {
+                    feature: "object-store-wal",
+                }
+                .fail();
+            }
+            #[cfg(feature = "object-store-wal")]
             DatanodeWalConfig::ObjectStore(object_store_config) => {
                 let object_store = wal_object_store(
                     &object_store_manager,
@@ -915,6 +935,7 @@ impl DatanodeBuilder {
 
     /// Builds [ObjectStoreLogStore] under the node prefix of `node_id` in the
     /// fixed directory generation, the prefix the regions persist in their WAL options.
+    #[cfg(feature = "object-store-wal")]
     async fn build_object_store_log_store(
         object_store: ObjectStore,
         config: &ObjectStoreWalConfig,
@@ -1000,6 +1021,7 @@ async fn close_raft_engine_log_store(log_store: Arc<RaftEngineLogStore>) -> Resu
 
 /// Returns the object store that holds the WAL objects: the default one for an
 /// empty `storage_provider`, otherwise the configured provider with that name.
+#[cfg(feature = "object-store-wal")]
 fn wal_object_store(
     object_store_manager: &ObjectStoreManager,
     storage: &StorageConfig,
@@ -1046,6 +1068,7 @@ fn validate_region_engine_config(configs: &[RegionEngineConfig]) -> Result<()> {
 }
 
 /// Rejects an object store WAL config the log store cannot run on.
+#[cfg(feature = "object-store-wal")]
 fn validate_object_store_wal_config(config: &ObjectStoreWalConfig) -> Result<()> {
     config.validate_prefix().map_err(|reason| {
         InvalidObjectStoreWalConfigSnafu {
@@ -1191,11 +1214,13 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    #[cfg(feature = "object-store-wal")]
     use std::time::{Duration, Instant};
 
     use api::v1::{ColumnSchema, Rows};
     use cache::build_datanode_layered_cache_registry;
     use common_base::Plugins;
+    #[cfg(feature = "object-store-wal")]
     use common_base::readable_size::ReadableSize;
     use common_base::secrets::SecretString;
     use common_config::Configurable;
@@ -1210,37 +1235,47 @@ mod tests {
     use common_meta::node_manager::NodeManagerRef;
     use common_test_util::temp_dir::{create_named_temp_file, create_temp_dir};
     use common_wal::config::DatanodeWalConfig;
+    #[cfg(feature = "object-store-wal")]
     use common_wal::config::object_store::{
         AckMode, EnableObjectStoreWal, FIXED_DIRECTORY_GENERATION, ObjectStoreWalConfig,
     };
     use common_wal::config::raft_engine::RaftEngineConfig;
+    #[cfg(feature = "object-store-wal")]
     use common_wal::options::{ObjectStoreWalOptions, WAL_OPTIONS_KEY, WalOptions};
+    #[cfg(feature = "object-store-wal")]
     use log_store::ObjectStoreLogStore;
+    #[cfg(feature = "object-store-wal")]
     use log_store::error::Error as LogStoreError;
+    #[cfg(feature = "object-store-wal")]
     use meta_client::client::MetaClientBuilder;
     use mito2::engine::MITO_ENGINE_NAME;
     use mito2::sst::file_ref::FileReferenceManager;
     use mito2::test_util::{CreateRequestBuilder, build_rows, rows_schema};
+    #[cfg(feature = "object-store-wal")]
     use object_store::ObjectStore;
     use object_store::config::{S3Config, S3Connection};
+    #[cfg(feature = "object-store-wal")]
     use object_store::manager::ObjectStoreManager;
     use partition::manager::PartitionRuleManagerRef;
     use query::region_query::{RegionQueryHandlerFactory, RegionQueryHandlerFactoryRef};
     use store_api::logstore::LogStore;
+    #[cfg(feature = "object-store-wal")]
     use store_api::logstore::provider::Provider;
-    use store_api::region_request::{PathType, RegionOpenRequest, RegionPutRequest, RegionRequest};
+    #[cfg(feature = "object-store-wal")]
+    use store_api::region_request::{PathType, RegionOpenRequest};
+    use store_api::region_request::{RegionPutRequest, RegionRequest};
     use store_api::storage::RegionId;
 
     use crate::config::{DatanodeOptions, ObjectStoreConfig, RegionEngineConfig, StorageConfig};
-    use crate::datanode::{
-        Datanode, DatanodeBuilder, validate_object_store_wal_config, validate_region_engine_config,
-        wal_object_store,
-    };
+    #[cfg(feature = "object-store-wal")]
+    use crate::datanode::{Datanode, validate_object_store_wal_config, wal_object_store};
+    use crate::datanode::{DatanodeBuilder, validate_region_engine_config};
     use crate::error::{self, Error};
     use crate::region_query::DatanodeRegionQueryHandler;
     use crate::region_server::RegionServer;
     use crate::tests::{MockRegionEngine, mock_region_server};
 
+    #[cfg(feature = "object-store-wal")]
     const WAIT: Duration = Duration::from_secs(30);
 
     async fn setup_table_datanode(kv: &KvBackendRef) {
@@ -1327,6 +1362,7 @@ mod tests {
         builder
     }
 
+    #[cfg(feature = "object-store-wal")]
     fn object_store_wal_builder(data_home: &str, config: ObjectStoreWalConfig) -> DatanodeBuilder {
         datanode_builder(
             data_home,
@@ -1357,6 +1393,7 @@ mod tests {
     }
 
     /// Returns true if the store rejects even an empty append, which it does only once stopped.
+    #[cfg(feature = "object-store-wal")]
     async fn is_stopped(log_store: &ObjectStoreLogStore) -> bool {
         matches!(
             log_store.append_batch(vec![]).await,
@@ -1432,6 +1469,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "object-store-wal")]
     #[tokio::test]
     async fn test_build_rejects_invalid_object_store_wal_config() {
         let cases = [
@@ -1541,6 +1579,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "object-store-wal")]
     #[tokio::test]
     async fn test_build_rejects_object_store_wal_with_meta_client() {
         let data_home = create_temp_dir("object-store-wal-meta-client");
@@ -1559,6 +1598,7 @@ mod tests {
         assert!(is_empty_dir(data_home.path()));
     }
 
+    #[cfg(feature = "object-store-wal")]
     #[tokio::test]
     async fn test_cluster_object_store_wal_builder_installs_node_lease() {
         let data_home = create_temp_dir("cluster-wal-node-lease");
@@ -1604,6 +1644,7 @@ mod tests {
         datanode.shutdown().await.unwrap();
     }
 
+    #[cfg(feature = "object-store-wal")]
     #[tokio::test]
     async fn test_cluster_object_store_wal_shutdown_keeps_heartbeat_until_drained() {
         let data_home = create_temp_dir("cluster-wal-shutdown");
@@ -1652,6 +1693,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "object-store-wal")]
     #[tokio::test]
     async fn test_build_rejects_unknown_wal_storage_provider() {
         let data_home = create_temp_dir("object-store-wal-unknown-provider");
@@ -1681,6 +1723,7 @@ mod tests {
         assert!(!data_home.path().join("wal").exists());
     }
 
+    #[cfg(feature = "object-store-wal")]
     #[test]
     fn test_wal_object_store_selects_provider() {
         fn fs_object_store(dir: &Path) -> ObjectStore {
@@ -1828,12 +1871,14 @@ mod tests {
         );
 
         let mut datanode = builder.build().await.unwrap();
+        #[cfg(feature = "object-store-wal")]
         assert!(datanode.object_store_log_store.is_none());
         assert!(data_home.path().join("wal").exists());
         datanode.shutdown().await.unwrap();
         assert_raft_engine_wal_reopens(data_home.path().to_str().unwrap()).await;
     }
 
+    #[cfg(feature = "object-store-wal")]
     #[tokio::test]
     async fn test_build_and_shutdown_with_object_store_wal() {
         common_telemetry::init_default_ut_logging();
@@ -1853,6 +1898,7 @@ mod tests {
         assert!(is_stopped(&log_store).await);
     }
 
+    #[cfg(feature = "object-store-wal")]
     #[tokio::test]
     async fn test_build_with_named_wal_storage_provider() {
         let data_home = create_temp_dir("object-store-wal-named-provider");
@@ -1870,6 +1916,7 @@ mod tests {
         datanode.shutdown().await.unwrap();
     }
 
+    #[cfg(feature = "object-store-wal")]
     #[tokio::test]
     async fn test_shutdown_stops_every_engine_and_the_log_store_after_engine_failures() {
         common_telemetry::init_default_ut_logging();
@@ -1957,6 +2004,7 @@ mod tests {
         assert_raft_engine_wal_reopens(data_home.path().to_str().unwrap()).await;
     }
 
+    #[cfg(feature = "object-store-wal")]
     #[tokio::test]
     async fn test_failed_build_stops_object_store_log_store() {
         common_telemetry::init_default_ut_logging();
@@ -2000,6 +2048,7 @@ mod tests {
 
     const REGION: RegionId = RegionId::new(1024, 1);
 
+    #[cfg(feature = "object-store-wal")]
     fn enqueued_wal_config(flush_interval: Duration) -> ObjectStoreWalConfig {
         ObjectStoreWalConfig {
             ack_mode: AckMode::Enqueued,
@@ -2009,6 +2058,7 @@ mod tests {
     }
 
     /// The options that put a region on the WAL of a datanode with `config`.
+    #[cfg(feature = "object-store-wal")]
     fn region_wal_options(config: &ObjectStoreWalConfig) -> HashMap<String, String> {
         let prefix = config.node_prefix(0, FIXED_DIRECTORY_GENERATION);
         let wal_options =
@@ -2049,6 +2099,7 @@ mod tests {
     /// of the WAL fail with a transient error if `uploads_fail`, and writes
     /// `rows` through the WAL and `skipped_rows` past it. Returns the datanode
     /// and its log store.
+    #[cfg(feature = "object-store-wal")]
     async fn datanode_with_object_store_wal(
         data_home: &str,
         flush_interval: Duration,
@@ -2101,6 +2152,7 @@ mod tests {
 
     /// Restarts a datanode on the files of `data_home`, opens [`REGION`] and
     /// returns the number of rows it holds after replaying the WAL.
+    #[cfg(feature = "object-store-wal")]
     async fn rows_after_restart(data_home: &str) -> u64 {
         let config = enqueued_wal_config(ObjectStoreWalConfig::default().flush_interval);
         let options = region_wal_options(&config);
@@ -2130,6 +2182,7 @@ mod tests {
     }
 
     /// Returns the Parquet files under `dir` and its subdirectories.
+    #[cfg(feature = "object-store-wal")]
     fn sst_files(dir: &Path) -> Vec<String> {
         let mut files = Vec::new();
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -2148,6 +2201,7 @@ mod tests {
     /// the flush with the stopped error before it writes its manifest edit,
     /// and the shutdown reports the dropped backlog. After a restart the rows
     /// that were durable before the outage replay once.
+    #[cfg(feature = "object-store-wal")]
     #[tokio::test]
     async fn test_shutdown_while_a_flush_waits_for_failing_wal_uploads() {
         common_telemetry::init_default_ut_logging();
@@ -2202,6 +2256,7 @@ mod tests {
     /// drops its backlog, so that flush fails at once instead of waiting: the
     /// close fails, the writes that skipped the WAL are lost, and the shutdown
     /// returns the dropped backlog.
+    #[cfg(feature = "object-store-wal")]
     #[tokio::test]
     async fn test_shutdown_closes_a_region_after_the_wal_dropped_its_backlog() {
         common_telemetry::init_default_ut_logging();
@@ -2235,6 +2290,7 @@ mod tests {
     /// commits: the WAL's stop seals and uploads its open batch before the
     /// region closes, so the flush finds its entries durable, and every row
     /// survives a restart.
+    #[cfg(feature = "object-store-wal")]
     #[tokio::test]
     async fn test_shutdown_flushes_a_region_while_the_wal_is_healthy() {
         common_telemetry::init_default_ut_logging();
@@ -2255,6 +2311,7 @@ mod tests {
         assert_eq!(5, rows_after_restart(data_home).await);
     }
 
+    #[cfg(feature = "object-store-wal")]
     #[test]
     fn test_node_prefix_passes_validation() {
         let config = ObjectStoreWalConfig::default();
