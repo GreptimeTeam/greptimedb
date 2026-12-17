@@ -746,6 +746,7 @@ async fn execute_preload_job(
     // Keep only the target file handle alive while downloading. Holding the full Version
     // would pin flushed memtables and unrelated retired SSTs for the whole transfer. Rebuild
     // the target from this handle so an updated Puffin version or Narthex inventory is used.
+    let region_cancel = region.manifest_ctx.stopped.clone();
     let (handle, target) = {
         let version = region.version();
         let Some(handle) = visible_handle(version.as_ref(), physical_file_id, is_series_index)
@@ -762,7 +763,8 @@ async fn execute_preload_job(
 
     let permit = EditPreloadPermit {
         bandwidth,
-        cancel: Some(cancel),
+        scheduler_cancel: Some(cancel),
+        region_cancel: Some(region_cancel),
     };
     if permit.is_cancelled() {
         return;
@@ -900,12 +902,14 @@ impl Drop for InflightDownloadGuard {
 
 /// A permit to read from the preload bandwidth bucket.
 ///
-/// Concurrency is bounded by the scheduler's worker pool; this permit only paces reads and
-/// refunds bandwidth a read reserved but did not use.
+/// Concurrency is bounded by the scheduler's worker pool; this permit paces reads, refunds
+/// bandwidth a read reserved but did not use, and carries the scheduler and Region cancellation
+/// signals for in-flight transfers.
 #[derive(Debug, Clone)]
 pub(crate) struct EditPreloadPermit {
     bandwidth: Option<Arc<ByteBucket>>,
-    cancel: Option<CancellationToken>,
+    scheduler_cancel: Option<CancellationToken>,
+    region_cancel: Option<CancellationToken>,
 }
 
 impl EditPreloadPermit {
@@ -914,18 +918,29 @@ impl EditPreloadPermit {
         self.bandwidth.is_some()
     }
 
-    /// Whether the scheduler has cancelled this preload.
+    /// Whether the scheduler or hosting Region has cancelled this preload.
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.cancel
+        self.scheduler_cancel
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled)
+            || self
+                .region_cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
     }
 
-    /// Completes when the scheduler cancels this preload.
+    /// Completes when either the scheduler or hosting Region cancels this preload.
     pub(crate) async fn cancelled(&self) {
-        match &self.cancel {
-            Some(cancel) => cancel.cancelled().await,
-            None => std::future::pending().await,
+        match (&self.scheduler_cancel, &self.region_cancel) {
+            (Some(scheduler), Some(region)) => {
+                tokio::select! {
+                    _ = scheduler.cancelled() => {}
+                    _ = region.cancelled() => {}
+                }
+            }
+            (Some(scheduler), None) => scheduler.cancelled().await,
+            (None, Some(region)) => region.cancelled().await,
+            (None, None) => std::future::pending().await,
         }
     }
 
@@ -955,7 +970,8 @@ impl EditPreloadPermit {
     pub(crate) fn unthrottled_for_test() -> Self {
         Self {
             bandwidth: None,
-            cancel: None,
+            scheduler_cancel: None,
+            region_cancel: None,
         }
     }
 
@@ -964,7 +980,8 @@ impl EditPreloadPermit {
     pub(crate) fn paced_for_test(bandwidth: ReadableSize) -> Self {
         Self {
             bandwidth: ByteBucket::new(bandwidth).map(Arc::new),
-            cancel: None,
+            scheduler_cancel: None,
+            region_cancel: None,
         }
     }
 }
