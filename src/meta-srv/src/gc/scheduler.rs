@@ -326,6 +326,8 @@ impl GcScheduler {
         let full_listing = full_file_listing.unwrap_or(false);
         let gc_timeout = timeout.unwrap_or(self.config.mailbox_timeout);
 
+        crate::gc::util::validate_physical_regions(self.ctx.as_ref(), &regions).await?;
+
         let region_set: HashSet<RegionId> = regions.iter().copied().collect();
         let table_reparts = self.ctx.get_table_reparts().await?;
         let dropped_collector =
@@ -889,9 +891,9 @@ mod tests {
 
         async fn get_table_route(
             &self,
-            _table_id: TableId,
+            table_id: TableId,
         ) -> Result<(TableId, PhysicalTableRouteValue)> {
-            unreachable!("get_table_route should not be called in this test")
+            Ok((table_id, PhysicalTableRouteValue::default()))
         }
 
         async fn batch_get_table_route(

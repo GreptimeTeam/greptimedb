@@ -33,6 +33,7 @@ pub(crate) use ctx::DefaultGcSchedulerCtx;
 pub use options::GcSchedulerOptions;
 pub use procedure::BatchGcProcedure;
 pub use scheduler::{Event, GcJobReport, GcScheduler, GcTickerRef};
+pub(crate) use util::ensure_physical_table_id;
 
 /// Mapping from region ID to its associated peers (leader and followers).
 pub type Region2Peers = HashMap<RegionId, (Peer, Vec<Peer>)>;

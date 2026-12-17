@@ -27,7 +27,7 @@ use common_meta::instruction::{
 use common_meta::key::TableMetadataManagerRef;
 use common_meta::key::runtime_switch::RuntimeSwitchManagerRef;
 use common_meta::key::table_repart::TableRepartValue;
-use common_meta::key::table_route::PhysicalTableRouteValue;
+use common_meta::key::table_route::{PhysicalTableRouteValue, TableRouteValue};
 use common_meta::lock_key::{RegionLock, TableLock};
 use common_meta::peer::Peer;
 use common_meta::rpc::ddl::TriggerReason;
@@ -414,28 +414,31 @@ impl BatchGcProcedure {
         let table_routes = self
             .table_metadata_manager
             .table_route_manager()
-            .batch_get_physical_table_routes(&table_ids)
+            .table_route_storage()
+            .batch_get(&table_ids)
             .await
             .context(TableMetadataManagerSnafu)?;
 
-        if table_routes.len() != table_ids.len() {
-            // batch_get_physical_table_routes returns a subset on misses; treat that as error
-            for table_id in &table_ids {
-                if !table_routes.contains_key(table_id) {
-                    // indicate is a logical table id
-                    return error::InvalidArgumentsSnafu {
-                    err_msg: format!(
-                        "Unexpected logical table route: table {} resolved to physical table regions",
-                        table_id
-                    ),
+        let mut table_all_regions: HashMap<TableId, HashSet<RegionId>> = HashMap::new();
+        for (table_id, table_route) in table_ids.iter().copied().zip(table_routes) {
+            let Some(table_route) = table_route else {
+                return error::InvalidArgumentsSnafu {
+                    err_msg: format!("Table route not found for table {table_id}"),
                 }
+                .fail();
+            };
+            let table_route = match table_route {
+                TableRouteValue::Physical(table_route) => table_route,
+                TableRouteValue::Logical(logical) => {
+                    return error::InvalidArgumentsSnafu {
+                        err_msg: format!(
+                            "Cannot GC regions of logical table {table_id}: its regions belong to physical table {}",
+                            logical.physical_table_id()
+                        ),
+                    }
                     .fail();
                 }
-            }
-        }
-
-        let mut table_all_regions: HashMap<TableId, HashSet<RegionId>> = HashMap::new();
-        for (table_id, table_route) in table_routes {
+            };
             let all_regions: HashSet<RegionId> = table_route
                 .region_routes
                 .iter()
@@ -595,7 +598,8 @@ impl BatchGcProcedure {
         // regions deletes unreferenced files without any age threshold and therefore relies on
         // a complete cross-region reference list.
         for (table_id, table_regions) in table_to_regions {
-            let (_phy_table_id, table_route) = self.get_table_route(table_id).await?;
+            let (phy_table_id, table_route) = self.get_table_route(table_id).await?;
+            crate::gc::util::ensure_physical_table_id(table_id, phy_table_id)?;
             table_route_to_region(
                 &table_route,
                 &table_regions,
@@ -1083,15 +1087,22 @@ impl Procedure for BatchGcProcedure {
         serde_json::to_string(&self.data).context(ToJsonSnafu)
     }
 
-    /// Read lock all regions involved in this GC procedure.
-    /// So i.e. region migration won't happen during GC and cause race conditions.
+    /// Read locks every table and region involved in this GC procedure so
+    /// repartition and region migration cannot run while references are
+    /// collected and files are deleted.
     fn lock_key(&self) -> LockKey {
-        let lock_key: Vec<_> = self
-            .data
-            .regions
-            .iter()
-            .sorted() // sort to have a deterministic lock order
-            .map(|id| RegionLock::Read(*id).into())
+        let table_ids: BTreeSet<_> = self.data.regions.iter().map(|id| id.table_id()).collect();
+
+        let lock_key: Vec<_> = table_ids
+            .into_iter()
+            .map(|table_id| TableLock::Read(table_id).into())
+            .chain(
+                self.data
+                    .regions
+                    .iter()
+                    .sorted() // sort to have a deterministic lock order
+                    .map(|id| RegionLock::Read(*id).into()),
+            )
             .collect();
 
         LockKey::new(lock_key)
@@ -1153,7 +1164,10 @@ mod tests {
 
     use api::v1::meta::MailboxMessage;
     use api::v1::meta::mailbox_message::Payload;
-    use common_meta::instruction::{GcRegionsReply, Instruction, InstructionReply};
+    use common_meta::instruction::{
+        GcRegionsReply, GetPackedFileRefsReply, Instruction, InstructionReply,
+        PackedFileRefsManifest,
+    };
     use common_meta::key::runtime_switch::RuntimeSwitchManager;
     use common_meta::key::table_route::{TableRouteKey, TableRouteValue};
     use common_meta::key::{MetadataKey, TableMetadataManager};
@@ -1163,14 +1177,17 @@ mod tests {
     use common_meta::peer::Peer;
     use common_meta::rpc::router::{Region, RegionRoute};
     use common_meta::sequence::SequenceBuilder;
+    use common_meta::state_store::KvStateStore;
     use common_procedure::Context as ProcedureContext;
+    use common_procedure::local::{LocalManager, ManagerConfig};
+    use common_procedure::{ProcedureManagerRef, ProcedureWithId, StringKey, watcher};
     use common_procedure_test::MockContextProvider;
     use common_time::util::current_time_millis;
     use store_api::storage::FileId;
-    use tokio::sync::mpsc;
+    use tokio::sync::{Notify, mpsc};
 
     use super::*;
-    use crate::procedure::test_util::{MailboxContext, send_mock_reply};
+    use crate::procedure::test_util::{MailboxContext, hold_lock, send_mock_reply};
     use crate::service::mailbox::Channel;
 
     #[test]
@@ -1574,5 +1591,262 @@ mod tests {
             Status::Executing { .. }
         ));
         assert_eq!(procedure.data.state, State::Acquiring);
+    }
+
+    #[test]
+    fn test_lock_key_read_locks_physical_tables_and_regions() {
+        let first_table = 1024;
+        let second_table = 2048;
+        let regions = [
+            RegionId::new(first_table, 1),
+            RegionId::new(first_table, 2),
+            RegionId::new(second_table, 1),
+        ];
+        let mut procedure = batch_gc_procedure();
+        procedure.data.regions = regions.to_vec();
+
+        let keys = procedure
+            .lock_key()
+            .keys_to_lock()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(keys.iter().all(|key| matches!(key, StringKey::Share(_))));
+
+        let table_keys = [first_table, second_table]
+            .map(|table_id| StringKey::from(TableLock::Read(table_id)))
+            .to_vec();
+        let region_keys = regions
+            .iter()
+            .map(|region_id| StringKey::from(RegionLock::Read(*region_id)))
+            .collect::<Vec<_>>();
+        for key in table_keys.iter().chain(region_keys.iter()) {
+            assert!(keys.contains(key), "missing {key:?} in {keys:?}");
+        }
+        assert_eq!(
+            keys.iter().filter(|key| table_keys.contains(key)).count(),
+            table_keys.len()
+        );
+
+        let last_table = keys
+            .iter()
+            .rposition(|key| table_keys.contains(key))
+            .unwrap();
+        let first_region = keys
+            .iter()
+            .position(|key| region_keys.contains(key))
+            .unwrap();
+        assert!(
+            last_table < first_region,
+            "table locks must sort before region locks in {keys:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn find_related_regions_rejects_logical_table_region() {
+        let physical_table_id = 1024;
+        let logical_table_id = 2048;
+        let physical_region = RegionId::new(physical_table_id, 1);
+        let logical_region = RegionId::new(logical_table_id, 1);
+        let kv_backend: KvBackendRef = Arc::new(MemoryKvBackend::new());
+        create_table_route(
+            &kv_backend,
+            physical_table_id,
+            vec![region_route(physical_region, &Peer::new(1, "peer-1"))],
+        )
+        .await;
+        let table_metadata_manager = TableMetadataManager::new(kv_backend.clone());
+        let (txn, _) = table_metadata_manager
+            .table_route_manager()
+            .table_route_storage()
+            .build_create_txn(
+                logical_table_id,
+                &TableRouteValue::logical(physical_table_id),
+            )
+            .unwrap();
+        assert!(kv_backend.txn(txn).await.unwrap().succeeded);
+
+        let procedure =
+            batch_gc_procedure_with_kv(kv_backend, vec![physical_region, logical_region]);
+        let regions = [physical_region, logical_region];
+        let err = procedure.find_related_regions(&regions).await.unwrap_err();
+        assert!(
+            matches!(err, error::Error::InvalidArguments { .. }),
+            "expected invalid arguments, got: {err:?}"
+        );
+        assert!(err.to_string().contains("logical table"), "{err}");
+    }
+
+    struct TableWriteProbe {
+        lock_key: LockKey,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Procedure for TableWriteProbe {
+        fn type_name(&self) -> &str {
+            "test-repartition-table-writer"
+        }
+
+        async fn execute(&mut self, _: &ProcedureContext) -> ProcedureResult<Status> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(Status::done())
+        }
+
+        fn dump(&self) -> ProcedureResult<String> {
+            Ok(String::new())
+        }
+
+        fn lock_key(&self) -> LockKey {
+            self.lock_key.clone()
+        }
+    }
+
+    fn get_packed_file_refs_reply(id: u64) -> MailboxMessage {
+        MailboxMessage {
+            id,
+            subject: "mock".to_string(),
+            from: "datanode".to_string(),
+            to: "meta".to_string(),
+            timestamp_millis: current_time_millis(),
+            payload: Some(Payload::Json(
+                serde_json::to_string(&InstructionReply::GetPackedFileRefs(
+                    GetPackedFileRefsReply {
+                        packed_file_refs_manifest: PackedFileRefsManifest::default(),
+                        success: true,
+                        error: None,
+                    },
+                ))
+                .unwrap(),
+            )),
+            header: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_batch_gc_is_exclusive_with_physical_table_writer() {
+        let table_id = 1024;
+        let region = RegionId::new(table_id, 1);
+        let peer = Peer::new(1, "peer-1");
+        let kv_backend: KvBackendRef = Arc::new(MemoryKvBackend::new());
+        create_table_route(&kv_backend, table_id, vec![region_route(region, &peer)]).await;
+
+        let state_store = Arc::new(KvStateStore::new(kv_backend.clone()));
+        let procedure_manager: ProcedureManagerRef = Arc::new(LocalManager::new(
+            ManagerConfig::default(),
+            state_store.clone(),
+            state_store,
+            None,
+            None,
+        ));
+        procedure_manager.start().await.unwrap();
+
+        let mailbox_sequence =
+            SequenceBuilder::new("test_batch_gc_physical_table_lock", kv_backend.clone()).build();
+        let mut mailbox = MailboxContext::new(mailbox_sequence);
+        let (tx, mut rx) = mpsc::channel(4);
+        mailbox
+            .insert_heartbeat_response_receiver(Channel::Datanode(peer.id), tx)
+            .await;
+
+        let release_repartition = hold_lock(
+            &procedure_manager,
+            LockKey::new([TableLock::Write(table_id).into()]),
+        )
+        .await;
+
+        let procedure = BatchGcProcedure::new(
+            mailbox.mailbox().clone(),
+            Arc::new(TableMetadataManager::new(kv_backend.clone())),
+            Arc::new(RuntimeSwitchManager::new(kv_backend.clone())),
+            "localhost".to_string(),
+            vec![region],
+            false,
+            Duration::from_secs(10),
+            HashMap::new(),
+        );
+        let mut watcher = procedure_manager
+            .submit(ProcedureWithId::with_random_id(Box::new(procedure)))
+            .await
+            .unwrap();
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), rx.recv())
+                .await
+                .is_err(),
+            "GC must not collect file references while the physical table is write-locked"
+        );
+
+        release_repartition.notify_one();
+        let first_request = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("GC should start after the table write lock is released")
+            .unwrap()
+            .unwrap()
+            .mailbox_message
+            .unwrap();
+
+        let writer_entered = Arc::new(Notify::new());
+        let writer_release = Arc::new(Notify::new());
+        procedure_manager
+            .submit(ProcedureWithId::with_random_id(Box::new(TableWriteProbe {
+                lock_key: LockKey::new([TableLock::Write(table_id).into()]),
+                entered: writer_entered.clone(),
+                release: writer_release.clone(),
+            })))
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), writer_entered.notified())
+                .await
+                .is_err(),
+            "a repartition must not start while GC holds the physical table read lock"
+        );
+
+        mailbox
+            .mailbox()
+            .on_recv(
+                first_request.id,
+                Ok(get_packed_file_refs_reply(first_request.id)),
+            )
+            .await
+            .unwrap();
+
+        let gc_request = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("GC should send the delete instruction after collecting refs")
+            .unwrap()
+            .unwrap()
+            .mailbox_message
+            .unwrap();
+        mailbox
+            .mailbox()
+            .on_recv(
+                gc_request.id,
+                gc_reply(
+                    gc_request.id,
+                    GcReport {
+                        processed_regions: HashSet::from([region]),
+                        ..Default::default()
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(5), watcher::wait(&mut watcher))
+            .await
+            .expect("GC procedure should finish")
+            .unwrap()
+            .unwrap();
+        let report = BatchGcProcedure::cast_result(result).unwrap();
+        assert!(report.processed_regions.contains(&region));
+
+        tokio::time::timeout(Duration::from_secs(5), writer_entered.notified())
+            .await
+            .expect("writer should start after GC releases the physical table read lock");
+        writer_release.notify_one();
+        procedure_manager.stop().await.unwrap();
     }
 }
