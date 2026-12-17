@@ -1,0 +1,28 @@
+.github/ci/build_parallelism.py
+  s_65c3d8db9d2f8f::t_5291e281196787 1-138
+.github/ci/tests/test_build_parallelism.py
+  s_65c3d8db9d2f8f::t_5291e281196787 1-14
+  s_65c3d8db9d2f8f::t_856ab2e1c84e77 15-73,83,85-99,103-105,122-125
+  s_65c3d8db9d2f8f::t_79c673cba7b0d9 84,106-121
+  s_65c3d8db9d2f8f::t_6456dc8b73d695 74-82,100-102
+.github/workflows/build-parallelism.yml
+  s_65c3d8db9d2f8f::t_f83367c839183e 1-21,25-29,33-37,39-40,43,45-47
+  s_65c3d8db9d2f8f::t_335d451b50147c 22-24,30-32,38,44
+  s_65c3d8db9d2f8f::t_856ab2e1c84e77 41-42
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1280be37f5fa6e5e9e6acf9335fd9380b3836d04",
+  "prompts": {},
+  "sessions": {
+    "s_65c3d8db9d2f8f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a62-47be-7b83-b16c-0214dccc49a8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
