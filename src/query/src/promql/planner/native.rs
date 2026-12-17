@@ -76,7 +76,8 @@ use promql_parser::parser::{
 use session::context::{MetricDiscoveryScope, QueryContextRef};
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::{
-    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING,
+    METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY, PRIMARY_KEY_ENCODING,
 };
 use store_api::region_engine::RawLabelSource;
 
@@ -197,6 +198,21 @@ struct DiscoveredGroupKey {
     schema: String,
     table_id: u32,
     time: String,
+}
+
+/// Whether a physical metric-engine table encodes its primary keys sparsely.
+///
+/// The metric engine defaults its data regions to sparse encoding, so only an explicit non-sparse
+/// value opts out. A legacy partition-tree value applies when the top-level option is absent.
+fn metric_table_is_sparse(table_info: &table::metadata::TableInfo) -> bool {
+    let options = &table_info.meta.options.extra_options;
+    match options
+        .get(PRIMARY_KEY_ENCODING)
+        .or_else(|| options.get(MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING))
+    {
+        Some(encoding) => encoding.eq_ignore_ascii_case("sparse"),
+        None => true,
+    }
 }
 
 /// A fully placed native operand and the evaluated layout its frame carries.
@@ -585,7 +601,10 @@ impl PromPlanner {
             (LogicalPlan::TableScan(scan), Some(_)) => {
                 let table = self.table_from_source(&scan.source)?;
                 let info = table.table_info();
-                if info.meta.engine == METRIC_ENGINE_NAME && info.is_physical_table() {
+                if info.meta.engine == METRIC_ENGINE_NAME
+                    && info.is_physical_table()
+                    && metric_table_is_sparse(&info)
+                {
                     Some(DiscoveredGroupKey {
                         catalog: info.catalog_name.clone(),
                         schema: info.schema_name.clone(),
@@ -708,6 +727,9 @@ impl PromPlanner {
     ) -> Result<LogicalPlan> {
         let mut base: Option<datafusion::logical_expr::TableScan> = None;
         let mut projected_names = std::collections::HashSet::new();
+        let mut tag_owners: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        let mut entry_tags = std::collections::HashSet::new();
         for entry in entries {
             let LogicalPlan::TableScan(scan) = &entry.scan else {
                 return Err(DataFusionError::Internal(
@@ -725,6 +747,12 @@ impl PromPlanner {
                 .unwrap_or_else(|| (0..source_schema.fields().len()).collect());
             for index in indices {
                 projected_names.insert(source_schema.field(index).name().clone());
+            }
+            entry_tags.clear();
+            for tag in &entry.tags {
+                if tag.as_str() != METRIC_NAME && entry_tags.insert(tag.as_str()) {
+                    *tag_owners.entry(tag.as_str()).or_default() += 1;
+                }
             }
         }
         let Some(base) = base else {
@@ -762,16 +790,10 @@ impl PromPlanner {
         // A tag missing from one logical table is stored as NULL on its physical rows. Mark such
         // union tags nullable for matcher translation so a negative matcher keeps those rows, as
         // an absent label reads as the empty string in PromQL.
-        let nullable_tags: std::collections::HashSet<String> = entries
-            .iter()
-            .flat_map(|entry| entry.tags.iter())
-            .filter(|tag| tag.as_str() != METRIC_NAME)
-            .filter(|tag| {
-                entries
-                    .iter()
-                    .any(|entry| !entry.tags.iter().any(|held| held.as_str() == tag.as_str()))
-            })
-            .cloned()
+        let nullable_tags: std::collections::HashSet<&str> = tag_owners
+            .into_iter()
+            .filter(|(_, owners)| *owners < entries.len())
+            .map(|(tag, _)| tag)
             .collect();
         let matcher_schema = if nullable_tags.is_empty() {
             scan_schema.clone()

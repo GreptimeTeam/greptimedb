@@ -18,7 +18,9 @@ use crate::promql::planner::native::{
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use store_api::metric_engine_consts::PHYSICAL_TABLE_METADATA_KEY;
+use store_api::metric_engine_consts::{
+    MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING, PHYSICAL_TABLE_METADATA_KEY, PRIMARY_KEY_ENCODING,
+};
 
 use catalog::RegisterTableRequest;
 use catalog::memory::{MemoryCatalogManager, new_memory_catalog_manager};
@@ -994,12 +996,30 @@ async fn build_test_table_provider_with_tsid_tag_names_and_physical_metadata(
     logical_field_order: Option<&[usize]>,
     physical_metadata: bool,
 ) -> DfTableSourceProvider {
+    build_test_table_provider_with_tsid_tag_names_and_physical_options(
+        table_specs,
+        tag_names,
+        logical_field_order,
+        physical_metadata,
+        None,
+    )
+    .await
+}
+
+async fn build_test_table_provider_with_tsid_tag_names_and_physical_options(
+    table_specs: &[((String, String), usize, usize)],
+    tag_names: &[Vec<String>],
+    logical_field_order: Option<&[usize]>,
+    physical_metadata: bool,
+    physical_encoding: Option<(&str, &str)>,
+) -> DfTableSourceProvider {
     build_test_table_provider_with_tsid_tag_fields_and_field_order_and_times(
         table_specs,
         tag_names,
         logical_field_order,
         &vec!["timestamp".to_string(); table_specs.len()],
         physical_metadata,
+        physical_encoding,
     )
     .await
 }
@@ -1010,6 +1030,7 @@ async fn build_test_table_provider_with_tsid_tag_fields_and_field_order_and_time
     logical_field_order: Option<&[usize]>,
     logical_times: &[String],
     physical_metadata: bool,
+    physical_encoding: Option<(&str, &str)>,
 ) -> DfTableSourceProvider {
     build_test_table_provider_with_tsid_tag_fields_and_ctx(
         table_specs,
@@ -1017,6 +1038,7 @@ async fn build_test_table_provider_with_tsid_tag_fields_and_field_order_and_time
         logical_field_order,
         logical_times,
         physical_metadata,
+        physical_encoding,
         QueryContext::arc(),
     )
     .await
@@ -1028,6 +1050,7 @@ async fn build_test_table_provider_with_tsid_tag_fields_and_ctx(
     logical_field_order: Option<&[usize]>,
     logical_times: &[String],
     physical_metadata: bool,
+    physical_encoding: Option<(&str, &str)>,
     base_ctx: QueryContextRef,
 ) -> DfTableSourceProvider {
     let catalog_list = MemoryCatalogManager::with_default_setup();
@@ -1101,6 +1124,11 @@ async fn build_test_table_provider_with_tsid_tag_fields_and_ctx(
             options
                 .extra_options
                 .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), "true".to_string());
+            if let Some((key, value)) = physical_encoding {
+                options
+                    .extra_options
+                    .insert(key.to_string(), value.to_string());
+            }
         }
         let table_meta = TableMetaBuilder::empty()
             .schema(schema)
@@ -1256,6 +1284,29 @@ async fn metric_discovery_provider_with_physical_metadata(
         &tags,
         None,
         physical_metadata,
+    )
+    .await
+}
+
+async fn metric_discovery_provider_with_physical_encoding(
+    names: &[&str],
+    key: &str,
+    value: &str,
+) -> DfTableSourceProvider {
+    let specs = names
+        .iter()
+        .map(|name| ((DEFAULT_SCHEMA_NAME.to_string(), (*name).to_string()), 1, 1))
+        .collect::<Vec<_>>();
+    let tags = names
+        .iter()
+        .map(|_| vec!["tag_0".to_string()])
+        .collect::<Vec<_>>();
+    build_test_table_provider_with_tsid_tag_names_and_physical_options(
+        &specs,
+        &tags,
+        None,
+        true,
+        Some((key, value)),
     )
     .await
 }
@@ -2642,6 +2693,156 @@ async fn native_metric_discovery_shares_compatible_physical_scan() {
     assert!(
         source.tags().iter().any(|tag| tag == "__name__"),
         "{source:?}"
+    );
+}
+
+/// A dense physical metric table keeps one unbound source per discovered metric: the shared scan
+/// reads bound table ids from sparse primary keys, which dense rows do not carry.
+#[tokio::test]
+async fn native_metric_discovery_keeps_dense_physical_table_per_metric() {
+    for key in [
+        PRIMARY_KEY_ENCODING,
+        MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING,
+    ] {
+        let plan = build_native_fused_plan_with_provider(
+            "{tag_0=\"x\"}",
+            true,
+            metric_discovery_provider_with_physical_encoding(
+                &["alpha_total", "beta_total"],
+                key,
+                "dense",
+            )
+            .await,
+        )
+        .await;
+        assert!(find_fused_series(&plan).is_some(), "{key}: {plan:?}");
+        fn visit(plan: &LogicalPlan, sources: &mut Vec<(String, usize)>) {
+            if let LogicalPlan::Extension(Extension { node }) = plan
+                && let Some(source) = node.as_any().downcast_ref::<RawSeriesSource>()
+            {
+                sources.push((source.metric_name().to_string(), source.bindings().len()));
+            }
+            for input in plan.inputs() {
+                visit(input, sources);
+            }
+        }
+        let mut sources = Vec::new();
+        visit(&plan, &mut sources);
+        sources.sort();
+        assert_eq!(
+            vec![
+                ("alpha_total".to_string(), 0),
+                ("beta_total".to_string(), 0)
+            ],
+            sources,
+            "{key}: a dense physical table must not share a sparse-keyed scan: {plan:?}"
+        );
+    }
+}
+
+/// Explicit sparse physical tables share one scan, including a case-insensitive value and the
+/// legacy partition-tree option, matching the metric engine's default sparse encoding.
+#[tokio::test]
+async fn native_metric_discovery_groups_explicit_sparse_physical_table() {
+    for (key, value) in [
+        (PRIMARY_KEY_ENCODING, "sparse"),
+        (PRIMARY_KEY_ENCODING, "SPARSE"),
+        (MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING, "sparse"),
+    ] {
+        let plan = build_native_fused_plan_with_provider(
+            "{tag_0=\"x\"}",
+            true,
+            metric_discovery_provider_with_physical_encoding(
+                &["alpha_total", "beta_total"],
+                key,
+                value,
+            )
+            .await,
+        )
+        .await;
+        let fused = find_fused_series(&plan).expect("fused plan");
+        let [LogicalPlan::Extension(extension)] = fused.children() else {
+            panic!("{key}: the discovered metrics should share one source: {plan:?}");
+        };
+        let source = extension
+            .node
+            .as_any()
+            .downcast_ref::<RawSeriesSource>()
+            .expect("the discovered input is a raw source");
+        let names = source
+            .bindings()
+            .iter()
+            .map(|(_, name)| name.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            vec!["alpha_total".to_string(), "beta_total".to_string()],
+            names,
+            "{key}={value}: {plan:?}"
+        );
+    }
+}
+
+/// A tag present in only some grouped metrics becomes nullable for matcher translation, while a
+/// tag every metric carries keeps its direct predicate.
+#[tokio::test]
+async fn native_metric_discovery_marks_only_partial_union_tags_nullable() {
+    let specs = [
+        (
+            (DEFAULT_SCHEMA_NAME.to_string(), "alpha_total".to_string()),
+            2,
+            1,
+        ),
+        (
+            (DEFAULT_SCHEMA_NAME.to_string(), "beta_total".to_string()),
+            1,
+            1,
+        ),
+    ];
+    let tags = vec![
+        vec!["tag_0".to_string(), "tag_1".to_string()],
+        vec!["tag_0".to_string()],
+    ];
+    let provider = build_test_table_provider_with_tsid_tag_names(&specs, &tags, None).await;
+    let plan = build_native_fused_plan_with_provider(
+        r#"{__name__=~"alpha_total|beta_total", tag_0!="x", tag_1!="y"}"#,
+        true,
+        provider,
+    )
+    .await;
+    let fused = find_fused_series(&plan).expect("fused plan");
+    let [LogicalPlan::Extension(extension)] = fused.children() else {
+        panic!("the discovered metrics should share one source: {plan:?}");
+    };
+    let source = extension
+        .node
+        .as_any()
+        .downcast_ref::<RawSeriesSource>()
+        .expect("the discovered input is a raw source");
+    assert_eq!(2, source.bindings().len(), "{plan:?}");
+    let scans = table_scans(&plan);
+    assert_eq!(1, scans.len(), "{plan:?}");
+    let scan = &scans[0];
+    let tag_0_filter = DfExpr::Column(Column::from_name("tag_0")).not_eq(DfExpr::Literal(
+        ScalarValue::Utf8(Some("x".to_string())),
+        None,
+    ));
+    let tag_1_filter = DfExpr::Column(Column::from_name("tag_1"))
+        .is_null()
+        .or(
+            DfExpr::Column(Column::from_name("tag_1")).not_eq(DfExpr::Literal(
+                ScalarValue::Utf8(Some("y".to_string())),
+                None,
+            )),
+        );
+    assert!(
+        scan.filters.contains(&tag_0_filter),
+        "a tag every discovered metric carries needs no null guard: {:?}",
+        scan.filters
+    );
+    assert!(
+        scan.filters.contains(&tag_1_filter),
+        "a tag only some discovered metrics carry accepts a null row: {:?}",
+        scan.filters
     );
 }
 

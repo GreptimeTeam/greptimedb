@@ -11038,70 +11038,138 @@ async fn native_promql_cross_table_pairs_run_above_both_regions() {
 ///
 /// The aggregate form of the same selector folds the names away, so it is asserted separately in
 /// [`native_promql_discovery_under_an_aggregate_sums_the_discovered_metric`].
-#[tokio::test(flavor = "multi_thread")]
-async fn native_promql_discovery_names_each_metric_it_reads() {
-    common_telemetry::init_default_ut_logging();
-    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
-        "native_promql_discovery_names",
-    ))
-    .await;
+async fn assert_native_promql_discovery_names_each_metric_it_reads(
+    instance_name: &str,
+    physical: &str,
+    alpha: &str,
+    beta: &str,
+    physical_options: &str,
+    expected_series_scans: usize,
+) {
+    let (standalone, observer) =
+        native_test_instance(GreptimeDbStandaloneBuilder::new(instance_name)).await;
     let instance = standalone.fe_instance().clone();
-    // Two logical metrics of one physical table, whose rows hold the same ordinary label: only the
-    // metric name tells their series apart.
     execute_all(
         &instance,
-        r#"
-        CREATE TABLE native_dn_phy (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
-            ENGINE=metric WITH ("physical_metric_table" = "true", "sst_format" = "narthex");
-        CREATE TABLE native_dn_alpha (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
-            ENGINE=metric WITH ("on_physical_table" = "native_dn_phy");
-        CREATE TABLE native_dn_beta (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
-            ENGINE=metric WITH ("on_physical_table" = "native_dn_phy");
-        INSERT INTO native_dn_alpha (job, ts, val) VALUES ('api', 0, 1);
-        INSERT INTO native_dn_beta (job, ts, val) VALUES ('api', 0, 2);
-        ADMIN FLUSH_TABLE('native_dn_phy');
-        "#,
+        &format!(
+            r#"
+            CREATE TABLE {physical} (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
+                ENGINE=metric WITH ("physical_metric_table" = "true"{physical_options});
+            CREATE TABLE {alpha} (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
+                ENGINE=metric WITH ("on_physical_table" = "{physical}");
+            CREATE TABLE {beta} (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
+                ENGINE=metric WITH ("on_physical_table" = "{physical}");
+            INSERT INTO {alpha} (job, ts, val) VALUES ('api', 0, 1);
+            INSERT INTO {beta} (job, ts, val) VALUES ('api', 0, 2);
+            "#
+        ),
         QueryContext::arc(),
     )
     .await;
 
-    observer.clear();
-    let (columns, rows) =
-        native_labelled_rows(discovery_query(&instance, "{job=\"api\"}").await).await;
-    assert_eq!(
-        observed_series_scans(&observer).len(),
-        1,
-        "the discovered selector reads the one physical table through one series scan: \
-         {columns:?} {rows:?}"
-    );
-    assert!(
-        observed_physical_nodes(&observer)
-            .into_iter()
-            .any(|node| node.name() == "FusedSeriesExec"),
-        "the discovered selector did not reach the fused node: {columns:?} {rows:?}"
-    );
     let labels = |pairs: &[(&str, &str)]| {
         pairs
             .iter()
             .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
             .collect::<BTreeMap<_, _>>()
     };
-    assert_eq!(
-        rows,
-        vec![
+    let expected_rows = vec![
+        (0, labels(&[("__name__", alpha), ("job", "api")]), 1.0),
+        (0, labels(&[("__name__", beta), ("job", "api")]), 2.0),
+    ];
+    let expected_groups = vec![
+        (0, labels(&[("__name__", alpha)]), 1.0),
+        (0, labels(&[("__name__", beta)]), 2.0),
+    ];
+    for (phase, flush) in [("before flush", false), ("after flush", true)] {
+        if flush {
+            execute_all(
+                &instance,
+                &format!("ADMIN FLUSH_TABLE('{physical}')"),
+                QueryContext::arc(),
+            )
+            .await;
+        }
+        for (form, query, expected) in [
             (
-                0,
-                labels(&[("__name__", "native_dn_alpha"), ("job", "api")]),
-                1.0,
+                "selector",
+                r#"{job="api"}"#.to_string(),
+                expected_rows.clone(),
             ),
             (
-                0,
-                labels(&[("__name__", "native_dn_beta"), ("job", "api")]),
-                2.0,
+                "sum by (__name__)",
+                r#"sum by (__name__) ({job="api"})"#.to_string(),
+                expected_groups.clone(),
             ),
-        ],
-        "each row reports its own metric's name, labels, time and samples: {columns:?} {rows:?}"
-    );
+        ] {
+            observer.clear();
+            let (columns, rows) =
+                native_labelled_rows(discovery_query(&instance, &query).await).await;
+            assert_eq!(
+                observed_series_scans(&observer).len(),
+                expected_series_scans,
+                "`{form}` {phase}: the discovered selector reads the one physical table through \
+                 {expected_series_scans} series scans: {columns:?} {rows:?}"
+            );
+            assert!(
+                observed_physical_nodes(&observer)
+                    .into_iter()
+                    .any(|node| node.name() == "FusedSeriesExec"),
+                "`{form}` {phase}: the discovered selector did not reach the fused node: \
+                 {columns:?} {rows:?}"
+            );
+            assert_eq!(
+                rows, expected,
+                "`{form}` {phase}: each row reports its own metric's name, labels, time and \
+                 samples: {columns:?} {rows:?}"
+            );
+        }
+    }
+}
+
+/// Default `sst_format` (flat) and its default sparse primary key.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_discovery_names_each_metric_it_reads() {
+    common_telemetry::init_default_ut_logging();
+    assert_native_promql_discovery_names_each_metric_it_reads(
+        "native_promql_discovery_names",
+        "native_dn_phy",
+        "native_dn_alpha",
+        "native_dn_beta",
+        "",
+        1,
+    )
+    .await;
+}
+
+/// Narthex physical table.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_discovery_names_each_metric_it_reads_narthex() {
+    common_telemetry::init_default_ut_logging();
+    assert_native_promql_discovery_names_each_metric_it_reads(
+        "native_promql_discovery_names_narthex",
+        "native_dn_narthex_phy",
+        "native_dn_narthex_alpha",
+        "native_dn_narthex_beta",
+        r#", "sst_format" = "narthex""#,
+        1,
+    )
+    .await;
+}
+
+/// Dense primary keys take the per-metric path instead of the sparse shared scan.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_discovery_names_each_metric_it_reads_dense() {
+    common_telemetry::init_default_ut_logging();
+    assert_native_promql_discovery_names_each_metric_it_reads(
+        "native_promql_discovery_names_dense",
+        "native_dn_dense_phy",
+        "native_dn_dense_alpha",
+        "native_dn_dense_beta",
+        r#", "primary_key_encoding" = "dense""#,
+        2,
+    )
+    .await;
 }
 
 /// Reads each case's selected metrics of `metric_count` real logical metrics on one explicit
@@ -11355,6 +11423,25 @@ async fn native_promql_discovery_shared_scan_10000_metrics() {
         ("all 10,000", all.as_slice(), r"^native_scale_[0-9]{4}$"),
     ];
     native_promql_discovery_shared_scan_scale(&instance, &observer, 10_000, cases).await;
+
+    // Planner-only evidence on the same fixture: TQL EXPLAIN plans without executing samples.
+    let explain = r#"TQL EXPLAIN (0, 0, '1s') {__name__=~"^native_scale_[0-9]{4}$", job="api"}"#;
+    let started = std::time::Instant::now();
+    let output = native_tql_output(&instance, explain, true).await;
+    let planner_latency = started.elapsed();
+    let plan = native_output_text(output).await;
+    assert!(
+        plan.contains("FusedSeriesExec") && plan.contains("Input: raw samples source=0"),
+        "the 10,000-metric EXPLAIN plan did not take the native fused route"
+    );
+    assert!(
+        !plan.contains("metrics="),
+        "TQL EXPLAIN must plan without executing the samples"
+    );
+    common_telemetry::info!(
+        "native_promql_discovery_shared_scan_10000: TQL EXPLAIN planner latency = {planner_latency:?} \
+         (fixture setup, sample execution and plan rendering excluded)"
+    );
 }
 
 /// A discovered selector over two logical metrics sharing one physical table, where only one
