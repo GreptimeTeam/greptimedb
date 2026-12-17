@@ -86,9 +86,7 @@ fn invalid(reason: impl Into<String>) -> Error {
 fn metadata_stream_error(error: Error) -> common_recordbatch::error::Error {
     let result: std::result::Result<(), common_recordbatch::error::Error> =
         Err(BoxedError::new(error)).context(common_recordbatch::error::ExternalSnafu);
-    result
-        .err()
-        .expect("external metadata stream error conversion")
+    result.expect_err("external metadata stream error conversion")
 }
 
 /// Streams metadata tag batches for one partition of a hinted metadata tag

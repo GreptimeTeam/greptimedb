@@ -408,14 +408,13 @@ impl MetadataTagPlan {
             partition,
             num_partitions,
         )
-        .filter_map(|index_file| {
-            let file = &input.narthex_series_indexes[index_file];
+        .filter(|index_file| {
+            let file = &input.narthex_series_indexes[*index_file];
             let range = file.time_range();
             input
                 .files
                 .iter()
                 .any(|sample| overlaps(&range, &sample.time_range()))
-                .then_some(index_file)
         })
         .collect::<Vec<_>>();
         for i in &selected_files {
@@ -1663,7 +1662,7 @@ mod tests {
         .unwrap();
         let ranges = context.partition_ranges();
         assert_eq!(2, ranges.len());
-        let partitions = vec![vec![ranges[0]], vec![ranges[1]]];
+        let partitions = [vec![ranges[0]], vec![ranges[1]]];
         let hint = MetadataTagScan::Physical(vec![10, 11]);
         let mut combined = Vec::new();
         for partition in 0..2 {
