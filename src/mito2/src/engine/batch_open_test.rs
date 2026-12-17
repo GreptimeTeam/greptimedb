@@ -289,8 +289,13 @@ impl RawEntryReader for TopicReader {
 async fn test_early_end_of_topic_fails_its_regions(#[case] catchup: bool, #[case] end: ReadEnd) {
     common_telemetry::init_default_ut_logging();
     let mut env = TestEnv::with_prefix("early-end-of-topic").await;
+    // Each region has a worker of its own.
+    let config = MitoConfig {
+        num_workers: 2,
+        ..Default::default()
+    };
     let engine = env
-        .create_engine_with_log_store(MitoConfig::default(), Arc::new(NoopLogStore))
+        .create_engine_with_log_store(config, Arc::new(NoopLogStore))
         .await;
     let topic = "topic".to_string();
     let region_ids = [RegionId::new(1, 1), RegionId::new(1, 2)];
@@ -396,4 +401,19 @@ async fn test_early_end_of_topic_fails_its_regions(#[case] catchup: bool, #[case
     for region_id in region_ids {
         assert_eq!(2, count_rows(&engine, region_id).await);
     }
+
+    // A worker that refuses the request of one region does not fail the other.
+    let [refused, healthy] = region_ids;
+    if !catchup {
+        let close = RegionRequest::Close(RegionCloseRequest::default());
+        engine.handle_request(healthy, close).await.unwrap();
+    }
+    engine.inner.workers.refuse_requests(refused);
+    let mut results: HashMap<_, _> = replay().await.unwrap().into_iter().collect();
+    let error = results.remove(&refused).unwrap().unwrap_err();
+    let error = error.as_any().downcast_ref::<error::Error>();
+    assert!(matches!(error, Some(error::Error::WorkerStopped { .. })));
+    results.remove(&healthy).unwrap().unwrap();
+    assert!(results.is_empty());
+    assert_eq!(2, count_rows(&engine, healthy).await);
 }

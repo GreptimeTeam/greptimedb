@@ -535,10 +535,37 @@ async fn test_batch_open_regions_with_object_store_wal(#[values(1, 4)] paralleli
     assert_eq!(2, reads.load(Ordering::Relaxed));
 }
 
-/// A region of a batch gets to its WAL read only with a permit.
+/// Holds a read of a manifest file until it gets a permit, then fails it.
+struct HeldManifestReader(Arc<Semaphore>);
+
+impl oio::StreamRead for HeldManifestReader {
+    async fn open(&self, range: BytesRange) -> mock::Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
+        let _permit = self.0.acquire().await.unwrap();
+        FailedManifestReader.open(range).await
+    }
+}
+
+/// With one permit, the second region of a batch is not submitted before the first asks for its
+/// entries or fails.
 #[tokio::test]
 async fn test_batch_open_holds_regions_back_without_a_permit() {
-    let mut env = TestEnv::with_prefix("object-store-wal-open-permits").await;
+    let held = Arc::new(Mutex::new(None));
+    let release = Arc::new(Semaphore::new(0));
+    let (held_dir, gate) = (held.clone(), release.clone());
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _args, inner| {
+            match held_dir.lock().unwrap().as_deref() {
+                Some(dir) if path.contains("/manifest/") && path.contains(dir) => {
+                    Box::new(oio::StreamReader::new(HeldManifestReader(gate.clone())))
+                }
+                _ => inner,
+            }
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::with_prefix("object-store-wal-open-permits")
+        .await
+        .with_mock_layer(layer);
     let (engine, _) = new_engine(&mut env).await;
     let mut requests = Vec::new();
     for region_id in [RegionId::new(1, 1), RegionId::new(1, 2)] {
@@ -546,30 +573,33 @@ async fn test_batch_open_holds_regions_back_without_a_permit() {
         close_region(&engine, region_id).await;
         requests.push((region_id, open_request(table_dir)));
     }
-    let reads = Arc::new(AtomicUsize::new(0));
-    let reader = RegionsReader(engine.inner.wal_raw_entry_reader().unwrap(), reads.clone());
-    *engine.inner.wal_raw_entry_reader.write().unwrap() = Some(Arc::new(reader));
-    let permits = Arc::new(Semaphore::new(1));
-    let permit = permits.acquire().await.unwrap();
-    let batch = engine
-        .inner
-        .open_regions_together(None, requests.clone(), permits.clone());
+    let (first, request) = &requests[0];
+    let dir = region_dir_from_table_dir(&request.table_dir, *first, PathType::Bare);
+    *held.lock().unwrap() = Some(dir);
+    let batch =
+        engine
+            .inner
+            .open_regions_together(None, requests.clone(), Arc::new(Semaphore::new(1)));
     let mut batch = Box::pin(batch);
     assert!(batch.as_mut().now_or_never().is_none());
 
-    // An open that the batch had submitted would make this one wait for the read of the batch.
-    let wait = Duration::from_secs(60);
-    let (region_id, request) = requests[0].clone();
-    let alone = engine.handle_request(region_id, RegionRequest::Open(request));
+    // Had the batch submitted the second region, this open would wait for the first one too.
+    let wait = Duration::from_secs(10);
+    let (second, request) = requests[1].clone();
+    let alone = engine.handle_request(second, RegionRequest::Open(request));
     tokio::time::timeout(wait, alone).await.unwrap().unwrap();
-    assert_eq!(0, reads.load(Ordering::Relaxed));
-    drop(permit);
-    let responses = tokio::time::timeout(wait, batch).await.unwrap().unwrap();
-    for ((expected, _), (region_id, response)) in requests.iter().zip(responses) {
-        assert_eq!(*expected, region_id);
-        response.unwrap();
-        assert_eq!(3, count_rows(&engine, region_id).await);
-    }
+    assert_eq!(3, count_rows(&engine, second).await);
+
+    release.add_permits(1);
+    let mut responses = tokio::time::timeout(wait, batch).await.unwrap().unwrap();
+    assert_eq!(
+        (second, 0),
+        responses.pop().map(|(id, r)| (id, r.unwrap())).unwrap()
+    );
+    let (region_id, response) = responses.pop().unwrap();
+    assert_eq!(*first, region_id);
+    response.unwrap_err();
+    assert!(!engine.is_region_exists(region_id));
 }
 
 /// Regions with object store WAL options open in one batch on a log store without entries.

@@ -298,15 +298,15 @@ object_store_wal_metrics! {
     /// replay of one region, or of a batch of regions as one sample, recorded
     /// once the stream has been read to its end. A read of one region that
     /// fails and any read dropped part way record nothing. The time includes
-    /// any wait of the stream for its reader, but not what the reader does with
-    /// entries it has buffered.
+    /// what the reader does between two items, but not what it does with their
+    /// entries after the end of the stream.
     ///
     /// A read fetches one segment per object of the region, or the segments of
     /// the batch in each object, so the buckets run from 5ms, nothing to
     /// replay, to minutes.
     pub static ref METRIC_OBJECT_STORE_WAL_READ_SECONDS: Histogram = register_histogram!(
         "greptime_logstore_object_store_wal_read_seconds",
-        "object store logstore seconds spent serving a read of one region or of a batch of regions that ran to its end, the waits of the stream for its reader included",
+        "object store logstore seconds spent serving a read of one region or of a batch of regions that ran to its end, the time its reader takes between two items included",
         exponential_buckets(0.005, 3.0, 10).unwrap(),
     )
     .unwrap();

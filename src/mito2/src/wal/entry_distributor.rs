@@ -102,9 +102,10 @@ impl WalEntryDistributor {
         let senders = receivers.values().map(|receiver| receiver.sender.clone());
         let no_receivers = join_all(senders.map(|sender| async move { sender.closed().await }));
         let result = tokio::select! {
-            result = self.distribute_entries(args, &mut receivers) => result.map_err(Arc::new),
+            biased;
             // The read may have no entry for a receiver any more, or yield nothing for long.
             _ = no_receivers => return,
+            result = self.distribute_entries(args, &mut receivers) => result.map_err(Arc::new),
         };
         for receiver in receivers.into_values() {
             let end = match &result {
@@ -142,6 +143,8 @@ impl WalEntryDistributor {
         while !receivers.is_empty()
             && let Some(item) = stream.next().await
         {
+            // Lets `distribute` notice closed receivers while the read always has an item ready.
+            tokio::task::consume_budget().await;
             let (region_id, entries) = item?;
             let Some(EntryReceiver { sender, start_id }) = receivers.get(&region_id) else {
                 debug!("Subscriber not found, region_id: {}", region_id);
@@ -320,6 +323,7 @@ pub fn build_wal_entry_distributor_and_receivers(
 #[cfg(test)]
 mod tests {
 
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use api::v1::{Mutation, OpType, WalEntry};
@@ -381,36 +385,65 @@ mod tests {
         assert_eq!(entry, (1, wal_entry));
     }
 
-    /// Yields `entry` for ever, or once and then nothing more without an end.
-    struct EndlessRawEntryReader {
-        entry: Entry,
-        once: bool,
+    /// What a read yields after the entry of its only region.
+    #[derive(Debug, Clone, Copy)]
+    enum Rest {
+        SameRegion,
+        OtherRegion,
+        Nothing,
     }
 
-    impl RawEntryReader for EndlessRawEntryReader {
+    /// Yields `entry`, then `rest`, and counts the entries it yields.
+    struct LongRawEntryReader {
+        entry: NaiveEntry,
+        rest: Rest,
+        yielded: Arc<AtomicUsize>,
+    }
+
+    impl LongRawEntryReader {
+        const LEN: usize = 100_000;
+    }
+
+    impl RawEntryReader for LongRawEntryReader {
         fn read(&self, _provider: &Provider, _start_id: EntryId) -> Result<EntryStream<'static>> {
-            let entries = stream::repeat(self.entry.clone()).map(Ok);
-            Ok(match self.once {
-                true => entries.take(1).chain(stream::pending()).boxed(),
-                false => entries.boxed(),
-            })
+            let mut entry = self.entry.clone();
+            let first = stream::iter([Entry::Naive(entry.clone())]);
+            if let Rest::OtherRegion = self.rest {
+                entry.region_id = RegionId::new(1024, 2);
+            }
+            let rest = match self.rest {
+                Rest::Nothing => stream::pending().boxed(),
+                _ => stream::iter(vec![Entry::Naive(entry); Self::LEN]).boxed(),
+            };
+            let yielded = self.yielded.clone();
+            let entries = first.chain(rest).inspect(move |_| {
+                yielded.fetch_add(1, Ordering::Relaxed);
+            });
+            Ok(entries.map(Ok).boxed())
         }
     }
 
     #[rstest]
     #[tokio::test]
-    async fn test_distribution_ends_with_its_last_receiver(#[values(false, true)] once: bool) {
+    async fn test_distribution_ends_with_its_last_receiver(
+        #[values(Rest::SameRegion, Rest::OtherRegion, Rest::Nothing)] rest: Rest,
+    ) {
         let provider = Provider::kafka_provider("my_topic".to_string());
         let region_id = RegionId::new(1024, 1);
-        let entry = Entry::Naive(NaiveEntry {
+        let entry = NaiveEntry {
             provider: provider.clone(),
             region_id,
             entry_id: 1,
             data: WalEntry::default().encode_to_vec(),
-        });
+        };
+        let yielded = Arc::new(AtomicUsize::new(0));
         let (distributor, mut receivers) = build_wal_entry_distributor_and_receivers(
             Some(provider.clone()),
-            Arc::new(EndlessRawEntryReader { entry, once }),
+            Arc::new(LongRawEntryReader {
+                entry,
+                rest,
+                yielded: yielded.clone(),
+            }),
             &[region_id],
             1,
         );
@@ -423,6 +456,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        assert!(yielded.load(Ordering::Relaxed) < LongRawEntryReader::LEN);
     }
 
     #[tokio::test]

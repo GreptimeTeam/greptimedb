@@ -845,12 +845,23 @@ mod tests {
         }
         starts[1].1 = Provider::kafka_provider("topic".to_string());
         let stream = logstore.read_regions(starts).await.unwrap();
-        let ids = |entries: Vec<Entry>| entries.iter().map(Entry::entry_id).collect::<Vec<_>>();
-        let read = stream.map(|(region_id, entries)| (region_id, entries.ok().map(ids)));
-        let expected = [Some(vec![2, 3]), None, Some(vec![2, 3])];
+        let mut read = Vec::new();
+        for (region_id, entries) in stream.collect::<Vec<_>>().await {
+            match entries {
+                Ok(entries) => read.extend(entries.iter().map(|e| (region_id, Some(e.entry_id())))),
+                Err(_) => read.push((region_id, None)),
+            }
+        }
+        let [first, failed, last] = regions;
         assert_eq!(
-            regions.into_iter().zip(expected).collect::<Vec<_>>(),
-            read.collect::<Vec<_>>().await
+            vec![
+                (first, Some(2)),
+                (first, Some(3)),
+                (failed, None),
+                (last, Some(2)),
+                (last, Some(3)),
+            ],
+            read
         );
     }
 
