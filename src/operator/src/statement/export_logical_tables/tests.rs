@@ -321,12 +321,14 @@ async fn packed_destination_reuses_backend_with_local_access_disabled() {
         .build_operator();
     let connection = HashMap::new();
     let access = LocalFileAccess::Disabled;
+    let written = Arc::new(AtomicU64::new(0));
     let result = LogicalExportDestination::new(
         location.as_str(),
         &connection,
         &access,
         &RemoteStorageAccess::unrestricted(),
         None,
+        &written,
     )
     .await;
     assert!(matches!(
@@ -344,6 +346,7 @@ async fn packed_destination_reuses_backend_with_local_access_disabled() {
         &access,
         &RemoteStorageAccess::unrestricted(),
         Some(packed.clone()),
+        &written,
     )
     .await
     .unwrap();
@@ -360,12 +363,17 @@ async fn packed_destination_reuses_backend_with_local_access_disabled() {
     .unwrap();
     assert_eq!(summary.rows, 1);
     assert_eq!(summary.files, 3);
-    packed.lock().await.finish(&token).await.unwrap();
+    packed.finish(&token).await.unwrap();
     let index: PackIndex =
         serde_json::from_slice(&store.read(PACK_INDEX_FILE).await.unwrap().to_bytes()).unwrap();
     index
         .validate_membership(["cpu.v1", "empty", "requests"])
         .unwrap();
+    // Every stream the unit handed to the pack is counted once.
+    assert_eq!(
+        written.load(std::sync::atomic::Ordering::Relaxed),
+        index.tables.iter().map(|table| table.length).sum::<u64>()
+    );
 }
 
 #[tokio::test]
@@ -678,7 +686,10 @@ async fn supported_metric_types_parquet_roundtrip() {
                     &unit,
                     stream(vec![input.clone()]),
                     match &writer {
-                        Some(writer) => LogicalExportDestination::Packed(writer.clone()),
+                        Some(writer) => LogicalExportDestination::Packed {
+                            writer: writer.clone(),
+                            written: Arc::default(),
+                        },
                         None => LogicalExportDestination::Object(store.clone()),
                     },
                     export_limits(),
@@ -689,12 +700,7 @@ async fn supported_metric_types_parquet_roundtrip() {
                 .unwrap();
                 assert_eq!(summary.rows, 2);
                 let batches = if let Some(writer) = writer {
-                    writer
-                        .lock()
-                        .await
-                        .finish(&CancellationToken::new())
-                        .await
-                        .unwrap();
+                    writer.finish(&CancellationToken::new()).await.unwrap();
                     let index: PackIndex = serde_json::from_slice(
                         &store.read(PACK_INDEX_FILE).await.unwrap().to_bytes(),
                     )
@@ -811,11 +817,12 @@ async fn cancellation_drains_storage_and_preserves_committed_files() {
                 .unwrap(),
         );
         let store = store.layer(object_store::layers::CapabilityOverrideLayer::new(
-            move |mut capability| {
+            move |capability| {
                 if packed {
-                    capability.write_multi_max_size = Some(256);
+                    capability.with_write_multi_max_size(Some(256))
+                } else {
+                    capability
                 }
-                capability
             },
         ));
         let packed = packed
@@ -865,7 +872,10 @@ async fn cancellation_drains_storage_and_preserves_committed_files() {
             &unit,
             stream(vec![input]),
             match &packed {
-                Some(packed) => LogicalExportDestination::Packed(packed.clone()),
+                Some(packed) => LogicalExportDestination::Packed {
+                    writer: packed.clone(),
+                    written: Arc::default(),
+                },
                 None => LogicalExportDestination::Object(store.clone()),
             },
             limits,
@@ -897,7 +907,7 @@ async fn cancellation_drains_storage_and_preserves_committed_files() {
             Err(error::Error::LogicalTableExportCancelled { .. })
         ));
         if let Some(packed) = &packed {
-            packed.lock().await.abort().await.unwrap();
+            packed.abort().await.unwrap();
             assert!(!store.exists("pack-000000.bin").await.unwrap());
             assert!(!store.exists("pack-index.json").await.unwrap());
         }
@@ -947,9 +957,8 @@ async fn metric_fallback_and_ordinary_preserve_ambiguous_commits() {
     });
     let store = ObjectStore::new(object_store::services::Memory::default())
         .unwrap()
-        .layer(CapabilityOverrideLayer::new(|mut capability| {
-            capability.write_with_if_not_exists = false;
-            capability
+        .layer(CapabilityOverrideLayer::new(|capability| {
+            capability.with_write_with_if_not_exists(false)
         }))
         .layer(
             MockLayerBuilder::default()
@@ -957,7 +966,7 @@ async fn metric_fallback_and_ordinary_preserve_ambiguous_commits() {
                 .build()
                 .unwrap(),
         );
-    assert!(!store.info().capability().write_with_if_not_exists);
+    assert!(!store.info().capability().write_with_if_not_exists());
     let rows = || stream(vec![batch(vec![Some(1025)], vec![Some("a")])]);
     assert!(
         export_stream(

@@ -27,7 +27,7 @@ use crate::sst::file::FileFormat;
 /// Remaps file references from old region manifests to new region manifests.
 pub struct RemapManifest {
     /// Old region manifests indexed by region ID
-    old_manifests: HashMap<RegionId, RegionManifest>,
+    old_manifests: HashMap<RegionId, Arc<RegionManifest>>,
     /// New partition expressions indexed by region ID
     new_partition_exprs: HashMap<RegionId, PartitionExpr>,
     /// For each old region, which new regions should receive its files
@@ -38,7 +38,7 @@ pub struct RemapManifest {
 
 impl RemapManifest {
     pub fn new(
-        old_manifests: HashMap<RegionId, RegionManifest>,
+        old_manifests: HashMap<RegionId, Arc<RegionManifest>>,
         new_partition_exprs: HashMap<RegionId, PartitionExpr>,
         region_mapping: HashMap<RegionId, Vec<RegionId>>,
     ) -> Self {
@@ -707,7 +707,7 @@ mod tests {
         let old_manifest = create_manifest(old_region_id, 10, Some(old_expr.clone()), 100, 200);
 
         let mut old_manifests = HashMap::new();
-        old_manifests.insert(old_region_id, old_manifest);
+        old_manifests.insert(old_region_id, Arc::new(old_manifest));
 
         let mut new_partition_exprs = HashMap::new();
         new_partition_exprs.insert(new_region_id_1, new_expr_1);
@@ -763,7 +763,7 @@ mod tests {
                 create_file_meta(old_region_id, file_id, Some(creator_expr.clone())).into(),
             );
             file_ids.push(file_id);
-            old_manifests.insert(old_region_id, old_manifest);
+            old_manifests.insert(old_region_id, Arc::new(old_manifest));
         }
 
         let mut new_partition_exprs = HashMap::new();
@@ -809,7 +809,7 @@ mod tests {
         );
 
         let mut remapper = RemapManifest::new(
-            HashMap::from([(old_region_id, old_manifest)]),
+            HashMap::from([(old_region_id, Arc::new(old_manifest))]),
             HashMap::from([(old_region_id, own_expr)]),
             HashMap::from([(old_region_id, vec![old_region_id])]),
         );
@@ -847,8 +847,8 @@ mod tests {
 
         let mut remapper = RemapManifest::new(
             HashMap::from([
-                (left_region_id, left_manifest),
-                (right_region_id, right_manifest),
+                (left_region_id, Arc::new(left_manifest)),
+                (right_region_id, Arc::new(right_manifest)),
             ]),
             HashMap::from([
                 (shared_region_id, shared_expr),
@@ -920,7 +920,7 @@ mod tests {
         // The split itself is accepted: both children inherit the file and each keeps its own
         // part of it visible through its own predicate.
         let mut remapper = RemapManifest::new(
-            HashMap::from([(old_region_id, old_manifest.clone())]),
+            HashMap::from([(old_region_id, Arc::new(old_manifest.clone()))]),
             HashMap::from([
                 (new_region_id_1, range_expr("x", 50, 75)),
                 (new_region_id_2, range_expr("x", 75, 100)),
@@ -958,7 +958,7 @@ mod tests {
         );
 
         let mut old_manifests = HashMap::new();
-        old_manifests.insert(old_region_id, old_manifest);
+        old_manifests.insert(old_region_id, Arc::new(old_manifest));
 
         let left_expr = range_expr("x", 50, 75);
         let right_expr = range_expr("x", 75, 100);
@@ -1016,7 +1016,7 @@ mod tests {
                 create_file_meta(old_region_id, file_id, None).into(),
             );
             file_ids.push((old_region_id, file_id));
-            old_manifests.insert(old_region_id, old_manifest);
+            old_manifests.insert(old_region_id, Arc::new(old_manifest));
         }
 
         let mut new_partition_exprs = HashMap::new();
@@ -1069,8 +1069,8 @@ mod tests {
         );
 
         let mut old_manifests = HashMap::new();
-        old_manifests.insert(left_region_id, left_manifest);
-        old_manifests.insert(right_region_id, right_manifest);
+        old_manifests.insert(left_region_id, Arc::new(left_manifest));
+        old_manifests.insert(right_region_id, Arc::new(right_manifest));
 
         let mut new_partition_exprs = HashMap::new();
         new_partition_exprs.insert(merged_region_id, range_expr("x", 0, 100));
@@ -1122,8 +1122,8 @@ mod tests {
         );
 
         let mut old_manifests = HashMap::new();
-        old_manifests.insert(old_region_id, old_manifest);
-        old_manifests.insert(sibling_region_id, sibling_manifest);
+        old_manifests.insert(old_region_id, Arc::new(old_manifest));
+        old_manifests.insert(sibling_region_id, Arc::new(sibling_manifest));
 
         let mut new_partition_exprs = HashMap::new();
         new_partition_exprs.insert(new_region_id, range_expr("x", 0, 100));
@@ -1165,8 +1165,8 @@ mod tests {
         let manifest_2 = create_manifest(old_region_id_2, 5, Some(old_expr_2.clone()), 150, 250);
 
         let mut old_manifests = HashMap::new();
-        old_manifests.insert(old_region_id_1, manifest_1);
-        old_manifests.insert(old_region_id_2, manifest_2);
+        old_manifests.insert(old_region_id_1, Arc::new(manifest_1));
+        old_manifests.insert(old_region_id_2, Arc::new(manifest_2));
 
         let mut new_partition_exprs = HashMap::new();
         new_partition_exprs.insert(new_region_id, new_expr);
@@ -1226,10 +1226,10 @@ mod tests {
         let expected_manifest_version = previous_manifest.manifest_version;
 
         let mut old_manifests = HashMap::new();
-        old_manifests.insert(old_region_id_1, manifest_1);
-        old_manifests.insert(old_region_id_2, manifest_2);
-        old_manifests.insert(old_region_id_3, manifest_3);
-        old_manifests.insert(new_region_id, previous_manifest);
+        old_manifests.insert(old_region_id_1, Arc::new(manifest_1));
+        old_manifests.insert(old_region_id_2, Arc::new(manifest_2));
+        old_manifests.insert(old_region_id_3, Arc::new(manifest_3));
+        old_manifests.insert(new_region_id, Arc::new(previous_manifest));
 
         let mut new_partition_exprs = HashMap::new();
         new_partition_exprs.insert(new_region_id, new_expr);
@@ -1278,8 +1278,8 @@ mod tests {
         manifest_2.files.insert(shared_file_id, file_meta.into());
 
         let mut old_manifests = HashMap::new();
-        old_manifests.insert(old_region_id_1, manifest_1);
-        old_manifests.insert(old_region_id_2, manifest_2);
+        old_manifests.insert(old_region_id_1, Arc::new(manifest_1));
+        old_manifests.insert(old_region_id_2, Arc::new(manifest_2));
 
         let mut new_partition_exprs = HashMap::new();
         new_partition_exprs.insert(new_region_id, new_expr);
@@ -1313,7 +1313,7 @@ mod tests {
         let old_manifest = create_manifest(old_region_id, 5, Some(old_expr.clone()), 100, 200);
 
         let mut old_manifests = HashMap::new();
-        old_manifests.insert(old_region_id, old_manifest);
+        old_manifests.insert(old_region_id, Arc::new(old_manifest));
 
         let mut new_partition_exprs = HashMap::new();
         new_partition_exprs.insert(new_region_id_1, new_expr_1);
@@ -1354,8 +1354,8 @@ mod tests {
         let manifest_2 = create_manifest(old_region_2, 4, Some(old_expr_2.clone()), 150, 250);
 
         let mut old_manifests = HashMap::new();
-        old_manifests.insert(old_region_1, manifest_1);
-        old_manifests.insert(old_region_2, manifest_2);
+        old_manifests.insert(old_region_1, Arc::new(manifest_1));
+        old_manifests.insert(old_region_2, Arc::new(manifest_2));
 
         let mut new_partition_exprs = HashMap::new();
         new_partition_exprs.insert(new_region_1, new_expr_1);

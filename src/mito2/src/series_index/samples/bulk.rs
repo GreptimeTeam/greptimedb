@@ -27,6 +27,7 @@ use crate::cache::write_cache::{UploadOptions, WriteCache};
 use crate::error::{OpenDalSnafu, Result};
 use crate::series_index::samples::metadata::{Block, Column};
 use crate::series_index::samples::{MemoryArtifact, MemorySamplePart, ValueColumn};
+use crate::sst::file::FileMeta;
 use crate::sst::location::narthex_part_path;
 use crate::sst::{DEFAULT_WRITE_BUFFER_SIZE, DEFAULT_WRITE_CONCURRENCY};
 
@@ -56,6 +57,22 @@ impl NarthexBulkPart {
                 .map(|f| f.name.capacity() + f.data_type.capacity())
                 .sum::<usize>();
         Self(Arc::new(artifact), retained_bytes)
+    }
+
+    pub(crate) fn flush_series_index(&self) -> Option<FileMeta> {
+        self.0
+            .flush_series_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn set_flush_series_index(&self, output: FileMeta) {
+        *self
+            .0
+            .flush_series_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(output);
     }
 
     pub(crate) async fn upload(
@@ -123,16 +140,20 @@ impl NarthexBulkPart {
     }
 
     pub(super) fn key(&self, block: &Block) -> Bytes {
-        let start = block.key.offset as usize;
-        self.0.keys.slice(start..start + block.key.length as usize)
+        self.0.keys.slice_ref(self.key_bytes(block))
     }
 
-    /// Streams encoded keys and row counts without decoding the samples payload.
-    pub(crate) fn series_keys(&self) -> impl Iterator<Item = (Bytes, u64)> + '_ {
+    pub(super) fn key_bytes(&self, block: &Block) -> &[u8] {
+        let start = block.key.offset as usize;
+        &self.0.keys[start..start + block.key.length as usize]
+    }
+
+    /// Streams encoded keys, row counts, and time bounds without decoding the samples payload.
+    pub(crate) fn series_keys(&self) -> impl Iterator<Item = (Bytes, u64, i64, i64)> + '_ {
         self.0
             .blocks
             .iter()
-            .map(|(_, block)| (self.key(block), u64::from(block.rows)))
+            .map(|(_, block)| (self.key(block), u64::from(block.rows), block.min, block.max))
     }
 
     pub(crate) fn primary_keys(&self) -> crate::memtable::BoxedPrimaryKeyIterator {

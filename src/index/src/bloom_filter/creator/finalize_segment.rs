@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use asynchronous_codec::{FramedRead, FramedWrite};
 use fastbloom::BloomFilter;
 use futures::stream::StreamExt;
-use futures::{AsyncWriteExt, Stream, stream};
+use futures::{AsyncWriteExt, SinkExt, Stream, stream};
 use snafu::ResultExt;
 
 use crate::bloom_filter::PrehashedBuildHasher;
@@ -197,18 +197,11 @@ impl FinalizedBloomFilterStorage {
             .await
             .context(IntermediateSnafu)?;
 
-        let fw = FramedWrite::new(&mut writer, IntermediateBloomFilterCodecV1::default());
-        // `forward()` will flush and close the writer when the stream ends
-        if let Err(e) = stream::iter(self.in_memory.drain(..).map(Ok))
-            .forward(fw)
-            .await
-        {
-            writer.close().await.context(IoSnafu)?;
-            writer.flush().await.context(IoSnafu)?;
-            return Err(e);
-        }
-
-        Ok(())
+        let mut framed = FramedWrite::new(&mut writer, IntermediateBloomFilterCodecV1::default());
+        framed
+            .send_all(&mut stream::iter(self.in_memory.drain(..).map(Ok)))
+            .await?;
+        writer.close().await.context(IoSnafu)
     }
 }
 
@@ -247,6 +240,7 @@ impl FinalizedBloomFilterSegment {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::io::ErrorKind;
     use std::sync::Mutex;
 
     use futures::AsyncRead;
@@ -255,8 +249,24 @@ mod tests {
 
     use super::*;
     use crate::bloom_filter::creator::tests::u64_vec_from_bytes;
+    use crate::bloom_filter::error::Error;
     use crate::bloom_filter::{SEED, element_hash};
     use crate::external_provider::MockExternalTempFileProvider;
+    use crate::external_provider::tests::PendingCloseWriter;
+
+    #[tokio::test]
+    async fn test_bloom_spill_pending_close_error() {
+        let mut provider = MockExternalTempFileProvider::new();
+        provider
+            .expect_create()
+            .returning(|_, _| Ok(Box::new(PendingCloseWriter::default())));
+        let mut storage =
+            FinalizedBloomFilterStorage::new(0.01, Arc::new(provider), Arc::default(), None);
+        storage.add([42], 1).await.unwrap();
+
+        let err = storage.flush_in_memory_to_disk().await.unwrap_err();
+        assert!(matches!(err, Error::Io { error, .. } if error.kind() == ErrorKind::BrokenPipe));
+    }
 
     #[tokio::test]
     async fn test_finalized_bloom_filter_storage() {

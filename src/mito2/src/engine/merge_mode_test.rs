@@ -120,7 +120,7 @@ async fn test_admitted_sst_compaction_preserves_intermediate_memtable(
         .edit_region(
             region_id,
             RegionEdit {
-                files_to_add: vec![foreign],
+                files_to_add: vec![foreign.into()],
                 files_to_remove: vec![],
                 timestamp_ms: None,
                 compaction_time_window: None,

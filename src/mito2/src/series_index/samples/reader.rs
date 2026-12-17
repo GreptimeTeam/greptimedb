@@ -21,9 +21,9 @@ use std::time::Instant;
 
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datatypes::arrow::array::{
-    ArrayRef, BinaryArray, DictionaryArray, Float64Array, Int64Array, TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt32Array,
-    UInt64Array, new_null_array,
+    Array, ArrayRef, BinaryArray, DictionaryArray, Float64Array, Int64Array,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray, UInt32Array, UInt64Array, new_null_array,
 };
 use datatypes::arrow::buffer::{Buffer, ScalarBuffer};
 use datatypes::arrow::compute::{cast, take};
@@ -33,7 +33,7 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStore;
 use snafu::ResultExt;
-use store_api::storage::consts;
+use store_api::storage::{RegionId, SequenceNumber, consts};
 use tokio::sync::OnceCell;
 
 use crate::cache::columnar::{
@@ -59,6 +59,7 @@ use crate::sst::file::{FileFormat, FileHandle, NarthexSamplePartMeta, NarthexSam
 use crate::sst::location;
 
 pub(crate) struct SamplesDescriptor {
+    use_file_sequence: bool,
     inventory: NarthexSamplesMeta,
     tail_groups: Arc<Vec<metadata::PartTailIndex>>,
     manifest: Arc<Manifest>,
@@ -116,87 +117,147 @@ fn decode_nonnull_float_column(
     }
 }
 
+/// Decodes the blocks of a [NarthexBulkPart], one batch per block.
+pub(crate) struct NarthexBlocks {
+    part: NarthexBulkPart,
+    schema: SchemaRef,
+    next: usize,
+}
+
+impl NarthexBlocks {
+    /// Advances to the next block whose primary key and row count `keep` accepts, without
+    /// decoding the blocks it passes over. Returns false when no block is left.
+    pub(crate) fn seek(
+        &mut self,
+        keep: &mut dyn FnMut(&[u8], usize) -> Result<bool>,
+    ) -> Result<bool> {
+        while let Some((_, block)) = self.part.0.blocks.get(self.next) {
+            match keep(self.part.key_bytes(block), block.rows as usize) {
+                Ok(true) => return Ok(true),
+                Ok(false) => self.next += 1,
+                Err(e) => {
+                    self.next += 1;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Decodes the block [Self::seek] stopped at and moves past it.
+    pub(crate) fn decode(&mut self) -> Result<RecordBatch> {
+        let (i, block) = &self.part.0.blocks[self.next];
+        self.next += 1;
+        decode_block(
+            &self.part,
+            &self.schema,
+            *i,
+            block,
+            self.part.key_bytes(block),
+        )
+    }
+}
+
 impl NarthexBulkPart {
-    pub(crate) fn read(
-        &self,
-        schema: SchemaRef,
-    ) -> impl Iterator<Item = Result<RecordBatch>> + Send + use<> {
-        let part = self.clone();
-        (0..part.0.blocks.len()).map(move |index| {
-            let (i, block) = &part.0.blocks[index];
-            let key = part.key(block);
-            let rows = block.rows as usize;
-            let columns = schema
-                .fields()
-                .iter()
-                .map(|field| -> Result<ArrayRef> {
-                    let ty = field.data_type();
-                    let name = field.name().as_str();
-                    if name == consts::PRIMARY_KEY_COLUMN_NAME {
-                        let keys = DictionaryArray::<UInt32Type>::new(
-                            UInt32Array::from(vec![0; rows]),
-                            Arc::new(BinaryArray::from_iter_values([&key])),
-                        );
-                        return cast(&keys, ty).context(ComputeArrowSnafu);
-                    }
-                    let (role, id) = match name {
-                        consts::SEQUENCE_COLUMN_NAME => (2, 0),
-                        consts::OP_TYPE_COLUMN_NAME => (3, 0),
-                        _ if matches!(ty, DataType::Timestamp(_, _)) => (1, 0),
-                        _ => (
-                            4,
-                            part.0
-                                .fields
-                                .iter()
-                                .find(|f| f.name == name)
-                                .ok_or_else(|| invalid("unknown bulk samples field"))?
-                                .column_id,
-                        ),
-                    };
-                    let Some(col) = block
-                        .columns
-                        .iter()
-                        .find(|c| c.role == role && (role != 4 || c.id == id))
-                    else {
-                        return Ok(new_null_array(ty, rows));
-                    };
-                    let payload = col.payload;
-                    let bytes = payload.unpack(
-                        &part.0.parts[*i].bytes[payload.offset as usize..payload.end()? as usize],
-                    )?;
-                    match role {
-                        1 => {
-                            let times = codec::decode_numbers(&bytes, payload.encoding, rows)?
-                                .into_iter()
-                                .map(|v| v as i64)
-                                .collect::<Vec<_>>();
-                            cast(&Int64Array::from(times), ty).context(ComputeArrowSnafu)
-                        }
-                        2 => Ok(Arc::new(UInt64Array::from(codec::decode_numbers(
-                            &bytes,
-                            payload.encoding,
-                            rows,
-                        )?))),
-                        3 => Ok(Arc::new(codec::decode_operations(
-                            &bytes,
-                            payload.encoding,
-                            rows,
-                        )?)),
-                        _ if *ty == DataType::Float64 => {
-                            decode_float_column(&bytes, payload.encoding, rows, col.nulls, 0..rows)
-                        }
-                        _ => Ok(Arc::new(histogram::decode(&bytes, ty, rows, col.nulls)?)),
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?;
-            RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)
+    pub(crate) fn blocks(&self, schema: SchemaRef) -> NarthexBlocks {
+        NarthexBlocks {
+            part: self.clone(),
+            schema,
+            next: 0,
+        }
+    }
+
+    /// Decodes the in-memory sample blocks one batch at a time.
+    pub(crate) fn read(&self, schema: SchemaRef) -> impl Iterator<Item = Result<RecordBatch>> {
+        let mut blocks = self.blocks(schema);
+        std::iter::from_fn(move || match blocks.seek(&mut |_, _| Ok(true)) {
+            Ok(true) => Some(blocks.decode()),
+            Ok(false) => None,
+            Err(e) => Some(Err(e)),
         })
     }
+}
+
+fn decode_block(
+    part: &NarthexBulkPart,
+    schema: &SchemaRef,
+    i: usize,
+    block: &Block,
+    key: &[u8],
+) -> Result<RecordBatch> {
+    let rows = block.rows as usize;
+    let columns = schema
+        .fields()
+        .iter()
+        .map(|field| -> Result<ArrayRef> {
+            let ty = field.data_type();
+            let name = field.name().as_str();
+            if name == consts::PRIMARY_KEY_COLUMN_NAME {
+                let keys = DictionaryArray::<UInt32Type>::new(
+                    UInt32Array::from(vec![0; rows]),
+                    Arc::new(BinaryArray::from_iter_values([key])),
+                );
+                if Array::data_type(&keys) == ty {
+                    return Ok(Arc::new(keys));
+                }
+                return cast(&keys, ty).context(ComputeArrowSnafu);
+            }
+            let (role, id) = match name {
+                consts::SEQUENCE_COLUMN_NAME => (2, 0),
+                consts::OP_TYPE_COLUMN_NAME => (3, 0),
+                _ if matches!(ty, DataType::Timestamp(_, _)) => (1, 0),
+                _ => (
+                    4,
+                    part.0
+                        .fields
+                        .iter()
+                        .find(|f| f.name == name)
+                        .ok_or_else(|| invalid("unknown bulk samples field"))?
+                        .column_id,
+                ),
+            };
+            let Some(col) = block
+                .columns
+                .iter()
+                .find(|c| c.role == role && (role != 4 || c.id == id))
+            else {
+                return Ok(new_null_array(ty, rows));
+            };
+            let payload = col.payload;
+            let bytes = payload
+                .unpack(&part.0.parts[i].bytes[payload.offset as usize..payload.end()? as usize])?;
+            match role {
+                1 => {
+                    let times = codec::decode_numbers(&bytes, payload.encoding, rows)?
+                        .into_iter()
+                        .map(|v| v as i64)
+                        .collect::<Vec<_>>();
+                    cast(&Int64Array::from(times), ty).context(ComputeArrowSnafu)
+                }
+                2 => Ok(Arc::new(UInt64Array::from(codec::decode_numbers(
+                    &bytes,
+                    payload.encoding,
+                    rows,
+                )?))),
+                3 => Ok(Arc::new(codec::decode_operations(
+                    &bytes,
+                    payload.encoding,
+                    rows,
+                )?)),
+                _ if *ty == DataType::Float64 => {
+                    decode_float_column(&bytes, payload.encoding, rows, col.nulls, 0..rows)
+                }
+                _ => Ok(Arc::new(histogram::decode(&bytes, ty, rows, col.nulls)?)),
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)
 }
 
 type PartReaders = Arc<Vec<OnceCell<ObjectReader>>>;
 
 pub(crate) struct SamplesReader {
+    use_file_sequence: bool,
     tail_groups: Arc<Vec<metadata::PartTailIndex>>,
     store: ObjectStore,
     manifest: Arc<Manifest>,
@@ -207,6 +268,17 @@ pub(crate) struct SamplesReader {
     prefix: Arc<str>,
 }
 impl SamplesReader {
+    /// A foreign file belongs to a different sequence domain. A local file's sequence is
+    /// normally only an upper bound; substitute it only when the producer opted in.
+    pub(crate) fn sequence_override(&self, target: RegionId) -> Option<SequenceNumber> {
+        let file = self.handle.meta_ref();
+        if file.region_id != target || (!file.preserve_row_sequence && self.use_file_sequence) {
+            file.sequence.map(|seq| seq.get())
+        } else {
+            None
+        }
+    }
+
     pub(crate) async fn open_cached(
         store: ObjectStore,
         handle: FileHandle,
@@ -282,6 +354,7 @@ impl SamplesReader {
             handle,
             parts,
             prefix,
+            use_file_sequence: descriptor.use_file_sequence,
             tail_groups: descriptor.tail_groups.clone(),
             manifest: descriptor.manifest.clone(),
             schema: descriptor.schema.clone(),
@@ -307,6 +380,7 @@ impl SamplesReader {
         let file = handle.meta_ref();
         let samples = samples_meta(&handle)?;
         let mut manifest: Option<Manifest> = None;
+        let mut use_file_sequence = true;
         let mut directories = Vec::with_capacity(samples.parts.len());
         let mut readers = Vec::with_capacity(samples.parts.len());
         let mut metrics = ColumnarReadMetrics::default();
@@ -357,6 +431,7 @@ impl SamplesReader {
                 descriptor.file_id == file.file_id,
                 "sample tail descriptor identity mismatch",
             )?;
+            use_file_sequence &= descriptor.use_file_sequence;
             let part = descriptor.part;
             require(
                 part.part_id == part_id && part.min_timestamp <= part.max_timestamp,
@@ -390,6 +465,7 @@ impl SamplesReader {
         let manifest = manifest.ok_or_else(|| invalid("missing sample part tail"))?;
         Ok((
             SamplesDescriptor {
+                use_file_sequence,
                 inventory: samples.clone(),
                 schema: manifest.schema(),
                 manifest: Arc::new(manifest),

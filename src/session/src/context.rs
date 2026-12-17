@@ -214,6 +214,44 @@ impl QueryContext {
     pub fn set_metric_discovery_scope(&mut self, scope: MetricDiscoveryScope) {
         self.metric_discovery_scope = scope;
     }
+
+    /// Marks whether an omitted database selector on this request may resolve
+    /// [`DEFAULT_SCHEMA_NAME`] before interception.
+    ///
+    /// Kept opt-in per stateless request rather than inferred from `current_schema == ""`
+    /// so stateful MySQL unselected-DB sessions and PostgreSQL empty `search_path`
+    /// sessions never auto-bind `public`.
+    pub fn set_allow_default_schema_fallback(&self, allow: bool) {
+        self.mutable_query_context_data
+            .write()
+            .unwrap()
+            .allow_default_schema_fallback = allow;
+    }
+
+    /// Consumes and returns whether [`DEFAULT_SCHEMA_NAME`] fallback is enabled.
+    pub fn take_allow_default_schema_fallback(&self) -> bool {
+        std::mem::take(
+            &mut self
+                .mutable_query_context_data
+                .write()
+                .unwrap()
+                .allow_default_schema_fallback,
+        )
+    }
+
+    /// Records the effective database for HTTP metrics after schema admission.
+    pub fn set_metrics_db(&self, db: String) {
+        self.mutable_query_context_data.write().unwrap().metrics_db = Some(db);
+    }
+
+    /// Returns the admitted database label shared by clones of this request.
+    pub fn metrics_db(&self) -> Option<String> {
+        self.mutable_query_context_data
+            .read()
+            .unwrap()
+            .metrics_db
+            .clone()
+    }
 }
 
 /// This fields hold data that is only valid to current query context
@@ -224,6 +262,15 @@ pub struct QueryContextMutableFields {
     explain_format: Option<String>,
     /// Explain options to control the verbose analyze output.
     explain_options: Option<ExplainOptions>,
+    /// Process-local authorization for frontend::Instance to resolve DEFAULT_SCHEMA_NAME
+    /// via cached schema_exists before GrpcQueryInterceptor::pre_execute and
+    /// SqlQueryInterceptor::pre_parsing. Never serialized over the wire.
+    #[builder(default)]
+    allow_default_schema_fallback: bool,
+    /// Process-local HTTP metrics label, set only after Stage 2 schema admission.
+    /// Never serialized over the wire.
+    #[builder(default)]
+    metrics_db: Option<String>,
 }
 
 impl Display for QueryContext {
@@ -1201,6 +1248,17 @@ mod test {
         fork.set_skip_wal(true);
         assert!(!context.skip_wal());
         assert!(fork.skip_wal());
+    }
+
+    #[test]
+    fn test_metrics_db_is_shared_locally_only() {
+        let ctx = QueryContext::with("greptime", "requested");
+        assert_eq!(ctx.metrics_db(), None);
+        ctx.clone().set_metrics_db("custom-analytics".to_string());
+        assert_eq!(ctx.metrics_db().as_deref(), Some("custom-analytics"));
+
+        let wire: api::v1::QueryContext = ctx.into();
+        assert_eq!(QueryContext::try_from(wire).unwrap().metrics_db(), None);
     }
 
     #[test]

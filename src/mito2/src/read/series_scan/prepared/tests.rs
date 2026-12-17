@@ -2349,6 +2349,7 @@ async fn authoritative_compaction_and_raw_reads_use_last_non_null() {
         time_range: None,
         merge_mode: crate::region::options::MergeMode::LastNonNull,
         read_parallelism: 1,
+        ignore_file_not_found: false,
     }
     .build_flat_sst_reader()
     .await
@@ -2857,4 +2858,124 @@ fn constant_tag_array_holds_one_value_per_row() {
             .data_type(),
         &DataType::Utf8
     );
+}
+
+fn candidate_key(tsid: u64) -> ExactSeriesKey {
+    let mut bytes = Vec::new();
+    SparsePrimaryKeyCodec::schemaless()
+        .encode_internal(1, tsid, &mut bytes)
+        .unwrap();
+    ExactSeriesKey::from_prevalidated_sparse_key(&bytes).unwrap()
+}
+
+/// Feeds readers the way `prepare_inner` does and returns the candidate TSIDs.
+fn collect_candidates(readers: &[Vec<u64>]) -> Vec<u64> {
+    let pool: Arc<dyn MemoryPool> =
+        Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+    let reservation = MemoryConsumer::new("test").register(&pool);
+    let mut runs = candidates::CandidateRuns::default();
+    for reader in readers {
+        runs.finish_run(&reservation).unwrap();
+        for &tsid in reader {
+            let key = candidate_key(tsid);
+            if !runs.contains(key.bytes()) {
+                runs.push(tsid_candidate(tsid), &reservation).unwrap();
+            }
+        }
+    }
+    let candidates = runs.into_sorted(&reservation).unwrap();
+    // The reservation holds exactly the survivors and the slots of the returned vector.
+    assert_eq!(candidates.capacity(), candidates.len());
+    assert_eq!(
+        reservation.size(),
+        candidates.iter().map(Candidate::heap_bytes).sum::<usize>()
+            + candidates.capacity() * size_of::<Candidate>()
+    );
+    candidates.into_iter().map(|c| c.key.id().tsid).collect()
+}
+
+#[test]
+fn candidate_runs_handle_unsorted_and_repeated_input() {
+    // In the second reader 3 moves every cursor past 2 before 2 is looked up.
+    assert_eq!(collect_candidates(&[vec![2, 4], vec![3, 2]]), [2, 3, 4]);
+    // An unsorted reader repeating its own fresh key keeps one copy.
+    assert_eq!(
+        collect_candidates(&[vec![2, 4], vec![5, 3, 5, 3], vec![1]]),
+        [1, 2, 3, 4, 5]
+    );
+    assert_eq!(
+        collect_candidates(&[vec![1, 1, 2, 2], vec![2, 2, 3]]),
+        [1, 2, 3]
+    );
+}
+
+fn tsid_candidate(tsid: u64) -> Candidate {
+    Candidate {
+        key: candidate_key(tsid),
+        tags: HashMap::new(),
+        metric: None,
+    }
+}
+
+#[test]
+fn candidate_runs_charge_growth_before_allocating() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+
+    const SLOT: usize = size_of::<Candidate>();
+    let heap = tsid_candidate(0).heap_bytes();
+    // Room for 16 candidates and their 16 slots, plus one more candidate's heap bytes but
+    // not the 16 slots its push would add.
+    let limit = 16 * (heap + SLOT) + heap + 15 * SLOT;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+    let reservation = MemoryConsumer::new("test").register(&pool);
+    let mut runs = candidates::CandidateRuns::default();
+    for tsid in 0..16 {
+        runs.push(tsid_candidate(tsid), &reservation).unwrap();
+    }
+    assert!(runs.push(tsid_candidate(16), &reservation).is_err());
+    assert!(pool.reserved() <= limit);
+
+    // Two runs of 16 merge into a 32-slot buffer that does not fit either.
+    let limit = 32 * (heap + SLOT) + 31 * SLOT;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+    let reservation = MemoryConsumer::new("test").register(&pool);
+    let mut runs = candidates::CandidateRuns::default();
+    for reader in [0..16, 16..32] {
+        runs.finish_run(&reservation).unwrap();
+        for tsid in reader {
+            runs.push(tsid_candidate(tsid), &reservation).unwrap();
+        }
+    }
+    assert!(runs.finish_run(&reservation).is_err());
+    assert!(pool.reserved() <= limit);
+}
+
+#[test]
+fn candidate_runs_match_a_set_across_many_readers() {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = |bound: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % bound
+    };
+    for round in 0..50 {
+        let readers: Vec<Vec<u64>> = (0..1 + next(70))
+            .map(|_| {
+                let mut keys: Vec<u64> = (0..next(60)).map(|_| next(300)).collect();
+                if next(4) != 0 {
+                    keys.sort_unstable();
+                }
+                keys
+            })
+            .collect();
+        let expected: Vec<u64> = readers
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        assert_eq!(collect_candidates(&readers), expected, "round {round}");
+    }
 }

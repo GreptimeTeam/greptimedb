@@ -57,6 +57,7 @@ use crate::error::{
     Result, SqlSnafu, UnimplementedSnafu,
 };
 use crate::log_query::planner::LogQueryPlanner;
+use crate::optimizer::count_wildcard::CountWildcardToTimeIndexRule;
 use crate::optimizer::expr_depth;
 use crate::options::{NativePromqlExtension, ScheduledTimeExtension};
 use crate::parser::{DEFAULT_LOOKBACK_STRING, PromQuery, QueryLanguageParser, QueryStatement};
@@ -640,6 +641,7 @@ impl DfLogicalPlanner {
         let plan = RangePlanRewriter::new(table_provider, query_ctx.clone())
             .rewrite(result)
             .await?;
+        let plan = CountWildcardToTimeIndexRule::resolve_count_distinct_wildcard(plan)?;
 
         // Optimize logical plan by extension rules
         let plan = self
@@ -697,32 +699,35 @@ impl DfLogicalPlanner {
         query_ctx: QueryContextRef,
         native_route_allowed: bool,
     ) -> Result<LogicalPlan> {
-        let mut engine_context = self.derive_session_state_with_scheduled_time(query_ctx)?;
+        let engine_context = self.derive_session_state_with_scheduled_time(query_ctx)?;
         let query_ctx = engine_context.query_ctx();
+        let mut scheduled_state = engine_context.state().clone();
         // Whether the statement is offered to the native fused-series compiler. This is the one
         // switch the route reads: it states what the query asks for, and no source of it is derived
         // from the fallback option, which answers a distributed plan that cannot be pushed down.
-        let native_promql = engine_context
-            .state()
+        let native_promql = scheduled_state
             .config_options()
             .extensions
             .get::<NativePromqlExtension>()
             .is_some_and(|options| options.requested);
         let promql_annotations = query_ctx.remote_query_id().map(promql_annotation_collector);
         if let Some(collector) = &promql_annotations {
-            engine_context
+            scheduled_state
                 .config_mut()
                 .options_mut()
                 .extensions
                 .insert(collector.clone());
         }
+        let plan_decoder = Arc::new(DefaultPlanDecoder::new(
+            scheduled_state.clone(),
+            &query_ctx,
+        )?);
         let table_provider = DfTableSourceProvider::new(
             self.engine_state.catalog_manager().clone(),
             self.engine_state.disallow_cross_catalog_query(),
-            query_ctx,
-            engine_context.new_plan_decoder()?,
-            engine_context
-                .state()
+            query_ctx.clone(),
+            plan_decoder,
+            scheduled_state
                 .config_options()
                 .sql_parser
                 .enable_ident_normalization,
@@ -739,9 +744,10 @@ impl DfLogicalPlanner {
         .map_err(BoxedError::new)
         .context(QueryPlanSnafu)?;
 
+        let context = QueryEngineContext::new(scheduled_state, query_ctx);
         Ok(self
             .engine_state
-            .optimize_by_extension_rules(plan, &engine_context)?)
+            .optimize_by_extension_rules(plan, &context)?)
     }
 
     #[tracing::instrument(skip_all)]
@@ -1359,6 +1365,15 @@ mod tests {
         with_dist_planner: bool,
         tags: [&str; 2],
     ) -> QueryEngineRef {
+        create_promql_test_engine_with_partitions(query_options, with_dist_planner, tags, None)
+    }
+
+    fn create_promql_test_engine_with_partitions(
+        query_options: crate::options::QueryOptions,
+        with_dist_planner: bool,
+        tags: [&str; 2],
+        partition_rule_manager: Option<partition::manager::PartitionRuleManagerRef>,
+    ) -> QueryEngineRef {
         let catalog_manager = MemoryCatalogManager::with_default_setup();
         let physical_table_name = "phy";
         let physical_table_id = 999u32;
@@ -1476,11 +1491,96 @@ mod tests {
                 table: EmptyTable::from_table_info(&other_info),
             })
             .unwrap();
+        // A plain table partitioned on a field, so one series can span regions.
+        let mut split_info = logical_info.clone();
+        split_info.ident.table_id = 1026;
+        split_info.name = "split_metric".to_string();
+        split_info.meta.engine = common_catalog::consts::MITO_ENGINE.to_string();
+        split_info.meta.options = Default::default();
+        split_info.meta.partition_key_indices = vec![3];
+        catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: split_info.name.clone(),
+                table_id: split_info.ident.table_id,
+                table: EmptyTable::from_table_info(&split_info),
+            })
+            .unwrap();
+        // Unpartitioned; a test changes its routes between logical and physical planning.
+        let mut rerouted_info = split_info.clone();
+        rerouted_info.ident.table_id = 1029;
+        rerouted_info.name = "rerouted_metric".to_string();
+        rerouted_info.meta.partition_key_indices = vec![];
+        catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: rerouted_info.name.clone(),
+                table_id: rerouted_info.ident.table_id,
+                table: EmptyTable::from_table_info(&rerouted_info),
+            })
+            .unwrap();
+        // Partitioned by a tag in its metadata; `create_routed_promql_test_engine` routes it by time.
+        let mut ts_routed_info = split_info.clone();
+        ts_routed_info.ident.table_id = 1028;
+        ts_routed_info.name = "ts_routed_metric".to_string();
+        ts_routed_info.meta.partition_key_indices = vec![0];
+        catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: ts_routed_info.name.clone(),
+                table_id: ts_routed_info.ident.table_id,
+                table: EmptyTable::from_table_info(&ts_routed_info),
+            })
+            .unwrap();
+        // A plain table of native histograms.
+        let mut hist_info = split_info.clone();
+        hist_info.ident.table_id = 1027;
+        hist_info.name = "hist_metric".to_string();
+        hist_info.meta.partition_key_indices = vec![];
+        hist_info.meta.schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new(
+                tags[0].to_string(),
+                ConcreteDataType::string_datatype(),
+                false,
+            ),
+            ColumnSchema::new(
+                tags[1].to_string(),
+                ConcreteDataType::string_datatype(),
+                false,
+            ),
+            ColumnSchema::new(
+                "timestamp",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            )
+            .with_time_index(true),
+            ColumnSchema::new(
+                common_query::prelude::greptime_native_histogram(),
+                common_query::native_histogram::native_histogram_value_type().clone(),
+                true,
+            ),
+        ]));
+        catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: hist_info.name.clone(),
+                table_id: hist_info.ident.table_id,
+                table: EmptyTable::from_table_info(&hist_info),
+            })
+            .unwrap();
 
+        let region_query_handler = partition_rule_manager.as_ref().map(|_| {
+            Arc::new(crate::region_query::tests::PlanningOnlyRegionQueryHandler)
+                as crate::region_query::RegionQueryHandlerRef
+        });
         QueryEngineFactory::try_new_with_plugins(
             catalog_manager,
-            None,
-            None,
+            partition_rule_manager,
+            region_query_handler,
             None,
             None,
             None,
@@ -1490,6 +1590,103 @@ mod tests {
         )
         .unwrap()
         .query_engine()
+    }
+
+    fn test_region_route(
+        table_id: u32,
+        number: u32,
+        expression: Option<partition::expr::PartitionExpr>,
+    ) -> common_meta::rpc::router::RegionRoute {
+        common_meta::rpc::router::RegionRoute {
+            region: common_meta::rpc::router::Region {
+                id: store_api::storage::RegionId::new(table_id, number),
+                partition_expr: expression
+                    .map(|expression| expression.as_json_str().unwrap())
+                    .unwrap_or_default(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    async fn create_routed_promql_test_engine(
+        query_options: crate::options::QueryOptions,
+    ) -> (
+        QueryEngineRef,
+        Arc<common_meta::kv_backend::memory::MemoryKvBackend<common_meta::error::Error>>,
+        common_meta::cache::TableRouteCacheRef,
+    ) {
+        use common_meta::key::TableMetadataManager;
+        use common_meta::key::table_route::TableRouteValue;
+        use common_meta::kv_backend::memory::MemoryKvBackend;
+        use datatypes::value::Value;
+        use partition::expr::col;
+
+        let route = test_region_route;
+
+        let backend = Arc::new(MemoryKvBackend::default());
+        let table_route_cache = Arc::new(common_meta::cache::new_table_route_cache(
+            "promql-planner-test-routes".to_string(),
+            moka::future::CacheBuilder::new(16).build(),
+            backend.clone(),
+        ));
+        let partition_info_cache = Arc::new(partition::cache::new_partition_info_cache(
+            "promql-planner-test-partitions".to_string(),
+            moka::future::CacheBuilder::new(16).build(),
+            table_route_cache.clone(),
+        ));
+        let partition_rule_manager = Arc::new(partition::manager::PartitionRuleManager::new(
+            backend.clone(),
+            table_route_cache.clone(),
+            partition_info_cache,
+        ));
+        let engine = create_promql_test_engine_with_partitions(
+            query_options,
+            true,
+            ["tag_0", "tag_1"],
+            Some(partition_rule_manager),
+        );
+
+        let metadata = TableMetadataManager::new(backend.clone());
+        for (name, table_route) in [
+            ("phy", TableRouteValue::physical(vec![route(999, 1, None)])),
+            (
+                "split_metric",
+                TableRouteValue::physical(vec![route(1026, 1, None)]),
+            ),
+            (
+                "hist_metric",
+                TableRouteValue::physical(vec![route(1027, 1, None)]),
+            ),
+            (
+                "rerouted_metric",
+                TableRouteValue::physical(vec![route(1029, 1, None)]),
+            ),
+            (
+                "ts_routed_metric",
+                TableRouteValue::physical(vec![
+                    route(1028, 1, Some(col("timestamp").lt(Value::Int64(0)))),
+                    route(1028, 2, Some(col("timestamp").gt_eq(Value::Int64(0)))),
+                ]),
+            ),
+        ] {
+            let table = engine
+                .engine_state()
+                .catalog_manager()
+                .table(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, name, None)
+                .await
+                .unwrap()
+                .unwrap();
+            metadata
+                .create_table_metadata(
+                    table.table_info().as_ref().clone(),
+                    table_route,
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+        }
+        (engine, backend, table_route_cache)
     }
 
     async fn parse_sql_to_plan(sql: &str) -> LogicalPlan {
@@ -1717,8 +1914,9 @@ mod tests {
     }
 
     /// One deployment, one topology: an engine that plans regions reads every selector through one
-    /// source per region, and either deployment answers a statement it was offered for with the
-    /// route's own fused node - the wrappers a statement root can carry included.
+    /// source per region, except the one float selector of a splittable aggregate whose routes
+    /// keep each series in one region, and either deployment answers a statement it was offered
+    /// for with the route's own fused node - the wrappers a statement root can carry included.
     #[tokio::test]
     async fn test_native_promql_plans_the_same_for_both_deployments() {
         for (with_dist_planner, query, alias, wrapper, sourced) in [
@@ -1726,6 +1924,29 @@ mod tests {
             (false, "rate(some_metric[5m])", None, None, false),
             (true, "some_metric + other_metric", None, None, true),
             (true, "rate(some_metric[5m])", None, None, true),
+            (
+                true,
+                "sum by (tag_0) (rate(some_metric[5m]))",
+                None,
+                None,
+                false,
+            ),
+            (
+                true,
+                "sum by (tag_0) (rate(split_metric[5m]))",
+                None,
+                None,
+                true,
+            ),
+            // The metadata partitions by a tag, but the routes split each series by time.
+            (
+                true,
+                "sum by (tag_0) (rate(ts_routed_metric[5m]))",
+                None,
+                None,
+                true,
+            ),
+            (true, "min(hist_metric)", None, None, true),
             // A statement that reads no table has no region to read, and a wrapper over it - the
             // `EXPLAIN`/`ANALYZE` shell, or the `AS` alias's renamed projection - is planned
             // natively as well.
@@ -1747,13 +1968,15 @@ mod tests {
                 false,
             ),
         ] {
-            let engine = create_promql_test_engine_with(
-                crate::options::QueryOptions {
-                    experimental_native_promql: true,
-                    ..Default::default()
-                },
-                with_dist_planner,
-            );
+            let query_options = crate::options::QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            };
+            let engine = if with_dist_planner {
+                create_routed_promql_test_engine(query_options).await.0
+            } else {
+                create_promql_test_engine_with(query_options, false)
+            };
             let query_ctx = Arc::new(
                 QueryContextBuilder::default()
                     .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
@@ -1824,6 +2047,132 @@ mod tests {
             .plan(&stmt, query_ctx.clone())
             .await
             .unwrap()
+    }
+
+    /// A plan is shaped on the routes and table layout logical planning read. If
+    /// physical planning reads a route layout that no longer matches, the plan is
+    /// refused with `RequestOutdated` for native PromQL and ordinary SQL alike,
+    /// instead of aggregating or scanning a stale set of regions. A missing route
+    /// still fails the region-local plan rather than planning it locally.
+    #[tokio::test]
+    async fn test_native_regional_partial_rechecks_routes_at_physical_planning() {
+        use common_error::ext::{ErrorExt, RetryHint};
+        use common_error::status_code::StatusCode;
+        use common_meta::instruction::CacheIdent;
+        use common_meta::key::table_route::{TableRouteKey, TableRouteValue};
+        use common_meta::key::{MetadataKey, MetadataValue};
+        use common_meta::kv_backend::KvBackend;
+        use common_meta::rpc::store::PutRequest;
+        use datatypes::value::Value;
+        use partition::expr::col;
+
+        let (engine, backend, routes) =
+            create_routed_promql_test_engine(crate::options::QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            })
+            .await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+        let stmt = QueryLanguageParser::parse_promql(
+            &PromQuery {
+                query: "sum(rerouted_metric)".to_string(),
+                start: "300".to_string(),
+                end: "300".to_string(),
+                step: "1s".to_string(),
+                lookback: "300s".to_string(),
+                alias: None,
+            },
+            &query_ctx,
+        )
+        .unwrap();
+        let plan = engine
+            .planner()
+            .plan(&stmt, query_ctx.clone())
+            .await
+            .unwrap();
+        let topk_stmt = QueryLanguageParser::parse_promql(
+            &PromQuery {
+                query: "topk(1, rate(rerouted_metric[5m]))".to_string(),
+                start: "300".to_string(),
+                end: "300".to_string(),
+                step: "1s".to_string(),
+                lookback: "300s".to_string(),
+                alias: None,
+            },
+            &query_ctx,
+        )
+        .unwrap();
+        let topk_plan = engine
+            .planner()
+            .plan(&topk_stmt, query_ctx.clone())
+            .await
+            .unwrap();
+        let sql_stmt = QueryLanguageParser::parse_sql(
+            "SELECT tag_0, timestamp, field_0 FROM rerouted_metric",
+            &query_ctx,
+        )
+        .unwrap();
+        let sql_plan = engine
+            .planner()
+            .plan(&sql_stmt, query_ctx.clone())
+            .await
+            .unwrap();
+        for plan in [&plan, &topk_plan] {
+            assert!(
+                !plan
+                    .display_indent()
+                    .to_string()
+                    .contains("RawSeriesSource"),
+                "{}",
+                plan.display_indent()
+            );
+        }
+        let state = engine.engine_state().session_state();
+        for plan in [&plan, &topk_plan, &sql_plan] {
+            state.create_physical_plan(plan).await.unwrap();
+        }
+
+        let split_by_time = TableRouteValue::physical(vec![
+            test_region_route(1029, 1, Some(col("timestamp").lt(Value::Int64(150_000)))),
+            test_region_route(1029, 2, Some(col("timestamp").gt_eq(Value::Int64(150_000)))),
+        ]);
+        backend
+            .put(
+                PutRequest::new()
+                    .with_key(TableRouteKey::new(1029).to_bytes())
+                    .with_value(split_by_time.try_as_raw_value().unwrap()),
+            )
+            .await
+            .unwrap();
+        routes
+            .invalidate(&[CacheIdent::TableId(1029)])
+            .await
+            .unwrap();
+
+        for plan in [&plan, &topk_plan, &sql_plan] {
+            let error =
+                crate::error::Error::from(state.create_physical_plan(plan).await.unwrap_err());
+            assert_eq!(error.status_code(), StatusCode::RequestOutdated, "{error}");
+            assert_eq!(error.retry_hint(), RetryHint::Retryable, "{error}");
+        }
+
+        backend
+            .delete(&TableRouteKey::new(1029).to_bytes(), false)
+            .await
+            .unwrap();
+        routes
+            .invalidate(&[CacheIdent::TableId(1029)])
+            .await
+            .unwrap();
+        let error = state.create_physical_plan(&plan).await.unwrap_err();
+        assert!(
+            error.to_string().contains("Partition rule manager error"),
+            "{error}"
+        );
     }
 
     /// A query context that asks for the native route and states what a nameless selector may

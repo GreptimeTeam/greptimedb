@@ -41,9 +41,9 @@ pub use filter_id::{FilterFingerprint, FilterId, ParseFilterIdError, RemoteDynFi
 pub(crate) use materialize_broadcast_join::MaterializeBroadcastJoin;
 pub(crate) use materialize_exec::{BroadcastMaterializeError, MaterializeExec};
 pub(crate) use materialized_input::MaterializedInput;
-pub(crate) use merge_scan::encodes_remote_plan;
 pub use merge_scan::{MergeScanExec, MergeScanLogicalPlan};
 pub(crate) use merge_sort::{MergeSortExec, MergeSortLogicalPlan};
+pub(crate) use planner::table_series_disjoint;
 pub use planner::{DistExtensionPlanner, MergeSortExtensionPlanner};
 pub use predicate_extractor::PredicateExtractor;
 pub use region_pruner::ConstraintPruner;

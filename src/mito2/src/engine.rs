@@ -93,6 +93,10 @@ mod sync_test;
 mod tail_replay_test;
 #[cfg(test)]
 mod truncate_test;
+#[cfg(test)]
+mod wal_replay_test;
+#[cfg(test)]
+mod write_pipeline_test;
 
 #[cfg(test)]
 mod copy_region_from_test;
@@ -109,7 +113,7 @@ mod sketch;
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Duration, Instant};
 
 use api::region::RegionResponse;
@@ -183,6 +187,7 @@ use crate::region::opener::{PartitionExprFetcherRef, sanitize_open_request_optio
 use crate::region::options::{RegionOptions, parse_wal_options};
 use crate::region::{MitoRegion, MitoRegionRef, RegionMetadataLoader, RegionRoleState};
 use crate::request::{RegionEditKind, RegionEditRequest, WorkerRequest};
+use crate::sst::FormatType;
 use crate::sst::file::{FileMeta, RegionFileId, RegionIndexId};
 use crate::sst::file_ref::FileReferenceManagerRef;
 use crate::sst::index::intermediate::IntermediateManager;
@@ -193,6 +198,7 @@ use crate::wal::entry_distributor::{
     DEFAULT_ENTRY_RECEIVER_BUFFER_SIZE, build_wal_entry_distributor_and_receivers,
 };
 use crate::wal::raw_entry_reader::{LogStoreRawEntryReader, RawEntryReader};
+use crate::wal::{DurabilityBarrierFactory, Wal};
 use crate::worker::WorkerGroup;
 
 pub const MITO_ENGINE_NAME: &str = "mito";
@@ -267,6 +273,8 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
             self.plugins,
         )
         .await?;
+        let durability_barrier_factory =
+            Wal::new(self.log_store.clone()).durability_barrier_factory();
         let wal_raw_entry_reader = Arc::new(LogStoreRawEntryReader::new(self.log_store));
         let total_memory = get_total_memory_bytes().max(0) as u64;
         let scan_memory_limit = config.scan_memory_limit.resolve(total_memory) as usize;
@@ -287,6 +295,7 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
             workers,
             config,
             wal_raw_entry_reader: RwLock::new(Some(wal_raw_entry_reader)),
+            durability_barrier_factory: RwLock::new(Some(durability_barrier_factory)),
             scan_memory_tracker,
             region_hook,
             sketch_read_handler,
@@ -327,6 +336,7 @@ impl MitoEngine {
             );
         Ok(MitoIndexSnapshot::new(
             version.metadata.clone(),
+            version.options.sst_format.unwrap_or_default(),
             version.ssts.clone(),
             manager,
         ))
@@ -381,6 +391,15 @@ impl MitoEngine {
     /// Returns the node-lease permission used to fence object-store WAL I/O.
     pub fn object_store_wal_io_permit(&self) -> Arc<dyn ObjectStoreWalIoPermit> {
         self.inner.workers.node_lease_permit()
+    }
+
+    /// Waits until the writes to the region that returned before this call are durable.
+    ///
+    /// Only a WAL that acknowledges an append before it is durable makes it wait, see
+    /// [`LogStore::wait_durable`]. The wait holds neither the region nor its worker, so the region
+    /// can be written, closed or dropped meanwhile.
+    pub async fn wait_region_durable(&self, region_id: RegionId) -> Result<()> {
+        self.inner.wait_region_durable(region_id).await
     }
 
     /// Returns what the engine notifies when it needs the leases of a heartbeat sent from now on,
@@ -604,6 +623,16 @@ impl MitoEngine {
             .map(|r| r.primary_key_encoding())
     }
 
+    /// Returns the SST format the opened region actually stores.
+    ///
+    /// The manifest owns the format of an existing region, so an open request's options do
+    /// not decide it: ask here instead of re-deriving it from the request that opened the
+    /// region.
+    pub fn get_sst_format(&self, region_id: RegionId) -> Option<FormatType> {
+        self.find_region(region_id)
+            .map(|r| r.version().options.sst_format.unwrap_or_default())
+    }
+
     /// Handle substrait query and return a stream of record batches
     ///
     /// Notice that the output stream's ordering is not guranateed. If order
@@ -673,9 +702,50 @@ impl MitoEngine {
         partition_expr_version: u64,
     ) -> Result<()> {
         let edit = RegionEdit {
-            files_to_add: files,
+            files_to_add: files.into_iter().map(Into::into).collect(),
             ..Default::default()
         };
+        self.ingest_edit(region_id, edit, partition_expr_version)
+            .await
+    }
+
+    /// Publishes a region-local samples file and its series index in a single manifest edit.
+    /// Pass the descriptors returned by the writer and the partition expression version used to
+    /// route the rows. After an ambiguous response, retry with the same pair. While the sample
+    /// remains visible, a retry leaves its current series index intact, including after an index merge.
+    /// A stale partition expression version has the same error and retry hint as [Self::ingest_ssts].
+    pub async fn ingest_samples_with_series_index(
+        &self,
+        region_id: RegionId,
+        samples: FileMeta,
+        series_index: FileMeta,
+        partition_expr_version: u64,
+    ) -> Result<()> {
+        ensure!(
+            samples.region_id == region_id && series_index.region_id == region_id,
+            InvalidRequestSnafu {
+                region_id,
+                reason: format!(
+                    "Region-local samples and series index must belong to the target region, got {} and {}",
+                    samples.region_id, series_index.region_id
+                ),
+            }
+        );
+        let edit = RegionEdit {
+            files_to_add: vec![samples.into()],
+            series_indexes_to_add: vec![series_index.into()],
+            ..Default::default()
+        };
+        self.ingest_edit(region_id, edit, partition_expr_version)
+            .await
+    }
+
+    async fn ingest_edit(
+        &self,
+        region_id: RegionId,
+        edit: RegionEdit,
+        partition_expr_version: u64,
+    ) -> Result<()> {
         self.edit_region_with_kind(
             region_id,
             edit,
@@ -705,7 +775,11 @@ impl MitoEngine {
         );
 
         let (tx, rx) = oneshot::channel();
-        let mut request = RegionEditRequest::new(region_id, edit, true, tx);
+        let preload = match kind {
+            RegionEditKind::Ingest { .. } => *PRELOAD_SST_ON_INGEST,
+            RegionEditKind::Import { .. } => true,
+        };
+        let mut request = RegionEditRequest::new(region_id, edit, preload, tx);
         request.kind = kind;
         let request = WorkerRequest::EditRegion(request);
         self.inner
@@ -1054,6 +1128,27 @@ impl MitoEngine {
     }
 }
 
+const PRELOAD_SST_ON_INGEST_ENV: &str = "GREPTIME_PRELOAD_SST_ON_INGEST";
+
+/// Process-wide switch read once on the first ingest. Imports bypass it.
+static PRELOAD_SST_ON_INGEST: LazyLock<bool> = LazyLock::new(|| {
+    let value = std::env::var(PRELOAD_SST_ON_INGEST_ENV).ok();
+    parse_preload_sst_on_ingest(value.as_deref())
+});
+
+fn parse_preload_sst_on_ingest(value: Option<&str>) -> bool {
+    match value {
+        Some("true") => true,
+        None | Some("false") => false,
+        Some(_) => {
+            warn!(
+                "Invalid {PRELOAD_SST_ON_INGEST_ENV}, expected true or false. SST preloading remains disabled"
+            );
+            false
+        }
+    }
+}
+
 /// Check whether the region edit is valid.
 ///
 /// Only adding or removing files to region is considered valid now.
@@ -1083,6 +1178,9 @@ struct EngineInner {
     /// The Wal raw entry reader. `None` once the engine is stopped, so that it no longer holds
     /// the log store and the owner of the log store can close it.
     wal_raw_entry_reader: RwLock<Option<Arc<dyn RawEntryReader>>>,
+    /// Waits for the WAL of a region to be durable. `None` once the engine is stopped, for the same
+    /// reason as `wal_raw_entry_reader`.
+    durability_barrier_factory: RwLock<Option<DurabilityBarrierFactory>>,
     /// Memory tracker for table scans.
     scan_memory_tracker: QueryMemoryTracker,
     /// The region hook (if any) registered via plugins; exposed for the GC worker
@@ -1142,6 +1240,7 @@ impl EngineInner {
         self.workers.stop().await?;
         // Release the log store once the workers no longer use it.
         let _ = self.wal_raw_entry_reader.write().unwrap().take();
+        let _ = self.durability_barrier_factory.write().unwrap().take();
         Ok(())
     }
 
@@ -1152,6 +1251,20 @@ impl EngineInner {
             .unwrap()
             .clone()
             .context(EngineStoppedSnafu)
+    }
+
+    /// See [MitoEngine::wait_region_durable].
+    async fn wait_region_durable(&self, region_id: RegionId) -> Result<()> {
+        let (barrier, last_entry_id) = {
+            let region = self.find_region(region_id)?;
+            let factory = self.durability_barrier_factory.read().unwrap();
+            let factory = factory.as_ref().context(EngineStoppedSnafu)?;
+            (
+                factory(region_id, &region.provider),
+                region.version_control.current().last_entry_id,
+            )
+        };
+        barrier.wait(last_entry_id).await
     }
 
     fn find_region(&self, region_id: RegionId) -> Result<MitoRegionRef> {
@@ -2241,6 +2354,7 @@ impl MitoEngine {
         config.sanitize(data_home)?;
 
         let config = Arc::new(config);
+        let durability_barrier_factory = Wal::new(log_store.clone()).durability_barrier_factory();
         let wal_raw_entry_reader = Arc::new(LogStoreRawEntryReader::new(log_store.clone()));
         let total_memory = get_total_memory_bytes().max(0) as u64;
         let scan_memory_limit = config.scan_memory_limit.resolve(total_memory) as usize;
@@ -2273,6 +2387,7 @@ impl MitoEngine {
                 .await?,
                 config,
                 wal_raw_entry_reader: RwLock::new(Some(wal_raw_entry_reader)),
+                durability_barrier_factory: RwLock::new(Some(durability_barrier_factory)),
                 scan_memory_tracker,
                 region_hook: None,
                 sketch_read_handler: None,
@@ -2343,7 +2458,7 @@ mod tests {
     fn test_is_valid_region_edit() {
         for edit in [
             RegionEdit {
-                series_indexes_to_add: vec![FileMeta::default()],
+                series_indexes_to_add: vec![FileMeta::default().into()],
                 ..Default::default()
             },
             RegionEdit {
@@ -2359,7 +2474,7 @@ mod tests {
         }
         // Valid: has only "files_to_add"
         let edit = RegionEdit {
-            files_to_add: vec![FileMeta::default()],
+            files_to_add: vec![FileMeta::default().into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: None,
@@ -2398,7 +2513,7 @@ mod tests {
 
         // Valid: both "files_to_add" and "files_to_remove" are not empty
         let edit = RegionEdit {
-            files_to_add: vec![FileMeta::default()],
+            files_to_add: vec![FileMeta::default().into()],
             files_to_remove: vec![FileMeta::default()],
             timestamp_ms: None,
             compaction_time_window: None,
@@ -2411,7 +2526,7 @@ mod tests {
 
         // Invalid: other fields are not all "None"s
         let edit = RegionEdit {
-            files_to_add: vec![FileMeta::default()],
+            files_to_add: vec![FileMeta::default().into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: Some(Duration::from_secs(1)),
@@ -2422,7 +2537,7 @@ mod tests {
         };
         assert!(!is_valid_region_edit(&edit));
         let edit = RegionEdit {
-            files_to_add: vec![FileMeta::default()],
+            files_to_add: vec![FileMeta::default().into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: None,
@@ -2433,7 +2548,7 @@ mod tests {
         };
         assert!(!is_valid_region_edit(&edit));
         let edit = RegionEdit {
-            files_to_add: vec![FileMeta::default()],
+            files_to_add: vec![FileMeta::default().into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: None,
@@ -2444,7 +2559,7 @@ mod tests {
         };
         assert!(!is_valid_region_edit(&edit));
         let edit = RegionEdit {
-            files_to_add: vec![FileMeta::default()],
+            files_to_add: vec![FileMeta::default().into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: None,

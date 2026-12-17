@@ -40,10 +40,10 @@ use datafusion::datasource::DefaultTableSource;
 use futures::Stream;
 use futures::stream::StreamExt;
 use query::parser::PromQuery;
-use servers::error as server_error;
-use servers::http::prom_store::PHYSICAL_TABLE_PARAM;
-use servers::interceptor::{GrpcQueryInterceptor, GrpcQueryInterceptorRef};
-use servers::query_handler::grpc::GrpcQueryHandler;
+use servers_api::error as server_error;
+use servers_api::http::prom_store::PHYSICAL_TABLE_PARAM;
+use servers_api::interceptor::{GrpcQueryInterceptor, GrpcQueryInterceptorRef};
+use servers_api::query_handler::grpc::GrpcQueryHandler;
 use session::context::QueryContextRef;
 use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use table::TableRef;
@@ -87,6 +87,9 @@ impl GrpcQueryHandler for Instance {
                 .query_engine()
                 .with_flow_memory_scope_fallible(ctx)
                 .context(ExecLogicalPlanSnafu)?;
+            if !self.is_suspended() {
+                self.maybe_bind_default_schema(&ctx).await?;
+            }
             let interceptor_ref = self.plugins.get::<GrpcQueryInterceptorRef<Error>>();
             let interceptor = interceptor_ref.as_ref();
             interceptor.pre_execute(&request, ctx.clone())?;
@@ -350,7 +353,7 @@ impl GrpcQueryHandler for Instance {
 
     fn handle_put_record_batch_stream(
         &self,
-        stream: servers::grpc::flight::PutRecordBatchRequestStream,
+        stream: servers_api::grpc::flight::PutRecordBatchRequestStream,
         ctx: QueryContextRef,
     ) -> Pin<Box<dyn Stream<Item = server_error::Result<DoPutResponse>> + Send>> {
         Box::pin(
@@ -452,7 +455,7 @@ impl Instance {
 
     fn handle_put_record_batch_stream_inner(
         &self,
-        mut stream: servers::grpc::flight::PutRecordBatchRequestStream,
+        mut stream: servers_api::grpc::flight::PutRecordBatchRequestStream,
         ctx: QueryContextRef,
     ) -> Pin<Box<dyn Stream<Item = Result<DoPutResponse>> + Send>> {
         // Clone all necessary data to make it 'static
@@ -748,7 +751,7 @@ mod tests {
         assert_eq!(err.status_code(), StatusCode::InvalidArguments);
         assert_eq!(err.retry_hint(), RetryHint::NonRetryable);
 
-        let oversized_memory_err = servers::error::MemoryLimitExceededSnafu.into_error(
+        let oversized_memory_err = servers_api::error::MemoryLimitExceededSnafu.into_error(
             common_memory_manager::Error::MemoryLimitExceeded {
                 requested_bytes: 2048,
                 limit_bytes: 1024,
@@ -760,7 +763,7 @@ mod tests {
         assert_eq!(err.status_code(), StatusCode::InvalidArguments);
         assert_eq!(err.retry_hint(), RetryHint::NonRetryable);
 
-        let contended_memory_err = servers::error::MemoryLimitExceededSnafu.into_error(
+        let contended_memory_err = servers_api::error::MemoryLimitExceededSnafu.into_error(
             common_memory_manager::Error::MemoryLimitExceeded {
                 requested_bytes: 512,
                 limit_bytes: 1024,

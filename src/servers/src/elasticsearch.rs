@@ -29,6 +29,9 @@ use pipeline::{
     GREPTIME_INTERNAL_IDENTITY_PIPELINE_NAME, GreptimePipelineParams, PipelineDefinition,
 };
 use serde_json::{Deserializer, Value, json};
+use servers_api::error::{
+    InvalidElasticsearchInputSnafu, ParseJsonSnafu, Result as ServersResult, error_to_http_status,
+};
 use session::context::{Channel, QueryContext};
 use snafu::{ResultExt, ensure};
 use table::requests::{
@@ -36,9 +39,6 @@ use table::requests::{
 };
 use vrl::value::Value as VrlValue;
 
-use crate::error::{
-    InvalidElasticsearchInputSnafu, ParseJsonSnafu, Result as ServersResult, error_to_http_status,
-};
 use crate::http::event::{
     LogIngesterQueryParams, LogState, PipelineIngestRequest,
     extract_pipeline_params_map_from_headers, ingest_logs_inner,

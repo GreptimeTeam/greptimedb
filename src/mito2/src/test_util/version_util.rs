@@ -216,6 +216,7 @@ pub(crate) fn apply_edit(
                 },
                 ..Default::default()
             }
+            .into()
         })
         .collect();
 

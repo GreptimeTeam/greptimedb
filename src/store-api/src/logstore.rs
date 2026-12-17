@@ -18,6 +18,7 @@ pub mod entry;
 pub mod provider;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::pin::Pin;
 
 use common_error::ext::ErrorExt;
@@ -25,6 +26,12 @@ use entry::Entry;
 use futures::Stream;
 
 pub type SendableEntryStream<'a, I, E> = Pin<Box<dyn Stream<Item = Result<Vec<I>, E>> + Send + 'a>>;
+
+/// Completes with the outcome of a batch submitted through [`LogStore::submit_batch`].
+/// It is `Sync` so that a task can keep pending tickets in its state and borrow
+/// that state across an await while staying `Send`.
+pub type AppendTicket<E> =
+    Pin<Box<dyn Future<Output = Result<AppendBatchResponse, E>> + Send + Sync>>;
 
 pub use crate::logstore::entry::Id as EntryId;
 use crate::logstore::provider::Provider;
@@ -68,6 +75,39 @@ pub trait LogStore: Send + Sync + 'static + std::fmt::Debug {
     /// Appends a batch of entries and returns a response containing a map where the key is a region id
     /// while the value is the id of the last successfully written entry of the region.
     async fn append_batch(&self, entries: Vec<Entry>) -> Result<AppendBatchResponse, Self::Error>;
+
+    /// Submits a batch of entries and returns a ticket, a handle to the
+    /// outcome of its append, so that the caller can submit more batches
+    /// before it awaits the ticket.
+    ///
+    /// A ticket completes with what [`Self::append_batch`] would return for
+    /// the batch, which may be a refusal. An error returned here means the
+    /// batch was refused before a ticket was issued.
+    ///
+    /// A caller that awaits each submission before it starts the next has its
+    /// batches taken in that order; it may leave the tickets pending. The
+    /// ticket of a batch with entries succeeds only after every earlier ticket
+    /// of the caller has completed, while it may fail before earlier ones
+    /// complete.
+    ///
+    /// The ticket of a batch without entries, once the store accepts the
+    /// submission, completes at once even while earlier tickets are pending,
+    /// so it is no barrier. A stopped store may still refuse such a batch.
+    ///
+    /// An implementation that returns a ticket before the append completes
+    /// must assign entry ids itself: the caller may submit its next batch
+    /// before the previous ticket completes, so ids the caller assigns could
+    /// repeat those of the previous batch.
+    ///
+    /// The default appends the batch and returns a ticket completed with the
+    /// outcome.
+    async fn submit_batch(
+        &self,
+        entries: Vec<Entry>,
+    ) -> Result<AppendTicket<Self::Error>, Self::Error> {
+        let result = self.append_batch(entries).await;
+        Ok(Box::pin(std::future::ready(result)))
+    }
 
     /// Creates a new `EntryStream` to asynchronously generates `Entry` with ids
     /// starting from `id`.

@@ -38,9 +38,7 @@ use datatypes::vectors::{
 use futures::{StreamExt, TryStreamExt};
 use snafu::{OptionExt, ResultExt};
 use sql::dialect::GreptimeDbDialect;
-use sql::parser::ParserContext;
 use sql::statements::create::{CreateFlow, SqlOrTql};
-use sql::statements::statement::Statement;
 use store_api::storage::{ScanRequest, TableId};
 
 use crate::CatalogManager;
@@ -135,22 +133,8 @@ impl InformationSchemaFlows {
 
     /// Generates the CREATE FLOW statement for the flow_definition column
     pub(crate) fn generate_show_create_flow(flow_info: &FlowInfoValue) -> Result<String> {
-        let mut parser_ctx = ParserContext::new(&GreptimeDbDialect {}, flow_info.raw_sql())
-            .map_err(BoxedError::new)
-            .context(InternalSnafu)?;
-
-        let query = parser_ctx
-            .parse_statement()
-            .map_err(BoxedError::new)
-            .context(InternalSnafu)?;
-
-        let raw_query = match &query {
-            Statement::Tql(_) => flow_info.raw_sql().clone(),
-            _ => query.to_string(),
-        };
-
         let query = Box::new(
-            SqlOrTql::try_from_statement(query, &raw_query)
+            SqlOrTql::parse_for_display(&GreptimeDbDialect {}, flow_info.raw_sql())
                 .map_err(BoxedError::new)
                 .context(InternalSnafu)?,
         );
@@ -470,7 +454,8 @@ mod tests {
     use std::collections::{BTreeMap, HashMap};
 
     use common_meta::key::flow::flow_info::{FlowMissedTickPolicy, FlowScheduleConfig, FlowStatus};
-    use sql::parser::ParseOptions;
+    use sql::parser::{ParseOptions, ParserContext};
+    use sql::statements::statement::Statement;
     use table::table_name::TableName;
 
     use super::*;

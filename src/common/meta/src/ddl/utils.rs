@@ -49,6 +49,7 @@ use crate::error::{
     TableNotFoundSnafu, UnsupportedSnafu,
 };
 use crate::key::datanode_table::DatanodeTableValue;
+use crate::key::schema_name::SchemaNameKey;
 use crate::key::table_name::TableNameKey;
 use crate::key::table_route::TableRouteValue;
 use crate::key::{TableMetadataManager, TableMetadataManagerRef};
@@ -101,6 +102,24 @@ pub fn region_storage_path(catalog: &str, schema: &str) -> String {
 pub fn get_catalog_and_schema(path: &str) -> Option<(String, String)> {
     let mut split = path.split('/');
     Some((split.next()?.to_string(), split.next()?.to_string()))
+}
+
+/// Rechecks the target schema under the procedure's schema lock before creating metadata.
+pub(crate) async fn ensure_schema_exists(
+    table_metadata_manager: &TableMetadataManager,
+    catalog: &str,
+    schema: &str,
+) -> Result<()> {
+    ensure!(
+        table_metadata_manager
+            .schema_manager()
+            .exists(SchemaNameKey::new(catalog, schema))
+            .await?,
+        error::SchemaNotFoundSnafu {
+            table_schema: schema,
+        }
+    );
+    Ok(())
 }
 
 pub async fn check_and_get_physical_table_id(
