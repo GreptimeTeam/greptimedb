@@ -1445,7 +1445,7 @@ impl IndexBuildTask {
         self.notify_worker(BackgroundNotify::IndexBuildRetry(BuildIndexRequest {
             region_id: self.region_id,
             build_type: self.reason.clone(),
-            file_metas: vec![self.source.file_meta.clone()],
+            file_metas: vec![self.source.file_meta.clone().into()],
             result_senders: self.result_senders.clone(),
         }))
         .await;
@@ -2015,7 +2015,7 @@ mod tests {
             .update_manifest(
                 RegionLeaderState::Writable,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
-                    files_to_add: vec![file_meta.clone()],
+                    files_to_add: vec![file_meta.clone().into()],
                     files_to_remove: Vec::new(),
                     timestamp_ms: None,
                     flushed_sequence: None,

@@ -321,7 +321,7 @@ async fn test_gc_reclaims_obsolete_index_after_readers_and_linger_release(
             .update_manifest(
                 RegionLeaderState::Writable,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
-                    files_to_add: vec![meta],
+                    files_to_add: vec![meta.into()],
                     files_to_remove: vec![],
                     timestamp_ms: Some(removed_at),
                     compaction_time_window: None,
@@ -843,7 +843,7 @@ async fn test_gc_defers_deletion_when_manifest_changes_during_listing() {
         .edit_region(
             region_id,
             RegionEdit {
-                files_to_add: vec![file.clone()],
+                files_to_add: vec![file.clone().into()],
                 ..Default::default()
             },
         )
@@ -879,7 +879,7 @@ async fn test_gc_defers_deletion_when_manifest_changes_during_listing() {
                 .edit_region(
                     region_id,
                     RegionEdit {
-                        files_to_add: vec![file],
+                        files_to_add: vec![file.into()],
                         ..Default::default()
                     },
                 )
@@ -1469,7 +1469,7 @@ async fn test_narthex_shared_samples_and_pinned_index_gc_after_owner_drop() {
         .edit_region(
             destination,
             RegionEdit {
-                files_to_add: sample_metas.clone(),
+                files_to_add: sample_metas.iter().cloned().map(Into::into).collect(),
                 ..Default::default()
             },
         )

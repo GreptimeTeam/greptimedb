@@ -2872,11 +2872,14 @@ async fn test_enter_staging_waits_for_picking_logical_cancellation_ack() {
         engine.edit_region(
             region_id,
             crate::manifest::action::RegionEdit {
-                files_to_add: vec![crate::sst::file::FileMeta {
-                    region_id,
-                    file_id: store_api::storage::FileId::random(),
-                    ..Default::default()
-                }],
+                files_to_add: vec![
+                    crate::sst::file::FileMeta {
+                        region_id,
+                        file_id: store_api::storage::FileId::random(),
+                        ..Default::default()
+                    }
+                    .into(),
+                ],
                 ..Default::default()
             },
         ),
