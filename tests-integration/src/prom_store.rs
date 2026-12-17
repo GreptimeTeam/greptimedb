@@ -840,8 +840,8 @@ mod tests {
         use std::time::Duration;
 
         use common_base::Plugins;
-        use frontend::server::Services;
         use frontend::service_config::BatcherOptions;
+        use frontend_server::FrontendServerBuilder;
         use servers::batcher::BatchingProtocol;
 
         let standalone = GreptimeDbStandaloneBuilder::new("prom_batcher_no_auto_create")
@@ -855,7 +855,8 @@ mod tests {
             .await;
         let instance = standalone.fe_instance();
         let options = standalone.opts.clone();
-        let services = Services::new(options.clone(), instance.clone(), Plugins::default());
+        let services =
+            FrontendServerBuilder::new(options.clone(), instance.clone(), Plugins::default());
         let server = services
             .http_server_builder(
                 &options.frontend_options(),
