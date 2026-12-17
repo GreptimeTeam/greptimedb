@@ -14,7 +14,7 @@
 
 //! Utilities for scanners.
 
-use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::fmt;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -38,8 +38,8 @@ use crate::cache::range_cache::RangeCacheMetricsReport;
 use crate::error::{ComputeArrowSnafu, Result};
 use crate::memtable::MemScanMetrics;
 use crate::metrics::{
-    IN_PROGRESS_SCAN, PRECISE_FILTER_ROWS_TOTAL, READ_BATCHES_RETURN, READ_ROW_GROUPS_TOTAL,
-    READ_ROWS_IN_ROW_GROUP_TOTAL, READ_ROWS_RETURN, READ_STAGE_ELAPSED,
+    IN_PROGRESS_SCAN, NarthexMetrics, PRECISE_FILTER_ROWS_TOTAL, READ_BATCHES_RETURN,
+    READ_ROW_GROUPS_TOTAL, READ_ROWS_IN_ROW_GROUP_TOTAL, READ_ROWS_RETURN, READ_STAGE_ELAPSED,
 };
 use crate::read::dedup::{DedupMetrics, DedupMetricsReport};
 use crate::read::flat_merge::{MergeMetrics, MergeMetricsReport};
@@ -108,31 +108,6 @@ impl FileScanMetrics {
         self.build_part_cost += other.build_part_cost;
         self.build_reader_cost += other.build_reader_cost;
         self.scan_cost += other.scan_cost;
-    }
-}
-
-/// Query-local totals. Unlike ColumnarReadMetrics these never publish to Prometheus.
-#[derive(Default)]
-struct NarthexMetrics {
-    counts: BTreeMap<&'static str, u64>,
-    bytes: BTreeMap<&'static str, u64>,
-    elapsed: BTreeMap<&'static str, Duration>,
-}
-
-impl fmt::Debug for NarthexMetrics {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let elapsed = self
-            .elapsed
-            .iter()
-            .map(|(name, value)| (*name, format!("{value:?}")))
-            .collect::<BTreeMap<_, _>>();
-        write!(
-            f,
-            "{}",
-            serde_json::json!({
-                "counts": self.counts, "bytes": self.bytes, "elapsed": elapsed
-            })
-        )
     }
 }
 
@@ -1097,23 +1072,9 @@ impl PartitionMetrics {
         self.record_elapsed_compute(cost);
     }
 
-    pub(crate) fn report_columnar(
-        &self,
-        counts: &BTreeMap<&'static str, u64>,
-        bytes: &BTreeMap<&'static str, u64>,
-        elapsed: &BTreeMap<&'static str, Duration>,
-    ) {
+    pub(crate) fn report_columnar(&self, update: impl FnOnce(&mut NarthexMetrics)) {
         let mut set = self.0.metrics.lock().unwrap();
-        let totals = set.narthex_metrics.get_or_insert_default();
-        for (&key, &value) in counts {
-            *totals.counts.entry(key).or_default() += value;
-        }
-        for (&key, &value) in bytes {
-            *totals.bytes.entry(key).or_default() += value;
-        }
-        for (&key, &value) in elapsed {
-            *totals.elapsed.entry(key).or_default() += value;
-        }
+        update(set.narthex_metrics.get_or_insert_default());
     }
 
     pub(crate) fn report_narthex_file(

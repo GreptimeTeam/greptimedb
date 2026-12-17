@@ -37,7 +37,7 @@ use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 
 use crate::cache::columnar::ObjectReader;
 use crate::error::{OpenDalSnafu, Result};
-use crate::metrics::ColumnarReadMetrics;
+use crate::metrics::SamplesReadMetrics;
 use crate::series_index::format::{SamplesBatch, SamplesReadRequest};
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::metadata::{self, Bounds, Group, PageReference};
@@ -326,14 +326,14 @@ fn number<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N]> {
 pub(super) const MAX_COALESCED_GROUP: u64 = 256 * 1024;
 
 pub(super) fn record_group_io(
-    metrics: &mut ColumnarReadMetrics,
+    metrics: &mut SamplesReadMetrics,
     reads: u64,
     bytes: usize,
     started: Instant,
 ) {
-    *metrics.bytes.entry("ipc_group_read").or_default() += bytes as u64;
-    *metrics.counts.entry("ipc_group_read").or_default() += reads;
-    metrics.add_elapsed("ipc_group_range_wall", started.elapsed());
+    metrics.ipc_group_read_bytes += bytes as u64;
+    metrics.ipc_group_read += reads;
+    metrics.ipc_group_range_wall += started.elapsed();
 }
 
 struct ReadChunk {
@@ -373,7 +373,7 @@ impl Decoder {
         schema: SchemaRef,
         disk_schema: SchemaRef,
         page_schema: Option<&SchemaRef>,
-        metrics: &mut ColumnarReadMetrics,
+        metrics: &mut SamplesReadMetrics,
         reservation: Option<&MemoryReservation>,
     ) -> Result<Vec<SamplesBatch>> {
         let directory_started = Instant::now();
@@ -419,7 +419,7 @@ impl Decoder {
             let window = reader.read(window_start..end).await.context(OpenDalSnafu)?;
             record_group_io(metrics, 1, window.len(), read_started);
             if whole {
-                *metrics.counts.entry("payload_reads").or_default() += 1;
+                metrics.payload_reads += 1;
             }
             window
         };
@@ -428,13 +428,13 @@ impl Decoder {
             "truncated IPC directory window",
         )?;
         if whole {
-            *metrics.bytes.entry("fetched").or_default() += reference.offset - start;
+            metrics.fetched_bytes += reference.offset - start;
         }
         let directory = window.slice((reference.offset - window_start) as usize..);
         let unpack_started = Instant::now();
         let index = reference.unpack_with_decoder(&directory, &mut self.directory)?;
         let prune_started = Instant::now();
-        metrics.add_elapsed("ipc_directory_unpack", prune_started - unpack_started);
+        metrics.ipc_directory_unpack += prune_started - unpack_started;
         let run_count = u16::from_le_bytes(number(index, 0)?) as usize;
         let chunk_count = u16::from_le_bytes(number(index, 2)?) as usize;
         require(
@@ -494,8 +494,8 @@ impl Decoder {
             u64::from(end_at(&runs[run_count - 1])) == group.rows,
             "invalid IPC group row count",
         )?;
-        metrics.add_elapsed("ipc_directory_prune", prune_started.elapsed());
-        metrics.add_elapsed("columnar_metadata_wall", directory_started.elapsed());
+        metrics.ipc_directory_prune += prune_started.elapsed();
+        metrics.columnar_metadata_wall += directory_started.elapsed();
         if selected.is_empty() {
             return Ok(Vec::new());
         }
@@ -516,9 +516,9 @@ impl Decoder {
                 "truncated IPC payload window",
             )?;
             record_group_io(metrics, 1, bytes.len(), started);
-            *metrics.bytes.entry("fetched").or_default() += bytes.len() as u64;
-            *metrics.counts.entry("payload_reads").or_default() += 1;
-            metrics.add_elapsed("columnar_payload_fetch_wall", started.elapsed());
+            metrics.fetched_bytes += bytes.len() as u64;
+            metrics.payload_reads += 1;
+            metrics.columnar_payload_fetch_wall += started.elapsed();
             Some(bytes)
         } else {
             None
@@ -641,15 +641,15 @@ impl Decoder {
                 )?;
                 key_window = keys;
                 let bytes = payload.len() + key_window.len();
-                *metrics.bytes.entry("fetched").or_default() += bytes as u64;
-                *metrics.counts.entry("payload_reads").or_default() += 2;
+                metrics.fetched_bytes += bytes as u64;
+                metrics.payload_reads += 2;
                 record_group_io(metrics, 2, bytes, sample_started);
                 payload
             };
-            metrics.add_elapsed("columnar_payload_fetch_wall", sample_started.elapsed());
+            metrics.columnar_payload_fetch_wall += sample_started.elapsed();
             let decode_started = Instant::now();
             let batch = decode_batch(payload, disk_schema)?;
-            metrics.add_elapsed("columnar_decode", decode_started.elapsed());
+            metrics.columnar_decode += decode_started.elapsed();
             require(
                 batch.num_rows() as u64 == group.rows,
                 "IPC batch row mismatch",
@@ -690,8 +690,8 @@ impl Decoder {
                         key_window.len() as u64 == key_range.end - key_range.start,
                         "truncated IPC key window",
                     )?;
-                    *metrics.bytes.entry("fetched").or_default() += key_window.len() as u64;
-                    *metrics.counts.entry("payload_reads").or_default() += 1;
+                    metrics.fetched_bytes += key_window.len() as u64;
+                    metrics.payload_reads += 1;
                     record_group_io(metrics, 1, key_window.len(), key_started);
                 }
                 key_window.slice(
@@ -699,7 +699,7 @@ impl Decoder {
                         ..(range.end - key_range.start) as usize,
                 )
             };
-            metrics.add_elapsed("columnar_payload_fetch_wall", key_started.elapsed());
+            metrics.columnar_payload_fetch_wall += key_started.elapsed();
             let key_decode_started = Instant::now();
             if self.zstd.is_none() {
                 self.zstd = Some(zstd::bulk::Decompressor::new().map_err(failure)?);
@@ -711,7 +711,7 @@ impl Decoder {
                 .unwrap()
                 .decompress_to_buffer(&stored, &mut raw)
                 .map_err(failure)?;
-            metrics.add_elapsed("columnar_key_page_decode", key_decode_started.elapsed());
+            metrics.columnar_key_page_decode += key_decode_started.elapsed();
             require(
                 raw.len() == decoded,
                 "IPC key chunk decoded length mismatch",
@@ -802,7 +802,7 @@ impl Decoder {
                     key,
                 });
             }
-            metrics.add_elapsed("columnar_ipc_key_and_batch", output_started.elapsed());
+            metrics.columnar_ipc_key_and_batch += output_started.elapsed();
         }
         if let Some(mut keys) = keys.filter(|_| !row_indices.is_empty()) {
             let started = Instant::now();
@@ -839,11 +839,11 @@ impl Decoder {
             let schema = page_schema
                 .ok_or_else(|| invalid("missing IPC page schema"))?
                 .clone();
-            *metrics.counts.entry("ipc_flat_batches").or_default() += 1;
+            metrics.ipc_flat_batches += 1;
             output.push(SamplesBatch::Page(
                 RecordBatch::try_new(schema, columns).map_err(failure)?,
             ));
-            metrics.add_elapsed("columnar_ipc_key_and_batch", started.elapsed());
+            metrics.columnar_ipc_key_and_batch += started.elapsed();
         }
         Ok(output)
     }

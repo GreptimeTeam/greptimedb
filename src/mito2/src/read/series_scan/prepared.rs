@@ -58,7 +58,7 @@ use tokio::sync::OnceCell;
 use crate::error::{
     ComputeArrowSnafu, Error, InvalidRecordBatchSnafu, NewRecordBatchSnafu, Result,
 };
-use crate::metrics::ColumnarReadMetrics;
+use crate::metrics::{PreparationMetrics, SamplesReadMetrics};
 use crate::read::flat_merge::raw_output::{RawInput, RawInputStream, merge_raw_float};
 use crate::read::range_cache::implied_time_range_from_exprs;
 use crate::read::scan_region::StreamContext;
@@ -97,8 +97,8 @@ impl Preparation {
         metrics: PartitionMetrics,
         scan_pool: Arc<dyn MemoryPool>,
     ) -> Result<Arc<ColumnarPreparedSource>> {
-        let mut acquire = ColumnarReadMetrics::for_scan(Some(&metrics));
-        let timer = acquire.timer("columnar_prepare_acquire_wall");
+        let mut acquire = PreparationMetrics::for_scan(Some(&metrics));
+        let timer = acquire.columnar_prepare_acquire_wall.timer();
         let result = self
             .source
             .get_or_init(|| async {
@@ -150,8 +150,8 @@ impl Preparation {
         // This overlaps prepare_wall and must not be added to its component timings.
         metrics.on_first_poll();
         let expected = labels.clone();
-        let mut acquire = ColumnarReadMetrics::for_scan(Some(&metrics));
-        let timer = acquire.timer("columnar_prepare_acquire_wall");
+        let mut acquire = PreparationMetrics::for_scan(Some(&metrics));
+        let timer = acquire.columnar_prepare_acquire_wall.timer();
         let result = self
             .source
             .get_or_init(|| async {
@@ -373,23 +373,22 @@ impl ColumnarPreparedSource {
         metrics: PartitionMetrics,
         scan_pool: Arc<dyn MemoryPool>,
     ) -> Result<Self> {
-        let mut wall = ColumnarReadMetrics::for_scan(Some(&metrics));
-        let _timer = wall.timer("columnar_prepare_wall");
-        let mut preparation_metrics = ColumnarReadMetrics::for_scan(Some(&metrics));
-        preparation_metrics.counts.insert("prepare_executions", 1);
+        let mut preparation_metrics = PreparationMetrics::for_scan(Some(&metrics));
+        let _timer = preparation_metrics.columnar_prepare_wall.timer();
+        preparation_metrics.prepare_executions.set(1);
         let started = Instant::now();
         let input = &context.input;
         let metadata = input.region_metadata();
         let (samples, mut series) =
             narthex::open_sources(&context, &ranges, &metrics, &scan_pool).await?;
         let preparation_start = started;
-        preparation_metrics.add_elapsed("columnar_prepare_coverage", started.elapsed());
+        preparation_metrics.columnar_prepare_coverage += started.elapsed();
         preparation_metrics
-            .counts
-            .insert("prepare_sample_readers", samples.len() as u64);
+            .prepare_sample_readers
+            .set(samples.len() as u64);
         preparation_metrics
-            .counts
-            .insert("prepare_series_indexes", series.readers.len() as u64);
+            .prepare_series_indexes
+            .set(series.readers.len() as u64);
         let reservation = MemoryConsumer::new("ColumnarPreparedSource").register(&scan_pool);
         let started = Instant::now();
         let mut raw = raw;
@@ -416,9 +415,9 @@ impl ColumnarPreparedSource {
                     .unwrap_or(0)
             },
         );
-        preparation_metrics.add_elapsed("columnar_prepare_schema", started.elapsed());
-        preparation_metrics.bytes.insert("prepare_encoded_keys", 0);
-        preparation_metrics.counts.insert("prepare_batch_series", 0);
+        preparation_metrics.columnar_prepare_schema += started.elapsed();
+        preparation_metrics.prepare_encoded_keys_bytes.set(0);
+        preparation_metrics.prepare_batch_series.set(0);
         let direct_labels = !batch_output && sample_schema.is_some();
         let conjuncts = predicate_conjuncts(input.predicate_group().predicate());
         let partition = narthex_partition_filter(metadata.partition_expr.as_deref(), None)?;
@@ -509,14 +508,11 @@ impl ColumnarPreparedSource {
         let mut first_sample_reader = true;
         while let Some((reader, index_range)) = series.readers.pop_front() {
             if index_range.is_some() {
-                *preparation_metrics
-                    .counts
-                    .entry("prepare_index_readers")
-                    .or_default() += 1;
+                preparation_metrics.prepare_index_readers += 1;
             }
             let started = Instant::now();
             candidates.finish_run(&reservation)?;
-            preparation_metrics.add_elapsed("columnar_prepare_merge", started.elapsed());
+            preparation_metrics.columnar_prepare_merge += started.elapsed();
             if index_range.is_none()
                 && std::mem::take(&mut first_sample_reader)
                 && !candidates.is_empty()
@@ -559,7 +555,7 @@ impl ColumnarPreparedSource {
                 }
                 (Err(error), None) => return Err(error),
             };
-            preparation_metrics.add_elapsed("columnar_prepare_compile", elapsed);
+            preparation_metrics.columnar_prepare_compile += elapsed;
             if index_range.is_some()
                 && let Some((next, next_range @ Some(_))) = series.readers.front()
             {
@@ -582,7 +578,7 @@ impl ColumnarPreparedSource {
                 prefetched = Some((prepared, task));
             }
             loop {
-                let timer = preparation_metrics.timer("columnar_prepare_discovery_wall");
+                let timer = preparation_metrics.columnar_prepare_discovery_wall.timer();
                 let batch = if let Some((task, _abort)) = head.take() {
                     match task.await.context(crate::error::JoinSnafu) {
                         Ok((batch, stream)) => {
@@ -615,24 +611,15 @@ impl ColumnarPreparedSource {
                 let Some(mut batch) = batch else {
                     break;
                 };
-                *preparation_metrics
-                    .counts
-                    .entry("prepare_discovered_rows")
-                    .or_default() += batch.num_rows() as u64;
-                *preparation_metrics
-                    .counts
-                    .entry("prepare_discovery_batches")
-                    .or_default() += 1;
+                preparation_metrics.prepare_discovered_rows += batch.num_rows() as u64;
+                preparation_metrics.prepare_discovery_batches += 1;
                 let started = Instant::now();
                 for filter in &filters {
                     batch = common_recordbatch::filter::batch_filter(&batch, filter)
                         .map_err(|e| invalid(e.to_string()))?;
                 }
-                preparation_metrics.add_elapsed("columnar_prepare_residual", started.elapsed());
-                *preparation_metrics
-                    .counts
-                    .entry("prepare_selected_rows")
-                    .or_default() += batch.num_rows() as u64;
+                preparation_metrics.columnar_prepare_residual += started.elapsed();
+                preparation_metrics.prepare_selected_rows += batch.num_rows() as u64;
                 let started = Instant::now();
                 let mut duplicate_rows = 0_u64;
                 let table = batch
@@ -788,23 +775,11 @@ impl ColumnarPreparedSource {
                     };
                     candidates.push(candidate, &reservation)?;
                 }
-                *preparation_metrics
-                    .bytes
-                    .entry("prepare_encoded_keys")
-                    .or_default() += encoded_key_bytes;
-                *preparation_metrics
-                    .counts
-                    .entry("prepare_tag_values")
-                    .or_default() += tag_values;
-                *preparation_metrics
-                    .counts
-                    .entry("prepare_duplicate_rows")
-                    .or_default() += duplicate_rows;
-                *preparation_metrics
-                    .counts
-                    .entry("prepare_batch_series")
-                    .or_default() += batch_series;
-                preparation_metrics.add_elapsed("columnar_prepare_candidates", started.elapsed());
+                preparation_metrics.prepare_encoded_keys_bytes += encoded_key_bytes;
+                preparation_metrics.prepare_tag_values += tag_values;
+                preparation_metrics.prepare_duplicate_rows += duplicate_rows;
+                preparation_metrics.prepare_batch_series += batch_series;
+                preparation_metrics.columnar_prepare_candidates += started.elapsed();
             }
         }
         // Every reader is done, so release the snapshot before the last merges are charged.
@@ -813,25 +788,24 @@ impl ColumnarPreparedSource {
         let started = Instant::now();
         candidates.finish_run(&reservation)?;
         preparation_metrics
-            .counts
-            .insert("prepare_unsorted_runs", candidates.unsorted_runs());
+            .prepare_unsorted_runs
+            .set(candidates.unsorted_runs());
         preparation_metrics
-            .counts
-            .insert("prepare_unique_series", candidates.len() as u64);
+            .prepare_unique_series
+            .set(candidates.len() as u64);
         preparation_metrics
-            .counts
-            .insert("prepare_retained_rows", retained_rows as u64);
+            .prepare_retained_rows
+            .set(retained_rows as u64);
         let candidates = candidates.into_sorted(&reservation)?;
-        preparation_metrics.add_elapsed("columnar_prepare_sort", started.elapsed());
+        preparation_metrics.columnar_prepare_sort += started.elapsed();
         // Each uncovered SST contributes one key reader, even if several indexes failed.
         let files = samples
             .iter()
             .filter(|source| source.file_id.is_some())
             .count();
-        preparation_metrics.counts.insert(
-            "prepare_fallback_readers",
-            (files - series.covered_samples.len()) as u64,
-        );
+        preparation_metrics
+            .prepare_fallback_readers
+            .set((files - series.covered_samples.len()) as u64);
         metrics.inc_build_parts_cost(preparation_start.elapsed());
         Ok(Self {
             context,
@@ -1017,7 +991,7 @@ impl ColumnarPreparedSource {
                 let keys = keys.clone();
                 sources.push(Box::pin(async_stream::try_stream! {
                     let reservation = MemoryConsumer::new("ColumnarSamplesRead").register(&scan_pool);
-                    let mut stage_metrics = ColumnarReadMetrics::for_scan(Some(&partition));
+                    let mut stage_metrics = SamplesReadMetrics::for_scan(Some(&partition));
                     let schema = reader.schema();
                     let metadata = context.input.region_metadata();
                     let name = &metadata.time_index_column().column_schema.name;
@@ -1169,7 +1143,7 @@ impl ColumnarPreparedSource {
                             flat = common_recordbatch::filter::batch_filter(&flat, filter)
                                 .map_err(|error| invalid(error.to_string()))?;
                         }
-                        stage_metrics.add_elapsed("columnar_sample_adapt", started.elapsed());
+                        stage_metrics.columnar_sample_adapt += started.elapsed();
                         if flat.num_rows() == 0 { continue; }
                         let bytes = flat.get_array_memory_size();
                         reservation.try_grow(bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
