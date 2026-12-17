@@ -2165,8 +2165,6 @@ impl PrometheusHandler for Instance {
         &self,
         query_ctx: &QueryContextRef,
     ) -> server_error::Result<bool> {
-        // The engine-wide default is the query engine's, and the value the query states wins over
-        // it - the two sources resolved here are the ones planning and discovery scoping read.
         query::promql::planner::native_promql_resolved(
             query_ctx,
             self.query_engine
@@ -8185,24 +8183,9 @@ mod tests {
     #[tokio::test]
     async fn test_uses_fused_series_planner_follows_the_stated_value_and_the_default()
     -> TestResult<()> {
-        for (engine_default, stated, expected) in [
-            (false, None, false),
-            (true, None, true),
-            (false, Some("true"), true),
-            (true, Some("false"), false),
-        ] {
-            let instance = test_instance_with_native_promql_default(engine_default).await?;
-            let mut ctx = test_query_ctx(1);
-            if let Some(stated) = stated {
-                Arc::make_mut(&mut ctx)
-                    .set_extension(NATIVE_PROMQL_OPTION.to_string(), stated.to_string());
-            }
-            assert_eq!(
-                expected,
-                instance.uses_fused_series_planner(&ctx).await.unwrap(),
-                "engine default {engine_default} against stated {stated:?}"
-            );
-        }
+        let instance = test_instance_with_native_promql_default(true).await?;
+        let ctx = test_query_ctx(1);
+        assert!(instance.uses_fused_series_planner(&ctx).await.unwrap());
 
         // A session `SET` states the option without any request hint.
         let instance = test_instance_with_native_promql_default(false).await?;

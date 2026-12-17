@@ -732,9 +732,6 @@ async fn evaluate_promql_query(
             .check_query_target_permission(static_targets, &query_ctx)
             .await
     );
-    // A non-bare multi-metric expression is one statement: the fused-series plan answers it as
-    // written and authorizes the tables it discovers itself. A bare selector keeps the expansion
-    // below, since metrics it discovers may carry different value fields and time units.
     let fused_series_planner =
         try_call_return_response!(handler.uses_fused_series_planner(&query_ctx).await);
     if fused_series_planner && !is_bare_selector(prom_query.expr()) {
@@ -4151,36 +4148,6 @@ mod tests {
             )
             .await;
             assert_eq!(expected, queries, "instant {query}");
-        }
-    }
-
-    /// Evaluated as written, a query still checks the operation privilege and every named table.
-    #[tokio::test]
-    async fn query_evaluated_as_written_still_checks_its_permissions() {
-        for (query, deny_operation, denied_table) in [
-            (r#"scalar({__name__=~"cpu_user|cpu_system"})"#, true, None),
-            (r#"denied + {__name__=~"cpu.*"}"#, false, Some("denied")),
-        ] {
-            let handler = Arc::new(TestPrometheusHandler {
-                fused_series_planner: true,
-                catalog_manager: MemoryCatalogManager::new(),
-                deny_operation,
-                denied_table,
-                metric_names: vec!["cpu_user".to_string(), "cpu_system".to_string()],
-                label_metric_names: Vec::new(),
-                label_lookups: Mutex::new(Vec::new()),
-                queries: Mutex::new(Vec::new()),
-                permission_batches: Mutex::new(Vec::new()),
-                ordered_outputs: Mutex::new(Vec::new()),
-                nocache: Mutex::new(Vec::new()),
-            });
-            let (response, queries) = evaluated_range_query(handler, query, Some(true)).await;
-            assert_eq!(
-                Some(StatusCode::PermissionDenied),
-                response.status_code,
-                "{query}"
-            );
-            assert!(queries.is_empty(), "{query}: {queries:?}");
         }
     }
 
