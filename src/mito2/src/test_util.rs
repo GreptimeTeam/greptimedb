@@ -189,6 +189,11 @@ impl CheckpointTaskBlocker {
         (blocker, layer)
     }
 
+    /// Blocks the first write to a checkpoint object.
+    pub(crate) fn block_checkpoint_write() -> (Self, MockLayer) {
+        Self::block_write(".checkpoint".to_string(), false)
+    }
+
     /// Blocks publication of `_last_checkpoint` at writer close.
     pub(crate) fn block_last_checkpoint_write() -> (Self, MockLayer) {
         Self::block_write(LAST_CHECKPOINT_FILE.to_string(), true)
@@ -304,7 +309,7 @@ impl object_store::layers::mock::Write for BlockingManifestWriter {
 }
 
 /// Parks the first task that passes it once armed, until released.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Gate {
     armed: AtomicBool,
     entered: Notify,

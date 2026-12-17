@@ -885,6 +885,15 @@ impl RegionManifestManager {
         self.staged = StagedActions::default();
     }
 
+    /// Cancels a checkpoint still in preparation and waits out any publication and cleanup.
+    pub(crate) async fn cancel_pending_checkpoint(&mut self) {
+        // A cancelled encoder can finish in the background. It can no longer write or
+        // delete any object, so remap does not need to wait for it.
+        if !self.checkpointer.cancel_before_publication() {
+            self.wait_for_pending_checkpoint().await;
+        }
+    }
+
     /// Waits for an in-flight checkpoint to finish, including its cleanup.
     pub(crate) async fn wait_for_pending_checkpoint(&mut self) {
         self.checkpointer.wait_for_pending_checkpoint().await;
