@@ -192,7 +192,7 @@ impl TablePartitioner {
     /// attribution are selected with the same partition mask, so their row
     /// counts stay equal. Untracked attribution uses ordinary bulk partitioning
     /// and returns `WriteAttribution::default()` for each request.
-    pub fn partition_attributed_bulk_requests(
+    pub(crate) fn partition_attributed_bulk_requests(
         &self,
         batch: RecordBatch,
         skip_wal: bool,
@@ -3142,13 +3142,13 @@ mod tests {
             .unwrap();
         let batch = RecordBatch::try_new(
             Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
-            vec![Arc::new(Int32Array::from(vec![1, 20, 70, 30, 80, 2]))],
+            vec![Arc::new(Int32Array::from(vec![1, 20, 70, 80, 30, 2]))],
         )
         .unwrap();
         let owner_a = Arc::new(WriteProgress::default());
         let owner_b = Arc::new(WriteProgress::default());
-        // Rows 0/1 are tracked by A, rows 2/3 are untracked, and rows 4/5 are
-        // tracked by B. Values route to regions 3, 2, 1, 2, 1, 3 respectively.
+        // Values 70/80 route to region 1 and are untracked. The remaining
+        // regions mix owners: 1/20 belong to A and 30/2 belong to B.
         let mut attribution = WriteAttribution::new(2, Some(Arc::clone(&owner_a)));
         attribution.extend(WriteAttribution::new(2, None));
         attribution.extend(WriteAttribution::new(2, Some(Arc::clone(&owner_b))));
@@ -3160,9 +3160,9 @@ mod tests {
         assert_eq!(requests.len(), 3);
 
         let expected = [
-            (vec![70, 80], [0, 1]),
-            (vec![20, 30], [1, 0]),
-            (vec![1, 2], [1, 1]),
+            (vec![70, 80], false, [0, 0]),
+            (vec![20, 30], true, [1, 1]),
+            (vec![1, 2], true, [1, 1]),
         ];
         for (index, (request, attribution)) in requests.iter().enumerate() {
             let region = index as u32 + 1;
@@ -3170,18 +3170,67 @@ mod tests {
             let payload = bulk_payload_values(request);
             assert_eq!(payload, expected[index].0);
             assert_eq!(attribution.row_count(), payload.len());
-            assert!(attribution.is_tracked());
+            assert_eq!(attribution.is_tracked(), expected[index].1);
 
             let before = [owner_a.written(), owner_b.written()];
             attribution.record(payload.len()).unwrap();
             let after = [owner_a.written(), owner_b.written()];
             assert_eq!(
                 [after[0] - before[0], after[1] - before[1]],
-                expected[index].1
+                expected[index].2
             );
         }
         assert_eq!(owner_a.written(), 2);
         assert_eq!(owner_b.written(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_partition_attributed_bulk_requests_untracked_attribution_returns_default() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let values = vec![1, 20, 70, 80, 30, 2];
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(values.clone()))],
+        )
+        .unwrap();
+        let row_count = batch.num_rows();
+        let mut requests = partitioner
+            .partition_attributed_bulk_requests(batch, true, WriteAttribution::new(row_count, None))
+            .unwrap();
+        requests.sort_by_key(|(request, _)| RegionId::from_u64(request.region_id).region_number());
+        assert_eq!(requests.len(), 3);
+
+        let expected = [
+            (RegionId::new(1, 1), vec![70, 80]),
+            (RegionId::new(1, 2), vec![20, 30]),
+            (RegionId::new(1, 3), vec![1, 2]),
+        ];
+        let mut assigned = Vec::new();
+        for (request, attribution) in &requests {
+            let index = expected
+                .iter()
+                .position(|(region, _)| region.as_u64() == request.region_id)
+                .expect("unexpected region");
+            assert!(request.skip_wal);
+            let payload = bulk_payload_values(request);
+            assert_eq!(payload, expected[index].1);
+            assigned.extend(payload);
+
+            assert!(!attribution.is_tracked());
+            assert_eq!(attribution.row_count(), 0);
+            attribution.record(expected[index].1.len()).unwrap();
+            assert!(!attribution.is_tracked());
+            assert_eq!(attribution.row_count(), 0);
+        }
+
+        assigned.sort_unstable();
+        let mut expected_values = values;
+        expected_values.sort_unstable();
+        assert_eq!(assigned, expected_values);
     }
 
     #[tokio::test]

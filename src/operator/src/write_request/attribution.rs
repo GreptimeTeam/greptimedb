@@ -52,10 +52,10 @@ impl WriteAttribution {
 
     /// Selects ownership using the exact mask applied to the Arrow payload.
     ///
-    /// Returns an error if the row count does not match the mask length. When the
-    /// length matches, untracked ownership returns an empty attribution. For
-    /// tracked ownership, each span is narrowed to the number of true mask bits
-    /// in its slice, and spans with no selected rows are omitted.
+    /// Returns an error if the row count does not match the mask length. If the
+    /// source attribution has no tracked spans, returns an empty attribution.
+    /// Otherwise, selected spans are preserved, including untracked spans, and
+    /// spans with no selected rows are omitted.
     pub fn filter(&self, mask: &RegionMask) -> Result<Self> {
         ensure!(
             self.row_count() == mask.array().len(),
