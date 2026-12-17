@@ -793,11 +793,14 @@ level = "info"
             (evidence / "after.prom").write_text(after)
             record["s3_counter_deltas"] = s3_counter_deltas(before, after)
         finally:
-            unclean = self.stop_server(evidence / "server.log")
-            record["export_jobs"] = parse_export_jobs((evidence / "server.log").read_text(errors="replace"))
+            try:
+                unclean = self.stop_server(evidence / "server.log")
+            except Exception as error:
+                unclean = f"could not confirm a clean server exit: {error}"
             if unclean:
                 # Every later cell reads the same data directory.
                 raise AbortRun("; ".join(filter(None, [unclean, record.get("error")])))
+        record["export_jobs"] = parse_export_jobs((evidence / "server.log").read_text(errors="replace"))
         if cell.s3:
             record["output_bytes"] = self.inventory(cell.name, evidence)
             if record["outcome"] == "timed_out":

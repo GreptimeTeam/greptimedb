@@ -604,34 +604,66 @@ class RunTest(unittest.TestCase):
         self.assertEqual(cell["outcome"], "passed")
         self.assertIn("docker exited", (benchmark.results / "summary.md").read_text())
 
+    def run_until_abort(self, name, docker, server_log=""):
+        """Runs every cell until one aborts the run; returns that cell after checking that no other cell started."""
+        benchmark, ran = self.benchmark(RUN_S3_RESTORE="false", RESULTS=str(self.root / name / "results"),
+                                        DISK_ROOT=str(self.root / name / "disk")), []
+
+        def run_cli(role, args, s3, timeout, evidence, on_timeout):
+            ran.append(evidence.name)
+            return self.timed_out(on_timeout)
+
+        def docker_logs(args, stdout, **kwargs):
+            if server_log is None:
+                raise subprocess.CalledProcessError(1, "docker logs")
+            stdout.write(server_log)
+
+        # The setup server ran before this and stopped cleanly.
+        stop_server = benchmark.stop_server
+        with mock.patch("builtins.print"), mock.patch.multiple(
+                benchmark, prepare_images=mock.DEFAULT, start_server=mock.DEFAULT, prepare_dataset=mock.DEFAULT,
+                stop_server=mock.Mock(side_effect=lambda log: ran and stop_server(log)), docker=docker,
+                run_cli=run_cli, metrics=mock.Mock(return_value=""),
+                drop_caches=mock.Mock(return_value="dropped")), \
+                mock.patch.object(bench.subprocess, "run", docker_logs), self.assertRaises(bench.AbortRun):
+            benchmark.run()
+        self.assertEqual(ran, ["baseline_ordinary_local"])
+        cell, = benchmark.result["cells"]
+        self.assertEqual(cell["outcome"], "failed")
+        self.assertIn(cell["error"], (benchmark.results / "summary.md").read_text())
+        return cell
+
     def test_a_damaged_data_directory_stops_the_run(self):
         # A timed out baseline is a result only if its server then exits cleanly.
-        for state in ({"OOMKilled": True, "ExitCode": 137}, {"OOMKilled": False, "ExitCode": 139}):
-            name = str(state["ExitCode"])
-            benchmark, ran = self.benchmark(RUN_S3_RESTORE="false", RESULTS=str(self.root / name / "results"),
-                                            DISK_ROOT=str(self.root / name / "disk")), []
-
+        truncated = JOB_LOG.rstrip()[:-2]
+        with self.assertRaises(AttributeError):
+            bench.parse_export_jobs(truncated)
+        for name, state, log in (("oom", {"OOMKilled": True, "ExitCode": 137}, ""),
+                                 ("crash", {"OOMKilled": False, "ExitCode": 139}, ""),
+                                 ("oom-truncated-log", {"OOMKilled": True, "ExitCode": 137}, truncated)):
             def docker(*args, **kwargs):
                 return json.dumps(state) if args[0] == "inspect" else ""
 
-            def run_cli(role, args, s3, timeout, evidence, on_timeout):
-                ran.append(evidence.name)
-                return self.timed_out(on_timeout)
+            with self.subTest(name=name):
+                error = self.run_until_abort(name, docker, log)["error"]
+                self.assertIn(f"status {state['ExitCode']}, OOM killed: {state['OOMKilled']}; stopped at", error)
 
-            # The setup server ran before this and stopped cleanly.
-            stop_server = benchmark.stop_server
-            with self.subTest(state=state), mock.patch("builtins.print"), mock.patch.multiple(
-                    benchmark, prepare_images=mock.DEFAULT, start_server=mock.DEFAULT, prepare_dataset=mock.DEFAULT,
-                    stop_server=mock.Mock(side_effect=lambda log: ran and stop_server(log)), docker=docker,
-                    run_cli=run_cli, metrics=mock.Mock(return_value=""),
-                    drop_caches=mock.Mock(return_value="dropped")), mock.patch.object(bench.subprocess, "run"), \
-                    self.assertRaisesRegex(bench.AbortRun, f"status {state['ExitCode']}"):
-                benchmark.run()
-            self.assertEqual(ran, ["baseline_ordinary_local"])
-            cell, = benchmark.result["cells"]
-            self.assertEqual(cell["outcome"], "failed")
-            self.assertIn(f"OOM killed: {state['OOMKilled']}; stopped at its 30 s limit", cell["error"])
-            self.assertIn("OOM killed", (benchmark.results / "summary.md").read_text())
+    def test_an_unconfirmed_server_exit_stops_the_run(self):
+        for failing in ("stop", "inspect"):
+            def docker(*args, **kwargs):
+                if args[0] == failing:
+                    raise RuntimeError(f"docker {failing} failed")
+                return ""
+
+            with self.subTest(failing=failing):
+                error = self.run_until_abort(failing, docker)["error"]
+                self.assertIn(f"clean server exit: docker {failing} failed; stopped at its 30 s limit", error)
+
+    def test_an_unreadable_log_after_an_oom_kill_stops_the_run(self):
+        def docker(*args, **kwargs):
+            return json.dumps({"OOMKilled": True, "ExitCode": 137}) if args[0] == "inspect" else ""
+
+        self.assertIn("could not confirm a clean server exit", self.run_until_abort("logs", docker, None)["error"])
 
     def test_a_warm_page_cache_stops_a_cloud_run(self):
         cells = bench.benchmark_cells(False, 20, "start", "end")
