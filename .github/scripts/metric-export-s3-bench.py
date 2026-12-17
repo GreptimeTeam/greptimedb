@@ -59,7 +59,7 @@ CREDENTIALS_MOUNT = "/run/secrets/aws"
 ROW_HASH = ("CAST(translate(substr(md5(CAST(ts AS BIGINT) || '|' || host || '|' || instance || '|' || chart || '|' || "
             "dimension || '|' || greptime_value), 1, 17), 'abcdef', '012345') AS BIGINT)")
 LOCAL_REFERENCE, S3_REFERENCE = "baseline_packed_p1_local", "baseline_packed_7d_c4_s3"
-RESTORE_SOURCE = "candidate_packed_p1_s3"
+RESTORE_SOURCE = "candidate_packed_30d_s3"
 
 
 class AbortRun(RuntimeError):
@@ -481,8 +481,8 @@ def benchmark_cells(smoke, baseline_minutes, start_time, end_time):
         Cell(LOCAL_REFERENCE, "baseline", False, packed, baseline_minutes * 1.5),
         Cell(S3_REFERENCE, "baseline", True, chunked("2d" if smoke else "7d", "4"), baseline_minutes * 1.5),
         Cell("candidate_packed_p1_local", "candidate", False, packed),
-        Cell(RESTORE_SOURCE, "candidate", True, packed),
-        Cell("candidate_packed_30d_s3", "candidate", True, chunked("3d" if smoke else "30d", "2")),
+        Cell("candidate_packed_p1_s3", "candidate", True, packed),
+        Cell(RESTORE_SOURCE, "candidate", True, chunked("3d" if smoke else "30d", "2")),
     ]
 
 

@@ -681,6 +681,12 @@ class RunTest(unittest.TestCase):
         with mock.patch.object(bench.subprocess, "run", side_effect=AssertionError):
             self.assertEqual(smoke.drop_caches(), "not dropped")
 
+    def test_restore_reads_the_chunked_candidate_snapshot(self):
+        cell = next(cell for cell in bench.benchmark_cells(False, 20, "start", "end")
+                    if cell.name == bench.RESTORE_SOURCE)
+        self.assertEqual((cell.role, cell.s3), ("candidate", True))
+        self.assertEqual(cell.args[cell.args.index("--chunk-time-window") + 1], "30d")
+
     def test_disk_space_is_checked_before_ingest(self):
         # 2 x 64 GiB for the dataset and one export, plus 200 GiB of spill.
         benchmark = self.benchmark()
