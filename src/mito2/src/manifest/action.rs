@@ -31,7 +31,8 @@ use store_api::storage::{FileId, IndexVersion, RegionId, SequenceNumber};
 use strum::Display;
 
 use crate::error::{
-    RegionMetadataNotFoundSnafu, Result, SerdeJsonSnafu, SerializeManifestSnafu, Utf8Snafu,
+    MissingPartitionExprSnafu, RegionMetadataNotFoundSnafu, Result, SerdeJsonSnafu,
+    SerializeManifestSnafu, StagingPartitionExprMismatchSnafu, Utf8Snafu,
 };
 use crate::manifest::codec;
 use crate::manifest::manager::RemoveFileOptions;
@@ -323,6 +324,86 @@ impl PartialEq for RegionManifest {
 impl RegionManifest {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
         codec::decode(bytes.len(), || serde_json::from_slice(bytes)).context(SerdeJsonSnafu)
+    }
+}
+
+/// Temporary remap output. Only targets inheriting the same inventory share a blob.
+/// File expressions retain their original ranges, independently of the target ranges.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RemappedManifest {
+    pub(crate) partitions: HashMap<RegionId, String>,
+    #[serde(with = "codec::file_list")]
+    pub(crate) files: Vec<FileMetaRef>,
+    #[serde(with = "codec::file_list")]
+    pub(crate) series_indexes: Vec<FileMetaRef>,
+}
+
+impl RemappedManifest {
+    const PREFIX: &'static str = "remapped_v1_";
+
+    pub(crate) fn key(region_id: RegionId) -> String {
+        format!("{}{}", Self::PREFIX, region_id.as_u64())
+    }
+
+    fn partition(manifest: &RegionManifest) -> Result<(RegionId, String)> {
+        let region_id = manifest.metadata.region_id;
+        let expr = manifest
+            .metadata
+            .partition_expr
+            .clone()
+            .context(MissingPartitionExprSnafu { region_id })?;
+        Ok((region_id, expr))
+    }
+
+    pub(crate) fn from_target(target: RegionManifest) -> Result<Self> {
+        Ok(Self {
+            partitions: HashMap::from([Self::partition(&target)?]),
+            files: target.files.into_values().collect(),
+            series_indexes: target.series_indexes.into_values().collect(),
+        })
+    }
+
+    pub(crate) fn from_split(
+        source: &RegionManifest,
+        targets: &HashMap<RegionId, RegionManifest>,
+    ) -> Result<Self> {
+        Ok(Self {
+            partitions: targets
+                .values()
+                .map(Self::partition)
+                .collect::<Result<_>>()?,
+            files: source.files.values().cloned().collect(),
+            series_indexes: source.series_indexes.values().cloned().collect(),
+        })
+    }
+
+    pub(crate) fn decode(path: &str, bytes: &[u8]) -> Result<Self> {
+        if !path.starts_with(Self::PREFIX) {
+            // Older remap workers stage a full manifest for each target.
+            return Self::from_target(RegionManifest::decode(bytes)?);
+        }
+        codec::decode(bytes.len(), || serde_json::from_slice(bytes)).context(SerdeJsonSnafu)
+    }
+
+    pub(crate) fn into_region_edit(
+        mut self,
+        region_id: RegionId,
+        partition_expr: &str,
+    ) -> Result<RegionEdit> {
+        let manifest_expr = self.partitions.remove(&region_id);
+        if manifest_expr.as_deref() != Some(partition_expr) {
+            return StagingPartitionExprMismatchSnafu {
+                manifest_expr,
+                request_expr: partition_expr.to_string(),
+            }
+            .fail();
+        }
+        Ok(RegionEdit {
+            files_to_add: self.files,
+            series_indexes_to_add: self.series_indexes,
+            timestamp_ms: Some(Utc::now().timestamp_millis()),
+            ..Default::default()
+        })
     }
 }
 

@@ -246,6 +246,7 @@ mod tests {
                 &handler_context,
                 RemapManifest {
                     validate_only: false,
+                    use_remapped_manifest: false,
                     region_id,
                     input_regions: vec![region_id, region_id2],
                     region_mapping: HashMap::from([

@@ -21,12 +21,13 @@ use common_error::ext::BoxedError;
 use common_telemetry::{debug, info, warn};
 use futures::future::{join_all, try_join_all};
 use partition::expr::PartitionExpr;
+use serde::Serialize;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::storage::RegionId;
 use tokio::sync::mpsc;
 
 use crate::error::{self, FetchManifestsSnafu, InvalidRequestSnafu, MissingManifestSnafu, Result};
-use crate::manifest::action::RegionManifest;
+use crate::manifest::action::{RegionManifest, RemappedManifest};
 use crate::manifest::codec;
 use crate::manifest::storage::staging::StagingBlobStorage;
 use crate::manifest::storage::utils::CHUNK_SIZE;
@@ -101,6 +102,7 @@ impl<S> RegionWorkerLoop<S> {
                 request.input_regions,
                 request.new_partition_exprs,
                 request.region_mapping,
+                request.use_remapped_manifest,
             )
             .await;
 
@@ -119,6 +121,7 @@ impl<S> RegionWorkerLoop<S> {
         input_regions: Vec<RegionId>,
         new_partition_exprs: HashMap<RegionId, PartitionExpr>,
         region_mapping: HashMap<RegionId, Vec<RegionId>>,
+        use_remapped_manifest: bool,
     ) -> Result<HashMap<RegionId, String>> {
         let now = Instant::now();
         let local = if input_regions == [region.region_id]
@@ -181,7 +184,12 @@ impl<S> RegionWorkerLoop<S> {
             );
         }
         let storage = manifest_manager.store();
-        let paths = stage_manifests(storage.staging_storage().blob_storage(), remap_result).await?;
+        let paths = stage_manifests(
+            storage.staging_storage().blob_storage(),
+            remap_result,
+            use_remapped_manifest,
+        )
+        .await?;
         info!(
             "Remapped manifests, region: {}, targets: {}, load: {load:?}, lock_wait: {lock_wait:?}, total: {:?}",
             region.region_id,
@@ -234,14 +242,31 @@ async fn run_remap_targets<V>(
 async fn stage_manifests(
     storage: &StagingBlobStorage,
     manifests: StagingManifests,
+    use_remapped_manifest: bool,
 ) -> Result<HashMap<RegionId, String>> {
     match manifests {
         StagingManifests::PerTarget(targets) => {
-            let can_stream = storage.object_store().info().capability().write_can_multi();
-            let uploads = targets.into_iter().map(|(region_id, manifest)| {
-                stage_manifest(storage, region_id, manifest, can_stream)
+            let uploads = targets.into_iter().map(|(id, target)| async move {
+                if use_remapped_manifest {
+                    stage_manifest(storage, id, RemappedManifest::key(id), move || {
+                        RemappedManifest::from_target(target)
+                    })
+                    .await
+                } else {
+                    stage_manifest(storage, id, remap_manifest_key(&id), move || Ok(target)).await
+                }
             });
             run_remap_targets(uploads).await
+        }
+        StagingManifests::Shared { source, targets } if use_remapped_manifest => {
+            let id = source.metadata.region_id;
+            let key = RemappedManifest::key(id);
+            let paths = targets.keys().map(|id| (*id, key.clone())).collect();
+            stage_manifest(storage, id, key, move || {
+                RemappedManifest::from_split(&source, &targets)
+            })
+            .await?;
+            Ok(paths)
         }
         StagingManifests::Shared { source, targets } => {
             // A retry waiting for the same region must not retain another encoded inventory.
@@ -270,24 +295,24 @@ async fn stage_manifests(
     }
 }
 
-async fn stage_manifest(
+// Materialize file lists on the encoder thread, not the async worker.
+async fn stage_manifest<T: Serialize>(
     storage: &StagingBlobStorage,
     region_id: RegionId,
-    manifest: RegionManifest,
-    can_stream: bool,
+    key: String,
+    prepare: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<(RegionId, String)> {
-    let key = remap_manifest_key(&region_id);
-    let (encode, upload) = if can_stream {
-        stream_manifest(storage, &key, region_id, manifest).await?
+    let (encode, upload) = if storage.object_store().info().capability().write_can_multi() {
+        stream_manifest(storage, &key, region_id, prepare).await?
     } else {
         let (bytes, encode) = common_runtime::spawn_blocking_compact(move || {
             let start = Instant::now();
-            let bytes = codec::encode(&manifest);
-            (bytes, start.elapsed())
+            let bytes =
+                codec::encode(&prepare()?).context(error::SerializeManifestSnafu { region_id })?;
+            Ok::<_, error::Error>((bytes, start.elapsed()))
         })
         .await
-        .context(error::JoinSnafu)?;
-        let bytes = bytes.context(error::SerializeManifestSnafu { region_id })?;
+        .context(error::JoinSnafu)??;
         let start = Instant::now();
         storage.put(&key, bytes).await?;
         (encode, start.elapsed())
@@ -296,11 +321,11 @@ async fn stage_manifest(
     Ok((region_id, key))
 }
 
-async fn stream_manifest(
+async fn stream_manifest<T: Serialize>(
     storage: &StagingBlobStorage,
     key: &str,
     region_id: RegionId,
-    manifest: RegionManifest,
+    prepare: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<(Duration, Duration)> {
     let start = Instant::now();
     let writer = storage.writer(key).await?;
@@ -314,7 +339,7 @@ async fn stream_manifest(
             blocked: Duration::ZERO,
         };
         let start = Instant::now();
-        codec::encode_to(&mut output, &manifest)
+        codec::encode_to(&mut output, &prepare()?)
             .and_then(|()| output.flush().map_err(serde_json::Error::io))
             .context(error::SerializeManifestSnafu { region_id })?;
         Ok::<_, error::Error>(start.elapsed() - output.blocked)

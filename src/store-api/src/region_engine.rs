@@ -1718,6 +1718,8 @@ pub struct RemapManifestsRequest {
     /// not write and returns no manifest paths. `false` (the [`Default`]) keeps the ordinary
     /// remapping behaviour, so an older caller is unaffected.
     pub validate_only: bool,
+    /// All staging peers can apply `RemappedManifest` instead of per-target manifests.
+    pub use_remapped_manifest: bool,
 }
 
 /// Response to remap manifests from old regions to new regions.

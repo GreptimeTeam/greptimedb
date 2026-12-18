@@ -802,7 +802,9 @@ mod tests {
         use datafusion_common::ScalarValue;
         use datatypes::schema::ColumnDefaultConstraint;
 
-        use crate::manifest::action::{RegionMetaAction, RegionMetaActionList, RemovedFile};
+        use crate::manifest::action::{
+            RegionMetaAction, RegionMetaActionList, RemappedManifest, RemovedFile,
+        };
 
         let source = RegionId::new(23, 33);
         let child = RegionId::new(23, 34);
@@ -866,6 +868,39 @@ mod tests {
             assert!(target.files.is_empty());
             assert!(target.series_indexes.is_empty());
         }
+        let key = RemappedManifest::key(source.metadata.region_id);
+        let shared = RemappedManifest::from_split(&source, &targets).unwrap();
+        let bytes = crate::manifest::codec::encode(&shared).unwrap();
+        let shared = RemappedManifest::decode(&key, &bytes).unwrap();
+        assert_eq!(shared.files.len(), source.files.len());
+        for file in &shared.files {
+            assert_eq!(file, &source.files[&file.file_id]);
+        }
+        assert_eq!(shared.series_indexes.len(), source.series_indexes.len());
+        for index in &shared.series_indexes {
+            assert_eq!(index, &source.series_indexes[&index.file_id]);
+        }
+        for (id, target) in &expected {
+            assert_eq!(
+                Some(&shared.partitions[id]),
+                target.metadata.partition_expr.as_ref()
+            );
+        }
+        let wrong_target = RegionId::new(23, 35);
+        let expr = shared.partitions[&child].clone();
+        for id in [wrong_target, source.metadata.region_id] {
+            let other = RemappedManifest::decode(&key, &bytes).unwrap();
+            assert!(matches!(
+                other.into_region_edit(id, &expr),
+                Err(Error::StagingPartitionExprMismatch { .. })
+            ));
+        }
+        let imported = shared.into_region_edit(child, &expr).unwrap();
+        assert_eq!(imported.files_to_add.len(), source.files.len());
+        assert_eq!(
+            imported.series_indexes_to_add.len(),
+            source.series_indexes.len()
+        );
         let blobs = source.encode_split(targets).unwrap();
         assert_eq!(blobs.len(), expected.len());
         for (id, blob) in blobs {

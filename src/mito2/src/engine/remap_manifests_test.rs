@@ -66,6 +66,7 @@ async fn test_remap_manifests_invalid_partition_expr_with_format(flat_format: bo
     let err = engine
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
+            use_remapped_manifest: false,
             region_id,
             input_regions: vec![region_id],
             region_mapping: [(region_id, vec![region_id])].into_iter().collect(),
@@ -113,6 +114,7 @@ async fn test_remap_manifests_invalid_region_state_with_format(flat_format: bool
     let err = engine
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
+            use_remapped_manifest: false,
             region_id,
             input_regions: vec![region_id],
             region_mapping: [(region_id, vec![region_id])].into_iter().collect(),
@@ -157,6 +159,7 @@ async fn test_remap_manifests_invalid_input_regions_with_format(flat_format: boo
     let err = engine
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
+            use_remapped_manifest: false,
             region_id,
             input_regions: vec![region_id, RegionId::new(2, 1)],
             region_mapping: [(region_id, vec![region_id])].into_iter().collect(),
@@ -220,6 +223,7 @@ async fn test_validate_only_checks_without_staging_with_format(flat_format: bool
 
     let validate_request = || RemapManifestsRequest {
         validate_only: true,
+        use_remapped_manifest: false,
         region_id,
         input_regions: vec![region_id],
         region_mapping: [(region_id, vec![RegionId::new(1, 2)])]
@@ -293,6 +297,7 @@ async fn test_split_reuses_only_current_committed_manifest() {
     let right = range_expr("tag_0", 50, 100).as_json_str().unwrap();
     let request = RemapManifestsRequest {
         validate_only: false,
+        use_remapped_manifest: false,
         region_id: source,
         input_regions: vec![source],
         region_mapping: [(source, vec![source, target])].into(),
@@ -450,6 +455,7 @@ async fn test_merge_replay_cannot_overwrite_new_staging_session(#[case] direct: 
     };
     let request = |end| RemapManifestsRequest {
         validate_only: false,
+        use_remapped_manifest: false,
         region_id: source,
         input_regions: vec![source, other],
         region_mapping: [(source, vec![target]), (other, vec![target])].into(),
@@ -552,6 +558,7 @@ async fn test_remap_replays_lost_response_before_later_commit() {
             region_mapping: [(region_id, vec![region_id])].into(),
             new_partition_exprs: [(region_id, expr)].into(),
             validate_only: false,
+            use_remapped_manifest: false,
         })
         .await
         .unwrap();
@@ -619,6 +626,7 @@ async fn test_remap_manifests_success_with_format(flat_format: bool) {
     let result = engine
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
+            use_remapped_manifest: false,
             region_id,
             input_regions: vec![region_id],
             region_mapping: [(region_id, vec![new_region_id_1, new_region_id_2])]
@@ -744,6 +752,7 @@ async fn test_remap_manifests_retry_after_failed_upload() {
     let mapping = HashMap::from([(region_id, targets)]);
     let request = || RemapManifestsRequest {
         validate_only: false,
+        use_remapped_manifest: false,
         region_id,
         input_regions: vec![region_id],
         region_mapping: mapping.clone(),
