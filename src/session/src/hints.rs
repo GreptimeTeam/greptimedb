@@ -29,18 +29,23 @@ pub const INSERT_SKIP_WAL_HINT: &str = "insert_skip_wal";
 pub const READ_PREFERENCE_HINT: &str = "read_preference";
 /// Extension key marking a query as not cacheable by the rollup cache.
 pub const PROMQL_ROLLUP_CACHE_NOCACHE: &str = "internal.promql_rollup_cache_nocache";
+/// Extension key marking a Prometheus metadata label query intent.
+pub const PROMETHEUS_METADATA_LABEL_QUERY: &str = "internal.prometheus.metadata_label_query";
+/// Value carried by [`PROMETHEUS_METADATA_LABEL_QUERY`].
+pub const PROMETHEUS_METADATA_LABEL_QUERY_VALUE: &str = "v1";
 pub const READ_PREFERENCE_EXTENSION_KEY: &str = "query.read_preference";
 /// Set (to `"true"`) only by the Prometheus remote write endpoint from its
 /// `experimental_narthex` URL parameter. Auto-created physical metric tables
 /// then use Narthex, and writes to other formats are rejected.
 pub const EXPERIMENTAL_NARTHEX_EXTENSION_KEY: &str = "experimental_narthex";
-pub const RESERVED_EXTENSION_KEYS: [&str; 6] = [
+pub const RESERVED_EXTENSION_KEYS: [&str; 7] = [
     REMOTE_QUERY_ID_EXTENSION_KEY,
     INITIAL_REMOTE_DYN_FILTER_REGISTRATIONS_EXTENSION_KEY,
     SUPPORT_FLIGHT_METRICS_BEFORE_BATCH_EXTENSION_KEY,
     LIVE_ANALYZE_METRICS_EXTENSION_KEY,
     READ_PREFERENCE_EXTENSION_KEY,
     EXPERIMENTAL_NARTHEX_EXTENSION_KEY,
+    PROMETHEUS_METADATA_LABEL_QUERY,
 ];
 
 /// Deprecated, use `HINTS_KEY` instead.
@@ -75,6 +80,7 @@ mod tests {
             LIVE_ANALYZE_METRICS_EXTENSION_KEY
         ));
         assert!(is_reserved_extension_key(READ_PREFERENCE_EXTENSION_KEY));
+        assert!(is_reserved_extension_key(PROMETHEUS_METADATA_LABEL_QUERY));
         assert!(!is_reserved_extension_key(READ_PREFERENCE_HINT));
     }
 }

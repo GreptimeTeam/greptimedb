@@ -25,7 +25,7 @@ use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder, RegionMetadataR
 use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
 use store_api::region_engine::{RegionEngine, RegionScannerRef};
 use store_api::sketch::{SketchReader, SketchRequest, SketchResponse};
-use store_api::storage::{RegionId, ScanRequest, SequenceNumber};
+use store_api::storage::{MetadataTagScan, RegionId, ScanRequest, SequenceNumber};
 
 use crate::engine::{MetricEngine, MetricEngineInner};
 use crate::error::{
@@ -221,6 +221,11 @@ impl MetricEngineInner {
         request
             .filters
             .push(self.table_id_filter(logical_region_id));
+
+        if let Some(MetadataTagScan::Physical) = request.metadata_tag_scan {
+            request.metadata_tag_scan =
+                Some(MetadataTagScan::Logical(logical_region_id.table_id()));
+        }
 
         Ok(request)
     }
@@ -650,10 +655,12 @@ mod test {
 
         // check explicit projection
         let projection = Some(vec![0, 1, 2, 3, 4, 5, 6]);
+        let tag_scan = Some(MetadataTagScan::Logical(logical_region_id.table_id()));
         let scan_req = ScanRequest {
             projection,
             filters: vec![],
             series_row_selector: Some(TimeSeriesRowSelector::LastRow { after_merge: true }),
+            metadata_tag_scan: tag_scan.clone(),
             ..Default::default()
         };
 
@@ -673,6 +680,7 @@ mod test {
             scan_req.series_row_selector,
             Some(TimeSeriesRowSelector::LastRow { after_merge: true })
         );
+        assert_eq!(scan_req.metadata_tag_scan, tag_scan);
         assert_eq!(
             scan_req.filters[0],
             logical_expr::col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
@@ -680,7 +688,10 @@ mod test {
         );
 
         // check default projection
-        let scan_req = ScanRequest::default();
+        let scan_req = ScanRequest {
+            metadata_tag_scan: Some(MetadataTagScan::Physical),
+            ..Default::default()
+        };
         let scan_req = env
             .metric()
             .inner
@@ -690,6 +701,10 @@ mod test {
         assert_eq!(
             scan_req.projection.as_deref().unwrap(),
             &[11, 10, 9, 8, 0, 1, 4]
+        );
+        assert_eq!(
+            scan_req.metadata_tag_scan,
+            Some(MetadataTagScan::Logical(logical_region_id.table_id()))
         );
     }
 

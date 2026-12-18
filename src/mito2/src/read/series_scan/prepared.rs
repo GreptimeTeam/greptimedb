@@ -15,7 +15,7 @@
 //! Scanner-wide columnar candidates and independent, lazy sample reads.
 
 mod candidates;
-mod narthex;
+pub(crate) mod narthex;
 #[cfg(test)]
 mod tests;
 
