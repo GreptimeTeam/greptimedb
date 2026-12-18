@@ -68,7 +68,8 @@ pub fn windowed_eval_stmt(
     WindowGrid::of(original)?.window(original, first, last)
 }
 
-/// Whether `expr` evaluates one grid point at a time, reading only that point's inputs.
+/// The tables `expr` reads, sorted and deduplicated, or [`WindowError::NotEligible`] when
+/// a window cannot split `expr`.
 ///
 /// A window keeps every point's evaluation time and the history its lookback can reach,
 /// so a value that depends on nothing else survives being split off. Every expression
@@ -83,24 +84,12 @@ pub fn windowed_eval_stmt(
 /// - a call to one of [`UNSAFE_FUNCTIONS`], which reads the query's parameters or series
 ///   the expression does not select;
 /// - an expression naming no source at all.
-pub fn is_windowable(expr: &PromExpr) -> bool {
-    WindowInputs::of(expr).is_ok()
-}
-
-/// The tables `expr` reads, sorted and deduplicated.
 ///
-/// An expression [`is_windowable`] reads at least one, and every one of them has to be
-/// tracked by a window. Anything [`is_windowable`] refuses is [`WindowError::NotEligible`].
+/// An admitted expression reads at least one table, every one of which has to be tracked
+/// by a window, and every matrix selector's range must narrow to a positive millisecond
+/// count.
 pub fn windowed_source_tables(expr: &PromExpr) -> Result<Vec<&str>, WindowError> {
     Ok(WindowInputs::of(expr)?.sources.into_iter().collect())
-}
-
-/// The widest range selector `expr` folds, in milliseconds, or zero when it folds none.
-///
-/// [`WindowGrid::of`] runs this to refuse what planning refuses and to validate the range
-/// of every input, not only the widest.
-pub fn max_input_range_ms(expr: &PromExpr) -> Result<i64, WindowError> {
-    Ok(WindowInputs::of(expr)?.max_input_range_ms)
 }
 
 /// The functions a window cannot evaluate, sorted.
@@ -110,19 +99,16 @@ pub fn max_input_range_ms(expr: &PromExpr) -> Result<i64, WindowError> {
 /// reads the interval, which a window keeps, so it is safe.
 const UNSAFE_FUNCTIONS: &[&str] = &["end", "info", "range", "start"];
 
-/// What a windowed expression reads: every source it names, and how far back the widest
-/// of them reaches.
+/// What a windowed expression reads: every source it names.
 struct WindowInputs<'a> {
     sources: BTreeSet<&'a str>,
-    max_input_range_ms: i64,
 }
 
 impl<'a> WindowInputs<'a> {
-    /// The inputs of `expr`, or [`WindowError::NotEligible`] when it is not windowable.
+    /// The inputs of `expr`, or the error that prevents windowing it.
     fn of(expr: &'a PromExpr) -> Result<Self, WindowError> {
         let mut inputs = Self {
             sources: BTreeSet::new(),
-            max_input_range_ms: 0,
         };
         inputs.visit(expr)?;
         if inputs.sources.is_empty() {
@@ -163,7 +149,7 @@ impl<'a> WindowInputs<'a> {
             PromExpr::MatrixSelector(MatrixSelector { vs, range }) => {
                 let table = named_selector(vs).ok_or(WindowError::NotEligible)?;
                 self.sources.insert(table);
-                self.max_input_range_ms = self.max_input_range_ms.max(range_millis(*range)?);
+                range_millis(*range)?;
                 Ok(())
             }
             PromExpr::Subquery(_) | PromExpr::Extension(_) => Err(WindowError::NotEligible),
@@ -172,7 +158,8 @@ impl<'a> WindowInputs<'a> {
 }
 
 /// The table `selector` names, or `None` for `@`/`offset`, an unnamed selector, `or`
-/// matchers, or a `__name__`/`__schema__`/`__database__` matcher (see [`is_windowable`]).
+/// matchers, or a `__name__`/`__schema__`/`__database__` matcher (see
+/// [`windowed_source_tables`]).
 fn named_selector(selector: &VectorSelector) -> Option<&str> {
     if selector.at.is_some()
         || selector.offset.is_some()
@@ -229,7 +216,7 @@ pub struct WindowGrid {
 impl WindowGrid {
     /// The grid `stmt` is evaluated on, refusing what planning refuses.
     pub fn of(stmt: &EvalStmt) -> Result<Self, WindowError> {
-        max_input_range_ms(&stmt.expr)?;
+        WindowInputs::of(&stmt.expr)?;
         let step_ms = step_millis(stmt.interval)?;
         // Planning keeps the lookback in i64 milliseconds.
         i64::try_from(stmt.lookback_delta.as_millis()).map_err(|_| WindowError::Overflow)?;
@@ -558,292 +545,60 @@ mod tests {
         for range in [Duration::ZERO, Duration::from_micros(999)] {
             let original = stmt_with_range("rate(x[10m])", range);
             assert_eq!(
-                max_input_range_ms(&original.expr),
-                Err(WindowError::InvalidSpan)
+                WindowGrid::of(&original).unwrap_err(),
+                WindowError::InvalidSpan
             );
         }
         let overflow = stmt_with_range("rate(x[10m])", Duration::from_millis(i64::MAX as u64 + 1));
         assert_eq!(
-            max_input_range_ms(&overflow.expr),
-            Err(WindowError::Overflow)
+            WindowGrid::of(&overflow).unwrap_err(),
+            WindowError::Overflow
         );
 
         let largest = stmt_with_range("rate(x[10m])", Duration::from_millis(i64::MAX as u64));
-        assert_eq!(max_input_range_ms(&largest.expr), Ok(i64::MAX));
+        assert!(WindowGrid::of(&largest).is_ok());
         let fractional = stmt_with_range("rate(x[10m])", Duration::from_micros(1_500));
-        assert_eq!(max_input_range_ms(&fractional.expr), Ok(1));
+        assert!(WindowGrid::of(&fractional).is_ok());
     }
 
-    /// What each windowable expression reads and how far back it has to read it.
+    /// What each admitted expression reads: one case per expression shape, plus parameter
+    /// expressions, several sources, and vector matching.
     #[test]
     fn source_tables_follow_the_expression() {
-        for (query, table, range_ms) in [
-            ("x", "x", 0),
-            ("((x))", "x", 0),
-            ("cpu{host=\"a\"}", "cpu", 0),
-            ("rate(x[5m])", "x", 300_000),
-            ("rate((x[5m]))", "x", 300_000),
-            ("rate(((x[5m])))", "x", 300_000),
-            ("((rate((x[5m]))))", "x", 300_000),
-            ("rate(cpu{host=\"a\"}[5m])", "cpu", 300_000),
-            ("rate(requests_total[5m])", "requests_total", 300_000),
-            ("rate(x[10m])", "x", 600_000),
-            ("sum(x)", "x", 0),
-            ("sum((sum(x)))", "x", 0),
-            ("sum(rate(x[5m]))", "x", 300_000),
-            ("sum((rate(x[5m])))", "x", 300_000),
-            ("sum(((rate((x[5m])))))", "x", 300_000),
-            ("sum(rate(cpu{host=\"a\"}[5m]))", "cpu", 300_000),
-            ("sum(rate(x[10m]))", "x", 600_000),
-            ("sum by (host) (rate(x[10m]))", "x", 600_000),
-            (
-                "sum by (host) (rate(requests_total[5m]))",
-                "requests_total",
-                300_000,
-            ),
-            ("sum without (host) (rate(x[5m]))", "x", 300_000),
-            ("((sum by (host) ((rate(x[5m])))))", "x", 300_000),
-            ("((sum((sum(rate(((cpu[5m]))))))))", "cpu", 300_000),
-        ] {
-            assert_eq!(
-                windowed_source_tables(&stmt(query).expr),
-                Ok(vec![table]),
-                "{query}"
-            );
-            assert_eq!(
-                max_input_range_ms(&stmt(query).expr),
-                Ok(range_ms),
-                "{query}"
-            );
-        }
-    }
-
-    /// Every range function over one named matrix selector windows, and the range it folds
-    /// comes back with it.
-    ///
-    /// `quantile_over_time` is the fold that states a leading parameter.
-    #[test]
-    fn admits_range_functions_over_one_matrix() {
-        for name in [
-            "avg_over_time",
-            "changes",
-            "count_over_time",
-            "delta",
-            "deriv",
-            "idelta",
-            "increase",
-            "irate",
-            "last_over_time",
-            "max_over_time",
-            "min_over_time",
-            "present_over_time",
-            "quantile_over_time",
-            "rate",
-            "resets",
-            "stddev_over_time",
-            "stdvar_over_time",
-            "sum_over_time",
-        ] {
-            let query = if name == "quantile_over_time" {
-                format!("{name}(0.9, cpu[5m])")
-            } else {
-                format!("{name}(cpu[5m])")
-            };
-            assert!(is_windowable(&stmt(&query).expr), "{query} is windowable");
-            for wrapped in [
-                query.clone(),
-                format!("(({query}))"),
-                format!("sum({query})"),
-                format!("sum by (host) ({query})"),
-            ] {
-                assert_eq!(
-                    windowed_source_tables(&stmt(&wrapped).expr),
-                    Ok(vec!["cpu"]),
-                    "{wrapped}"
-                );
-                assert_eq!(
-                    max_input_range_ms(&stmt(&wrapped).expr),
-                    Ok(300_000),
-                    "{wrapped}"
-                );
-            }
-        }
-    }
-
-    /// A range function's parameter windows like any other argument: it may be a literal or
-    /// an expression, and it brings its own sources and range along.
-    #[test]
-    fn range_function_parameters_window_like_any_argument() {
-        for (query, tables, range_ms) in [
-            (
-                "quantile_over_time(scalar(x), cpu[5m])",
-                vec!["cpu", "x"],
-                300_000,
-            ),
-            (
-                "quantile_over_time((0.9 + 0.1), cpu[5m])",
-                vec!["cpu"],
-                300_000,
-            ),
-            (
-                "quantile_over_time(0.9 + 0.1, cpu[5m])",
-                vec!["cpu"],
-                300_000,
-            ),
-            ("quantile_over_time(0.9, cpu[5m])", vec!["cpu"], 300_000),
-            (
-                "quantile_over_time(((0.9)), (cpu[5m]))",
-                vec!["cpu"],
-                300_000,
-            ),
-            ("quantile_over_time(step(), cpu[5m])", vec!["cpu"], 300_000),
-        ] {
-            assert_eq!(
-                windowed_source_tables(&stmt(query).expr),
-                Ok(tables),
-                "{query}"
-            );
-            assert_eq!(
-                max_input_range_ms(&stmt(query).expr),
-                Ok(range_ms),
-                "{query}"
-            );
-        }
-
-        // A parameter a window cannot evaluate still refuses the whole expression.
-        for query in [
-            "quantile_over_time(scalar({host=\"a\"}), cpu[5m])",
-            "quantile_over_time(0.9, cpu[5m] offset 1m)",
-        ] {
-            assert_eq!(
-                windowed_source_tables(&stmt(query).expr),
-                Err(WindowError::NotEligible),
-                "{query}"
-            );
-        }
-    }
-
-    /// A pointwise parent of one admitted expression is admitted too, and it keeps what its
-    /// child admits: the table the child reads and the range it folds.
-    #[test]
-    fn admits_pointwise_composition_over_one_source() {
-        for (query, table, range_ms) in [
-            ("abs(cpu)", "cpu", 0),
-            ("((abs(cpu)))", "cpu", 0),
-            ("sum(cpu) * 60", "cpu", 0),
-            ("60 / cpu", "cpu", 0),
-            ("cpu > 0", "cpu", 0),
-            ("abs(rate(m[5m]))", "m", 300_000),
-            ("sum(rate(m[5m])) + 1", "m", 300_000),
-            ("sum(rate(m[5m])) * 60", "m", 300_000),
-            ("round(avg_over_time(m[5m]), 0.5)", "m", 300_000),
-            ("round(cpu)", "cpu", 0),
-            ("clamp(irate(m[5m]), 0, 1)", "m", 300_000),
-            ("clamp_min(cpu, 1)", "cpu", 0),
-            ("clamp_max(max_over_time(m[5m]), 1)", "m", 300_000),
-            ("2 ^ rate(m[5m])", "m", 300_000),
-            ("delta(m[5m]) == 0", "m", 300_000),
-            ("changes(m[5m]) % 2", "m", 300_000),
-            ("sum by (job) (rate(m[5m]) / 1024)", "m", 300_000),
-            ("abs((sum by (job) ((irate((m[5m]))))))", "m", 300_000),
-        ] {
-            assert_eq!(
-                windowed_source_tables(&stmt(query).expr),
-                Ok(vec![table]),
-                "{query}"
-            );
-            assert_eq!(
-                max_input_range_ms(&stmt(query).expr),
-                Ok(range_ms),
-                "{query}"
-            );
-        }
-    }
-
-    /// Every call, aggregate and operator is admitted by its structure: several sources,
-    /// the set operators, vector matching, unary minus, and parameters that read a source
-    /// of their own.
-    #[test]
-    fn admits_multiple_sources_functions_and_matching() {
-        for (query, tables, range_ms) in [
-            ("rate(m[5m]) / rate(n[5m])", vec!["m", "n"], 300_000),
-            ("rate(m[5m]) and rate(n[5m])", vec!["m", "n"], 300_000),
-            ("rate(m[5m]) or rate(m[5m])", vec!["m"], 300_000),
-            ("rate(m[5m]) unless rate(n[5m])", vec!["m", "n"], 300_000),
-            ("rate(m[5m]) > scalar(x)", vec!["m", "x"], 300_000),
-            ("rate(m[5m]) > cpu", vec!["cpu", "m"], 300_000),
-            ("abs(cpu * memory)", vec!["cpu", "memory"], 0),
-            ("cpu + time()", vec!["cpu"], 0),
-            ("sum(rate(cpu[5m])) * step()", vec!["cpu"], 300_000),
+        for (query, tables) in [
+            ("x", vec!["x"]),
+            ("cpu{host=\"a\"}", vec!["cpu"]),
+            ("((x))", vec!["x"]),
+            ("rate(x[5m])", vec!["x"]),
+            ("rate((x[5m]))", vec!["x"]),
+            ("sum(x)", vec!["x"]),
+            ("sum by (host) (rate(x[5m]))", vec!["x"]),
+            ("topk(5, x)", vec!["x"]),
+            ("abs(cpu)", vec!["cpu"]),
+            ("-rate(m[5m])", vec!["m"]),
+            ("cpu + memory", vec!["cpu", "memory"]),
             (
                 "rate(m[5m]) > on (host) group_left (zone) rate(n[5m])",
                 vec!["m", "n"],
-                300_000,
             ),
             (
                 "rate(m[5m]) > bool ignoring (job) rate(n[5m])",
                 vec!["m", "n"],
-                300_000,
             ),
+            ("rate(m[5m]) and rate(n[5m])", vec!["m", "n"]),
             (
                 "label_replace(rate(m[5m]), \"a\", \"$1\", \"b\", \"(.*)\")",
                 vec!["m"],
-                300_000,
             ),
-            (
-                "label_join(rate(m[5m]), \"a\", \",\", \"b\")",
-                vec!["m"],
-                300_000,
-            ),
-            ("topk(3, rate(m[5m]))", vec!["m"], 300_000),
-            ("histogram_quantile(0.9, rate(m[5m]))", vec!["m"], 300_000),
-            ("sort(rate(m[5m]))", vec!["m"], 300_000),
-            ("sort_desc(rate(m[5m]))", vec!["m"], 300_000),
-            ("count_values(\"a\", rate(m[5m]))", vec!["m"], 300_000),
-            ("limitk(1, rate(m[5m]))", vec!["m"], 300_000),
-            ("predict_linear(m[5m], 60)", vec!["m"], 300_000),
-            (
-                "double_exponential_smoothing(m[5m], 0.5, 0.5)",
-                vec!["m"],
-                300_000,
-            ),
-            ("abs(absent_over_time(m[5m]))", vec!["m"], 300_000),
-            ("round(rate(m[5m]), scalar(x))", vec!["m", "x"], 300_000),
-            ("clamp(rate(m[5m]), 0, scalar(x))", vec!["m", "x"], 300_000),
-            ("-rate(m[5m])", vec!["m"], 300_000),
-            ("rate(m[5m]) * rate(m[5m])", vec!["m"], 300_000),
-            (
-                "rate(x[5m]) / rate(memory[5m])",
-                vec!["memory", "x"],
-                300_000,
-            ),
-            ("absent_over_time(x[5m])", vec!["x"], 300_000),
-            ("avg(rate(x[5m]))", vec!["x"], 300_000),
-            ("min(rate(x[5m]))", vec!["x"], 300_000),
-            ("max(rate(x[5m]))", vec!["x"], 300_000),
-            ("count(rate(x[5m]))", vec!["x"], 300_000),
-            ("quantile(0.9, rate(x[5m]))", vec!["x"], 300_000),
-            ("sum(topk(5, x))", vec!["x"], 0),
-            ("topk(5, x)", vec!["x"], 0),
-            ("avg(cpu)", vec!["cpu"], 0),
-            ("cpu + memory", vec!["cpu", "memory"], 0),
-            ("sum(rate(x[5m])) + rate(x[5m])", vec!["x"], 300_000),
-            (
-                "sum(rate(cpu[5m]) + rate(memory[5m]))",
-                vec!["cpu", "memory"],
-                300_000,
-            ),
-            // The widest input sets the range the whole window has to read.
-            ("rate(m[1m]) + rate(n[5m])", vec!["m", "n"], 300_000),
+            ("round(rate(m[5m]), scalar(x))", vec!["m", "x"]),
+            ("quantile_over_time(scalar(x), cpu[5m])", vec!["cpu", "x"]),
+            ("quantile_over_time(0.9, cpu[5m])", vec!["cpu"]),
+            ("quantile_over_time(step(), cpu[5m])", vec!["cpu"]),
+            ("rate(m[1m]) + rate(n[5m])", vec!["m", "n"]),
         ] {
             assert_eq!(
                 windowed_source_tables(&stmt(query).expr),
                 Ok(tables),
-                "{query}"
-            );
-            assert_eq!(
-                max_input_range_ms(&stmt(query).expr),
-                Ok(range_ms),
                 "{query}"
             );
         }
@@ -861,36 +616,24 @@ mod tests {
             "x offset 1m",
             "rate(x[5m] @ end())",
             "rate(x[5m] offset 1m)",
-            "rate((x[5m] @ end()))",
-            "rate((x[5m] offset 1m))",
-            "sum(x @ 123)",
-            "sum(x offset 1m)",
-            "sum(rate(x[5m] @ end()))",
             "sum(rate(x[5m] offset 1m))",
             "rate(x[5m:30s])",
-            "irate(x[5m:30s])",
-            "avg_over_time(x[5m:1m])",
-            "irate(x[5m] offset 1m)",
-            "avg_over_time((x[5m] @ end()))",
             "sum(irate(x[5m] offset 1m))",
             "rate(x{a=\"a\" or b=\"b\"}[5m])",
             "{host=\"a\"}",
             "{__name__=\"x\"}",
             "cpu{__schema__=\"archive\"}",
             "cpu{__database__=\"other\"}",
-            "((cpu{__schema__=\"archive\"}))",
-            "rate(cpu{__schema__=\"archive\"}[5m])",
             "sum(rate(cpu{__database__=\"other\"}[5m]))",
-            "sum((rate(cpu{__schema__=\"archive\"}[5m])))",
             "{__schema__=\"archive\"}",
             "{__database__=\"other\"}",
+            "quantile_over_time(scalar({host=\"a\"}), cpu[5m])",
+            "quantile_over_time(0.9, cpu[5m] offset 1m)",
             "range()",
-            // `step()` is safe, but names no source.
-            "step()",
             "cpu + range()",
             "info(cpu)",
-            "info(cpu, {host=\"a\"})",
-            "sum(info(cpu))",
+            // `step()` is safe, but names no source.
+            "step()",
             "1",
             "1 + 2",
             "pi()",

@@ -218,9 +218,6 @@ impl Instance {
         query_ctx: &QueryContextRef,
         source_tables: Vec<(String, TableId)>,
     ) -> Option<QueryIdentity> {
-        if source_tables.is_empty() {
-            return None;
-        }
         Some(QueryIdentity {
             tenant: query_ctx.current_user().username().to_string(),
             catalog: query_ctx.current_catalog().to_string(),
@@ -1319,9 +1316,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_statement_outside_the_allowlist_bypasses_the_cache() {
+    async fn a_non_windowable_statement_bypasses_the_cache() {
         let cache = cache();
-        // A selector offset is outside the window allowlist.
+        // A selector offset makes the statement not windowable.
         let stmt = stmt_from("cpu offset 1m", HEAD_MS, 10, STEP_MS);
 
         assert!(matches!(

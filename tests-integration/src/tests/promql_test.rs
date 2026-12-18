@@ -60,7 +60,7 @@ use table::table::scan::SeriesScanExec;
 
 use super::test_util::{
     PromRangeQuery, both_instances_cases, check_unordered_output_stream, distributed,
-    prometheus_http_app, rollup_cache_options, standalone,
+    prometheus_http_app, promql_range_series, rollup_cache_options, standalone,
 };
 use crate::cluster::GreptimeDbClusterBuilder;
 use crate::standalone::GreptimeDbStandaloneBuilder;
@@ -21180,13 +21180,15 @@ fn differential_samples() -> Vec<(&'static str, i64, f64)> {
     samples
 }
 
-/// The samples of [`DIFFERENTIAL_OTHER_TABLE`]: one complete series over the same grid, one sample
-/// per grid point, so a binary across the two tables has a source with no holes of its own.
+/// The samples of [`DIFFERENTIAL_OTHER_TABLE`]: one complete series on host `a`, which
+/// [`DIFFERENTIAL_TABLE`] also carries, so a vector match across the two tables has a partner at
+/// every grid point, and one sample per grid point, so a binary across the two tables has a source
+/// with no holes of its own.
 fn differential_other_samples() -> Vec<(&'static str, i64, f64)> {
     (0..DIFFERENTIAL_POINTS)
         .map(|index| {
             (
-                "d",
+                "a",
                 differential_timestamp(index),
                 10.0 + 5.0 * index as f64,
             )
@@ -21261,21 +21263,28 @@ enum DifferentialShape {
     AbsRate,
     /// `sum(rate(window_diff[60s])) + sum(rate(window_diff_other[60s]))`, a binary over two tables.
     MultiSourceBinary,
+    /// `rate(window_diff[60s]) + on(host) group_left() rate(window_diff_other[60s])`, a grouped
+    /// vector match across two tables.
+    VectorMatching,
 }
 
 impl DifferentialShape {
     /// What names a row of this shape's answer, in the sense of [`native_rows`].
     ///
-    /// The selector, the range and over-time functions, and the pointwise function keep their
-    /// hosts, so a row is its `host`. The aggregates without a grouping clause fold every host
-    /// away, and the scalar and binary compositions carry the aggregate's label set, so there is
-    /// no `host` label to read and a row is whatever label columns the route leaves - all of them,
-    /// `None` says - and not a name this test gets to assume.
+    /// The selector, the range and over-time functions, the pointwise function and the grouped
+    /// vector match keep their hosts, so a row is its `host`. The aggregates without a grouping
+    /// clause fold every host away, and the scalar and folded-binary compositions carry the
+    /// aggregate's label set, so there is no `host` label to read and a row is whatever label
+    /// columns the route leaves - all of them, `None` says - and not a name this test gets to
+    /// assume.
     fn row_label(self) -> Option<&'static str> {
         match self {
-            Self::Selector | Self::Rate | Self::Increase | Self::AvgOverTime | Self::AbsRate => {
-                Some("host")
-            }
+            Self::Selector
+            | Self::Rate
+            | Self::Increase
+            | Self::AvgOverTime
+            | Self::AbsRate
+            | Self::VectorMatching => Some("host"),
             Self::SumSelector
             | Self::SumRate
             | Self::AvgRate
@@ -21392,9 +21401,9 @@ async fn windowed_promql_evaluation_matches_full_range_evaluation() {
     .await;
 
     // A bare selector, range and over-time functions, aggregates, a scalar composition, a
-    // pointwise function and a binary across two tables. Each runs on both routes, and each route
-    // is checked against itself only - the comparison is full range versus the windows of the
-    // same route, never one route against the other.
+    // pointwise function, a binary across two tables and a grouped vector match across two tables.
+    // Each runs on both routes, and each route is checked against itself only - the comparison is
+    // full range versus the windows of the same route, never one route against the other.
     let range_function = format!("rate({DIFFERENTIAL_TABLE}[{DIFFERENTIAL_RANGE}])");
     let sum_of_range_function = format!("sum({range_function})");
     let increase = format!("increase({DIFFERENTIAL_TABLE}[{DIFFERENTIAL_RANGE}])");
@@ -21404,6 +21413,8 @@ async fn windowed_promql_evaluation_matches_full_range_evaluation() {
     let scalar_of_range_function = format!("{sum_of_range_function}*60");
     let other_range_function = format!("rate({DIFFERENTIAL_OTHER_TABLE}[{DIFFERENTIAL_RANGE}])");
     let multi_source_binary = format!("{sum_of_range_function} + sum({other_range_function})");
+    let vector_matching =
+        format!("{range_function} + on(host) group_left() {other_range_function}");
     for (query, shape) in [
         (DIFFERENTIAL_TABLE.to_string(), DifferentialShape::Selector),
         (range_function.clone(), DifferentialShape::Rate),
@@ -21418,6 +21429,7 @@ async fn windowed_promql_evaluation_matches_full_range_evaluation() {
         (scalar_of_range_function, DifferentialShape::ScaledSumRate),
         (abs_of_range_function, DifferentialShape::AbsRate),
         (multi_source_binary, DifferentialShape::MultiSourceBinary),
+        (vector_matching, DifferentialShape::VectorMatching),
     ] {
         for native in [false, true] {
             let route = if native { "native" } else { "legacy" };
@@ -21554,7 +21566,8 @@ async fn windowed_promql_evaluation_matches_full_range_evaluation() {
                 | DifferentialShape::SumSelector
                 | DifferentialShape::AvgRate
                 | DifferentialShape::ScaledSumRate
-                | DifferentialShape::MultiSourceBinary => {}
+                | DifferentialShape::MultiSourceBinary
+                | DifferentialShape::VectorMatching => {}
                 DifferentialShape::Increase
                 | DifferentialShape::AvgOverTime
                 | DifferentialShape::AbsRate => {
@@ -21923,11 +21936,11 @@ async fn native_promql_subquery_frame_placement_answers_a_plain_metric() {
 // ---------------------------------------------------------------------------------------------
 // The rollup cache over the widened shapes.
 //
-// The window shapes above decide which expressions a window may evaluate; the frontend's
-// rollup cache is what asks for those windows. It keeps one value per request shape and grid
-// phase, holding the contiguous span of output points that shape's reads filled, and serves a
-// request from it only from the request's first point on. The differentials below drive a
-// cache-enabled instance through the Prometheus range endpoint and compare every request the
+// The window split admits every expression shape that evaluates one grid point at a time; the
+// frontend's rollup cache is what asks for those windows. It keeps one value per request shape
+// and grid phase, holding the contiguous span of output points that shape's reads filled, and
+// serves a request from it only from the request's first point on. The differentials below drive
+// a cache-enabled instance through the Prometheus range endpoint and compare every request the
 // cache serves with the same request bypassed (`nocache=1`), which runs the original plan over
 // the whole span: a shape is covered when the cache answers the rows the original plan answers,
 // not when it agrees with itself.
@@ -22010,21 +22023,6 @@ fn rollup_cache_setup() -> String {
     )
 }
 
-/// `text` with everything but the unreserved URI characters escaped, which keeps the brackets,
-/// commas, and operators of a PromQL expression inside one query parameter.
-fn rollup_cache_parameter(text: &str) -> String {
-    let mut encoded = String::with_capacity(text.len() + 8);
-    for byte in text.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                encoded.push(byte as char)
-            }
-            _ => encoded.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    encoded
-}
-
 /// The rows of a Prometheus range answer, canonicalised as `(series, timestamp, value)`.
 ///
 /// A series is its sorted label set and a value is the text the endpoint answered, so the two paths
@@ -22034,79 +22032,17 @@ async fn rollup_cache_rows(
     app: &Router,
     request: &PromRangeQuery<'_>,
 ) -> Vec<(String, i64, String)> {
-    use tower::ServiceExt;
-
-    let mut uri = format!(
-        "/v1/prometheus/api/v1/query_range?query={}&start={}&end={}&step={}&lookback={}",
-        rollup_cache_parameter(request.query),
-        request.start,
-        request.end,
-        request.step,
-        request.lookback
-    );
-    if request.nocache {
-        uri.push_str("&nocache=1");
-    }
-    let http_request = axum::http::Request::builder()
-        .method("GET")
-        .uri(uri)
-        // The handler reads its parameters from the query string or from a form body,
-        // and its form extractor requires the header even when the body is empty.
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let response = app.clone().oneshot(http_request).await.unwrap();
-    let status = response.status();
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+    let mut rows = promql_range_series(app, request)
         .await
-        .unwrap();
-    let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_else(|_| {
-        panic!(
-            "the range answer is not JSON: {}",
-            String::from_utf8_lossy(&body)
-        )
-    });
-    assert!(
-        status.is_success(),
-        "the range query failed: {status} {body}"
-    );
-    assert_eq!("success", body["status"], "{body}");
-    let result = body["data"]["result"]
-        .as_array()
-        .unwrap_or_else(|| panic!("the range answer holds a result: {body}"));
-    let mut rows = Vec::new();
-    for series in result {
-        let labels = series["metric"]
-            .as_object()
-            .unwrap_or_else(|| panic!("a series holds its labels: {body}"));
-        let mut labels = labels
-            .iter()
-            .map(|(name, value)| {
-                let value = value
-                    .as_str()
-                    .unwrap_or_else(|| panic!("a series label value is a string: {body}"));
-                format!("{name}={value}")
-            })
-            .collect::<Vec<_>>();
-        labels.sort();
-        let name = labels.join(",");
-        let samples = series["values"]
-            .as_array()
-            .unwrap_or_else(|| panic!("the series holds its samples: {body}"));
-        for sample in samples {
-            let timestamp = sample[0]
-                .as_f64()
-                .unwrap_or_else(|| panic!("a sample timestamp is a number: {body}"));
-            let value = sample[1]
-                .as_str()
-                .unwrap_or_else(|| panic!("a sample value is a string: {body}"));
-            rows.push((
-                name.clone(),
-                (timestamp * 1000.0).round() as i64,
-                value.to_string(),
-            ));
-        }
-    }
+        .into_iter()
+        .flat_map(|series| {
+            let labels = series.labels;
+            series
+                .samples
+                .into_iter()
+                .map(move |(timestamp, value)| (labels.clone(), timestamp, value))
+        })
+        .collect::<Vec<_>>();
     rows.sort();
     rows
 }

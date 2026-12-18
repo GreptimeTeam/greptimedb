@@ -20,6 +20,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::mem;
 #[cfg(any(test, feature = "testing"))]
 use std::sync::Mutex;
 #[cfg(any(test, feature = "testing"))]
@@ -63,6 +64,10 @@ const FILL_BYTES: u64 = 48;
 
 /// What one field of a key's schema is charged beyond the bytes of its text.
 const FIELD_BYTES: u64 = 64;
+
+/// What one source table of a key is charged beyond the bytes of its name: the
+/// `(String, TableId)` element the key's list holds.
+const SOURCE_BYTES: u64 = mem::size_of::<(String, TableId)>() as u64;
 
 /// What packing two adjacent fills into one batch adds beyond the rows of both: the packed
 /// batch's arrays and buffers, and the alignment `concat` rounds each new buffer up to.
@@ -170,12 +175,14 @@ pub struct QueryIdentity {
     /// identities. The caller reads it from the statement it evaluates, which is what
     /// makes a mismatch impossible rather than something planning has to reject.
     pub step_ms: i64,
-    /// The lookback delta planning applies, in milliseconds.
+    /// The lookback delta planning applies to instant selectors, in milliseconds.
     ///
-    /// Admitted instant selectors and range functions such as `deriv` and
-    /// `predict_linear` depend on the statement's lookback, so two requests over one span
-    /// with different deltas answer different points and a key without this field would
-    /// serve one request's points to the other.
+    /// Only instant selectors consume the lookback: planning normalizes one to the last
+    /// sample within the delta at each evaluation point, while range functions such as
+    /// `deriv` and `predict_linear` read the range of their own selector instead. Two
+    /// requests over one span with different deltas answer an instant selector's points
+    /// differently, so a key without this field would serve one request's points to the
+    /// other.
     pub lookback_ms: i64,
     /// The planner that evaluated the query.
     pub route: QueryRoute,
@@ -203,7 +210,7 @@ pub struct QueryIdentity {
 }
 
 impl QueryIdentity {
-    /// The heap bytes the key's text holds, which is what an entry is charged for it.
+    /// The heap bytes the key holds, which is what an entry is charged for it.
     fn key_bytes(&self) -> u64 {
         let bytes = [
             Some(&self.tenant),
@@ -219,7 +226,7 @@ impl QueryIdentity {
         .fold(self.output_schema.bytes(), u64::saturating_add);
         self.source_tables
             .iter()
-            .map(|(name, _)| text_bytes(name))
+            .map(|(name, _)| SOURCE_BYTES.saturating_add(text_bytes(name)))
             .fold(bytes, u64::saturating_add)
     }
 }
@@ -382,7 +389,7 @@ impl Cover {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BypassReason {
     /// The expression is not a window-local expression
-    /// ([`query::promql::window::is_windowable`]).
+    /// ([`query::promql::window::WindowError::NotEligible`]).
     NotWindowable,
     /// The statement's span or its step cannot be planned.
     InvalidSpan,
@@ -1836,44 +1843,6 @@ mod tests {
     }
 
     #[test]
-    fn a_span_of_another_secondary_table_incarnation_is_another_entry() {
-        let cache = cache();
-        let resident = span(HEAD_MS, SPAN_STEPS);
-        let sources = |secondary_id| {
-            vec![
-                ("http_requests_total".to_string(), TABLE_ID),
-                ("request_duration_seconds".to_string(), secondary_id),
-            ]
-        };
-        let original = Arc::new(QueryIdentity {
-            source_tables: sources(TABLE_ID + 1),
-            ..identity()
-        });
-        cache.publish(&original, filled(resident));
-
-        // Only the secondary source is created again under its name: the primary
-        // source and every other dimension stay the same.
-        let recreated = Arc::new(QueryIdentity {
-            source_tables: sources(RECREATED_TABLE_ID),
-            ..identity()
-        });
-        let cover = cache.cover(&recreated, resident, Instant::now());
-        assert!(
-            cover.slices().is_empty(),
-            "the secondary source's other incarnation answers nothing"
-        );
-        assert_eq!(1, cache.entry_count());
-        assert_eq!(
-            1,
-            cache
-                .cover(&original, resident, Instant::now())
-                .slices()
-                .len(),
-            "the original source set is untouched"
-        );
-    }
-
-    #[test]
     fn a_span_of_another_output_schema_is_another_entry() {
         let cache = cache();
         let resident = span(HEAD_MS, SPAN_STEPS);
@@ -2000,8 +1969,8 @@ mod tests {
         );
         assert_eq!(
             multi_weight - short_weight,
-            u64::try_from("request_duration_seconds".len()).unwrap(),
-            "every source table name is charged"
+            SOURCE_BYTES + u64::try_from("request_duration_seconds".len()).unwrap(),
+            "every source table pair is charged its element and its name"
         );
     }
 

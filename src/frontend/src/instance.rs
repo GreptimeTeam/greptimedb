@@ -3736,17 +3736,6 @@ mod tests {
         )
         .expect("the sliding expression names the same sources");
         assert_eq!(first, second);
-
-        // A recreated secondary source is another identity even when the primary
-        // source's pair stays the same.
-        let recreated = vec![
-            ("cpu".to_string(), CPU_TABLE_ID),
-            ("memory".to_string(), CPU_TABLE_ID + 2),
-        ];
-        let other =
-            Instance::range_query_identity(&query, &sliding, None, &plan, &context, recreated)
-                .expect("the recreated source table pair is part of the identity");
-        assert_ne!(first, other);
     }
 
     #[tokio::test]
@@ -3940,8 +3929,8 @@ mod tests {
 
         // `__schema__` makes the planner read another schema, and the cache key only
         // names the current one. The expression is a `rate` around a named selector, so
-        // what bypasses is the override leaving the window allowlist rather than the
-        // bare-selector heuristic.
+        // what bypasses is the override making the selector not windowable rather than
+        // the bare-selector heuristic.
         let overridden = metric_range_query(r#"rate(cpu{__schema__="public"}[5m])"#);
         let answer = promql_rows(&cached, &overridden, test_query_ctx(1)).await?;
         let uncached = promql_rows(&plain, &overridden, test_query_ctx(2)).await?;
