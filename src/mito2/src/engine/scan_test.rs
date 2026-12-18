@@ -712,16 +712,24 @@ async fn test_narthex_sample_compaction_preserves_series_files() -> WhateverResu
         .handle_request(id, RegionRequest::Create(request))
         .await?;
     let region = engine.get_region(id).unwrap();
+    // The first IPC page assigns TSID 7 dictionary index 1. The next assigns it 0.
+    // Compaction must keep TSID 6 and resolve the duplicate by sequence for TSID 7.
+    let other = new_sparse_primary_key(&["web"], &region.metadata(), 42, 6);
     let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
-    for value in [1.0, 2.0] {
-        engine
-            .handle_request(
-                id,
-                test_util::sparse_metric_put(key.clone(), 1000, Some(value)),
-            )
-            .await?;
-        test_util::flush_region(&engine, id, None).await;
-    }
+    let RegionRequest::Put(mut first) = test_util::sparse_metric_put(other, 1000, Some(3.0)) else {
+        unreachable!()
+    };
+    let RegionRequest::Put(second) = test_util::sparse_metric_put(key.clone(), 1000, Some(1.0))
+    else {
+        unreachable!()
+    };
+    first.rows.rows.extend(second.rows.rows);
+    engine.handle_request(id, RegionRequest::Put(first)).await?;
+    test_util::flush_region(&engine, id, None).await;
+    engine
+        .handle_request(id, test_util::sparse_metric_put(key, 1000, Some(2.0)))
+        .await?;
+    test_util::flush_region(&engine, id, None).await;
     let snapshot = region.version();
     assert_eq!(snapshot.ssts.series_indexes().len(), 2);
     crate::engine::compaction_test::compact(&engine, id).await;
@@ -742,9 +750,17 @@ async fn test_narthex_sample_compaction_preserves_series_files() -> WhateverResu
             .await?;
     assert_eq!(
         batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
-        1
+        2
     );
-    assert!(batches.pretty_print()?.contains("2.0"));
+    let output = batches.pretty_print()?;
+    for (label, value) in [("api", "2.0"), ("web", "3.0")] {
+        assert!(
+            output
+                .lines()
+                .any(|line| line.contains(label) && line.contains(value)),
+            "{output}"
+        );
+    }
     engine.stop().await?;
     Ok(())
 }

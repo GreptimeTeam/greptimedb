@@ -4125,6 +4125,68 @@ async fn ipc_pages_round_trip_with_series_spanning_parts() {
     );
 }
 
+#[tokio::test]
+async fn ipc_id_selection_interns_one_prefix_per_series() {
+    let store = store();
+    let meta = metadata();
+    let format = ColumnarSamplesFormat {
+        ipc_pages: true,
+        ..Default::default()
+    };
+    // Two legacy runs share an ID. Time clipping removes the first row of the first run.
+    let a = new_sparse_primary_key(&["a", "x"], &meta, 1, u64::MAX);
+    let b = new_sparse_primary_key(&["b", "x"], &meta, 1, u64::MAX);
+    let c = new_sparse_primary_key(&["c", "x"], &meta, 2, 0);
+    let input = keyed_batch(&meta, &[a.clone(), a, b, c], &[0, 1, 2, 3], true);
+    let handle = build(&format, &store, meta.clone(), &[input]).await;
+    let ids = [
+        MetricSeriesId {
+            table_id: 1,
+            tsid: u64::MAX,
+        },
+        MetricSeriesId {
+            table_id: 2,
+            tsid: 0,
+        },
+    ];
+    let pages = format
+        .reader(store, handle)
+        .await
+        .unwrap()
+        .read(SamplesReadRequest {
+            keys: Some(Arc::new(SampleKeySelection::from_iter(ids))),
+            page_batches: true,
+            start: Some(1),
+            ..full_request()
+        })
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let [SamplesBatch::Page(page)] = pages.as_slice() else {
+        panic!("expected one IPC page")
+    };
+    let keys = page
+        .column_by_name(PRIMARY_KEY)
+        .unwrap()
+        .as_any()
+        .downcast_ref::<DictionaryArray<UInt32Type>>()
+        .unwrap();
+    assert_eq!(keys.keys().values().as_ref(), &[0, 0, 1]);
+    let values = keys
+        .values()
+        .as_any()
+        .downcast_ref::<BinaryArray>()
+        .unwrap();
+    assert_eq!(values.len(), 2);
+    for (i, id) in ids.into_iter().enumerate() {
+        assert_eq!(
+            values.value(i),
+            new_sparse_primary_key(&[], &meta, id.table_id, id.tsid)
+        );
+    }
+}
+
 /// Exercise the production writer at the cutoff with a series split between batches.
 #[tokio::test]
 async fn streamed_sst_selects_ipc_at_short_series_cutoff() {
