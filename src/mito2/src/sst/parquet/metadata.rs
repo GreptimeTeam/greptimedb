@@ -57,17 +57,6 @@ pub fn has_deduped_sst_marker(metadata: &ParquetMetaData) -> bool {
 /// The estimated size of the footer and metadata need to read from the end of parquet file.
 const DEFAULT_PREFETCH_SIZE: u64 = 64 * 1024;
 
-// Estimate the footer and offset index together. Bound overreads on narrow schemas
-// and keep the original tail size for files without a row group count.
-fn prefetch_size(row_groups: u64) -> usize {
-    const BYTES_PER_GROUP: u64 = 6 * 1024;
-    const MAX_PREFETCH_SIZE: u64 = 2 * 1024 * 1024;
-    row_groups
-        .saturating_mul(BYTES_PER_GROUP)
-        .clamp(DEFAULT_PREFETCH_SIZE, MAX_PREFETCH_SIZE)
-        .next_multiple_of(DEFAULT_PREFETCH_SIZE) as usize
-}
-
 /// Original byte ranges retained between Skip and Optional for a single SST scan.
 /// The tail may also contain the offset index, which the Parquet reader can reuse.
 #[derive(Default)]
@@ -120,14 +109,13 @@ impl<'a> MetadataLoader<'a> {
     }
 
     pub async fn load(&self, cache_metrics: &mut MetadataCacheMetrics) -> Result<ParquetMetaData> {
-        self.load_with_footer(cache_metrics, None, 0).await
+        self.load_with_footer(cache_metrics, None).await
     }
 
     pub(crate) async fn load_with_footer(
         &self,
         cache_metrics: &mut MetadataCacheMetrics,
         mut footer: Option<&mut FooterReads>,
-        row_groups: u64,
     ) -> Result<ParquetMetaData> {
         let path = self.file_path;
         let file_size = match &mut footer {
@@ -137,13 +125,8 @@ impl<'a> MetadataLoader<'a> {
             },
             None => self.get_file_size().await?,
         };
-        let hint = if self.object_store.info().scheme() == object_store::services::FS_SCHEME {
-            DEFAULT_PREFETCH_SIZE as usize
-        } else {
-            prefetch_size(row_groups)
-        };
         let reader = ParquetMetaDataReader::new()
-            .with_prefetch_hint(Some(hint))
+            .with_prefetch_hint(Some(DEFAULT_PREFETCH_SIZE as usize))
             // Mito uses offset indexes to translate row selections into byte ranges. It does not
             // consume Parquet column indexes, so decoding them only bloats the metadata cache.
             .with_column_index_policy(PageIndexPolicy::Skip)
@@ -357,26 +340,63 @@ struct ObjectStoreFetch<'a> {
 
 impl MetadataFetch for ObjectStoreFetch<'_> {
     fn fetch(&mut self, range: Range<u64>) -> BoxFuture<'_, ParquetResult<Bytes>> {
-        let bytes_to_read = range.end - range.start;
         async move {
-            if let Some(footer) = &self.replay
-                && let Some((_, bytes)) = footer.ranges.iter().find(|(r, _)| r == &range)
-            {
-                return Ok(bytes.clone());
+            let mut request = range.clone();
+            let mut suffix = Bytes::new();
+            let retained = self.replay.as_ref().or(self.capture.as_deref());
+            if let Some(footer) = retained {
+                for (cached, bytes) in footer.ranges.iter().rev() {
+                    if range.end > cached.end || range.end <= cached.start {
+                        continue;
+                    }
+                    let end = (range.end - cached.start) as usize;
+                    if range.start >= cached.start {
+                        return Ok(bytes.slice((range.start - cached.start) as usize..end));
+                    }
+                    if self.object_store.info().scheme() == object_store::services::FS_SCHEME {
+                        continue;
+                    }
+                    // parquet-rs asks for the whole metadata or offset index even when
+                    // the previous tail already contains its suffix.
+                    request.end = cached.start;
+                    suffix = bytes.slice(..end);
+                    break;
+                }
+            }
+            if self.capture.is_some() && !suffix.is_empty() {
+                // Offset indexes precede the metadata. Spend the saved overlap plus
+                // at most 96 KiB, and never prefetch more than half the metadata.
+                let ahead = ((range.end - range.start) / 2).min(suffix.len() as u64 + 96 * 1024);
+                request.start = request.start.saturating_sub(ahead);
             }
             let data = self
                 .object_store
                 .read_with(self.file_path)
-                .range(range.clone())
+                .range(request.clone())
                 .await
                 .map_err(|e| ParquetError::External(Box::new(e)))?;
             self.num_reads.fetch_add(1, Ordering::Relaxed);
-            self.bytes_read.fetch_add(bytes_to_read, Ordering::Relaxed);
-            let bytes = data.to_bytes();
-            if let Some(footer) = &mut self.capture {
-                footer.ranges.push((range, bytes.clone()));
+            self.bytes_read
+                .fetch_add(data.len() as u64, Ordering::Relaxed);
+            if data.len() as u64 != request.end - request.start {
+                return Err(ParquetError::EOF("Short Parquet metadata read".into()));
             }
-            Ok(bytes)
+            let bytes = if suffix.is_empty() {
+                data.to_bytes()
+            } else {
+                let mut bytes = Vec::with_capacity(data.len() + suffix.len());
+                for chunk in data {
+                    bytes.extend_from_slice(&chunk);
+                }
+                bytes.extend_from_slice(&suffix);
+                Bytes::from(bytes)
+            };
+            if let Some(footer) = &mut self.capture {
+                footer
+                    .ranges
+                    .push((request.start..range.end, bytes.clone()));
+            }
+            Ok(bytes.slice((range.start - request.start) as usize..))
         }
         .boxed()
     }
@@ -401,12 +421,28 @@ mod tests {
     use crate::sst::parquet::PARQUET_METADATA_KEY;
     use crate::test_util::sst_util::sst_region_metadata;
 
-    #[test]
-    fn test_bounded_footer_prefetch() {
-        assert_eq!(64 * 1024, super::prefetch_size(0));
-        assert_eq!(64 * 1024, super::prefetch_size(10));
-        assert_eq!(128 * 1024, super::prefetch_size(11));
-        assert_eq!(2 * 1024 * 1024, super::prefetch_size(u64::MAX));
+    #[tokio::test]
+    async fn test_partial_offset_index_fetch_reads_only_the_prefix() {
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        store.write("file", b"abcdefgh".as_slice()).await.unwrap();
+        let reads = AtomicUsize::new(0);
+        let bytes = AtomicU64::new(0);
+        let mut fetch = ObjectStoreFetch {
+            object_store: &store,
+            file_path: "file",
+            num_reads: &reads,
+            bytes_read: &bytes,
+            replay: Some(FooterReads {
+                file_size: Some(8),
+                ranges: vec![(4..8, Bytes::from_static(b"efgh"))],
+            }),
+            capture: None,
+        };
+        assert_eq!(fetch.fetch(2..6).await.unwrap().as_ref(), b"cdef");
+        assert_eq!(bytes.load(Ordering::Relaxed), 2);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        store.write("file", b"abc".as_slice()).await.unwrap();
+        assert!(fetch.fetch(2..6).await.is_err());
     }
 
     fn build_test_parquet_bytes(

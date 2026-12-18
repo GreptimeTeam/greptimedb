@@ -895,11 +895,7 @@ impl ParquetReaderBuilder {
             MetadataLoader::new(self.object_store.clone(), file_path, file_size);
         metadata_loader.with_page_index_policy(page_index_policy);
         let metadata = metadata_loader
-            .load_with_footer(
-                cache_metrics,
-                footer,
-                self.file_handle.meta_ref().num_row_groups,
-            )
+            .load_with_footer(cache_metrics, footer)
             .await?;
 
         let decoded = if self.cache_strategy.sst_meta_cache_enabled() {
@@ -2777,14 +2773,13 @@ mod tests {
     };
 
     #[rstest::rstest]
-    #[case(2, true, true, 0, 1)]
-    #[case(2, false, true, 0, 1)]
-    #[case(2, true, false, 0, 1)]
-    #[case(2, true, true, 65536, 3)]
-    #[case(16, true, true, 65536, 1)]
+    #[case(true, true, 0, 1)]
+    #[case(false, true, 0, 1)]
+    #[case(true, false, 0, 1)]
+    #[case(true, true, 65536, 2)]
+    #[case(true, false, 131072, 2)]
     #[tokio::test]
     async fn test_deferred_offset_index_reuses_footer(
-        #[case] groups: i64,
         #[case] cache_enabled: bool,
         #[case] has_index: bool,
         #[case] padding: usize,
@@ -2816,13 +2811,17 @@ mod tests {
         let (fixture, metadata) = prefilter_test_builder_with(
             store.clone(),
             3,
-            groups,
+            2,
             PageIndexPolicy::Skip,
             Some(props),
             predicate.clone(),
             CacheStrategy::Disabled,
         )
         .await;
+        let path = fixture
+            .file_handle
+            .file_path("prefilter_test", PathType::Bare);
+        let file_size = store.stat(&path).await.unwrap().content_length();
         let reads = Arc::new(AtomicUsize::new(0));
         let layer = MockLayerBuilder::default()
             .reader_factory(Arc::new({
@@ -2846,12 +2845,10 @@ mod tests {
         } else {
             CacheStrategy::Disabled
         };
-        let mut file = fixture.file_handle.meta_ref().clone();
-        file.num_row_groups = groups as u64;
         let builder = ParquetReaderBuilder::new(
             "prefilter_test".into(),
             PathType::Bare,
-            FileHandle::new(file, crate::test_util::new_noop_file_purger()),
+            fixture.file_handle.clone(),
             store.layer(layer),
         )
         .expected_metadata(Some(metadata))
@@ -2872,6 +2869,9 @@ mod tests {
             has_index,
             reader.parquet_metadata().offset_index().is_some()
         );
+        // The padded fixtures have a small data section. The second request
+        // reaches byte zero and must not fetch the initial tail again.
+        assert_eq!(file_size, metrics.metadata_cache_metrics.bytes_read);
         let actual_reads = reads.load(Ordering::Relaxed);
         assert_eq!(expected_reads, actual_reads);
         assert_eq!(actual_reads, metrics.metadata_cache_metrics.num_reads);
