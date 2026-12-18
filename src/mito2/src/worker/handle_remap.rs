@@ -30,7 +30,7 @@ use crate::manifest::action::RegionManifest;
 use crate::manifest::storage::staging::StagingBlobStorage;
 use crate::manifest::storage::utils::CHUNK_SIZE;
 use crate::region::{MitoRegionRef, RegionMetadataLoader};
-use crate::remap_manifest::RemapManifest;
+use crate::remap_manifest::{RemapManifest, StagingManifests};
 use crate::request::RemapManifestsRequest;
 use crate::sst::location::region_dir_from_table_dir;
 use crate::worker::RegionWorkerLoop;
@@ -151,10 +151,11 @@ impl<S> RegionWorkerLoop<S> {
                 .collect::<Result<_>>()?
         };
         let load = now.elapsed();
-        let mut mapper = RemapManifest::new(manifests, new_partition_exprs, region_mapping);
-        let remap_result = common_runtime::spawn_blocking_compact(move || mapper.remap_manifests())
-            .await
-            .context(error::JoinSnafu)??;
+        let mapper = RemapManifest::new(manifests, new_partition_exprs, region_mapping);
+        let remap_result =
+            common_runtime::spawn_blocking_compact(move || mapper.into_staging_manifests())
+                .await
+                .context(error::JoinSnafu)??;
 
         // Cleanup and retries take the same lock. No upload may outlive the guard.
         let waiting = Instant::now();
@@ -179,11 +180,7 @@ impl<S> RegionWorkerLoop<S> {
             );
         }
         let storage = manifest_manager.store();
-        let paths = stage_manifests(
-            storage.staging_storage().blob_storage(),
-            remap_result.new_manifests,
-        )
-        .await?;
+        let paths = stage_manifests(storage.staging_storage().blob_storage(), remap_result).await?;
         info!(
             "Remapped manifests, region: {}, targets: {}, load: {load:?}, lock_wait: {lock_wait:?}, total: {:?}",
             region.region_id,
@@ -235,13 +232,41 @@ async fn run_remap_targets<V>(
 
 async fn stage_manifests(
     storage: &StagingBlobStorage,
-    manifests: HashMap<RegionId, RegionManifest>,
+    manifests: StagingManifests,
 ) -> Result<HashMap<RegionId, String>> {
-    let can_stream = storage.object_store().info().capability().write_can_multi();
-    let uploads = manifests
-        .into_iter()
-        .map(|(region_id, manifest)| stage_manifest(storage, region_id, manifest, can_stream));
-    run_remap_targets(uploads).await
+    match manifests {
+        StagingManifests::PerTarget(targets) => {
+            let can_stream = storage.object_store().info().capability().write_can_multi();
+            let uploads = targets.into_iter().map(|(region_id, manifest)| {
+                stage_manifest(storage, region_id, manifest, can_stream)
+            });
+            run_remap_targets(uploads).await
+        }
+        StagingManifests::Shared { source, targets } => {
+            // A retry waiting for the same region must not retain another encoded inventory.
+            let blobs =
+                common_runtime::spawn_blocking_compact(move || source.encode_split(targets))
+                    .await
+                    .context(error::JoinSnafu)??;
+            let uploads = blobs.into_iter().map(|(region_id, blob)| async move {
+                let key = remap_manifest_key(&region_id);
+                let mut writer = storage.writer(&key).await?;
+                let result = async {
+                    writer.write(blob).await.context(error::OpenDalSnafu)?;
+                    writer.close().await.context(error::OpenDalSnafu)?;
+                    Ok((region_id, key))
+                }
+                .await;
+                if result.is_err()
+                    && let Err(e) = writer.abort().await
+                {
+                    warn!(e; "Failed to abort staging upload, target: {region_id}");
+                }
+                result
+            });
+            run_remap_targets(uploads).await
+        }
+    }
 }
 
 async fn stage_manifest(

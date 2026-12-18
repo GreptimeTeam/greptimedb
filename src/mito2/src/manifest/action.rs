@@ -18,16 +18,21 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::time::Duration;
 
+use bytes::Bytes;
 use chrono::Utc;
 use common_telemetry::warn;
+use object_store::Buffer;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use snafu::{OptionExt, ResultExt};
 use store_api::ManifestVersion;
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::{FileId, IndexVersion, RegionId, SequenceNumber};
 use strum::Display;
 
-use crate::error::{RegionMetadataNotFoundSnafu, Result, SerdeJsonSnafu, Utf8Snafu};
+use crate::error::{
+    RegionMetadataNotFoundSnafu, Result, SerdeJsonSnafu, SerializeManifestSnafu, Utf8Snafu,
+};
 use crate::manifest::manager::RemoveFileOptions;
 use crate::region::ManifestStats;
 use crate::sst::FormatType;
@@ -306,6 +311,54 @@ impl PartialEq for RegionManifest {
 impl RegionManifest {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
         serde_json::from_slice(bytes).context(SerdeJsonSnafu)
+    }
+}
+
+#[derive(Serialize)]
+struct SplitFiles<'a> {
+    files: &'a HashMap<FileId, FileMetaRef>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    series_indexes: &'a HashMap<FileId, FileMetaRef>,
+}
+
+impl RegionManifest {
+    /// Encodes standalone JSON blobs sharing only the unchanged split inventory in memory.
+    pub(crate) fn encode_split(
+        &self,
+        targets: HashMap<RegionId, Self>,
+    ) -> Result<Vec<(RegionId, Buffer)>> {
+        let files = SplitFiles {
+            files: &self.files,
+            series_indexes: &self.series_indexes,
+        };
+        let mut bytes = serde_json::to_vec(&files).context(SerializeManifestSnafu {
+            region_id: self.metadata.region_id,
+        })?;
+        // Join the inventory and target objects at their outer braces.
+        bytes.pop();
+        bytes.push(b',');
+        let prefix = Bytes::from(bytes);
+        targets
+            .into_iter()
+            .map(|(region_id, target)| {
+                debug_assert!(target.files.is_empty() && target.series_indexes.is_empty());
+                let bytes =
+                    serde_json::to_vec(&target).context(SerializeManifestSnafu { region_id })?;
+                let blob = Self::with_split_files(&prefix, &bytes)
+                    .context(SerializeManifestSnafu { region_id })?;
+                Ok((region_id, blob))
+            })
+            .collect()
+    }
+
+    fn with_split_files(prefix: &Bytes, target: &[u8]) -> serde_json::Result<Buffer> {
+        // Parse only the small target shell. Raw values preserve every metadata field,
+        // including decimal defaults outside the integer range of serde_json::Value.
+        let mut fields: BTreeMap<&str, &RawValue> = serde_json::from_slice(target)?;
+        fields.remove("files");
+        fields.remove("series_indexes");
+        let suffix = Bytes::from(serde_json::to_vec(&fields)?);
+        Ok(Buffer::from_iter([prefix.clone(), suffix.slice(1..)]))
     }
 }
 
