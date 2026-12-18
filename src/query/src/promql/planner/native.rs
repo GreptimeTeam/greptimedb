@@ -1335,23 +1335,50 @@ impl PromPlanner {
                         )?);
                         continue;
                     }
-                    // A single positive `__field__` matcher selects candidate fields; an
-                    // unmatched regex reads no field, while a missing `=` column keeps the
-                    // per-table refusal. Out-of-scope tables were already dropped above.
-                    if let Some([field]) = self.ctx.field_column_matcher.as_deref()
-                        && matches!(&field.op, MatchOp::Equal | MatchOp::Re(_))
-                    {
-                        let carries_field = |table: &table::TableRef| {
+                    // A positive `__field__` matcher narrows the candidates to the tables carrying
+                    // a field it selects. A missing `=` column keeps the per-table refusal, while
+                    // positive regexes with no `=` beside them keep the tables matching any of
+                    // them and those a literal `!=` still refuses, and read no field when none is
+                    // left.
+                    if let Some(matchers) = self.ctx.field_column_matcher.as_deref() {
+                        let carries = |table: &table::TableRef, matcher: &Matcher| {
                             table
                                 .table_info()
                                 .meta
                                 .field_column_names()
-                                .any(|column| field.is_match(column))
+                                .any(|column| matcher.is_match(column))
                         };
-                        if metrics.iter().any(&carries_field) {
-                            metrics.retain(carries_field);
-                        } else if matches!(&field.op, MatchOp::Re(_)) {
-                            return Ok(declined("selector_reads_no_field"));
+                        if let [field] = matchers
+                            && field.op == MatchOp::Equal
+                        {
+                            let carries_field = |table: &table::TableRef| carries(table, field);
+                            if metrics.iter().any(&carries_field) {
+                                metrics.retain(carries_field);
+                            }
+                        } else if !matchers
+                            .iter()
+                            .any(|matcher| matcher.op == MatchOp::Equal)
+                            && matchers
+                                .iter()
+                                .any(|matcher| matches!(&matcher.op, MatchOp::Re(_)))
+                        {
+                            let keeps = |table: &table::TableRef| {
+                                matchers.iter().any(|matcher| match matcher.op {
+                                    MatchOp::Re(_) => carries(table, matcher),
+                                    // A table the regexes drop still raises the missing column
+                                    // a literal `!=` names.
+                                    MatchOp::NotEqual => !table
+                                        .table_info()
+                                        .meta
+                                        .field_column_names()
+                                        .any(|column| column == &matcher.value),
+                                    _ => false,
+                                })
+                            };
+                            metrics.retain(keeps);
+                            if metrics.is_empty() {
+                                return Ok(declined("selector_reads_no_field"));
+                            }
                         }
                     }
                     if metrics.len() > MAX_DISCOVERED_METRICS {
