@@ -1112,7 +1112,7 @@ impl PromPlanner {
             let tree = compiled.tree;
             let mut children = Vec::with_capacity(compiled.inputs.len());
             for input in compiled.inputs.iter() {
-                match input.origin {
+                match &input.origin {
                     CompiledInputOrigin::TypedEmpty { .. } => {
                         children.push(empty_discovered_frame(&input.schema)?);
                     }
@@ -1615,9 +1615,9 @@ impl PromPlanner {
             if compiled_input.source_index != index {
                 return Ok(declined("compiled_sources_out_of_order"));
             }
-            match compiled_input.origin {
-                CompiledInputOrigin::Selector { binding_index } => {
-                    let Some(entry) = prepared.get(binding_index) else {
+            match &compiled_input.origin {
+                CompiledInputOrigin::Selector { binding_index, .. } => {
+                    let Some(entry) = prepared.get(*binding_index) else {
                         return Err(DataFusionError::Internal(
                             "the compiled tree reads a selector the planner did not prepare".into(),
                         ))
@@ -1626,14 +1626,19 @@ impl PromPlanner {
                     used_prepared.push(entry.clone());
                 }
                 CompiledInputOrigin::TypedEmpty { layout_binding, .. } => {
-                    let (metric, time, tags) = layout_binding
+                    let (metric, time) = (*layout_binding)
                         .and_then(|binding| prepared.get(binding))
-                        .map(|(_, _, metric, time, tags, ..)| {
-                            (metric.clone(), time.clone(), tags.clone())
-                        })
-                        .unwrap_or_else(|| {
-                            (None, DEFAULT_TIME_INDEX_COLUMN.to_string(), Vec::new())
-                        });
+                        .map(|(_, _, metric, time, ..)| (metric.clone(), time.clone()))
+                        .unwrap_or_else(|| (None, DEFAULT_TIME_INDEX_COLUMN.to_string()));
+                    let Some(tags) = typed_empty_input_tags(&compiled_input.origin, &prepared)
+                    else {
+                        return Ok(declined("typed_empty_has_no_output_tags"));
+                    };
+                    let metric = if tags.iter().any(|tag| tag == METRIC_NAME) {
+                        metric
+                    } else {
+                        None
+                    };
                     let schema = Arc::clone(&compiled_input.schema);
                     used_prepared.push((
                         empty_discovered_frame(&schema)?,
@@ -1669,6 +1674,105 @@ impl PromPlanner {
             return Ok(declined("statement_prepared_no_readable_input"));
         };
         let (metric, time, tags) = (metric.clone(), time.clone(), tags.clone());
+        let multi_input = prepared.len() > 1;
+        // The tags each input declares for the output layout. With several inputs, `__name__` is
+        // declared so a grouping keeps two metrics apart; a single input only gets it appended by
+        // `with_row_name_column`.
+        let source_tags = prepared
+            .iter()
+            .map(|(_, _, metric, _, tags, _, _, _)| {
+                let mut tags = tags.clone();
+                if multi_input && metric.is_some() && !tags.iter().any(|tag| tag == METRIC_NAME) {
+                    tags.push(METRIC_NAME.to_string());
+                }
+                tags
+            })
+            .collect::<Vec<_>>();
+        // Each input's runtime label set, `__name__` included for a metric-bound scan.
+        let runtime_source_tags = prepared
+            .iter()
+            .map(|(_, _, metric, _, tags, _, _, _)| {
+                let mut tags = tags.clone();
+                if metric.is_some() && !tags.iter().any(|tag| tag == METRIC_NAME) {
+                    tags.push(METRIC_NAME.to_string());
+                }
+                tags
+            })
+            .collect::<Vec<_>>();
+        // The one metric each input is bound to, `None` for a multi-metric discovered selector. The
+        // canonical pass uses it to decide whether dropping `__name__` can merge series.
+        let runtime_source_metrics = prepared
+            .iter()
+            .map(|(_, _, metric, _, _, _, _, _)| metric.clone())
+            .collect::<Vec<_>>();
+        let keys_survive = prepared.iter().all(|input| input.7);
+        let any_partitioned = prepared.iter().any(|input| input.5);
+        let source_kind = |index: usize| match compiled.inputs.get(index).map(|input| &input.origin)
+        {
+            Some(CompiledInputOrigin::TypedEmpty { output_kind, .. }) => *output_kind,
+            Some(CompiledInputOrigin::Selector { .. }) | None => statement_kind,
+        };
+        // The root's kind, which every output column follows; it can differ from the inputs'
+        // (`count_over_time(h[5m])` is a float).
+        let root_kind = match statement_kind {
+            Some(FieldKind::Histogram) => match compiled
+                .tree
+                .root()
+                .output_field_kind_by_source(&source_kind)
+            {
+                Some(root_kind) => root_kind,
+                None => return Ok(declined("root_declares_no_field_kind")),
+            },
+            Some(FieldKind::Float) | None => FieldKind::Float,
+        };
+        let output_tags = match &compiled.tree.root().output {
+            NativeType::Scalar(_) => Vec::new(),
+            NativeType::Samples(_) => match fused_output_tags(compiled.tree.root(), &source_tags) {
+                Some(output_tags) => with_row_name_column(compiled.tree.root(), output_tags),
+                None => return Ok(declined("root_has_no_output_labels")),
+            },
+            NativeType::AggregateState(_) => {
+                return Ok(declined("aggregate_state_is_not_a_statement_answer"));
+            }
+        };
+        let Some(root_fields) = native_root_fields(compiled.tree.root()) else {
+            return Ok(declined("root_has_no_value_columns"));
+        };
+        // With only empty inputs, the time index is the synthetic `time` column
+        // (`setup_context_for_empty_metric`); a value of the same name moves it to the first free
+        // `native_time_N`. A value colliding with a tag cannot be declared by this layout.
+        let rows_time = if named_by_a_real_input {
+            time.clone()
+        } else {
+            let value_names = expression_field_names(&expression, &root_fields);
+            if value_names
+                .iter()
+                .any(|name| output_tags.iter().any(|tag| tag == name))
+            {
+                return Ok(declined("value_column_collides_with_a_tag"));
+            }
+            free_time_index(&time, &value_names, &output_tags)
+        };
+        // A matrix root that names no evaluation point answers the statement's own layout without
+        // rows, before any placement or scan work.
+        if reads_nothing {
+            let Some(schema) = fused_output_schema(
+                &expression,
+                &root_fields,
+                &output_tags,
+                &rows_time,
+                root_kind,
+            )?
+            else {
+                return Ok(declined("output_column_names_collide"));
+            };
+            return Ok(Some(NativePlanned::Rows(LogicalPlan::EmptyRelation(
+                EmptyRelation {
+                    produce_one_row: false,
+                    schema,
+                },
+            ))));
+        }
         // The unit each input hands its timestamps over in, which its evaluation is bound to.
         let mut input_time_units = Vec::with_capacity(prepared.len());
         for (index, (compiled_input, (scan, _, _, time, _, _, _, _))) in
@@ -1677,21 +1781,11 @@ impl PromPlanner {
             if compiled_input.source_index != index {
                 return Ok(declined("compiled_sources_out_of_order"));
             }
-            if matches!(
-                compiled_input.origin,
-                CompiledInputOrigin::TypedEmpty { .. }
-            ) {
+            let CompiledInputOrigin::Selector { requirement, .. } = &compiled_input.origin else {
                 input_time_units.push(RawTimeUnit::Millisecond);
                 continue;
-            }
-            if reads_nothing {
-                // A matrix root on a grid of no points answers an empty relation below; no scan
-                // bound is applied.
-                input_time_units.push(RawTimeUnit::Millisecond);
-                continue;
-            }
-            let (start, end, inclusive) = compiled_input
-                .requirement
+            };
+            let (start, end, inclusive) = requirement
                 .raw_scan_bounds()
                 .context(DataFusionPlanningSnafu)?;
             if let LogicalPlan::Extension(extension) = scan
@@ -1811,11 +1905,6 @@ impl PromPlanner {
                 .with_input_time_units(&input_time_units),
         )
         .context(DataFusionPlanningSnafu)?;
-        let source_kind = |index: usize| match compiled.inputs.get(index).map(|input| input.origin)
-        {
-            Some(CompiledInputOrigin::TypedEmpty { output_kind, .. }) => output_kind,
-            Some(CompiledInputOrigin::Selector { .. }) | None => statement_kind,
-        };
         // A `smoothed` window interpolates between the samples at its boundaries and an `anchored`
         // window picks them, on the payload milliseconds the window carries (`extended_rate`),
         // which samples finer than a millisecond share. `@` and `offset` are not affected: the
@@ -1854,39 +1943,6 @@ impl PromPlanner {
                 "range_selector_root_over_a_sub_millisecond_time_index",
             ));
         }
-        let multi_input = prepared.len() > 1;
-        // The tags each input declares for the output layout. With several inputs, `__name__` is
-        // declared so a grouping keeps two metrics apart; a single input only gets it appended by
-        // `with_row_name_column`.
-        let source_tags = prepared
-            .iter()
-            .map(|(_, _, metric, _, tags, _, _, _)| {
-                let mut tags = tags.clone();
-                if multi_input && metric.is_some() && !tags.iter().any(|tag| tag == METRIC_NAME) {
-                    tags.push(METRIC_NAME.to_string());
-                }
-                tags
-            })
-            .collect::<Vec<_>>();
-        // Each input's runtime label set, `__name__` included for a metric-bound scan.
-        let runtime_source_tags = prepared
-            .iter()
-            .map(|(_, _, metric, _, tags, _, _, _)| {
-                let mut tags = tags.clone();
-                if metric.is_some() && !tags.iter().any(|tag| tag == METRIC_NAME) {
-                    tags.push(METRIC_NAME.to_string());
-                }
-                tags
-            })
-            .collect::<Vec<_>>();
-        // The one metric each input is bound to, `None` for a multi-metric discovered selector. The
-        // canonical pass uses it to decide whether dropping `__name__` can merge series.
-        let runtime_source_metrics = prepared
-            .iter()
-            .map(|(_, _, metric, _, _, _, _, _)| metric.clone())
-            .collect::<Vec<_>>();
-        let keys_survive = prepared.iter().all(|input| input.7);
-        let any_partitioned = prepared.iter().any(|input| input.5);
         // Inserts a `NativeExpr::Merge` where a label rewrite can give two series one label set.
         let tree = match promql::native::canonicalize::merge_label_rewrites(
             &compiled.tree,
@@ -1968,15 +2024,6 @@ impl PromPlanner {
             })
             .collect::<std::result::Result<Vec<_>, DataFusionError>>()
             .context(DataFusionPlanningSnafu)?;
-        // The root's kind, which every output column follows; it can differ from the inputs'
-        // (`count_over_time(h[5m])` is a float).
-        let root_kind = match statement_kind {
-            Some(FieldKind::Histogram) => match root.output_field_kind_by_source(&source_kind) {
-                Some(root_kind) => root_kind,
-                None => return Ok(declined("root_declares_no_field_kind")),
-            },
-            Some(FieldKind::Float) | None => FieldKind::Float,
-        };
         let frame_metadata = if format == FusedOutputFormat::SeriesFrame {
             let NativeType::Samples(schema) = &root.output else {
                 return Ok(declined("frame_operand_is_not_samples"));
@@ -2012,7 +2059,7 @@ impl PromPlanner {
         // CountValues groupings; it does not cover data-dependent errors raised while executing the
         // tree. A plan split over regions commits to the fused node without the split or a segment
         // above it, so it checks itself the same way before that choice.
-        if (multi_input || per_source_inputs) && !reads_nothing && !native_tree_supported(&tree) {
+        if (multi_input || per_source_inputs) && !native_tree_supported(&tree) {
             return Ok(declined("runtime_refuses_the_tree"));
         }
         // A root canonical merge keeps the scan width: each partition merges its pieces and a
@@ -2101,50 +2148,7 @@ impl PromPlanner {
                 )));
             }
         }
-        let output_tags = match &tree.root().output {
-            NativeType::Scalar(_) => Vec::new(),
-            NativeType::Samples(_) => match fused_output_tags(tree.root(), &source_tags) {
-                Some(output_tags) => with_row_name_column(tree.root(), output_tags),
-                None => return Ok(declined("root_has_no_output_labels")),
-            },
-            NativeType::AggregateState(_) => {
-                return Ok(declined("aggregate_state_is_not_a_statement_answer"));
-            }
-        };
-        let Some(root_fields) = native_root_fields(tree.root()) else {
-            return Ok(declined("root_has_no_value_columns"));
-        };
-        // With only empty inputs, the time index is the synthetic `time` column
-        // (`setup_context_for_empty_metric`); a value of the same name moves it to the first free
-        // `native_time_N`. A value colliding with a tag cannot be declared by this layout.
-        let time = if named_by_a_real_input {
-            time
-        } else {
-            let value_names = expression_field_names(&expression, &root_fields);
-            if value_names
-                .iter()
-                .any(|name| output_tags.iter().any(|tag| tag == name))
-            {
-                return Ok(declined("value_column_collides_with_a_tag"));
-            }
-            free_time_index(&time, &value_names, &output_tags)
-        };
-        // A matrix root that names no evaluation point answers the statement's own layout without
-        // rows. It is the layout the non-empty answer publishes, time column and value names
-        // included, so the two can differ only in whether a row is there.
-        if reads_nothing {
-            let Some(schema) =
-                fused_output_schema(&expression, &root_fields, &output_tags, &time, root_kind)?
-            else {
-                return Ok(declined("output_column_names_collide"));
-            };
-            return Ok(Some(NativePlanned::Rows(LogicalPlan::EmptyRelation(
-                EmptyRelation {
-                    produce_one_row: false,
-                    schema,
-                },
-            ))));
-        }
+        let time = rows_time;
 
         if required_placement || matches!(locality, InputLocality::SinglePartition) {
             let segment_metric = if cross_table { None } else { metric.clone() };
@@ -3150,6 +3154,32 @@ fn collect_selectors_with_set_operations<'a>(
         _ => {}
     }
     true
+}
+
+/// The tags a typed empty input publishes, from its compiled body and the body's selector tags.
+fn typed_empty_input_tags(
+    origin: &CompiledInputOrigin,
+    prepared: &[PreparedInput],
+) -> Option<Vec<String>> {
+    match origin {
+        CompiledInputOrigin::Selector { binding_index, .. } => {
+            let (_, _, metric, _, tags, ..) = prepared.get(*binding_index)?;
+            let mut tags = tags.clone();
+            if metric.is_some() && !tags.iter().any(|tag| tag == METRIC_NAME) {
+                tags.push(METRIC_NAME.to_string());
+            }
+            Some(tags)
+        }
+        CompiledInputOrigin::TypedEmpty {
+            body, body_inputs, ..
+        } => {
+            let source_tags = body_inputs
+                .iter()
+                .map(|input| typed_empty_input_tags(input, prepared))
+                .collect::<Option<Vec<_>>>()?;
+            fused_output_tags(body, &source_tags)
+        }
+    }
 }
 
 /// The index of the real input each zero-match input is laid out by, in `prepared` order.

@@ -14672,11 +14672,15 @@ async fn plan_native_at_instant_with_provider(
 }
 
 /// A subquery that names no evaluation point selects no sample, so a matrix root of one answers no
-/// row - on the native route, which used to refuse the shape, and on the existing one alike.
+/// row on the native route and the existing one alike.
 #[tokio::test]
 async fn empty_subquery_grid_root_answers_the_layout_without_rows() {
     // `(300s, 360s]` holds no multiple of the 5m step, so no evaluation point exists.
-    for query in ["some_metric[1m:5m]", "vector(1)[1m:5m]"] {
+    for query in [
+        "some_metric[1m:5m]",
+        "vector(1)[1m:5m]",
+        "sum(some_metric)[1m:5m]",
+    ] {
         let plan = plan_native_at_instant(query, 360)
             .await
             .unwrap_or_else(|error| panic!("`{query}` was refused by the native route: {error}"));
@@ -14689,6 +14693,14 @@ async fn empty_subquery_grid_root_answers_the_layout_without_rows() {
             "`{query}` does not publish its value under the statement: {}",
             plan.schema()
         );
+        let state = build_query_engine_state();
+        let (_optimized, physical) = optimize_and_create_physical_plan(&state, plan).await;
+        let batches =
+            datafusion::physical_plan::collect(physical, state.session_state().task_ctx())
+                .await
+                .unwrap_or_else(|error| panic!("`{query}` failed to execute: {error}"));
+        let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+        assert_eq!(0, rows, "`{query}` answered rows");
     }
     // The existing route answers the same statement, and it answers no row either.
     assert!(
@@ -14877,9 +14889,8 @@ async fn empty_subquery_grid_window_reads_a_typed_empty_input() {
     );
 }
 
-/// An empty subquery body keeps the output kind its compiled body answers with: a
-/// `histogram_count` fold declares a float at an empty child grid as at a named point, while a
-/// genuine histogram fold keeps the histogram column.
+/// An empty subquery body publishes the layout its compiled body answers with: the output kind and
+/// columns match a named point, including `count` and `label_replace` bodies.
 #[tokio::test]
 async fn empty_subquery_grid_keeps_the_compiled_body_kind() {
     // `(30s, 35s]` holds no multiple of the 10s step; `(35s, 40s]` holds 40s.
@@ -14907,6 +14918,31 @@ async fn empty_subquery_grid_keeps_the_compiled_body_kind() {
                 "`{query}` at {at}s declared the wrong kind: {plan:?}"
             );
         }
+    }
+
+    for query in [
+        "sum_over_time(count(some_metric)[5s:10s])",
+        r#"sum_over_time(label_replace(some_metric, "dst", "$1", "tag_0", "(.*)")[5s:10s])"#,
+    ] {
+        let empty = plan_native_at_instant_with_provider(
+            query,
+            35,
+            build_native_fused_table_provider().await,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("`{query}` at 35s was refused: {error}"));
+        let named = plan_native_at_instant_with_provider(
+            query,
+            40,
+            build_native_fused_table_provider().await,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("`{query}` at 40s was refused: {error}"));
+        assert_eq!(
+            empty.schema().as_arrow(),
+            named.schema().as_arrow(),
+            "`{query}` publishes a different layout at an empty child grid"
+        );
     }
 }
 
