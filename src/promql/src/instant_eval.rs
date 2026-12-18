@@ -172,9 +172,7 @@ pub fn select_instants(
             let mut stale = false;
             for samples in &mut sample_iters {
                 stale |= match samples.next() {
-                    Some(SampleRef::Float(value)) => is_prometheus_stale_nan(value),
-                    Some(SampleRef::Histogram(histogram)) => is_prometheus_stale_nan(histogram.sum),
-                    Some(SampleRef::Missing) => false,
+                    Some(sample) => crate::source::is_stale_sample(&sample),
                     None => {
                         return Err(DataFusionError::Execution(
                             "series sample iterator ended before the time axis".into(),
