@@ -512,8 +512,8 @@ impl SeriesBlock {
         &mut self.builders[*slot]
     }
 
-    // Charge at most one new dictionary entry per encoded label. Every label
-    // contains a column ID, so this upper bound needs no extra scan of the key.
+    // Each label adds at most one dictionary entry. Its column ID gives
+    // an upper bound on the label count without another scan of the key.
     fn row_bytes(&self, key_len: usize) -> (usize, usize) {
         let labels = self.slots.len().min(key_len / COLUMN_ID_ENCODE_SIZE);
         let values = key_len + size_of::<[u64; 4]>() + labels * size_of::<Option<String>>();
@@ -660,7 +660,7 @@ impl SeriesBlock {
         for index in self.active.drain(..) {
             self.slots[index] = usize::MAX;
         }
-        // Keep at most the last block's working set, bounded by the byte budget.
+        // Retained builders are limited to the last block's working set and byte budget.
         let mut retained = 0;
         self.builders.retain_mut(|builder| {
             let capacity = builder.capacity_bytes();
@@ -675,66 +675,67 @@ impl SeriesBlock {
     }
 }
 
-#[test]
-fn sparse_block_charges_late_columns_for_prior_rows() {
-    let mut block = SeriesBlock {
-        slots: vec![usize::MAX; 10_000],
-        counts: vec![1; 200],
-        value_bytes: 4096,
-        ..Default::default()
-    };
-    block.column(42).append(0, "a");
-    block.column(42).append(1, "b");
-    assert_eq!(block.active.len(), 1);
-    let key_len = 128;
-    let (values, projected) = block.row_bytes(key_len);
-    let possible = key_len / COLUMN_ID_ENCODE_SIZE;
-    assert_eq!(
-        values,
-        key_len + size_of::<[u64; 4]>() + possible * size_of::<Option<String>>()
-    );
-    assert_eq!(
-        projected,
-        4096 + values + (1 + possible) * (size_of::<Option<String>>() + 201 * size_of::<u32>())
-    );
-    assert!(projected < BLOCK_BYTE_BUDGET);
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[test]
-fn active_columns_are_ordered_and_reset_between_blocks() {
-    let tags = [(1, "a".into()), (2, "b".into()), (3, "c".into())];
-    let options = ColumnarSeriesFormat::default();
-    let mut block = SeriesBlock {
-        slots: vec![usize::MAX; tags.len()],
-        ..Default::default()
-    };
-    for id in 0..2 {
-        block.tsids.push(id);
+    #[test]
+    fn sparse_block_charges_late_columns_for_prior_rows() {
+        let mut block = SeriesBlock {
+            slots: vec![usize::MAX; 10_000],
+            counts: vec![1; 128],
+            value_bytes: BLOCK_BYTE_BUDGET - 256 * 1024,
+            ..Default::default()
+        };
+        block.column(42).append(0, "a");
+        block.column(42).append(1, "b");
+        assert_eq!(block.active.len(), 1);
+
+        // The same sparse key fits early in a block. Later, the codes for
+        // preceding rows in the new columns exhaust the remaining budget.
+        let key_len = 128;
+        assert!(block.row_bytes(key_len).1 < BLOCK_BYTE_BUDGET);
+        block.counts.resize(4096, 1);
+        assert!(block.row_bytes(0).1 < BLOCK_BYTE_BUDGET);
+        assert!(block.row_bytes(key_len).1 > BLOCK_BYTE_BUDGET);
+    }
+
+    #[test]
+    fn active_columns_are_ordered_and_reset_between_blocks() {
+        let tags = [(1, "a".into()), (2, "b".into()), (3, "c".into())];
+        let options = ColumnarSeriesFormat::default();
+        let mut block = SeriesBlock {
+            slots: vec![usize::MAX; tags.len()],
+            ..Default::default()
+        };
+        for id in 0..2 {
+            block.tsids.push(id);
+            block.counts.push(1);
+            block.mins.push(0);
+            block.maxs.push(0);
+        }
+        block.column(2).append(0, "first");
+        block.column(0).append(1, "late");
+        let (encoded, _) = block.encode(&tags, &options).unwrap();
+        assert_eq!(encoded.columns.len(), 6);
+        assert_eq!(encoded.columns[4].ordinal, Some(0));
+        assert_eq!(encoded.columns[4].null_count, 1);
+        assert_eq!(encoded.columns[5].ordinal, Some(2));
+        assert!(block.active.is_empty());
+        assert!(block.slots.iter().all(|&slot| slot == usize::MAX));
+
+        block.tsids.push(3);
         block.counts.push(1);
         block.mins.push(0);
         block.maxs.push(0);
+        block.column(1).append(0, "new");
+        let (encoded, _) = block.encode(&tags, &options).unwrap();
+        assert_eq!(encoded.columns.len(), 5);
+        assert_eq!(encoded.columns[4].ordinal, Some(1));
+        assert_eq!(encoded.columns[4].null_count, 0);
+        assert_eq!(
+            encoded.columns[4].bounds,
+            Some(("new".into(), "new".into()))
+        );
     }
-    block.column(2).append(0, "first");
-    block.column(0).append(1, "late");
-    let (encoded, _) = block.encode(&tags, &options).unwrap();
-    assert_eq!(encoded.columns.len(), 6);
-    assert_eq!(encoded.columns[4].ordinal, Some(0));
-    assert_eq!(encoded.columns[4].null_count, 1);
-    assert_eq!(encoded.columns[5].ordinal, Some(2));
-    assert!(block.active.is_empty());
-    assert!(block.slots.iter().all(|&slot| slot == usize::MAX));
-
-    block.tsids.push(3);
-    block.counts.push(1);
-    block.mins.push(0);
-    block.maxs.push(0);
-    block.column(1).append(0, "new");
-    let (encoded, _) = block.encode(&tags, &options).unwrap();
-    assert_eq!(encoded.columns.len(), 5);
-    assert_eq!(encoded.columns[4].ordinal, Some(1));
-    assert_eq!(encoded.columns[4].null_count, 0);
-    assert_eq!(
-        encoded.columns[4].bounds,
-        Some(("new".into(), "new".into()))
-    );
 }
