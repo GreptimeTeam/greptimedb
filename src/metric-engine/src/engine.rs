@@ -1284,10 +1284,11 @@ mod test {
         );
     }
 
-    /// Opens the physical region and returns whether the default logical region is there.
+    /// Opens the physical region and returns whether the logical region is there.
     async fn open_finds_logical_region(
         env: &TestEnv,
         physical_region_id: RegionId,
+        logical_region_id: RegionId,
         options: Vec<(String, String)>,
         skip_wal_replay: bool,
     ) -> bool {
@@ -1299,7 +1300,7 @@ mod test {
             .handle_request(physical_region_id, RegionRequest::Open(request))
             .await
             .unwrap();
-        engine.is_logical_region(env.default_logical_region_id())
+        engine.is_logical_region(logical_region_id)
     }
 
     /// A crash keeps the logical tables of a physical table created with `skip_wal`, whose rows
@@ -1309,7 +1310,6 @@ mod test {
         let mut env = TestEnv::new().await;
         // The periodic metadata flush must not persist the logical region before the crash.
         env.metric().inner.flush_task.stop().await.unwrap();
-        let logical_region_id = env.default_logical_region_id();
 
         let mut task = test_create_physical_table_task("phy");
         let table_options = &mut task.table_info.meta.options;
@@ -1326,6 +1326,11 @@ mod test {
             panic!("the table must have a single region");
         };
         let physical_region_id = route.region.id;
+        // A logical region is routed to the physical region with its region number.
+        let logical_region_id = RegionId::new(
+            env.default_logical_region_id().table_id(),
+            physical_region_id.region_number(),
+        );
         let mut options = HashMap::from(&task.table_info.meta.options);
         serialize_wal_options(
             &mut options,
@@ -1365,7 +1370,10 @@ mod test {
 
         // Stops the engine without closing its regions.
         env.reopen_engine(Default::default()).await;
-        assert!(open_finds_logical_region(&env, physical_region_id, options, false).await);
+        assert!(
+            open_finds_logical_region(&env, physical_region_id, logical_region_id, options, false)
+                .await
+        );
         let stream = env
             .metric()
             .scan_to_stream(logical_region_id, ScanRequest::default())
@@ -1441,7 +1449,14 @@ mod test {
         }
         assert_eq!(
             flushed,
-            open_finds_logical_region(&env, physical_region_id, options, true).await
+            open_finds_logical_region(
+                &env,
+                physical_region_id,
+                env.default_logical_region_id(),
+                options,
+                true
+            )
+            .await
         );
     }
 
@@ -1501,7 +1516,16 @@ mod test {
             .await
             .unwrap();
         let options = vec![(SKIP_WAL_KEY.to_string(), "false".to_string())];
-        assert!(open_finds_logical_region(&env, physical_region_id, options, true).await);
+        assert!(
+            open_finds_logical_region(
+                &env,
+                physical_region_id,
+                env.default_logical_region_id(),
+                options,
+                true
+            )
+            .await
+        );
     }
 
     /// A metadata region that fails to flush still closes, as its WAL keeps the metadata, unless it
@@ -1584,7 +1608,16 @@ mod test {
                 .is_region_exists(utils::to_metadata_region_id(physical_region_id))
         );
         if closes {
-            assert!(open_finds_logical_region(&env, physical_region_id, options, false).await);
+            assert!(
+                open_finds_logical_region(
+                    &env,
+                    physical_region_id,
+                    env.default_logical_region_id(),
+                    options,
+                    false
+                )
+                .await
+            );
         }
     }
 
