@@ -253,7 +253,6 @@ impl PartialStatAggrRule {
             _ => input,
         };
         let filter = child.downcast_ref::<FilterExec>()?;
-        // The filter's own projection only selects columns.
         if filter.fetch().is_some() {
             return None;
         }

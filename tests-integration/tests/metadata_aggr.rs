@@ -706,6 +706,40 @@ async fn check_fulltext_term_counts(frontend: &Instance) {
             "{sql}: {plan}"
         );
     }
+
+    // Postings count overwritten rows, so tables that deduplicate don't count.
+    for (table, index) in [
+        ("ft_dedup", "FULLTEXT INDEX WITH (backend = 'inverted')"),
+        ("ft_dedup_truth", ""),
+    ] {
+        execute_sql(
+            frontend,
+            &format!(
+                "CREATE TABLE {table} (
+                    host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, msg STRING {index}
+                ) ENGINE=mito"
+            ),
+        )
+        .await;
+        for values in [
+            "('a', 1000, 'error one'), ('a', 2000, 'error two')",
+            "('a', 1000, 'fine')",
+        ] {
+            execute_sql(frontend, &format!("INSERT INTO {table} VALUES {values}")).await;
+            execute_sql(frontend, &format!("ADMIN FLUSH_TABLE('{table}')")).await;
+        }
+    }
+    let filter = "matches_term(lower(msg), 'error')";
+    let truth = count_rows(
+        frontend,
+        &format!("SELECT count(*) FROM ft_dedup_truth WHERE {filter}"),
+    )
+    .await;
+    assert_eq!(truth, 1);
+    let sql = format!("SELECT count(*) FROM ft_dedup WHERE {filter}");
+    assert_count(frontend, &sql, truth).await;
+    let plan = explain_count(frontend, &sql).await;
+    assert!(!plan.contains("PartialStatAggrExec"), "{sql}: {plan}");
 }
 
 async fn count_rows(frontend: &Instance, sql: &str) -> i64 {

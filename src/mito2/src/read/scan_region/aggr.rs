@@ -26,6 +26,7 @@ use common_time::range::TimestampRange;
 use datafusion_common::ScalarValue;
 use datafusion_expr::{Expr, Operator};
 use datatypes::data_type::DataType;
+use datatypes::schema::FulltextBackend;
 use datatypes::value::{Value, timestamp_to_scalar_value};
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt};
@@ -178,27 +179,38 @@ async fn count_term_rows(
     let applier = input.fulltext_index_appliers.iter().flatten().next();
     let positives: Vec<_> = terms.positives.iter().map(String::as_str).collect();
     let negatives: Vec<_> = terms.negatives.iter().map(String::as_str).collect();
-    let mut exact = Vec::with_capacity(classification.exact.len());
+    let counts: Vec<_> = futures::stream::iter(classification.exact.iter().copied())
+        .map(|index| {
+            let file = &input.files[index];
+            let count = match applier {
+                Some(applier) if file.meta_ref().fulltext_index_available() => {
+                    let file_id = file.file_id();
+                    let count = applier.exact_term_count(
+                        file.index_id(),
+                        Some(file.meta_ref().index_file_size()),
+                        file.num_rows(),
+                        column_id,
+                        &positives,
+                        &negatives,
+                    );
+                    async move {
+                        count.await.unwrap_or_else(|err| {
+                            warn!(err; "Failed to count term postings of {file_id}");
+                            None
+                        })
+                    }
+                    .boxed()
+                }
+                _ => futures::future::ready(None).boxed(),
+            };
+            count.map(move |count| (index, count))
+        })
+        .buffered(input.max_concurrent_scan_files.max(1))
+        .collect()
+        .await;
+    let mut exact = Vec::with_capacity(counts.len());
     let mut exact_rows = 0usize;
-    for &index in &classification.exact {
-        let file = &input.files[index];
-        let count = match applier {
-            Some(applier) if file.meta_ref().fulltext_index_available() => applier
-                .exact_term_count(
-                    file.index_id(),
-                    Some(file.meta_ref().index_file_size()),
-                    file.num_rows(),
-                    column_id,
-                    &positives,
-                    &negatives,
-                )
-                .await
-                .unwrap_or_else(|err| {
-                    warn!(err; "Failed to count term postings of {}", file.file_id());
-                    None
-                }),
-            _ => None,
-        };
+    for (index, count) in counts {
         match count {
             Some(rows) => {
                 exact_rows = exact_rows.checked_add(usize::try_from(rows).ok()?)?;
@@ -714,6 +726,15 @@ impl AggrFilters {
             // A negated leaf alone would also count the rows whose text is NULL.
             let column = metadata.column_by_name(&terms.column)?;
             if terms.positives.is_empty() || !column.column_schema.data_type.is_string() {
+                return None;
+            }
+            // Only lowered native postings can count, and counting forces a
+            // sequential scan, so don't ask for it without them.
+            let options = column.column_schema.fulltext_options().ok()??;
+            if !options.enable
+                || options.backend == FulltextBackend::Bloom
+                || options.case_sensitive
+            {
                 return None;
             }
             Some(terms)
@@ -1356,6 +1377,7 @@ mod tests {
         use common_function::function::FunctionRef;
         use common_function::function_factory::ScalarFunctionFactory;
         use common_function::scalars::matches_term::MatchesTermFunction;
+        use datatypes::schema::{FulltextAnalyzer, FulltextOptions};
 
         let udf =
             ScalarFunctionFactory::from(Arc::new(MatchesTermFunction::default()) as FunctionRef)
@@ -1367,7 +1389,22 @@ mod tests {
             ])
         };
         let not = |expr: Expr| Expr::Not(Box::new(expr));
-        let metadata = metadata_with_primary_key(vec![0, 1], false);
+        let indexed = |case_sensitive, backend| {
+            let mut metadata = metadata_with_primary_key(vec![0, 1], false);
+            metadata.column_metadatas[0]
+                .column_schema
+                .set_fulltext_options(&FulltextOptions::new_unchecked(
+                    true,
+                    FulltextAnalyzer::English,
+                    case_sensitive,
+                    backend,
+                    1,
+                    0.01,
+                ))
+                .unwrap();
+            metadata
+        };
+        let metadata = indexed(false, FulltextBackend::Tantivy);
         let parse =
             |filters: Vec<Expr>| AggrFilters::new(&metadata, &filters).map(|filters| filters.terms);
         let terms = |positives: &[&str], negatives: &[&str]| {
@@ -1404,6 +1441,14 @@ mod tests {
             vec![udf.call(vec![col("k0"), lit("a")])],
         ] {
             assert_eq!(parse(filters.clone()), None, "{filters:?}");
+        }
+        // The column must have lowered native postings.
+        for metadata in [
+            metadata_with_primary_key(vec![0, 1], false),
+            indexed(true, FulltextBackend::Tantivy),
+            indexed(false, FulltextBackend::Bloom),
+        ] {
+            assert!(AggrFilters::new(&metadata, &[term("k0", "a")]).is_none());
         }
     }
 
