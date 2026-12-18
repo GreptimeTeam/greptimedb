@@ -40,7 +40,7 @@ use crate::cache::columnar::{
     self as metadata_cache, MetadataCache, MetadataIdentity, MetadataPart, ObjectReader, PartArea,
 };
 use crate::error::{ComputeArrowSnafu, NewRecordBatchSnafu, OpenDalSnafu, Result};
-use crate::metrics::SamplesReadMetrics;
+use crate::read::scan_util::SamplesReadMetrics;
 use crate::series_index::format::{
     FloatPutBlock, MergeSamples, PutSequence, SampleKeySelection, SampleTimeView, SampleTimestamps,
     SamplesBatch, SamplesFormatReader, SamplesReadRequest,

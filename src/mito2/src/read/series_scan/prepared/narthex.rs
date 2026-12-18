@@ -386,7 +386,7 @@ impl FormatReader for NarthexSeriesReader {
             }
             if !keys.is_empty() { yield series_batch(&schema, &tags, &keys, &request)?; }
             if duplicates != 0 {
-                let mut reporter = crate::metrics::PreparationMetrics::for_scan(request.metrics.as_ref());
+                let mut reporter = crate::read::scan_util::PreparationMetrics::for_scan(request.metrics.as_ref());
                 let metrics = &mut reporter.data;
                 metrics.prepare_fallback_duplicate_keys += duplicates;
             }

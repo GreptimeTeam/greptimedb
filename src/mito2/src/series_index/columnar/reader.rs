@@ -34,7 +34,8 @@ use crate::cache::columnar::{
     self as metadata_cache, MetadataCache, MetadataIdentity, MetadataPart, ObjectReader, PartArea,
 };
 use crate::error::{NewRecordBatchSnafu, OpenDalSnafu, RecordBatchSnafu, Result};
-use crate::metrics::{SeriesReadMetrics, columnar_timer};
+use crate::metrics::columnar_timer;
+use crate::read::scan_util::SeriesReadMetrics;
 use crate::series_index::columnar::codec::{self, Dictionary};
 use crate::series_index::columnar::metadata::{self, Block, Column, Page, PageReference, Trailer};
 use crate::series_index::columnar::{

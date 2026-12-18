@@ -37,7 +37,7 @@ use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 
 use crate::cache::columnar::ObjectReader;
 use crate::error::{OpenDalSnafu, Result};
-use crate::metrics::SamplesReadMetrics;
+use crate::read::scan_util::SamplesReadMetrics;
 use crate::series_index::format::{SamplesBatch, SamplesReadRequest};
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::metadata::{self, Bounds, Group, PageReference};

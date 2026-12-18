@@ -58,11 +58,13 @@ use tokio::sync::OnceCell;
 use crate::error::{
     ComputeArrowSnafu, Error, InvalidRecordBatchSnafu, NewRecordBatchSnafu, Result,
 };
-use crate::metrics::{PreparationMetrics, SamplesReadMetrics, columnar_timer};
+use crate::metrics::columnar_timer;
 use crate::read::flat_merge::raw_output::{RawInput, RawInputStream, merge_raw_float};
 use crate::read::range_cache::implied_time_range_from_exprs;
 use crate::read::scan_region::StreamContext;
-use crate::read::scan_util::{FileScanMetrics, PartitionMetrics};
+use crate::read::scan_util::{
+    FileScanMetrics, PartitionMetrics, PreparationMetrics, SamplesReadMetrics,
+};
 use crate::read::seq_scan::SeqScan;
 use crate::read::series_scan::{RawScanPreparation, raw};
 use crate::read::stream::ScanBatch;

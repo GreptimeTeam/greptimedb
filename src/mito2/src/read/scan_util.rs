@@ -38,8 +38,9 @@ use crate::cache::range_cache::RangeCacheMetricsReport;
 use crate::error::{ComputeArrowSnafu, Result};
 use crate::memtable::MemScanMetrics;
 use crate::metrics::{
-    IN_PROGRESS_SCAN, NarthexMetrics, PRECISE_FILTER_ROWS_TOTAL, READ_BATCHES_RETURN,
-    READ_ROW_GROUPS_TOTAL, READ_ROWS_IN_ROW_GROUP_TOTAL, READ_ROWS_RETURN, READ_STAGE_ELAPSED,
+    IN_PROGRESS_SCAN, PRECISE_FILTER_ROWS_TOTAL, READ_BATCHES_RETURN, READ_ROW_GROUPS_TOTAL,
+    READ_ROWS_IN_ROW_GROUP_TOTAL, READ_ROWS_RETURN, READ_STAGE_ELAPSED, observe_bytes,
+    observe_count, observe_elapsed,
 };
 use crate::read::dedup::{DedupMetrics, DedupMetricsReport};
 use crate::read::flat_merge::{MergeMetrics, MergeMetricsReport};
@@ -865,6 +866,272 @@ impl ScanMetricsSet {
     }
 }
 
+/// Partition totals are plain data. Only a stream-local reporter publishes on drop.
+#[derive(Default)]
+pub(crate) struct NarthexMetrics {
+    preparation: PreparationMetrics,
+    series: SeriesReadMetrics,
+    samples: SamplesReadMetrics,
+}
+
+impl std::fmt::Debug for NarthexMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(r#"{"counts":"#)?;
+        let mut counts = f.debug_map();
+        self.preparation.fmt_counts(&mut counts);
+        self.series.fmt_counts(&mut counts);
+        self.samples.fmt_counts(&mut counts);
+        counts.finish()?;
+
+        f.write_str(r#","bytes":"#)?;
+        let mut bytes = f.debug_map();
+        self.preparation.fmt_bytes(&mut bytes);
+        self.series.fmt_bytes(&mut bytes);
+        self.samples.fmt_bytes(&mut bytes);
+        bytes.finish()?;
+
+        f.write_str(r#","elapsed":"#)?;
+        let mut elapsed = f.debug_map();
+        self.preparation.fmt_elapsed(&mut elapsed);
+        self.series.fmt_elapsed(&mut elapsed);
+        self.samples.fmt_elapsed(&mut elapsed);
+        elapsed.finish()?;
+        f.write_str("}")
+    }
+}
+
+// Keep field declarations, partition sums and verbose output in sync.
+// Byte labels are explicit because ipc_group_read is also a count.
+macro_rules! columnar_metrics {
+    ($name:ident, $reporter:ident, $group:ident {
+        counts: [$($count:ident),* $(,)?],
+        bytes: [$($bytes:ident => $label:literal),* $(,)?],
+        elapsed: [$($time:ident),* $(,)?],
+    }) => {
+        #[derive(Default)]
+        pub(crate) struct $name {
+            $(pub(crate) $count: u64,)*
+            $(pub(crate) $bytes: u64,)*
+            $(pub(crate) $time: Duration,)*
+        }
+
+        impl $name {
+            pub(crate) fn for_scan(metrics: Option<&PartitionMetrics>) -> $reporter {
+                $reporter {
+                    data: Self::default(),
+                    partition: metrics.filter(|m| m.explain_verbose()).cloned(),
+                }
+            }
+
+            fn merge(&mut self, other: &Self) {
+                $(self.$count += other.$count;)*
+                $(self.$bytes += other.$bytes;)*
+                $(self.$time += other.$time;)*
+            }
+
+            fn fmt_counts(&self, map: &mut std::fmt::DebugMap<'_, '_>) {
+                $(if self.$count != 0 {
+                    map.entry(&stringify!($count), &self.$count);
+                })*
+            }
+
+            fn fmt_bytes(&self, map: &mut std::fmt::DebugMap<'_, '_>) {
+                $(if self.$bytes != 0 {
+                    map.entry(&$label, &self.$bytes);
+                })*
+            }
+
+            fn fmt_elapsed(&self, map: &mut std::fmt::DebugMap<'_, '_>) {
+                $(if !self.$time.is_zero() {
+                    map.entry(&stringify!($time), &format_args!(r#""{:?}""#, self.$time));
+                })*
+            }
+        }
+
+        pub(crate) struct $reporter {
+            pub(crate) data: $name,
+            partition: Option<PartitionMetrics>,
+        }
+
+        impl Drop for $reporter {
+            fn drop(&mut self) {
+                if let Some(partition) = &self.partition {
+                    partition.report_columnar(|totals| totals.$group.merge(&self.data));
+                }
+                self.data.observe();
+            }
+        }
+    };
+}
+
+// Stream-local counters avoid contended metric updates for every tiny sample block.
+// Stage durations sum elapsed work within a stream, not CPU time or query wall latency.
+// Stages ending in `_wall` include awaits; concurrent streams can overlap.
+// Preparation components partition the work inside `columnar_prepare_wall`; reader
+// stages (`columnar_series_*`) are nested within preparation's discovery stage.
+// `columnar_prepare_acquire_wall` is per caller and includes waiting for shared
+// preparation, so overlapping caller times must not be summed as execution time.
+// Series decode includes decompression and integrity validation; materialization
+// includes dictionary expansion into projected Arrow arrays. Counters are aggregated
+// per stream/preparation, never labeled by query, file, column name, or series ID.
+columnar_metrics! {
+    PreparationMetrics, PreparationReporter, preparation {
+        counts: [
+            prepare_batch_series,
+            prepare_discovered_rows,
+            prepare_discovery_batches,
+            prepare_duplicate_rows,
+            prepare_executions,
+            prepare_fallback_duplicate_keys,
+            prepare_fallback_readers,
+            prepare_index_readers,
+            prepare_retained_rows,
+            prepare_sample_readers,
+            prepare_selected_rows,
+            prepare_series_indexes,
+            prepare_tag_values,
+            prepare_unique_series,
+            prepare_unsorted_runs,
+        ],
+        bytes: [
+            prepare_encoded_keys_bytes => "prepare_encoded_keys",
+        ],
+        elapsed: [
+            columnar_prepare_acquire_wall,
+            columnar_prepare_candidates,
+            columnar_prepare_compile,
+            columnar_prepare_coverage,
+            columnar_prepare_discovery_wall,
+            columnar_prepare_merge,
+            columnar_prepare_residual,
+            columnar_prepare_schema,
+            columnar_prepare_sort,
+            columnar_prepare_wall,
+        ],
+    }
+}
+
+impl PreparationMetrics {
+    fn observe(&self) {
+        observe_count("prepare_executions", self.prepare_executions);
+        observe_count(
+            "prepare_fallback_duplicate_keys",
+            self.prepare_fallback_duplicate_keys,
+        );
+        observe_count("prepare_fallback_readers", self.prepare_fallback_readers);
+        observe_count("prepare_unique_series", self.prepare_unique_series);
+        observe_bytes("prepare_encoded_keys", self.prepare_encoded_keys_bytes);
+        observe_elapsed(
+            "columnar_prepare_acquire_wall",
+            self.columnar_prepare_acquire_wall,
+        );
+        observe_elapsed(
+            "columnar_prepare_discovery_wall",
+            self.columnar_prepare_discovery_wall,
+        );
+        observe_elapsed("columnar_prepare_wall", self.columnar_prepare_wall);
+    }
+}
+
+columnar_metrics! {
+    SeriesReadMetrics, SeriesReadReporter, series {
+        counts: [
+            series_block_projection,
+            series_blocks_considered,
+            series_blocks_read,
+            series_column_reads,
+            series_columns_served,
+            series_filter_columns,
+            series_parts,
+            series_payload_reads,
+            series_projection_columns,
+            series_rows_examined,
+            series_rows_output,
+            series_time_pruned,
+        ],
+        bytes: [
+            series_payload_fetched_bytes => "series_payload_fetched",
+        ],
+        elapsed: [
+            columnar_series_decode,
+            columnar_series_fetch_wall,
+            columnar_series_filter,
+            columnar_series_materialize,
+            columnar_series_metadata_wall,
+        ],
+    }
+}
+
+impl SeriesReadMetrics {
+    fn observe(&self) {
+        observe_count("series_rows_examined", self.series_rows_examined);
+        observe_count("series_rows_output", self.series_rows_output);
+        observe_bytes("series_payload_fetched", self.series_payload_fetched_bytes);
+        observe_elapsed("columnar_series_decode", self.columnar_series_decode);
+        observe_elapsed(
+            "columnar_series_fetch_wall",
+            self.columnar_series_fetch_wall,
+        );
+    }
+}
+
+columnar_metrics! {
+    SamplesReadMetrics, SamplesReadReporter, samples {
+        counts: [
+            batches,
+            blocks,
+            column_ranges,
+            decoded_rows,
+            float_put_blocks,
+            ipc_flat_batches,
+            ipc_group_read,
+            output_rows,
+            payload_cache_hits,
+            payload_cache_misses,
+            payload_reads,
+        ],
+        bytes: [
+            fetched_bytes => "fetched",
+            ipc_group_read_bytes => "ipc_group_read",
+            requested_bytes => "requested",
+        ],
+        elapsed: [
+            columnar_decode,
+            columnar_ipc_key_and_batch,
+            columnar_key_page_decode,
+            columnar_metadata_wall,
+            columnar_payload_fetch_wall,
+            columnar_sample_adapt,
+            ipc_directory_prune,
+            ipc_directory_unpack,
+            ipc_group_range_wall,
+            samples_part_footer_read,
+            samples_part_index_decode,
+            samples_part_reader,
+        ],
+    }
+}
+
+impl SamplesReadMetrics {
+    fn observe(&self) {
+        observe_count("decoded_rows", self.decoded_rows);
+        observe_count("output_rows", self.output_rows);
+        observe_count("payload_cache_hits", self.payload_cache_hits);
+        observe_count("payload_cache_misses", self.payload_cache_misses);
+        observe_count("payload_reads", self.payload_reads);
+        observe_bytes("fetched", self.fetched_bytes);
+        observe_bytes("ipc_group_read", self.ipc_group_read_bytes);
+        observe_bytes("requested", self.requested_bytes);
+        observe_elapsed("columnar_decode", self.columnar_decode);
+        observe_elapsed("columnar_metadata_wall", self.columnar_metadata_wall);
+        observe_elapsed(
+            "columnar_payload_fetch_wall",
+            self.columnar_payload_fetch_wall,
+        );
+        observe_elapsed("columnar_sample_adapt", self.columnar_sample_adapt);
+    }
+}
+
 struct PartitionMetricsInner {
     region_id: RegionId,
     /// Index of the partition to scan.
@@ -1082,7 +1349,7 @@ impl PartitionMetrics {
         self.record_elapsed_compute(cost);
     }
 
-    pub(crate) fn report_columnar(&self, update: impl FnOnce(&mut NarthexMetrics)) {
+    fn report_columnar(&self, update: impl FnOnce(&mut NarthexMetrics)) {
         let mut set = self.0.metrics.lock().unwrap();
         update(set.narthex_metrics.get_or_insert_default());
     }

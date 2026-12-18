@@ -666,7 +666,7 @@ mod tests {
             part_id: 0,
             offset: 32,
         };
-        let mut metrics = crate::metrics::SeriesReadMetrics::default();
+        let mut metrics = crate::read::scan_util::SeriesReadMetrics::default();
         for (key, rows) in [
             (key, 3),
             (
