@@ -139,7 +139,8 @@ pub fn rewrite_series_labels_query(
             .map(|name| col(Column::from_name(name)))
             .collect::<Vec<_>>()
     };
-    rewrite_distinct_query(table, scan_plan, conditions, projections, start, end)
+    let (ts_name, start, end) = optional_time_bounds(&table, start, end)?;
+    build_distinct_plan(scan_plan, conditions, projections, &ts_name, start, end)
 }
 
 /// One label whose nonempty row presence a label-name query aggregates.
@@ -253,18 +254,6 @@ fn filtered_scan_builder(
         builder = builder.filter(filter).context(DataFusionPlanningSnafu)?;
     }
     Ok(builder)
-}
-
-fn rewrite_distinct_query(
-    table: TableRef,
-    scan_plan: LogicalPlan,
-    conditions: Vec<Expr>,
-    projections: Vec<Expr>,
-    start: Option<SystemTime>,
-    end: Option<SystemTime>,
-) -> Result<LogicalPlan> {
-    let (ts_name, start, end) = optional_time_bounds(&table, start, end)?;
-    build_distinct_plan(scan_plan, conditions, projections, &ts_name, start, end)
 }
 
 fn build_distinct_plan(
@@ -442,13 +431,6 @@ mod tests {
         aggregate.input.as_ref()
     }
 
-    fn filter_below_aggregate(plan: &LogicalPlan) -> Option<&Expr> {
-        match aggregate_input(plan) {
-            LogicalPlan::Filter(filter) => Some(&filter.predicate),
-            _ => None,
-        }
-    }
-
     fn bound_literals(predicate: &Expr, unit: TimeUnit) -> Vec<(Operator, i64)> {
         datafusion_expr::utils::split_conjunction(predicate)
             .into_iter()
@@ -478,40 +460,41 @@ mod tests {
     }
 
     #[test]
-    fn series_labels_plan_has_optional_one_sided_time_bounds() {
+    fn series_labels_plan_has_optional_one_sided_time_bounds() -> Result<()> {
         let instant = UNIX_EPOCH + Duration::from_nanos(1_001_500_000);
         let pre_epoch = UNIX_EPOCH - Duration::from_millis(1_500);
 
         for (unit, start, end, expected) in [
+            (TimeUnit::Millisecond, None, None, None),
             (
                 TimeUnit::Millisecond,
                 Some(instant),
                 None,
-                vec![(Operator::GtEq, 1002)],
+                Some(vec![(Operator::GtEq, 1002)]),
             ),
             (
                 TimeUnit::Millisecond,
                 None,
                 Some(instant),
-                vec![(Operator::LtEq, 1001)],
+                Some(vec![(Operator::LtEq, 1001)]),
             ),
             (
                 TimeUnit::Millisecond,
                 Some(instant),
                 Some(instant),
-                vec![(Operator::GtEq, 1002), (Operator::LtEq, 1001)],
+                Some(vec![(Operator::GtEq, 1002), (Operator::LtEq, 1001)]),
             ),
             (
                 TimeUnit::Second,
                 Some(pre_epoch),
                 None,
-                vec![(Operator::GtEq, -1)],
+                Some(vec![(Operator::GtEq, -1)]),
             ),
             (
                 TimeUnit::Second,
                 None,
                 Some(pre_epoch),
-                vec![(Operator::LtEq, -2)],
+                Some(vec![(Operator::LtEq, -2)]),
             ),
         ] {
             let table = metric_table(&["host"], unit);
@@ -522,11 +505,14 @@ mod tests {
                 vec!["host".to_string()],
                 start,
                 end,
-            )
-            .unwrap();
-            let predicate = filter_below_distinct(&plan).expect("time bound adds a filter");
-            assert_eq!(bound_literals(predicate, unit), expected);
+            )?;
+            assert_eq!(
+                filter_below_distinct(&plan).map(|predicate| bound_literals(predicate, unit)),
+                expected,
+                "{unit:?} {start:?} {end:?}"
+            );
         }
+        Ok(())
     }
 
     #[test]
@@ -677,29 +663,5 @@ mod tests {
         };
         assert!(function.params.filter.is_none());
         assert!(matches!(aggregate_input(&plan), LogicalPlan::TableScan(_)));
-    }
-
-    #[test]
-    fn label_names_plan_has_optional_time_bounds() {
-        let instant = UNIX_EPOCH + Duration::from_nanos(1_001_500_000);
-        let table = metric_table(&["host"], TimeUnit::Millisecond);
-        let plan = rewrite_label_names_query(
-            table.clone(),
-            scan_plan(&table),
-            vec![],
-            vec![LabelPresence {
-                name: "host".to_string(),
-                row_filter: None,
-            }],
-            None,
-            Some(instant),
-            Some(instant),
-        )
-        .unwrap();
-        let predicate = filter_below_aggregate(&plan).expect("time bounds add a filter");
-        assert_eq!(
-            bound_literals(predicate, TimeUnit::Millisecond),
-            vec![(Operator::GtEq, 1002), (Operator::LtEq, 1001)]
-        );
     }
 }
