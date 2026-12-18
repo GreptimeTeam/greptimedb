@@ -224,7 +224,7 @@ impl JsonVectorBuilderState {
 
 /// Returns the fixed v2 Arrow physical type produced from `settings`.
 pub fn json2_physical_data_type(settings: &JsonSettings) -> DataType {
-    let DataType::Struct(fields) = explicit_type(settings).as_arrow_type() else {
+    let DataType::Struct(fields) = explicit_type(settings).as_storage_arrow_type() else {
         unreachable!("JSON2 explicit type must map to Arrow Struct")
     };
     let mut fields = fields
@@ -266,7 +266,7 @@ impl JsonVectorBuilder {
     pub(crate) fn with_settings(settings: &JsonSettings, capacity: usize) -> Self {
         let explicit_type = explicit_type(settings);
         let state = if settings.max_auto_expanded_paths() == Some(0) {
-            let DataType::Struct(fields) = explicit_type.as_arrow_type() else {
+            let DataType::Struct(fields) = explicit_type.as_storage_arrow_type() else {
                 unreachable!("JSON2 explicit type must map to Arrow Struct")
             };
             let struct_type = StructType::from(&fields);
@@ -333,7 +333,7 @@ fn build_explicit(
     preserve_empty_structs: bool,
     mut project: impl FnMut(JsonVariant) -> Result<Option<JsonObjectValue>>,
 ) -> Result<VectorRef> {
-    let DataType::Struct(fields) = explicit_type.as_arrow_type() else {
+    let DataType::Struct(fields) = explicit_type.as_storage_arrow_type() else {
         return UnexpectedSnafu {
             reason: "merged JSON2 type must map to Arrow Struct in JsonVectorBuilder",
         }
@@ -1054,6 +1054,44 @@ mod tests {
     }
 
     #[test]
+    fn test_json2_storage_strings_and_query_views() -> Result<()> {
+        let settings = JsonSettings::default();
+        let mut builder = JsonVectorBuilder::with_settings(&settings, 1);
+        let text = "a string of 00000000 characters";
+        let value = settings.encode(json!({"nested": {"message": text}, "tags": [text]}))?;
+        builder.try_push_value_ref(&value.as_value_ref())?;
+        let query_type = builder.state.native_type().as_arrow_type();
+        let array = builder.try_build()?.to_arrow_array();
+
+        let stored = array.as_struct();
+        let message = &stored["nested"].as_struct()["message"];
+        assert_eq!(
+            stored["tags"].as_list::<i32>().values().data_type(),
+            &DataType::Utf8
+        );
+        assert_eq!(message.data_type(), &DataType::Utf8);
+        // Allow Arrow alignment padding, but catch a retained 16 KiB view block.
+        assert!(message.get_buffer_memory_size() < 1024);
+        assert!(
+            message
+                .to_data()
+                .get_slice_memory_size()
+                .context(ArrowComputeSnafu)?
+                >= text.len()
+        );
+
+        let field = Field::new("data", array.data_type().clone(), true)
+            .with_extension_type(Json2ExtensionType::default());
+        let projected = JsonArray::from(&array).project_to_v2(&field, &query_type)?;
+        let projected = projected.as_struct();
+        let message = &projected["nested"].as_struct()["message"];
+        assert_eq!(message.as_string_view().value(0), text);
+        let tags = projected["tags"].as_list::<i32>().values();
+        assert_eq!(tags.as_string_view().value(0), text);
+        Ok(())
+    }
+
+    #[test]
     fn test_zero_budget_builder_uses_explicit_only_schema_and_remainder() -> Result<()> {
         let settings = JsonSettings::try_new(
             vec![
@@ -1101,6 +1139,7 @@ mod tests {
         }
         let array = builder.to_vector().to_arrow_array();
         assert_eq!(&json2_physical_data_type(&settings), array.data_type());
+        assert_eq!(array.as_struct()["kind"].data_type(), &DataType::Utf8);
         assert_eq!(0, builder.len());
         let structs = array.as_struct();
         assert_eq!(
