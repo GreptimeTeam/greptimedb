@@ -219,7 +219,7 @@ fn select_run(algo: &mut MergeAlgo<RawNode>) -> Result<RawRun<'_>> {
             let before = cursor
                 .columns
                 .primary_key_at(mid)
-                .cmp(&second.first_primary_key())
+                .cmp(second.first_primary_key())
                 .then_with(|| {
                     cursor
                         .columns

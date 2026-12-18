@@ -72,7 +72,7 @@ use crate::series_index::format::{
     self, FormatReader, MergeSamples, SampleKeySelection, SamplesBatch, SamplesFormatReader,
     SamplesReadRequest, SeriesReadRequest,
 };
-use crate::series_index::samples::{MetricDictionary, encode_metric_prefix};
+use crate::series_index::samples::{SampleIds, encode_metric_prefix};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN};
 use crate::sst::file::FileTimeRange;
 
@@ -1181,10 +1181,10 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
                         .map_err(|e| BoxedError::new(invalid(e.to_string())))?;
                 }
                 let index = crate::sst::parquet::flat_format::primary_key_column_index(batch.num_columns());
-                let ids = MetricDictionary::try_new(batch.column(index).as_ref()).map_err(BoxedError::new)?;
+                let ids = SampleIds::new(batch.column(index).as_ref()).map_err(BoxedError::new)?;
                 let mut start = 0;
                 while start < batch.num_rows() {
-                    let (id, end) = ids.run(start, batch.num_rows());
+                    let (id, end) = ids.run(start, batch.num_rows()).map_err(BoxedError::new)?;
                     let identity = SeriesIdentity::Metric(id);
                     if let Some(mut previous) = pending.take() {
                         previous.is_last = previous.identity != identity;

@@ -459,39 +459,24 @@ impl<'a> SampleIds<'a> {
     pub(crate) fn id(&self, row: usize) -> Result<MetricSeriesId> {
         series_id(self.bytes(row)?)
     }
-}
 
-/// Decodes each flat dictionary entry once when crossing into a typed raw series stream.
-pub(crate) struct MetricDictionary {
-    indices: UInt32Array,
-    ids: Vec<MetricSeriesId>,
-}
-
-impl MetricDictionary {
-    pub(crate) fn try_new(keys: &dyn Array) -> Result<Self> {
-        let keys = SampleIds::new(keys)?;
-        let indices = keys
-            .indices
-            .ok_or_else(|| invalid("expected a metric dictionary"))?;
-        require(
-            keys.values.null_count() == 0,
-            "null metric dictionary value",
-        )?;
-        let ids = (0..keys.values.len())
-            .map(|i| series_id(keys.values.value(i)))
-            .collect::<Result<_>>()?;
-        Ok(Self {
-            indices: indices.clone(),
-            ids,
-        })
-    }
-
-    pub(crate) fn run(&self, row: usize, end: usize) -> (MetricSeriesId, usize) {
-        let index = self.indices.value(row);
-        let count = self.indices.values()[row..end]
-            .iter()
-            .take_while(|&&i| i == index)
-            .count();
-        (self.ids[index as usize], row + count)
+    /// Returns the series and exclusive end of its run. Different dictionary
+    /// entries can encode the same ID, including keys with different tag bytes.
+    pub(crate) fn run(&self, row: usize, end: usize) -> Result<(MetricSeriesId, usize)> {
+        let id = self.id(row)?;
+        let mut next = row + 1;
+        while next < end {
+            if let Some(indices) = self.indices {
+                let index = indices.value(next - 1);
+                while next < end && indices.value(next) == index {
+                    next += 1;
+                }
+            }
+            if next == end || self.id(next)? != id {
+                break;
+            }
+            next += 1;
+        }
+        Ok((id, next))
     }
 }

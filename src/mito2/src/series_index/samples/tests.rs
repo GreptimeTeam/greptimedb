@@ -59,6 +59,29 @@ fn metadata() -> RegionMetadataRef {
 }
 
 #[test]
+fn sample_id_runs_compare_ids_across_dictionary_entries() {
+    let a = MetricSeriesId {
+        table_id: 1,
+        tsid: 7,
+    };
+    let b = MetricSeriesId {
+        table_id: 2,
+        tsid: 7,
+    };
+    let values = BinaryArray::from_iter_values([a, a, b].map(encode_metric_prefix));
+    let ids = SampleIds::new(&values).unwrap();
+    assert_eq!(ids.run(0, 3).unwrap(), (a, 2));
+    let keys = DictionaryArray::<UInt32Type>::new(
+        UInt32Array::from(vec![1, 1, 0, 0, 2]),
+        Arc::new(values),
+    );
+    let ids = SampleIds::new(&keys).unwrap();
+    assert_eq!(ids.run(0, 5).unwrap(), (a, 4));
+    assert_eq!(ids.run(1, 3).unwrap(), (a, 3));
+    assert_eq!(ids.run(4, 5).unwrap(), (b, 5));
+}
+
+#[test]
 fn test_narthex_requires_one_value_field() {
     use crate::region::options::RegionOptions;
     use crate::sst::FormatType;
@@ -238,8 +261,10 @@ fn encoded_bulk_retains_only_table_local_tag_columns() {
     let part = writer.finish_memory().unwrap();
     let retained = part.series().size_bytes();
     let raw = keys.iter().map(Vec::len).sum::<usize>();
-    eprintln!("encoded series retain {retained} bytes for {raw} bytes of sparse keys");
-    assert!(retained < raw);
+    assert!(
+        retained < raw,
+        "encoded series retain {retained} bytes for {raw} bytes of sparse keys"
+    );
 }
 
 #[test]

@@ -531,7 +531,7 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
                 .unwrap()
                 .ids()
                 .iter()
-                .map(|key| *key)
+                .copied()
                 .collect::<BTreeSet<_>>();
             assert_eq!(keys, requested);
             assert!(Arc::ptr_eq(

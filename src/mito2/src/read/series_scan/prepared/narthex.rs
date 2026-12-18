@@ -14,7 +14,7 @@
 
 //! Authoritative narthex inputs for scanner-wide series preparation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use datatypes::arrow::array::{ArrayRef, StringBuilder, UInt32Array, UInt64Array};
@@ -295,7 +295,6 @@ struct NarthexSeriesReader {
     metadata: RegionMetadataRef,
     pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     schema: SchemaRef,
-    tags: Vec<(u32, String)>,
     samples: Arc<dyn SamplesFormatReader>,
 }
 
@@ -305,27 +304,28 @@ impl NarthexSeriesReader {
         samples: Arc<dyn SamplesFormatReader>,
         pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     ) -> Result<Self> {
-        let tags: Vec<_> = metadata
+        let tags = metadata
             .primary_key_columns()
             .filter(|column| {
                 ![ReservedColumnId::table_id(), ReservedColumnId::tsid()]
                     .contains(&column.column_id)
             })
-            .map(|column| (column.column_id, column.column_schema.name.clone()))
-            .collect();
+            .map(|column| {
+                crate::sst::with_field_id(
+                    Field::new(&column.column_schema.name, DataType::Utf8, true),
+                    column.column_id,
+                )
+            });
         let mut fields = vec![
             Field::new(TABLE_ID_COLUMN, DataType::UInt32, false),
             Field::new(TSID_COLUMN, DataType::UInt64, false),
             Field::new(ROW_COUNT_COLUMN, DataType::UInt64, false),
         ];
-        fields.extend(tags.iter().map(|(id, name)| {
-            crate::sst::with_field_id(Field::new(name, DataType::Utf8, true), *id)
-        }));
+        fields.extend(tags);
         let schema = Arc::new(Schema::new(fields));
         Ok(Self {
             metadata,
             schema,
-            tags,
             encoded: None,
             samples,
             pool,
@@ -340,7 +340,6 @@ impl FormatReader for NarthexSeriesReader {
 
     fn read(&self, request: SeriesReadRequest) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         let schema = self.schema.clone();
-        let tags = self.tags.clone();
         if let Some(part) = &self.encoded {
             let part = part.clone();
             return Ok(Box::pin(async_stream::try_stream! {
@@ -352,6 +351,7 @@ impl FormatReader for NarthexSeriesReader {
                 }
             }));
         }
+        let (schema, tags) = sparse_projection(&schema, &request)?;
         // Equality on stored string tags can reject sparse keys before decoding the label set.
         // Keep the Arrow predicates for the surviving keys and for other filter types.
         let key_filters = request
@@ -406,9 +406,33 @@ impl FormatReader for NarthexSeriesReader {
     }
 }
 
+fn sparse_projection(
+    schema: &Schema,
+    request: &SeriesReadRequest,
+) -> Result<(SchemaRef, Vec<u32>)> {
+    // Sparse keys belong to a physical region. Materialize only the tags
+    // needed by this logical scan, including filters dropped from its output.
+    let required = request
+        .projection
+        .iter()
+        .map(String::as_str)
+        .chain(request.filters.iter().map(|filter| filter.column_name()))
+        .collect::<HashSet<_>>();
+    let mut projection = vec![0, 1, 2];
+    let mut tags = Vec::new();
+    for (index, field) in schema.fields().iter().enumerate().skip(3) {
+        if required.contains(field.name().as_str()) {
+            projection.push(index);
+            tags.push(crate::series_index::format::field_id(field)?);
+        }
+    }
+    let schema = Arc::new(schema.project(&projection).context(ComputeArrowSnafu)?);
+    Ok((schema, tags))
+}
+
 fn series_batch(
     schema: &SchemaRef,
-    tags: &[(u32, String)],
+    tags: &[u32],
     keys: &[ExactSeriesKey],
     request: &SeriesReadRequest,
 ) -> Result<RecordBatch> {
@@ -422,7 +446,7 @@ fn series_batch(
         else {
             return Err(invalid("narthex series requires sparse keys"));
         };
-        for ((id, _), column) in tags.iter().zip(&mut values) {
+        for (id, column) in tags.iter().zip(&mut values) {
             match decoded.get_or_null(*id) {
                 Value::String(value) => column.append_value(value.as_utf8()),
                 Value::Null => column.append_null(),
@@ -540,9 +564,7 @@ impl SamplesFormatReader for NarthexMemtableReader {
                 let projected = batch.project(&projection).context(ComputeArrowSnafu)?;
                 let mut start = 0;
                 while start < batch.num_rows() {
-                    let id = ids.id(start)?;
-                    let mut end = start + 1;
-                    while end < batch.num_rows() && ids.id(end)? == id { end += 1; }
+                    let (id, end) = ids.run(start, batch.num_rows())?;
                     if request.table_id.is_none_or(|table| id.table_id == table)
                         && request.keys.as_ref().is_none_or(|keys| keys.contains(id)) {
                         yield SamplesBatch::Metric { batch: projected.slice(start, end-start), id };
@@ -570,6 +592,53 @@ mod tests {
     use crate::test_util::{
         TestEnv, flush_region, sparse_metric_create_request, sparse_metric_put,
     };
+
+    #[test]
+    fn sparse_projection_keeps_filter_tags_only_until_filtering() {
+        use common_recordbatch::filter::SimpleFilterEvaluator;
+        use datafusion_expr::{col, lit};
+        let tag = |name, id| crate::sst::with_field_id(Field::new(name, DataType::Utf8, true), id);
+        let schema = Schema::new(vec![
+            Field::new(TABLE_ID_COLUMN, DataType::UInt32, false),
+            Field::new(TSID_COLUMN, DataType::UInt64, false),
+            Field::new(ROW_COUNT_COLUMN, DataType::UInt64, false),
+            tag("unused", 0),
+            tag("host", 1),
+            tag("zone", 2),
+        ]);
+        let request = SeriesReadRequest {
+            projection: vec!["host".into(), TSID_COLUMN.into()],
+            filters: vec![SimpleFilterEvaluator::try_new(&col("zone").eq(lit("west"))).unwrap()],
+            ..Default::default()
+        };
+        let (schema, tags) = sparse_projection(&schema, &request).unwrap();
+        assert_eq!(tags, [1, 2]);
+        assert!(schema.index_of("unused").is_err());
+        let keys = ["east", "west"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, zone)| {
+                let mut bytes = Vec::new();
+                SparsePrimaryKeyCodec::schemaless()
+                    .encode_raw(
+                        10,
+                        i as u64,
+                        [(1, b"api".as_slice()), (2, zone.as_bytes())],
+                        &mut bytes,
+                    )
+                    .unwrap();
+                ExactSeriesKey::from_sparse_key(
+                    &bytes,
+                    &mut mito_codec::row_converter::SparseOffsetsCache::new(),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let batch = series_batch(&schema, &tags, &keys, &request).unwrap();
+        assert_eq!(batch.num_columns(), 2);
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(batch.column(1).as_primitive::<UInt64Type>().value(0), 1);
+    }
 
     #[tokio::test]
     async fn narthex_prepared_raw_reader_applies_admission_sequence_to_both_output_forms() {
