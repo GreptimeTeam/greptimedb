@@ -405,6 +405,32 @@ impl Categorizer {
     }
 }
 
+/// Whether `plan` holds a bare multi-scan `FusedSeries` over one table that the analyzer places
+/// in a region.
+///
+/// Such a node matches its scans independently, so it is correct only when one region owns every
+/// row.
+pub(crate) fn requires_single_region_route(plan: &LogicalPlan) -> DfResult<bool> {
+    plan.exists(|node| {
+        Ok(matches!(
+            node,
+            LogicalPlan::Extension(extension)
+                if extension
+                    .node
+                    .as_any()
+                    .downcast_ref::<FusedSeries>()
+                    .is_some_and(|fused| fused.children().len() > 1)
+                    && matches!(
+                        Categorizer::check_extension_plan(
+                            extension.node.as_ref(),
+                            &AliasMapping::default(),
+                        ),
+                        Commutativity::Commutative
+                    )
+        ))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
