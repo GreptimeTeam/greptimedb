@@ -13,15 +13,22 @@
 // limitations under the License.
 
 use std::mem::size_of;
+use std::ops::Range;
 
 use async_trait::async_trait;
+use fst::Streamer;
 use greptime_proto::v1::index::InvertedIndexMetas;
+use snafu::{OptionExt, ResultExt, ensure};
+
+use crate::inverted_index::format::FST_DIRECTORY;
 
 use crate::bitmap::Bitmap;
-use crate::inverted_index::error::{IndexNotFoundSnafu, Result};
+use crate::inverted_index::error::{
+    DecodeFstSnafu, IndexNotFoundSnafu, InvalidDictionarySnafu, Result,
+};
 use crate::inverted_index::format::reader::{InvertedIndexReadMetrics, InvertedIndexReader};
 use crate::inverted_index::search::fst_apply::{
-    FstApplier, IntersectionFstApplier, KeysFstApplier,
+    BlockApplier, BlockSearch, IntersectionFstApplier, KeysFstApplier,
 };
 use crate::inverted_index::search::fst_values_mapper::ParallelFstValuesMapper;
 use crate::inverted_index::search::index_apply::{
@@ -31,12 +38,19 @@ use crate::inverted_index::search::predicate::Predicate;
 
 type IndexName = String;
 
+struct BlockLookup<'a> {
+    column: usize,
+    search: BlockSearch<'a>,
+    buffer: usize,
+    slice: Range<usize>,
+}
+
 /// `PredicatesIndexApplier` contains a collection of `FstApplier`s, each associated with an index name,
 /// to process and filter index data based on compiled predicates.
 pub struct PredicatesIndexApplier {
     /// A list of `FstApplier`s, each associated with a specific index name
     /// (e.g. a tag field uses its column name as index name)
-    fst_appliers: Vec<(IndexName, Box<dyn FstApplier>)>,
+    fst_appliers: Vec<(IndexName, Box<dyn BlockApplier>)>,
 }
 
 #[async_trait]
@@ -87,11 +101,66 @@ impl IndexApplier for PredicatesIndexApplier {
         }
 
         let fsts = reader.fst_vec(&fst_ranges, metrics.as_deref_mut()).await?;
-        let value_and_meta_vec = fsts
-            .into_iter()
-            .zip(appliers)
-            .map(|(fst, (fst_applier, meta))| (fst_applier.apply(&fst), meta))
-            .collect::<Vec<_>>();
+        let mut value_and_meta_vec = Vec::with_capacity(appliers.len());
+        let mut reads: Vec<Range<u64>> = Vec::new();
+        let mut searches = Vec::new();
+        for (column, (fst, (applier, meta))) in fsts.into_iter().zip(&appliers).enumerate() {
+            if fst.as_fst().fst_type() == 0 {
+                value_and_meta_vec.push((applier.apply(&fst), *meta));
+                continue;
+            }
+            ensure!(
+                fst.as_fst().fst_type() == FST_DIRECTORY,
+                InvalidDictionarySnafu {
+                    reason: "unknown FST type"
+                }
+            );
+            value_and_meta_vec.push((Vec::new(), *meta));
+            let first_read = reads.len();
+            visit_blocks(&fst, meta, |previous, upper, range| {
+                let Some(search) = applier.select(previous, upper) else {
+                    return;
+                };
+                // Assemble adjacent blocks once in the page cache, without reading gaps.
+                if let Some(last) = reads[first_read..].last_mut()
+                    && last.end == range.start
+                {
+                    last.end = range.end;
+                } else {
+                    reads.push(range.clone());
+                }
+                let buffer = reads.len() - 1;
+                let base = reads[buffer].start;
+                searches.push(BlockLookup {
+                    column,
+                    search,
+                    buffer,
+                    slice: (range.start - base) as usize..(range.end - base) as usize,
+                });
+            })?;
+        }
+
+        // Fetch selected blocks across all columns together. Keep one posting
+        // group per column, even for a directory with no matching blocks.
+        if !reads.is_empty() {
+            let buffers = reader.read_vec(&reads, metrics.as_deref_mut()).await?;
+            for lookup in searches {
+                let data = buffers
+                    .get(lookup.buffer)
+                    .and_then(|bytes| bytes.get(lookup.slice))
+                    .context(InvalidDictionarySnafu {
+                        reason: "truncated FST block",
+                    })?;
+                let map = fst::Map::new(data).context(DecodeFstSnafu)?;
+                let values = &mut value_and_meta_vec[lookup.column].0;
+                match lookup.search {
+                    BlockSearch::Keys(keys) => {
+                        values.extend(keys.iter().filter_map(|key| map.get(key)))
+                    }
+                    BlockSearch::Scan(applier) => values.extend(applier.scan(&map)),
+                }
+            }
+        }
 
         let mut mapper = ParallelFstValuesMapper::new(reader);
         let bm_vec = mapper.map_values_vec(&value_and_meta_vec, metrics).await?;
@@ -111,13 +180,64 @@ impl IndexApplier for PredicatesIndexApplier {
 
     /// Returns the memory usage of the applier.
     fn memory_usage(&self) -> usize {
-        let mut size = self.fst_appliers.capacity() * size_of::<(IndexName, Box<dyn FstApplier>)>();
+        let mut size =
+            self.fst_appliers.capacity() * size_of::<(IndexName, Box<dyn BlockApplier>)>();
         for (name, fst_applier) in &self.fst_appliers {
             size += name.capacity();
             size += fst_applier.memory_usage();
         }
         size
     }
+}
+
+fn visit_blocks(
+    directory: &crate::inverted_index::FstMap,
+    meta: &greptime_proto::v1::index::InvertedIndexMeta,
+    mut visit: impl FnMut(Option<&[u8]>, &[u8], Range<u64>),
+) -> Result<()> {
+    directory.as_fst().verify().context(DecodeFstSnafu)?;
+    let mut stream = directory.stream();
+    let mut previous = Vec::new();
+    let root = u64::from(meta.relative_fst_offset);
+    let first_block = root + u64::from(meta.fst_size);
+    let null_end = u64::from(meta.relative_null_bitmap_offset) + u64::from(meta.null_bitmap_size);
+    ensure!(
+        root >= null_end
+            && first_block < meta.inverted_index_size
+            && meta
+                .base_offset
+                .checked_add(meta.inverted_index_size)
+                .is_some(),
+        InvalidDictionarySnafu {
+            reason: "directory outside column"
+        }
+    );
+    let base = meta.base_offset + first_block;
+    let limit = meta.inverted_index_size - first_block;
+    let mut start = 0;
+    while let Some((upper, end)) = stream.next() {
+        ensure!(
+            start < end && end <= limit,
+            InvalidDictionarySnafu {
+                reason: "invalid FST block extent"
+            }
+        );
+        visit(
+            (start != 0).then_some(previous.as_slice()),
+            upper,
+            base + start..base + end,
+        );
+        previous.clear();
+        previous.extend_from_slice(upper);
+        start = end;
+    }
+    ensure!(
+        start == limit,
+        InvalidDictionarySnafu {
+            reason: "incomplete FST directory"
+        }
+    );
+    Ok(())
 }
 
 impl PredicatesIndexApplier {
@@ -179,6 +299,22 @@ mod tests {
     use crate::inverted_index::format::reader::MockInvertedIndexReader;
     use crate::inverted_index::search::fst_apply::MockFstApplier;
 
+    #[test]
+    fn test_directory_uses_u64_block_ends() {
+        let end = 1u64 << 32;
+        let directory = FstMap::from_iter([("a", end), ("b", end + 100)]).unwrap();
+        let meta = InvertedIndexMeta {
+            base_offset: 100,
+            relative_fst_offset: 20,
+            fst_size: 80,
+            inverted_index_size: 100 + end + 100,
+            ..Default::default()
+        };
+        let mut ranges = Vec::new();
+        visit_blocks(&directory, &meta, |_, _, range| ranges.push(range)).unwrap();
+        assert_eq!(ranges, [200..200 + end, 200 + end..300 + end]);
+    }
+
     fn s(s: &'static str) -> String {
         s.to_owned()
     }
@@ -201,7 +337,7 @@ mod tests {
         Arc::new(metas)
     }
 
-    fn key_fst_applier(value: &'static str) -> Box<dyn FstApplier> {
+    fn key_fst_applier(value: &'static str) -> Box<dyn BlockApplier> {
         let mut mock_fst_applier = MockFstApplier::new();
         mock_fst_applier
             .expect_apply()
@@ -433,7 +569,7 @@ mod tests {
 
         assert_eq!(
             applier.memory_usage(),
-            size_of::<(IndexName, Box<dyn FstApplier>)>() + 5 + 100
+            size_of::<(IndexName, Box<dyn BlockApplier>)>() + 5 + 100
         );
     }
 }

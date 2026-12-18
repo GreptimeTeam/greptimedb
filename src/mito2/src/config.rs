@@ -671,6 +671,8 @@ pub enum MemoryThreshold {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct InvertedIndexConfig {
+    /// Write partitioned FSTs for new inverted indexes. Readers always accept both formats.
+    pub experimental_partitioned_fst: bool,
     /// Whether to create the index on flush: automatically or never.
     pub create_on_flush: Mode,
     /// Whether to create the index on compaction: automatically or never.
@@ -694,6 +696,7 @@ impl Default for InvertedIndexConfig {
     #[allow(deprecated)]
     fn default() -> Self {
         Self {
+            experimental_partitioned_fst: false,
             create_on_flush: Mode::Auto,
             create_on_compaction: Mode::Auto,
             apply_on_query: Mode::Auto,

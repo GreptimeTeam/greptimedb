@@ -107,6 +107,13 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Invalid inverted index dictionary: {reason}"))]
+    InvalidDictionary {
+        reason: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to decode fst"))]
     DecodeFst {
         #[snafu(source)]
@@ -257,6 +264,7 @@ impl ErrorExt for Error {
             | UnexpectedOffsetSize { .. }
             | UnexpectedBlobSize { .. }
             | DecodeProto { .. }
+            | InvalidDictionary { .. }
             | DecodeFst { .. }
             | KeysApplierUnexpectedPredicates { .. }
             | CommonIo { .. }

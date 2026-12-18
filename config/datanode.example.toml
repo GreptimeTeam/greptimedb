@@ -811,6 +811,11 @@ apply_on_query = "auto"
 ## - `[size]` e.g. `64MB`: fixed memory threshold
 mem_threshold_on_create = "auto"
 
+## Write partitioned FSTs for new inverted indexes (experimental).
+## Older readers skip this index and log a row count mismatch on indexed queries.
+## Disabling this option leaves existing indexes unchanged.
+experimental_partitioned_fst = false
+
 ## Deprecated, use `region_engine.mito.index.aux_path` instead.
 intermediate_path = ""
 

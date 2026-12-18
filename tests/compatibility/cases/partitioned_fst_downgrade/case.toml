@@ -1,0 +1,11 @@
+name = "partitioned_fst_downgrade"
+reason = "Verify v1.2.x returns matching rows when it skips a partitioned inverted index written by the current datanode."
+introduced_by = "PR #11252"
+topologies = ["distributed"]
+from_range = [">=v1.4.0"]
+to_range = ["=v1.2.0", "=v1.2.1"]
+features = ["downgrade", "inverted_index"]
+owner = "mito2"
+
+[old_config]
+datanode = "partitioned-fst.toml"

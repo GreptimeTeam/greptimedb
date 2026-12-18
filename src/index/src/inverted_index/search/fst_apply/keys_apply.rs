@@ -23,7 +23,7 @@ use crate::inverted_index::error::{
     EmptyPredicatesSnafu, KeysApplierUnexpectedPredicatesSnafu, KeysApplierWithoutInListSnafu,
     ParseRegexSnafu, Result,
 };
-use crate::inverted_index::search::fst_apply::FstApplier;
+use crate::inverted_index::search::fst_apply::{BlockApplier, BlockSearch, FstApplier};
 use crate::inverted_index::search::predicate::Predicate;
 
 /// `KeysFstApplier` is responsible for applying a search using a set of predefined keys
@@ -31,6 +31,14 @@ use crate::inverted_index::search::predicate::Predicate;
 pub struct KeysFstApplier {
     /// A list of keys to be fetched directly from the FstMap.
     keys: Vec<Bytes>,
+}
+
+impl BlockApplier for KeysFstApplier {
+    fn select(&self, previous: Option<&[u8]>, upper: &[u8]) -> Option<BlockSearch<'_>> {
+        let start = previous.map_or(0, |p| self.keys.partition_point(|k| k.as_slice() <= p));
+        let end = self.keys.partition_point(|k| k.as_slice() <= upper);
+        (start < end).then(|| BlockSearch::Keys(&self.keys[start..end]))
+    }
 }
 
 impl FstApplier for KeysFstApplier {
