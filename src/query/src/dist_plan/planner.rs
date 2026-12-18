@@ -580,7 +580,8 @@ impl DistExtensionPlanner {
             // A complete single-region route owns every row, so the table only needs the
             // shape the region-local optimization requires when several regions rely on
             // the retained key.
-            let routed_by_key = same_table
+            let routed_by_key = !single_region
+                && same_table
                 && crate::promql::planner::native::regional_binary_pair_table_matches(
                     table_info.as_ref(),
                     pair,
