@@ -370,7 +370,7 @@ impl IntoResponse for OtlpTraceResponse {
             }
             OtlpTraceResponse::Failure(outcome) => {
                 let status = GoogleRpcStatus {
-                    code: 0,
+                    code: tonic::Code::InvalidArgument as i32,
                     message: outcome.error_message.unwrap_or_default(),
                 };
                 (
