@@ -36,8 +36,6 @@ serde.workspace = true
 serde_json.workspace = true
 snafu.workspace = true
 store-api.workspace = true
-tantivy = { version = "0.26", features = ["zstd-compression"] }
-tantivy-jieba = "0.21"
 tokio.workspace = true
 tokio-util.workspace = true
 uuid.workspace = true

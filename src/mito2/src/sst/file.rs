@@ -44,7 +44,7 @@ use crate::region::options::IndexOptions;
 use crate::sst::file_metadata::MetadataRef;
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::file_ref::{FileReferenceManager, FileReferenceManagerRef};
-use crate::sst::index::fulltext_index::FULLTEXT_BLOOM_VERSION;
+use crate::sst::index::fulltext_index::{FULLTEXT_BLOOM_VERSION, FULLTEXT_NATIVE_VERSION};
 use crate::sst::location;
 use crate::sst::parquet::SstInfo;
 use crate::sst::parquet::writer::SstWriteGuard;
@@ -775,8 +775,8 @@ impl FileMeta {
     /// - Each required whole-column index must be present. Extra whole-column indexes are allowed.
     /// - Each configured JSON path index must be present or have a matching [`JsonPathIndexSkip`]
     ///   for the same column, path, and index type.
-    /// - When the configuration requires Bloom full-text indexing, a built index must meet the
-    ///   minimum Bloom format version, even if the SST also records a skip for that target.
+    /// - A built full-text index must meet the minimum format version of the configured
+    ///   backend, even if the SST also records a skip for that target.
     /// - A built JSON path index whose configuration was removed makes the SST inconsistent.
     ///   A skip left over from a removed configuration is harmless.
     pub fn is_index_consistent_with_region(
@@ -815,7 +815,7 @@ impl FileMeta {
                     if opts.backend == FulltextBackend::Bloom {
                         FULLTEXT_BLOOM_VERSION
                     } else {
-                        0
+                        FULLTEXT_NATIVE_VERSION
                     }
                 });
                 for (kind, required) in [
@@ -2415,8 +2415,17 @@ mod tests {
             file_meta(FULLTEXT_BLOOM_VERSION)
                 .is_index_consistent_with_region(&bloom, &IndexOptions::default())
         );
-        // Tantivy indexes carry no bloom version.
+        // Tantivy blobs record 0; the backend now writes native postings.
         let tantivy = fulltext_column(FulltextBackend::Tantivy);
-        assert!(file_meta(0).is_index_consistent_with_region(&tantivy, &IndexOptions::default()));
+        assert!(!file_meta(0).is_index_consistent_with_region(&tantivy, &IndexOptions::default()));
+        assert!(
+            file_meta(FULLTEXT_NATIVE_VERSION)
+                .is_index_consistent_with_region(&tantivy, &IndexOptions::default())
+        );
+        // Switching a column from native postings to Bloom rebuilds it.
+        assert!(
+            !file_meta(FULLTEXT_NATIVE_VERSION)
+                .is_index_consistent_with_region(&bloom, &IndexOptions::default())
+        );
     }
 }
