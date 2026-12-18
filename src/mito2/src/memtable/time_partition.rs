@@ -64,22 +64,32 @@ impl TimePartition {
         self.memtable.write(kvs)
     }
 
-    /// Writes a record batch to memtable.
-    fn write_record_batch(&self, rb: BulkPart) -> Result<()> {
-        self.memtable.write_bulk(rb)
-    }
-
-    /// Write a partial [BulkPart] according to [TimePartition::time_range].
-    fn write_record_batch_partial(&self, part: &BulkPart) -> Result<()> {
-        let Some(filtered) = filter_record_batch(
+    /// Returns the rows of `part` in [TimePartition::time_range] with the memtable that takes
+    /// them, or `None` if there are none.
+    fn prepare_record_batch_partial(
+        &self,
+        part: &BulkPart,
+    ) -> Result<Option<(MemtableRef, BulkPart)>> {
+        let filtered = filter_record_batch(
             part,
             self.time_range.min_timestamp.value(),
             self.time_range.max_timestamp.value(),
-        )?
-        else {
-            return Ok(());
-        };
-        self.write_record_batch(filtered)
+        )?;
+        Ok(filtered.map(|part| (self.memtable.clone(), part)))
+    }
+}
+
+/// Parts of a write, split by time partition, with the memtables that take them.
+#[derive(Default)]
+pub(crate) struct PreparedWrite(SmallVec<[(MemtableRef, BulkPart); 2]>);
+
+impl PreparedWrite {
+    /// Writes the parts to their memtables.
+    pub(crate) fn install(self) -> Result<()> {
+        for (memtable, part) in self.0 {
+            memtable.write_bulk(part)?;
+        }
+        Ok(())
     }
 }
 
@@ -250,18 +260,7 @@ impl TimePartitions {
     /// It creates new partitions if necessary.
     pub fn write(&self, kvs: &KeyValues) -> Result<()> {
         if let Some(bulk_schema) = &self.bulk_schema {
-            let mut converter = BulkPartConverter::new(
-                &self.metadata,
-                bulk_schema.clone(),
-                kvs.num_rows(),
-                self.primary_key_codec.clone(),
-                // Always store primary keys for bulk mode.
-                true,
-            );
-            converter.append_key_values(kvs)?;
-            let part = converter.convert()?;
-
-            return self.write_bulk_inner(part);
+            return self.prepare_write(kvs, bulk_schema)?.install();
         }
 
         // Get all parts.
@@ -294,28 +293,58 @@ impl TimePartitions {
     /// Writes a bulk part.
     pub fn write_bulk(&self, part: BulkPart) -> Result<()> {
         // Convert the bulk part if bulk_schema is Some
-        let part = if let Some(bulk_schema) = &self.bulk_schema {
-            let converted = crate::memtable::bulk::part::convert_bulk_part(
-                part,
-                &self.metadata,
-                self.primary_key_codec.clone(),
-                bulk_schema.clone(),
-                // Always store primary keys for bulk mode.
-                true,
-            )?;
-            match converted {
-                Some(p) => p,
-                None => return Ok(()),
-            }
-        } else {
-            part
+        let write = match &self.bulk_schema {
+            Some(bulk_schema) => self.prepare_write_bulk(part, bulk_schema)?,
+            None => self.split_bulk_part(part)?,
         };
-
-        self.write_bulk_inner(part)
+        write.install()
     }
 
-    /// Writes a bulk part without converting.
-    fn write_bulk_inner(&self, part: BulkPart) -> Result<()> {
+    /// Returns the schema of the parts that the memtables take, if they use bulk insert.
+    pub(crate) fn bulk_schema(&self) -> Option<&SchemaRef> {
+        self.bulk_schema.as_ref()
+    }
+
+    /// Converts key values to `bulk_schema` and splits them by time partition.
+    pub(crate) fn prepare_write(
+        &self,
+        kvs: &KeyValues,
+        bulk_schema: &SchemaRef,
+    ) -> Result<PreparedWrite> {
+        let mut converter = BulkPartConverter::new(
+            &self.metadata,
+            bulk_schema.clone(),
+            kvs.num_rows(),
+            self.primary_key_codec.clone(),
+            // Always store primary keys for bulk mode.
+            true,
+        );
+        converter.append_key_values(kvs)?;
+        self.split_bulk_part(converter.convert()?)
+    }
+
+    /// Converts a bulk part to `bulk_schema` and splits it by time partition.
+    pub(crate) fn prepare_write_bulk(
+        &self,
+        part: BulkPart,
+        bulk_schema: &SchemaRef,
+    ) -> Result<PreparedWrite> {
+        let converted = crate::memtable::bulk::part::convert_bulk_part(
+            part,
+            &self.metadata,
+            self.primary_key_codec.clone(),
+            bulk_schema.clone(),
+            // Always store primary keys for bulk mode.
+            true,
+        )?;
+        match converted {
+            Some(part) => self.split_bulk_part(part),
+            None => Ok(PreparedWrite::default()),
+        }
+    }
+
+    /// Splits a bulk part by time partition without converting. Creates missing partitions.
+    fn split_bulk_part(&self, part: BulkPart) -> Result<PreparedWrite> {
         let time_type = self
             .metadata
             .time_index_column()
@@ -335,11 +364,17 @@ impl TimePartitions {
 
         if matching_parts.len() == 1 && missing_parts.is_empty() {
             // fast path: all timestamps fall in one time partition.
-            return matching_parts[0].write_record_batch(part);
+            return Ok(PreparedWrite(smallvec![(
+                matching_parts[0].memtable.clone(),
+                part
+            )]));
         }
 
+        let mut write = PreparedWrite::default();
         for matching in matching_parts {
-            matching.write_record_batch_partial(&part)?
+            write
+                .0
+                .extend(matching.prepare_record_batch_partial(&part)?);
         }
 
         for missing in missing_parts {
@@ -347,9 +382,11 @@ impl TimePartitions {
                 let mut inner = self.inner.lock().unwrap();
                 self.get_or_create_time_partition(missing, &mut inner)?
             };
-            new_part.write_record_batch_partial(&part)?;
+            write
+                .0
+                .extend(new_part.prepare_record_batch_partial(&part)?);
         }
-        Ok(())
+        Ok(write)
     }
 
     // Creates or gets parts with given start timestamp.

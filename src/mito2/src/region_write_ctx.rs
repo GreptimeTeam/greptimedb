@@ -17,15 +17,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use api::v1::{BulkWalEntry, Mutation, OpType, Rows, WalEntry, WriteHint};
+use datatypes::arrow::datatypes::SchemaRef;
 use futures::stream::{FuturesUnordered, StreamExt};
 use snafu::ResultExt;
 use store_api::logstore::LogStore;
 use store_api::logstore::provider::Provider;
+use store_api::metadata::RegionMetadataRef;
 use store_api::storage::{RegionId, SequenceNumber};
 
 use crate::error::{Error, Result, UnexpectedSnafu, WriteGroupSnafu};
 use crate::memtable::KeyValues;
 use crate::memtable::bulk::part::BulkPart;
+use crate::memtable::time_partition::PreparedWrite;
 use crate::metrics;
 use crate::region::MitoRegionRef;
 use crate::region::version::{VersionControlData, VersionControlRef, VersionRef};
@@ -328,8 +331,17 @@ impl RegionWriteCtx {
             .written_bytes
             .as_ref()
             .map(|_| mutable_memtable.decoded_bytes());
-        self.write_mutations().await;
-        self.write_bulk().await;
+        let num_writes =
+            self.wal_entry.mutations.len() + self.memtable_mutations.len() + self.bulk_parts.len();
+        match mutable_memtable.partitions().bulk_schema() {
+            Some(bulk_schema) if num_writes > 1 => {
+                self.write_in_sequence_order(bulk_schema).await;
+            }
+            _ => {
+                self.write_mutations().await;
+                self.write_bulk().await;
+            }
+        }
         if let (Some(written_bytes), Some(prev_decoded_bytes)) =
             (&self.written_bytes, prev_decoded_bytes)
         {
@@ -348,30 +360,91 @@ impl RegionWriteCtx {
                 || self.version.options.skip_wal)
     }
 
+    /// Consumes mutations and bulk parts and writes them into memtables that use bulk insert.
+    ///
+    /// Such a memtable may merge the parts it holds at any time. A merge of the writes before and
+    /// after a missing one gives their row the later sequence, which hides what the missing write
+    /// sets. So the writes are prepared concurrently but installed in sequence order.
+    async fn write_in_sequence_order(&mut self, bulk_schema: &SchemaRef) {
+        let mutable_memtable = &self.version.memtables.mutable;
+        let has_bulk_parts = !self.bulk_parts.is_empty();
+        let _timer = has_bulk_parts.then(|| {
+            metrics::REGION_WORKER_HANDLE_WRITE_ELAPSED
+                .with_label_values(&["write_bulk"])
+                .start_timer()
+        });
+
+        // Each write has its sequence, its notifier and the rows to count once it is installed.
+        let mut writes = Vec::new();
+        for (notify, kvs) in take_key_values(
+            &self.version.metadata,
+            &mut self.wal_entry,
+            &mut self.wal_notifiers,
+            &mut self.memtable_mutations,
+        ) {
+            let sequence = kvs.mutation.sequence;
+            let (mutable, bulk_schema) = (mutable_memtable.clone(), bulk_schema.clone());
+            let task = common_runtime::spawn_blocking_global(move || {
+                mutable.partitions().prepare_write(&kvs, &bulk_schema)
+            });
+            writes.push((sequence, notify, 0, task));
+        }
+        for (part, notify) in self.bulk_parts.drain(..).zip(&mut self.bulk_notifiers) {
+            let (sequence, num_rows) = (part.sequence, part.num_rows());
+            let (mutable, bulk_schema) = (mutable_memtable.clone(), bulk_schema.clone());
+            let task = common_runtime::spawn_blocking_global(move || {
+                mutable.partitions().prepare_write_bulk(part, &bulk_schema)
+            });
+            writes.push((sequence, notify, num_rows, task));
+        }
+        writes.sort_by_key(|(sequence, ..)| *sequence);
+
+        let (mut waiting, mut prepared) = (Vec::new(), Vec::new());
+        for (_, notify, num_rows, task) in writes {
+            // First unwrap the result from `spawn` above.
+            match task.await.unwrap() {
+                Ok(write) => {
+                    waiting.push((notify, num_rows));
+                    prepared.push(write);
+                }
+                Err(err) => notify.err = Some(Arc::new(err)),
+            }
+        }
+
+        #[cfg(test)]
+        if has_bulk_parts {
+            test_hooks::pause_before_bulk_install(self.region_id, &self.version_control).await;
+        }
+        let results = common_runtime::spawn_blocking_global(move || {
+            prepared
+                .into_iter()
+                .map(PreparedWrite::install)
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap();
+        for ((notify, num_rows), result) in waiting.into_iter().zip(results) {
+            match result {
+                Ok(()) => self.put_num += num_rows,
+                Err(err) => notify.err = Some(Arc::new(err)),
+            }
+        }
+    }
+
     /// Consumes mutations and writes them into mutable memtables.
     async fn write_mutations(&mut self) {
-        debug_assert_eq!(self.wal_notifiers.len(), self.wal_entry.mutations.len());
-
         if self.failed {
             return;
         }
 
         let mutable_memtable = self.version.memtables.mutable.clone();
 
-        let mut mutations = mem::take(&mut self.wal_entry.mutations)
-            .into_iter()
-            .zip(&mut self.wal_notifiers)
-            .chain(
-                self.memtable_mutations
-                    .iter_mut()
-                    // Keep notifiers in the context until all writes complete.
-                    .map(|(mutation, notify)| (mem::take(mutation), notify)),
-            )
-            .filter_map(|(mutation, notify)| {
-                let kvs = KeyValues::new(&self.version.metadata, mutation)?;
-                Some((notify, kvs))
-            })
-            .collect::<Vec<_>>();
+        let mut mutations = take_key_values(
+            &self.version.metadata,
+            &mut self.wal_entry,
+            &mut self.wal_notifiers,
+            &mut self.memtable_mutations,
+        );
 
         if mutations.len() == 1 {
             if let Err(err) = mutable_memtable.write(&mutations[0].1) {
@@ -486,8 +559,7 @@ impl RegionWriteCtx {
     }
 
     /// Publishes the assigned sequences and entry id to the region's committed
-    /// watermark. Only call after both [`write_mutations`](Self::write_mutations)
-    /// and [`write_bulk`](Self::write_bulk) have completed; a failed context
+    /// watermark. Only call after all writes have completed; a failed context
     /// must not publish.
     fn publish_sequence_and_entry_id(&self) {
         if self.failed {
@@ -501,6 +573,28 @@ impl RegionWriteCtx {
             self.version_control.set_entry_id(self.next_entry_id - 1);
         }
     }
+}
+
+/// Takes the mutations that have rows out of a context, with their notifiers. The notifiers stay
+/// in the context until all writes complete.
+fn take_key_values<'a>(
+    metadata: &RegionMetadataRef,
+    wal_entry: &mut WalEntry,
+    wal_notifiers: &'a mut [WriteNotify],
+    memtable_mutations: &'a mut [(Mutation, WriteNotify)],
+) -> Vec<(&'a mut WriteNotify, KeyValues)> {
+    debug_assert_eq!(wal_notifiers.len(), wal_entry.mutations.len());
+
+    mem::take(&mut wal_entry.mutations)
+        .into_iter()
+        .zip(wal_notifiers)
+        .chain(
+            memtable_mutations
+                .iter_mut()
+                .map(|(mutation, notify)| (mem::take(mutation), notify)),
+        )
+        .filter_map(|(mutation, notify)| Some((notify, KeyValues::new(metadata, mutation)?)))
+        .collect()
 }
 
 /// Test-only hooks to make write ordering races deterministic.
@@ -625,19 +719,37 @@ pub(crate) mod test_hooks {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
 
     use common_recordbatch::DfRecordBatch;
-    use datatypes::arrow::array::{ArrayRef, TimestampMillisecondArray};
-    use datatypes::arrow::datatypes::{DataType, Field, Schema};
+    use datatypes::arrow::array::{
+        ArrayRef, AsArray, Float64Array, Int64Array, StringArray, TimestampMillisecondArray,
+        UInt32Array,
+    };
+    use datatypes::arrow::datatypes::{
+        DataType, Field, Float64Type, Schema, TimestampMillisecondType,
+    };
+    use mito_codec::key_values::KeyValue;
     use prost::Message;
+    use rstest::rstest;
     use store_api::logstore::provider::Provider;
+    use store_api::storage::ColumnId;
     use tokio::sync::oneshot;
 
     use super::*;
     use crate::error::UnexpectedSnafu;
     use crate::memtable::bulk::part::BulkPart;
+    use crate::memtable::bulk::{BulkMemtable, BulkMemtableConfig};
+    use crate::memtable::time_partition::TimePartitions;
     use crate::memtable::time_series::TimeSeriesMemtableBuilder;
+    use crate::memtable::{
+        Memtable, MemtableBuilder, MemtableId, MemtableRanges, MemtableRef, MemtableStats,
+        RangesOptions,
+    };
+    use crate::region::options::MergeMode;
+    use crate::region::version::{VersionBuilder, VersionControl};
+    use crate::test_util::memtable_util::{build_key_values_with_ts_seq_values, metadata_for_test};
     use crate::test_util::version_util::VersionControlBuilder;
 
     #[test]
@@ -1211,5 +1323,305 @@ mod tests {
         ctx.write_memtables().await;
         assert_eq!(vc.committed_sequence(), 0);
         assert_eq!(vc.current().last_sequence, 100);
+    }
+
+    /// Controls the parts written to [ProbedMemtable]s, known by their sequences.
+    #[derive(Debug, Default)]
+    struct Probe {
+        /// The part that waits until this many parts are installed, or until it is released.
+        held: Option<(SequenceNumber, usize)>,
+        refused: Vec<SequenceNumber>,
+        panics: Option<SequenceNumber>,
+        released: AtomicBool,
+        /// Parts in the order in which they were installed, with the merges they started.
+        installed: Mutex<Vec<SequenceNumber>>,
+    }
+
+    /// A `last_non_null` bulk memtable that merges its parts during a write once it has two.
+    #[derive(Debug)]
+    struct ProbedMemtable(BulkMemtable, Arc<Probe>);
+
+    impl Memtable for ProbedMemtable {
+        fn id(&self) -> MemtableId {
+            self.0.id()
+        }
+
+        fn write(&self, kvs: &KeyValues) -> Result<()> {
+            self.0.write(kvs)
+        }
+
+        fn write_one(&self, key_value: KeyValue) -> Result<()> {
+            self.0.write_one(key_value)
+        }
+
+        fn write_bulk(&self, part: BulkPart) -> Result<()> {
+            let (probe, sequence) = (&self.1, part.min_sequence);
+            if let Some((_, others)) = probe.held.filter(|(held, _)| *held == sequence) {
+                while probe.installed.lock().unwrap().len() < others
+                    && !probe.released.load(Ordering::Relaxed)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            assert_ne!(Some(sequence), probe.panics);
+            if probe.refused.contains(&sequence) {
+                return UnexpectedSnafu { reason: "refused" }.fail();
+            }
+            self.0.write_bulk(part)?;
+            probe.installed.lock().unwrap().push(sequence);
+            Ok(())
+        }
+
+        fn ranges(
+            &self,
+            projection: Option<&[ColumnId]>,
+            options: RangesOptions,
+        ) -> Result<MemtableRanges> {
+            self.0.ranges(projection, options)
+        }
+
+        fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+
+        fn freeze(&self) -> Result<()> {
+            self.0.freeze()
+        }
+
+        fn mark_possibly_flushed(&self) {
+            self.0.mark_possibly_flushed()
+        }
+
+        fn is_possibly_flushed(&self) -> bool {
+            self.0.is_possibly_flushed()
+        }
+
+        fn stats(&self) -> MemtableStats {
+            self.0.stats()
+        }
+
+        fn min_sequence(&self) -> SequenceNumber {
+            self.0.min_sequence()
+        }
+
+        fn fork(&self, id: MemtableId, metadata: &RegionMetadataRef) -> MemtableRef {
+            self.0.fork(id, metadata)
+        }
+    }
+
+    impl MemtableBuilder for Arc<Probe> {
+        fn build(&self, id: MemtableId, metadata: &RegionMetadataRef) -> MemtableRef {
+            let config = BulkMemtableConfig {
+                merge_threshold: 2,
+                ..Default::default()
+            };
+            let mode = MergeMode::LastNonNull;
+            let memtable = BulkMemtable::new(id, config, metadata.clone(), None, None, false, mode);
+            memtable.set_unordered_part_threshold(0);
+            Arc::new(ProbedMemtable(memtable, self.clone()))
+        }
+
+        fn use_bulk_insert(&self, _metadata: &RegionMetadataRef) -> bool {
+            true
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Via {
+        Wal,
+        SkipWal,
+        Bulk,
+    }
+
+    /// A context for a region with [ProbedMemtable]s of one day each.
+    struct ProbedRegion {
+        probe: Arc<Probe>,
+        ctx: RegionWriteCtx,
+        waiters: Vec<oneshot::Receiver<Result<usize>>>,
+    }
+
+    impl ProbedRegion {
+        fn new(probe: Probe) -> Self {
+            let metadata = metadata_for_test();
+            let region_id = metadata.region_id;
+            let probe = Arc::new(probe);
+            let mutable = TimePartitions::new(metadata.clone(), Arc::new(probe.clone()), 0, None);
+            let version = VersionBuilder::new(metadata, mutable).build();
+            let ctx = RegionWriteCtx::new(
+                region_id,
+                &Arc::new(VersionControl::new(version)),
+                Provider::raft_engine_provider(region_id.as_u64()),
+                Some(Arc::default()),
+                WriteSource::Request,
+            );
+            Self {
+                probe,
+                ctx,
+                waiters: Vec::new(),
+            }
+        }
+
+        /// Adds a write of the rows at `timestamps` that sets the field `v1` to `value`.
+        fn push(&mut self, via: Via, timestamps: &[i64], value: Option<f64>) {
+            let (tx, rx) = oneshot::channel();
+            let tx = OptionOutputTx::from(tx);
+            self.waiters.push(rx);
+            let num_rows = timestamps.len();
+            if let Via::Bulk = via {
+                let columns: [(&str, ArrayRef); 5] = [
+                    ("k0", Arc::new(StringArray::from(vec!["a"; num_rows]))),
+                    ("k1", Arc::new(UInt32Array::from(vec![0; num_rows]))),
+                    (
+                        "ts",
+                        Arc::new(TimestampMillisecondArray::from(timestamps.to_vec())),
+                    ),
+                    ("v0", Arc::new(Int64Array::from(timestamps.to_vec()))),
+                    ("v1", Arc::new(Float64Array::from(vec![value; num_rows]))),
+                ];
+                let part = BulkPart {
+                    batch: DfRecordBatch::try_from_iter(columns).unwrap(),
+                    min_timestamp: timestamps[0],
+                    max_timestamp: timestamps[num_rows - 1],
+                    timestamp_index: 2,
+                    ..new_bulk_part()
+                };
+                assert!(self.ctx.push_bulk(tx, part, None, false));
+                return;
+            }
+            let metadata = &self.ctx.version.metadata;
+            let (ts, values) = (timestamps.iter().copied(), std::iter::repeat(value));
+            let kvs = build_key_values_with_ts_seq_values(metadata, "a".into(), 0, ts, values, 0);
+            let (put, skip_wal) = (OpType::Put as i32, matches!(via, Via::SkipWal));
+            self.ctx
+                .push_mutation(put, kvs.mutation.rows, None, tx, None, skip_wal);
+        }
+
+        /// Writes the memtables and returns the affected rows, `None` for a failed write.
+        async fn write(&mut self) -> Vec<Option<usize>> {
+            self.ctx.write_memtables().await;
+            self.ctx.wal_notifiers.clear();
+            self.ctx.memtable_mutations.clear();
+            self.ctx.bulk_notifiers.clear();
+            let results = futures::future::join_all(self.waiters.drain(..)).await;
+            results.into_iter().map(|r| r.unwrap().ok()).collect()
+        }
+
+        /// Returns the timestamp and the field `v1` of each memtable, which has one row once its
+        /// parts are merged.
+        fn rows(&self) -> Vec<(i64, f64)> {
+            let mut rows = Vec::new();
+            for memtable in self.ctx.version.memtables.list_memtables() {
+                let ranges = memtable.ranges(None, RangesOptions::default()).unwrap();
+                assert_eq!(1, ranges.ranges.len());
+                let mut iter = ranges.ranges[&0]
+                    .build_record_batch_iter(None, None)
+                    .unwrap();
+                let batch = iter.next().unwrap().unwrap();
+                assert_eq!(1, batch.num_rows());
+                let column = |name| batch.column_by_name(name).unwrap();
+                let ts = column("ts").as_primitive::<TimestampMillisecondType>();
+                let v1 = column("v1").as_primitive::<Float64Type>();
+                rows.push((ts.value(0), v1.value(0)));
+            }
+            rows
+        }
+    }
+
+    /// A merge must not combine the writes before and after one that is still missing: the merged
+    /// row would have the later sequence and the older value.
+    #[rstest]
+    #[case::one_partition(&[0])]
+    #[case::two_partitions(&[0, 86_400_000])]
+    #[tokio::test]
+    async fn test_merge_never_skips_a_write_in_progress(#[case] timestamps: &[i64]) {
+        let num_rows = timestamps.len();
+        let mut region = ProbedRegion::new(Probe {
+            // Each row takes a sequence, so this is the second write. It waits for the parts of
+            // the first and the third.
+            held: Some((1 + num_rows as u64, 2 * num_rows)),
+            ..Default::default()
+        });
+        for value in [Some(1.0), Some(2.0), None] {
+            region.push(Via::Wal, timestamps, value);
+        }
+        region.push(Via::Bulk, timestamps, None);
+
+        // Without the sequence order, the barrier comes after the three mutations. With it, the
+        // barrier comes before any installation, so the second write is released there.
+        let mut barrier = test_hooks::arm_bulk_install_barrier(
+            region.ctx.region_id,
+            region.ctx.version_control.clone(),
+        );
+        let probe = region.probe.clone();
+        let (results, _) = tokio::join!(region.write(), async {
+            barrier.wait_until_reached().await;
+            probe.released.store(true, Ordering::Relaxed);
+            barrier.release();
+        });
+
+        assert_eq!(vec![Some(num_rows); 4], results);
+        let expected: Vec<_> = timestamps.iter().map(|ts| (*ts, 2.0)).collect();
+        assert_eq!(expected, region.rows());
+    }
+
+    #[tokio::test]
+    async fn test_writes_of_all_kinds_install_in_sequence_order() {
+        let mut region = ProbedRegion::new(Probe::default());
+        for (via, value) in [
+            (Via::Wal, Some(1.0)),
+            (Via::Bulk, Some(2.0)),
+            (Via::Wal, None),
+            (Via::SkipWal, Some(3.0)),
+            (Via::Wal, None),
+            (Via::Bulk, Some(4.0)),
+            (Via::SkipWal, None),
+            (Via::Bulk, None),
+        ] {
+            region.push(via, &[0], value);
+        }
+        assert_eq!(vec![Some(1); 8], region.write().await);
+        let expected: Vec<_> = (1..=8).collect();
+        assert_eq!(expected, *region.probe.installed.lock().unwrap());
+        assert_eq!(vec![(0, 4.0)], region.rows());
+        assert_eq!(8, region.ctx.put_num);
+    }
+
+    #[tokio::test]
+    async fn test_failed_write_leaves_the_others() {
+        let mut region = ProbedRegion::new(Probe {
+            refused: vec![2, 4],
+            ..Default::default()
+        });
+        for via in [Via::Wal, Via::SkipWal, Via::Wal, Via::Bulk, Via::Bulk] {
+            region.push(via, &[0], Some(1.0));
+        }
+        // The third write fails before it reaches a memtable, as `k0` is a string.
+        let rows = region.ctx.wal_entry.mutations[1].rows.as_mut().unwrap();
+        rows.rows[0].values[0] = crate::test_util::ts_ms_value(0);
+
+        assert_eq!([Some(1), None, None, None, Some(1)], *region.write().await);
+        assert_eq!(vec![1, 5], *region.probe.installed.lock().unwrap());
+        // Mutations count when they enter the context, bulk parts when they are installed.
+        assert_eq!(4, region.ctx.put_num);
+        let bytes = region.ctx.version.memtables.mutable.decoded_bytes();
+        let written_bytes = region.ctx.written_bytes.unwrap();
+        assert_eq!(bytes as u64, written_bytes.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn test_panic_is_not_reported_as_written() {
+        let mut region = ProbedRegion::new(Probe {
+            panics: Some(2),
+            ..Default::default()
+        });
+        for via in [Via::Wal, Via::Wal, Via::Bulk] {
+            region.push(via, &[0], Some(1.0));
+        }
+        let mut ctx = region.ctx;
+        let write = tokio::spawn(async move { ctx.write_memtables().await });
+        assert!(write.await.unwrap_err().is_panic());
+        for waiter in region.waiters {
+            assert!(waiter.await.unwrap().is_err());
+        }
     }
 }
