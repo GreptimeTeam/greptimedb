@@ -158,10 +158,20 @@ const TAGS_START_OFFSET: usize = COLUMN_ID_ENCODE_SIZE + 5 + COLUMN_ID_ENCODE_SI
 /// sparse key. Columnar merges need the same whole-label cutoff as `encode_to_vec`
 /// without materializing the key. Labels must be in encoding order.
 pub fn sparse_key_size<'a>(labels: impl Iterator<Item = &'a str>) -> (usize, usize) {
+    sparse_key_size_from_lengths(labels.map(str::len))
+}
+
+/// Returns the sparse key size and count of whole labels that fit, given the
+/// non-null value byte lengths in encoding order. Includes the fixed prefix.
+/// This accounts for encoding padding without inspecting UTF-8 or allocating a key.
+pub fn sparse_key_size_from_lengths(lengths: impl Iterator<Item = usize>) -> (usize, usize) {
     let mut bytes = TAGS_START_OFFSET;
     let mut count = 0;
-    for label in labels {
-        let len = encoded_label_len(label.len());
+    for length in lengths {
+        if length > MAX_SPARSE_KEY_BYTES {
+            break;
+        }
+        let len = encoded_label_len(length);
         if len > MAX_SPARSE_KEY_BYTES - bytes {
             break;
         }
@@ -1037,6 +1047,32 @@ mod tests {
             )
             .unwrap();
         assert_eq!(appended, expected);
+    }
+
+    #[test]
+    fn sparse_lengths_match_raw_encoding_and_stop_before_oversized_values() {
+        let codec = SparsePrimaryKeyCodec::schemaless();
+        let values = ["", "雪", "12345678", "123456789"];
+        let mut encoded = Vec::new();
+        codec
+            .encode_raw(
+                42,
+                7,
+                values
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| (i as u32 + 1, v.as_bytes())),
+                &mut encoded,
+            )
+            .unwrap();
+        assert_eq!(
+            sparse_key_size_from_lengths(values.iter().map(|v| v.len()).chain([usize::MAX, 1])),
+            (encoded.len(), values.len())
+        );
+        assert_eq!(
+            sparse_key_size_from_lengths([usize::MAX].into_iter()),
+            (TAGS_START_OFFSET, 0)
+        );
     }
 
     #[test]
