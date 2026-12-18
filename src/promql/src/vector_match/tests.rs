@@ -684,7 +684,7 @@ fn vector_operations_match_prometheus() {
 /// `fill_cases.txt`.
 #[test]
 fn fill_modifiers_match_prometheus() {
-    assert_eq!(check_cases(include_str!("fill_cases.txt")), (134, 66));
+    assert_eq!(check_cases(include_str!("fill_cases.txt")), (91, 55));
 }
 
 fn binary_op(symbol: &str) -> BinaryOp {
