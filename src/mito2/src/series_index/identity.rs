@@ -207,9 +207,15 @@ impl fmt::Debug for Hex<'_> {
 }
 
 /// Maps tag column IDs to their positions in schema order.
-/// Dense IDs use at most two slots per tag, even when IDs start far from zero.
 pub(crate) enum TagOrdinals {
-    Dense { first: ColumnId, slots: Vec<u32> },
+    /// Direct lookup with at most two slots per tag.
+    Dense {
+        /// Lowest tag ID, used as the offset for slot zero.
+        first: ColumnId,
+        /// Schema ordinals indexed by ID minus `first`. Holes contain `u32::MAX`.
+        slots: Vec<u32>,
+    },
+    /// Store only present IDs when a dense lookup would be too large.
     Sparse(HashMap<ColumnId, usize>),
 }
 
@@ -217,8 +223,12 @@ impl TagOrdinals {
     pub(crate) fn new(ids: impl ExactSizeIterator<Item = ColumnId> + Clone) -> Self {
         let first = ids.clone().min().unwrap_or(0);
         let span = u64::from(ids.clone().max().unwrap_or(0) - first) + 1;
-        // Reserve u32::MAX for holes in an otherwise compact range.
-        if span > u32::MAX as u64 || ids.len() > u32::MAX as usize || span > 2 * ids.len() as u64 {
+        // The full u32 ID range would need 2^32 slots.
+        let span_fits = span <= u32::MAX as u64;
+        // The last zero-based ordinal must stay below the u32::MAX hole marker.
+        let ordinals_fit = ids.len() <= u32::MAX as usize;
+        // Fall back to the map if more than half the slots would be empty.
+        if !span_fits || !ordinals_fit || span > 2 * ids.len() as u64 {
             return Self::Sparse(ids.enumerate().map(|(i, id)| (id, i)).collect());
         }
         let mut slots = vec![u32::MAX; span as usize];
@@ -229,7 +239,7 @@ impl TagOrdinals {
     }
 
     #[inline]
-    pub(super) fn get(&self, id: ColumnId) -> Option<usize> {
+    pub(crate) fn get(&self, id: ColumnId) -> Option<usize> {
         match self {
             Self::Dense { first, slots } => {
                 let value = *slots.get(id.checked_sub(*first)? as usize)?;
@@ -386,6 +396,19 @@ mod tests {
         assert!(matches!(high, TagOrdinals::Dense { .. }));
         assert_eq!(high.get(u32::MAX), Some(0));
         assert_eq!(high.get(u32::MAX - 1), Some(1));
+    }
+
+    #[test]
+    fn tag_ordinals_allow_at_most_two_slots_per_tag() {
+        let dense = TagOrdinals::new([0, 3].into_iter());
+        assert!(matches!(dense, TagOrdinals::Dense { .. }));
+        assert_eq!(dense.get(3), Some(1));
+
+        let sparse = TagOrdinals::new([0, 4].into_iter());
+        assert!(matches!(sparse, TagOrdinals::Sparse(_)));
+        assert_eq!(sparse.get(0), Some(0));
+        assert_eq!(sparse.get(1), None);
+        assert_eq!(sparse.get(4), Some(1));
     }
 
     #[test]
