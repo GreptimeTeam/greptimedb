@@ -27,6 +27,7 @@ use datatypes::schema::FulltextBackend;
 use datatypes::vectors::VectorRef;
 use index::fulltext_index::create::{BloomFilterFulltextIndexCreator, FulltextIndexCreator};
 use index::fulltext_index::native::{MAX_TERM_BUDGET, MIN_TERM_BUDGET};
+use index::fulltext_index::{Config, KEY_FULLTEXT_CONFIG};
 use index::target::IndexTarget;
 use puffin::blob_metadata::CompressionCodec;
 use puffin::puffin_manager::{PuffinWriter, PutOptions};
@@ -37,7 +38,7 @@ use store_api::storage::{ConcreteDataType, FileId};
 use crate::error::{
     CastVectorSnafu, ComputeArrowSnafu, DataTypeMismatchSnafu, FulltextFinishSnafu,
     FulltextPushTextSnafu, IndexOptionsSnafu, InvalidRecordBatchSnafu, OperateAbortedIndexSnafu,
-    PuffinAddBlobSnafu, Result,
+    PuffinAddBlobSnafu, Result, SerdeJsonSnafu,
 };
 use crate::read::Batch;
 use crate::sst::index::TYPE_FULLTEXT_INDEX;
@@ -130,13 +131,14 @@ impl FulltextIndexer {
             ));
 
             let inner = match options.backend {
-                FulltextBackend::Tantivy => {
-                    AltFulltextCreator::Native(Some(NativeIndexBuilder::new(
+                FulltextBackend::Tantivy => AltFulltextCreator::Native(
+                    Some(NativeIndexBuilder::new(
                         options.case_sensitive,
                         native_budget,
                         temp_file_provider,
-                    )))
-                }
+                    )),
+                    config,
+                ),
                 FulltextBackend::Bloom => {
                     let creator = BloomFilterFulltextIndexCreator::new(
                         config,
@@ -516,8 +518,9 @@ impl SingleCreator {
 /// The index a target writes, chosen by its backend.
 #[allow(clippy::large_enum_variant)]
 enum AltFulltextCreator {
-    /// `None` once finished.
-    Native(Option<NativeIndexBuilder>),
+    /// `None` once finished. The config is published as a blob property for
+    /// index metadata listing.
+    Native(Option<NativeIndexBuilder>, Config),
     /// The target's data did not fit the native index; the file has no index for it.
     Skipped,
     Bloom(BloomFilterFulltextIndexCreator),
@@ -526,7 +529,7 @@ enum AltFulltextCreator {
 impl AltFulltextCreator {
     async fn push_text(&mut self, text: &str, target: &IndexTarget) -> Result<()> {
         match self {
-            Self::Native(slot) => {
+            Self::Native(slot, _) => {
                 let Some(builder) = slot else {
                     return Ok(());
                 };
@@ -551,7 +554,7 @@ impl AltFulltextCreator {
 
     fn memory_usage(&self) -> usize {
         match self {
-            Self::Native(builder) => builder.as_ref().map_or(0, |b| b.memory_usage()),
+            Self::Native(builder, _) => builder.as_ref().map_or(0, |b| b.memory_usage()),
             Self::Skipped => 0,
             Self::Bloom(creator) => creator.memory_usage(),
         }
@@ -565,10 +568,14 @@ impl AltFulltextCreator {
     ) -> Result<ByteCount> {
         let target_key = target.encode();
         match self {
-            Self::Native(slot) => {
+            Self::Native(slot, config) => {
                 let Some(builder) = slot else {
                     return Ok(0);
                 };
+                let properties = HashMap::from([(
+                    KEY_FULLTEXT_CONFIG.to_string(),
+                    serde_json::to_string(config).context(SerdeJsonSnafu)?,
+                )]);
                 let blob = builder.finish().await?;
                 let skipped = blob.is_none();
                 let written = match blob {
@@ -578,7 +585,7 @@ impl AltFulltextCreator {
                             blob,
                             // Frames are already compressed.
                             PutOptions { compression: None },
-                            Default::default(),
+                            properties,
                         )
                         .await
                         .context(PuffinAddBlobSnafu),
@@ -606,7 +613,7 @@ impl AltFulltextCreator {
 
     async fn abort(&mut self, target: &IndexTarget) {
         match self {
-            Self::Native(slot) => {
+            Self::Native(slot, _) => {
                 if let Some(mut builder) = slot.take()
                     && let Err(err) = builder.cleanup().await
                 {
