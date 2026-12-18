@@ -1985,10 +1985,10 @@ impl PromPlanner {
         // column is the appended one, and no shape needs refusing.
         //
         // Catch the shape refusals before choosing native execution: errors raised during physical
-        // planning cannot fall back. This includes unsupported aggregates and `topk`, `limitk` or
-        // CountValues groupings; it does not cover data-dependent errors raised while executing the
-        // tree. A plan split over regions commits to the fused node without the split or a segment
-        // above it, so it checks itself the same way before that choice.
+        // planning cannot fall back. This includes unsupported aggregates and `topk`/`bottomk`,
+        // `limitk` or `count_values` groupings; it does not cover data-dependent errors raised while
+        // executing the tree. A plan split over regions commits to the fused node without the split
+        // or a segment above it, so it checks itself the same way before that choice.
         if (multi_input || per_source_inputs) && !native_tree_supported(&tree) {
             return Ok(declined("runtime_refuses_the_tree"));
         }
@@ -2707,8 +2707,9 @@ fn fused_output_schema(
         .context(DataFusionPlanningSnafu)
 }
 
-/// The two trees an isolated candidate ranking runs in: the candidate `topk` that ranks whole
-/// series on one source partition, and the same ranking over the evaluated candidate union.
+/// The two trees an isolated candidate ranking runs in: the candidate `topk` or `bottomk` ranking,
+/// with the query's grouping and `k`, that ranks whole series on one source partition, and the
+/// same ranking over the evaluated candidate union.
 fn isolated_candidate_trees(
     tree: &NativeTree,
 ) -> std::result::Result<Option<(NativeTree, NativeTree)>, DataFusionError> {

@@ -413,8 +413,8 @@ impl Categorizer {
 ///
 /// The candidate's expression shape alone is not a placement proof: it must publish an evaluated
 /// series frame to a parent fused ranking consuming it as its only input and ranking the same
-/// fixed ungrouped `topk` over that frame. A ranking without this direct paired parent stays
-/// non-commutative.
+/// fixed `topk` or `bottomk` over that frame, with the same direction, grouping and `k`. A ranking
+/// without this direct paired parent stays non-commutative.
 pub(crate) fn paired_isolated_candidate(candidate: &LogicalPlan, parent: &LogicalPlan) -> bool {
     let (LogicalPlan::Extension(candidate_ext), LogicalPlan::Extension(parent_ext)) =
         (candidate, parent)

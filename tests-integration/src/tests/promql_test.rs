@@ -8207,10 +8207,10 @@ async fn distributed_native_promql_regional_topk_ranks_across_two_owners() {
         ) ENGINE=metric WITH ('on_physical_table'='dist_native_topk_phy');
         INSERT INTO dist_native_topk (host, site, ts, val) VALUES
             ('a', 'west', 0, 100), ('a', 'west', 60000, 70), ('a', 'west', 120000, 200), ('a', 'west', 180000, 50),
-            ('b', 'west', 0, 80), ('b', 'west', 60000, 60), ('b', 'west', 120000, 195), ('b', 'west', 180000, 50),
+            ('b', 'east', 0, 80), ('b', 'east', 60000, 60), ('b', 'east', 120000, 195), ('b', 'east', 180000, 50),
             ('c', 'west', 0, 60), ('c', 'west', 60000, 50), ('c', 'west', 120000, 10), ('c', 'west', 180000, 10),
             ('x', 'east', 0, 90), ('x', 'east', 60000, 85), ('x', 'east', 120000, 150), ('x', 'east', 180000, 90),
-            ('y', 'east', 0, 10), ('y', 'east', 60000, 120), ('y', 'east', 120000, 140), ('y', 'east', 180000, 'NaN'::double)
+            ('y', 'west', 0, 10), ('y', 'west', 60000, 120), ('y', 'west', 120000, 140), ('y', 'west', 180000, 'NaN'::double)
         "#,
         QueryContext::arc(),
     )
@@ -8241,11 +8241,11 @@ async fn distributed_native_promql_regional_topk_ranks_across_two_owners() {
         (0, labels("a", "west"), 100.0),
         (120_000, labels("a", "west"), 200.0),
         (180_000, labels("a", "west"), 50.0),
-        (120_000, labels("b", "west"), 195.0),
+        (120_000, labels("b", "east"), 195.0),
         (0, labels("x", "east"), 90.0),
         (60_000, labels("x", "east"), 85.0),
         (180_000, labels("x", "east"), 90.0),
-        (60_000, labels("y", "east"), 120.0),
+        (60_000, labels("y", "west"), 120.0),
     ];
     assert_eq!(
         expected, rows,
@@ -8387,6 +8387,175 @@ async fn distributed_native_promql_regional_topk_ranks_across_two_owners() {
             candidate_values.iter().sum::<u64>(),
             "{sql}: datanode {datanode_id} must rank its owner's series with topk(2) and ship two \
              candidates per timestamp: {candidate_values:?}"
+        );
+    }
+
+    for (expression, reference, vector) in [
+        (
+            "bottomk by (site) (1.5, dist_native_topk)",
+            "bottomk by (site) (1.5, abs(dist_native_topk))",
+            "Vector: bottomk 1.5 by [site]",
+        ),
+        (
+            "topk without (host) (1, dist_native_topk)",
+            "topk without (host) (1, abs(dist_native_topk))",
+            "Vector: topk 1 without [host]",
+        ),
+        (
+            "topk(0.5, dist_native_topk)",
+            "topk(0.5, abs(dist_native_topk))",
+            "Vector: topk 0.5 by []",
+        ),
+    ] {
+        for observer in datanode_observer_map.values() {
+            observer.clear();
+        }
+        frontend_observer.clear();
+        let sql = format!("TQL EVAL (0, 180, '60s') {expression}");
+        let output = instance
+            .do_query(&sql, native_query_context(true, 2))
+            .await
+            .remove(0)
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        let (_, distributed_rows) = native_labelled_rows(output).await;
+
+        let frontend_plan = frontend_observer.root_plan();
+        let frontend_fused =
+            find_plan_node(&frontend_plan, "FusedSeriesExec").unwrap_or_else(|| {
+                panic!(
+                    "{sql}: the frontend must run the global ranking: {}",
+                    display_plan_tree(&frontend_plan)
+                )
+            });
+        let frontend_display = datafusion::physical_plan::displayable(frontend_fused.as_ref())
+            .one_line()
+            .to_string();
+        assert!(
+            frontend_display.contains(vector)
+                && frontend_display.contains("Input: evaluated samples source=0")
+                && !frontend_display.contains("Instant"),
+            "{sql}: the frontend ranks the region candidates once, globally: {frontend_display}"
+        );
+        assert_eq!(
+            native_plan_shape(&frontend_plan).regions_per_scan,
+            vec![2],
+            "{sql}: the merge scan reads both owners: {}",
+            display_plan_tree(&frontend_plan)
+        );
+        for (datanode_id, observer) in &datanode_observer_map {
+            assert!(
+                !observer.all_plans().is_empty(),
+                "{sql}: datanode {datanode_id} must serve a region"
+            );
+            let region_plan = observer.root_plan();
+            let candidate = find_plan_node(&region_plan, "FusedSeriesExec").unwrap_or_else(|| {
+                panic!(
+                    "{sql}: datanode {datanode_id} must run the regional candidate ranking: {}",
+                    display_plan_tree(&region_plan)
+                )
+            });
+            let candidate_display = datafusion::physical_plan::displayable(candidate.as_ref())
+                .one_line()
+                .to_string();
+            assert!(
+                candidate_display.contains("FusedSeriesExec: (output: series_frame)")
+                    && candidate_display.contains(vector)
+                    && candidate_display.contains("Instant")
+                    && candidate_display.contains("Input: raw samples source=0")
+                    && !candidate_display.contains("Input: evaluated samples"),
+                "{sql}: datanode {datanode_id} runs the candidate ranking over its own raw series: \
+                 {candidate_display}"
+            );
+        }
+
+        for observer in datanode_observer_map.values() {
+            observer.clear();
+        }
+        frontend_observer.clear();
+        let reference_sql = format!("TQL EVAL (0, 180, '60s') {reference}");
+        let reference_output = instance
+            .do_query(&reference_sql, native_query_context(true, 2))
+            .await
+            .remove(0)
+            .unwrap_or_else(|error| panic!("{reference_sql}: {error:?}"));
+        let (_, reference_rows) = native_labelled_rows(reference_output).await;
+
+        let reference_plan = frontend_observer.root_plan();
+        let mut reference_displays = Vec::new();
+        for node in native_plan_nodes(&reference_plan) {
+            if node.name() == "FusedSeriesExec" {
+                reference_displays.push(
+                    datafusion::physical_plan::displayable(node.as_ref())
+                        .one_line()
+                        .to_string(),
+                );
+            }
+        }
+        assert_eq!(
+            reference_displays
+                .iter()
+                .filter(|display| display.contains(vector))
+                .count(),
+            1,
+            "{reference_sql}: abs leaves one ranking stage on the frontend: {reference_displays:?}"
+        );
+        assert!(
+            reference_displays
+                .iter()
+                .any(|display| display.contains("Map: abs")),
+            "{reference_sql}: abs is evaluated natively: {reference_displays:?}"
+        );
+        assert_eq!(
+            native_plan_shape(&reference_plan).regions_per_scan,
+            vec![2],
+            "{reference_sql}: the single-stage plan reads both owners: {}",
+            display_plan_tree(&reference_plan)
+        );
+        for (datanode_id, observer) in &datanode_observer_map {
+            let plans = observer.all_plans();
+            assert!(
+                !plans.is_empty(),
+                "{reference_sql}: datanode {datanode_id} must serve a region"
+            );
+            for plan in &plans {
+                assert!(
+                    find_plan_node(plan, "FusedSeriesExec").is_none(),
+                    "{reference_sql}: datanode {datanode_id} must not run a candidate ranking: {}",
+                    display_plan_tree(plan)
+                );
+            }
+            let region_plan = observer.root_plan();
+            assert!(
+                find_plan_node(&region_plan, "RawSeriesSourceExec").is_some()
+                    && find_plan_node(&region_plan, "SeriesScanExec").is_some(),
+                "{reference_sql}: datanode {datanode_id} ships raw series to the frontend: {}",
+                display_plan_tree(&region_plan)
+            );
+        }
+
+        let strip_name = |rows: Vec<(i64, BTreeMap<String, String>, f64)>| {
+            rows.into_iter()
+                .map(|(at, mut labels, value)| {
+                    let name = labels.remove("__name__");
+                    assert_eq!(
+                        name.as_deref(),
+                        Some("dist_native_topk"),
+                        "{sql}: the ranking keeps the metric name: {labels:?}"
+                    );
+                    (at, labels, value)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            reference_rows
+                .iter()
+                .all(|(_, labels, _)| !labels.contains_key("__name__")),
+            "{reference_sql}: abs answers no metric name: {reference_rows:?}"
+        );
+        assert_eq!(
+            strip_name(distributed_rows),
+            reference_rows,
+            "{sql} must match single-stage native {reference}"
         );
     }
 }
