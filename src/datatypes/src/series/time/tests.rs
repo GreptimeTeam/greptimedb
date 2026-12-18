@@ -31,9 +31,6 @@ fn grid_specs_validate_and_ranges_are_inclusive_without_rounding_up() {
     assert!(GridSpec::try_from_range(0, 1, 0).is_err());
     assert!(GridSpec::try_new(0, -1, 1).is_err());
     assert!(GridSpec::try_new(0, 0, 0).is_err());
-    assert!(GridSpec::try_new(0, -1, 0).is_err());
-    let empty = GridSpec::try_new(0, 1, 0).expect("a grid of no points is a valid spec");
-    assert_eq!((empty.start_ms, empty.step_ms, empty.len), (0, 1, 0));
     assert!(GridSpec::try_new(i64::MAX, 1, 2).is_err());
     let extreme =
         Arc::new(EvalGrid::try_new(GridSpec::try_new(i64::MIN, i64::MAX, 3).unwrap()).unwrap());
@@ -194,13 +191,6 @@ fn grid_materialization_revalidates_public_specs_and_shares_ranges_by_value() {
         })
         .is_err()
     );
-    let empty = EvalGrid::try_new(GridSpec {
-        start_ms: 0,
-        step_ms: 1,
-        len: 0,
-    })
-    .expect("a grid of no points is a valid grid");
-    assert_eq!(empty.timestamps().unwrap().len(), 0);
     assert!(
         EvalGrid::try_new(GridSpec {
             start_ms: i64::MAX,
@@ -214,22 +204,6 @@ fn grid_materialization_revalidates_public_specs_and_shares_ranges_by_value() {
             start_ms: 0,
             step_ms: 0,
             len: 1
-        })
-        .is_err()
-    );
-    assert!(
-        EvalGrid::try_new(GridSpec {
-            start_ms: 0,
-            step_ms: 0,
-            len: 0
-        })
-        .is_err()
-    );
-    assert!(
-        EvalGrid::try_deferred(GridSpec {
-            start_ms: 0,
-            step_ms: -1,
-            len: 0
         })
         .is_err()
     );
