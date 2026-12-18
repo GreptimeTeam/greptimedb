@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -410,7 +410,7 @@ impl RegionWriteCtx {
 
         let mut waiting = Vec::new();
         // The parts of each memtable with the indices of their writes in `waiting`.
-        let mut parts_by_memtable: HashMap<_, Vec<_>> = HashMap::new();
+        let mut parts_by_memtable: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for ((notify, num_rows), result) in waiters.into_iter().zip(prepared) {
             match result.unwrap() {
                 Ok(parts) => {
