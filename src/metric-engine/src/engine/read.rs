@@ -25,7 +25,7 @@ use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder, RegionMetadataR
 use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
 use store_api::region_engine::{RegionEngine, RegionScannerRef};
 use store_api::sketch::{SketchReader, SketchRequest, SketchResponse};
-use store_api::storage::{RegionId, ScanRequest, SequenceNumber};
+use store_api::storage::{MetadataTagScan, RegionId, ScanRequest, SequenceNumber};
 
 use crate::engine::{MetricEngine, MetricEngineInner};
 use crate::error::{
@@ -222,6 +222,11 @@ impl MetricEngineInner {
             .filters
             .push(self.table_id_filter(logical_region_id));
 
+        if let Some(MetadataTagScan::Physical) = request.metadata_tag_scan {
+            request.metadata_tag_scan =
+                Some(MetadataTagScan::Logical(logical_region_id.table_id()));
+        }
+
         Ok(request)
     }
 
@@ -382,7 +387,7 @@ mod test {
     use store_api::region_engine::{BoundTag, RawLabelSource};
     use store_api::region_engine::{PrepareRequest, QueryScanContext};
     use store_api::region_request::{RegionFlushRequest, RegionPutRequest, RegionRequest};
-    use store_api::storage::{MetadataTagScan, TimeSeriesDistribution, TimeSeriesRowSelector};
+    use store_api::storage::{TimeSeriesDistribution, TimeSeriesRowSelector};
 
     use super::*;
     use crate::config::EngineConfig;
@@ -683,9 +688,8 @@ mod test {
         );
 
         // check default projection
-        let physical_scan = Some(MetadataTagScan::Physical);
         let scan_req = ScanRequest {
-            metadata_tag_scan: physical_scan.clone(),
+            metadata_tag_scan: Some(MetadataTagScan::Physical),
             ..Default::default()
         };
         let scan_req = env
@@ -698,7 +702,10 @@ mod test {
             scan_req.projection.as_deref().unwrap(),
             &[11, 10, 9, 8, 0, 1, 4]
         );
-        assert_eq!(scan_req.metadata_tag_scan, physical_scan);
+        assert_eq!(
+            scan_req.metadata_tag_scan,
+            Some(MetadataTagScan::Logical(logical_region_id.table_id()))
+        );
     }
 
     #[tokio::test]
@@ -940,7 +947,7 @@ mod test {
             logical_a,
             ScanRequest {
                 projection: Some(vec![job_index]),
-                metadata_tag_scan: Some(MetadataTagScan::Logical(logical_a.table_id())),
+                metadata_tag_scan: Some(MetadataTagScan::Physical),
                 preserve_pk_dictionary_encoding: true,
                 ..Default::default()
             },
@@ -985,7 +992,7 @@ mod test {
             logical_a,
             ScanRequest {
                 projection: Some(vec![job_index]),
-                metadata_tag_scan: Some(MetadataTagScan::Logical(logical_a.table_id())),
+                metadata_tag_scan: Some(MetadataTagScan::Physical),
                 ..Default::default()
             },
         )
@@ -1013,7 +1020,7 @@ mod test {
             ScanRequest {
                 projection: Some(vec![job_index]),
                 filters: vec![col("job").eq(lit("c"))],
-                metadata_tag_scan: Some(MetadataTagScan::Logical(logical_a.table_id())),
+                metadata_tag_scan: Some(MetadataTagScan::Physical),
                 ..Default::default()
             },
         )
@@ -1031,7 +1038,7 @@ mod test {
             logical_a,
             ScanRequest {
                 projection: Some(vec![]),
-                metadata_tag_scan: Some(MetadataTagScan::Logical(logical_a.table_id())),
+                metadata_tag_scan: Some(MetadataTagScan::Physical),
                 ..Default::default()
             },
         )
@@ -1060,6 +1067,24 @@ mod test {
                 StatusCode::InvalidArguments | StatusCode::Unsupported
             ),
             "unexpected metadata tag scan refusal: {error}"
+        );
+
+        let duplicate_projection = collect_metadata_tag_batches(
+            &env,
+            logical_a,
+            ScanRequest {
+                projection: Some(vec![job_index, job_index]),
+                metadata_tag_scan: Some(MetadataTagScan::Physical),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            matches!(
+                &duplicate_projection,
+                Err(error) if error.status_code() == StatusCode::InvalidArguments
+            ),
+            "a duplicate metadata tag projection must return InvalidArguments"
         );
     }
 

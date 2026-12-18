@@ -154,6 +154,11 @@ pub enum MetadataTagScan {
     Logical(u32),
     /// A physical metric region whose accepted filters carry a non-empty exact
     /// UInt32 `__table_id` equality, `IN` list, or equality `OR` restriction.
+    ///
+    /// This is also the marker emitted before a scan enters the metric engine:
+    /// logical metric requests bind it to [`MetadataTagScan::Logical`] with the
+    /// logical region's table id, while physical requests keep it and require
+    /// the `__table_id` projection plus an exact `__table_id` filter.
     Physical,
 }
 
