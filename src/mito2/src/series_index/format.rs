@@ -40,6 +40,8 @@ use crate::sst::PARQUET_FIELD_ID_KEY;
 pub(crate) trait FormatWriter: Send {
     type Output;
 
+    /// Standalone fixtures feed each writer separately. Production shares ID runs.
+    #[cfg(test)]
     async fn write(&mut self, batch: &RecordBatch) -> Result<()>;
     async fn finish(self: Box<Self>) -> Result<Self::Output>;
     async fn abort(self: Box<Self>) -> Result<()>;

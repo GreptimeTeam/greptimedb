@@ -22,6 +22,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use common_time::Timestamp;
 use common_time::timestamp::TimeUnit;
+#[cfg(test)]
 use datatypes::arrow::record_batch::RecordBatch;
 use mito_codec::row_converter::SparseOffsetsCache;
 use mito_codec::row_converter::sparse::{COLUMN_ID_ENCODE_SIZE, SparsePrimaryKeyView};
@@ -42,7 +43,7 @@ use crate::series_index::columnar::{
 };
 use crate::series_index::format::FormatWriter;
 use crate::series_index::identity::{TagOrdinals, visit_series_labels};
-use crate::series_index::samples::{SampleIds, series_id};
+use crate::series_index::samples::series_id;
 use crate::series_index::writer::{tag_columns, validate_metadata};
 use crate::series_index::{
     MAX_TS_COLUMN, MIN_TS_COLUMN, MetricSeriesId, ROW_COUNT_COLUMN, TSID_COLUMN,
@@ -258,6 +259,7 @@ impl ColumnarWriter {
         Ok(())
     }
 
+    #[cfg(test)]
     async fn write_batch(&mut self, batch: &RecordBatch) -> Result<()> {
         require(batch.num_columns() >= 4, "series input is not a flat batch")?;
         let pk = batch.column(crate::sst::parquet::flat_format::primary_key_column_index(
@@ -266,7 +268,7 @@ impl ColumnarWriter {
         let (ts, unit) = timestamp_values(batch.column(
             crate::sst::parquet::flat_format::time_index_column_index(batch.num_columns()),
         ))?;
-        let ids = SampleIds::new(pk.as_ref())?;
+        let ids = crate::series_index::samples::SampleIds::new(pk.as_ref())?;
         let mut row = 0;
         while row < batch.num_rows() {
             let (id, end) = ids.run(row, batch.num_rows())?;
@@ -478,6 +480,7 @@ impl ColumnarWriter {
 impl FormatWriter for ColumnarWriter {
     type Output = ColumnarWriterOutput;
 
+    #[cfg(test)]
     async fn write(&mut self, batch: &RecordBatch) -> Result<()> {
         require(!self.failed, "series writer failed previously")?;
         // A cancelled write must not allow a later finish to publish partial input.

@@ -1032,6 +1032,7 @@ impl SamplesWriter {
 impl FormatWriter for SamplesWriter {
     type Output = (u64, NarthexSamplesMeta);
 
+    #[cfg(test)]
     async fn write(&mut self, batch: &RecordBatch) -> Result<()> {
         self.write_with_index(batch, None).await.map(|_| ())
     }
