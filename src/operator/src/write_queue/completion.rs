@@ -23,15 +23,16 @@ use crate::write_queue::settlement::FinalSettlement;
 
 /// A completion entry already holds a settlement.
 ///
-/// This is an internal guard, not a public failure: settlement publication is
-/// owned by the settlement owner and completion handles are observers, so a
-/// caller cannot reach this state. The entry still refuses a second
-/// publication so the single-settlement invariant lives in the entry itself.
+/// Settlement publication is owned by a single settlement owner under the
+/// normal contract, so duplicate publication is not an expected workflow. The
+/// entry still rejects it defensively: only the first call publishes, and a
+/// later call returns this error without overwriting the published settlement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AlreadySettled;
 
 /// The result of waiting for a record settlement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "the completion result must be handled"]
 pub(crate) enum CompletionWait {
     /// A terminal settlement was published before the completion deadline.
     ///
@@ -231,12 +232,13 @@ impl CompletionHandle {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::{Context, Poll, Wake, Waker};
     use std::time::Duration;
 
     use super::*;
-    use crate::write_queue::ledger::MemoryBudget;
+    use crate::write_queue::ledger::{MemoryBudget, ReservedComponents};
 
     struct CountingWaker(AtomicBool);
 
@@ -280,6 +282,105 @@ mod tests {
         assert_eq!(
             handle.wait(Instant::now() + Duration::from_secs(60)).await,
             CompletionWait::Settled(FinalSettlement::Applied)
+        );
+    }
+
+    #[test]
+    fn test_completion_entry_keeps_charges_until_last_handle_drops() {
+        let budget = MemoryBudget::new(100, 4);
+        let ReservedComponents {
+            request,
+            record,
+            completion,
+            record_slot,
+        } = budget.reserve_components(11, 13, 17).unwrap();
+        assert_eq!(budget.retained_bytes(), 41);
+        assert_eq!(budget.retained_records(), 1);
+
+        let entry = Arc::new(CompletionEntry::new(completion, record_slot));
+        drop(request);
+        drop(record);
+        assert_eq!(budget.retained_bytes(), 17);
+        assert_eq!(budget.retained_records(), 1);
+
+        let first_handle = CompletionHandle::new(Arc::clone(&entry));
+        let second_handle = CompletionHandle::new(Arc::clone(&entry));
+        entry.settle(FinalSettlement::Applied).unwrap();
+
+        drop(entry);
+        assert_eq!(budget.retained_bytes(), 17);
+        assert_eq!(budget.retained_records(), 1);
+
+        drop(first_handle);
+        assert_eq!(budget.retained_bytes(), 17);
+        assert_eq!(budget.retained_records(), 1);
+
+        drop(second_handle);
+        assert_eq!(budget.retained_bytes(), 0);
+        assert_eq!(budget.retained_records(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_settlement_publishers_publish_exactly_once() {
+        let budget = MemoryBudget::new(u64::MAX, 4);
+        let (entry, handle) = completion_entry(&budget);
+        let barrier = Arc::new(Barrier::new(2));
+        let settlements = [FinalSettlement::Applied, FinalSettlement::IssueUnknown];
+
+        let publishers: Vec<_> = settlements
+            .into_iter()
+            .map(|settlement| {
+                let entry = Arc::clone(&entry);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    (settlement, entry.settle(settlement))
+                })
+            })
+            .collect();
+
+        let mut published = None;
+        let mut refused = 0;
+        for publisher in publishers {
+            let (settlement, result) = publisher.join().expect("publisher thread joined");
+            match result {
+                Ok(()) => {
+                    assert!(
+                        published.replace(settlement).is_none(),
+                        "more than one publisher succeeded"
+                    );
+                }
+                Err(AlreadySettled) => refused += 1,
+            }
+        }
+
+        assert_eq!(refused, 1);
+        let published = published.expect("exactly one publisher succeeds");
+        assert_eq!(
+            handle.wait(Instant::now() + Duration::from_secs(60)).await,
+            CompletionWait::Settled(published)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_waiters_with_different_deadlines_classify_the_same_settlement_independently() {
+        let budget = MemoryBudget::new(u64::MAX, 4);
+        let (entry, handle) = completion_entry(&budget);
+        let base = Instant::now();
+        let early_deadline = base + Duration::from_secs(1);
+        let settled_at = base + Duration::from_secs(2);
+        let late_deadline = base + Duration::from_secs(3);
+        assert!(early_deadline < settled_at && settled_at < late_deadline);
+
+        let settlement = FinalSettlement::ObservedFailure;
+        entry
+            .settle_at(settlement, settled_at)
+            .expect("entry is unpublished");
+
+        assert_eq!(handle.wait(early_deadline).await, CompletionWait::Timeout);
+        assert_eq!(
+            handle.wait(late_deadline).await,
+            CompletionWait::Settled(settlement)
         );
     }
 
