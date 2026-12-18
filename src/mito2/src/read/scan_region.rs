@@ -515,9 +515,8 @@ impl ScanRegion {
     /// Creates a scan input.
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id()))]
     async fn scan_input(mut self) -> Result<ScanInput> {
-        // Only SeqScan consumes a split. Other scanners can still use a
-        // full count when every source is covered.
-        let allow_partial = !self.use_unordered_scan() && !self.use_series_scan();
+        // SeqScan and UnorderedScan can both preserve the residual ranges.
+        let allow_partial = !self.use_series_scan();
         let metadata = &self.version.metadata;
         let sst_min_sequence = self.request.sst_min_sequence.and_then(NonZeroU64::new);
         let time_range = self.build_time_range_predicate();
@@ -2336,6 +2335,23 @@ fn explain_json_type(target: &JsonNativeType) -> JsonValue {
     }
 }
 
+/// A residual scan keeps the original query attribution but has its own ranges.
+/// Even when its sources have fixed row counts, reporting those counts as exact
+/// could let AggregateStatistics fold the aggregate without the metadata state.
+pub(crate) fn residual_properties(
+    properties: ScannerProperties,
+    parent: &ScannerProperties,
+) -> ScannerProperties {
+    let mut properties = properties
+        .with_total_rows_is_exact(false)
+        .with_metadata_aggr_stats(None);
+    properties.set_logical_region(parent.is_logical_region());
+    if let Some(region_id) = parent.query_load_region_id() {
+        properties.set_query_load_region_id(region_id);
+    }
+    properties
+}
+
 /// Context shared by different streams from a scanner.
 /// It contains the input and ranges to scan.
 pub struct StreamContext {
@@ -2481,6 +2497,30 @@ impl StreamContext {
             ranges,
             query_start,
         }
+    }
+
+    /// Retains all captured memtable ranges and just the remaining SSTs. Remapping
+    /// the original ranges preserves both deduplication groups and row group IDs.
+    pub(crate) fn residual_context(&self, remaining_file_indices: &[usize]) -> Option<Self> {
+        let input = &self.input;
+        let num_memtables = input.num_memtables();
+        let mut mapping: Vec<_> = (0..num_memtables).map(Some).collect();
+        mapping.resize(num_memtables + input.num_files(), None);
+        let files = remaining_file_indices
+            .iter()
+            .enumerate()
+            .map(|(new, &old)| {
+                mapping[num_memtables + old] = Some(num_memtables + new);
+                input.files[old].clone()
+            })
+            .collect();
+        let residual = input.with_sources(files, input.memtables.clone())?;
+        let ranges = self
+            .ranges
+            .iter()
+            .filter_map(|range| range.remap_sources(&mapping, &residual))
+            .collect();
+        Some(Self::with_ranges(residual, ranges, self.query_start))
     }
 
     /// Returns true if the index refers to a memtable.

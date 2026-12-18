@@ -294,13 +294,23 @@ impl RangeMeta {
         // For append mode, we can parallelize reading row groups.
         for (i, file) in files.iter().enumerate() {
             let file_index = num_memtables + i;
-            // Get parquet meta from the cache.
+            let num_row_groups = file.meta_ref().num_row_groups;
             let parquet_meta = cache
                 .get_parquet_meta_data_from_mem_cache(file.file_id())
                 .await;
+            // Metadata preparation may have warmed the footer. A missing or
+            // stale manifest count must not omit groups or index past the footer.
+            if num_row_groups == 0
+                || parquet_meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.num_row_groups() as u64 != num_row_groups)
+            {
+                ranges.push(Self::whole_file(file_index, file));
+                continue;
+            }
             if let Some(parquet_meta) = parquet_meta {
                 // Scans each row group.
-                for row_group_index in 0..file.meta_ref().num_row_groups {
+                for row_group_index in 0..num_row_groups {
                     let time_range = parquet_row_group_time_range(
                         file.meta_ref(),
                         &parquet_meta,
@@ -311,7 +321,7 @@ impl RangeMeta {
                         time_range: time_range.unwrap_or_else(|| file.time_range()),
                         indices: smallvec![SourceIndex {
                             index: file_index,
-                            num_row_groups: file.meta_ref().num_row_groups,
+                            num_row_groups,
                         }],
                         row_group_indices: smallvec![RowGroupIndex {
                             index: file_index,
@@ -320,14 +330,14 @@ impl RangeMeta {
                         num_rows: num_rows as usize,
                     });
                 }
-            } else if file.meta_ref().num_row_groups > 0 {
+            } else {
                 // Scans each row group.
-                for row_group_index in 0..file.meta_ref().num_row_groups {
+                for row_group_index in 0..num_row_groups {
                     ranges.push(RangeMeta {
                         time_range: file.time_range(),
                         indices: smallvec![SourceIndex {
                             index: file_index,
-                            num_row_groups: file.meta_ref().num_row_groups,
+                            num_row_groups,
                         }],
                         row_group_indices: smallvec![RowGroupIndex {
                             index: file_index,
@@ -336,21 +346,6 @@ impl RangeMeta {
                         num_rows: DEFAULT_ROW_GROUP_SIZE,
                     });
                 }
-            } else {
-                // If we don't known the number of row groups in advance, scan all row groups.
-                ranges.push(RangeMeta {
-                    time_range: file.time_range(),
-                    indices: smallvec![SourceIndex {
-                        index: file_index,
-                        num_row_groups: 0,
-                    }],
-                    row_group_indices: smallvec![RowGroupIndex {
-                        index: file_index,
-                        row_group_index: ALL_ROW_GROUPS,
-                    }],
-                    // This may be 0.
-                    num_rows: file.meta_ref().num_rows as usize,
-                });
             }
         }
     }
@@ -384,19 +379,22 @@ impl RangeMeta {
     ) {
         // For non append-only mode, each range only contains one file.
         for (i, file) in files.iter().enumerate() {
-            let file_index = num_memtables + i;
-            ranges.push(RangeMeta {
-                time_range: file.time_range(),
-                indices: smallvec![SourceIndex {
-                    index: file_index,
-                    num_row_groups: file.meta_ref().num_row_groups,
-                }],
-                row_group_indices: smallvec![RowGroupIndex {
-                    index: file_index,
-                    row_group_index: ALL_ROW_GROUPS,
-                }],
-                num_rows: file.meta_ref().num_rows as usize,
-            });
+            ranges.push(Self::whole_file(num_memtables + i, file));
+        }
+    }
+
+    fn whole_file(index: usize, file: &FileHandle) -> Self {
+        Self {
+            time_range: file.time_range(),
+            indices: smallvec![SourceIndex {
+                index,
+                num_row_groups: file.meta_ref().num_row_groups,
+            }],
+            row_group_indices: smallvec![RowGroupIndex {
+                index,
+                row_group_index: ALL_ROW_GROUPS,
+            }],
+            num_rows: file.num_rows(),
         }
     }
 
