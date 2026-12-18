@@ -829,9 +829,8 @@ impl SystemCatalog {
                         .with_extra_table_factories(self.extra_information_table_factories.clone());
                     Arc::new(provider)
                 });
-            // The caller-scoped tables (`tables`, `columns`, `views`, `schemata`)
-            // are built per resolution with the query context, so their scans
-            // can filter rows by the caller's grants. The rest are shared.
+            // Caller-scoped metadata listings and resource tables use the resolving
+            // context for direct scans. SQL scans use the execution context.
             information_schema_provider
                 .table_for_query(table_name, query_ctx.cloned().map(Arc::new))
         } else if schema == PG_CATALOG_NAME && channel == Channel::Postgres {
@@ -885,6 +884,7 @@ mod tests {
     use table::table::numbers::NUMBERS_TABLE_NAME;
 
     use super::*;
+    use crate::system_schema::visibility::{MetadataObject, MetadataVisibilityProvider};
 
     fn batch_lookup_manager(
         backend: KvBackendRef,
@@ -1063,13 +1063,12 @@ mod tests {
 
     struct CurrentSchemaVisibility;
 
-    impl crate::system_schema::visibility::MetadataVisibilityProvider for CurrentSchemaVisibility {
+    impl MetadataVisibilityProvider for CurrentSchemaVisibility {
         fn is_visible(
             &self,
             ctx: &QueryContext,
-            object: crate::system_schema::visibility::MetadataObject<'_>,
+            object: MetadataObject<'_>,
         ) -> std::result::Result<bool, BoxedError> {
-            use crate::system_schema::visibility::MetadataObject;
             Ok(
                 matches!(object, MetadataObject::Schema { schema, .. } if schema == ctx.current_schema()),
             )
@@ -1144,6 +1143,231 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("information_schema"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn test_table_listings_use_execution_context() {
+        use common_error::ext::PlainError;
+        use common_error::status_code::StatusCode;
+        use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
+        use datatypes::arrow_array::string_array_value_at_index;
+        use table::metadata::FilterPushDownType;
+        use table::table::adapter::DfTableProviderAdapter;
+
+        use crate::information_schema::{
+            KEY_COLUMN_USAGE, PARTITIONS, STATISTICS, TABLE_CONSTRAINTS, TABLE_SEMANTICS, TABLES,
+        };
+
+        #[derive(Default)]
+        struct ListingVisibility {
+            seen: std::sync::Mutex<BTreeSet<String>>,
+        }
+
+        impl MetadataVisibilityProvider for ListingVisibility {
+            fn is_visible(
+                &self,
+                ctx: &QueryContext,
+                object: MetadataObject<'_>,
+            ) -> std::result::Result<bool, BoxedError> {
+                let MetadataObject::Table {
+                    catalog,
+                    schema,
+                    table,
+                    is_physical_metric_table,
+                    is_system_object,
+                } = object
+                else {
+                    panic!("expected a table");
+                };
+                assert_eq!(catalog, DEFAULT_CATALOG_NAME);
+                assert_eq!(
+                    is_physical_metric_table,
+                    table == "physical_metric",
+                    "{table}"
+                );
+                assert_eq!(
+                    is_system_object,
+                    matches!(
+                        schema,
+                        INFORMATION_SCHEMA_NAME | DEFAULT_PRIVATE_SCHEMA_NAME
+                    ),
+                    "{schema}.{table}"
+                );
+                self.seen.lock().unwrap().insert(table.to_string());
+                match ctx.current_schema().as_str() {
+                    "planning" => Ok(true),
+                    "executing" => Ok(matches!(table, "ordinary_visible" | "logical_metric")),
+                    "failing" => Err(BoxedError::new(PlainError::new(
+                        "visibility failed".into(),
+                        StatusCode::Unexpected,
+                    ))),
+                    _ => panic!("unexpected caller"),
+                }
+            }
+        }
+
+        fn session(schema: &str) -> SessionContext {
+            let mut config = SessionConfig::new();
+            config.set_extension(Arc::new(QueryContext::with(DEFAULT_CATALOG_NAME, schema)));
+            SessionContext::new_with_config(config)
+        }
+
+        let manager = table_listing_manager().await;
+        let policy = Arc::new(ListingVisibility::default());
+        manager.set_metadata_visibility_provider(policy.clone());
+        let planning_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, "planning");
+        let executing = session("executing");
+        let failing = session("failing");
+        let missing = SessionContext::new();
+        let logical = "logical_metric";
+        let ordinary = "ordinary_visible";
+        // Both tables have a time index and a primary key. Only the ordinary table
+        // has an additional inverted index.
+        let keys: &[&str] = &[logical, logical, ordinary, ordinary];
+        let indexes: &[&str] = &[logical, logical, ordinary, ordinary, ordinary];
+        for (name, column, expected) in [
+            (KEY_COLUMN_USAGE, "table_name", keys),
+            (TABLE_CONSTRAINTS, "table_name", keys),
+            (STATISTICS, "table_name", indexes),
+            (PARTITIONS, "table_name", &[logical, ordinary]),
+            (TABLE_SEMANTICS, "table_name", &[logical, ordinary]),
+            (TABLE_SEMANTICS, "signal_type", &["log", "metric"]),
+        ] {
+            let listing = manager
+                .table(
+                    DEFAULT_CATALOG_NAME,
+                    INFORMATION_SCHEMA_NAME,
+                    name,
+                    Some(&planning_ctx),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(listing.requires_frontend_scan(), "{name}");
+            assert_eq!(
+                listing
+                    .supports_filters_pushdown(&[&col("table_name").eq(lit("ordinary_visible"))])
+                    .unwrap(),
+                [FilterPushDownType::Inexact],
+                "{name}"
+            );
+            let table = Arc::new(DfTableProviderAdapter::new(listing));
+            let scan = |session: &SessionContext| {
+                session
+                    .read_table(table.clone())
+                    .unwrap()
+                    .select_columns(&[column])
+                    .unwrap()
+                    .collect()
+            };
+            policy.seen.lock().unwrap().clear();
+            let batches = scan(&executing).await.unwrap();
+            let mut values = batches
+                .iter()
+                .flat_map(|batch| {
+                    let values = batch.column(0);
+                    (0..batch.num_rows())
+                        .map(|row| string_array_value_at_index(values, row).unwrap())
+                })
+                .collect::<Vec<_>>();
+            values.sort_unstable();
+            assert_eq!(values, expected, "{name}.{column}");
+            {
+                let seen = policy.seen.lock().unwrap();
+                for table in [
+                    ordinary,
+                    "ordinary_hidden",
+                    "physical_metric",
+                    logical,
+                    "private_table",
+                ] {
+                    assert!(seen.contains(table), "{name} missed {table}");
+                }
+                // Partitions skips temporary system tables before checking visibility.
+                if name != PARTITIONS {
+                    assert!(seen.contains(TABLES), "{name}");
+                }
+            }
+            let error = scan(&missing).await.unwrap_err();
+            assert!(
+                error.to_string().contains(INFORMATION_SCHEMA_NAME),
+                "{name}: {error}"
+            );
+            let error = scan(&failing).await.unwrap_err();
+            assert!(
+                snafu::ChainCompat::new(&error).any(|err| err.to_string() == "visibility failed"),
+                "{name}: {error:?}"
+            );
+        }
+    }
+
+    async fn table_listing_manager() -> Arc<KvBackendCatalogManager> {
+        use common_meta::rpc::router::{Region, RegionRoute};
+        use datatypes::schema::Schema;
+        use store_api::metric_engine_consts::{
+            LOGICAL_TABLE_METADATA_KEY, PHYSICAL_TABLE_METADATA_KEY,
+        };
+        use store_api::storage::RegionId;
+        use table::requests::SEMANTIC_SIGNAL_TYPE;
+
+        const PHYSICAL: TableId = 1026;
+        let backend = Arc::new(MemoryKvBackend::default());
+        let registry = cache::build_datanode_layered_cache_registry(backend.clone());
+        let manager = batch_lookup_manager(backend, Arc::new(registry));
+        let metadata = manager.table_metadata_manager_ref();
+        for schema in [DEFAULT_SCHEMA_NAME, DEFAULT_PRIVATE_SCHEMA_NAME] {
+            metadata
+                .schema_manager()
+                .create(SchemaNameKey::new(DEFAULT_CATALOG_NAME, schema), None, true)
+                .await
+                .unwrap();
+        }
+        for (name, id) in [
+            ("ordinary_visible", 1024),
+            ("ordinary_hidden", 1025),
+            ("physical_metric", PHYSICAL),
+            ("logical_metric", 1027),
+            ("private_table", 1028),
+        ] {
+            let mut info = test_create_table_task(name, id).table_info;
+            let options = &mut info.meta.options.extra_options;
+            let signal = match name {
+                "physical_metric" => {
+                    info.meta.engine = METRIC_ENGINE_NAME.into();
+                    options.insert(PHYSICAL_TABLE_METADATA_KEY.into(), String::new());
+                    "metric"
+                }
+                "logical_metric" => {
+                    info.meta.engine = METRIC_ENGINE_NAME.into();
+                    options.insert(LOGICAL_TABLE_METADATA_KEY.into(), "physical_metric".into());
+                    "metric"
+                }
+                "private_table" => {
+                    info.schema_name = DEFAULT_PRIVATE_SCHEMA_NAME.into();
+                    "trace"
+                }
+                _ => {
+                    let mut columns = info.meta.schema.column_schemas().to_vec();
+                    columns[2].set_inverted_index(true);
+                    info.meta.schema = Arc::new(Schema::new(columns));
+                    "log"
+                }
+            };
+            options.insert(SEMANTIC_SIGNAL_TYPE.into(), signal.into());
+            let route = if name == "logical_metric" {
+                TableRouteValue::logical(PHYSICAL)
+            } else {
+                TableRouteValue::physical(vec![RegionRoute {
+                    region: Region::new_test(RegionId::new(id, 1)),
+                    ..Default::default()
+                }])
+            };
+            metadata
+                .create_table_metadata(info, route, Default::default())
+                .await
+                .unwrap();
+        }
+        manager
     }
 
     #[tokio::test]

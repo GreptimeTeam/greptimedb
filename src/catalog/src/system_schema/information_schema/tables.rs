@@ -304,16 +304,11 @@ impl InformationSchemaTablesBuilder {
                             &schema_name,
                             &info,
                             table.table_type(),
-                        ) && visibility.is_visible(MetadataObject::Table {
-                            catalog: &catalog_name,
-                            schema: &schema_name,
-                            table: &info.name,
-                            is_physical_metric_table: info.is_physical_table(),
-                            is_system_object: common_catalog::consts::system_schema_name(
-                                &schema_name,
-                            )
-                            .is_some(),
-                        })? {
+                        ) && visibility.is_visible(MetadataObject::table(
+                            &catalog_name,
+                            &schema_name,
+                            &info,
+                        ))? {
                             visible.push(table);
                         }
                     }
