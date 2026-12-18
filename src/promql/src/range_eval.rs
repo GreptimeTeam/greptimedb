@@ -1739,11 +1739,11 @@ impl RangeEvaluator {
     }
 
     /// The number of leading grid points whose windows are read; an anchored selector reads only
-    /// the first, if the grid has one.
+    /// the first.
     fn points_read(&self) -> usize {
         match self.replay {
             Replay::PerPoint => self.grid.spec().len as usize,
-            Replay::Once | Replay::EveryPoint => usize::from(self.grid.spec().len > 0),
+            Replay::Once | Replay::EveryPoint => 1,
         }
     }
 }
@@ -1875,15 +1875,11 @@ pub(crate) fn check_modifier(
 }
 
 /// The offset samples are shifted by: the selector offset, or for `@` the offset that places
-/// the anchored window at the first grid point. An empty grid has no first point, so its offset
-/// stays the selector offset. Shared with the native admission predicate.
+/// the anchored window at the first grid point. Shared with the native admission predicate.
 pub(crate) fn fold_offset(grid: GridSpec, window: RangeWindow) -> Result<i64> {
     let Some(anchor) = window.anchor_ms else {
         return Ok(window.offset_ms);
     };
-    if grid.len == 0 {
-        return Ok(window.offset_ms);
-    }
     anchor
         .checked_sub(window.offset_ms)
         .and_then(|end| grid.start_ms.checked_sub(end))

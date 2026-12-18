@@ -69,7 +69,7 @@ pub enum SelectorTiming {
     Window { range_ms: i64 },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectorRequirement {
     pub metric: Option<String>,
     pub matchers: Matchers,
@@ -108,16 +108,22 @@ impl SelectorRequirement {
 }
 
 /// Where a compiled input comes from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CompiledInputOrigin {
     /// A selector bound at this occurrence in the compiler's traversal order.
-    Selector { binding_index: usize },
+    Selector {
+        binding_index: usize,
+        requirement: SelectorRequirement,
+    },
     /// The typed empty input standing in for a subquery body whose child grid names no evaluation
-    /// point. `layout_binding` names the first selector of that body, whose layout the empty input
-    /// publishes, and `output_kind` is the kind the body's root publishes.
+    /// point. `layout_binding` names the first selector of that body, whose time column the empty
+    /// input publishes; `body` and `body_inputs` describe the body's output layout, and
+    /// `output_kind` is the kind the body's root publishes.
     TypedEmpty {
         layout_binding: Option<usize>,
         output_kind: Option<FieldKind>,
+        body: Box<NativeNode>,
+        body_inputs: Arc<[CompiledInputOrigin]>,
     },
 }
 
@@ -128,9 +134,6 @@ pub struct CompiledInput {
     /// to one scan.
     pub source_index: usize,
     pub origin: CompiledInputOrigin,
-    /// The selector requirement of a [`CompiledInputOrigin::Selector`] input. A typed empty input
-    /// keeps an empty requirement that describes no read.
-    pub requirement: SelectorRequirement,
     pub schema: Arc<SeriesSchema>,
     pub ordering: SeriesOrdering,
 }
@@ -419,9 +422,8 @@ impl Context<'_> {
     /// The kind `node` publishes, with each typed empty input standing for the body it replaced.
     fn output_field_kind(&self, node: &NativeNode) -> Option<FieldKind> {
         let inputs = self.inputs.borrow();
-        node.output_field_kind_by_source(&|index| match inputs.get(index).map(|input| input.origin)
-        {
-            Some(CompiledInputOrigin::TypedEmpty { output_kind, .. }) => output_kind,
+        node.output_field_kind_by_source(&|index| match inputs.get(index).map(|i| &i.origin) {
+            Some(CompiledInputOrigin::TypedEmpty { output_kind, .. }) => *output_kind,
             Some(CompiledInputOrigin::Selector { .. }) | None => self.source_kind,
         })
     }
@@ -1864,14 +1866,13 @@ pub(crate) struct SubqueryGrid {
 /// The typed empty input an outer window reads in place of a subquery body whose child grid names
 /// no evaluation point.
 ///
-/// The body is compiled only for its fields and selector bindings; none of it reaches the tree, so
-/// no body kernel runs on an empty grid. The input is an evaluated series frame on that empty grid,
-/// which the planner fills with an `EmptyRelation`.
+/// The body is compiled for its fields, selector bindings and output tags; none of it reaches the
+/// tree, so no body kernel runs on an empty grid. The input is an evaluated series frame on that
+/// empty grid, which the planner fills with an `EmptyRelation`.
 fn typed_empty_subquery_body(
     context: &Context,
     expr: &PromExpr,
     child_grid: &Arc<EvalGrid>,
-    range_ms: i64,
 ) -> Result<NativeNode> {
     let layout_start = context.bindings_seen.get();
     let layout_inputs = RefCell::new(Vec::new());
@@ -1888,31 +1889,31 @@ fn typed_empty_subquery_body(
     let body = compile_expr(&body_context, expr)?;
     let output_kind = body_context.output_field_kind(&body);
     let layout_end = context.bindings_seen.get();
-    let body = NativeTree::try_new(body)?;
-    let body_schema =
-        body.root().output.samples().ok_or_else(|| {
-            DataFusionError::Internal("subquery body did not produce samples".into())
-        })?;
+    let NativeType::Samples(body_schema) = &body.output else {
+        return Err(DataFusionError::Internal(
+            "subquery body did not produce samples".into(),
+        ));
+    };
+    let fields = Arc::clone(&body_schema.fields);
+    body.validate()?;
+    let body_inputs: Arc<[CompiledInputOrigin]> = layout_inputs
+        .into_inner()
+        .into_iter()
+        .map(|input| input.origin)
+        .collect::<Vec<_>>()
+        .into();
     let schema = Arc::new(SeriesSchema {
-        fields: Arc::clone(&body_schema.fields),
+        fields,
         eval_grid: Some(Arc::clone(child_grid)),
     });
     let source_index = context.inputs.borrow().len();
-    let spec = child_grid.spec();
     context.inputs.borrow_mut().push(CompiledInput {
         source_index,
         origin: CompiledInputOrigin::TypedEmpty {
             layout_binding: (layout_start < layout_end).then_some(layout_start),
             output_kind,
-        },
-        requirement: SelectorRequirement {
-            metric: None,
-            matchers: Matchers::empty(),
-            offset_ms: 0,
-            at_ms: None,
-            grid_start_ms: spec.start_ms,
-            grid_end_ms: spec.start_ms,
-            timing: SelectorTiming::Window { range_ms },
+            body: Box::new(body),
+            body_inputs,
         },
         schema: Arc::clone(&schema),
         ordering: SeriesOrdering::Contiguous,
@@ -1993,7 +1994,7 @@ fn subquery_window(
         grid: child_grid,
     } = subquery_child_grid(context.stmt, &context.grid, subquery)?;
     let inner = if child_grid.spec().len == 0 {
-        typed_empty_subquery_body(context, expr, &child_grid, window.range_ms)?
+        typed_empty_subquery_body(context, expr, &child_grid)?
     } else {
         compile_expr(
             &Context {
@@ -2104,8 +2105,10 @@ fn bind_selector(
     let source_index = context.inputs.borrow().len();
     context.inputs.borrow_mut().push(CompiledInput {
         source_index,
-        origin: CompiledInputOrigin::Selector { binding_index },
-        requirement,
+        origin: CompiledInputOrigin::Selector {
+            binding_index,
+            requirement,
+        },
         schema: Arc::clone(&schema),
         ordering: context.ordering,
     });
@@ -2115,8 +2118,7 @@ fn bind_selector(
 /// The first and last timestamp of `grid`, in milliseconds.
 ///
 /// A grid of no points has no last point: both endpoints are its start, which names no instant of
-/// its own. Selectors compile on such a grid only for the fields of a typed empty subquery body,
-/// whose requirements are never scanned.
+/// its own. Selectors compile on such a grid only for a layout that is never scanned.
 fn grid_endpoints(grid: &EvalGrid) -> Result<(i64, i64)> {
     let spec = grid.spec();
     if spec.len == 0 {

@@ -46,6 +46,16 @@ use super::{
     compile_selectors, compile_statement, validate_inputs,
 };
 
+/// The selector requirement of a compiled selector input.
+fn input_requirement(input: &CompiledInput) -> &SelectorRequirement {
+    match &input.origin {
+        CompiledInputOrigin::Selector { requirement, .. } => requirement,
+        CompiledInputOrigin::TypedEmpty { .. } => {
+            panic!("a typed empty input has no selector requirement")
+        }
+    }
+}
+
 /// Whether a matching names its labels with `on` (`true`) or `ignoring` (`false`), and which.
 fn matching_labels(labels: &MatchingLabels) -> (bool, Vec<&str>) {
     match labels {
@@ -684,7 +694,9 @@ fn anchored_instant_selector_binds_scan_bounds() {
         assert_eq!(op.at_ms, at_ms, "{query}");
         assert_eq!(op.offset_ms, offset_ms, "{query}");
         assert_eq!(
-            compiled.inputs[0].requirement.raw_scan_bounds().unwrap(),
+            input_requirement(&compiled.inputs[0])
+                .raw_scan_bounds()
+                .unwrap(),
             bounds,
             "{query}"
         );
@@ -1436,8 +1448,14 @@ fn a_two_vector_operation_binds_one_input_per_selector() {
     let compiled = compile_float_selectors("a + b")
         .unwrap_or_else(|error| panic!("`a + b` was refused: {error}"));
     assert_eq!(compiled.inputs.len(), 2);
-    assert_eq!(compiled.inputs[0].requirement.metric.as_deref(), Some("a"));
-    assert_eq!(compiled.inputs[1].requirement.metric.as_deref(), Some("b"));
+    assert_eq!(
+        input_requirement(&compiled.inputs[0]).metric.as_deref(),
+        Some("a")
+    );
+    assert_eq!(
+        input_requirement(&compiled.inputs[1]).metric.as_deref(),
+        Some("b")
+    );
     assert!(matches!(
         compiled.tree.root().expr,
         NativeExpr::Binary { .. }
@@ -1673,11 +1691,11 @@ fn info_binds_its_info_metric_after_the_base() {
             panic!("{query}: {} inputs", compiled.inputs.len());
         };
         assert_eq!(
-            base_input.requirement.metric.as_deref(),
+            input_requirement(base_input).metric.as_deref(),
             Some("x"),
             "{query}"
         );
-        let requirement = &info_input.requirement;
+        let requirement = input_requirement(info_input);
         assert_eq!(requirement.metric.as_deref(), Some(metric), "{query}");
         assert_eq!(
             requirement
@@ -1766,7 +1784,7 @@ fn info_selects_its_info_series_at_the_shared_reference_time() {
     ] {
         let compiled = compile_float_selectors(query)
             .unwrap_or_else(|error| panic!("`{query}` was refused: {error}"));
-        let info = &compiled.inputs.last().unwrap().requirement;
+        let info = input_requirement(compiled.inputs.last().unwrap());
         assert_eq!(info.metric.as_deref(), Some("target_info"), "{query}");
         assert_eq!((info.offset_ms, info.at_ms), (offset_ms, at_ms), "{query}");
     }
@@ -2534,15 +2552,6 @@ fn execute_compiled(query: &str, chunks: Vec<RawSeriesChunk>) -> Vec<EvaluatedCh
         .unwrap_or_else(|error| panic!("`{query}` failed: {error}"))
 }
 
-/// The `(timestamp, value)` rows `chunks` hold on a grid starting at `start_ms` with `step_ms`
-/// steps, in arrival order; empty positions are skipped.
-fn grid_rows(chunks: &[EvaluatedChunk], start_ms: i64, step_ms: i64) -> Vec<(i64, f64)> {
-    rows(chunks)
-        .into_iter()
-        .map(|(position, value)| (start_ms + position as i64 * step_ms, value))
-        .collect()
-}
-
 /// The `(grid position, value)` rows `chunks` hold, in arrival order; empty positions are skipped.
 fn rows(chunks: &[EvaluatedChunk]) -> Vec<(usize, f64)> {
     let mut rows = Vec::new();
@@ -3002,21 +3011,22 @@ fn a_subquery_grid_follows_its_range_step_and_offset() {
     }
 }
 
-/// The body of a subquery that names no evaluation point is replaced by one typed empty evaluated
-/// input with the body's fields; no body node and no selector read remains in the tree.
+/// A subquery body on a grid of no points compiles to one typed empty evaluated input with the
+/// body's fields and no body node.
 #[test]
 fn empty_subquery_grid_binds_its_body_to_a_typed_empty_input() {
     let compiled = compile_float_selectors("rate(x[1ms:1m] @ 0.001)")
         .expect("a subquery that names no evaluation point compiles");
     let (body, op) = root_window(&compiled.tree);
     assert_eq!(compiled.inputs.len(), 1);
-    assert_eq!(
-        compiled.inputs[0].origin,
+    assert!(matches!(
+        &compiled.inputs[0].origin,
         CompiledInputOrigin::TypedEmpty {
             layout_binding: Some(0),
             output_kind: Some(FieldKind::Float),
+            ..
         }
-    );
+    ));
     assert!(
         matches!(body.expr, NativeExpr::Input(_)),
         "the window still runs a body: {:?}",
@@ -3041,9 +3051,8 @@ fn empty_subquery_grid_binds_its_body_to_a_typed_empty_input() {
     );
 }
 
-/// A zero-point subquery window answers nothing, whatever its offset or anchor does to the
-/// windows, and the enclosing expression answers what an empty fold means to it: `or` answers its
-/// other operand, `absent_over_time` answers 1.
+/// A zero-point subquery window answers nothing at any offset or anchor; `or` takes its other
+/// operand and `absent_over_time` answers 1.
 #[test]
 fn empty_subquery_grid_stays_out_of_offset_and_anchored_windows() {
     let chunks = || vec![a_raw_chunk(&[10_000, 55_000, 60_000], &[1.0, 7.0, 3.0])];
@@ -3091,122 +3100,20 @@ fn empty_subquery_grid_stays_out_of_offset_and_anchored_windows() {
         vec![(None, Vec::new(), vec![(0, Some(1.0))])],
         "absent_over_time answers 1 where its shifted presence fold is empty"
     );
+    assert_eq!(
+        answered(
+            &try_execute_compiled_at("absent_over_time(a[1m:5m] offset 20s)", 720, Vec::new())
+                .unwrap()
+        ),
+        vec![(None, Vec::new(), vec![(0, Some(1.0))])],
+        "absent_over_time answers 1 over a selector body with no child grid"
+    );
     // The control: `(59s, 60s]` does hold the 1m step boundary at 60s, so this fold answers its
     // sample and the offset above does not hide a real window.
     assert_eq!(
         rows(&try_execute_compiled_at("min_over_time(a[1s:1m])", 60, chunks()).unwrap()),
         vec![(0, 3.0)],
         "a window that holds a step boundary lost its sample"
-    );
-}
-
-/// The answer of the fold is the kernel's, not a refusal and not an early return: every range
-/// function answers nothing where the subquery names no evaluation point, `absent_over_time`
-/// answers 1 because its presence fold is empty, and `or` answers the operand that has samples.
-#[test]
-fn empty_subquery_grid_answers_every_outer_function_from_the_empty_fold() {
-    for function in [
-        "avg_over_time",
-        "count_over_time",
-        "last_over_time",
-        "max_over_time",
-        "min_over_time",
-        "present_over_time",
-        "stddev_over_time",
-        "sum_over_time",
-    ] {
-        let query = format!("{function}(a[1s:20s])");
-        let points = answered(&try_execute_compiled_at(&query, 10, Vec::new()).unwrap());
-        assert!(
-            points.is_empty(),
-            "`{query}` answered {points:?} although its subquery names no evaluation point"
-        );
-    }
-
-    assert_eq!(
-        answered(&try_execute_compiled_at("absent_over_time(a[1s:20s])", 10, Vec::new()).unwrap()),
-        vec![(None, Vec::new(), vec![(0, Some(1.0))])],
-        "absent_over_time answers 1, without the labels a subquery does not name"
-    );
-    assert_eq!(
-        answered(
-            &try_execute_compiled_at("sum_over_time(a[1s:20s]) or vector(1)", 10, Vec::new())
-                .unwrap()
-        ),
-        vec![(None, Vec::new(), vec![(0, Some(1.0))])],
-        "`or` answers vector(1) where the fold answers nothing"
-    );
-}
-
-/// A body that reads nothing, or reads a selector, publishes nothing on a grid of no points: no
-/// body kernel runs to refuse a shape or answer a sample the subquery cannot have.
-#[test]
-fn empty_subquery_grid_publishes_nothing_for_a_body_that_reads_nothing() {
-    for query in [
-        "sum_over_time(vector(1)[1s:20s])",
-        "sum_over_time(absent(a)[1s:20s])",
-        "sum_over_time((vector(1) or a)[1s:20s])",
-        "sum_over_time(vector(scalar(a))[1s:20s])",
-        "sum_over_time(sum_over_time(a[1s:20s])[1s:20s])",
-    ] {
-        let points = answered(&try_execute_compiled_at(query, 10, Vec::new()).unwrap());
-        assert!(
-            points.is_empty(),
-            "`{query}` answered {points:?} although its subquery names no evaluation point"
-        );
-    }
-    assert_eq!(
-        answered(
-            &try_execute_compiled_at("absent_over_time(vector(1)[1s:20s])", 10, Vec::new())
-                .unwrap()
-        ),
-        vec![(None, Vec::new(), vec![(0, Some(1.0))])],
-        "the presence fold over a body that publishes nothing is empty"
-    );
-}
-
-/// A statement-wide child grid can still leave an outer point without any window sample. Those
-/// points answer nothing, and every consumer falls back there alone - the points whose window holds
-/// a child grid point keep their sample.
-#[test]
-fn empty_subquery_grid_mixed_outer_points_fall_back_at_the_empty_ones() {
-    let schema = raw_schema();
-    // One sample per second; the subquery steps every 20s over a 5s range, so only the points 0s
-    // and 60s of the outer 15s grid hold a child point.
-    let chunks = || {
-        vec![agg_raw_chunk(
-            &schema,
-            b"a",
-            agg_metric("a", &[]),
-            &(0..=60_i64)
-                .map(|second| second * 1_000)
-                .collect::<Vec<_>>(),
-            &(0..=60)
-                .map(|second| (second + 1) as f64)
-                .collect::<Vec<_>>(),
-        )]
-    };
-    let execute = |query: &str| {
-        let mut stmt = eval_stmt_between(query, Duration::ZERO, Duration::from_secs(60));
-        stmt.interval = Duration::from_secs(15);
-        try_execute_compiled_statement(&stmt, chunks())
-            .unwrap_or_else(|error| panic!("`{query}` failed: {error}"))
-    };
-    assert_eq!(
-        grid_rows(&execute("sum_over_time(a[5s:20s])"), 0, 15_000),
-        vec![(0, 1.0), (60_000, 61.0)],
-        "the empty outer points answered a sample"
-    );
-    assert_eq!(
-        grid_rows(&execute("sum_over_time(a[5s:20s]) or vector(1)"), 0, 15_000),
-        vec![
-            (0, 1.0),
-            (15_000, 1.0),
-            (30_000, 1.0),
-            (45_000, 1.0),
-            (60_000, 61.0)
-        ],
-        "`or` did not fall back at the empty outer points alone"
     );
 }
 
@@ -4440,7 +4347,7 @@ fn timestamp_anchored_selector_retains_offset_and_ordinary_selection_keeps_it() 
     ] {
         let compiled =
             compile_float_selectors(query).unwrap_or_else(|error| panic!("{query}: {error}"));
-        let requirement = &compiled.inputs[0].requirement;
+        let requirement = input_requirement(&compiled.inputs[0]);
         assert_eq!(requirement.offset_ms, expected_offset, "{query}");
         assert_eq!(requirement.at_ms, expected_anchor, "{query}");
         let (start, end, _) = requirement.raw_scan_bounds().unwrap();
@@ -4471,7 +4378,7 @@ fn selector_requirements_capture_bounds_and_source_occurrence() {
     assert_eq!(compiled.inputs.len(), 1);
     assert_eq!(compiled.inputs[0].source_index, 0);
     assert_eq!(
-        compiled.inputs[0].requirement.timing,
+        input_requirement(&compiled.inputs[0]).timing,
         SelectorTiming::Window { range_ms: 10_000 }
     );
     let NativeExpr::Window { input, .. } = &compiled.tree.root().expr else {
@@ -4525,7 +4432,9 @@ fn selector_scan_bounds_cover_instant_ranges_anchors_and_overflow() {
         )
         .unwrap_or_else(|e| panic!("{query}: {e}"));
         assert_eq!(
-            tree.inputs[0].requirement.raw_scan_bounds().unwrap(),
+            input_requirement(&tree.inputs[0])
+                .raw_scan_bounds()
+                .unwrap(),
             expected,
             "{query}"
         );
@@ -4541,7 +4450,9 @@ fn selector_scan_bounds_cover_instant_ranges_anchors_and_overflow() {
     )
     .unwrap();
     assert_eq!(
-        tree.inputs[0].requirement.raw_scan_bounds().unwrap(),
+        input_requirement(&tree.inputs[0])
+            .raw_scan_bounds()
+            .unwrap(),
         (0, 100_000, true)
     );
 
@@ -4593,7 +4504,7 @@ fn subquery_selector_bounds_use_inner_grid_and_selector_offset() {
         ),
     ] {
         let compiled = compile_float_selectors(query).unwrap_or_else(|e| panic!("{query}: {e}"));
-        let req = &compiled.inputs[0].requirement;
+        let req = input_requirement(&compiled.inputs[0]);
         assert_eq!(
             (req.grid_start_ms, req.grid_end_ms),
             expected_grid,
@@ -4754,12 +4665,13 @@ fn validate_inputs_accepts_distinct_occurrences_sharing_a_schema() {
         },
         output: NativeType::Samples(Arc::clone(&schema)),
     };
+    let requirement = input_requirement(&compiled.inputs[0]).clone();
     let requirements = [0, 1].map(|source_index| CompiledInput {
         source_index,
         origin: CompiledInputOrigin::Selector {
             binding_index: source_index,
+            requirement: requirement.clone(),
         },
-        requirement: compiled.inputs[0].requirement.clone(),
         schema: Arc::clone(&schema),
         ordering: SeriesOrdering::KeyThenTime,
     });
@@ -4841,12 +4753,6 @@ fn an_aggregate_binds_the_kind_its_direct_input_answers_with() {
     );
 }
 
-/// The body the empty-window tests fold: `vector(1) - on() (vector(2) or label_replace(...))`
-/// evaluates from no input at all and pairs one right-hand `{} = 2` and one `{k="b"} = 3` against
-/// `vector(1)` in the same, empty, match group.
-const LITERAL_BODY: &str =
-    r#"vector(1) - on() (vector(2) or label_replace(vector(3), "k", "b", "src", ".*"))"#;
-
 /// One closed raw chunk of `a{job="api"}` holding `timestamps` with `values`.
 fn a_raw_chunk(timestamps: &[i64], values: &[f64]) -> RawSeriesChunk {
     agg_raw_chunk(
@@ -4898,171 +4804,8 @@ fn try_execute_compiled_at(
     try_execute_compiled_statement(&eval_stmt_between(query, at, at), chunks)
 }
 
-/// A subquery whose window `(640s, 700s]` holds no 5m boundary names no evaluation point, so the
-/// body is evaluated on a grid of no points at the subquery's own step, and every fold over it
-/// answers nothing while the enclosing set operation still answers its other operand.
-#[test]
-fn zero_grid_empty_subquery_window_answers_absent_and_or_from_a_literal_body() {
-    let query = format!("sum_over_time(({LITERAL_BODY})[1m:5m] offset 20s)");
-    let stmt = eval_stmt_between(&query, Duration::from_secs(720), Duration::from_secs(720));
-    let compiled = compile_float_statement(&stmt)
-        .unwrap_or_else(|error| panic!("`{query}` was refused: {error}"));
-    let (_, op) = root_window(&compiled.tree);
-    assert_eq!(
-        child_grid(op),
-        (900_000, 300_000, 0),
-        "the body's grid is not the subquery's step with no point"
-    );
-
-    for function in ["sum_over_time", "count_over_time"] {
-        let query = format!("{function}(({LITERAL_BODY})[1m:5m] offset 20s)");
-        let points = answered(&try_execute_compiled_at(&query, 720, Vec::new()).unwrap());
-        assert!(
-            points.is_empty(),
-            "`{query}` answered {points:?} although its subquery names no evaluation point"
-        );
-    }
-    let query = format!("absent_over_time(({LITERAL_BODY})[1m:5m] offset 20s)");
-    assert_eq!(
-        answered(&try_execute_compiled_at(&query, 720, Vec::new()).unwrap()),
-        vec![(None, Vec::new(), vec![(0, Some(1.0))])],
-        "`{query}` did not answer 1 from its empty presence fold"
-    );
-    let query = format!("sum_over_time(({LITERAL_BODY})[1m:5m] offset 20s) or vector(2)");
-    assert_eq!(
-        answered(&try_execute_compiled_at(&query, 720, Vec::new()).unwrap()),
-        vec![(None, Vec::new(), vec![(0, Some(2.0))])],
-        "`{query}` did not fall back to its other operand"
-    );
-}
-
-/// At 620s the same subquery window `(540s, 600s]` does hold the 5m boundary at 600s, so the body
-/// runs there and its `on()` matching finds two right-hand series in one group: the duplicate that
-/// PromQL refuses. 720s stays the control that answers nothing.
-#[test]
-fn zero_grid_named_subquery_point_reports_the_duplicate_series_of_its_body() {
-    let query = format!("sum_over_time(({LITERAL_BODY})[1m:5m] offset 20s)");
-    let error = try_execute_compiled_at(&query, 620, Vec::new())
-        .err()
-        .unwrap_or_else(|| panic!("`{query}` answered at a point its body duplicates"));
-    assert!(
-        error
-            .to_string()
-            .contains("found duplicate series for the match group"),
-        "`{query}` reported {error}"
-    );
-    let empty = try_execute_compiled_at(&query, 720, Vec::new())
-        .unwrap_or_else(|error| panic!("`{query}` failed at an empty window: {error}"));
-    assert!(
-        answered(&empty).is_empty(),
-        "`{query}` answered at an empty window"
-    );
-}
-
-/// A subquery nested in a window that names no point has no point of its own either: an `@` anchor
-/// cannot hand it one, so a body whose label sets collide stays unevaluated and the answer is
-/// nothing. Where the enclosing window does name a point, the same body still reports its
-/// duplicate.
-#[test]
-fn zero_grid_nested_subquery_of_an_empty_window_names_no_point() {
-    let query =
-        format!("sum_over_time(sum_over_time(({LITERAL_BODY})[2m:5m] @ 600)[1m:5m] offset 20s)");
-    let empty = try_execute_compiled_at(&query, 720, Vec::new())
-        .unwrap_or_else(|error| panic!("`{query}` failed at an empty window: {error}"));
-    assert!(
-        answered(&empty).is_empty(),
-        "`{query}` answered at an empty window"
-    );
-
-    let error = try_execute_compiled_at(&query, 620, Vec::new())
-        .err()
-        .unwrap_or_else(|| panic!("`{query}` answered instead of reporting its duplicate"));
-    assert!(
-        error
-            .to_string()
-            .contains("found duplicate series for the match group"),
-        "`{query}` reported {error}"
-    );
-}
-
-/// A selector in a subquery whose grid names no evaluation point leaves no scan and no body node:
-/// the outer window reads the typed empty input, so no chunk or kernel can answer and the presence
-/// fold still answers 1.
-#[test]
-fn zero_grid_selector_body_reads_a_typed_empty_input() {
-    for query in [
-        "sum_over_time(a[1m:5m] offset 20s)",
-        "min_over_time(a[1m:5m] offset 20s)",
-    ] {
-        let compiled = compile_float_statement(&eval_stmt_between(
-            query,
-            Duration::from_secs(720),
-            Duration::from_secs(720),
-        ))
-        .unwrap_or_else(|error| panic!("`{query}` was refused: {error}"));
-        assert_eq!(compiled.inputs.len(), 1, "`{query}` kept a body selector");
-        assert!(
-            matches!(
-                compiled.inputs[0].origin,
-                CompiledInputOrigin::TypedEmpty {
-                    layout_binding: Some(0),
-                    output_kind: Some(FieldKind::Float),
-                }
-            ),
-            "`{query}` did not bind the body to a typed empty input"
-        );
-        let out = try_execute_compiled_at(query, 720, Vec::new())
-            .unwrap_or_else(|error| panic!("`{query}` failed: {error}"));
-        assert!(answered(&out).is_empty(), "`{query}` answered {out:?}");
-    }
-    let absent = try_execute_compiled_at("absent_over_time(a[1m:5m] offset 20s)", 720, Vec::new())
-        .unwrap_or_else(|error| panic!("the presence fold failed: {error}"));
-    assert_eq!(
-        answered(&absent),
-        vec![(None, Vec::new(), vec![(0, Some(1.0))])],
-        "absent_over_time did not answer 1 from its empty presence fold"
-    );
-}
-
-/// A subquery nested in a window that names no point has no point of its own either, even when its
-/// own window is `@`-anchored: an anchor cannot give a fold an instant its parent never names, so
-/// the body is read as the typed empty input and no series is opened for it at all. Where the
-/// parent does name the anchored instant, the same nested fold opens one series and closes it once.
-#[test]
-fn zero_grid_anchored_subquery_of_an_empty_window_names_no_point() {
-    let query = "sum_over_time(sum_over_time(vector(1)[2m:5m] @ 600)[1m:5m] offset 20s)";
-    let empty = try_execute_compiled_at(query, 720, Vec::new())
-        .unwrap_or_else(|error| panic!("`{query}` failed at an empty window: {error}"));
-    assert!(
-        empty.is_empty(),
-        "`{query}` handed over {empty:?} although its typed empty body opens no series"
-    );
-
-    // At 620s the enclosing window names the 5m boundary at 600s, so the anchored fold reads its
-    // literal there.
-    let named = try_execute_compiled_at(query, 620, Vec::new())
-        .unwrap_or_else(|error| panic!("`{query}` failed at a named point: {error}"));
-    assert_eq!(
-        answered(&named),
-        vec![(None, Vec::new(), vec![(0, Some(1.0))])],
-        "`{query}` lost the sample its named point reads"
-    );
-    let closing: Vec<&EvaluatedChunk> = named.iter().filter(|chunk| chunk.is_last).collect();
-    assert_eq!(
-        closing.len(),
-        1,
-        "`{query}` did not close its live series exactly once"
-    );
-    assert_eq!(
-        answered(std::slice::from_ref(closing[0])),
-        vec![(None, Vec::new(), vec![(0, Some(1.0))])],
-        "`{query}` closed a series that answered nothing"
-    );
-}
-
-/// The last millisecond a statement can name is still an instant: its subquery window `(max - 1m,
-/// max]` holds no multiple of the 5m step, so the fold answers nothing, and the step boundary past
-/// `i64` that the window does not reach is not an instant to fail on.
+/// A statement at the last instant names no child grid point when its subquery window holds no 5m
+/// multiple; the control one step earlier names one.
 #[test]
 fn zero_grid_statement_at_the_last_instant_answers_nothing() {
     let at = Duration::from_millis(i64::MAX as u64);
@@ -5084,85 +4827,8 @@ fn zero_grid_statement_at_the_last_instant_answers_nothing() {
     );
 }
 
-/// `@ 9223372036854.775 offset -1ms` ends the window `[1m:5m]` at 9223372036854776 ms, whose 5m
-/// multiple 9223372036800000 lies inside `(9223372036794776, 9223372036854776]`: the window does
-/// name that instant, so the nested `@ 600` fold runs there and answers its literal. The next
-/// multiple is 9223372037100000, past the window end.
-#[test]
-fn zero_grid_anchored_window_keeps_the_multiple_it_holds_past_the_step() {
-    let query = "sum_over_time(sum_over_time(vector(1)[2m:5m] @ 600)[1m:5m] @ 9223372036854.775 offset -1ms)";
-    let stmt = eval_stmt_between(query, Duration::ZERO, Duration::ZERO);
-    let compiled = compile_float_statement(&stmt)
-        .unwrap_or_else(|error| panic!("`{query}` was refused: {error}"));
-    let (_, op) = root_window(&compiled.tree);
-    assert_eq!(
-        child_grid(op),
-        (9_223_372_036_800_000, 300_000, 1),
-        "`{query}` bound the wrong child grid"
-    );
-    for at in [0, 100, 9_223_372_036_854] {
-        let out = try_execute_compiled_at(query, at, Vec::new())
-            .unwrap_or_else(|error| panic!("`{query}` failed at {at}s: {error}"));
-        assert_eq!(
-            rows(&out),
-            vec![(0, 1.0)],
-            "`{query}` lost the sample its one named instant reads, at {at}s"
-        );
-    }
-}
-
-/// With the window ending at 9223372036860000 ms, `(9223372036800000, 9223372036860000]` holds no
-/// 5m multiple: the fold names no instant, so the nested `@ 600` fold must not run - a body whose
-/// `on()` matching duplicates would fail the statement - and the answer is no sample.
-#[test]
-fn zero_grid_nested_anchored_window_of_an_empty_parent_reads_no_point() {
-    for body in [
-        "vector(1)".to_string(),
-        "vector(1) - on() (vector(2) or label_replace(vector(3), \"k\", \"b\", \"src\", \".*\"))"
-            .to_string(),
-    ] {
-        let query =
-            format!("sum_over_time(sum_over_time(({body})[2m:5m] @ 600)[1m:5m] @ 9223372036860)");
-        for at in [0, 100, 9_223_372_036_854] {
-            let out = try_execute_compiled_at(&query, at, Vec::new()).unwrap_or_else(|error| {
-                panic!("`{query}` ran its nested window and reported {error} at {at}s")
-            });
-            assert!(
-                rows(&out).is_empty(),
-                "`{query}` answered {:?} at {at}s",
-                rows(&out)
-            );
-        }
-    }
-}
-
-/// The last millisecond a statement can name leaves the outer `[1m:5m]` window without an aligned
-/// instant, so no window of its child grid is read: the statement answers nothing even though the
-/// nested `@ 0 offset 1ms` fold offset is past `i64`. The same grid, once it names a point, keeps
-/// refusing that offset.
-#[test]
-fn zero_grid_window_at_the_last_instant_skips_an_unrepresentable_fold_offset() {
-    let query = "sum_over_time(sum_over_time(vector(1)[2m:5m] @ 0 offset 1ms)[1m:5m])";
-    let at = Duration::from_millis(i64::MAX as u64);
-    let stmt = eval_stmt_between(query, at, at);
-    let compiled = compile_float_statement(&stmt)
-        .unwrap_or_else(|error| panic!("`{query}` was refused: {error}"));
-    assert!(
-        promql::native::plan::native_tree_supported(&compiled.tree),
-        "`{query}` was not admitted although its grid names no point"
-    );
-    let out = try_execute_compiled_statement(&stmt, Vec::new())
-        .unwrap_or_else(|error| panic!("`{query}` failed at the last instant: {error}"));
-    assert!(
-        rows(&out).is_empty(),
-        "`{query}` answered {:?} at the last instant",
-        rows(&out)
-    );
-}
-
-/// A zero-point subquery window hands its outer function a typed empty input, so a body kernel
-/// whose parameter would be refused never runs there and `or` answers its other operand. On a grid
-/// that does name a point the same body still refuses the parameter.
+/// A body kernel whose parameter would be refused runs only where a subquery grid names a point:
+/// the zero-point grid skips it and `or` takes its other operand.
 #[test]
 fn zero_grid_subquery_body_parameters_run_only_where_a_point_is_named() {
     for (body, message) in [

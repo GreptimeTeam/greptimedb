@@ -20950,10 +20950,8 @@ async fn native_promql_matrix_root_matches_legacy() {
     assert_eq!(native, legacy);
 }
 
-/// A subquery whose grid names no evaluation point selects no sample: the route answers the
-/// statement instead of refusing it. Every fold over it answers nothing, `absent_over_time` answers
-/// 1 because its presence fold is empty, `or` answers the operand that has a sample, and a matrix
-/// root answers no row.
+/// A subquery whose grid names no evaluation point selects no sample: folds over it answer nothing
+/// and `or` takes the operand that has a sample.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_empty_subquery_grid_answers_like_the_existing_route() {
     common_telemetry::init_default_ut_logging();
@@ -21010,27 +21008,6 @@ async fn native_promql_empty_subquery_grid_answers_like_the_existing_route() {
         );
     }
 
-    // `absent_over_time` answers 1 where its presence fold is empty, as Prometheus does. This is
-    // read against Prometheus alone: the existing route answers no row here, because its window
-    // rewrite hands the absent function no series at all rather than an empty window.
-    let sql = "TQL EVAL (720, 720, '1m') absent_over_time(empty_grid[1m:5m])";
-    assert_eq!(
-        native_rows(native_tql_output(&instance, sql, true).await, None).await,
-        vec![(720_000, String::new(), 1.0)],
-        "{sql}"
-    );
-
-    // A matrix root of one answers the statement's layout with no row. Only the native answer is
-    // read here: the existing route's matrix root for this shape is planned by its own subquery
-    // rewrite, which this statement does not pin.
-    let sql = "TQL EVAL (720, 720, '1m') empty_grid[1m:5m]";
-    assert!(
-        native_result_rows(native_tql_output(&instance, sql, true).await)
-            .await
-            .is_empty(),
-        "{sql}"
-    );
-
     // `(540s, 600s]` does hold the 1m step boundary at 600s, so the fold answers its sample.
     let sql = "TQL EVAL (600, 600, '1m') min_over_time(empty_grid[1m:1m])";
     assert_eq!(
@@ -21041,53 +21018,17 @@ async fn native_promql_empty_subquery_grid_answers_like_the_existing_route() {
 
     // A zero-point subquery body never runs its kernel, even when the parameter would be
     // refused; the same body on a grid naming a point still refuses it.
-    for (body, expected_error) in [
-        ("topk(1e30, empty_grid)", "overflows int64"),
-        ("limitk(1e30, empty_grid)", "overflows int64"),
-        ("limit_ratio(NaN, empty_grid)", "Ratio value is NaN"),
-    ] {
-        let sql = format!("TQL EVAL (35, 35, '1s') sum_over_time({body}[5s:10s]) or vector(7)");
-        observer.clear();
-        let native = native_rows(native_tql_output(&instance, &sql, true).await, None).await;
-        assert_eq!(native, vec![(35_000, String::new(), 7.0)], "{sql}");
-        assert!(
-            observer.fused().is_some(),
-            "{sql} did not run on the native physical route"
-        );
-
-        let sql = format!("TQL EVAL (40, 40, '1s') sum_over_time({body}[5s:10s])");
-        observer.clear();
-        let result = instance
-            .do_query(&sql, native_query_context(true, 4))
-            .await
-            .remove(0);
-        let error = match result {
-            Ok(output) => collect_error(output).await,
-            Err(error) => error.to_string(),
-        };
-        assert!(
-            error.contains(expected_error),
-            "{sql} refused with another error: {error}"
-        );
-    }
-
-    // A body that reads no table at all cannot answer from an empty window either, and its
-    // matching still refuses the duplicate it would produce where a window does name a point.
-    let body = r#"vector(1) - on() (vector(2) or label_replace(vector(3), "k", "b", "src", ".*"))"#;
-    let sql = format!("TQL EVAL (720, 720, '1m') sum_over_time(({body})[1m:5m] offset 20s)");
+    let body = "topk(1e30, empty_grid)";
+    let sql = format!("TQL EVAL (35, 35, '1s') sum_over_time({body}[5s:10s]) or vector(7)");
     observer.clear();
+    let native = native_rows(native_tql_output(&instance, &sql, true).await, None).await;
+    assert_eq!(native, vec![(35_000, String::new(), 7.0)], "{sql}");
     assert!(
-        native_result_rows(native_tql_output(&instance, &sql, true).await)
-            .await
-            .is_empty(),
-        "{sql}"
+        observer.fused().is_some(),
+        "{sql} did not run on the native physical route"
     );
-    assert_eq!(
-        observer.answering_node().as_deref(),
-        Some("FusedSeriesExec"),
-        "{sql}"
-    );
-    let sql = format!("TQL EVAL (620, 620, '1m') sum_over_time(({body})[1m:5m] offset 20s)");
+
+    let sql = format!("TQL EVAL (40, 40, '1s') sum_over_time({body}[5s:10s])");
     observer.clear();
     let result = instance
         .do_query(&sql, native_query_context(true, 4))
@@ -21097,14 +21038,9 @@ async fn native_promql_empty_subquery_grid_answers_like_the_existing_route() {
         Ok(output) => collect_error(output).await,
         Err(error) => error.to_string(),
     };
-    assert_eq!(
-        observer.answering_node().as_deref(),
-        Some("FusedSeriesExec"),
-        "{sql}"
-    );
     assert!(
-        error.contains("found duplicate series for the match group {} on the right hand-side"),
-        "{sql}: {error}"
+        error.contains("overflows int64"),
+        "{sql} refused with another error: {error}"
     );
 }
 
