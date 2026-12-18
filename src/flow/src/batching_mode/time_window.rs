@@ -277,7 +277,9 @@ impl TimeWindowExpr {
 
             let mut vector = cdt.create_mutable_vector(rows.rows.len());
             for row in rows.rows {
-                let value = pb_value_to_value_ref(&row.values[ts_col_index], None);
+                let value = pb_value_to_value_ref(&row.values[ts_col_index], None)
+                    .map_err(BoxedError::new)
+                    .context(ExternalSnafu)?;
                 vector
                     .try_push_value_ref(&value)
                     .map_err(BoxedError::new)

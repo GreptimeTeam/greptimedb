@@ -36,3 +36,46 @@ pub trait ExternalTempFileProvider: Send + Sync {
     /// `file_group` is a unique identifier for the group of files.
     async fn read_all(&self, file_group: &str) -> Result<Vec<(String, Reader)>, Error>;
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::io::{ErrorKind, Result};
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use futures::AsyncWrite;
+
+    /// Like an object-store writer, this cannot flush once its close is in flight.
+    #[derive(Default)]
+    pub(crate) struct PendingCloseWriter {
+        close_polls: usize,
+    }
+
+    impl AsyncWrite for PendingCloseWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<Result<usize>> {
+            assert_eq!(self.close_polls, 0, "write after close started");
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<()>> {
+            assert_eq!(self.close_polls, 0, "flush after close started");
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+            self.close_polls += 1;
+            match self.close_polls {
+                1 => {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+                2 => Poll::Ready(Err(ErrorKind::BrokenPipe.into())),
+                _ => panic!("close polled after completion"),
+            }
+        }
+    }
+}

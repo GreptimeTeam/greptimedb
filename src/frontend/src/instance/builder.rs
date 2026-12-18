@@ -53,9 +53,9 @@ use partition::manager::PartitionRuleManager;
 use pipeline::pipeline_operator::PipelineOperator;
 use query::QueryEngineFactory;
 use query::region_query::RegionQueryHandlerFactoryRef;
-use servers::batcher::table::TablePendingRowsBatcher;
-use servers::batcher::{BatchingProtocol, pending_rows_batch_sync_enabled};
-use servers::request_memory_limiter::ServerMemoryLimiter;
+use servers_api::batcher::table::TablePendingRowsBatcher;
+use servers_api::batcher::{BatchingProtocol, pending_rows_batch_sync_enabled};
+use servers_api::request_memory_limiter::ServerMemoryLimiter;
 use snafu::{OptionExt, ResultExt};
 
 use crate::error::{
@@ -125,11 +125,9 @@ impl FrontendBuilder {
         self
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_test(
-        options: &FrontendOptions,
-        meta_client: meta_client::MetaClientRef,
-    ) -> Self {
+    /// Creates a test frontend with an in-memory catalog and metadata backend.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn new_test(options: &FrontendOptions, meta_client: meta_client::MetaClientRef) -> Self {
         use cache::{build_fundamental_cache_registry, with_default_composite_cache_registry};
         use common_meta::cache::LayeredCacheRegistryBuilder;
         use common_meta::kv_backend::memory::MemoryKvBackend;

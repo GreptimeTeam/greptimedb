@@ -22,6 +22,7 @@
 
 use std::io::{self, IsTerminal, Write};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 
@@ -139,6 +140,7 @@ struct PhaseState {
     name: String,
     total: Option<u64>,
     done: u64,
+    started: Instant,
 }
 
 impl LogProgress {
@@ -162,6 +164,7 @@ impl ProgressReporter for LogProgress {
             name: name.to_string(),
             total,
             done: 0,
+            started: Instant::now(),
         });
         match total {
             Some(total) => write_progress_line(format!("Starting phase '{name}' ({total} units)")),
@@ -175,11 +178,16 @@ impl ProgressReporter for LogProgress {
         };
         if let Some(phase) = guard.as_mut() {
             phase.done += delta;
+            let elapsed = phase.started.elapsed();
             match phase.total {
-                Some(total) => {
-                    write_progress_line(format!("Phase '{}': {}/{}", phase.name, phase.done, total))
-                }
-                None => write_progress_line(format!("Phase '{}': {}", phase.name, phase.done)),
+                Some(total) => write_progress_line(format!(
+                    "Phase '{}': {}/{} (elapsed {elapsed:.0?})",
+                    phase.name, phase.done, total
+                )),
+                None => write_progress_line(format!(
+                    "Phase '{}': {} (elapsed {elapsed:.0?})",
+                    phase.name, phase.done
+                )),
             }
         }
     }
@@ -190,8 +198,10 @@ impl ProgressReporter for LogProgress {
         };
         if let Some(phase) = guard.take() {
             write_progress_line(format!(
-                "Finished phase '{}' ({} units)",
-                phase.name, phase.done
+                "Finished phase '{}' ({} units) in {:.2?}",
+                phase.name,
+                phase.done,
+                phase.started.elapsed()
             ));
         }
     }
@@ -229,14 +239,15 @@ impl ProgressReporter for IndicatifProgress {
         let bar = ProgressBar::with_draw_target(total, ProgressDrawTarget::stderr());
         match total {
             Some(_) => {
-                let style =
-                    ProgressStyle::with_template("{msg} [{bar:40}] {pos}/{len} ({percent}%)")
-                        .unwrap_or_else(|_| ProgressStyle::default_bar())
-                        .progress_chars("=>-");
+                let style = ProgressStyle::with_template(
+                    "{msg} [{bar:40}] {pos}/{len} ({percent}%) {elapsed_precise}",
+                )
+                .unwrap_or_else(|_| ProgressStyle::default_bar())
+                .progress_chars("=>-");
                 bar.set_style(style);
             }
             None => {
-                let style = ProgressStyle::with_template("{spinner} {msg} {pos}")
+                let style = ProgressStyle::with_template("{spinner} {msg} {pos} {elapsed_precise}")
                     .unwrap_or_else(|_| ProgressStyle::default_spinner());
                 bar.set_style(style);
             }

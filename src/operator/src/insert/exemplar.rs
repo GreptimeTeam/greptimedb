@@ -156,6 +156,34 @@ impl ExemplarBatch {
         &self.distinct_tags
     }
 
+    /// Keeps only the exemplars matching `keep`, and returns how many were dropped.
+    pub(crate) fn retain(&mut self, keep: impl FnMut(&Exemplar) -> bool) -> usize {
+        let before = self.exemplars.len();
+        self.exemplars.retain(keep);
+        let dropped = before - self.exemplars.len();
+        if dropped == 0 {
+            return 0;
+        }
+        self.sources.clear();
+        self.distinct_tags.clear();
+        let mut last_series: Option<&BTreeMap<String, String>> = None;
+        for exemplar in &self.exemplars {
+            if !self.sources.contains(exemplar.metric.as_ref()) {
+                self.sources.insert(exemplar.metric.to_string());
+            }
+            let series: &BTreeMap<String, String> = &exemplar.series_labels;
+            if !last_series.is_some_and(|prev| std::ptr::eq(prev, series)) {
+                for name in series.keys() {
+                    if !self.distinct_tags.contains(name) {
+                        self.distinct_tags.insert(name.clone());
+                    }
+                }
+                last_series = Some(series);
+            }
+        }
+        dropped
+    }
+
     /// Builds the 0-row request schema used for schema reconciliation on `greptime_metrics_exemplars`.
     pub(crate) fn request_schema(&self) -> Result<Vec<ColumnSchema>> {
         let mut schema = Vec::with_capacity(self.distinct_tags.len() + 6);

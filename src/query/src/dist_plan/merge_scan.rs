@@ -27,6 +27,7 @@ use bytes::Bytes;
 use common_catalog::parse_catalog_and_schema_from_db_string;
 use common_error::ext::{BoxedError, ErrorExt};
 use common_error::status_code::StatusCode;
+use common_meta::rpc::router::RegionRoute;
 use common_plugins::GREPTIME_EXEC_READ_COST;
 use common_query::request::QueryRequest;
 use common_recordbatch::adapter::{RecordBatchMetrics, region_scan_output_bytes};
@@ -56,6 +57,8 @@ use futures_util::StreamExt;
 use greptime_proto::v1::region::RegionRequestHeader;
 use meter_core::data::ReadItem;
 use meter_macros::read_meter;
+use partition::expr::PartitionExpr;
+use partition::manager::PartitionRuleManagerRef;
 use promql::extension_plan::{FusedSeries, RawSeriesSource};
 use promql::native::plan::NativeType;
 use session::context::{
@@ -63,7 +66,7 @@ use session::context::{
     SUPPORT_FLIGHT_METRICS_BEFORE_BATCH_EXTENSION_KEY,
 };
 use store_api::metrics::{REGION_QUERY_CPU_TIME, REGION_QUERY_SCANNED_BYTES};
-use store_api::storage::RegionId;
+use store_api::storage::{RegionId, RegionNumber, TableId};
 use table::table_name::TableName;
 use tokio::sync::OnceCell;
 use tokio::time;
@@ -102,6 +105,129 @@ pub(crate) fn exports_native_state(plan: &LogicalPlan) -> Result<bool> {
                 NativeType::AggregateState(_)
             ))))
     })
+}
+
+/// Partition layout of a table route captured by a distributed scan.
+///
+/// The layout compares region numbers and their partition rules, ignoring
+/// leader placement and the route version: a leader failover leaves it
+/// unchanged, while a repartition that reuses a region number for another
+/// partition changes it.
+#[derive(Clone, Debug)]
+pub(crate) struct RouteLayout {
+    table_id: TableId,
+    physical_table_id: TableId,
+    regions: Vec<RegionPartitionLayout>,
+}
+
+#[derive(Clone, Debug)]
+struct RegionPartitionLayout {
+    region_number: RegionNumber,
+    partition_expr: String,
+    staging: bool,
+}
+
+impl RouteLayout {
+    pub(crate) fn new(
+        table_id: TableId,
+        physical_table_id: TableId,
+        routes: &[RegionRoute],
+    ) -> Self {
+        let mut regions = routes
+            .iter()
+            .map(|route| RegionPartitionLayout {
+                region_number: route.region.id.region_number(),
+                partition_expr: normalized_partition_expr(&route.region.partition_expr()),
+                staging: route.is_leader_staging(),
+            })
+            .collect::<Vec<_>>();
+        regions.sort_unstable_by(|left, right| {
+            (left.region_number, &left.partition_expr, left.staging).cmp(&(
+                right.region_number,
+                &right.partition_expr,
+                right.staging,
+            ))
+        });
+        Self {
+            table_id,
+            physical_table_id,
+            regions,
+        }
+    }
+
+    pub(crate) fn table_id(&self) -> TableId {
+        self.table_id
+    }
+
+    pub(crate) fn matches(&self, physical_table_id: TableId, routes: &[RegionRoute]) -> bool {
+        let current = Self::new(self.table_id, physical_table_id, routes);
+        self.physical_table_id == current.physical_table_id
+            && self.regions.len() == current.regions.len()
+            && self
+                .regions
+                .iter()
+                .zip(&current.regions)
+                .all(|(left, right)| {
+                    left.region_number == right.region_number
+                        && left.partition_expr == right.partition_expr
+                        && left.staging == right.staging
+                })
+    }
+}
+
+fn normalized_partition_expr(expr: &str) -> String {
+    if expr.is_empty() {
+        return String::new();
+    }
+    PartitionExpr::from_json_str(expr)
+        .ok()
+        .flatten()
+        .and_then(|expr| expr.as_json_str().ok())
+        .unwrap_or_else(|| expr.to_string())
+}
+
+pub(crate) fn routes_changed_error(table: &TableName) -> DataFusionError {
+    crate::error::RoutesChangedDuringPlanningSnafu {
+        table: table.to_string(),
+    }
+    .build()
+    .into()
+}
+
+async fn verify_route_layout(
+    partition_rule_manager: &PartitionRuleManagerRef,
+    layout: &RouteLayout,
+    table: &TableName,
+) -> Result<()> {
+    match partition_rule_manager
+        .find_physical_table_route_with_id(layout.table_id())
+        .await
+    {
+        Ok((physical_table_id, route))
+            if layout.matches(physical_table_id, &route.region_routes) =>
+        {
+            Ok(())
+        }
+        Ok((physical_table_id, route)) => {
+            common_telemetry::debug!(
+                table = %table,
+                expected_physical_table_id = layout.physical_table_id,
+                actual_physical_table_id = physical_table_id,
+                expected_regions = ?layout.regions,
+                actual_regions = ?route.region_routes.iter().map(|route| route.region.id).collect::<Vec<_>>(),
+                "MergeScan route layout changed after physical planning"
+            );
+            Err(routes_changed_error(table))
+        }
+        Err(error) => {
+            common_telemetry::debug!(
+                table = %table,
+                error = %error,
+                "Failed to reload the MergeScan route layout"
+            );
+            Err(routes_changed_error(table))
+        }
+    }
 }
 
 /// Returns a deterministic upper bound on rows emitted by the remote plan for
@@ -538,16 +664,6 @@ impl MergeScanLogicalPlan {
     }
 }
 
-/// Whether the pinned Substrait producer encodes `plan`, i.e. whether a remote stage can run it.
-///
-/// A broadcast merge stage encodes its remote join only after the build side is materialized, so
-/// a plan the producer rejects would fail the query there. A caller that can keep another plan
-/// (the materialized broadcast join rewrite) checks the same encoding first, and stops at the
-/// conversion the producer rejects on: the bytes themselves are only needed when the stage ships.
-pub(crate) fn encodes_remote_plan(plan: &LogicalPlan) -> bool {
-    DefaultSerializer::encoder().check_encodable(plan).is_ok()
-}
-
 /// Upper bound on the encoded payload of one broadcast build side.
 ///
 /// A region request carries the whole encoded remote join in one gRPC message, and the default
@@ -652,6 +768,8 @@ pub struct MergeScanExec {
     enable_per_region_metrics: bool,
     /// The local build side when this stage is a materialized broadcast join.
     broadcast: Option<MergeScanBroadcast>,
+    /// The route layout this stage selected its regions from.
+    route_layout: Option<RouteLayout>,
 }
 
 impl std::fmt::Debug for MergeScanExec {
@@ -742,6 +860,7 @@ impl MergeScanExec {
             target_partition,
             enable_per_region_metrics,
             broadcast: None,
+            route_layout: None,
         })
     }
 
@@ -754,6 +873,15 @@ impl MergeScanExec {
         self
     }
 
+    /// Locks the stage to the route layout its regions were selected from.
+    ///
+    /// Execution reloads the route and fails with `RequestOutdated` if the
+    /// layout changed, even when the old region ids are still present.
+    pub(crate) fn with_route_layout(mut self, layout: RouteLayout) -> Self {
+        self.route_layout = Some(layout);
+        self
+    }
+
     /// Redeclares only a direct raw source when its selected regions may split a key.
     ///
     /// Refuses a region plan that exports native aggregate state over such regions: the native
@@ -761,11 +889,7 @@ impl MergeScanExec {
     /// changed since, nothing above the regions can regroup a series split across them.
     pub(crate) fn with_raw_series_disjoint(mut self, disjoint: bool) -> Result<Self> {
         if !disjoint && exports_native_state(&self.plan)? {
-            return Err(crate::error::RoutesChangedDuringPlanningSnafu {
-                table: self.table.to_string(),
-            }
-            .build()
-            .into());
+            return Err(routes_changed_error(&self.table));
         }
         if !disjoint
             && matches!(&self.plan, LogicalPlan::Extension(extension)
@@ -839,6 +963,9 @@ impl MergeScanExec {
         let partition_metrics_moved = self.partition_metrics.clone();
         let plan = self.plan.clone();
         let broadcast = self.broadcast.clone();
+        let table = self.table.clone();
+        let route_layout = self.route_layout.clone();
+        let engine_state = query_engine_state_from_task_context(context.as_ref());
         let target_partition =
             Self::output_partition_count(self.regions.len(), self.target_partition);
         let remote_dyn_filter_enabled = remote_dyn_filter_enabled(&self.query_ctx)?;
@@ -871,6 +998,12 @@ impl MergeScanExec {
                 MERGE_SCAN_REGIONS.observe(regions.len() as f64);
             }
 
+            if let (Some(layout), Some(state)) = (route_layout.as_ref(), engine_state.as_ref())
+                && let Some(partition_rule_manager) = state.partition_rule_manager()
+            {
+                verify_route_layout(partition_rule_manager, layout, &table).await?;
+            }
+
             let mut timer = PartitionTimer::new(metric.clone());
 
             // A broadcast stage waits for the local build side and encodes the remote join
@@ -879,12 +1012,14 @@ impl MergeScanExec {
             // the query's read slots or send a probe request. Binding replaces the data
             // slot payload only, so the plan shape stays the one that was analyzed.
             //
-            // Probe-region pruning can leave the stage without a region. The template is an
-            // inner join over the probe fragment, so an empty probe side joins no row whatever
-            // the build side holds: evaluating and encoding it would be work no region can use,
-            // and could surface an error the empty result never raises. The stage keeps its
-            // single empty partition (see `output_partition_count`), so ending here is the
-            // empty result, not a truncated one.
+            // Probe-region pruning can leave the stage without a region. The template keeps the
+            // probe side, and its build side is the data slot: an inner join joins no row
+            // whatever the build side holds, and an outer join preserves the probe side, so an
+            // empty probe side yields no row either way. Evaluating and encoding the build side
+            // would then be work no region can use, and could surface an error the empty result
+            // never raises. The stage keeps its single empty partition (see
+            // `output_partition_count`), so ending here is the empty result, not a truncated
+            // one.
             let (plan, prepared_plan) = match &broadcast {
                 Some(_) if regions.is_empty() => return,
                 Some(broadcast) => {
@@ -1100,8 +1235,12 @@ impl MergeScanExec {
                         .inspect_err(|_| record_merge_scan_schema_error())?;
                         advertised_schema = df_batch.schema_ref().clone();
                     }
-                    let batch =
-                        patch_batch_timezone(arrow_schema.clone(), df_batch.columns().to_vec())?;
+                    let num_rows = df_batch.num_rows();
+                    let batch = patch_batch_timezone(
+                        arrow_schema.clone(),
+                        df_batch.columns().to_vec(),
+                        num_rows,
+                    )?;
                     metric.record_output_batch_rows(batch.num_rows());
                     timer.mark_first_consume();
 
@@ -1742,7 +1881,16 @@ mod tests {
     use common_base::Plugins;
     use common_error::ext::{ErrorExt, PlainError};
     use common_error::status_code::StatusCode;
+    use common_meta::cache::{TableRouteCacheRef, new_table_route_cache};
+    use common_meta::instruction::CacheIdent;
+    use common_meta::key::table_route::TableRouteKey;
+    use common_meta::key::table_route::TableRouteValue;
+    use common_meta::key::{MetadataKey, MetadataValue};
+    use common_meta::kv_backend::KvBackendRef;
+    use common_meta::kv_backend::memory::MemoryKvBackend;
     use common_meta::peer::Peer;
+    use common_meta::rpc::router::{Region, RegionRoute};
+    use common_meta::rpc::store::PutRequest;
     use common_query::request::{
         INITIAL_REMOTE_DYN_FILTER_REGISTRATIONS_EXTENSION_KEY, InitialDynFilterRegs,
     };
@@ -1770,8 +1918,13 @@ mod tests {
     use datatypes::series::samples::{
         DenseSamplesRef, FieldSpec, SampleRef, Samples, SeriesFields, SeriesSchema,
     };
+    use datatypes::value::Value;
     use datatypes::vectors::{Int64Vector, StringVector, TimestampMillisecondVector};
     use futures_util::{Stream, TryStreamExt};
+    use moka::future::CacheBuilder;
+    use partition::cache::new_partition_info_cache;
+    use partition::expr::col as partition_col;
+    use partition::manager::PartitionRuleManager;
     use session::ReadPreference;
     use session::context::QueryContext;
     use session::query_id::QueryId;
@@ -1919,6 +2072,185 @@ mod tests {
             Plugins::default(),
             QueryOptions::default(),
         ))
+    }
+
+    async fn route_query_engine_state(
+        table_id: u32,
+        routes: Vec<RegionRoute>,
+    ) -> (Arc<QueryEngineState>, TableRouteCacheRef, KvBackendRef) {
+        let backend: KvBackendRef =
+            Arc::new(MemoryKvBackend::<common_meta::error::Error>::default());
+        backend
+            .put(
+                PutRequest::new()
+                    .with_key(TableRouteKey::new(table_id).to_bytes())
+                    .with_value(
+                        TableRouteValue::physical(routes)
+                            .try_as_raw_value()
+                            .unwrap(),
+                    ),
+            )
+            .await
+            .unwrap();
+        let table_route_cache: TableRouteCacheRef = Arc::new(new_table_route_cache(
+            "merge-scan-route-test-routes".to_string(),
+            CacheBuilder::new(16).build(),
+            backend.clone(),
+        ));
+        let partition_info_cache = Arc::new(new_partition_info_cache(
+            "merge-scan-route-test-partitions".to_string(),
+            CacheBuilder::new(16).build(),
+            table_route_cache.clone(),
+        ));
+        let partition_rule_manager = Arc::new(PartitionRuleManager::new(
+            backend.clone(),
+            table_route_cache.clone(),
+            partition_info_cache,
+        ));
+        let state = Arc::new(QueryEngineState::new(
+            catalog::memory::new_memory_catalog_manager().unwrap(),
+            Some(partition_rule_manager),
+            Some(Arc::new(TestRegionQueryHandler::default())),
+            None,
+            None,
+            None,
+            false,
+            Plugins::default(),
+            QueryOptions::default(),
+        ));
+        (state, table_route_cache, backend)
+    }
+
+    fn route_partition(table_id: u32, region_number: u32, expr: Option<&str>) -> RegionRoute {
+        RegionRoute {
+            region: Region {
+                id: RegionId::new(table_id, region_number),
+                partition_expr: expr.unwrap_or_default().to_string(),
+                ..Default::default()
+            },
+            leader_peer: Some(Peer {
+                id: 1,
+                addr: "127.0.0.1:1".to_string(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    async fn replace_route(
+        backend: &KvBackendRef,
+        route_cache: &TableRouteCacheRef,
+        table_id: u32,
+        routes: Vec<RegionRoute>,
+    ) {
+        backend
+            .put(
+                PutRequest::new()
+                    .with_key(TableRouteKey::new(table_id).to_bytes())
+                    .with_value(
+                        TableRouteValue::physical(routes)
+                            .try_as_raw_value()
+                            .unwrap(),
+                    ),
+            )
+            .await
+            .unwrap();
+        route_cache
+            .invalidate(&[CacheIdent::TableId(table_id)])
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn route_layout_ignores_leader_changes_and_detects_reused_region_ids() {
+        let table_id = 1024;
+        let old_routes = vec![route_partition(table_id, 1, None)];
+        let layout = RouteLayout::new(table_id, table_id, &old_routes);
+
+        let mut leader_changed = old_routes.clone();
+        leader_changed[0].leader_peer = Some(Peer {
+            id: 2,
+            addr: "127.0.0.1:2".to_string(),
+        });
+        leader_changed[0].leader_state = Some(common_meta::rpc::router::LeaderState::Downgrading);
+        assert!(layout.matches(table_id, &leader_changed));
+
+        let lower = partition_col("ts")
+            .lt(Value::Int64(150_000))
+            .as_json_str()
+            .unwrap();
+        let upper = partition_col("ts")
+            .gt_eq(Value::Int64(150_000))
+            .as_json_str()
+            .unwrap();
+        let split_routes = vec![
+            route_partition(table_id, 1, Some(&lower)),
+            route_partition(table_id, 2, Some(&upper)),
+        ];
+        assert!(!layout.matches(table_id, &split_routes));
+
+        let mut staging = old_routes.clone();
+        staging[0].set_leader_staging();
+        assert!(!layout.matches(table_id, &staging));
+    }
+
+    #[tokio::test]
+    async fn merge_scan_rejects_the_route_layout_after_a_leader_change_allows_it() {
+        let table_id = 1024;
+        let region_id = RegionId::new(table_id, 1);
+        let old_routes = vec![route_partition(table_id, 1, None)];
+        let (state, route_cache, backend) =
+            route_query_engine_state(table_id, old_routes.clone()).await;
+        let batch = record_batch(
+            int64_schema(&["a", "b"]),
+            vec![
+                Arc::new(Int64Vector::from_slice([11])) as _,
+                Arc::new(Int64Vector::from_slice([12])) as _,
+            ],
+        );
+        let handler = Arc::new(TestRegionQueryHandler::new([(region_id, batch.clone())]));
+        let exec =
+            merge_scan_exec_with_handler(vec![region_id], expected_int64_schema(), handler, 1)
+                .with_route_layout(RouteLayout::new(table_id, table_id, &old_routes));
+
+        let mut leader_changed = old_routes.clone();
+        leader_changed[0].leader_peer = Some(Peer {
+            id: 2,
+            addr: "127.0.0.1:2".to_string(),
+        });
+        replace_route(&backend, &route_cache, table_id, leader_changed).await;
+        let task_ctx = task_context_with_engine_state(state.clone(), QueryContext::arc());
+        let batches = exec
+            .execute(0, task_ctx)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+
+        let mut reused_id = old_routes.clone();
+        reused_id[0].region.partition_expr = partition_col("ts")
+            .lt(Value::Int64(150_000))
+            .as_json_str()
+            .unwrap();
+        replace_route(&backend, &route_cache, table_id, reused_id).await;
+        let exec = merge_scan_exec_with_handler(
+            vec![region_id],
+            expected_int64_schema(),
+            Arc::new(TestRegionQueryHandler::new([(region_id, batch)])),
+            1,
+        )
+        .with_route_layout(RouteLayout::new(table_id, table_id, &old_routes));
+        let task_ctx = task_context_with_engine_state(state, QueryContext::arc());
+        let error = exec
+            .execute(0, task_ctx)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert_eq!(
+            crate::error::Error::from(error).status_code(),
+            StatusCode::RequestOutdated
+        );
     }
 
     fn empty_record_batch_stream(
@@ -2194,7 +2526,7 @@ mod tests {
             .build()
             .unwrap();
         assert!(
-            !encodes_remote_plan(&remote_plan),
+            MergeScanExec::encode_plan(&remote_plan).is_err(),
             "the fixture must be a remote join the producer rejects"
         );
 
