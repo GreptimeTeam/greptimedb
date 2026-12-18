@@ -2330,25 +2330,36 @@ fn empty_discovered_fields(matchers: Option<&[Matcher]>) -> Option<Vec<String>> 
     keeps_default.then(|| vec![DEFAULT_FIELD_COLUMN.to_string()])
 }
 
-/// Whether `prom_expr` matches two vector operands that each fold a subtree of their own.
+/// Whether `prom_expr` matches two vector operands that each fold a subtree of their own,
+/// reached through any scalar-sided binary wrappers and parentheses above the pair.
 ///
 /// Such a statement splits at the binary without touching the aggregates' own cuts, so each
-/// subtree keeps the placement, state export and segmentation it plans with on its own.
+/// subtree keeps the placement, state export and segmentation it plans with on its own. A
+/// scalar-sided wrapper above the pair is a broadcast over the composed frame.
 fn subtree_aggregate_operands(prom_expr: &PromExpr) -> bool {
     let mut inner = prom_expr;
-    while let PromExpr::Paren(paren) = inner {
-        inner = &paren.expr;
+    loop {
+        while let PromExpr::Paren(paren) = inner {
+            inner = &paren.expr;
+        }
+        let PromExpr::Binary(binary) = inner else {
+            return false;
+        };
+        // A set operation keeps one side's samples rather than answering a value from both.
+        if binary.op.is_set_operator() {
+            return false;
+        }
+        let lhs_scalar = binary.lhs.value_type() == ValueType::Scalar;
+        let rhs_scalar = binary.rhs.value_type() == ValueType::Scalar;
+        match (lhs_scalar, rhs_scalar) {
+            (true, true) => return false,
+            (true, false) => inner = &binary.rhs,
+            (false, true) => inner = &binary.lhs,
+            (false, false) => {
+                return [&binary.lhs, &binary.rhs].into_iter().all(folds_a_subtree);
+            }
+        }
     }
-    let PromExpr::Binary(binary) = inner else {
-        return false;
-    };
-    // A set operation keeps one side's samples rather than answering a value from both.
-    if binary.op.is_set_operator() {
-        return false;
-    }
-    [&binary.lhs, &binary.rhs]
-        .into_iter()
-        .all(|operand| operand.value_type() != ValueType::Scalar && folds_a_subtree(operand))
 }
 
 /// Whether `expr` holds an aggregate reading a vector, and none grouping by the metric name.
@@ -3334,8 +3345,28 @@ mod tests {
         ArrowDataType, FieldKind, METRIC_NAME, NATIVE_PROMQL_EXTENSION_KEY, NativeType,
         PromPlanner, collect_selectors_with_set_operations, fused_output_schema,
         independent_scan_pair, native_promql_requested, native_promql_resolved,
-        native_raw_plan_bounds_region_reads, scan_time_filter,
+        native_raw_plan_bounds_region_reads, scan_time_filter, subtree_aggregate_operands,
     };
+
+    /// Scalar-sided wrappers recurse to a pair of folding vectors and nothing else.
+    #[test]
+    fn subtree_aggregate_operands_recurses_only_through_scalar_wrappers() {
+        for (query, expected) in [
+            ("sum(a) / sum(b)", true),
+            ("sum(a) / sum(b) * 100", true),
+            ("100 * (sum(a) / sum(b))", true),
+            ("(sum(a) / sum(b)) * 100", true),
+            ("sum(a) * 100", false),
+            ("sum(a) / b * 100", false),
+            ("1 + 2", false),
+            ("sum(a) or sum(b)", false),
+            ("(sum(a) or sum(b)) * 100", false),
+            ("sum by (__name__) (a) / sum(b)", false),
+        ] {
+            let expr = promql_parser::parser::parse(query).unwrap();
+            assert_eq!(expected, subtree_aggregate_operands(&expr), "{query}");
+        }
+    }
 
     /// The switch resolves from the two sources planning reads: what the query states (a request
     /// value over the session `SET` it inherits), and the engine default when it states nothing.
