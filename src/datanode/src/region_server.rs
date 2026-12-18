@@ -2343,7 +2343,8 @@ impl RegionServerInner {
         Ok(())
     }
 
-    /// Captures only existing registrations so failures cannot resurrect closed logical regions.
+    /// Captures only ready registrations so failures cannot resurrect closed logical regions. A
+    /// registering or deregistering logical region belongs to another request, which settles it.
     fn prepare_logical_regions_for_deregistration(
         &self,
         engine: &RegionEngineRef,
@@ -2356,7 +2357,11 @@ impl RegionServerInner {
         let logical_regions = metric_engine
             .loaded_logical_regions(physical_region_id)
             .into_iter()
-            .filter_map(|id| self.region_map.get(&id).map(|status| (id, status.clone())))
+            .filter_map(|id| {
+                let status = self.region_map.get(&id)?;
+                matches!(status.value(), RegionEngineWithStatus::Ready(_))
+                    .then(|| (id, status.clone()))
+            })
             .collect::<Vec<_>>();
         for (region_id, _) in &logical_regions {
             self.set_region_status_not_ready(*region_id, engine, region_change);
@@ -3125,7 +3130,6 @@ mod tests {
 
         let region_id = RegionId::new(1, 1);
 
-        // Tries to drop/close a deregistering region.
         mock_region_server.inner.region_map.insert(
             region_id,
             RegionEngineWithStatus::Deregistering(engine.clone()),
@@ -5095,7 +5099,6 @@ mod tests {
                     .unwrap(),
                 );
                 let mut server = mock_region_server();
-                server.register_engine(Arc::new(mito.clone()));
                 server.register_engine(metric.clone());
                 let options = HashMap::from([
                     (PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new()),
@@ -5130,10 +5133,11 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
-                let err = server
-                    .handle_request(logical, drop_request())
-                    .await
-                    .unwrap_err();
+                let err =
+                    tokio::time::timeout(timeout, server.handle_request(logical, drop_request()))
+                        .await
+                        .unwrap_or_else(|_| panic!("{ack_mode:?}: the retried drop waits"))
+                        .unwrap_err();
                 assert_eq!(StatusCode::RegionBusy, err.status_code(), "{ack_mode:?}");
                 if crash {
                     wal.crash().await;
@@ -5164,7 +5168,7 @@ mod tests {
             // The datanode crashes before the delete is written, so the first drop fails.
             let first = first_drop(&wal, &server, true).await;
             assert!(first.is_err(), "{ack_mode:?}: {first:?}");
-            let _ = mito.stop().await;
+            mito.stop().await.unwrap();
 
             // After the restart the logical region is back; its retried drop succeeds.
             let (wal, mito, metric, server) = start(true).await;
@@ -5173,12 +5177,73 @@ mod tests {
             assert_eq!(0, first.unwrap().affected_rows);
             let retry = server.handle_request(logical, drop_request()).await;
             assert_eq!(0, retry.unwrap().affected_rows);
-            let _ = mito.stop().await;
+            mito.stop().await.unwrap();
 
             let (_wal, mito, metric, server) = start(true).await;
             assert!(metric.loaded_logical_regions(physical).is_empty());
             assert!(!server.inner.region_map.contains_key(&logical));
-            let _ = mito.stop().await;
+            mito.stop().await.unwrap();
+        }
+    }
+
+    /// A physical drop or close leaves the logical regions of other requests alone: if it captured
+    /// a logical region whose own drop is in flight, its rollback would put that region back as
+    /// deregistering after the logical drop removed it, and every later drop would be busy.
+    #[tokio::test]
+    async fn test_physical_deregistration_skips_logical_regions_of_other_requests() {
+        let mut env = TestEnv::with_prefix("region-server-metric-deregistration").await;
+        let mito = env.create_engine(MitoConfig::default()).await;
+        let metric = Arc::new(
+            MetricEngine::try_new(mito.clone(), metric_engine::config::EngineConfig::default())
+                .unwrap(),
+        );
+        let mut server = mock_region_server();
+        server.register_engine(metric.clone());
+        let physical = RegionId::new(10, 0);
+        let mut create = metric_physical_create_request("metric-deregistration/10/".to_string());
+        server
+            .handle_request(physical, RegionRequest::Create(create.clone()))
+            .await
+            .unwrap();
+        create.options = HashMap::from([(
+            store_api::metric_engine_consts::LOGICAL_TABLE_METADATA_KEY.to_string(),
+            physical.as_u64().to_string(),
+        )]);
+        let [ready, deregistering, registering] = [11, 12, 13].map(|table| RegionId::new(table, 0));
+        for logical in [ready, deregistering, registering] {
+            create.table_dir = format!("metric-deregistration/{}/", logical.table_id());
+            server
+                .handle_request(logical, RegionRequest::Create(create.clone()))
+                .await
+                .unwrap();
+        }
+        let region_map = &server.inner.region_map;
+        region_map.insert(
+            deregistering,
+            RegionEngineWithStatus::Deregistering(metric.clone()),
+        );
+        region_map.insert(
+            registering,
+            RegionEngineWithStatus::Registering(metric.clone()),
+        );
+
+        let engine: RegionEngineRef = metric.clone();
+        let captured = server.inner.prepare_logical_regions_for_deregistration(
+            &engine,
+            physical,
+            &RegionChange::Deregisters { drop: true },
+        );
+        let captured = captured.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(vec![ready], captured);
+        for (logical, deregistering_now) in
+            [(ready, true), (deregistering, true), (registering, false)]
+        {
+            let status = region_map.get(&logical).unwrap();
+            assert_eq!(
+                deregistering_now,
+                matches!(status.value(), RegionEngineWithStatus::Deregistering(_)),
+                "{logical}"
+            );
         }
     }
 }
