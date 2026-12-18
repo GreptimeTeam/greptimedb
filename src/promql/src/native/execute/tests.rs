@@ -10238,8 +10238,7 @@ fn a_histogram_function_maps_the_histogram_positions() {
 }
 
 /// A histogram function over a closing float chunk empties it, and the closing chunk is named as
-/// Prometheus' `simpleHistogramFunc` names its output: without `__name__` but with `__type__`,
-/// which math functions drop.
+/// Prometheus' `simpleHistogramFunc` names its output: without `__name__` and `__type__`.
 #[test]
 fn a_histogram_function_names_an_emptied_closing_chunk_like_its_kernel() {
     let grid = grid(0, 60_000, 2);
@@ -10271,7 +10270,7 @@ fn a_histogram_function_names_an_emptied_closing_chunk_like_its_kernel() {
     assert!(closing.is_last);
     assert_eq!(closing.series.time.len(), 0);
     assert_eq!(closing.series.metric.name(), None);
-    assert_eq!(closing.series.metric.get("__type__"), Some("histogram"));
+    assert_eq!(closing.series.metric.get("__type__"), None);
 }
 
 /// A filter that passes nothing on a series' closing chunk still hands over an empty closing chunk
