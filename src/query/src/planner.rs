@@ -2876,10 +2876,11 @@ mod tests {
         );
     }
 
-    /// A bare same-table pair that no matching key routes together requires the complete
-    /// physical route to have one region. A flow node plans without a distributed planner,
-    /// so the frontend places the encoded pair; a two-region route must reject it even when
-    /// the route still matches the captured layout, rather than falling back locally.
+    /// A same-table pair whose route has no retained-key proof requires the complete physical
+    /// route to have one region: both a bare pair and a pair a flow node admits by shape before
+    /// the route is known. A flow node plans without a distributed planner, so the frontend
+    /// places the encoded pair; a two-region route must reject it even when the route still
+    /// matches the captured layout, rather than falling back locally.
     #[tokio::test]
     async fn test_native_non_admitted_bare_pair_requires_single_region_route() {
         use common_error::ext::{ErrorExt, RetryHint};
@@ -2906,6 +2907,7 @@ mod tests {
         for query in [
             "rerouted_metric + rerouted_metric offset 1m",
             "rerouted_metric - ignoring(tag_0) rerouted_metric",
+            r#"rerouted_metric{tag_1="a"} + ignoring(tag_1) rerouted_metric{tag_1="b"}"#,
         ] {
             let plan = plan_remote_native_promql(&flow_engine, &query_ctx, query).await;
             let fused = fused_series_nodes(&plan);
@@ -2928,7 +2930,25 @@ mod tests {
         }
 
         // Both legacy bounds match the unpartitioned captured layout, so the route layout check
-        // passes and only the single-region requirement can reject the pair.
+        // passes. The bare pairs then fail the single-region requirement, and the shape-admitted
+        // pair also lacks the retained-key proof: rerouted_metric has no partition key.
+        let rerouted = engine
+            .engine_state()
+            .catalog_manager()
+            .table(
+                DEFAULT_CATALOG_NAME,
+                DEFAULT_SCHEMA_NAME,
+                "rerouted_metric",
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            rerouted.table_info().meta.partition_key_indices.is_empty(),
+            "the two-region fixture must lack the retained-key proof: {:?}",
+            rerouted.table_info().meta.partition_key_indices
+        );
         let mut first = test_region_route(1029, 1, None);
         first.region.partition_expr = r#"{"Value":{"UInt32":10}}"#.to_string();
         let mut second = test_region_route(1029, 2, None);

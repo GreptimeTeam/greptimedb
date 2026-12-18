@@ -582,25 +582,25 @@ impl DistExtensionPlanner {
             .find_physical_table_route_with_id(table_info.table_id())
             .await
             .context(PartitionRuleManagerSnafu)?;
-        if requires_single_region_route(logical_plan)?
-            && !physical_route_single_region(physical_table_id, &physical_table_route.region_routes)
-        {
-            return Err(routes_changed_error(table_name));
-        }
-        if let Some(pair) = regional_pair
-            && (physical_table_id != table_info.table_id()
-                || !crate::promql::planner::native::regional_binary_pair_table_matches(
+        if let Some(pair) = regional_pair {
+            let table_matches = physical_table_id == table_info.table_id()
+                && crate::promql::planner::native::regional_binary_pair_table_matches(
                     table_info.as_ref(),
                     pair,
-                )
-                || !physical_route_routed_by_key(
-                    table_info.as_ref(),
-                    physical_table_id,
-                    &physical_table_route.region_routes,
-                    pair.retained_key(),
-                ))
-        {
-            return Err(routes_changed_error(table_name));
+                );
+            // One region holds both sides of every pair; several regions need the retained key.
+            let route_proves_pair = physical_route_routed_by_key(
+                table_info.as_ref(),
+                physical_table_id,
+                &physical_table_route.region_routes,
+                pair.retained_key(),
+            ) || physical_route_single_region(
+                physical_table_id,
+                &physical_table_route.region_routes,
+            );
+            if !table_matches || !route_proves_pair {
+                return Err(routes_changed_error(table_name));
+            }
         }
         if regional_route.requires_single_region()
             && !physical_route_single_region(physical_table_id, &physical_table_route.region_routes)
