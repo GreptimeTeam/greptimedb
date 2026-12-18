@@ -20403,6 +20403,100 @@ async fn native_promql_matrix_root_matches_legacy() {
     assert_eq!(native, legacy);
 }
 
+/// A subquery whose grid names no evaluation point selects no sample: folds over it answer nothing
+/// and `or` takes the operand that has a sample.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_empty_subquery_grid_answers_like_the_existing_route() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_empty_subquery_grid",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE empty_grid (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)); \
+         INSERT INTO empty_grid (host, ts, val) VALUES ('a', 0, 3), ('a', 300000, 3), ('a', 600000, 3)",
+        QueryContext::arc(),
+    )
+    .await;
+
+    // `(660s, 720s]` holds no multiple of the 5m step, so the subquery names no evaluation point.
+    for (expr, expected) in [
+        ("min_over_time(empty_grid[1m:5m])", Vec::new()),
+        ("min_over_time((topk(1, empty_grid))[1m:5m])", Vec::new()),
+        ("sum_over_time(empty_grid[1m:5m])", Vec::new()),
+        (
+            "sum_over_time(empty_grid[1m:5m]) or vector(1)",
+            vec![(720_000, String::new(), 1.0)],
+        ),
+    ] {
+        let sql = format!("TQL EVAL (720, 720, '1m') {expr}");
+        observer.clear();
+        let native = native_rows(native_tql_output(&instance, &sql, true).await, None).await;
+        assert_eq!(native, expected, "{sql}");
+        let legacy = native_rows(native_tql_output(&instance, &sql, false).await, None).await;
+        assert_eq!(native, legacy, "{sql}");
+    }
+
+    // A binary body over two occurrences of the metric reads nothing on the empty grid: the fold
+    // answers no row and `or` answers `vector(1)`. Only the native route is read here.
+    for (expr, expected) in [
+        (
+            "last_over_time((empty_grid + empty_grid)[1m:5m])",
+            Vec::new(),
+        ),
+        (
+            "last_over_time((empty_grid + empty_grid)[1m:5m]) or vector(1)",
+            vec![(720_000, String::new(), 1.0)],
+        ),
+    ] {
+        let sql = format!("TQL EVAL (720, 720, '1m') {expr}");
+        observer.clear();
+        let native = native_rows(native_tql_output(&instance, &sql, true).await, None).await;
+        assert_eq!(native, expected, "{sql}");
+        assert!(
+            observer.fused().is_some(),
+            "{sql} did not run on the native physical route"
+        );
+    }
+
+    // `(540s, 600s]` does hold the 1m step boundary at 600s, so the fold answers its sample.
+    let sql = "TQL EVAL (600, 600, '1m') min_over_time(empty_grid[1m:1m])";
+    assert_eq!(
+        native_result_rows(native_tql_output(&instance, sql, true).await).await,
+        vec![(600_000, "a".to_string(), 3.0)],
+        "{sql}"
+    );
+
+    // A zero-point subquery body never runs its kernel, even when the parameter would be
+    // refused; the same body on a grid naming a point still refuses it.
+    let body = "topk(1e30, empty_grid)";
+    let sql = format!("TQL EVAL (35, 35, '1s') sum_over_time({body}[5s:10s]) or vector(7)");
+    observer.clear();
+    let native = native_rows(native_tql_output(&instance, &sql, true).await, None).await;
+    assert_eq!(native, vec![(35_000, String::new(), 7.0)], "{sql}");
+    assert!(
+        observer.fused().is_some(),
+        "{sql} did not run on the native physical route"
+    );
+
+    let sql = format!("TQL EVAL (40, 40, '1s') sum_over_time({body}[5s:10s])");
+    observer.clear();
+    let result = instance
+        .do_query(&sql, native_query_context(true, 4))
+        .await
+        .remove(0);
+    let error = match result {
+        Ok(output) => collect_error(output).await,
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("overflows int64"),
+        "{sql} refused with another error: {error}"
+    );
+}
+
 /// Creates `split_a` and `split_b` in `db` on one physical metric table. With `narthex`, the
 /// physical table uses narthex storage and is partitioned on the time index at 300s, so every
 /// series is split across two regions; otherwise it is a default-storage, unpartitioned
