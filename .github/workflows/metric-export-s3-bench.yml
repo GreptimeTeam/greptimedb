@@ -113,9 +113,7 @@ jobs:
       env:
         AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
         AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-      run: |
-        uv run greptimedb/.github/scripts/metric-export-s3-ops.py probe
-        echo "prefix_owned=true" >> "$GITHUB_OUTPUT"
+      run: uv run greptimedb/.github/scripts/metric-export-s3-ops.py probe --ownership-output "$GITHUB_OUTPUT"
     - name: Resolve the benchmark runner
       id: runner
       run: python3 greptimedb/.github/scripts/ci-runner-config.py --provider AWS --instance-type "$INSTANCE_TYPE"

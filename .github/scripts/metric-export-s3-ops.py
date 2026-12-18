@@ -153,10 +153,18 @@ def inventory(s3, bucket, prefix, cell=None):
             "measurement": "S3 listing inventory; not request counts or transferred bytes."}
 
 
-def probe(s3, bucket, prefix):
+def claim_ownership(path):
+    with Path(path).open("a", encoding="utf-8") as stream:
+        stream.write("prefix_owned=true\n")
+        stream.flush()
+
+
+def probe(s3, bucket, prefix, on_owned=None):
     before = inventory(s3, bucket, prefix)
     if before["objects"] or before["incomplete_uploads"]:
         raise ValueError("run prefix is already occupied; use a fresh workflow attempt")
+    if on_owned is not None:
+        on_owned()
     key = prefix + "_probe"
     s3.put_object(Bucket=bucket, Key=key, Body=PROBE_BODY)
     try:
@@ -283,11 +291,14 @@ def main():
     parser.add_argument("command", choices=("plan", "probe", "inventory", "cleanup", "scrub", "cost",
                                             "wait-for-benchmark"))
     parser.add_argument("--output")
+    parser.add_argument("--ownership-output")
     parser.add_argument("--started-at", type=int)
     parser.add_argument("--cell")
     args = parser.parse_args()
     if args.cell is not None and args.command != "inventory":
         parser.error("--cell applies only to inventory")
+    if args.ownership_output is not None and args.command != "probe":
+        parser.error("--ownership-output applies only to probe")
     if args.command in ("cost", "wait-for-benchmark") and args.started_at is None:
         parser.error(f"{args.command} requires --started-at")
     if args.command == "plan":
@@ -304,8 +315,11 @@ def main():
         s3 = client(os.environ["S3_REGION"], os.environ.get("S3_ENDPOINT"))
         if args.command == "inventory":
             result = inventory(s3, bucket, prefix, args.cell)
+        elif args.command == "probe":
+            on_owned = (lambda: claim_ownership(args.ownership_output)) if args.ownership_output else None
+            result = probe(s3, bucket, prefix, on_owned=on_owned)
         else:
-            result = {"probe": probe, "cleanup": cleanup}[args.command](s3, bucket, prefix)
+            result = cleanup(s3, bucket, prefix)
     rendered = json.dumps(result, indent=2) + "\n"
     if args.output:
         Path(args.output).write_text(rendered)

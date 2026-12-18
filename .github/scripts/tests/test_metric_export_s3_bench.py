@@ -204,11 +204,31 @@ class StorageTest(unittest.TestCase):
 
     def test_probe_refuses_an_occupied_prefix_and_removes_its_object(self):
         for occupied in (FakeS3(PREFIX + "data"), FakeS3(uploads=[PREFIX + "pack"])):
+            claimed = []
             with self.assertRaisesRegex(ValueError, "already occupied"):
-                ops.probe(occupied, "bucket", PREFIX)
+                ops.probe(occupied, "bucket", PREFIX, on_owned=lambda: claimed.append(True))
+            self.assertEqual(claimed, [])
         s3 = FakeS3()
-        self.assertEqual(ops.probe(s3, "bucket", PREFIX)["objects"], 0)
+        claimed = []
+        self.assertEqual(ops.probe(s3, "bucket", PREFIX, on_owned=lambda: claimed.append(True))["objects"], 0)
+        self.assertEqual(claimed, [True])
         self.assertEqual(s3.deleted, [PREFIX + "_probe"])
+
+    def test_probe_records_ownership_before_writing_probe_object(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "github_output"
+            s3 = FakeS3()
+            with mock.patch.object(s3, "delete_object", side_effect=RuntimeError("delete failed")), \
+                    self.assertRaisesRegex(RuntimeError, "delete failed"):
+                ops.probe(s3, "bucket", PREFIX, on_owned=lambda: ops.claim_ownership(output))
+            self.assertEqual(output.read_text(), "prefix_owned=true\n")
+            self.assertIn(PREFIX + "_probe", s3.objects)
+
+            output.unlink()
+            occupied = FakeS3(PREFIX + "existing")
+            with self.assertRaisesRegex(ValueError, "already occupied"):
+                ops.probe(occupied, "bucket", PREFIX, on_owned=lambda: ops.claim_ownership(output))
+            self.assertFalse(output.exists())
 
     def test_scrub_finds_a_credential_across_a_read_boundary(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -336,14 +356,19 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("if: ${{ always() && needs.validate.outputs.prefix_owned == 'true' }}\n", remove)
         self.assertIn("metric-export-s3-ops.py cleanup", remove)
 
-    def test_the_prefix_is_owned_only_after_the_probe(self):
+    def test_the_prefix_is_owned_by_the_probe_before_writing(self):
         validate = self.WORKFLOW.split("\n  validate:\n", 1)[1].split("\n  provision:\n", 1)[0]
         self.assertIn("prefix_owned: ${{ steps.probe.outputs.prefix_owned }}\n", validate)
         probe = validate.split("      id: probe\n", 1)[1].split("    - name: ", 1)[0]
-        self.assertTrue(probe.endswith("      run: |\n"
-                                       "        uv run greptimedb/.github/scripts/metric-export-s3-ops.py probe\n"
-                                       "        echo \"prefix_owned=true\" >> \"$GITHUB_OUTPUT\"\n"), probe)
-        self.assertEqual(self.WORKFLOW.count("prefix_owned=true"), 1)
+        self.assertTrue(
+            probe.endswith(
+                "      run: uv run greptimedb/.github/scripts/metric-export-s3-ops.py probe "
+                "--ownership-output \"$GITHUB_OUTPUT\"\n"
+            ),
+            probe,
+        )
+        self.assertEqual(self.WORKFLOW.count("--ownership-output"), 1)
+        self.assertNotIn("prefix_owned=true", self.WORKFLOW)
 
 
 class DatasetTest(unittest.TestCase):
