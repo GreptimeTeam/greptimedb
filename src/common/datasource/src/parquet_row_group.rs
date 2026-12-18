@@ -34,7 +34,7 @@ use parquet::arrow::arrow_writer::{
 };
 use parquet::errors::ParquetError;
 use parquet::file::writer::SerializedFileWriter;
-use snafu::{IntoError, ResultExt, ensure};
+use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{self, Result};
@@ -132,14 +132,16 @@ impl RowGroupBatchWriter {
                 ),
             }
         );
-        let rows = self.rows + batch.num_rows();
-        ensure!(
-            self.limits
-                .is_none_or(|limits| rows <= limits.row_group_rows),
-            error::ParquetWriterResourceSnafu {
-                reason: "Parquet row group exceeds its row limit"
-            }
-        );
+        let rows = self
+            .rows
+            .checked_add(batch.num_rows())
+            .filter(|rows| {
+                self.limits
+                    .is_none_or(|limits| *rows <= limits.row_group_rows)
+            })
+            .context(error::ParquetWriterResourceSnafu {
+                reason: "Parquet row group exceeds its row limit",
+            })?;
         let mut writers = self.writers.iter_mut();
         for (field, column) in self.schema.fields().iter().zip(batch.columns()) {
             ensure!(
