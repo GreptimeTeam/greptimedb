@@ -1613,7 +1613,12 @@ mod tests {
     }
 
     fn range_cache_generation(context: &StreamContext) -> u64 {
-        let strategy = &context.input.cache_strategy;
+        let (CacheStrategy::EnableAll(manager) | CacheStrategy::BulkOnce(manager)) =
+            &context.input.cache_strategy
+        else {
+            unreachable!("the scan has a cache manager");
+        };
+        let strategy = CacheStrategy::EnableAll(manager.clone());
         strategy.range_result_cache().unwrap().generation()
     }
 

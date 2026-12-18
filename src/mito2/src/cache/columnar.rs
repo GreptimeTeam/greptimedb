@@ -125,7 +125,9 @@ impl CacheStrategy {
                 disk: manager.write_cache().cloned(),
                 download_on_miss: true,
             }),
-            Self::Compaction(manager) => MetadataCache::maintenance(manager.write_cache()),
+            Self::Compaction(manager) | Self::BulkOnce(manager) => {
+                MetadataCache::maintenance(manager.write_cache())
+            }
             Self::Disabled => None,
         }
     }

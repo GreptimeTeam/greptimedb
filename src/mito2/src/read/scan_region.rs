@@ -1296,9 +1296,9 @@ impl ScanInputBuilder {
         if self.input.compaction {
             self.input.scan_memory_tracker = None;
         }
+        self.input.cache_strategy = self.input.cache_strategy.with_read_policy(self.read_policy);
         let input = &self.input;
         let eligible = !input.compaction
-            && self.read_policy == ScanReadPolicy::Default
             && !input.files.is_empty()
             && matches!(input.cache_strategy, CacheStrategy::EnableAll(_));
 
@@ -1534,7 +1534,7 @@ impl ScanInputBuilder {
         self
     }
 
-    /// Sets how the scan uses the range result cache.
+    /// Sets how the scan uses caches that only pay off when it is repeated.
     #[must_use]
     pub(crate) fn with_read_policy(mut self, read_policy: ScanReadPolicy) -> Self {
         self.read_policy = read_policy;

@@ -65,6 +65,7 @@ use store_api::storage::{
 };
 use table::table::scan::RegionScanExec;
 
+use crate::cache::CacheStrategy;
 use crate::config::MitoConfig;
 use crate::error::Error;
 use crate::manifest::action::RegionEdit;
@@ -5408,13 +5409,13 @@ async fn test_range_cache_key_separates_sequence_ranges() {
 }
 
 #[tokio::test]
-async fn test_bulk_once_scan_leaves_range_cache_untouched() {
+async fn test_bulk_once_scan_leaves_range_and_page_caches_untouched() {
     for distribution in [None, Some(TimeSeriesDistribution::PerSeries)] {
-        check_bulk_once_scan_leaves_range_cache_untouched(distribution).await;
+        check_bulk_once_scan_leaves_range_and_page_caches_untouched(distribution).await;
     }
 }
 
-async fn check_bulk_once_scan_leaves_range_cache_untouched(
+async fn check_bulk_once_scan_leaves_range_and_page_caches_untouched(
     distribution: Option<TimeSeriesDistribution>,
 ) {
     let mut env = TestEnv::new().await;
@@ -5422,6 +5423,7 @@ async fn check_bulk_once_scan_leaves_range_cache_untouched(
         .create_engine(MitoConfig {
             default_flat_format: true,
             range_result_cache_size: ReadableSize::mb(64),
+            page_cache_size: ReadableSize::mb(64),
             ..Default::default()
         })
         .await;
@@ -5435,8 +5437,19 @@ async fn check_bulk_once_scan_leaves_range_cache_untouched(
     let rows = test_util::build_rows(0, 6);
     test_util::put_rows(&engine, region_id, Rows { schema, rows }).await;
     test_util::flush_region(&engine, region_id, None).await;
+    let cache = CacheStrategy::EnableAll(engine.cache_manager());
+    let version = engine.get_region(region_id).unwrap().version();
+    let file_id = version.ssts.levels()[0]
+        .files
+        .values()
+        .next()
+        .unwrap()
+        .file_id();
+    // The first page holds the first column chunk, which every scan here reads.
+    let first_page = 4..5;
 
-    // Returns the rows and how many scans and results the range cache has seen so far.
+    // Returns the rows, how many scans and results the range cache has seen so far,
+    // and whether the page cache holds the first page of the file.
     let scan = async |read_policy| {
         let request = ScanRequest {
             filters: vec![col("tag_0").gt_eq(lit("2"))],
@@ -5445,21 +5458,26 @@ async fn check_bulk_once_scan_leaves_range_cache_untouched(
             ..Default::default()
         };
         let scanner = engine.scanner(region_id, request).await.unwrap();
-        let cache_strategy = match &scanner {
-            Scanner::Seq(scanner) => scanner.input().cache_strategy.clone(),
-            Scanner::Series(scanner) => scanner.input().cache_strategy.clone(),
-            Scanner::Unordered(_) => panic!("unexpected unordered scan"),
-        };
+        assert!(!matches!(scanner, Scanner::Unordered(_)));
         let stream = scanner.scan().await.unwrap();
         let batches = RecordBatches::try_collect(stream).await.unwrap();
-        let cache = cache_strategy.range_result_cache().unwrap();
-        (batches.pretty_print().unwrap(), cache.generation())
+        let pages = cache.parquet_page_cache().unwrap();
+        (
+            batches.pretty_print().unwrap(),
+            cache.range_result_cache().unwrap().generation(),
+            pages
+                .known_file_size(file_id, std::slice::from_ref(&first_page))
+                .await
+                .is_some(),
+        )
     };
 
-    let (bulk_rows, generation) = scan(ScanReadPolicy::BulkOnce).await;
+    let (bulk_rows, generation, cached) = scan(ScanReadPolicy::BulkOnce).await;
     assert_eq!(0, generation);
-    let (rows, generation) = scan(ScanReadPolicy::Default).await;
+    assert!(!cached);
+    let (rows, generation, cached) = scan(ScanReadPolicy::Default).await;
     assert!(generation > 0);
+    assert!(cached);
     assert_eq!(rows, bulk_rows);
 }
 
