@@ -583,22 +583,24 @@ impl DistExtensionPlanner {
             .await
             .context(PartitionRuleManagerSnafu)?;
         if let Some(pair) = regional_pair {
-            let table_matches = physical_table_id == table_info.table_id()
+            let routes = &physical_table_route.region_routes;
+            let same_table = physical_table_id == table_info.table_id();
+            let single_region = physical_route_single_region(physical_table_id, routes);
+            // A complete single-region route owns every row, so the table only needs the
+            // shape the region-local optimization requires when several regions rely on
+            // the retained key.
+            let routed_by_key = same_table
                 && crate::promql::planner::native::regional_binary_pair_table_matches(
                     table_info.as_ref(),
                     pair,
+                )
+                && physical_route_routed_by_key(
+                    table_info.as_ref(),
+                    physical_table_id,
+                    routes,
+                    pair.retained_key(),
                 );
-            // One region holds both sides of every pair; several regions need the retained key.
-            let route_proves_pair = physical_route_routed_by_key(
-                table_info.as_ref(),
-                physical_table_id,
-                &physical_table_route.region_routes,
-                pair.retained_key(),
-            ) || physical_route_single_region(
-                physical_table_id,
-                &physical_table_route.region_routes,
-            );
-            if !table_matches || !route_proves_pair {
+            if !same_table || (!single_region && !routed_by_key) {
                 return Err(routes_changed_error(table_name));
             }
         }
