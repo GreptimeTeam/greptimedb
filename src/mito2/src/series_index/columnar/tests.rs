@@ -244,7 +244,7 @@ fn sparse_dictionary_reuse_preserves_null_runs_and_bounds() {
     builder.append(1, "z");
     builder.append(3, "");
     builder.append(4, "z");
-    assert_eq!(builder.bounds(), Some(("", "z")));
+    assert_eq!(builder.bounds().unwrap(), Some(("", "z")));
     assert_eq!(builder.null_count(7), 4);
     builder.encode(7, &mut out).unwrap();
     let decoded = codec::decode_dictionary(&out, 7).unwrap();
@@ -252,7 +252,7 @@ fn sparse_dictionary_reuse_preserves_null_runs_and_bounds() {
     assert_eq!(decoded.values, [None, Some("z".into()), Some("".into())]);
 
     builder.clear();
-    assert_eq!(builder.bounds(), None);
+    assert_eq!(builder.bounds().unwrap(), None);
     builder.append(0, "a");
     builder.encode(1, &mut out).unwrap();
     let decoded = codec::decode_dictionary(&out, 1).unwrap();
@@ -276,7 +276,7 @@ fn dictionary_offsets_survive_growth_and_repeated_values() {
             index as u32 + 1
         );
     }
-    assert_eq!(builder.bounds(), Some(("tag-000-λ", "tag-511-λ")));
+    assert_eq!(builder.bounds().unwrap(), Some(("tag-000-λ", "tag-511-λ")));
     let mut bytes = Vec::new();
     builder.encode(1024, &mut bytes).unwrap();
     let decoded = codec::decode_dictionary(&bytes, 1024).unwrap();

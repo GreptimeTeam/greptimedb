@@ -586,7 +586,7 @@ impl SeriesBlock {
             let Some(column) = &self.columns[index] else {
                 continue;
             };
-            let Some((min, max)) = column.bounds() else {
+            let Some((min, max)) = column.bounds()? else {
                 continue;
             };
             let null_count = column.null_count(self.tsids.len()) as u32;

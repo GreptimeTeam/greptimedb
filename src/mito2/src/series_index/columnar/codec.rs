@@ -337,19 +337,6 @@ pub(crate) struct Dictionary {
     pub(crate) codes: Vec<u32>,
 }
 
-// Offsets into the encoded dictionary keep each string in one place.
-struct DictionaryEntry {
-    start: usize,
-    end: usize,
-    code: u32,
-}
-
-impl DictionaryEntry {
-    fn bytes<'a>(&self, entries: &'a [u8]) -> &'a [u8] {
-        &entries[self.start..self.end]
-    }
-}
-
 /// A tag dictionary for one series block. Codes are emitted in row order.
 /// Missing values consume a single zero byte and need no per-row lookup.
 #[derive(Default)]
@@ -368,14 +355,21 @@ impl DictionaryBuilder {
     pub(super) fn append(&mut self, row: usize, value: &str) -> u32 {
         let entries = &mut self.entries;
         let hasher = &self.hasher;
+        let hash = hasher.hash_one(value.as_bytes());
+        let matches = |entry: &DictionaryEntry| entry.bytes(entries) == value.as_bytes();
+        // HashTable::entry reserves before probing. A hit in a full table
+        // should not grow the allocation retained across blocks.
+        if self.lookup.len() == self.lookup.capacity()
+            && let Some(entry) = self.lookup.find(hash, matches)
+        {
+            let code = entry.code;
+            self.append_code(row, code);
+            return code;
+        }
         let next = self.lookup.len() as u32 + 1;
         let code = self
             .lookup
-            .entry(
-                hasher.hash_one(value.as_bytes()),
-                |entry| entry.bytes(entries) == value.as_bytes(),
-                |entry| hasher.hash_one(entry.bytes(entries)),
-            )
+            .entry(hash, matches, |entry| hasher.hash_one(entry.bytes(entries)))
             .or_insert_with(|| {
                 entries.push(1);
                 put_string(entries, value);
@@ -405,16 +399,18 @@ impl DictionaryBuilder {
         rows - self.present
     }
 
-    pub(super) fn bounds(&self) -> Option<(&str, &str)> {
+    pub(super) fn bounds(&self) -> Result<Option<(&str, &str)>> {
         let mut values = self.lookup.iter().map(|entry| entry.bytes(&self.entries));
-        let first = values.next()?;
+        let Some(first) = values.next() else {
+            return Ok(None);
+        };
         let (min, max) = values.fold((first, first), |(min, max), value| {
             (min.min(value), max.max(value))
         });
-        Some((
-            std::str::from_utf8(min).expect("encoded string"),
-            std::str::from_utf8(max).expect("encoded string"),
-        ))
+        Ok(Some((
+            std::str::from_utf8(min).map_err(|_| invalid("invalid series UTF-8"))?,
+            std::str::from_utf8(max).map_err(|_| invalid("invalid series UTF-8"))?,
+        )))
     }
 
     pub(super) fn encode(&self, rows: usize, out: &mut Vec<u8>) -> Result<()> {
@@ -447,6 +443,20 @@ impl DictionaryBuilder {
         self.entries.capacity()
             + self.codes.capacity()
             + self.lookup.capacity() * size_of::<DictionaryEntry>()
+    }
+}
+
+/// A string in the append-only dictionary. Offsets stay valid when the byte
+/// buffer reallocates, and the lookup is cleared before the bytes are reused.
+struct DictionaryEntry {
+    start: usize,
+    end: usize,
+    code: u32,
+}
+
+impl DictionaryEntry {
+    fn bytes<'a>(&self, entries: &'a [u8]) -> &'a [u8] {
+        &entries[self.start..self.end]
     }
 }
 
@@ -511,4 +521,33 @@ fn decode_dictionary_values(bytes: &[u8], rows: usize) -> Result<Vec<Option<Stri
     }
     dictionary.end()?;
     Ok(values)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_value_does_not_grow_full_dictionary() {
+        let mut builder = DictionaryBuilder::default();
+        builder.append(0, "first");
+        let capacity = builder.lookup.capacity();
+        for row in 1..capacity {
+            builder.append(row, &row.to_string());
+        }
+        assert_eq!(builder.lookup.len(), capacity);
+        assert_eq!(builder.append(capacity, "first"), 1);
+        assert_eq!(builder.lookup.capacity(), capacity);
+        assert_eq!(builder.append(capacity + 1, "new"), capacity as u32 + 1);
+        assert!(builder.lookup.capacity() > capacity);
+    }
+
+    #[test]
+    fn invalid_dictionary_bound_is_an_error() {
+        let mut builder = DictionaryBuilder::default();
+        builder.append(0, "a");
+        builder.append(1, "b");
+        *builder.entries.last_mut().unwrap() = 0xff;
+        assert!(builder.bounds().is_err());
+    }
 }
