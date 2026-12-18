@@ -299,7 +299,18 @@ impl FulltextIndexer {
 
     /// Returns the targets indexed by this creator.
     pub fn indexed_targets(&self) -> impl Iterator<Item = &IndexTarget> {
-        self.creators.keys()
+        self.creators
+            .values()
+            .filter(|c| !matches!(c.inner, AltFulltextCreator::Skipped))
+            .map(|c| &c.target)
+    }
+
+    /// Returns the targets whose data did not fit the native index.
+    pub fn skipped_targets(&self) -> impl Iterator<Item = &IndexTarget> {
+        self.creators
+            .values()
+            .filter(|c| matches!(c.inner, AltFulltextCreator::Skipped))
+            .map(|c| &c.target)
     }
 
     /// Returns the targets indexed with the bloom backend.
@@ -505,8 +516,10 @@ impl SingleCreator {
 /// The index a target writes, chosen by its backend.
 #[allow(clippy::large_enum_variant)]
 enum AltFulltextCreator {
-    /// `None` once the target's data was found not to fit the native index.
+    /// `None` once finished.
     Native(Option<NativeIndexBuilder>),
+    /// The target's data did not fit the native index; the file has no index for it.
+    Skipped,
     Bloom(BloomFilterFulltextIndexCreator),
 }
 
@@ -525,11 +538,13 @@ impl AltFulltextCreator {
                         if let Err(err) = builder.cleanup().await {
                             warn!(err; "Failed to clean up the native fulltext index builder, target: {:?}", target);
                         }
+                        *self = Self::Skipped;
                         Ok(())
                     }
                     Err(err) => Err(err).context(FulltextPushTextSnafu),
                 }
             }
+            Self::Skipped => Ok(()),
             Self::Bloom(creator) => creator.push_text(text).await.context(FulltextPushTextSnafu),
         }
     }
@@ -537,6 +552,7 @@ impl AltFulltextCreator {
     fn memory_usage(&self) -> usize {
         match self {
             Self::Native(builder) => builder.as_ref().map_or(0, |b| b.memory_usage()),
+            Self::Skipped => 0,
             Self::Bloom(creator) => creator.memory_usage(),
         }
     }
@@ -553,7 +569,9 @@ impl AltFulltextCreator {
                 let Some(builder) = slot else {
                     return Ok(0);
                 };
-                let written = match builder.finish().await? {
+                let blob = builder.finish().await?;
+                let skipped = blob.is_none();
+                let written = match blob {
                     Some(blob) => puffin_writer
                         .put_blob(
                             &format!("{INDEX_BLOB_TYPE_NATIVE}-{target_key}"),
@@ -570,8 +588,12 @@ impl AltFulltextCreator {
                 if let Err(err) = builder.cleanup().await {
                     warn!(err; "Failed to clean up the native fulltext index builder, target: {:?}", target);
                 }
+                if skipped {
+                    *self = Self::Skipped;
+                }
                 written
             }
+            Self::Skipped => Ok(0),
             Self::Bloom(creator) => {
                 let blob_key = format!("{INDEX_BLOB_TYPE_BLOOM}-{target_key}");
                 creator
@@ -591,6 +613,7 @@ impl AltFulltextCreator {
                     warn!(err; "Failed to clean up the native fulltext index builder, target: {:?}", target);
                 }
             }
+            Self::Skipped => {}
             Self::Bloom(creator) => {
                 if let Err(err) = creator.abort().await {
                     warn!(err; "Failed to abort the fulltext index creator in the Bloom Filter flavor, target: {:?}", target);
@@ -1149,6 +1172,13 @@ mod tests {
             let mut writer = puffin.writer(&index_id).await.unwrap();
             indexer.finish(&mut writer).await.unwrap();
             writer.finish().await.unwrap();
+            let skipped: Vec<_> = indexer.skipped_targets().cloned().collect();
+            if wide_indexed {
+                assert!(skipped.is_empty());
+            } else {
+                assert_eq!(skipped, vec![IndexTarget::ColumnId(1)]);
+                assert!(!indexer.indexed_targets().any(|t| skipped.contains(t)));
+            }
 
             let reader = puffin.reader(&index_id).await.unwrap();
             for (column_id, sensitive, column) in [

@@ -315,7 +315,7 @@ mod test {
     /// alternately through one cache with tiny pages, must each return their own
     /// rows; so must a new index version of the same file and target.
     #[tokio::test]
-    async fn test_native_pages_isolate_targets_and_versions() {
+    async fn test_native_pages_isolate_targets_tags_and_versions() {
         use index::fulltext_index::native::{
             MIN_TERM_BUDGET, NativeIndexReader, NativeIndexWriter,
         };
@@ -349,6 +349,23 @@ mod test {
                 index.find("alpha").await.unwrap()
             }
         };
+        // A skipping index on the same target shares the file's page cache.
+        cache
+            .get_or_load(
+                (file_key(file_id, 0), Arc::new(target("a")), Tag::Skipping),
+                second.len() as u64,
+                0,
+                second.len() as u32,
+                |ranges| {
+                    let pages: Vec<_> = ranges
+                        .iter()
+                        .map(|r| Bytes::copy_from_slice(&second[r.start as usize..r.end as usize]))
+                        .collect();
+                    async move { Ok::<_, std::io::Error>(pages) }
+                },
+            )
+            .await
+            .unwrap();
         for _ in 0..2 {
             assert_eq!(
                 find_alpha(0, target("a"), &first).await,

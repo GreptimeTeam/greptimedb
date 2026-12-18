@@ -74,8 +74,10 @@ async fn roundtrip_across_segments_and_direct_terms() {
             assert!(reader.find(missing).await.unwrap().is_empty(), "{missing}");
         }
 
+        // Corrupt the last segment's frame, so the earlier segments find rows first.
         let frequent = if case_sensitive { "INFO" } else { "info" };
-        let address = reader.directories[0].get(frequent).unwrap();
+        assert!(reader.directories[0].get(frequent).is_some());
+        let address = reader.directories[2].get(frequent).unwrap();
         assert_ne!(address & DIRECT, 0);
         let mut corrupted = blob.clone();
         corrupted[address as u32 as usize] ^= 1;

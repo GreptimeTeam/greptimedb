@@ -53,7 +53,8 @@ const SPILL_FILE: &str = "frames";
 /// sharing a small blocking pool cannot wait on each other.
 ///
 /// Frames the writer has encoded are moved to an intermediate file between
-/// batches; memory holds at most one segment's frames plus the directories.
+/// batches; memory holds the frames encoded since the last batch plus the
+/// directories.
 pub(crate) struct NativeIndexBuilder {
     batch: String,
     ends: Vec<usize>,
