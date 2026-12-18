@@ -1857,27 +1857,9 @@ impl PromPlanner {
         // partitioned table, work that is not per-partition, or an empty frame does the same
         // (physical planning accepts all frames or all bare scans, not a mix). A canonical merge
         // over a partitioned table needs every region's pieces, so it forces sources for one
-        // selector too. A local data-free dynamic φ does as well: the frames carry it to whatever
-        // plan a frontend later distributes.
+        // selector too.
         let spans_regions = query_engine_state.with_dist_planner();
         let canonical_merge = contains_canonical_merge(root);
-        // A per-point fold whose parameter reads no data evaluates each series on its own, but the
-        // tree keeps the placement that holds a dynamic φ above the regions. Without a dist planner
-        // a single metric needs its raw-series source to hand the fold frames from every region;
-        // the fold itself still stays out of the regions.
-        let local_data_free_parameter = !spans_regions
-            && !multi_input
-            && required_placement
-            && prepared
-                .iter()
-                .all(|(scan, ..)| matches!(scan, LogicalPlan::TableScan(_)))
-            && root.any(&|node| matches!(&node.expr, NativeExpr::ParameterizedWindow { .. }))
-            && !root.any(&|node| {
-                matches!(
-                    &node.expr,
-                    NativeExpr::ParameterizedWindow { parameter, .. } if !parameter.is_data_free()
-                )
-            });
         // The exception: a splittable aggregate over one bare scan keeps it bare, so the dist
         // analyzer runs the `Partial` on the regions, which ship aggregate state instead of raw
         // samples, and the `Final` merges the states above them. A `Partial` cannot reconcile a
@@ -1902,7 +1884,6 @@ impl PromPlanner {
         let per_source_inputs = cross_table
             || (spans_regions && !partial_on_regions)
             || (any_partitioned && canonical_merge)
-            || local_data_free_parameter
             || (multi_input
                 && (any_partitioned
                     || required_placement

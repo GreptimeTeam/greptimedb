@@ -7776,7 +7776,6 @@ fn merge_scan_remote_inputs<'a>(plan: &'a LogicalPlan, inputs: &mut Vec<&'a Logi
 
 /// A per-point fold stays on the frontend above the merge scans: keeping a dynamic φ out of the
 /// regions is placement policy, not a whole-vector dependency, since a `time()` φ reads no series.
-/// Without a dist planner the same statement still plans natively over the scan's raw frames.
 #[tokio::test]
 async fn native_fused_parameterized_window_stays_above_the_merge_scan() {
     let state = build_dist_query_engine_state();
@@ -7823,40 +7822,6 @@ async fn native_fused_parameterized_window_stays_above_the_merge_scan() {
                 input.display_indent()
             );
         }
-    }
-    for query in [
-        "quantile_over_time(time() / 120, some_metric[2m1s] @ 120)",
-        "abs(quantile_over_time(time() / 120, some_metric[2m1s] @ 120))",
-        "topk(1, quantile_over_time(time() / 120, some_metric[2m1s] @ 120))",
-    ] {
-        let plan = PromPlanner::stmt_to_plan_with_annotations(
-            build_native_fused_table_provider().await,
-            &build_eval_stmt(query),
-            &build_query_engine_state(),
-            None,
-            true,
-        )
-        .await
-        .unwrap_or_else(|error| panic!("`{query}` plans natively without a dist planner: {error}"));
-        let fused = find_fused_series(&plan).unwrap_or_else(|| {
-            panic!(
-                "`{query}` keeps the native route without a dist planner: {}",
-                plan.display_indent()
-            )
-        });
-        assert!(
-            holds_parameterized_window(&plan),
-            "`{query}` keeps the per-point fold native: {}",
-            plan.display_indent()
-        );
-        assert!(
-            matches!(
-                fused.children(),
-                [LogicalPlan::Extension(Extension { node })] if node.as_any().is::<RawSeriesSource>()
-            ),
-            "`{query}` reads its scan through the raw frame source: {}",
-            plan.display_indent()
-        );
     }
 }
 
