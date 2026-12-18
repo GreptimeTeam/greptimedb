@@ -1985,13 +1985,13 @@ pub(crate) struct ManifestContext {
     pub(crate) writable_notifications: std::sync::atomic::AtomicUsize,
 }
 
-/// Distinguishes a pre-commit refusal from a failure after the manifest
-/// publication boundary. Only the latter requires the worker to run recovery or
-/// installation handling.
+/// Distinguishes a validation refusal before the manifest update from a failed
+/// manifest update attempt. Only the latter requires the worker to run recovery
+/// or installation handling.
 #[derive(Debug)]
 pub(crate) enum SeriesIndexPublishFailure {
     Rejected(Error),
-    Committed(Error),
+    CommitAttemptFailed(Error),
 }
 
 impl ManifestContext {
@@ -2609,7 +2609,7 @@ impl ManifestContext {
                 if error.may_have_persisted_manifest_update() {
                     manager.stop().await;
                 }
-                return Err(SeriesIndexPublishFailure::Committed(error));
+                return Err(SeriesIndexPublishFailure::CommitAttemptFailed(error));
             }
         }
         Ok(())

@@ -1626,7 +1626,7 @@ async fn publish_series_index_edit(
             }
             return Err(error);
         }
-        Err(SeriesIndexPublishFailure::Committed(error)) => Err(error),
+        Err(SeriesIndexPublishFailure::CommitAttemptFailed(error)) => Err(error),
     };
     let (tx, rx) = oneshot::channel();
     let notify = BackgroundNotify::RegionEdit(RegionEditResult {
