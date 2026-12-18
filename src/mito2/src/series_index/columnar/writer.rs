@@ -283,10 +283,12 @@ impl ColumnarWriter {
             column.payload.offset = self.position;
             self.position = column.payload.end()?;
         }
-        // Submit a single scatter/gather buffer per block. The chunked object
-        // writer checks its queued length on each write, so queuing each small
-        // column separately can repeatedly scan thousands of buffers.
-        let payload: object_store::Buffer = chunks.into_iter().map(bytes::Bytes::from).collect();
+        // Queue once per block to avoid repeated scans of queued lengths.
+        // Drop compression headroom before the writer retains each frame.
+        let payload: object_store::Buffer = chunks
+            .into_iter()
+            .map(|chunk| bytes::Bytes::from(chunk.into_boxed_slice()))
+            .collect();
         self.outputs.write(payload).await?;
         if self.leaves.is_empty() || self.leaf_bytes + descriptor.len() > self.options.page_bytes {
             self.leaves.push(Vec::new());
