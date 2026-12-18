@@ -168,10 +168,17 @@ impl SerializerRegistry for ExtensionSerializer {
 
 #[cfg(test)]
 mod tests {
+    use datafusion::arrow::array::{
+        Array, Int32Array, TimestampMillisecondArray, TimestampNanosecondArray,
+    };
     use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+    use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::datasource::{MemTable, provider_as_source};
     use datafusion::execution::SessionStateBuilder;
-    use datafusion::logical_expr::{Extension, LogicalPlan, LogicalPlanBuilder, col, lit};
+    use datafusion::functions::datetime::date_part;
+    use datafusion::logical_expr::{
+        Cast, Expr, Extension, LogicalPlan, LogicalPlanBuilder, col, lit,
+    };
     use datafusion::prelude::SessionContext;
 
     use super::*;
@@ -251,5 +258,151 @@ mod tests {
         assert_eq!(scan.projection, expected_projection);
         assert_eq!(scan.projected_schema, expected_schema);
         assert_eq!(scan.filters, expected_filters);
+    }
+
+    fn timezone_cast_fixture(
+        table_name: &str,
+        input_ms: i64,
+    ) -> (SessionContext, LogicalPlan, DataType) {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(TimestampMillisecondArray::from(vec![input_ms])) as _],
+        )
+        .unwrap();
+        let provider = Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap());
+        let expected_type = DataType::Timestamp(TimeUnit::Nanosecond, Some("+08:00".into()));
+        let cast = Expr::Cast(Cast::new(Box::new(col("ts")), expected_type.clone()));
+        let hour = date_part().call(vec![lit("hour"), cast.clone()]);
+        let projection =
+            LogicalPlanBuilder::scan(table_name, provider_as_source(provider.clone()), None)
+                .unwrap()
+                .project(vec![cast.alias("local_ts"), hour.alias("local_hour")])
+                .unwrap()
+                .build()
+                .unwrap();
+        let state = SessionStateBuilder::new()
+            .with_default_features()
+            .with_serializer_registry(Arc::new(ExtensionSerializer))
+            .build();
+        let context = SessionContext::new_with_state(state);
+        context.register_table(table_name, provider).unwrap();
+        (context, projection, expected_type)
+    }
+
+    async fn execute_single_row(
+        context: &SessionContext,
+        plan: LogicalPlan,
+    ) -> (DataType, i64, i32) {
+        let batches = context
+            .execute_logical_plan(plan)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0];
+        assert_eq!(batch.num_rows(), 1);
+        let ts = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .unwrap();
+        let hour = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        (
+            batch.schema().field(0).data_type().clone(),
+            ts.value(0),
+            hour.value(0),
+        )
+    }
+
+    #[tokio::test]
+    async fn timestamp_timezone_cast_roundtrip_preserves_value_and_local_hour() {
+        let table_name = "local_timestamp_input";
+        // Wall clock 08:00:01.002: the +08:00 cast shifts the raw value to 1002 ms in nanoseconds.
+        let (context, projection, expected_type) =
+            timezone_cast_fixture(table_name, 8 * 3_600_000 + 1_002);
+        let expected_raw_ns = 1_002_000_000;
+        let expected_hour = 8;
+
+        let bytes = DFLogicalSubstraitConvertor
+            .encode(&projection, ExtensionSerializer)
+            .unwrap();
+        let decoded = DFLogicalSubstraitConvertor
+            .decode(bytes, context.state())
+            .await
+            .unwrap();
+
+        let native = execute_single_row(&context, projection).await;
+        let decoded = execute_single_row(&context, decoded).await;
+        assert_eq!(
+            native,
+            (expected_type.clone(), expected_raw_ns, expected_hour),
+            "native cast type/epoch/hour"
+        );
+        assert_eq!(
+            decoded,
+            (expected_type, expected_raw_ns, expected_hour),
+            "decoded cast type/epoch/hour"
+        );
+    }
+
+    #[tokio::test]
+    async fn timestamp_timezone_cast_below_extension_roundtrip_preserves_value_and_hour() {
+        let table_name = "timezone_cast_under_extension";
+        // Naive 00:00:01.002 at +08:00 is the previous UTC day.
+        let (context, projection, expected_type) = timezone_cast_fixture(table_name, 1_002);
+        let expected_raw_ns = -28_798_998_000_000;
+        let expected_hour = 0;
+
+        let source = RawSeriesSource::try_new(
+            Arc::from("timezone_cast_extension"),
+            vec![],
+            vec!["local_ts".into(), "local_hour".into()],
+            projection.clone(),
+        )
+        .unwrap();
+        let plan = LogicalPlan::Extension(Extension {
+            node: Arc::new(source),
+        });
+
+        let native = execute_single_row(&context, projection).await;
+        assert_eq!(
+            native,
+            (expected_type.clone(), expected_raw_ns, expected_hour),
+            "native cast type/epoch/hour"
+        );
+
+        let bytes = DFLogicalSubstraitConvertor
+            .encode(&plan, ExtensionSerializer)
+            .unwrap();
+        let decoded = DFLogicalSubstraitConvertor
+            .decode(bytes, context.state())
+            .await
+            .unwrap();
+        let LogicalPlan::Extension(extension) = decoded else {
+            panic!("expected restored extension");
+        };
+        let inputs = extension.node.inputs();
+        assert_eq!(inputs.len(), 1);
+        let LogicalPlan::Projection(projection) = inputs[0] else {
+            panic!("expected restored child projection, got: {:?}", inputs[0]);
+        };
+
+        let post = execute_single_row(&context, LogicalPlan::Projection(projection.clone())).await;
+        assert_eq!(
+            post,
+            (expected_type, expected_raw_ns, expected_hour),
+            "decoded cast type/epoch/hour"
+        );
     }
 }

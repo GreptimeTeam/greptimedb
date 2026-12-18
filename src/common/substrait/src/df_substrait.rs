@@ -19,12 +19,14 @@ use bytes::{Buf, Bytes, BytesMut};
 use common_function::aggrs::aggr_wrapper::fix_order::{
     FixStateUdafOrderingAnalyzer, UnFixStateUdafOrderingAnalyzer,
 };
-use datafusion::execution::SessionStateBuilder;
+use datafusion::arrow::datatypes::DataType;
 use datafusion::execution::context::SessionState;
 use datafusion::execution::runtime_env::RuntimeEnv;
+use datafusion::execution::{FunctionRegistry, SessionStateBuilder};
 use datafusion::optimizer::AnalyzerRule;
 use datafusion::prelude::SessionConfig;
-use datafusion_expr::LogicalPlan;
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion_expr::{Expr, LogicalPlan, lit};
 use datafusion_substrait::logical_plan::consumer::{
     SubstraitConsumer, from_substrait_plan, from_substrait_plan_with_consumer,
 };
@@ -89,7 +91,7 @@ impl DFLogicalSubstraitConvertor {
         plan: &LogicalPlan,
         serializer: impl SerializerRegistry + 'static,
     ) -> Result<Box<Plan>, Error> {
-        LogicalPlanEncoder::new(serializer).produce(plan)
+        LogicalPlanEncoder::new(serializer).produce(plan.clone())
     }
 }
 
@@ -128,10 +130,66 @@ impl LogicalPlanEncoder {
         let plan = UnFixStateUdafOrderingAnalyzer {}
             .analyze(plan.clone(), &Default::default())
             .context(EncodeDfPlanSnafu)?;
-        self.produce(&plan)
+        self.produce(plan)
     }
 
-    fn produce(&self, plan: &LogicalPlan) -> Result<Box<Plan>, Error> {
-        to_substrait_plan(plan, &self.state).context(EncodeDfPlanSnafu)
+    fn produce(&self, plan: LogicalPlan) -> Result<Box<Plan>, Error> {
+        let plan = rewrite_timezone_casts(plan, &self.state)?;
+        to_substrait_plan(&plan, &self.state).context(EncodeDfPlanSnafu)
     }
+}
+
+/// Substrait has no timestamp timezone, and a zoned timestamp type decodes back to `UTC`, so a
+/// cast to a non-UTC zoned timestamp would carry over its raw wall clock instead of its absolute
+/// instant. Those casts are rewritten to the built-in `arrow_cast` UDF, which spells the full
+/// target type out in a literal; every other expression is left untouched.
+fn rewrite_timezone_casts(plan: LogicalPlan, state: &SessionState) -> Result<LogicalPlan, Error> {
+    if !has_timezone_cast(&plan).context(EncodeDfPlanSnafu)? {
+        return Ok(plan);
+    }
+    let arrow_cast = state.udf("arrow_cast").context(EncodeDfPlanSnafu)?;
+    plan.transform_up_with_subqueries(|plan| {
+        plan.map_expressions(|expr| {
+            expr.transform_up(|expr| match expr {
+                Expr::Cast(cast) if is_non_utc_timestamp(cast.field.data_type()) => {
+                    let target = cast.field.data_type().to_string();
+                    Ok(Transformed::yes(
+                        arrow_cast.call(vec![*cast.expr, lit(target)]),
+                    ))
+                }
+                expr => Ok(Transformed::no(expr)),
+            })
+        })
+    })
+    .map(|transformed| transformed.data)
+    .context(EncodeDfPlanSnafu)
+}
+
+fn is_non_utc_timestamp(data_type: &DataType) -> bool {
+    let DataType::Timestamp(_, Some(timezone)) = data_type else {
+        return false;
+    };
+    !timezone.eq_ignore_ascii_case("UTC")
+}
+
+fn has_timezone_cast(plan: &LogicalPlan) -> datafusion_common::Result<bool> {
+    let mut found = false;
+    plan.apply_with_subqueries(|node| {
+        node.apply_expressions(|expr| {
+            expr.apply(|expr| {
+                let is_timezone_cast = matches!(
+                    expr,
+                    Expr::Cast(cast)
+                        if is_non_utc_timestamp(cast.field.data_type())
+                );
+                if is_timezone_cast {
+                    found = true;
+                    Ok(TreeNodeRecursion::Stop)
+                } else {
+                    Ok(TreeNodeRecursion::Continue)
+                }
+            })
+        })
+    })?;
+    Ok(found)
 }
