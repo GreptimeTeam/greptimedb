@@ -388,10 +388,9 @@ impl ExtensionPlanner for DistExtensionPlanner {
                 .map(Some)
         };
 
-        let requires_single_region = requires_single_region_route(input_plan)?;
         if merge_scan.is_placeholder() || Self::requires_frontend_scan(input_plan)? {
             // Region plans resolve table names again and would lose a visibility-checked provider.
-            if requires_single_region {
+            if requires_single_region_route(input_plan)? {
                 return Err(DataFusionError::Plan(
                     "a region-local PromQL plan cannot execute on the frontend".into(),
                 ));
@@ -400,15 +399,14 @@ impl ExtensionPlanner for DistExtensionPlanner {
         }
 
         let optimized_plan = input_plan;
-        // A raw source, a region-local multi-scan pair or a plan that requires whole-series routes
-        // only answers correctly on the regions, so a routing failure is returned rather than
-        // replaced by a local plan.
+        // A raw source, a plan that requires whole-series routes, or a region-local multi-scan
+        // pair only answers correctly on the regions, so a routing failure is returned rather
+        // than replaced by a local plan.
         let requires_regions = matches!(input_plan, LogicalPlan::Extension(extension)
             if extension.node.as_any().is::<promql::extension_plan::RawSeriesSource>())
-            || requires_whole_series_routes(input_plan)?
-            || requires_single_region;
+            || requires_whole_series_routes(input_plan)?;
         let Some(table_name) = Self::extract_full_table_name(input_plan)? else {
-            if requires_regions {
+            if requires_regions || requires_single_region_route(input_plan)? {
                 return Err(DataFusionError::Plan(
                     "a region-local series plan has no region route table".into(),
                 ));
@@ -422,8 +420,13 @@ impl ExtensionPlanner for DistExtensionPlanner {
             Err(error) if requires_regions || is_routes_changed_error(&error) => {
                 return Err(error);
             }
-            // Existing non-raw plans may still execute locally when no peers are found.
-            Err(_) => return fallback(optimized_plan).await,
+            Err(error) => {
+                if requires_single_region_route(input_plan)? {
+                    return Err(error);
+                }
+                // Existing non-raw plans may still execute locally when no peers are found.
+                return fallback(optimized_plan).await;
+            }
         };
         let regions = route_plan.regions;
         let series_disjoint = route_plan.series_disjoint;
