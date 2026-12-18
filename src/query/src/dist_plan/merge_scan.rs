@@ -296,20 +296,6 @@ fn remote_dyn_filter_enabled(query_ctx: &QueryContextRef) -> Result<bool> {
         .map_err(|err| DataFusionError::External(Box::new(err)))
 }
 
-fn raw_transport_schema(
-    planned: &ArrowSchemaRef,
-    advertised: &ArrowSchema,
-    shared: &std::sync::OnceLock<SeriesIdentityEncoding>,
-) -> Result<ArrowSchemaRef> {
-    let encoding = SeriesIdentityEncoding::from_schema(advertised);
-    if *shared.get_or_init(|| encoding) != encoding {
-        return Err(remote_schema_mismatch(
-            "inconsistent raw series identity across regions",
-        ));
-    }
-    Ok(encoding.declare(planned.clone()))
-}
-
 fn remote_schema_mismatch(message: impl Into<String>) -> DataFusionError {
     DataFusionError::ArrowError(Box::new(ArrowError::SchemaError(message.into())), None)
 }
@@ -763,9 +749,6 @@ pub struct MergeScanExec {
     plan: LogicalPlan,
     arrow_schema: ArrowSchemaRef,
     remote_schema: ArrowSchemaRef,
-    // The logical raw source is planned before storage declares its identity.
-    // Every partition must agree before keys can be routed as opaque bytes.
-    remote_identity: Arc<std::sync::OnceLock<SeriesIdentityEncoding>>,
     region_query_handler: RegionQueryHandlerRef,
     metric: ExecutionPlanMetricsSet,
     scan_metric: MergeScanMetric,
@@ -865,7 +848,6 @@ impl MergeScanExec {
             plan,
             arrow_schema,
             remote_schema,
-            remote_identity: Arc::default(),
             region_query_handler,
             metric,
             scan_metric,
@@ -976,7 +958,6 @@ impl MergeScanExec {
         let metric = self.scan_metric.clone();
         let arrow_schema = self.arrow_schema.clone();
         let remote_schema = self.remote_schema.clone();
-        let remote_identity = self.remote_identity.clone();
         let raw_source = matches!(
             &self.plan,
             LogicalPlan::Extension(extension) if extension.node.as_any().is::<RawSeriesSource>()
@@ -1190,7 +1171,8 @@ impl MergeScanExec {
                 // Explicit raw identities are opaque after the interleaved merge.
                 // Validate the physical declaration before dropping transport metadata.
                 let expected = if raw_source {
-                    raw_transport_schema(&remote_schema, &advertised_schema, &remote_identity)?
+                    SeriesIdentityEncoding::from_schema(&advertised_schema)
+                        .declare(remote_schema.clone())
                 } else {
                     remote_schema.clone()
                 };
@@ -4670,19 +4652,6 @@ mod tests {
         assert_eq!(merge_scan_schema_error_count_for_test(), errors_before + 1);
     }
 
-    #[test]
-    fn raw_regions_must_agree_on_identity() {
-        let raw = raw_test_series_schema();
-        let planned = frame::series_frame_schema(&raw, FrameLabelMode::Explicit, None).unwrap();
-        let metric = SeriesIdentityEncoding::MetricId.declare(planned.clone());
-        for (first, second) in [(&metric, &planned), (&planned, &metric)] {
-            let shared = Default::default();
-            let expected = raw_transport_schema(&planned, first, &shared).unwrap();
-            validate_remote_schema(&expected, first, "test").unwrap();
-            assert!(raw_transport_schema(&planned, second, &shared).is_err());
-        }
-    }
-
     #[tokio::test]
     async fn merge_scan_remote_schema_identity_rejects_empty_raw_frame_metadata_mismatch() {
         let region_id = RegionId::new(1024, 1);
@@ -5053,6 +5022,109 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(times, vec![10, 20]);
         assert_eq!(chunks.iter().filter(|chunk| chunk.is_last).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn merge_scan_groups_metric_fragments_across_regions() {
+        use arrow::ipc::reader::StreamReader;
+        use arrow::ipc::writer::StreamWriter;
+        use datafusion_expr::Extension;
+        use datatypes::series::SeriesLabels;
+        use datatypes::series::raw::{MetricSeriesId, SeriesIdentity};
+        use promql::extension_plan::SeriesRepartitionExec;
+
+        let source = LogicalPlan::Extension(Extension {
+            node: Arc::new(
+                RawSeriesSource::try_new(
+                    Arc::from("metric"),
+                    vec![],
+                    vec!["value".into(), "other".into()],
+                    LogicalPlanBuilder::empty(false).build().unwrap(),
+                )
+                .unwrap(),
+            ),
+        });
+        let planned = Arc::new(source.schema().as_arrow().clone());
+        let advertised = SeriesIdentityEncoding::MetricId.declare(planned.clone());
+        let raw = raw_test_series_schema();
+        let id = MetricSeriesId {
+            table_id: 42,
+            tsid: 7,
+        };
+        let fragment = |time| {
+            let chunk = RawSeriesChunk::try_new(
+                &raw,
+                SeriesIdentity::Metric(id),
+                Some(SeriesLabels::try_new(Some(Arc::from("metric")), vec![]).unwrap()),
+                RawTimestamps::try_new(ScalarBuffer::from(vec![time])).unwrap(),
+                SeriesFields::try_from_vec(vec![
+                    Samples::from_float(Float64Array::from(vec![1.0])),
+                    Samples::from_float(Float64Array::from(vec![2.0])),
+                ])
+                .unwrap(),
+                true,
+            )
+            .unwrap();
+            let frame = frame::pack_raw_series_chunk(&raw, FrameLabelMode::Explicit, None, &chunk)
+                .unwrap()
+                .remove(0);
+            DfRecordBatch::try_new(advertised.clone(), frame.columns().to_vec()).unwrap()
+        };
+        // Keep one region in memory and cross the Arrow IPC boundary for the other.
+        let local = fragment(10);
+        let mut bytes = Vec::new();
+        {
+            let mut writer = StreamWriter::try_new(&mut bytes, &advertised).unwrap();
+            writer.write(&fragment(20)).unwrap();
+            writer.finish().unwrap();
+        }
+        let remote = StreamReader::try_new(bytes.as_slice(), None)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let response = |batch: DfRecordBatch| {
+            RecordBatch::from_df_record_batch(
+                Arc::new(Schema::try_from(batch.schema()).unwrap()),
+                batch,
+            )
+        };
+        let regions = [RegionId::new(1024, 1), RegionId::new(1024, 2)];
+        let exec = MergeScanExec::new(
+            &SessionStateBuilder::new().build(),
+            TableName::new("c", "s", "t"),
+            regions.to_vec(),
+            source,
+            &planned,
+            Arc::new(TestRegionQueryHandler::new([
+                (regions[0], response(local)),
+                (regions[1], response(remote)),
+            ])),
+            QueryContext::arc(),
+            2,
+            None,
+            false,
+        )
+        .unwrap()
+        .with_raw_series_disjoint(false)
+        .unwrap();
+        let router = SeriesRepartitionExec::try_new(Arc::new(exec), 1).unwrap();
+        let batches =
+            datafusion::physical_plan::collect(Arc::new(router), Arc::new(TaskContext::default()))
+                .await
+                .unwrap();
+        let chunks = batches
+            .iter()
+            .flat_map(|batch| {
+                frame::unpack_raw_series_frame(&raw, FrameLabelMode::Explicit, None, batch).unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(chunks.iter().filter(|chunk| chunk.is_last).count(), 1);
+        let times = chunks
+            .iter()
+            .flat_map(|chunk| (0..chunk.time.len()).map(|i| chunk.time.timestamp(i).unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(times, vec![10, 20]);
     }
 
     #[tokio::test]
