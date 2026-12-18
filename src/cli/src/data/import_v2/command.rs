@@ -820,7 +820,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dry_run_reports_missing_target_column_without_importing() {
+    async fn dry_run_reports_dropped_column_without_importing() {
         let tables = json!({"records": {
             "schema": {"column_schemas": [{"name": "table_name", "data_type": "String"}]},
             "rows": [["metrics"], ["unrelated"], ["a.b"]], "total_rows": 3
@@ -862,11 +862,9 @@ mod tests {
         import.database_client = client;
         let output = dry_run_output(import).await;
         assert!(
-            output.contains(r#""public"."metrics": column "cpu" is missing on the target"#),
-            "{output}"
-        );
-        assert!(
-            output.contains("Import will not add the column; any values for it in the snapshot will not be imported."),
+            output.contains(
+                r#""public"."metrics": column "cpu" is missing on the target. Import does not add the column and drops any data for it."#
+            ),
             "{output}"
         );
         assert_eq!(output.matches("-- Target schema").count(), 1);

@@ -17,20 +17,20 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use sql::ast::{ColumnOption, DataType};
+use sql::ast::{ColumnOption, DataType, ObjectName};
 use sql::statements::create::{Column, CreateExternalTable, CreateTable, TableConstraint};
+use sql::statements::statement::Statement;
 use sql::statements::{has_primary_key_option, sql_data_type_to_concrete_data_type};
 use store_api::metric_engine_consts::{
     LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
 };
 
 /// Table roles have distinct schema comparison rules.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TableRole {
     Ordinary,
     MetricPhysical,
     MetricLogical,
-    External,
 }
 
 impl fmt::Display for TableRole {
@@ -39,7 +39,6 @@ impl fmt::Display for TableRole {
             Self::Ordinary => "ordinary",
             Self::MetricPhysical => "Metric physical",
             Self::MetricLogical => "Metric logical",
-            Self::External => "external",
         })
     }
 }
@@ -53,7 +52,7 @@ pub(crate) enum Difference<'a> {
     NullableToNotNull(&'a str),
     PrimaryKey(Vec<&'a str>, Vec<&'a str>),
     TimeIndex(&'a str, &'a str),
-    Engine(String, String),
+    Engine(&'a str, &'a str),
     Role(TableRole, TableRole),
 }
 
@@ -62,7 +61,7 @@ impl fmt::Display for Difference<'_> {
         match self {
             Self::SnapshotOnly(name) => write!(
                 f,
-                "column {name:?} is missing on the target. Import will not add the column; any values for it in the snapshot will not be imported."
+                "column {name:?} is missing on the target. Import does not add the column and drops any data for it."
             ),
             Self::RequiredOnTarget(name) => write!(
                 f,
@@ -81,37 +80,52 @@ impl fmt::Display for Difference<'_> {
     }
 }
 
-/// Compares parsed definitions without classifying the severity of a change.
-pub(crate) fn compare<'a>(
-    snapshot: &'a CreateTable,
-    target: &'a CreateTable,
-) -> Vec<Difference<'a>> {
-    compare_definitions(
-        TableDefinition::Table(snapshot),
-        TableDefinition::Table(target),
-    )
+/// Table definitions returned by SHOW CREATE TABLE.
+pub(crate) enum TableDefinition {
+    Table(CreateTable),
+    External(CreateExternalTable),
 }
 
-/// A parsed table definition used for schema comparison.
-#[derive(Clone, Copy)]
-pub(crate) enum TableDefinition<'a> {
-    Table(&'a CreateTable),
-    External(&'a CreateExternalTable),
+impl TableDefinition {
+    pub(crate) fn from_statement(statement: Statement) -> Option<Self> {
+        match statement {
+            Statement::CreateTable(table) => Some(Self::Table(table)),
+            Statement::CreateExternalTable(table) => Some(Self::External(table)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn name(&self) -> &ObjectName {
+        match self {
+            Self::Table(table) => &table.name,
+            Self::External(table) => &table.name,
+        }
+    }
+
+    /// External tables can infer their columns from the source. Only compare engines for them.
+    pub(crate) fn compare<'a>(&'a self, target: &'a Self) -> Vec<Difference<'a>> {
+        let (from, to) = match (self, target) {
+            (Self::Table(a), Self::Table(b)) => return compare(a, b),
+            (Self::Table(a), Self::External(b)) => (&a.engine, &b.engine),
+            (Self::External(a), Self::Table(b)) => (&a.engine, &b.engine),
+            (Self::External(a), Self::External(b)) => (&a.engine, &b.engine),
+        };
+        if from.eq_ignore_ascii_case(to) {
+            Vec::new()
+        } else {
+            vec![Difference::Engine(from, to)]
+        }
+    }
 }
 
-/// Compares parsed definitions, including internal and external table kinds.
-pub(crate) fn compare_definitions<'a>(
-    snapshot: TableDefinition<'a>,
-    target: TableDefinition<'a>,
-) -> Vec<Difference<'a>> {
+fn compare<'a>(snapshot: &'a CreateTable, target: &'a CreateTable) -> Vec<Difference<'a>> {
     let mut diffs = Vec::new();
-    let from_engine = engine_label(snapshot);
-    let to_engine = engine_label(target);
-    if !from_engine.eq_ignore_ascii_case(&to_engine) {
-        diffs.push(Difference::Engine(from_engine, to_engine));
+    if !snapshot.engine.eq_ignore_ascii_case(&target.engine) {
+        diffs.push(Difference::Engine(&snapshot.engine, &target.engine));
     }
     let from = role(snapshot);
     let to = role(target);
+    let logical = from == TableRole::MetricLogical && to == TableRole::MetricLogical;
     // Physical tables accumulate columns as logical tables are created.
     let physical = from == TableRole::MetricPhysical || to == TableRole::MetricPhysical;
     if from != to {
@@ -121,30 +135,27 @@ pub(crate) fn compare_definitions<'a>(
         return diffs;
     }
 
-    let from_key = primary_key(snapshot.columns(), snapshot.constraints());
-    let to_key = primary_key(target.columns(), target.constraints());
-    let logical_metric_tables = from == TableRole::MetricLogical && to == TableRole::MetricLogical;
-    let same_key = if logical_metric_tables {
-        from_key.iter().copied().collect::<HashSet<_>>()
-            == to_key.iter().copied().collect::<HashSet<_>>()
-    } else {
-        from_key == to_key
-    };
+    let from_key = primary_key(snapshot);
+    let to_key = primary_key(target);
+    // Metric labels can arrive in different orders on different clusters.
+    let same_key = from_key == to_key
+        || (logical
+            && from_key.iter().collect::<HashSet<_>>() == to_key.iter().collect::<HashSet<_>>());
     if !same_key {
         diffs.push(Difference::PrimaryKey(from_key, to_key));
     }
-    let from_time = time_index(snapshot.constraints());
-    let to_time = time_index(target.constraints());
+    let from_time = time_index(snapshot);
+    let to_time = time_index(target);
     if from_time != to_time {
         diffs.push(Difference::TimeIndex(from_time, to_time));
     }
 
     let mut remaining: HashMap<_, _> = target
-        .columns()
+        .columns
         .iter()
         .map(|c| (c.name().value.as_str(), c))
         .collect();
-    for column in snapshot.columns() {
+    for column in &snapshot.columns {
         let name = column.name().value.as_str();
         let Some(other) = remaining.remove(name) else {
             diffs.push(Difference::SnapshotOnly(name));
@@ -162,7 +173,7 @@ pub(crate) fn compare_definitions<'a>(
         }
     }
     // Preserve DDL order even when several columns exist only on the target.
-    for column in target.columns() {
+    for column in &target.columns {
         let name = column.name().value.as_str();
         if remaining.contains_key(name)
             && not_null(column, to_time)
@@ -177,40 +188,7 @@ pub(crate) fn compare_definitions<'a>(
     diffs
 }
 
-impl<'a> TableDefinition<'a> {
-    fn engine(self) -> &'a str {
-        match self {
-            Self::Table(table) => table.engine.as_str(),
-            Self::External(table) => table.engine.as_str(),
-        }
-    }
-
-    fn columns(self) -> &'a [Column] {
-        match self {
-            Self::Table(table) => &table.columns,
-            Self::External(table) => &table.columns,
-        }
-    }
-
-    fn constraints(self) -> &'a [TableConstraint] {
-        match self {
-            Self::Table(table) => &table.constraints,
-            Self::External(table) => &table.constraints,
-        }
-    }
-}
-
-fn engine_label(table: TableDefinition<'_>) -> String {
-    match table {
-        TableDefinition::Table(_) => table.engine().to_string(),
-        TableDefinition::External(_) => format!("external ({})", table.engine()),
-    }
-}
-
-fn role(table: TableDefinition<'_>) -> TableRole {
-    let TableDefinition::Table(table) = table else {
-        return TableRole::External;
-    };
+fn role(table: &CreateTable) -> TableRole {
     if table.engine.eq_ignore_ascii_case(METRIC_ENGINE_NAME) {
         if table.options.value(PHYSICAL_TABLE_METADATA_KEY).is_some() {
             return TableRole::MetricPhysical;
@@ -222,24 +200,23 @@ fn role(table: TableDefinition<'_>) -> TableRole {
     TableRole::Ordinary
 }
 
-fn primary_key<'a>(
-    columns: &'a [Column],
-    constraints: &'a [TableConstraint],
-) -> Vec<&'a str> {
-    for constraint in constraints {
+fn primary_key(table: &CreateTable) -> Vec<&str> {
+    for constraint in &table.constraints {
         if let TableConstraint::PrimaryKey { columns } = constraint {
             return columns.iter().map(|c| c.value.as_str()).collect();
         }
     }
-    columns
+    table
+        .columns
         .iter()
         .filter(|c| has_primary_key_option(&c.column_def))
         .map(|c| c.name().value.as_str())
         .collect()
 }
 
-fn time_index(constraints: &[TableConstraint]) -> &str {
-    constraints
+fn time_index(table: &CreateTable) -> &str {
+    table
+        .constraints
         .iter()
         .find_map(|constraint| match constraint {
             TableConstraint::TimeIndex { column } => Some(column.value.as_str()),
@@ -330,23 +307,17 @@ mod tests {
     }
 
     #[test]
-    fn metric_logical_primary_keys_ignore_order_but_not_membership() {
-        let snapshot = table(
-            "(ts TIMESTAMP TIME INDEX, a STRING, b STRING, c STRING, \
-             PRIMARY KEY (a, b)) ENGINE=metric WITH(on_physical_table='p')",
-        );
-        let reordered = table(
-            "(ts TIMESTAMP TIME INDEX, a STRING, b STRING, c STRING, \
-             PRIMARY KEY (b, a)) ENGINE=metric WITH(on_physical_table='p')",
-        );
-        let different = table(
-            "(ts TIMESTAMP TIME INDEX, a STRING, b STRING, c STRING, \
-             PRIMARY KEY (a, c)) ENGINE=metric WITH(on_physical_table='p')",
-        );
-
-        assert!(compare(&snapshot, &reordered).is_empty());
+    fn metric_logical_keys_ignore_order_but_detect_changed_labels() {
+        let logical = |key: &str| {
+            table(&format!(
+                "(ts TIMESTAMP TIME INDEX, a STRING, b STRING, c STRING, PRIMARY KEY ({key})) \
+                 ENGINE=metric WITH(on_physical_table='p')"
+            ))
+        };
+        let snapshot = logical("a, b");
+        assert!(compare(&snapshot, &logical("b, a")).is_empty());
         assert_eq!(
-            compare(&snapshot, &different),
+            compare(&snapshot, &logical("a, c")),
             vec![Difference::PrimaryKey(vec!["a", "b"], vec!["a", "c"])]
         );
     }
@@ -374,7 +345,7 @@ mod tests {
         assert_eq!(
             compare(&physical, &ordinary),
             vec![
-                Difference::Engine("metric".into(), "mito".into()),
+                Difference::Engine("metric", "mito"),
                 Difference::Role(TableRole::MetricPhysical, TableRole::Ordinary),
             ]
         );
