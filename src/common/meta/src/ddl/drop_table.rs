@@ -290,10 +290,11 @@ impl DropTableProcedure {
         Ok(Status::executing(true))
     }
 
-    /// Reloads the region routes of a logical table from the route of its physical table.
+    /// Returns the current region routes of the physical table of a logical table, or the stored
+    /// ones with current addresses if the physical table has no route.
     ///
     /// Returns a retryable error if a region has no leader or its leader is downgrading.
-    async fn reload_physical_region_routes(&mut self, physical_table_id: TableId) -> Result<()> {
+    async fn current_region_routes(&self, physical_table_id: TableId) -> Result<Vec<RegionRoute>> {
         let storage = self
             .context
             .table_metadata_manager
@@ -301,9 +302,9 @@ impl DropTableProcedure {
             .table_route_storage();
         let Some(table_route) = storage.get(physical_table_id).await? else {
             // The physical table is being dropped too.
-            return storage
-                .remap_region_routes(&mut self.data.physical_region_routes)
-                .await;
+            let mut region_routes = self.data.physical_region_routes.clone();
+            storage.remap_region_routes(&mut region_routes).await?;
+            return Ok(region_routes);
         };
         let region_routes = table_route.region_routes()?;
         if let Some(route) = region_routes
@@ -315,8 +316,7 @@ impl DropTableProcedure {
                 error::UnexpectedSnafu { err_msg }.build(),
             ));
         }
-        self.data.physical_region_routes = region_routes.clone();
-        Ok(())
+        Ok(region_routes.clone())
     }
 
     pub async fn on_datanode_drop_regions(
@@ -325,13 +325,13 @@ impl DropTableProcedure {
         retrying: bool,
     ) -> Result<Status> {
         let mut _route_guard = None;
+        let mut current_region_routes = None;
         if let Some(physical_table_id) = self.data.parent_physical_table_id() {
             // Changing the leader of a region takes the write lock, so the leaders stay the same
             // until the datanodes answer.
             let table_lock = TableLock::Read(physical_table_id).into();
             _route_guard = Some(ctx.provider.acquire_lock(&table_lock).await);
-            self.reload_physical_region_routes(physical_table_id)
-                .await?;
+            current_region_routes = Some(self.current_region_routes(physical_table_id).await?);
         } else if retrying {
             info!(
                 "Remapping region routes addresses for retrying drop regions for table_id: {}",
@@ -364,7 +364,9 @@ impl DropTableProcedure {
             .on_drop_regions(
                 &self.context.node_manager,
                 &self.context.leader_region_registry,
-                &self.data.physical_region_routes,
+                current_region_routes
+                    .as_ref()
+                    .unwrap_or(&self.data.physical_region_routes),
                 false,
                 false,
                 false,
