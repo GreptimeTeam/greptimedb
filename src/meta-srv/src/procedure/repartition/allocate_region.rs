@@ -218,8 +218,8 @@ impl ExecutePlan {
                 get_region_wal_options(&ctx.table_metadata_manager, &table_route_value, table_id)
                     .await
                     .context(error::AllocateWalOptionsSnafu { table_id })?;
-            // A table disabled after creation keeps its real providers. A table
-            // created with skip_wal has Noop providers and must keep them.
+            // New regions follow the providers of the existing ones, which are
+            // Noop or real depending on how the table was created.
             !table_route_value
                 .region_routes()
                 .unwrap()

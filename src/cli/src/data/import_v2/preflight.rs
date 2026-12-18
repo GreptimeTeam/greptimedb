@@ -16,7 +16,9 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use sql::statements::create::CreateTable;
+use common_telemetry::warn;
+use sql::ast::ObjectName;
+use sql::statements::create::{CreateExternalTable, CreateTable};
 use sql::statements::statement::Statement;
 
 use crate::data::import_v2::executor::{DdlStatement, parse_ddl};
@@ -37,13 +39,21 @@ pub(crate) async fn check_target_schemas(
         let Some(schema) = group[0].execution_schema.as_deref() else {
             continue;
         };
-        let Ok(Ok(existing)) =
-            tokio::time::timeout(client.timeout(), list_tables(client, schema)).await
-        else {
-            print_line(&format!(
-                "-- Target schema checks skipped: could not list tables in {schema:?}."
-            ));
-            return;
+        let existing = match tokio::time::timeout(client.timeout(), list_tables(client, schema)).await
+        {
+            Ok(Ok(existing)) => existing,
+            Ok(Err(error)) => {
+                print_line(&format!(
+                    "-- Target schema checks skipped: could not list tables in {schema:?}: {error}."
+                ));
+                return;
+            }
+            Err(error) => {
+                print_line(&format!(
+                    "-- Target schema checks skipped: could not list tables in {schema:?}: {error}."
+                ));
+                return;
+            }
         };
         if existing.is_empty() {
             continue;
@@ -51,14 +61,22 @@ pub(crate) async fn check_target_schemas(
         // Bound the number of parsed definitions held at once for large Metric schemas.
         for batch in group.chunks(MAX_STATEMENTS) {
             let check = check_batch(client, schema, batch, &existing, print_line);
-            if !matches!(
-                tokio::time::timeout(client.timeout(), check).await,
-                Ok(Ok(()))
-            ) {
-                print_line(&format!(
-                    "-- Remaining target schema checks skipped: could not compare table definitions in {schema:?}."
-                ));
-                return;
+            match tokio::time::timeout(client.timeout(), check).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    warn!(error; "Failed to compare target table definitions in {schema:?}");
+                    print_line(&format!(
+                        "-- Remaining target schema checks skipped: could not compare table definitions in {schema:?}."
+                    ));
+                    return;
+                }
+                Err(error) => {
+                    warn!(error; "Timed out comparing target table definitions in {schema:?}");
+                    print_line(&format!(
+                        "-- Remaining target schema checks skipped: could not compare table definitions in {schema:?}."
+                    ));
+                    return;
+                }
             }
         }
     }
@@ -100,11 +118,12 @@ async fn check_batch(
     let mut snapshot = BTreeMap::new();
     for stmt in batch {
         for parsed in parse_ddl(&stmt.sql)? {
-            if let Statement::CreateTable(table) = parsed {
-                let name = table_name(&table, client.catalog(), schema)?;
-                if let Some(name) = existing.get(name) {
-                    snapshot.insert(name.as_str(), table);
-                }
+            let Some(table) = ParsedTable::from_statement(parsed) else {
+                continue;
+            };
+            let name = table_name(table.name(), client.catalog(), schema)?;
+            if existing.contains(name) {
+                snapshot.insert(name.to_string(), table);
             }
         }
     }
@@ -116,19 +135,23 @@ async fn check_batch(
         client,
         client.catalog(),
         schema,
-        snapshot.keys().map(|&name| ("TABLE", Some(name))),
+        snapshot.keys().map(|name| ("TABLE", Some(name.as_str()))),
         &mut ddl,
     )
     .await?;
     for parsed in parse_ddl(&ddl)? {
-        if let Statement::CreateTable(target) = parsed {
-            let name = table_name(&target, client.catalog(), schema)?;
-            if let Some(source) = snapshot.remove(name) {
-                for diff in schema_diff::compare(&source, &target) {
-                    print_line(&format!(
-                        "-- Target schema mismatch for {schema:?}.{name:?}: {diff}"
-                    ));
-                }
+        let Some(target) = ParsedTable::from_statement(parsed) else {
+            continue;
+        };
+        let name = table_name(target.name(), client.catalog(), schema)?;
+        if let Some(source) = snapshot.remove(name) {
+            for diff in schema_diff::compare_definitions(
+                source.as_schema_diff(),
+                target.as_schema_diff(),
+            ) {
+                print_line(&format!(
+                    "-- Target schema mismatch for {schema:?}.{name:?}: {diff}"
+                ));
             }
         }
     }
@@ -141,9 +164,8 @@ async fn check_batch(
     Ok(())
 }
 
-fn table_name<'a>(table: &'a CreateTable, catalog: &str, schema: &str) -> Result<&'a str> {
-    let parts: Vec<_> = table
-        .name
+fn table_name<'a>(name: &'a ObjectName, catalog: &str, schema: &str) -> Result<&'a str> {
+    let parts: Vec<_> = name
         .0
         .iter()
         .map(|part| part.as_ident().map(|ident| ident.value.as_str()))
@@ -156,5 +178,273 @@ fn table_name<'a>(table: &'a CreateTable, catalog: &str, schema: &str) -> Result
             msg: "table outside the selected catalog or schema",
         }
         .fail(),
+    }
+}
+
+enum ParsedTable {
+    Table(CreateTable),
+    External(CreateExternalTable),
+}
+
+impl ParsedTable {
+    fn from_statement(statement: Statement) -> Option<Self> {
+        match statement {
+            Statement::CreateTable(table) => Some(Self::Table(table)),
+            Statement::CreateExternalTable(table) => Some(Self::External(table)),
+            _ => None,
+        }
+    }
+
+    fn name(&self) -> &ObjectName {
+        match self {
+            Self::Table(table) => &table.name,
+            Self::External(table) => &table.name,
+        }
+    }
+
+    fn as_schema_diff(&self) -> schema_diff::TableDefinition<'_> {
+        match self {
+            Self::Table(table) => schema_diff::TableDefinition::Table(table),
+            Self::External(table) => schema_diff::TableDefinition::External(table),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::data::import_v2::executor::DdlStatement;
+    use crate::data::schema_export::tests::{records, start_mock_sql_server};
+
+    fn table_list(names: &[&str]) -> String {
+        let rows: Vec<_> = names.iter().map(|name| json!([name])).collect();
+        json!({
+            "output": [{
+                "records": {
+                    "schema": {"column_schemas": [{"name": "table_name", "data_type": "String"}]},
+                    "rows": rows,
+                    "total_rows": names.len()
+                }
+            }],
+            "execution_time_ms": 0
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn compares_snapshot_tables_across_preflight_batches() {
+        let statements: Vec<_> = (0..=128)
+            .map(|index| {
+                let columns = if index == 128 {
+                    "ts TIMESTAMP TIME INDEX, cpu DOUBLE"
+                } else {
+                    "ts TIMESTAMP TIME INDEX"
+                };
+                DdlStatement::with_execution_schema(
+                    format!("CREATE TABLE t{index:03} ({columns})"),
+                    "public".into(),
+                )
+            })
+            .collect();
+        let bodies = vec![
+            (200, table_list(&["t000", "t128"])),
+            (
+                200,
+                json!({
+                    "output": [records("t000", "CREATE TABLE t000 (ts TIMESTAMP TIME INDEX)")],
+                    "execution_time_ms": 0
+                }).to_string(),
+            ),
+            (
+                200,
+                json!({
+                    "output": [records("t128", "CREATE TABLE t128 (ts TIMESTAMP TIME INDEX)")],
+                    "execution_time_ms": 0
+                }).to_string(),
+            ),
+        ];
+        let (client, server) = start_mock_sql_server(bodies).await;
+        let mut output = Vec::new();
+
+        check_target_schemas(&client, &statements, &mut |line| output.push(line.to_owned())).await;
+
+        assert!(
+            output.iter().any(|line| {
+                line.contains("Target schema mismatch")
+                    && line.contains("t128")
+                    && line.contains("column \"cpu\" is missing on the target")
+            }),
+            "{output:?}"
+        );
+        let queries = server.await.unwrap();
+        assert_eq!(queries.len(), 3);
+        assert!(queries[1].contains("SHOW CREATE TABLE \"catalog\".\"public\".\"t000\""));
+        assert!(queries[2].contains("SHOW CREATE TABLE \"catalog\".\"public\".\"t128\""));
+    }
+
+    #[tokio::test]
+    async fn reports_both_external_table_mismatches_and_continues() {
+        let statements = [
+            DdlStatement::with_execution_schema(
+                "CREATE EXTERNAL TABLE external_snapshot (ts TIMESTAMP TIME INDEX) ENGINE=file"
+                    .into(),
+                "public".into(),
+            ),
+            DdlStatement::with_execution_schema(
+                "CREATE TABLE internal_snapshot (ts TIMESTAMP TIME INDEX) ENGINE=mito".into(),
+                "public".into(),
+            ),
+            DdlStatement::with_execution_schema(
+                "CREATE TABLE later_in_schema (ts TIMESTAMP TIME INDEX, cpu DOUBLE)".into(),
+                "public".into(),
+            ),
+            DdlStatement::with_execution_schema(
+                "CREATE TABLE later_schema (ts TIMESTAMP TIME INDEX, cpu DOUBLE)".into(),
+                "other".into(),
+            ),
+        ];
+        let targets = [
+            records(
+                "external_snapshot",
+                "CREATE TABLE external_snapshot (ts TIMESTAMP TIME INDEX) ENGINE=mito",
+            ),
+            records(
+                "internal_snapshot",
+                "CREATE EXTERNAL TABLE internal_snapshot (ts TIMESTAMP TIME INDEX) ENGINE=file",
+            ),
+            records(
+                "later_in_schema",
+                "CREATE TABLE later_in_schema (ts TIMESTAMP TIME INDEX)",
+            ),
+        ];
+        let bodies = vec![
+            (200, table_list(&["external_snapshot", "internal_snapshot", "later_in_schema"])),
+            (
+                200,
+                json!({"output": targets, "execution_time_ms": 0}).to_string(),
+            ),
+            (200, table_list(&["later_schema"])),
+            (
+                200,
+                json!({
+                    "output": [records("later_schema", "CREATE TABLE later_schema (ts TIMESTAMP TIME INDEX)")],
+                    "execution_time_ms": 0
+                }).to_string(),
+            ),
+        ];
+        let (client, server) = start_mock_sql_server(bodies).await;
+        let mut output = Vec::new();
+
+        check_target_schemas(&client, &statements, &mut |line| output.push(line.to_owned())).await;
+
+        assert!(
+            output.iter().any(|line| line.contains("external_snapshot") && line.contains("engine:")),
+            "{output:?}"
+        );
+        assert!(
+            output.iter().any(|line| line.contains("internal_snapshot") && line.contains("engine:")),
+            "{output:?}"
+        );
+        assert!(
+            output.iter().any(|line| {
+                line.contains("later_in_schema") && line.contains("column \"cpu\"")
+            }),
+            "{output:?}"
+        );
+        assert!(
+            output.iter().any(|line| {
+                line.contains("other") && line.contains("later_schema") && line.contains("column \"cpu\"")
+            }),
+            "{output:?}"
+        );
+        let queries = server.await.unwrap();
+        assert_eq!(queries.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn reports_target_listing_http_error_cause() {
+        let (client, server) = start_mock_sql_server(vec![(
+            500,
+            json!({"code": 1003, "error": "database unavailable"}).to_string(),
+        )])
+        .await;
+        let statements = [DdlStatement::with_execution_schema(
+            "CREATE TABLE t (ts TIMESTAMP TIME INDEX)".into(),
+            "public".into(),
+        )];
+        let mut output = Vec::new();
+
+        check_target_schemas(&client, &statements, &mut |line| output.push(line.to_owned())).await;
+
+        assert_eq!(output.len(), 1);
+        assert!(output[0].contains("Target schema checks skipped"));
+        assert!(output[0].contains("500"), "{output:?}");
+        let queries = server.await.unwrap();
+        assert_eq!(queries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn logs_target_definition_query_error_and_skips_remaining_checks() {
+        let (client, server) = start_mock_sql_server(vec![
+            (200, table_list(&["t"])),
+            (
+                500,
+                json!({"code": 1003, "error": "definition query failed"}).to_string(),
+            ),
+        ])
+        .await;
+        let statements = [DdlStatement::with_execution_schema(
+            "CREATE TABLE t (ts TIMESTAMP TIME INDEX)".into(),
+            "public".into(),
+        )];
+        let mut output = Vec::new();
+
+        check_target_schemas(&client, &statements, &mut |line| output.push(line.to_owned())).await;
+
+        assert!(output.iter().any(|line| line.contains("Remaining target schema checks skipped")));
+        let queries = server.await.unwrap();
+        assert_eq!(queries.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn reports_target_listing_timeout_cause() {
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let client = DatabaseClient::new(
+            address,
+            "catalog".into(),
+            None,
+            Duration::from_millis(100),
+            None,
+            true,
+        );
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let _ = socket.read(&mut request).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+        let statements = [DdlStatement::with_execution_schema(
+            "CREATE TABLE t (ts TIMESTAMP TIME INDEX)".into(),
+            "public".into(),
+        )];
+        let mut output = Vec::new();
+
+        check_target_schemas(&client, &statements, &mut |line| output.push(line.to_owned())).await;
+
+        assert_eq!(output.len(), 1);
+        assert!(output[0].contains("Target schema checks skipped"));
+        assert!(
+            output[0].contains("deadline has elapsed")
+                || output[0].contains("timed out")
+                || output[0].contains("timeout"),
+            "{output:?}"
+        );
+        server.await.unwrap();
     }
 }

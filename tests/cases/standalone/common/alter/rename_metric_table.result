@@ -1,0 +1,317 @@
+CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "");
+
+Affected Rows: 0
+
+CREATE TABLE logical_tbl (ts timestamp time index, val double, host string primary key) engine=metric with ("on_physical_table" = "phy");
+
+Affected Rows: 0
+
+INSERT INTO logical_tbl (ts, val, host) VALUES (1, 1.0, 'a');
+
+Affected Rows: 1
+
+SHOW CREATE TABLE logical_tbl;
+
++-------------+--------------------------------------------+
+| Table       | Create Table                               |
++-------------+--------------------------------------------+
+| logical_tbl | CREATE TABLE IF NOT EXISTS "logical_tbl" ( |
+|             |   "host" STRING NULL,                      |
+|             |   "ts" TIMESTAMP(3) NOT NULL,              |
+|             |   "val" DOUBLE NULL,                       |
+|             |   TIME INDEX ("ts"),                       |
+|             |   PRIMARY KEY ("host")                     |
+|             | )                                          |
+|             |                                            |
+|             | ENGINE=metric                              |
+|             | WITH(                                      |
+|             |   on_physical_table = 'phy'                |
+|             | )                                          |
++-------------+--------------------------------------------+
+
+ALTER TABLE phy RENAME phy_new;
+
+Affected Rows: 0
+
+SHOW CREATE TABLE logical_tbl;
+
++-------------+--------------------------------------------+
+| Table       | Create Table                               |
++-------------+--------------------------------------------+
+| logical_tbl | CREATE TABLE IF NOT EXISTS "logical_tbl" ( |
+|             |   "host" STRING NULL,                      |
+|             |   "ts" TIMESTAMP(3) NOT NULL,              |
+|             |   "val" DOUBLE NULL,                       |
+|             |   TIME INDEX ("ts"),                       |
+|             |   PRIMARY KEY ("host")                     |
+|             | )                                          |
+|             |                                            |
+|             | ENGINE=metric                              |
+|             | WITH(                                      |
+|             |   on_physical_table = 'phy_new'            |
+|             | )                                          |
++-------------+--------------------------------------------+
+
+SHOW CREATE TABLE phy_new;
+
++---------+----------------------------------------+
+| Table   | Create Table                           |
++---------+----------------------------------------+
+| phy_new | CREATE TABLE IF NOT EXISTS "phy_new" ( |
+|         |   "ts" TIMESTAMP(3) NOT NULL,          |
+|         |   "val" DOUBLE NULL,                   |
+|         |   "host" STRING NULL,                  |
+|         |   TIME INDEX ("ts"),                   |
+|         |   PRIMARY KEY ("host")                 |
+|         | )                                      |
+|         |                                        |
+|         | ENGINE=metric                          |
+|         | WITH(                                  |
+|         |   physical_metric_table = ''           |
+|         | )                                      |
++---------+----------------------------------------+
+
+SELECT host, val FROM logical_tbl;
+
++------+-----+
+| host | val |
++------+-----+
+| a    | 1.0 |
++------+-----+
+
+CREATE TABLE logical_copy LIKE logical_tbl;
+
+Affected Rows: 0
+
+SHOW CREATE TABLE logical_copy;
+
++--------------+---------------------------------------------+
+| Table        | Create Table                                |
++--------------+---------------------------------------------+
+| logical_copy | CREATE TABLE IF NOT EXISTS "logical_copy" ( |
+|              |   "host" STRING NULL,                       |
+|              |   "ts" TIMESTAMP(3) NOT NULL,               |
+|              |   "val" DOUBLE NULL,                        |
+|              |   TIME INDEX ("ts"),                        |
+|              |   PRIMARY KEY ("host")                      |
+|              | )                                           |
+|              |                                             |
+|              | ENGINE=metric                               |
+|              | WITH(                                       |
+|              |   on_physical_table = 'phy_new'             |
+|              | )                                           |
++--------------+---------------------------------------------+
+
+INSERT INTO logical_copy (ts, val, host) VALUES (2, 2.0, 'b');
+
+Affected Rows: 1
+
+SELECT host, val FROM logical_copy;
+
++------+-----+
+| host | val |
++------+-----+
+| b    | 2.0 |
++------+-----+
+
+-- Reusing the old physical table name must not re-bind the existing logical table.
+CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "");
+
+Affected Rows: 0
+
+CREATE TABLE other_logical (ts timestamp time index, val double, job string primary key) engine=metric with ("on_physical_table" = "phy");
+
+Affected Rows: 0
+
+INSERT INTO other_logical (ts, val, job) VALUES (3, 3.0, 'c');
+
+Affected Rows: 1
+
+SHOW CREATE TABLE logical_tbl;
+
++-------------+--------------------------------------------+
+| Table       | Create Table                               |
++-------------+--------------------------------------------+
+| logical_tbl | CREATE TABLE IF NOT EXISTS "logical_tbl" ( |
+|             |   "host" STRING NULL,                      |
+|             |   "ts" TIMESTAMP(3) NOT NULL,              |
+|             |   "val" DOUBLE NULL,                       |
+|             |   TIME INDEX ("ts"),                       |
+|             |   PRIMARY KEY ("host")                     |
+|             | )                                          |
+|             |                                            |
+|             | ENGINE=metric                              |
+|             | WITH(                                      |
+|             |   on_physical_table = 'phy_new'            |
+|             | )                                          |
++-------------+--------------------------------------------+
+
+SELECT host, val FROM logical_tbl;
+
++------+-----+
+| host | val |
++------+-----+
+| a    | 1.0 |
++------+-----+
+
+SELECT job, val FROM other_logical;
+
++-----+-----+
+| job | val |
++-----+-----+
+| c   | 3.0 |
++-----+-----+
+
+CREATE TABLE nphy (
+  ts TIMESTAMP TIME INDEX,
+  host STRING PRIMARY KEY,
+  cpu DOUBLE
+) ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex');
+
+Affected Rows: 0
+
+CREATE TABLE nlogical (
+  ts TIMESTAMP TIME INDEX,
+  host STRING PRIMARY KEY,
+  cpu DOUBLE
+) ENGINE=metric WITH (on_physical_table='nphy');
+
+Affected Rows: 0
+
+INSERT INTO nlogical (ts, host, cpu) VALUES (1000, 'a', 1.5);
+
+Affected Rows: 1
+
+SHOW CREATE TABLE nlogical;
+
++----------+-----------------------------------------+
+| Table    | Create Table                            |
++----------+-----------------------------------------+
+| nlogical | CREATE TABLE IF NOT EXISTS "nlogical" ( |
+|          |   "cpu" DOUBLE NULL,                    |
+|          |   "host" STRING NULL,                   |
+|          |   "ts" TIMESTAMP(3) NOT NULL,           |
+|          |   TIME INDEX ("ts"),                    |
+|          |   PRIMARY KEY ("host")                  |
+|          | )                                       |
+|          |                                         |
+|          | ENGINE=metric                           |
+|          | WITH(                                   |
+|          |   on_physical_table = 'nphy'            |
+|          | )                                       |
++----------+-----------------------------------------+
+
+ALTER TABLE nphy RENAME nphy_new;
+
+Affected Rows: 0
+
+SHOW CREATE TABLE nlogical;
+
++----------+-----------------------------------------+
+| Table    | Create Table                            |
++----------+-----------------------------------------+
+| nlogical | CREATE TABLE IF NOT EXISTS "nlogical" ( |
+|          |   "cpu" DOUBLE NULL,                    |
+|          |   "host" STRING NULL,                   |
+|          |   "ts" TIMESTAMP(3) NOT NULL,           |
+|          |   TIME INDEX ("ts"),                    |
+|          |   PRIMARY KEY ("host")                  |
+|          | )                                       |
+|          |                                         |
+|          | ENGINE=metric                           |
+|          | WITH(                                   |
+|          |   on_physical_table = 'nphy_new'        |
+|          | )                                       |
++----------+-----------------------------------------+
+
+SELECT host, cpu FROM nlogical;
+
++------+-----+
+| host | cpu |
++------+-----+
+| a    | 1.5 |
++------+-----+
+
+-- SQLNESS ARG restart=true
+SHOW CREATE TABLE logical_tbl;
+
++-------------+--------------------------------------------+
+| Table       | Create Table                               |
++-------------+--------------------------------------------+
+| logical_tbl | CREATE TABLE IF NOT EXISTS "logical_tbl" ( |
+|             |   "host" STRING NULL,                      |
+|             |   "ts" TIMESTAMP(3) NOT NULL,              |
+|             |   "val" DOUBLE NULL,                       |
+|             |   TIME INDEX ("ts"),                       |
+|             |   PRIMARY KEY ("host")                     |
+|             | )                                          |
+|             |                                            |
+|             | ENGINE=metric                              |
+|             | WITH(                                      |
+|             |   on_physical_table = 'phy_new'            |
+|             | )                                          |
++-------------+--------------------------------------------+
+
+SHOW CREATE TABLE nlogical;
+
++----------+-----------------------------------------+
+| Table    | Create Table                            |
++----------+-----------------------------------------+
+| nlogical | CREATE TABLE IF NOT EXISTS "nlogical" ( |
+|          |   "cpu" DOUBLE NULL,                    |
+|          |   "host" STRING NULL,                   |
+|          |   "ts" TIMESTAMP(3) NOT NULL,           |
+|          |   TIME INDEX ("ts"),                    |
+|          |   PRIMARY KEY ("host")                  |
+|          | )                                       |
+|          |                                         |
+|          | ENGINE=metric                           |
+|          | WITH(                                   |
+|          |   on_physical_table = 'nphy_new'        |
+|          | )                                       |
++----------+-----------------------------------------+
+
+SELECT host, val FROM logical_tbl;
+
++------+-----+
+| host | val |
++------+-----+
+| a    | 1.0 |
++------+-----+
+
+SELECT host, cpu FROM nlogical;
+
++------+-----+
+| host | cpu |
++------+-----+
+| a    | 1.5 |
++------+-----+
+
+DROP TABLE logical_tbl;
+
+Affected Rows: 0
+
+DROP TABLE logical_copy;
+
+Affected Rows: 0
+
+DROP TABLE other_logical;
+
+Affected Rows: 0
+
+DROP TABLE phy;
+
+Affected Rows: 0
+
+DROP TABLE phy_new;
+
+Affected Rows: 0
+
+DROP TABLE nlogical;
+
+Affected Rows: 0
+
+DROP TABLE nphy_new;
+
+Affected Rows: 0
+

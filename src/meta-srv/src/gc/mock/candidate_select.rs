@@ -22,6 +22,7 @@ use store_api::region_engine::RegionRole;
 use store_api::storage::RegionId;
 
 use crate::gc::mock::{MockSchedulerCtx, TEST_REGION_SIZE_200MB, mock_region_stat};
+use crate::gc::tracker::RegionGcInfo;
 use crate::gc::{GcScheduler, GcSchedulerOptions};
 
 /// Candidate Selection Tests
@@ -119,13 +120,7 @@ async fn test_gc_candidate_size_threshold() {
     let small_region = RegionId::new(table_id, 1);
     let large_region = RegionId::new(table_id, 2);
 
-    let mut small_stat = mock_region_stat(small_region, RegionRole::Leader, 50_000_000, 5); // 50MB
-    if let RegionManifestInfo::Mito {
-        file_removed_cnt, ..
-    } = &mut small_stat.region_manifest
-    {
-        *file_removed_cnt = 3;
-    }
+    let small_stat = mock_region_stat(small_region, RegionRole::Leader, 50_000_000, 5); // 50MB
 
     let mut large_stat =
         mock_region_stat(large_region, RegionRole::Leader, TEST_REGION_SIZE_200MB, 20); // 200MB
@@ -189,6 +184,74 @@ async fn test_gc_candidate_size_threshold() {
     } else {
         panic!("Expected table {} to have candidates", table_id);
     }
+}
+
+#[tokio::test]
+async fn test_gc_candidate_small_region_with_pending_removals() {
+    init_default_ut_logging();
+
+    let table_id = 1;
+    let pending_region = RegionId::new(table_id, 1);
+    let no_pending_region = RegionId::new(table_id, 2);
+    let cooled_region = RegionId::new(table_id, 3);
+
+    let mut pending_stat = mock_region_stat(pending_region, RegionRole::Leader, 50_000_000, 0); // 50MB, no active SSTs
+    if let RegionManifestInfo::Mito {
+        file_removed_cnt, ..
+    } = &mut pending_stat.region_manifest
+    {
+        *file_removed_cnt = 3;
+    }
+
+    let no_pending_stat = mock_region_stat(no_pending_region, RegionRole::Leader, 50_000_000, 5); // 50MB
+
+    let mut cooled_stat = mock_region_stat(cooled_region, RegionRole::Leader, 50_000_000, 0); // 50MB
+    if let RegionManifestInfo::Mito {
+        file_removed_cnt, ..
+    } = &mut cooled_stat.region_manifest
+    {
+        *file_removed_cnt = 10;
+    }
+
+    let table_stats = HashMap::from([(table_id, vec![pending_stat, no_pending_stat, cooled_stat])]);
+
+    let ctx = Arc::new(MockSchedulerCtx {
+        table_to_region_stats: Arc::new(Mutex::new(Some(table_stats))),
+        ..Default::default()
+    });
+
+    let tracker = HashMap::from([(
+        cooled_region,
+        RegionGcInfo {
+            last_gc_time: Instant::now(),
+            last_full_listing_time: Some(Instant::now()),
+        },
+    )]);
+
+    let scheduler = GcScheduler {
+        ctx: ctx.clone(),
+        runtime_switch_manager: crate::gc::scheduler::new_test_runtime_switch_manager(),
+        receiver: GcScheduler::channel().1,
+        config: GcSchedulerOptions::default(),
+        region_gc_tracker: Arc::new(tokio::sync::Mutex::new(tracker)),
+        last_tracker_cleanup: Arc::new(tokio::sync::Mutex::new(Instant::now())),
+    };
+
+    let stats = ctx
+        .table_to_region_stats
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_default();
+
+    let candidates = scheduler.select_gc_candidates(&stats).await.unwrap();
+
+    let table_candidates = candidates
+        .get(&table_id)
+        .expect("Expected table to have candidates");
+    assert_eq!(table_candidates.len(), 1);
+    assert_eq!(table_candidates[0].region_id, pending_region);
+    assert_eq!(table_candidates[0].score.into_inner(), 3.0);
 }
 
 #[tokio::test]

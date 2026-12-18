@@ -14,6 +14,7 @@
 
 //! Bounded, explicit wire codecs. Encoding and compression have independent IDs.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use crate::error::Result;
@@ -40,13 +41,33 @@ pub(crate) fn compress(bytes: &[u8], compression: Compression, level: i32) -> Re
         Compression::None => Ok(bytes.to_vec()),
         Compression::Zstd => {
             let encode = || -> std::io::Result<Vec<u8>> {
-                let mut encoder = zstd::stream::Encoder::new(Vec::new(), level)?;
-                encoder.include_checksum(false)?;
-                encoder.set_pledged_src_size(Some(bytes.len() as u64))?;
-                std::io::copy(&mut &bytes[..], &mut encoder)?;
-                encoder.finish()
+                // Level 1 matches ColumnarSeriesFormat::default().zstd_level.
+                // Other levels must not reuse a compressor configured for level 1.
+                if level != 1 || bytes.len() > REUSABLE_INPUT_BYTES {
+                    let mut encoder = zstd::stream::Encoder::new(Vec::new(), level)?;
+                    encoder.include_checksum(false)?;
+                    encoder.set_pledged_src_size(Some(bytes.len() as u64))?;
+                    std::io::copy(&mut &bytes[..], &mut encoder)?;
+                    return encoder.finish();
+                }
+
+                let mut encoder = match ENCODER.take() {
+                    Some(encoder) => encoder,
+                    None => {
+                        let encoder = zstd::bulk::Compressor::new(level)?;
+                        #[cfg(test)]
+                        ENCODERS_BUILT.set(ENCODERS_BUILT.get() + 1);
+                        encoder
+                    }
+                };
+                let frame = encoder.compress(bytes)?;
+                ENCODER.set(Some(encoder));
+                Ok(frame)
             };
-            encode().map_err(|e| invalid(format!("series compression: {e}")))
+            let mut frame = encode().map_err(|e| invalid(format!("series compression: {e}")))?;
+            // Queued frames can outlive the block. Release unused compression capacity.
+            frame.shrink_to_fit();
+            Ok(frame)
         }
     }
 }
@@ -79,21 +100,33 @@ pub(crate) const MODERN_FRAME_MAGIC: &[u8] = &[0x28, 0xB5, 0x2F, 0xFD];
 /// context's fixed workspace, since it writes into the caller's output buffer.
 const RETAINED_CONTEXT_BYTES: usize = 256 * 1024;
 
+// Only reuse the default level for small columns to bound retained workspace.
+pub(super) const REUSABLE_INPUT_BYTES: usize = 256 * 1024;
+
 std::thread_local! {
-    static PAYLOAD_CONTEXT: std::cell::RefCell<Option<zstd::zstd_safe::DCtx<'static>>> =
-        const { std::cell::RefCell::new(None) };
+    static ENCODER: Cell<Option<zstd::bulk::Compressor<'static>>> = const { Cell::new(None) };
+    static PAYLOAD_CONTEXT: RefCell<Option<zstd::zstd_safe::DCtx<'static>>> =
+        const { RefCell::new(None) };
 }
 
 #[cfg(test)]
 std::thread_local! {
+    /// Compression contexts created on the current test thread.
+    static ENCODERS_BUILT: Cell<usize> = const { Cell::new(0) };
     /// Decompression contexts created on the current test thread.
-    static CONTEXTS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CONTEXTS_BUILT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Test-only: compression contexts this thread has built so far.
+#[cfg(test)]
+pub(crate) fn encoders_built() -> usize {
+    ENCODERS_BUILT.get()
 }
 
 /// Test-only: decompression contexts this thread has built so far.
 #[cfg(test)]
 pub(crate) fn contexts_built() -> usize {
-    CONTEXTS_BUILT.with(std::cell::Cell::get)
+    CONTEXTS_BUILT.with(Cell::get)
 }
 
 /// Output scratch for decoding series and sample payloads. The decompression context is
@@ -315,9 +348,7 @@ pub(super) struct DictionaryBuilder {
 impl DictionaryBuilder {
     /// The writer visits each tag at most once per row. The block row limit
     /// bounds both the number of dictionary entries and the code width.
-    pub(super) fn append(&mut self, row: usize, value: &str) {
-        debug_assert!(row >= self.rows);
-        self.codes.resize(self.codes.len() + row - self.rows, 0);
+    pub(super) fn append(&mut self, row: usize, value: &str) -> u32 {
         let code = if let Some(&code) = self.lookup.get(value) {
             code
         } else {
@@ -327,6 +358,15 @@ impl DictionaryBuilder {
             put_string(&mut self.entries, value);
             code
         };
+        self.append_code(row, code);
+        code
+    }
+
+    /// Appends a non-null code returned by `append` since the last `clear`.
+    pub(crate) fn append_code(&mut self, row: usize, code: u32) {
+        debug_assert!(row >= self.rows);
+        debug_assert!(code > 0 && code as usize <= self.lookup.len());
+        self.codes.resize(self.codes.len() + row - self.rows, 0);
         put_varint(&mut self.codes, u64::from(code));
         self.rows = row + 1;
         self.present += 1;

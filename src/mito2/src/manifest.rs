@@ -16,6 +16,7 @@
 
 pub mod action;
 mod checkpointer;
+pub(crate) mod codec;
 pub mod manager;
 pub mod storage;
 #[cfg(test)]

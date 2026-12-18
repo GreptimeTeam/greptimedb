@@ -47,7 +47,9 @@ mod http;
 mod interceptor;
 mod mysql;
 mod postgres;
+mod prom_remote_write;
 mod prom_remote_write_v2_test;
+mod tls;
 
 /// An [`OpenTelemetryProtocolHandler`] test double that counts signal
 /// invocations and never ingests anything: flushed OTLP copies complete
