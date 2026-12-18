@@ -511,9 +511,18 @@ impl CompactionContext {
     /// Pin only indexes the prepared reader can open for this unit, before
     /// dropping the version that supplied both samples and label owners.
     pub(crate) fn pin_series(&mut self, region: &CompactionRegion, inputs: &[FileHandle]) {
-        self.series_indexes = region.current_version.ssts.series_indexes().values()
-            .filter(|file| inputs.iter().any(|input| crate::sst::file::overlaps(&file.time_range(), &input.time_range())))
-            .cloned().collect();
+        self.series_indexes = region
+            .current_version
+            .ssts
+            .series_indexes()
+            .values()
+            .filter(|file| {
+                inputs.iter().any(|input| {
+                    crate::sst::file::overlaps(&file.time_range(), &input.time_range())
+                })
+            })
+            .cloned()
+            .collect();
     }
 
     /// Missing sketch implementations must not block compaction after a downgrade.

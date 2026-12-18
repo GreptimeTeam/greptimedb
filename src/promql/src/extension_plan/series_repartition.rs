@@ -2582,7 +2582,9 @@ fn raw_identity(chunk: &RawSeriesChunk, by_label_set: bool) -> DataFusionResult<
     }
     // A frame slice can pin every other key for the lifetime of the owner.
     Ok(OwnerKey::Raw(match &chunk.identity {
-        SeriesIdentity::PrimaryKey(key) => SeriesIdentity::PrimaryKey(key.as_slice().to_vec().into()),
+        SeriesIdentity::PrimaryKey(key) => {
+            SeriesIdentity::PrimaryKey(key.as_slice().to_vec().into())
+        }
         SeriesIdentity::Metric(id) => SeriesIdentity::Metric(*id),
     }))
 }

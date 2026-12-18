@@ -391,7 +391,8 @@ impl CompactionScheduler {
             .collect();
         // Planning is complete; unit tasks must not pin the other units' inputs.
         drop(region);
-        for (unit, (compaction_context, estimated_memory_bytes)) in units.into_iter().zip(resources) {
+        for (unit, (compaction_context, estimated_memory_bytes)) in units.into_iter().zip(resources)
+        {
             let files = reserved.for_inputs(&unit.inputs);
             let id = Self::next_plan_id(&mut self.next_plan_id);
             let execution = CompactionExecution::new(id, files);

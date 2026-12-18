@@ -711,7 +711,6 @@ impl Decoder {
             None
         };
         if by_id {
-
             let mut previous_id = None;
             for (_, start, run) in &selected {
                 let rows = usize::from(run.end - *start);

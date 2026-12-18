@@ -599,7 +599,6 @@ pub(crate) async fn write_bulk_series(
     time_range: FileTimeRange,
     guard: &dyn SstWriteGuard,
 ) -> Result<FileMeta> {
-    let unit = metadata.time_index_type().unit();
     let mut index = SeriesSstWriter::new(
         NarthexTarget {
             store: layer.object_store(),
@@ -613,16 +612,8 @@ pub(crate) async fn write_bulk_series(
         Some(guard),
     )
     .await?;
-    // The part was encoded under the same metadata, so its block bounds use this unit.
-    for (row, (count, min, max)) in part.series_bounds().enumerate() {
-        let (min, max) = (Timestamp::new(min, unit), Timestamp::new(max, unit));
-        if let Err(error) = index
-            .writer
-            .append_series(part.series(), row, count, min, max)
-            .await
-        {
-            return Err(abort_narthex_write(index.writer, error).await);
-        }
+    if let Err(error) = index.writer.append_blocks(part.series()).await {
+        return Err(abort_narthex_write(index.writer, error).await);
     }
     index.finish(time_range).await
 }

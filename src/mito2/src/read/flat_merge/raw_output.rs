@@ -464,7 +464,6 @@ mod tests {
 
     use super::*;
     use crate::series_index::format::RegularTimestamps;
-    
 
     const A: MetricSeriesId = MetricSeriesId {
         table_id: 1,

@@ -123,6 +123,7 @@ pub(crate) struct NarthexBlocks {
     schema: SchemaRef,
     next: usize,
     raw_key: Vec<u8>,
+    labels: Option<crate::series_index::columnar::reader::MergeBlock>,
 }
 
 impl NarthexBlocks {
@@ -133,7 +134,7 @@ impl NarthexBlocks {
         keep: &mut dyn FnMut(&[u8], usize) -> Result<bool>,
     ) -> Result<bool> {
         while let Some((_, block)) = self.part.0.blocks.get(self.next) {
-            self.raw_key = self.part.series().raw_key(block.id)?;
+            self.raw_key = self.part.series().raw_key(block.id, &mut self.labels)?;
             match keep(&self.raw_key, block.rows as usize) {
                 Ok(true) => return Ok(true),
                 Ok(false) => self.next += 1,
@@ -161,6 +162,7 @@ impl NarthexBulkPart {
             schema,
             next: 0,
             raw_key: Vec::new(),
+            labels: None,
         }
     }
 

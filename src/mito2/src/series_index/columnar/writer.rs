@@ -221,32 +221,14 @@ impl ColumnarWriter {
         Ok(())
     }
 
-    /// Append one already aggregated row of an encoded bulk part.
-    pub(crate) async fn append_series(
-        &mut self,
-        series: &crate::series_index::samples::bulk::MemorySeries,
-        index: usize,
-        count: u64,
-        min: Timestamp,
-        max: Timestamp,
-    ) -> Result<()> {
-        let id = series.ids[index];
-        let stats = SeriesStats::new(self.time_bounds, count, (min, max))?;
-        let bytes = series.labels(index).map(|(_, value)| value.len() + 8).sum();
-        let pending = self
-            .block
-            .prepare_row(&self.tags, &self.options, id.table_id, bytes)?;
-        let row = self.block.tsids.len();
-        for (column, value) in series.labels(index) {
-            if let Some(&ordinal) = self.ordinals.get(&column) {
-                self.block.columns[ordinal]
-                    .get_or_insert_with(Default::default)
-                    .append(row, value);
-            }
-        }
-        self.block.push(id.tsid, stats);
-        if let Some((block, chunks)) = pending {
-            self.write_block(block, chunks).await?;
+    /// Reuse the compressed column payloads. File offsets and pages belong to the destination.
+    pub(crate) async fn append_blocks(&mut self, series: &EncodedSeries) -> Result<()> {
+        require(
+            series.tags == self.tags && series.bounds == self.time_bounds,
+            "bulk series schema changed",
+        )?;
+        for (block, chunks) in &series.blocks {
+            self.write_block(block.clone(), chunks.clone()).await?;
         }
         Ok(())
     }
@@ -662,5 +644,110 @@ impl SeriesBlock {
             }
         }
         Ok((block, chunks))
+    }
+}
+
+/// Compressed series columns shared by discovery and direct flush.
+#[derive(Debug)]
+pub(crate) struct EncodedSeries {
+    pub(super) tags: Vec<(u32, std::sync::Arc<str>)>,
+    bounds: TimeBounds,
+    pub(super) blocks: Vec<EncodedBlock>,
+}
+
+impl EncodedSeries {
+    pub(crate) fn size_bytes(&self) -> usize {
+        self.tags.capacity() * size_of::<(u32, std::sync::Arc<str>)>()
+            + self.tags.iter().map(|(_, name)| name.len()).sum::<usize>()
+            + self.blocks.capacity() * size_of::<EncodedBlock>()
+            + self
+                .blocks
+                .iter()
+                .map(|(b, chunks)| {
+                    b.columns.capacity() * size_of::<Column>()
+                        + b.columns
+                            .iter()
+                            .filter_map(|c| c.bounds.as_ref())
+                            .map(|(a, b)| a.capacity() + b.capacity())
+                            .sum::<usize>()
+                        + chunks.capacity() * size_of::<Vec<u8>>()
+                        + chunks.iter().map(Vec::capacity).sum::<usize>()
+                })
+                .sum::<usize>()
+    }
+}
+
+/// Accumulates one table-local block while the sample writer consumes sorted rows.
+pub(crate) struct BulkSeriesEncoder {
+    output: EncodedSeries,
+    options: ColumnarSeriesFormat,
+    ordinals: HashMap<u32, usize>,
+    offsets: SparseOffsetsCache,
+    buffer: Vec<u8>,
+    block: SeriesBlock,
+}
+
+impl BulkSeriesEncoder {
+    pub(crate) fn new(metadata: &RegionMetadataRef) -> Self {
+        let tags = tag_columns(metadata);
+        Self {
+            block: SeriesBlock {
+                columns: (0..tags.len()).map(|_| None).collect(),
+                ..Default::default()
+            },
+            ordinals: tags
+                .iter()
+                .enumerate()
+                .map(|(i, (id, _))| (*id, i))
+                .collect(),
+            output: EncodedSeries {
+                tags,
+                bounds: TimeBounds::new(metadata.time_index_type().unit()),
+                blocks: Vec::new(),
+            },
+            options: ColumnarSeriesFormat::default(),
+            offsets: Default::default(),
+            buffer: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, id: MetricSeriesId, key: &[u8], time: i64) -> Result<()> {
+        let stats = SeriesStats {
+            count: 1,
+            min: self.output.bounds.floor(time),
+            max: self.output.bounds.ceil(time),
+        };
+        let block = &mut self.block;
+        if block.table_id == id.table_id && block.tsids.last() == Some(&id.tsid) {
+            return block.aggregate(block.tsids.len() - 1, stats);
+        }
+        if let Some(encoded) =
+            block.prepare_row(&self.output.tags, &self.options, id.table_id, key.len())?
+        {
+            self.output.blocks.push(encoded);
+        }
+        let mut view = SparsePrimaryKeyView::new(key, &mut self.offsets).context(DecodeSnafu)?;
+        let row = block.tsids.len();
+        visit_series_labels(
+            &mut view,
+            &self.ordinals,
+            &mut self.buffer,
+            |ordinal, value| {
+                block.columns[ordinal]
+                    .get_or_insert_with(Default::default)
+                    .append(row, value);
+            },
+        )?;
+        block.push(id.tsid, stats);
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Result<EncodedSeries> {
+        if !self.block.tsids.is_empty() {
+            self.output
+                .blocks
+                .push(self.block.encode(&self.output.tags, &self.options)?);
+        }
+        Ok(self.output)
     }
 }

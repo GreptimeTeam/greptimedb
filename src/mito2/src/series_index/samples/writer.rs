@@ -62,8 +62,7 @@ enum Destination {
         current: Option<Vec<u8>>,
         parts: Vec<MemorySamplePart>,
         blocks: Vec<(usize, Block)>,
-        series: Box<super::bulk::SeriesBuilder>,
-        metadata: RegionMetadataRef,
+        series: Box<crate::series_index::columnar::writer::BulkSeriesEncoder>,
     },
 }
 
@@ -395,11 +394,12 @@ impl SamplesWriter {
             options,
             metadata.clone(),
             Destination::Memory {
-                metadata,
                 current: None,
                 parts: Vec::new(),
                 blocks: Vec::new(),
-                series: Default::default(),
+                series: Box::new(
+                    crate::series_index::columnar::writer::BulkSeriesEncoder::new(&metadata),
+                ),
             },
             "memory/",
             id,
@@ -420,7 +420,6 @@ impl SamplesWriter {
         let Destination::Memory {
             parts,
             series,
-            metadata,
             blocks,
             ..
         } = self.outputs
@@ -431,7 +430,7 @@ impl SamplesWriter {
             file_id: self.manifest.file_id,
             flush_series_index: Default::default(),
             parts,
-            series: series.finish(&metadata),
+            series: series.finish()?,
             blocks,
             fields: self.manifest.schema.fields,
         }))
@@ -589,8 +588,8 @@ impl SamplesWriter {
                     )?;
                 }
             }
-            if new_series && let Destination::Memory { series, .. } = &mut self.outputs {
-                series.push(id, ids.bytes(i)?)?;
+            if let Destination::Memory { series, .. } = &mut self.outputs {
+                series.push(id, if new_series { ids.bytes(i)? } else { &[] }, time)?;
             }
             if !by_id && new_series {
                 self.series_key = ExactSeriesKey::from_prevalidated_sparse_key(key);

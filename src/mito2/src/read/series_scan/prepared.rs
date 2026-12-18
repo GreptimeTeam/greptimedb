@@ -1147,7 +1147,9 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
         range: Range<usize>,
     ) -> std::result::Result<SendableRawSeriesStream, BoxedError> {
         let direct = self.direct_raw_output();
-        let mut output = self.read_output(range.clone(), direct).map_err(BoxedError::new)?;
+        let mut output = self
+            .read_output(range.clone(), direct)
+            .map_err(BoxedError::new)?;
         let candidates = self.candidates.clone();
         let reservation = self.reservation.clone();
         let raw = self.raw.clone();

@@ -344,29 +344,11 @@ impl FormatReader for NarthexSeriesReader {
         if let Some(part) = &self.encoded {
             let part = part.clone();
             return Ok(Box::pin(async_stream::try_stream! {
-                let series = part.series();
-                for (page, ids) in series.ids.chunks(1024).enumerate() {
-                    let start = page * 1024;
-                    let mask = datatypes::arrow::array::BooleanArray::from_iter(ids.iter().map(|id| Some(
-                        request.table_id.is_none_or(|table| id.table_id == table)
-                        && request.ids.as_ref().is_none_or(|selected| selected.contains(id))
-                        && request.discovered_keys.as_ref().is_none_or(|seen| seen.binary_search(id).is_err())
-                    )));
-                    if mask.true_count() == 0 { continue; }
-                    let mut columns: Vec<ArrayRef> = vec![
-                        Arc::new(UInt32Array::from_iter_values(ids.iter().map(|id| id.table_id))),
-                        Arc::new(UInt64Array::from_iter_values(ids.iter().map(|id| id.tsid))),
-                        Arc::new(UInt64Array::from(vec![1; ids.len()])),
-                    ];
-                    for (tag, _) in &tags {
-                        let column = series.tags.iter().find(|(id, _)| tag == id)
-                            .map(|(_, column)| Arc::new(column.slice(start, ids.len())) as ArrayRef)
-                            .unwrap_or_else(|| datatypes::arrow::array::new_null_array(&DataType::Utf8, ids.len()));
-                        columns.push(column);
-                    }
-                    let batch = RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)?;
-                    let batch = filter_record_batch(&batch, &mask).context(ComputeArrowSnafu)?;
-                    yield project_series(batch, &request)?;
+                let projection=request.projection.iter().map(|name|schema.index_of(name).map_err(|e|invalid(e.to_string()))).collect::<Result<Vec<_>>>()?;
+                let schema=Arc::new(schema.project(&projection).context(ComputeArrowSnafu)?);
+                for batch in part.series().read_memory(&schema,&request) {
+                    let batch=batch?;
+                    if batch.num_rows()>0 {yield batch;}
                 }
             }));
         }

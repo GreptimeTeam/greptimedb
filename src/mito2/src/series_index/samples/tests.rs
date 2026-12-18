@@ -207,7 +207,12 @@ fn encoded_bulk_preserves_sparse_label_order_for_raw_consumers() {
     let mut writer = writer::SamplesWriter::memory(metadata, Default::default()).unwrap();
     writer.push_memory(&batch).unwrap();
     let part = writer.finish_memory().unwrap();
-    assert_eq!(part.series().raw_key(part.series().ids[1]).unwrap(), second);
+    assert_eq!(
+        part.series()
+            .raw_key(part.0.blocks[1].1.id, &mut None)
+            .unwrap(),
+        second
+    );
     assert!(part.0.blocks.iter().all(|(_, block)| block.key.length == 0));
 }
 
@@ -1149,8 +1154,7 @@ async fn lossless_round_trip_all_units_and_input_batches(#[values(false, true)] 
             }
             let part = writer.finish_memory().unwrap();
             assert!(part.parts().len() > 1);
-            assert_eq!(part.series().ids.len(), 2);
-            assert_eq!(part.series().tags.len(), 2);
+            assert_eq!(part.series_count(), 2);
             assert!(part.0.blocks.iter().all(|(_, block)| block.key.length == 0));
             upload_memory_part(&store, m.region_id, &part).await
         } else {
@@ -1601,7 +1605,7 @@ async fn empty_selection_and_validation() {
     req.end = Some(1);
     assert!(reader.read(req).is_err());
     let mut req = request(&[]);
-    req.keys = Some(Arc::new(SampleKeySelection::from_iter(std::iter::empty::<
+    req.keys = Some(Arc::new(SampleKeySelection::from_sorted_ids(std::iter::empty::<
         MetricSeriesId,
     >())));
     assert!(

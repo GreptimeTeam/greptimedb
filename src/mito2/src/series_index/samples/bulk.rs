@@ -21,21 +21,17 @@ use object_store::ObjectStore;
 use snafu::ResultExt;
 use store_api::storage::{FileId, RegionId};
 
-use super::MetricSeriesId;
 use crate::access_layer::OperationType;
 use crate::cache::file_cache::{FileType, IndexKey};
 use crate::cache::write_cache::{UploadOptions, WriteCache};
-use crate::error::DecodeSnafu;
+
 use crate::error::{OpenDalSnafu, Result};
-use crate::series_index::columnar::invalid;
+
 use crate::series_index::samples::metadata::{Block, Column};
 use crate::series_index::samples::{MemoryArtifact, MemorySamplePart, ValueColumn};
 use crate::sst::file::FileMeta;
 use crate::sst::location::narthex_part_path;
 use crate::sst::{DEFAULT_WRITE_BUFFER_SIZE, DEFAULT_WRITE_CONCURRENCY};
-use datatypes::arrow::array::{Array, ArrayBuilder, StringArray, StringBuilder};
-use mito_codec::row_converter::sparse::SparsePrimaryKeyView;
-use mito_codec::row_converter::{SparseOffsetsCache, SparsePrimaryKeyCodec};
 
 #[derive(Debug, Clone)]
 pub(crate) struct NarthexBulkPart(pub(super) Arc<MemoryArtifact>, usize);
@@ -145,23 +141,8 @@ impl NarthexBulkPart {
         self.1
     }
 
-    pub(crate) fn series(&self) -> &MemorySeries {
+    pub(crate) fn series(&self) -> &crate::series_index::columnar::writer::EncodedSeries {
         &self.0.series
-    }
-
-    /// Aggregate adjacent blocks for a direct flush without decoding sample payloads.
-    pub(crate) fn series_bounds(&self) -> impl Iterator<Item = (u64, i64, i64)> + '_ {
-        let mut blocks = self.0.blocks.iter().peekable();
-        std::iter::from_fn(move || {
-            let (_, first) = blocks.next()?;
-            let mut rows = u64::from(first.rows);
-            let mut max = first.max;
-            while let Some((_, block)) = blocks.next_if(|(_, b)| b.id == first.id) {
-                rows += u64::from(block.rows);
-                max = block.max;
-            }
-            Some((rows, first.min, max))
-        })
     }
 }
 
@@ -181,105 +162,4 @@ async fn write_object(store: &ObjectStore, path: &str, bytes: Bytes) -> object_s
         common_telemetry::warn!(err; "Aborting failed Narthex upload {path}");
     }
     result
-}
-
-/// One entry per series, independent of the number of sample blocks.
-/// Absent tag columns consume no Arrow buffers.
-#[derive(Debug)]
-pub(crate) struct MemorySeries {
-    pub(crate) ids: Vec<MetricSeriesId>,
-    pub(crate) tags: Vec<(u32, StringArray)>,
-}
-
-impl MemorySeries {
-    fn size_bytes(&self) -> usize {
-        self.ids.capacity() * size_of::<MetricSeriesId>()
-            + self.tags.capacity() * size_of::<(u32, StringArray)>()
-            + self
-                .tags
-                .iter()
-                .map(|(_, column)| column.get_buffer_memory_size())
-                .sum::<usize>()
-    }
-
-    pub(crate) fn labels(&self, row: usize) -> impl Iterator<Item = (u32, &str)> {
-        self.tags
-            .iter()
-            .filter(move |(_, column)| column.is_valid(row))
-            .map(move |(id, column)| (*id, column.value(row)))
-    }
-
-    /// Only the generic bulk iterator's raw record batches require a sparse dictionary.
-    /// Prepared Narthex scans and direct flushes borrow the ID and tag columns instead.
-    pub(super) fn raw_key(&self, id: MetricSeriesId) -> Result<Vec<u8>> {
-        let row = self
-            .ids
-            .binary_search(&id)
-            .map_err(|_| invalid("missing bulk series"))?;
-        let codec = SparsePrimaryKeyCodec::schemaless();
-        let mut key = Vec::new();
-        codec
-            .encode_internal(id.table_id, id.tsid, &mut key)
-            .map_err(|e| invalid(e.to_string()))?;
-        codec
-            .encode_to_vec(
-                self.labels(row)
-                    .map(|(id, v)| (id, datatypes::value::ValueRef::String(v))),
-                &mut key,
-            )
-            .map_err(|e| invalid(e.to_string()))?;
-        Ok(key)
-    }
-}
-
-#[derive(Default)]
-pub(super) struct SeriesBuilder {
-    ids: Vec<MetricSeriesId>,
-    tags: Vec<(u32, StringBuilder)>,
-    ordinals: std::collections::HashMap<u32, usize>,
-    offsets: SparseOffsetsCache,
-    buffer: Vec<u8>,
-}
-
-impl SeriesBuilder {
-    pub(super) fn push(&mut self, id: MetricSeriesId, bytes: &[u8]) -> Result<()> {
-        let row = self.ids.len();
-        self.ids.push(id);
-        let mut view = SparsePrimaryKeyView::new(bytes, &mut self.offsets).context(DecodeSnafu)?;
-        view.visit_labels(|id, label| {
-            if let Some(value) = label.decode(&mut self.buffer)? {
-                let index = *self.ordinals.entry(id).or_insert_with(|| {
-                    self.tags.push((id, StringBuilder::new()));
-                    self.tags.len() - 1
-                });
-                let builder = &mut self.tags[index].1;
-                builder.append_nulls(row - builder.len());
-                builder.append_value(value);
-            }
-            Ok(())
-        })
-        .context(DecodeSnafu)
-    }
-
-    pub(super) fn finish(mut self, metadata: &store_api::metadata::RegionMetadata) -> MemorySeries {
-        // A label first encountered on a later series can precede the earlier
-        // labels in the canonical ordering required by raw batch consumers.
-        self.tags.sort_unstable_by_key(|(id, _)| {
-            metadata
-                .column_by_id(*id)
-                .map(|column| column.column_schema.name.as_str())
-        });
-        let tags = self
-            .tags
-            .into_iter()
-            .map(|(id, mut builder)| {
-                builder.append_nulls(self.ids.len() - builder.len());
-                (id, builder.finish())
-            })
-            .collect();
-        MemorySeries {
-            ids: self.ids,
-            tags,
-        }
-    }
 }

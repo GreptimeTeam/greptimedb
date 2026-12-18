@@ -333,7 +333,7 @@ struct MemoryArtifact {
     /// Series file and sidecar published together on a retry of this encoded part.
     flush_series_index: Mutex<Option<FileMeta>>,
     parts: Vec<MemorySamplePart>,
-    series: bulk::MemorySeries,
+    series: crate::series_index::columnar::writer::EncodedSeries,
     blocks: Vec<(usize, metadata::Block)>,
     fields: Vec<ValueColumn>,
 }

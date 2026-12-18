@@ -502,7 +502,13 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
     let stream = source.read_series(0..source.num_series()).unwrap();
     assert!(requests.lock().unwrap().is_empty());
     let result = stream.try_collect::<Vec<_>>().await.unwrap();
-    let id = |tsid: u64| [10u32.to_be_bytes().as_slice(), tsid.to_be_bytes().as_slice()].concat();
+    let id = |tsid: u64| {
+        [
+            10u32.to_be_bytes().as_slice(),
+            tsid.to_be_bytes().as_slice(),
+        ]
+        .concat()
+    };
     let expected = vec![(id(1), 1500, 2.0), (id(2), 1600, 3.0)];
     assert_eq!(expected, rows(&result));
     assert_eq!(

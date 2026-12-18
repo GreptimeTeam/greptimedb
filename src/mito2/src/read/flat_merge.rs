@@ -603,10 +603,7 @@ impl SortKeys {
                         .take_while(|&&index| index == key_index)
                         .count();
                 let range = self.byte_range(row);
-                (
-                    &values.value_data()[range],
-                    end,
-                )
+                (&values.value_data()[range], end)
             }
             Self::Uniform(key) => (key, end),
         }
