@@ -23,8 +23,8 @@ use crate::write_queue::settlement::FinalSettlement;
 
 /// A completion entry already holds a settlement.
 ///
-/// This is an internal guard, not a public failure: the only explicit settler
-/// consumes its `AdmittedRecord`, and completion handles are observers, so a
+/// This is an internal guard, not a public failure: settlement publication is
+/// owned by the settlement owner and completion handles are observers, so a
 /// caller cannot reach this state. The entry still refuses a second
 /// publication so the single-settlement invariant lives in the entry itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,9 +71,9 @@ pub(crate) struct CompletionEntry {
     notify: Notify,
     /// Keeps the completion charge held until the entry is dropped.
     _completion_charge: ChargeGuard,
-    /// Keeps the record slot charged until the entry is dropped. The admitted
-    /// record and every completion handle retain the entry, so the slot stays
-    /// counted exactly as long as the completion state they share.
+    /// Keeps the record slot charged until the entry is dropped. Every owner
+    /// of this entry shares it, so the slot stays counted exactly as long as
+    /// the completion state they share.
     _record_slot: ChargeGuard,
 }
 
