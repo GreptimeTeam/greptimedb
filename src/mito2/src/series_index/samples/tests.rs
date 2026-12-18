@@ -2394,11 +2394,9 @@ impl mock::Write for FaultyWriter {
 #[case::series_close_error(true)]
 #[tokio::test]
 async fn external_narthex_pair(#[case] fail_series: bool) {
-    use crate::access_layer::AccessLayer;
-    use crate::test_util::{TestEnv, sst_util::new_flat_source_from_record_batches};
-    use store_api::region_request::PathType;
+    use crate::access_layer;
+    use crate::test_util::sst_util::new_flat_source_from_record_batches;
 
-    let env = TestEnv::new().await;
     let store = store().layer(
         MockLayerBuilder::default()
             .writer_factory(Arc::new(move |path, _, inner| {
@@ -2415,22 +2413,16 @@ async fn external_narthex_pair(#[case] fail_series: bool) {
             .build()
             .unwrap(),
     );
-    let layer = Arc::new(AccessLayer::new(
-        "test/",
-        PathType::Data,
-        store.clone(),
-        env.get_puffin_manager(),
-        env.get_intermediate_manager(),
-    ));
     let metadata = metadata();
     let source = new_flat_source_from_record_batches(vec![batch(
         &metadata,
         &[(1, 1, 0, 1, 1, Some(7)), (1, 2, 1, 1, 1, Some(8))],
         false,
     )]);
-    let result = layer.write_narthex_pair(metadata, source, false).await;
+    let result =
+        access_layer::write_narthex_pair(&store, REGION_DIR, metadata, source, false).await;
     let objects: Vec<_> = store
-        .list_with("test/")
+        .list_with(REGION_DIR)
         .recursive(true)
         .await
         .unwrap()
@@ -2451,13 +2443,21 @@ async fn external_narthex_pair(#[case] fail_series: bool) {
         assert_eq!((samples.num_rows, samples.num_series), (2, 2));
         assert_eq!(samples.time_range, index.time_range);
         assert!(matches!(index.format, FileFormat::NarthexSeriesIndex(_)));
-        assert!(objects.iter().any(|e| e.path().ends_with(".samples")));
-        assert!(objects.iter().any(|e| e.path().ends_with(".series")));
+        let samples_dir = location::narthex_samples_dir(REGION_DIR, samples.file_id);
+        let index_dir = location::narthex_series_index_dir(REGION_DIR, index.file_id);
+        let paths = objects.iter().map(|e| e.path()).collect::<Vec<_>>();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.contains(&location::narthex_part_path(&samples_dir, 0, "samples").as_str()));
+        assert!(paths.contains(&location::narthex_part_path(&index_dir, 0, "series").as_str()));
     }
 }
 
+#[rstest::rstest]
+#[case::import(false)]
+#[case::versioned_ingest(true)]
 #[tokio::test]
-async fn local_narthex_pair_uses_admission_sequence_for_reads_and_compaction() {
+async fn local_narthex_pair_uses_admission_sequence_for_reads_and_compaction(#[case] ingest: bool) {
+    use crate::access_layer;
     use crate::manifest::action::RegionEdit;
     use crate::test_util::{
         TestEnv, flush_region, sparse_metric_create_request, sparse_metric_put,
@@ -2499,35 +2499,50 @@ async fn local_narthex_pair_uses_admission_sequence_for_reads_and_compaction() {
         vec![Some(22.0), Some(33.0)],
         false,
     );
-    let (samples, index) = region
-        .access_layer
-        .write_narthex_pair(
+    let source = new_flat_source_from_record_batches(vec![batch]);
+    let version = metadata.partition_expr_version;
+    let layer = &region.access_layer;
+    let (samples, index) = if ingest {
+        access_layer::write_narthex_pair(
+            layer.object_store(),
+            &layer.build_region_dir(id),
             metadata,
-            new_flat_source_from_record_batches(vec![batch]),
+            source,
             true,
         )
         .await
-        .unwrap();
-    engine
-        .edit_region(
-            id,
-            RegionEdit {
-                files_to_add: vec![FileMeta {
-                    region_id: id,
-                    file_id: samples.file_id,
-                    file_size: samples.file_size,
-                    num_rows: samples.num_rows as u64,
-                    num_series: samples.num_series,
-                    format: samples.format,
-                    time_range: samples.time_range,
+    } else {
+        layer.write_narthex_pair(metadata, source, true).await
+    }
+    .unwrap();
+    let samples = FileMeta {
+        region_id: id,
+        file_id: samples.file_id,
+        file_size: samples.file_size,
+        num_rows: samples.num_rows as u64,
+        num_series: samples.num_series,
+        format: samples.format,
+        time_range: samples.time_range,
+        ..Default::default()
+    };
+    if ingest {
+        engine
+            .ingest_samples_with_series_index(id, samples, index, version)
+            .await
+            .unwrap();
+    } else {
+        engine
+            .edit_region(
+                id,
+                RegionEdit {
+                    files_to_add: vec![samples.into()],
+                    series_indexes_to_add: vec![index.into()],
                     ..Default::default()
-                }],
-                series_indexes_to_add: vec![index],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+                },
+            )
+            .await
+            .unwrap();
+    }
 
     let values = |request| {
         let engine = &engine;
@@ -3159,6 +3174,8 @@ async fn stream_reuses_one_decoder_and_scratch_across_compressed_blocks() {
     let handle = build(&format, &store, meta.clone(), &[batch(&meta, &rows, false)]).await;
     let manifest = manifest(&store, &handle).await;
     assert_eq!(1, manifest.files.len());
+    // Inspecting the root page can already populate the thread's decompression context.
+    let contexts = columnar_codec::contexts_built();
     // Every block must decode a compressed payload, or a decoder rebuilt per block would build
     // no context and the assertion below could not fail.
     let (_, _, page, _) = root_page(&store, &handle).await;
@@ -3174,7 +3191,6 @@ async fn stream_reuses_one_decoder_and_scratch_across_compressed_blocks() {
     }));
     let reader = format.reader(store, handle).await.unwrap();
 
-    let contexts = columnar_codec::contexts_built();
     let scratches = reader::scratches_built();
     let batches = reader
         .read(full_request())
@@ -3189,7 +3205,7 @@ async fn stream_reuses_one_decoder_and_scratch_across_compressed_blocks() {
     assert_eq!(
         contexts + 1,
         columnar_codec::contexts_built(),
-        "all blocks of one stream must share one zstd context"
+        "the root page and all sample blocks must share one zstd context"
     );
     assert_eq!(
         scratches + 1,

@@ -24,7 +24,6 @@ use crate::heartbeat::handler::{HandlerContext, InstructionHandler};
 
 pub struct ApplyStagingManifestsHandler;
 
-#[async_trait::async_trait]
 impl InstructionHandler for ApplyStagingManifestsHandler {
     type Instruction = Vec<ApplyStagingManifest>;
     async fn handle(

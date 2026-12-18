@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::fmt::Debug;
 use std::sync::Arc;
 
 use axum::extract::{FromRequest, FromRequestParts, Query, Request};
@@ -26,10 +27,35 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use servers::http::result::admin_response::AdminResponseFormat;
 use servers::http::result::error_result::ErrorResponse;
-use snafu::ensure;
+use snafu::{ResultExt, ensure};
+use tonic::codegen::http;
 
 use crate::error::{self, Result};
 use crate::metasrv::Metasrv;
+
+/// Returns a 200 response with a JSON body.
+pub(crate) fn to_json_response<T>(response: T) -> Result<http::Response<String>>
+where
+    T: Serialize + Debug,
+{
+    let response =
+        serde_json::to_string(&response).with_context(|_| error::SerializeToJsonSnafu {
+            input: format!("{response:?}"),
+        })?;
+    http::Response::builder()
+        .header("Content-Type", "application/json")
+        .status(http::StatusCode::OK)
+        .body(response)
+        .context(error::InvalidHttpBodySnafu)
+}
+
+/// Returns a 404 response with an empty body.
+pub(crate) fn to_not_found_response() -> Result<http::Response<String>> {
+    http::Response::builder()
+        .status(http::StatusCode::NOT_FOUND)
+        .body(String::new())
+        .context(error::InvalidHttpBodySnafu)
+}
 
 /// A successful result rendered only after the admin route selects its representation.
 #[derive(Clone)]

@@ -51,7 +51,7 @@ pub(crate) fn append_schema_ddl<'a>(
                     }
                     .build()
                 })?;
-            append_results(&batch, &response, ddl)?;
+            append_results(&batch, &response.body, ddl)?;
         }
     }
 }

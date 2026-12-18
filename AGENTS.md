@@ -60,6 +60,7 @@ a module map, read/write paths, change-coupling points, and gotchas:
 - [`src/common/meta/AGENTS.md`](src/common/meta/AGENTS.md)
 - [`src/query/AGENTS.md`](src/query/AGENTS.md)
 - [`src/servers/AGENTS.md`](src/servers/AGENTS.md)
+- [`src/servers-api/AGENTS.md`](src/servers-api/AGENTS.md)
 - [`src/operator/AGENTS.md`](src/operator/AGENTS.md)
 - [`src/mito2/AGENTS.md`](src/mito2/AGENTS.md)
 - [`src/promql/AGENTS.md`](src/promql/AGENTS.md)

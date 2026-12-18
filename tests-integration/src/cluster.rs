@@ -54,8 +54,8 @@ use datanode::datanode::{Datanode, DatanodeBuilder, ProcedureConfig};
 use frontend::frontend::{Frontend, FrontendOptions};
 use frontend::instance::Instance as FeInstance;
 use frontend::instance::builder::FrontendBuilder;
-use frontend::server::Services;
 use frontend::service_config::BatcherOptions;
+use frontend_server::FrontendServerBuilder;
 use futures::TryStreamExt;
 use meta_client::client::MetaClientBuilder;
 use meta_srv::gc::GcSchedulerOptions;
@@ -763,7 +763,7 @@ impl GreptimeDbClusterBuilder {
 
         // Build the servers for the frontend.
         let servers = if start_frontend_servers {
-            Services::new(fe_opts, instance.clone(), Plugins::default())
+            FrontendServerBuilder::new(fe_opts, instance.clone(), Plugins::default())
                 .build()
                 .unwrap()
         } else {

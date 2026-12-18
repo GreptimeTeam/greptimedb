@@ -1057,8 +1057,8 @@ pub struct RegionStatistic {
     #[serde(default)]
     /// The total bytes written of the region since region opened.
     pub written_bytes: u64,
-    /// Total ingested Parquet bytes since the region opened.
-    /// Counts committed flush output and newly ingested region-local Parquet files.
+    /// Total ingested data-file bytes since the region opened.
+    /// Counts committed flush output and newly ingested region-local Parquet and Narthex sample files.
     ///
     /// Excludes index files, compaction output, and generic file attachments such as repartition.
     /// Resets when the region instance is recreated; manifest replay does not increment it.

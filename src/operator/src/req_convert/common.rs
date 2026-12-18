@@ -138,8 +138,11 @@ fn validate_rows(rows: &Option<Rows>) -> Result<()> {
         if datatype != ColumnDataType::Vector {
             continue;
         }
-        let ConcreteDataType::Vector(d) =
-            ColumnDataTypeWrapper::new(datatype, schema.datatype_extension.clone()).into()
+        let ConcreteDataType::Vector(d) = ConcreteDataType::try_from(ColumnDataTypeWrapper::new(
+            datatype,
+            schema.datatype_extension.clone(),
+        ))
+        .context(ColumnDataTypeSnafu)?
         else {
             continue;
         };

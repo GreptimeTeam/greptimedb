@@ -41,7 +41,8 @@ use store_api::storage::{ColumnId, RegionId, RegionNumber, TableId};
 use table::metadata::TableInfo;
 
 use crate::error::{self, Result, SplitDeleteSnafu, SplitInsertSnafu};
-use crate::write_dispatcher::{EntryNotification, WriteAttribution, write_row_count};
+use crate::write_dispatcher::EntryNotification;
+use crate::write_request::{self, WriteAttribution};
 
 /// Marker follow-up of one write entry; `None` when the entry needs no notification.
 type EntryNotificationRef = Option<Arc<dyn EntryNotification>>;
@@ -158,7 +159,7 @@ impl TablePartitioner {
         .into_iter()
         .map(|(request, notification)| {
             let attribution = attribution
-                .for_rows(write_row_count(&request))
+                .for_rows(write_request::write_row_count(&request))
                 .map_err(BoxedError::new)
                 .context(error::ExternalSnafu)?;
             Ok((request, attribution, notification))

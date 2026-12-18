@@ -968,11 +968,13 @@ fn sorts_instant_results_like_prometheus() {
     let descending = sort_instant(&SortOrder::Desc, &schema, series).unwrap();
     assert_eq!(rendered(&descending), ["host=a", "host=c", "host=b"]);
 
-    // Go compares with `<`, so the zeros tie and keep their order, and `Less` holds for every
-    // NaN on its left, so NaNs come out reversed.
-    let (schema, series) = instant(&[("host=a", Some(0.0)), ("host=b", Some(-0.0))]);
-    let ascending = sort_instant(&SortOrder::Asc, &schema, series).unwrap();
+    // Go compares with `<`, so a zero ties with its negative and the label set decides, and NaN
+    // ranks last for both directions.
+    let (schema, series) = instant(&[("host=b", Some(-0.0)), ("host=a", Some(0.0))]);
+    let ascending = sort_instant(&SortOrder::Asc, &schema, series.clone()).unwrap();
     assert_eq!(rendered(&ascending), ["host=a", "host=b"]);
+    let descending = sort_instant(&SortOrder::Desc, &schema, series).unwrap();
+    assert_eq!(rendered(&descending), ["host=a", "host=b"]);
     let (schema, series) = instant(&[
         ("host=a", Some(f64::NAN)),
         ("host=b", Some(1.0)),
@@ -1027,6 +1029,99 @@ fn sort_by_label_accepts_inconsistent_natural_order() {
         let sorted = sort_instant(&order, &schema, series.clone()).unwrap();
         assert_eq!(sorted.len(), 100);
     }
+}
+
+/// NaNs form one run after the numbers in both directions and follow descending label order, so
+/// their arrival order does not change the result.
+#[test]
+fn sort_orders_nan_runs_by_descending_labels_whatever_the_input_order() {
+    let values: Vec<(&str, Option<f64>)> = vec![
+        ("host=a", Some(f64::NAN)),
+        ("host=b", Some(2.0)),
+        ("host=c", Some(f64::NAN)),
+        ("host=d", Some(-0.0)),
+        ("host=e", Some(0.0)),
+        ("host=f", Some(f64::NAN)),
+        ("host=g", Some(1.0)),
+    ];
+    let mut reversed = values.clone();
+    reversed.reverse();
+
+    for (order, expected) in [
+        (
+            SortOrder::Asc,
+            vec![
+                "host=d", "host=e", "host=g", "host=b", "host=f", "host=c", "host=a",
+            ],
+        ),
+        (
+            SortOrder::Desc,
+            vec![
+                "host=b", "host=g", "host=d", "host=e", "host=f", "host=c", "host=a",
+            ],
+        ),
+    ] {
+        let (schema, series) = instant(&values);
+        let forward = sort_instant(&order, &schema, series).unwrap();
+        let (schema, series) = instant(&reversed);
+        let backward = sort_instant(&order, &schema, series).unwrap();
+
+        assert_eq!(rendered(&forward), expected, "{order:?}");
+        assert_eq!(rendered(&backward), expected, "{order:?}");
+    }
+}
+
+/// Only the ties move: the distinct values keep their ranks, and each run of equal values comes out
+/// in label order rather than in the order its members arrived in.
+#[test]
+fn sort_breaks_only_the_ties_between_equal_values() {
+    let (schema, series) = instant(&[
+        ("host=d", Some(2.0)),
+        ("host=b", Some(3.0)),
+        ("host=c", Some(2.0)),
+        ("host=a", Some(3.0)),
+        ("host=f", Some(1.0)),
+    ]);
+    let ascending = sort_instant(&SortOrder::Asc, &schema, series.clone()).unwrap();
+    assert_eq!(
+        rendered(&ascending),
+        ["host=f", "host=c", "host=d", "host=a", "host=b"]
+    );
+    let descending = sort_instant(&SortOrder::Desc, &schema, series).unwrap();
+    assert_eq!(
+        rendered(&descending),
+        ["host=a", "host=b", "host=c", "host=d", "host=f"]
+    );
+}
+
+/// A tie is decided by the whole label set `labels.Compare` reads, `__name__` included and the
+/// shorter set first, not by whichever label happens to differ.
+#[test]
+fn sort_breaks_ties_by_the_full_label_set() {
+    let (schema, series) = instant(&[
+        ("host=a,job=y", Some(1.0)),
+        ("host=b", Some(1.0)),
+        ("host=a,job=x", Some(1.0)),
+        ("__name__=n,host=a", Some(1.0)),
+        ("__name__=m,host=a", Some(1.0)),
+        ("__name__=m,Host=a", Some(1.0)),
+        ("Host=b", Some(1.0)),
+        ("host=a", Some(1.0)),
+    ]);
+    let ascending = sort_instant(&SortOrder::Asc, &schema, series).unwrap();
+    assert_eq!(
+        rendered(&ascending),
+        [
+            "Host=a,__name__=m",
+            "Host=b",
+            "__name__=m,host=a",
+            "__name__=n,host=a",
+            "host=a",
+            "host=a,job=x",
+            "host=a,job=y",
+            "host=b",
+        ]
+    );
 }
 
 #[test]
