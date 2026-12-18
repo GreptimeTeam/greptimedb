@@ -50,11 +50,11 @@ use postgres_types::{IsNull, ToSql};
 use query::planner::DfLogicalPlanner;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
+use servers_api::error::{self as server_error, InferParameterTypesSnafu, Result};
 use session::context::QueryContextRef;
 use snafu::ResultExt;
 
 pub use self::error::{PgErrorCode, PgErrorSeverity};
-use crate::error::{self as server_error, InferParameterTypesSnafu, Result};
 use crate::postgres::handler::PgSqlPlan;
 use crate::postgres::utils::convert_err;
 

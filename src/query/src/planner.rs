@@ -1513,25 +1513,13 @@ mod tests {
         rerouted_info.ident.table_id = 1029;
         rerouted_info.name = "rerouted_metric".to_string();
         rerouted_info.meta.partition_key_indices = vec![];
-        rerouted_info.meta.schema = Arc::new(Schema::new(vec![
-            ColumnSchema::new(
-                tags[0].to_string(),
-                ConcreteDataType::string_datatype(),
-                false,
-            ),
-            ColumnSchema::new(
-                tags[1].to_string(),
-                ConcreteDataType::string_datatype(),
-                false,
-            ),
-            ColumnSchema::new(
-                "timestamp",
-                ConcreteDataType::timestamp_millisecond_datatype(),
-                false,
-            )
-            .with_time_index(true),
-            ColumnSchema::new("field_0", ConcreteDataType::int64_datatype(), true),
-        ]));
+        let mut rerouted_columns = split_info.meta.schema.column_schemas().to_vec();
+        rerouted_columns
+            .iter_mut()
+            .find(|column| column.name == "field_0")
+            .unwrap()
+            .data_type = ConcreteDataType::int64_datatype();
+        rerouted_info.meta.schema = Arc::new(Schema::new(rerouted_columns));
         catalog_manager
             .register_table_sync(RegisterTableRequest {
                 catalog: DEFAULT_CATALOG_NAME.to_string(),
@@ -2446,7 +2434,7 @@ mod tests {
     /// a two-region route must reject it even when the route still matches the captured layout,
     /// rather than falling back locally.
     #[tokio::test]
-    async fn test_native_non_admitted_bare_pair_requires_single_region_route() {
+    async fn test_native_same_table_pair_requires_single_region_route() {
         use common_error::ext::{ErrorExt, RetryHint};
         use common_error::status_code::StatusCode;
         use common_meta::instruction::CacheIdent;

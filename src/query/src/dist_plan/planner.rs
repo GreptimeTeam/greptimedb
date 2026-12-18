@@ -435,8 +435,10 @@ impl ExtensionPlanner for DistExtensionPlanner {
             Err(error) if requires_regions || is_routes_changed_error(&error) => {
                 return Err(error);
             }
-            // Existing non-raw plans may still execute locally when no peers are found.
-            Err(_) => return fallback(optimized_plan).await,
+            Err(_) => {
+                // Existing non-raw plans may still execute locally when no peers are found.
+                return fallback(optimized_plan).await;
+            }
         };
         let regions = route_plan.regions;
         let series_disjoint = route_plan.series_disjoint;
@@ -573,10 +575,11 @@ impl DistExtensionPlanner {
             .find_physical_table_route_with_id(table_info.table_id())
             .await
             .context(PartitionRuleManagerSnafu)?;
+        let single_region =
+            physical_route_single_region(physical_table_id, &physical_table_route.region_routes);
         if let Some(pair) = regional_pair {
             let routes = &physical_table_route.region_routes;
             let same_table = physical_table_id == table_info.table_id();
-            let single_region = physical_route_single_region(physical_table_id, routes);
             // A complete single-region route owns every row, so the table only needs the
             // shape the region-local optimization requires when several regions rely on
             // the retained key.
@@ -596,9 +599,7 @@ impl DistExtensionPlanner {
                 return Err(routes_changed_error(table_name));
             }
         }
-        if regional_route.requires_single_region()
-            && !physical_route_single_region(physical_table_id, &physical_table_route.region_routes)
-        {
+        if regional_route.requires_single_region() && !single_region {
             return Err(routes_changed_error(table_name));
         }
         let all_regions = physical_table_route
@@ -1132,10 +1133,7 @@ fn physical_regions_disjoint(
 }
 
 /// Whether the complete physical route has exactly one region, which owns every row.
-fn physical_route_single_region(
-    physical_table_id: TableId,
-    routes: &[common_meta::rpc::router::RegionRoute],
-) -> bool {
+fn physical_route_single_region(physical_table_id: TableId, routes: &[RegionRoute]) -> bool {
     let [route] = routes else {
         return false;
     };
@@ -1150,7 +1148,7 @@ fn physical_route_single_region(
 fn physical_route_routed_by_key(
     table_info: &TableInfo,
     physical_table_id: TableId,
-    routes: &[common_meta::rpc::router::RegionRoute],
+    routes: &[RegionRoute],
     retained_key: &str,
 ) -> bool {
     let columns = table_info.meta.schema.column_schemas();

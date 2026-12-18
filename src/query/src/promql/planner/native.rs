@@ -59,8 +59,8 @@ use promql::native::plan::{
 };
 use promql::native::segment::{
     self, NATIVE_ORDERING, canonical_boundary_stages, canonical_local_prefix,
-    contains_canonical_merge, contains_global_consumer, independent_scan_pair,
-    region_local_segment, segment_tree, with_row_name_column,
+    contains_canonical_merge, contains_global_consumer, region_local_segment, segment_tree,
+    with_row_name_column,
 };
 // Re-exported for the dist planner's commutativity check, `crate::planner` and tests.
 pub(crate) use promql::native::segment::{is_empty_discovered_input, pointwise_operand};
@@ -80,6 +80,7 @@ use store_api::metric_engine_consts::{
 use store_api::region_engine::RawLabelSource;
 use table::metadata::TableInfo;
 
+use crate::dist_plan::commutativity::requires_single_region_route;
 use crate::parser::AliasExpr;
 use crate::promql::error::{
     DataFusionPlanningSnafu, NativeDeclinedSnafu, Result, TimeIndexNotFoundSnafu,
@@ -373,7 +374,7 @@ pub(crate) fn regional_route_on_plan(
                 if route.pair.replace(pair).is_some() {
                     *multiple = true;
                 }
-            } else if bare_multi_scan_fused(fused) {
+            } else if requires_single_region_route(fused) {
                 route.single_region = true;
             }
         }
@@ -390,12 +391,6 @@ pub(crate) fn regional_route_on_plan(
         ));
     }
     Ok(route)
-}
-
-/// A multi-scan [`FusedSeries`] over bare scans of one table that is not routed by a matching key.
-fn bare_multi_scan_fused(fused: &FusedSeries) -> bool {
-    let children = fused.children();
-    children.len() > 1 && same_table_scans(children) && independent_scan_pair(fused.tree().root())
 }
 
 /// The regional pair anywhere in `plan`, if it holds one admitted pair.

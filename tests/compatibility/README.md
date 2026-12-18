@@ -32,7 +32,7 @@ checks the sampled encoder against independent Prometheus protobuf values,
 including exact integer counts, custom bounds, and NaN payloads:
 
 ```shell
-cargo nextest run -p servers -E 'test(native_histogram_remote_read_wire_fixture)'
+cargo nextest run -p servers-api -E 'test(native_histogram_remote_read_wire_fixture)'
 ```
 
 The [legacy region lease fixture](wire/candidate_lease_id/README.md) checks that a
@@ -73,7 +73,7 @@ The status encoder test checks that a schema mismatch sends code 1011 in
 1011 and the column diagnostic after reading the first result batch.
 
 ```shell
-cargo nextest run -p servers -E 'test(collect_recordbatch_preserves_poll_stream_status_in_tonic_status) | test(test_flight_schema_type_mismatch_after_batch)'
+cargo nextest run -p servers-api -p servers -E 'test(collect_recordbatch_preserves_poll_stream_status_in_tonic_status) | test(test_flight_schema_type_mismatch_after_batch)'
 ```
 
 During a rolling upgrade, an older metasrv that does not recognize code 1011

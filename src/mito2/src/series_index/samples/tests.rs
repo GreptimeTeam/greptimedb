@@ -2535,8 +2535,8 @@ async fn local_narthex_pair_uses_admission_sequence_for_reads_and_compaction(#[c
             .edit_region(
                 id,
                 RegionEdit {
-                    files_to_add: vec![samples],
-                    series_indexes_to_add: vec![index],
+                    files_to_add: vec![samples.into()],
+                    series_indexes_to_add: vec![index.into()],
                     ..Default::default()
                 },
             )
@@ -3174,6 +3174,8 @@ async fn stream_reuses_one_decoder_and_scratch_across_compressed_blocks() {
     let handle = build(&format, &store, meta.clone(), &[batch(&meta, &rows, false)]).await;
     let manifest = manifest(&store, &handle).await;
     assert_eq!(1, manifest.files.len());
+    // Inspecting the root page can already populate the thread's decompression context.
+    let contexts = columnar_codec::contexts_built();
     // Every block must decode a compressed payload, or a decoder rebuilt per block would build
     // no context and the assertion below could not fail.
     let (_, _, page, _) = root_page(&store, &handle).await;
@@ -3189,7 +3191,6 @@ async fn stream_reuses_one_decoder_and_scratch_across_compressed_blocks() {
     }));
     let reader = format.reader(store, handle).await.unwrap();
 
-    let contexts = columnar_codec::contexts_built();
     let scratches = reader::scratches_built();
     let batches = reader
         .read(full_request())
@@ -3204,7 +3205,7 @@ async fn stream_reuses_one_decoder_and_scratch_across_compressed_blocks() {
     assert_eq!(
         contexts + 1,
         columnar_codec::contexts_built(),
-        "all blocks of one stream must share one zstd context"
+        "the root page and all sample blocks must share one zstd context"
     );
     assert_eq!(
         scratches + 1,

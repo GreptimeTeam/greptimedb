@@ -13,11 +13,11 @@
 // limitations under the License.
 
 use common_telemetry::debug;
-use object_store::{ObjectStore, util};
+use object_store::{ObjectStore, Writer, util};
 use snafu::ResultExt;
 
 use crate::error::{OpenDalSnafu, Result};
-use crate::manifest::storage::utils::write_and_put_cache;
+use crate::manifest::storage::utils::{CHUNK_SIZE, read_manifest_object, write_and_put_cache};
 
 /// A simple blob storage for arbitrary binary data in the staging directory.
 ///
@@ -63,6 +63,15 @@ impl StagingBlobStorage {
         &self.object_store
     }
 
+    /// Opens a chunked blob writer. The caller must close it on success or abort it on failure.
+    pub(crate) async fn writer(&self, path: &str) -> Result<Writer> {
+        self.object_store
+            .writer_with(&format!("{}{}", self.path, path))
+            .chunk(CHUNK_SIZE)
+            .await
+            .context(OpenDalSnafu)
+    }
+
     /// Put the bytes to the blob storage.
     pub async fn put(&self, path: &str, bytes: Vec<u8>) -> Result<()> {
         let path = format!("{}{}", self.path, path);
@@ -84,7 +93,9 @@ impl StagingBlobStorage {
             path,
             self.object_store.info().root()
         );
-        let bytes = self.object_store.read(&path).await.context(OpenDalSnafu)?;
+        let bytes = read_manifest_object(&self.object_store, &path, 0)
+            .await
+            .context(OpenDalSnafu)?;
 
         Ok(bytes.to_vec())
     }
