@@ -84,7 +84,8 @@ pub enum SubmissionFailure {
 /// Failure returned by a remote series-index merger.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SeriesIndexMergeError {
-    /// Submission failed before the scheduler accepted the job.
+    /// Submission failed, or its acceptance could not be confirmed.
+    /// See [`SubmissionFailure`].
     Submission {
         /// Whether acceptance is known to have failed.
         kind: SubmissionFailure,
