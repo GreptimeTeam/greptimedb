@@ -1950,8 +1950,8 @@ async fn authoritative_time_partition_filters_sample_rows(
         common_time::Timestamp::new_millisecond(60_000),
     ));
     let rule = match key_rule {
-        Some(key_rule) => key_rule.and(time_rule),
-        None => time_rule,
+        Some(key_rule) => key_rule.and(time_rule.clone()),
+        None => time_rule.clone(),
     };
     let (_env, engine, region) = authoritative_fixture("last_row").await;
     // 61_000 belongs to the other partition, as rows of a shared file do.
@@ -1979,7 +1979,7 @@ async fn authoritative_time_partition_filters_sample_rows(
 
     // Compaction reads without the region predicate, so only the rule keeps the other
     // partition's row out of the output.
-    let result = engine
+    engine
         .handle_request(
             region.region_id,
             RegionRequest::Compact(store_api::region_request::RegionCompactRequest {
@@ -1990,25 +1990,33 @@ async fn authoritative_time_partition_filters_sample_rows(
                 time_range: None,
             }),
         )
-        .await;
-    if needs_labels {
-        let error = result.unwrap_err();
-        assert!(
-            format!("{error:?}").contains("requiring series labels"),
-            "{error:?}"
-        );
-    } else {
-        result.unwrap();
-    }
+        .await
+        .unwrap();
     let version = region.version();
+    let enforced = if needs_labels { &time_rule } else { &rule };
     let rows = version
         .ssts
         .levels()
         .iter()
         .flat_map(|level| level.files.values())
-        .map(|file| file.meta_ref().num_rows)
+        .map(|file| {
+            assert_eq!(file.meta_ref().partition_expr.as_deref(), Some(enforced));
+            file.meta_ref().num_rows
+        })
         .sum::<u64>();
-    assert_eq!(rows, if needs_labels { 2 } else { 1 });
+    assert_eq!(rows, 1);
+    if needs_labels {
+        use partition::expr::{Operand, PartitionExpr, RestrictedOp, col};
+        let tag = col("tag_0").eq(Value::from("a"));
+        let table = col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).eq(Value::UInt32(10));
+        let both = table.clone().and(tag.clone());
+        assert_eq!(
+            sample_partition_rule(&both, &region.metadata()),
+            Some(table.clone())
+        );
+        let either = PartitionExpr::new(Operand::Expr(table), RestrictedOp::Or, Operand::Expr(tag));
+        assert!(sample_partition_rule(&either, &region.metadata()).is_none());
+    }
     engine.stop().await.unwrap();
 }
 
