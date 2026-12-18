@@ -21772,10 +21772,8 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
     )
     .await;
     // `val` grows by `k` every 30s, so at each `t` in `[300s, 600s]` the left-open window
-    // `(t - 5m, t]` holds the ten samples from `t - 270s` through `t` (`n = t/30`): `rate` and
-    // `irate` are `k/30`, `increase` and `delta` extrapolate that 270s span to `k*10`,
-    // `avg_over_time` is `k*(n - 4.5) + 1`, and `max_over_time` is the last value `k*n + 1`, for
-    // `k` = 1..=4. The four rates fold to `(1 + 2 + 3 + 4)/30`.
+    // `(t - 5m, t]` holds the ten samples from `t - 270s` through `t` (`n = t/30`) of a series of
+    // slope `k` = 1..=4, and the window `@ 300 offset 30s` holds the ten from `0` through `270s`.
     for (times, flush) in [
         (0..=300u32, true),
         (330..=570u32, true),
@@ -21811,52 +21809,6 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
         }
     }
 
-    #[derive(Clone, Copy)]
-    enum Probe {
-        Rate,
-        SumRate,
-        Increase,
-        Irate,
-        Delta,
-        AvgOverTime,
-        MaxOverTime,
-    }
-
-    impl Probe {
-        const ALL: [Self; 7] = [
-            Self::Rate,
-            Self::SumRate,
-            Self::Increase,
-            Self::Irate,
-            Self::Delta,
-            Self::AvgOverTime,
-            Self::MaxOverTime,
-        ];
-
-        fn expression(self) -> &'static str {
-            match self {
-                Self::Rate => "rate(rate_probe[5m])",
-                Self::SumRate => "sum(rate(rate_probe[5m]))",
-                Self::Increase => "increase(rate_probe[5m])",
-                Self::Irate => "irate(rate_probe[5m])",
-                Self::Delta => "delta(rate_probe[5m])",
-                Self::AvgOverTime => "avg_over_time(rate_probe[5m])",
-                Self::MaxOverTime => "max_over_time(rate_probe[5m])",
-            }
-        }
-
-        fn function(self) -> &'static str {
-            match self {
-                Self::Rate | Self::SumRate => "Rate",
-                Self::Increase => "Increase",
-                Self::Irate => "Irate",
-                Self::Delta => "Delta",
-                Self::AvgOverTime => "AvgOverTime",
-                Self::MaxOverTime => "MaxOverTime",
-            }
-        }
-    }
-
     const TIMESTAMPS_MS: [i64; 6] = [300_000, 360_000, 420_000, 480_000, 540_000, 600_000];
     const SERIES: [(&str, &str, f64); 4] = [
         ("api", "0", 1.0),
@@ -21865,10 +21817,71 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
         ("db", "1", 4.0),
     ];
 
+    // The query, the function the regions evaluate, the value a series of slope `k` answers at
+    // `n = t/30`, and whether the answer keeps the metric name. The folded `sum(rate)` answers one
+    // value for the whole vector, so it reads no series.
+    let probes: [(&str, &str, Option<fn(f64, f64) -> f64>, bool); 11] = [
+        ("rate(rate_probe[5m])", "Rate", Some(|k, _| k / 30.0), false),
+        ("sum(rate(rate_probe[5m]))", "Rate", None, false),
+        (
+            "increase(rate_probe[5m])",
+            "Increase",
+            Some(|k, _| k * 10.0),
+            false,
+        ),
+        (
+            "irate(rate_probe[5m])",
+            "Irate",
+            Some(|k, _| k / 30.0),
+            false,
+        ),
+        (
+            "delta(rate_probe[5m])",
+            "Delta",
+            Some(|k, _| k * 10.0),
+            false,
+        ),
+        (
+            "avg_over_time(rate_probe[5m])",
+            "AvgOverTime",
+            Some(|k, n| k * (n - 4.5) + 1.0),
+            false,
+        ),
+        (
+            "max_over_time(rate_probe[5m])",
+            "MaxOverTime",
+            Some(|k, n| k * n + 1.0),
+            false,
+        ),
+        (
+            "first_over_time(rate_probe[5m])",
+            "FirstOverTime",
+            Some(|k, n| k * (n - 9.0) + 1.0),
+            true,
+        ),
+        (
+            "last_over_time(rate_probe[5m])",
+            "LastOverTime",
+            Some(|k, n| k * n + 1.0),
+            true,
+        ),
+        (
+            "quantile_over_time(0.5, rate_probe[5m])",
+            "QuantileOverTime(0.5)",
+            Some(|k, n| k * (n - 4.5) + 1.0),
+            false,
+        ),
+        (
+            "last_over_time(rate_probe[5m] @ 300 offset 30s)",
+            "LastOverTime",
+            Some(|k, _| k * 9.0 + 1.0),
+            true,
+        ),
+    ];
+
     let mut direct = Vec::new();
-    for probe in Probe::ALL {
-        let expression = probe.expression();
-        let folded = matches!(probe, Probe::SumRate);
+    for (expression, function, answers, keeps_name) in probes {
+        let folded = answers.is_none();
         let before = cluster
             .datanode_rpc_stats
             .iter()
@@ -21904,7 +21917,7 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
             display_plan_tree(&plan)
         );
         let (_, rows) = native_labelled_rows(output).await;
-        if matches!(probe, Probe::Rate) {
+        if expression == "rate(rate_probe[5m])" {
             direct = rows.iter().filter(|row| row.0 > 300_000).cloned().collect();
         }
         let after = cluster
@@ -21929,29 +21942,40 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
                 );
             }
         } else {
+            assert_eq!(
+                rows.len(),
+                TIMESTAMPS_MS.len() * SERIES.len(),
+                "{expression}: {rows:?}"
+            );
+            for (ts, labels, _) in &rows {
+                assert_eq!(
+                    labels.len(),
+                    2 + usize::from(keeps_name),
+                    "{expression} at {ts}: a series carries job and instance, plus the name a \
+                     function that keeps it reports: {labels:?}"
+                );
+                assert_eq!(
+                    labels.get("__name__").map(String::as_str),
+                    keeps_name.then_some("rate_probe"),
+                    "{expression} at {ts}: {labels:?}"
+                );
+            }
             let mut expected = Vec::new();
             for ts in TIMESTAMPS_MS {
                 for (job, instance, k) in SERIES {
                     let n = ts as f64 / 30_000.0;
-                    let value = match probe {
-                        Probe::Rate | Probe::Irate => k / 30.0,
-                        Probe::Increase | Probe::Delta => k * 10.0,
-                        Probe::AvgOverTime => k * (n - 4.5) + 1.0,
-                        Probe::MaxOverTime => k * n + 1.0,
-                        Probe::SumRate => unreachable!("the folded rate takes the other branch"),
-                    };
-                    expected.push((
-                        ts,
-                        BTreeMap::from([
-                            ("job".to_string(), job.to_string()),
-                            ("instance".to_string(), instance.to_string()),
-                        ]),
-                        value,
-                    ));
+                    let value = answers.expect("the folded rate takes the other branch")(k, n);
+                    let mut labels = BTreeMap::from([
+                        ("job".to_string(), job.to_string()),
+                        ("instance".to_string(), instance.to_string()),
+                    ]);
+                    if keeps_name {
+                        labels.insert("__name__".to_string(), "rate_probe".to_string());
+                    }
+                    expected.push((ts, labels, value));
                 }
             }
             expected.sort_by(|left, right| (&left.1, left.0).cmp(&(&right.1, right.0)));
-            assert_eq!(rows.len(), expected.len(), "{expression}: {rows:?}");
             for (actual, expected) in rows.iter().zip(&expected) {
                 assert_eq!(
                     (actual.0, &actual.1),
@@ -22007,7 +22031,7 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
         let remote = format!("{scan:?}");
         assert!(
             remote.contains("FusedSeries")
-                && remote.contains(&format!("function: {}", probe.function()))
+                && remote.contains(&format!("function: {function}"))
                 && !remote.contains("RawSeriesSource")
                 && remote.contains("stage: Partial") == folded,
             "{expression}: {remote}"
