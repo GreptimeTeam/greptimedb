@@ -3153,8 +3153,9 @@ async fn native_metric_discovery_refuses_a_field_selection_one_table_cannot_reso
     }
 }
 
-/// A selection every candidate can resolve reads the same field from each of them, and a `=~` that
-/// matches nothing on a table keeps that table's own columns: the selection is resolved per table.
+/// A selection every candidate can resolve reads the same field from each of them, while a positive
+/// `=~` field selection drops a candidate carrying no matching field before any frame is
+/// re-declared.
 #[tokio::test]
 async fn native_metric_discovery_resolves_a_field_selection_per_table() {
     let query =
@@ -3196,12 +3197,13 @@ async fn native_metric_discovery_resolves_a_field_selection_per_table() {
     let mut bindings = Vec::new();
     discovered_bindings(&plan, &mut bindings);
     assert_eq!(
-        vec![
-            ("sensor_a".to_string(), vec!["pressure".to_string()]),
-            ("sensor_b".to_string(), vec!["temperature".to_string()]),
-        ],
+        vec![("sensor_a".to_string(), vec!["pressure".to_string()])],
         bindings,
-        "`{query}`: a regex that matches nothing on `sensor_b` keeps its columns: {display}"
+        "`{query}`: `sensor_b` carries no matching field and is not a source, while `sensor_a` keeps its matching field: {display}"
+    );
+    assert!(
+        discovered_union(&plan).is_none(),
+        "`{query}`: one metric is left, so there is nothing to union or re-declare: {display}"
     );
 }
 
