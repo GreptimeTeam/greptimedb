@@ -1987,10 +1987,7 @@ pub(crate) fn subquery_child_grid(
 /// Binds `function` over `subquery`, whose inner expression is compiled on the subquery's child
 /// grid. The window's `input_grid` is that child grid; its output grid is the enclosing one.
 ///
-/// A child grid that names no evaluation point does not run the body: the window reads one typed
-/// empty evaluated input with the body's fields instead, so the fold's kernel decides the answer
-/// (`absent_over_time` answers at each point its presence fold finds no sample at, and a set
-/// operation over the empty input answers its other operand).
+/// On an empty child grid, the window reads a typed empty input instead of the body.
 fn subquery_window(
     context: &Context,
     name: &str,
