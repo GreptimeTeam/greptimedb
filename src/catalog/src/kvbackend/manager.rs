@@ -82,7 +82,7 @@ pub struct KvBackendCatalogManager {
     /// stays shared across `Clone`s of the manager (a plain `OnceLock` would
     /// fork on clone).
     pub(super) entity_graph_provider: Arc<OnceLock<EntityGraphProviderRef>>,
-    /// Narrows `information_schema` metadata rows to what the querying user
+    /// Narrows system metadata rows to what the querying user
     /// may read. Injected by the frontend once the permission checker exists;
     /// `None` keeps the unfiltered enumeration (OSS default checker).
     pub(super) metadata_visibility_provider: Arc<OnceLock<MetadataVisibilityProviderRef>>,
@@ -107,7 +107,11 @@ impl KvBackendCatalogManager {
         &self.system_catalog.information_schema_provider
     }
 
-    pub(crate) async fn schema_options(&self, catalog: &str) -> Result<BTreeMap<String, String>> {
+    pub(crate) async fn schema_options(
+        &self,
+        catalog: &str,
+        query_ctx: Option<&QueryContext>,
+    ) -> Result<BTreeMap<String, String>> {
         let mut schemas = self
             .table_metadata_manager
             .schema_manager()
@@ -117,7 +121,7 @@ impl KvBackendCatalogManager {
             .await
             .map_err(BoxedError::new)
             .context(ListSchemasSnafu { catalog })?;
-        for name in self.system_catalog.schema_names(None) {
+        for name in self.system_catalog.schema_names(query_ctx) {
             schemas.entry(name).or_default();
         }
         Ok(schemas)
@@ -478,7 +482,6 @@ impl CatalogManager for KvBackendCatalogManager {
         table_name: &str,
         query_ctx: Option<&QueryContext>,
     ) -> Result<Option<TableRef>> {
-        let channel = query_ctx.map_or(Channel::Unknown, |ctx| ctx.channel());
         if let Some(table) =
             self.system_catalog
                 .table(catalog_name, schema_name, table_name, query_ctx)
@@ -507,16 +510,6 @@ impl CatalogManager for KvBackendCatalogManager {
             .map(|table| Some(self.apply_row_visibility(table)));
         }
 
-        if channel == Channel::Postgres {
-            // falldown to pg_catalog
-            if let Some(table) =
-                self.system_catalog
-                    .table(catalog_name, PG_CATALOG_NAME, table_name, query_ctx)
-            {
-                return Ok(Some(table));
-            }
-        }
-
         Ok(None)
     }
 
@@ -527,7 +520,6 @@ impl CatalogManager for KvBackendCatalogManager {
         table_name: &str,
         query_ctx: Option<&QueryContext>,
     ) -> Result<Option<TableId>> {
-        let channel = query_ctx.map_or(Channel::Unknown, |ctx| ctx.channel());
         if let Some(table) =
             self.system_catalog
                 .table(catalog_name, schema_name, table_name, query_ctx)
@@ -540,30 +532,14 @@ impl CatalogManager for KvBackendCatalogManager {
                 name: "table_name_cache",
             })?;
 
-        let table = table_cache
+        table_cache
             .get_by_ref(&TableName {
                 catalog_name: catalog_name.to_string(),
                 schema_name: schema_name.to_string(),
                 table_name: table_name.to_string(),
             })
             .await
-            .context(GetTableCacheSnafu)?;
-
-        if let Some(table) = table {
-            return Ok(Some(table));
-        }
-
-        if channel == Channel::Postgres {
-            // falldown to pg_catalog
-            if let Some(table) =
-                self.system_catalog
-                    .table(catalog_name, PG_CATALOG_NAME, table_name, query_ctx)
-            {
-                return Ok(Some(table.table_info().table_id()));
-            }
-        }
-
-        Ok(None)
+            .context(GetTableCacheSnafu)
     }
 
     async fn table_ids(&self, names: &[TableName]) -> Result<Vec<Option<TableId>>> {
@@ -834,8 +810,10 @@ impl SystemCatalog {
             information_schema_provider
                 .table_for_query(table_name, query_ctx.cloned().map(Arc::new))
         } else if schema == PG_CATALOG_NAME && channel == Channel::Postgres {
+            let query_ctx = query_ctx.cloned().map(Arc::new);
             if catalog == DEFAULT_CATALOG_NAME {
-                self.pg_catalog_provider.table(table_name)
+                self.pg_catalog_provider
+                    .table_for_query(table_name, query_ctx)
             } else {
                 let pg_catalog_provider =
                     self.pg_catalog_cache.get_with_by_ref(catalog, move || {
@@ -844,7 +822,7 @@ impl SystemCatalog {
                             self.catalog_manager.clone(),
                         ))
                     });
-                pg_catalog_provider.table(table_name)
+                pg_catalog_provider.table_for_query(table_name, query_ctx)
             }
         } else if schema == DEFAULT_SCHEMA_NAME {
             self.numbers_table_provider.table(table_name)
@@ -896,6 +874,85 @@ mod tests {
             registry,
         )
         .build()
+    }
+
+    fn pg_catalog_manager() -> Arc<KvBackendCatalogManager> {
+        let backend = Arc::new(MemoryKvBackend::default());
+        let registry = cache::build_datanode_layered_cache_registry(backend.clone());
+        batch_lookup_manager(backend, Arc::new(registry))
+    }
+
+    // Both paths must resolve exactly the requested schema and agree on table identity.
+    async fn pg_lookup(
+        manager: &KvBackendCatalogManager,
+        schema: &str,
+        name: &str,
+        channel: Option<Channel>,
+    ) -> Option<TableId> {
+        let ctx = channel.map(|channel| {
+            QueryContext::with_channel(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, channel)
+        });
+        let table = manager
+            .table(DEFAULT_CATALOG_NAME, schema, name, ctx.as_ref())
+            .await
+            .unwrap();
+        let id = manager
+            .table_id(DEFAULT_CATALOG_NAME, schema, name, ctx.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            id,
+            table.map(|table| {
+                let info = table.table_info();
+                assert_eq!(info.schema_name, schema);
+                assert_eq!(info.name, name);
+                info.table_id()
+            })
+        );
+        id
+    }
+
+    #[tokio::test]
+    async fn test_pg_catalog_qualified_miss() {
+        let manager = pg_catalog_manager();
+        for (schema, name) in [(DEFAULT_SCHEMA_NAME, "pg_class"), ("my_db", "pg_tables")] {
+            let id = pg_lookup(&manager, schema, name, Some(Channel::Postgres)).await;
+            assert_eq!(id, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pg_catalog_channel_gating() {
+        let manager = pg_catalog_manager();
+        for channel in [
+            Some(Channel::Postgres),
+            Some(Channel::Mysql),
+            Some(Channel::HttpSql),
+            None,
+        ] {
+            let id = pg_lookup(&manager, PG_CATALOG_NAME, "pg_class", channel).await;
+            assert_eq!(id.is_some(), channel == Some(Channel::Postgres));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pg_catalog_local_name_collision() {
+        let manager = pg_catalog_manager();
+        manager
+            .table_metadata_manager
+            .create_table_metadata(
+                test_create_table_task("pg_tables", 1024).table_info,
+                TableRouteValue::physical(vec![]),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+
+        let pg = Some(Channel::Postgres);
+        let local = pg_lookup(&manager, DEFAULT_SCHEMA_NAME, "pg_tables", pg).await;
+        let system = pg_lookup(&manager, PG_CATALOG_NAME, "pg_tables", pg).await;
+        assert_eq!(local, Some(1024));
+        assert_ne!(system.unwrap(), 1024);
     }
 
     #[tokio::test]

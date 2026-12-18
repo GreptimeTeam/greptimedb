@@ -24,8 +24,8 @@ use promql_parser::util::{ExprVisitor, walk_expr};
 use serde::Serialize;
 use snafu::ensure;
 use sqlparser::ast::{
-    Array, Expr, Ident, ObjectName, ObjectNamePart, SqlOption, Value, ValueWithSpan,
-    Visit as AstVisit, Visitor,
+    Array, Expr, Ident, ObjectName, ObjectNamePart, SetExpr, SqlOption, TableFactor, Value,
+    ValueWithSpan, Visit as AstVisit, VisitMut as AstVisitMut, Visitor, VisitorMut,
 };
 use sqlparser_derive::{Visit, VisitMut};
 
@@ -666,37 +666,17 @@ struct QueryScope {
     recursive: bool,
     scope_start: usize,
     add_to_parent_after: Option<String>,
+    is_dml: bool,
 }
 
-struct RelationCollector<'a> {
-    names: &'a mut HashSet<ObjectName>,
+#[derive(Default)]
+struct CteScope {
     ctes_in_scope: Vec<String>,
     query_scopes: Vec<QueryScope>,
-    #[cfg(test)]
-    query_visits: usize,
 }
 
-impl<'a> RelationCollector<'a> {
-    fn new(names: &'a mut HashSet<ObjectName>) -> Self {
-        Self {
-            names,
-            ctes_in_scope: Vec::new(),
-            query_scopes: Vec::new(),
-            #[cfg(test)]
-            query_visits: 0,
-        }
-    }
-}
-
-impl Visitor for RelationCollector<'_> {
-    type Break = ();
-
-    fn pre_visit_query(&mut self, query: &sqlparser::ast::Query) -> ControlFlow<Self::Break> {
-        #[cfg(test)]
-        {
-            self.query_visits += 1;
-        }
-
+impl CteScope {
+    fn enter_query(&mut self, query: &sqlparser::ast::Query) {
         // Query::visit enters WITH definitions in declaration order before its body.
         let parent_cte = self.query_scopes.last_mut().and_then(|scope| {
             let cte_name = scope.cte_names.get(scope.next_cte)?.clone();
@@ -732,11 +712,15 @@ impl Visitor for RelationCollector<'_> {
             recursive,
             scope_start,
             add_to_parent_after,
+            // A WITH clause can wrap DML whose target is also a table factor.
+            is_dml: matches!(
+                query.body.as_ref(),
+                SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_)
+            ),
         });
-        ControlFlow::Continue(())
     }
 
-    fn post_visit_query(&mut self, _query: &sqlparser::ast::Query) -> ControlFlow<Self::Break> {
+    fn exit_query(&mut self) -> ControlFlow<()> {
         let Some(scope) = self.query_scopes.pop() else {
             return ControlFlow::Break(());
         };
@@ -747,16 +731,98 @@ impl Visitor for RelationCollector<'_> {
         ControlFlow::Continue(())
     }
 
+    fn is_cte(&self, relation: &ObjectName) -> bool {
+        !self.ctes_in_scope.is_empty()
+            && matches!(
+                relation.0.as_slice(),
+                [ObjectNamePart::Identifier(ident)] if self.ctes_in_scope.contains(&normalize_ident(ident))
+            )
+    }
+}
+
+struct RelationCollector<'a> {
+    names: &'a mut HashSet<ObjectName>,
+    scope: CteScope,
+    #[cfg(test)]
+    query_visits: usize,
+}
+
+impl<'a> RelationCollector<'a> {
+    fn new(names: &'a mut HashSet<ObjectName>) -> Self {
+        Self {
+            names,
+            scope: CteScope::default(),
+            #[cfg(test)]
+            query_visits: 0,
+        }
+    }
+}
+
+impl Visitor for RelationCollector<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &sqlparser::ast::Query) -> ControlFlow<Self::Break> {
+        #[cfg(test)]
+        {
+            self.query_visits += 1;
+        }
+        self.scope.enter_query(query);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &sqlparser::ast::Query) -> ControlFlow<Self::Break> {
+        self.scope.exit_query()
+    }
+
     fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<Self::Break> {
-        let is_cte = matches!(
-            relation.0.as_slice(),
-            [part]
-                if part.as_ident().is_some_and(|ident| {
-                    self.ctes_in_scope.contains(&normalize_ident(ident))
-                })
-        );
-        if !is_cte {
+        if !self.scope.is_cte(relation) {
             self.names.insert(relation.clone());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Visits read tables in a query and its subqueries, excluding CTE references and table functions.
+pub fn visit_query_table_names_mut(query: &mut Query, visit: impl FnMut(&mut ObjectName)) {
+    let mut scope = CteScope::default();
+    // The planner registers TQL aliases before planning the SQL WITH clause and body.
+    if let Some(with) = &query.hybrid_cte {
+        scope
+            .ctes_in_scope
+            .extend(with.cte_tables.iter().map(|cte| normalize_ident(&cte.name)));
+    }
+    let _ = AstVisitMut::visit(&mut query.inner, &mut TableNameVisitor { scope, visit });
+}
+
+struct TableNameVisitor<F> {
+    scope: CteScope,
+    visit: F,
+}
+
+impl<F: FnMut(&mut ObjectName)> VisitorMut for TableNameVisitor<F> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut sqlparser::ast::Query) -> ControlFlow<Self::Break> {
+        self.scope.enter_query(query);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &mut sqlparser::ast::Query) -> ControlFlow<Self::Break> {
+        self.scope.exit_query()
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<Self::Break> {
+        if let TableFactor::Table {
+            name, args: None, ..
+        } = factor
+            && self
+                .scope
+                .query_scopes
+                .last()
+                .is_some_and(|query| !query.is_dml)
+            && !self.scope.is_cte(name)
+        {
+            (self.visit)(name);
         }
         ControlFlow::Continue(())
     }
@@ -1171,6 +1237,34 @@ SELECT * FROM (
                 .collect_vec();
             tables.sort();
             assert_eq!(expected_tables, tables);
+        }
+    }
+
+    #[test]
+    fn test_visit_query_table_names_mut() {
+        for expected in [
+            "WITH pg_class AS (SELECT relname FROM db.pg_class) SELECT * FROM pg_class",
+            "WITH RECURSIVE pg_class AS (SELECT * FROM pg_class) SELECT * FROM pg_class",
+            "WITH a AS (SELECT * FROM db.b), b AS (SELECT * FROM a) SELECT * FROM b",
+            "SELECT * FROM (WITH t AS (SELECT 1) SELECT * FROM t) AS a JOIN db.t ON true",
+            "SELECT * FROM pg_class((SELECT count(*) FROM db.pg_class))",
+            "WITH pg_class AS (TQL EVAL (0, 10, '5s') pg_tables) SELECT * FROM pg_class JOIN db.pg_tables ON true",
+        ] {
+            let sql = expected.replace("db.", "");
+            let mut stmts = ParserContext::create_with_dialect(
+                &sql,
+                &GreptimeDbDialect {},
+                ParseOptions::default(),
+            )
+            .unwrap();
+            let Statement::Query(query) = &mut stmts[0] else {
+                unreachable!()
+            };
+            visit_query_table_names_mut(query, |name| {
+                name.0
+                    .insert(0, ObjectNamePart::Identifier(Ident::new("db")));
+            });
+            assert_eq!(query.to_string(), expected);
         }
     }
 
