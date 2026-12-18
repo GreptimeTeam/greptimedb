@@ -65,7 +65,7 @@ The trace converter accepts the internal `greptime_trace_v0`,
 [`Instance::traces`](../otlp.rs) checks the OTLP permission, runs the protocol
 interceptor, derives the semantic-convention version, and parses the request.
 The parser in
-[`servers/src/otlp/trace/span.rs`](../../../../servers/src/otlp/trace/span.rs)
+[`servers-api/src/otlp/trace/span.rs`](../../../../servers-api/src/otlp/trace/span.rs)
 produces one `TraceSpanGroup` per resource/scope pair.
 
 After permission checks, admission counts all spans in the request once per
@@ -83,9 +83,9 @@ it to 0 disables splitting. The option is defined in
 
 | Model | Conversion and storage shape | Frontend behavior |
 | --- | --- | --- |
-| v0 | [`trace/v0.rs`](../../../../servers/src/otlp/trace/v0.rs) writes a fixed span schema and keeps span, scope, and resource attributes in JSON columns. | Converts and writes one chunk at a time through the legacy log insertion path. |
-| v1 | [`trace/v1.rs`](../../../../servers/src/otlp/trace/v1.rs) flattens OTLP attributes into dynamic columns and records the value types seen in each chunk. | Scans chunks one at a time to build a request-wide schema plan, then materializes and writes one chunk at a time. |
-| v2 | [`trace/v2.rs`](../../../../servers/src/otlp/trace/v2.rs) writes one row per span with fixed columns and preserves resource, scope, and span attributes in JSON2 columns. | Converts and writes fixed-schema chunks without dynamic-column reconciliation. |
+| v0 | [`trace/v0.rs`](../../../../servers-api/src/otlp/trace/v0.rs) writes a fixed span schema and keeps span, scope, and resource attributes in JSON columns. | Converts and writes one chunk at a time through the legacy log insertion path. |
+| v1 | [`trace/v1.rs`](../../../../servers-api/src/otlp/trace/v1.rs) flattens OTLP attributes into dynamic columns and records the value types seen in each chunk. | Scans chunks one at a time to build a request-wide schema plan, then materializes and writes one chunk at a time. |
+| v2 | [`trace/v2.rs`](../../../../servers-api/src/otlp/trace/v2.rs) writes one row per span with fixed columns and preserves resource, scope, and span attributes in JSON2 columns. | Converts and writes fixed-schema chunks without dynamic-column reconciliation. |
 
 The v2 pipeline currently discards events and links. Their storage is deferred
 until `ARRAY(JSON2)` is supported (TODO(LFC)).
@@ -102,7 +102,7 @@ keys are data-dependent. The request-wide plan reconciles compatible column
 observations across all chunks. The v0 main-table schema is comparatively fixed.
 
 The v1 converter intentionally uses `write_column_unchecked` from
-[`row_writer.rs`](../../../../servers/src/row_writer.rs) to preserve the original
+[`row_writer.rs`](../../../../servers-api/src/row_writer.rs) to preserve the original
 dynamic values instead of making the first value in a chunk decide the column
 type. `MultiTableData` later pads sparse rows to the completed chunk schema. The
 frontend schema planner is the validation and reconciliation boundary.
@@ -260,6 +260,6 @@ A propagated error bypasses that outcome and fails the request.
 | Chunking, v1 planning, writes, fallback, accounting | [`trace_ingest.rs`](trace_ingest.rs) |
 | Reconciliation decisions and atomic value rewrites | [`trace_types.rs`](trace_types.rs) |
 | Semantic-convention fixed types | [`trace_semconv.rs`](trace_semconv.rs) |
-| OTLP span parsing | [`servers/src/otlp/trace/span.rs`](../../../../servers/src/otlp/trace/span.rs) |
-| v0 and v1 row conversion | [`servers/src/otlp/trace`](../../../../servers/src/otlp/trace.rs) |
+| OTLP span parsing | [`servers-api/src/otlp/trace/span.rs`](../../../../servers-api/src/otlp/trace/span.rs) |
+| v0 and v1 row conversion | [`servers-api/src/otlp/trace`](../../../../servers-api/src/otlp/trace.rs) |
 | Trace-aware table creation and inserts | [`operator/src/insert.rs`](../../../../operator/src/insert.rs) |

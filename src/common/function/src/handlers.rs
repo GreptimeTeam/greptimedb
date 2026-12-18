@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use api::v1::meta::ReconcileRequest;
 use async_trait::async_trait;
-use catalog::CatalogManagerRef;
 use common_base::AffectedRows;
+use common_meta::key::table_name::TableNameManager;
 use common_meta::rpc::procedure::{
     GcRegionsRequest as MetaGcRegionsRequest, GcResponse as MetaGcResponse,
     GcTableRequest as MetaGcTableRequest, ManageRegionFollowerRequest, MigrateRegionRequest,
@@ -140,8 +140,10 @@ pub trait ProcedureServiceHandler: Send + Sync {
         request: ManageRegionFollowerRequest,
     ) -> Result<()>;
 
-    /// Get the catalog manager
-    fn catalog_manager(&self) -> &CatalogManagerRef;
+    /// Returns the catalog's table name manager when the catalog is backed by a KV store.
+    fn table_name_manager(&self) -> Option<&TableNameManager> {
+        None
+    }
 
     /// Manually trigger GC for specific regions.
     async fn gc_regions(

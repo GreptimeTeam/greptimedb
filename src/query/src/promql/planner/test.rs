@@ -3601,19 +3601,10 @@ fn fused_merges_answer_histograms(plan: &LogicalPlan) -> bool {
 
 /// Every native tree the plan carries, outermost first: one per stage the plan splits into.
 fn fused_trees(plan: &LogicalPlan) -> Vec<String> {
-    fn visit(plan: &LogicalPlan, trees: &mut Vec<String>) {
-        if let LogicalPlan::Extension(Extension { node }) = plan
-            && let Some(fused) = node.as_any().downcast_ref::<FusedSeries>()
-        {
-            trees.push(fused.tree().to_string());
-        }
-        for input in plan.inputs() {
-            visit(input, trees);
-        }
-    }
-    let mut trees = Vec::new();
-    visit(plan, &mut trees);
-    trees
+    fused_stages(plan)
+        .into_iter()
+        .map(|fused| fused.tree().to_string())
+        .collect()
 }
 
 /// The fixture `build_native_fused_plan` plans against, for tests that state the outcome themselves.
@@ -4447,6 +4438,33 @@ async fn native_fused_histogram_window_over_a_microsecond_time_index_is_declined
         "histogram_over_a_sub_millisecond_time_index",
         native_decline_reason("count_over_time(some_metric[5m])", table_provider).await,
         "a raw histogram window needs a millisecond timeline"
+    );
+}
+
+/// A per-point quantile window keeps one time per sample as a plain window does, so a raw histogram
+/// window over a sub-millisecond time index is declined at planning rather than failing while it
+/// ingests a timestamp it cannot carry.
+#[tokio::test]
+async fn native_fused_parameterized_histogram_window_over_a_microsecond_time_index_is_declined() {
+    let table_provider = build_test_table_provider_with_options(
+        &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
+        1,
+        1,
+        vec![],
+        ConcreteDataType::timestamp_microsecond_datatype(),
+        false,
+        native_histogram_value_type().clone(),
+        MITO_ENGINE,
+    )
+    .await;
+    assert_eq!(
+        "histogram_over_a_sub_millisecond_time_index",
+        native_decline_reason(
+            "quantile_over_time(time() / 120, some_metric[5m])",
+            table_provider
+        )
+        .await,
+        "a per-point histogram window needs a millisecond timeline"
     );
 }
 
@@ -6622,6 +6640,9 @@ async fn native_fused_binary_keeps_independent_scan_occurrences() {
                 }
                 | NativeExpr::ParameterizedAggregate {
                     input, parameter, ..
+                }
+                | NativeExpr::ParameterizedWindow {
+                    input, parameter, ..
                 } => {
                     sources(input, out);
                     sources(parameter, out);
@@ -7399,6 +7420,9 @@ async fn native_fused_three_selector_trees_bind_every_occurrence() {
                 }
                 | NativeExpr::ParameterizedAggregate {
                     input, parameter, ..
+                }
+                | NativeExpr::ParameterizedWindow {
+                    input, parameter, ..
                 } => {
                     child(input);
                     child(parameter);
@@ -7707,6 +7731,88 @@ async fn native_fused_whole_vector_nodes_over_a_bare_scan_stay_native() {
             find_fused_series(&plan).is_some(),
             "`{query}` reads whole series at a point, so it must stay native: {plan}"
         );
+    }
+}
+
+/// Whether a per-point fold sits anywhere in `plan`, including inside a native tree.
+fn holds_parameterized_window(plan: &LogicalPlan) -> bool {
+    let own = match plan {
+        LogicalPlan::Extension(Extension { node }) => node
+            .as_any()
+            .downcast_ref::<FusedSeries>()
+            .is_some_and(|fused| {
+                fused
+                    .tree()
+                    .root()
+                    .any(&|node| matches!(node.expr, NativeExpr::ParameterizedWindow { .. }))
+            }),
+        _ => false,
+    };
+    own || plan.inputs().into_iter().any(holds_parameterized_window)
+}
+
+/// The plans a `MergeScan` sends to a region, in the order the plan holds them.
+fn merge_scan_remote_inputs<'a>(plan: &'a LogicalPlan, inputs: &mut Vec<&'a LogicalPlan>) {
+    if let LogicalPlan::Extension(Extension { node }) = plan
+        && let Some(merge_scan) = node
+            .as_any()
+            .downcast_ref::<crate::dist_plan::MergeScanLogicalPlan>()
+    {
+        inputs.push(merge_scan.input());
+    }
+    for input in plan.inputs() {
+        merge_scan_remote_inputs(input, inputs);
+    }
+}
+
+/// A per-point fold stays on the frontend above the merge scans: keeping a dynamic φ out of the
+/// regions is placement policy, not a whole-vector dependency, since a `time()` φ reads no series.
+#[tokio::test]
+async fn native_fused_parameterized_window_stays_above_the_merge_scan() {
+    let state = build_dist_query_engine_state();
+    let analyze = |plan: LogicalPlan| {
+        datafusion_optimizer::analyzer::AnalyzerRule::analyze(
+            &crate::dist_plan::DistPlannerAnalyzer::default(),
+            plan,
+            &datafusion_common::config::ConfigOptions::default(),
+        )
+        .unwrap()
+    };
+    for query in [
+        "quantile_over_time(time() / 120, some_metric[2m1s] @ 120)",
+        "abs(quantile_over_time(time() / 120, some_metric[2m1s] @ 120))",
+        "topk(1, quantile_over_time(time() / 120, some_metric[2m1s] @ 120))",
+        "quantile_over_time(scalar(some_metric), some_metric[2m1s] @ 120)",
+    ] {
+        let plan = PromPlanner::stmt_to_plan_with_annotations(
+            build_native_fused_table_provider().await,
+            &build_eval_stmt(query),
+            &state,
+            None,
+            true,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("`{query}` plans natively: {error}"));
+        let analyzed = analyze(plan);
+        assert!(
+            holds_parameterized_window(&analyzed),
+            "`{query}` keeps the per-point fold above the merge scan: {}",
+            analyzed.display_indent()
+        );
+        let mut inputs = Vec::new();
+        merge_scan_remote_inputs(&analyzed, &mut inputs);
+        assert!(
+            !inputs.is_empty(),
+            "`{query}` reads a region: {}",
+            analyzed.display_indent()
+        );
+        for input in inputs {
+            assert!(
+                !holds_parameterized_window(input),
+                "`{query}` must not hand the fold to a region: {}",
+                input.display_indent()
+            );
+        }
     }
 }
 
@@ -19828,4 +19934,206 @@ async fn distributed_cross_series_segments_read_the_frames_above_the_merge() {
             "`{query}`: a fused node was left with an input it cannot read: {unreadable:#?}\n{plan}"
         );
     }
+}
+
+/// Every `FusedSeries` stage the plan carries, outermost first.
+fn fused_stages(plan: &LogicalPlan) -> Vec<&FusedSeries> {
+    fn visit<'a>(plan: &'a LogicalPlan, stages: &mut Vec<&'a FusedSeries>) {
+        if let LogicalPlan::Extension(Extension { node }) = plan
+            && let Some(fused) = node.as_any().downcast_ref::<FusedSeries>()
+        {
+            stages.push(fused);
+        }
+        for input in plan.inputs() {
+            visit(input, stages);
+        }
+    }
+    let mut stages = Vec::new();
+    visit(plan, &mut stages);
+    stages
+}
+
+/// Every stage publishes the grid its parent binds for the input it feeds.
+///
+/// A frame declares the grid it is addressed on, and a parent that binds a different one refuses
+/// the frame instead of reading it, so the two have to agree before either runs.
+fn assert_stage_grids_agree(plan: &LogicalPlan, query: &str) {
+    if let LogicalPlan::Extension(Extension { node }) = plan
+        && let Some(fused) = node.as_any().downcast_ref::<FusedSeries>()
+    {
+        for (source_index, child) in fused.children().iter().enumerate() {
+            let Some(stage) = find_fused_series(child) else {
+                continue;
+            };
+            let bound = fused
+                .tree()
+                .root()
+                .inputs()
+                .into_iter()
+                .find(|input| input.source_index == source_index)
+                .unwrap_or_else(|| panic!("`{query}`: no input names source {source_index}"));
+            let Some(declared) = bound
+                .output
+                .samples()
+                .and_then(|schema| schema.eval_grid.as_ref())
+            else {
+                panic!(
+                    "`{query}`: source {source_index} feeds a FusedSeries stage without a grid: {}",
+                    plan.display_indent()
+                );
+            };
+            assert_eq!(
+                declared.spec(),
+                stage.binding().grid.spec(),
+                "`{query}`: the stage feeding source {source_index} has to publish the grid its \
+                 parent binds"
+            );
+        }
+    }
+    for input in plan.inputs() {
+        assert_stage_grids_agree(input, query);
+    }
+}
+
+/// A nested subquery places its per-series prefix where its scan is, and the frame it hands up is
+/// addressed on the subquery's grid.
+///
+/// Each statement root is placed: `absent_over_time` reads a vector as a whole, while
+/// `days_in_month` and `clamp_max` answer per series but sit above a subquery window whose input
+/// is not an `Input`, and such a window may receive fragments of one label set. Cutting the prefix
+/// inside the window keeps the scan width, and the statement's grid cannot address that prefix,
+/// because the prefix answers on the subquery's grid.
+///
+/// A scan whose tags carry `__type__` and `__unit__` keeps two series apart, so a window that
+/// drops the name cannot prove its series distinct and the statement gathers. Each per-series
+/// prefix becomes a stage of its own, and the canonical boundary a rewrite needs becomes one too:
+/// the pieces of one label set have to be collected before the window above them folds.
+#[tokio::test]
+async fn native_subquery_frame_placement_publishes_on_the_subquery_grid() {
+    let metadata_specs = vec![(
+        (DEFAULT_SCHEMA_NAME.to_string(), "m_meta".to_string()),
+        3,
+        1,
+    )];
+    let metadata_tags = vec![vec![
+        "tag_0".to_string(),
+        "__type__".to_string(),
+        "__unit__".to_string(),
+    ]];
+    for (query_metric, metadata_tagged) in [("m", false), ("m_meta", true)] {
+        let mut queries = vec![
+            (
+                format!("days_in_month(min_over_time((idelta({query_metric}[1m]))[1m:1m]))"),
+                60_000,
+            ),
+            (
+                format!("clamp_max(sum_over_time(acos({query_metric})[90s:30s]),10)"),
+                30_000,
+            ),
+        ];
+        if metadata_tagged {
+            queries.extend([
+                (
+                    format!("absent_over_time(rate({query_metric}[5m])[5m:1m])"),
+                    60_000,
+                ),
+                (
+                    format!("max_over_time(avg_over_time({query_metric}[1m:1m])[5m:10s])"),
+                    10_000,
+                ),
+                (
+                    format!("max_over_time(rate({query_metric}[5m])[5m:])"),
+                    60_000,
+                ),
+            ]);
+        } else {
+            // A metric neither fixture holds answers the same typed empty input, so the shape is
+            // checked once rather than under both fixtures.
+            queries.push((
+                "absent_over_time(rate(nonexistent[5m])[5m:])".to_string(),
+                60_000,
+            ));
+        }
+        for (query, subquery_step_ms) in queries {
+            let provider = if metadata_tagged {
+                build_test_table_provider_with_tsid_tag_names(&metadata_specs, &metadata_tags, None)
+                    .await
+            } else {
+                build_test_table_provider_with_options(
+                    &[(DEFAULT_SCHEMA_NAME.to_string(), query_metric.to_string())],
+                    1,
+                    1,
+                    vec![],
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                    ConcreteDataType::float64_datatype(),
+                    NATIVE_ENGINE,
+                )
+                .await
+            };
+            let plan = PromPlanner::stmt_to_plan_with_annotations(
+                provider,
+                &build_eval_stmt(&query),
+                &build_query_engine_state(),
+                None,
+                true,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("`{query}` has to answer natively: {error}"));
+            let stages = fused_stages(&plan);
+            if metadata_tagged {
+                assert!(
+                    stages.iter().any(|stage| stage.is_canonical_producer()),
+                    "`{query}` collects the pieces of a label set at a canonical boundary: {}",
+                    plan.display_indent()
+                );
+            }
+            // The statement evaluates every 5 s, so a stage on another step is one the cut placed.
+            assert_eq!(
+                5_000,
+                stages[0].binding().grid.spec().step_ms,
+                "`{query}` answers on the statement grid: {}",
+                plan.display_indent()
+            );
+            assert!(
+                stages
+                    .iter()
+                    .any(|stage| stage.binding().grid.spec().step_ms == subquery_step_ms),
+                "`{query}` publishes a stage on the subquery's {subquery_step_ms}ms grid: {}",
+                plan.display_indent()
+            );
+            assert_stage_grids_agree(&plan, &query);
+        }
+    }
+}
+
+/// A pointwise parent of a two-input match stays in the fused segment that matches.
+///
+/// The match runs over the scans of two inputs and publishes frames; a scalar broadcast over its
+/// answer reads the same rows pointwise. Cutting it into a stage of its own adds a boundary that
+/// gathers nothing.
+#[tokio::test]
+async fn native_scalar_broadcast_of_a_match_stays_in_its_segment() {
+    let tables = [
+        (DEFAULT_SCHEMA_NAME.to_string(), "a".to_string()),
+        (DEFAULT_SCHEMA_NAME.to_string(), "b".to_string()),
+    ];
+    let query = "(a / b) * 100";
+    let provider = build_test_table_provider_with_tsid(&tables, 2, 1).await;
+    let plan = build_native_fused_plan_with_provider(query, true, provider).await;
+    let stages = fused_stages(&plan);
+    let root = stages
+        .first()
+        .unwrap_or_else(|| panic!("`{query}` answers natively: {}", plan.display_indent()));
+    let NativeExpr::Binary { left, .. } = &root.tree().root().expr else {
+        panic!(
+            "`{query}` broadcasts a scalar over the match: {}",
+            root.tree()
+        );
+    };
+    assert!(
+        matches!(left.expr, NativeExpr::Binary { .. }),
+        "`{query}` broadcasts a scalar over the match in the segment that matches: {}",
+        plan.display_indent()
+    );
 }

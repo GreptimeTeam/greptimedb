@@ -250,9 +250,14 @@ const NATIVE_DECLINE_UNRECORDED: &str = "cause_not_recorded";
 /// another, which the drop merges into one label set.
 const UNPROVED_LABELSET_CHECK_NULLABLE_KEY: &str = "nullable_key";
 
+/// Records `reason` as the cause the offer reports, replacing the one an attempt left behind.
+fn record_native_decline(reason: &'static str) {
+    NATIVE_DECLINE.with(|record| record.set(Some(reason)));
+}
+
 /// Refuses the expression, recording `reason` as the cause the offer will fail with.
 fn declined<T>(reason: &'static str) -> Option<T> {
-    NATIVE_DECLINE.with(|record| record.set(Some(reason)));
+    record_native_decline(reason);
     None
 }
 
@@ -711,8 +716,10 @@ impl PromPlanner {
 
     /// One native attempt at `prom_expr` in the requested output format.
     ///
-    /// Offers the whole expression first, then a binary composition of two frames. Restores the
-    /// planner context afterwards, so a refused attempt leaves nothing behind.
+    /// Offers the whole expression first, then a binary composition of two frames. A statement
+    /// that folds a subtree on each side of a binary is offered the composition first, so each
+    /// fold is an execution of its own. Restores the planner context afterwards, so a refused
+    /// attempt leaves nothing behind.
     ///
     /// Boxed because it recurses through [`Self::try_plan_native_composed_binary`], and polled
     /// through [`GrownStack`], which grows the stack for that recursion.
@@ -726,6 +733,25 @@ impl PromPlanner {
         NATIVE_ATTEMPTS.with(|attempts| attempts.set(attempts.get() + 1));
         Box::pin(GrownStack::new(async move {
             let saved = self.ctx.clone();
+            // Either side of a binary that folds a subtree is an execution of its own; one
+            // machine keeps the whole tree.
+            //
+            // The composition is offered once either way: it plans the operands below it itself.
+            let composes_first = self.native_fused
+                && query_engine_state.with_dist_planner()
+                && subtree_aggregate_operands(prom_expr);
+            let mut composed_decline = None;
+            if composes_first {
+                let composed = self
+                    .try_plan_native_composed_binary(prom_expr, query_engine_state, format)
+                    .await;
+                self.ctx = saved.clone();
+                match composed {
+                    Ok(Some(planned)) => return Ok(Some(planned)),
+                    Ok(None) => composed_decline = take_native_decline(),
+                    Err(error) => return Err(error),
+                }
+            }
             let whole = Box::pin(self.try_plan_native_fused_with_context(
                 prom_expr,
                 query_engine_state,
@@ -737,6 +763,12 @@ impl PromPlanner {
                 Ok(Some(planned)) => return Ok(Some(planned)),
                 Ok(None) => {}
                 Err(error) => return Err(error),
+            }
+            if composes_first {
+                if let Some(reason) = composed_decline {
+                    record_native_decline(reason);
+                }
+                return Ok(None);
             }
             let composed = self
                 .try_plan_native_composed_binary(prom_expr, query_engine_state, format)
@@ -1771,16 +1803,19 @@ impl PromPlanner {
         // A window retains a histogram sample with the window time it was read at, which only a raw
         // input finer than a millisecond produces; `RangeEvaluator::ingest` has no such form.
         if compiled.tree.root().any(&|node| {
-            matches!(&node.expr, NativeExpr::Window { input, .. }
-                if input
+            matches!(
+                &node.expr,
+                NativeExpr::Window { input, .. } | NativeExpr::ParameterizedWindow { input, .. }
+                    if input
                         .output
                         .samples()
                         .is_some_and(|schema| schema.eval_grid.is_none())
-                    && input.output_field_kind(statement_kind) == Some(FieldKind::Histogram)
-                    && input
-                        .inputs()
-                        .into_iter()
-                        .any(|input| !input.time_unit.is_whole_millis()))
+                        && input.output_field_kind(statement_kind) == Some(FieldKind::Histogram)
+                        && input
+                            .inputs()
+                            .into_iter()
+                            .any(|input| !input.time_unit.is_whole_millis())
+            )
         }) {
             return Ok(declined("histogram_over_a_sub_millisecond_time_index"));
         }
@@ -1983,7 +2018,6 @@ impl PromPlanner {
                 &tree,
                 &children,
                 &source_tags,
-                &grid,
                 &time,
                 &tags,
                 &metric,
@@ -2111,9 +2145,9 @@ impl PromPlanner {
                     grid,
                 )));
             }
-            // One scan does not prove its region holds every contribution a cross-series consumer
-            // needs.
-            if required_placement && !multi_input {
+            // One bare scan does not prove its region holds every contribution a cross-series
+            // consumer needs; a per-source input reads frames from every region above the merge.
+            if required_placement && !multi_input && !per_source_inputs {
                 return Ok(declined("cross_series_consumer_over_one_scan"));
             }
         }
@@ -2297,6 +2331,75 @@ fn empty_discovered_fields(matchers: Option<&[Matcher]>) -> Option<Vec<String>> 
         .iter()
         .all(|matcher| matcher.is_match(DEFAULT_FIELD_COLUMN));
     keeps_default.then(|| vec![DEFAULT_FIELD_COLUMN.to_string()])
+}
+
+/// Whether `prom_expr` matches two vector operands that each fold a subtree of their own,
+/// reached through any scalar-sided binary wrappers and parentheses above the pair.
+///
+/// Such a statement splits at the binary without touching the aggregates' own cuts, so each
+/// subtree keeps the placement, state export and segmentation it plans with on its own. A
+/// scalar-sided wrapper above the pair is a broadcast over the composed frame.
+fn subtree_aggregate_operands(prom_expr: &PromExpr) -> bool {
+    let mut inner = prom_expr;
+    loop {
+        while let PromExpr::Paren(paren) = inner {
+            inner = &paren.expr;
+        }
+        let PromExpr::Binary(binary) = inner else {
+            return false;
+        };
+        // The composition binder has no set-operator kernel, so planning both sides would only decline.
+        if binary.op.is_set_operator() {
+            return false;
+        }
+        let lhs_scalar = binary.lhs.value_type() == ValueType::Scalar;
+        let rhs_scalar = binary.rhs.value_type() == ValueType::Scalar;
+        match (lhs_scalar, rhs_scalar) {
+            (true, true) => return false,
+            (true, false) => inner = &binary.rhs,
+            (false, true) => inner = &binary.lhs,
+            (false, false) => {
+                return [&binary.lhs, &binary.rhs]
+                    .into_iter()
+                    .all(|operand| folds_a_subtree(operand));
+            }
+        }
+    }
+}
+
+/// Whether `expr` holds an aggregate reading a vector, and none grouping by the metric name.
+///
+/// `by (__name__)` groups by the name each metric-bound input declares, which a multi-input tree
+/// declares and a one-input frame does not, so such a statement keeps the whole tree.
+fn folds_a_subtree(expr: &PromExpr) -> bool {
+    #[derive(Default)]
+    struct Folds {
+        aggregate: bool,
+        by_name: bool,
+    }
+
+    impl promql_parser::util::ExprVisitor for Folds {
+        type Error = std::convert::Infallible;
+
+        fn pre_visit(&mut self, expr: &PromExpr) -> std::result::Result<bool, Self::Error> {
+            if let PromExpr::Aggregate(aggregate) = expr {
+                self.aggregate = true;
+                self.by_name |= matches!(
+                    &aggregate.modifier,
+                    Some(promql_parser::parser::LabelModifier::Include(labels))
+                        if labels
+                            .labels
+                            .iter()
+                            .any(|label| label.as_str() == METRIC_NAME)
+                );
+            }
+            Ok(true)
+        }
+    }
+
+    let mut folds = Folds::default();
+    let _ = promql_parser::util::walk_expr(&mut folds, expr);
+    folds.aggregate && !folds.by_name
 }
 
 /// Whether `expr` asks for `absent_over_time`, whose window is read through a fold that keeps the
@@ -3037,6 +3140,16 @@ fn collect_selectors_with_set_operations<'a>(
                     collect_selectors_with_set_operations(stmt, parameter, out, set_operations)
                 });
         }
+        // The compiler binds the matrix before a `quantile_over_time` φ, which it reads per point.
+        PromExpr::Call(call) if call.func.name == "quantile_over_time" => {
+            let Some((matrix, parameters)) = call.args.args.split_last() else {
+                return false;
+            };
+            return collect_selectors_with_set_operations(stmt, matrix, out, set_operations)
+                && parameters.iter().all(|parameter| {
+                    collect_selectors_with_set_operations(stmt, parameter, out, set_operations)
+                });
+        }
         PromExpr::Call(call) => {
             if matches!(call.func.name, "label_replace" | "label_join") {
                 let arity_valid = if call.func.name == "label_replace" {
@@ -3247,8 +3360,28 @@ mod tests {
         ArrowDataType, FieldKind, METRIC_NAME, NATIVE_PROMQL_EXTENSION_KEY, NativeType,
         PromPlanner, collect_selectors_with_set_operations, fused_output_schema,
         independent_scan_pair, native_promql_requested, native_promql_resolved,
-        native_raw_plan_bounds_region_reads, scan_time_filter,
+        native_raw_plan_bounds_region_reads, scan_time_filter, subtree_aggregate_operands,
     };
+
+    /// Scalar-sided wrappers recurse to a pair of folding vectors and nothing else.
+    #[test]
+    fn subtree_aggregate_operands_recurses_only_through_scalar_wrappers() {
+        for (query, expected) in [
+            ("sum(a) / sum(b)", true),
+            ("sum(a) / sum(b) * 100", true),
+            ("100 * (sum(a) / sum(b))", true),
+            ("(sum(a) / sum(b)) * 100", true),
+            ("sum(a) * 100", false),
+            ("sum(a) / b * 100", false),
+            ("1 + 2", false),
+            ("sum(a) or sum(b)", false),
+            ("(sum(a) or sum(b)) * 100", false),
+            ("sum by (__name__) (a) / sum(b)", false),
+        ] {
+            let expr = promql_parser::parser::parse(query).unwrap();
+            assert_eq!(expected, subtree_aggregate_operands(&expr), "{query}");
+        }
+    }
 
     /// The switch resolves from the two sources planning reads: what the query states (a request
     /// value over the session `SET` it inherits), and the engine default when it states nothing.

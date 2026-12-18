@@ -251,7 +251,7 @@ overwrite_entry_start_id = false
 
 ## When an append to the object store WAL returns.
 ## - `durable`: an append returns after the object holding its entries is durable (the default).
-## - `enqueued`: an append returns once its entries are admitted and their ids are assigned, and the object is created in the background. A crash loses the unpersisted backlog.
+## - `enqueued`: an append returns once its entries are admitted and their ids are assigned, and the object is created in the background. A crash loses the unpersisted backlog. `CREATE`, `ALTER` and `DROP` of a metric engine logical table wait until the metadata they write to the WAL is durable.
 ## **It's only used when the provider is `experimental_object_store`**.
 #+ ack_mode = "durable"
 

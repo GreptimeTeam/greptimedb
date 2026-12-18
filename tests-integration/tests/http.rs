@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -189,6 +190,8 @@ macro_rules! http_tests {
                 test_http_sql_slow_query,
                 test_prometheus_promql_api,
                 test_prometheus_native_promql_route,
+                test_prometheus_native_query_range_scalar,
+                test_prometheus_native_bare_selector_mixed_fields_and_units,
                 test_native_promql_route_plans_the_query,
                 test_promql_over_non_millisecond_physical_tables,
                 test_prometheus_label_replace_response,
@@ -2723,6 +2726,328 @@ async fn native_promql_standalone(
         .with_plugin(plugins)
         .build()
         .await
+}
+
+/// A selector over two metrics is one expression on the native route: `scalar` over both is a
+/// single unlabeled NaN series, and `sum` over both reads `a = 2` and `b = 20` as 22.
+pub async fn test_prometheus_native_query_range_scalar(store_type: StorageType) {
+    let plugins = Plugins::default();
+    let observer = Arc::new(PromRouteObserver::default());
+    plugins.insert::<PromQueryInterceptorRef<servers::error::Error>>(observer.clone());
+    let mut instance =
+        native_promql_standalone("promql_native_query_range_scalar", store_type, 0, plugins).await;
+    let client = prom_client(&instance).await;
+
+    for sql in [
+        "CREATE TABLE a_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table' = 'true')",
+        "CREATE TABLE a (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'a_phy')",
+        "CREATE TABLE b (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'a_phy')",
+        "INSERT INTO a (host, val, ts) VALUES ('h', 2, 0)",
+        "INSERT INTO b (host, val, ts) VALUES ('h', 20, 0)",
+    ] {
+        let res = client
+            .get(&format!("/v1/sql?db=public&sql={}", encode(sql)))
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "{sql}");
+    }
+
+    for (query, expected) in [
+        (
+            r#"scalar({__name__=~"a|b"})"#,
+            json!({"resultType":"matrix","result":[{"metric":{},"values":[[0.0,"NaN"]]}]}),
+        ),
+        (
+            r#"sum({__name__=~"a|b"})"#,
+            json!({"resultType":"matrix","result":[{"metric":{},"values":[[0.0,"22.0"]]}]}),
+        ),
+    ] {
+        let res = client
+            .get(&format!(
+                "/v1/prometheus/api/v1/query_range?query={}&start=0&end=0&step=1s",
+                encode(query)
+            ))
+            .header("x-greptime-hints", "query.experimental_native_promql=true")
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "{query}");
+        let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+        assert_eq!(body.status, "success", "{query}: {:?}", body.error);
+        assert_eq!(
+            serde_json::to_value(&body.data).unwrap(),
+            expected,
+            "{query}"
+        );
+        assert!(
+            executes_fused_series(&observer.take_plan()),
+            "`{query}` did not execute the native fused-series route"
+        );
+    }
+
+    instance.guard.remove_all().await;
+}
+
+/// A bare selector over two metrics whose single value fields and timestamp precisions differ
+/// answers both metrics, named and labeled, at the same instant on both endpoints.
+pub async fn test_prometheus_native_bare_selector_mixed_fields_and_units(store_type: StorageType) {
+    let plugins = Plugins::default();
+    let observer = Arc::new(PromRouteObserver::default());
+    plugins.insert::<PromQueryInterceptorRef<servers::error::Error>>(observer.clone());
+    let mut instance =
+        native_promql_standalone("promql_native_bare_mixed_units", store_type, 0, plugins).await;
+    let client = prom_client(&instance).await;
+
+    for sql in [
+        "CREATE TABLE bare_phy_ms (ts TIMESTAMP(3) TIME INDEX, v DOUBLE) ENGINE=metric WITH ('physical_metric_table' = '')",
+        "CREATE TABLE bare_phy_us (ts TIMESTAMP(6) TIME INDEX, w DOUBLE) ENGINE=metric WITH ('physical_metric_table' = '')",
+        "CREATE TABLE bare_a (host STRING NULL, ts TIMESTAMP(3) NOT NULL, v DOUBLE NULL, TIME INDEX (ts), PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'bare_phy_ms')",
+        "CREATE TABLE bare_b (host STRING NULL, ts TIMESTAMP(6) NOT NULL, w DOUBLE NULL, TIME INDEX (ts), PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'bare_phy_us')",
+        "INSERT INTO bare_a (host, ts, v) VALUES ('a', 1000, 2)",
+        "INSERT INTO bare_b (host, ts, w) VALUES ('b', 1001999, 20)",
+    ] {
+        let res = client
+            .get(&format!("/v1/sql?db=public&sql={}", encode(sql)))
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "{sql}");
+    }
+
+    let query = r#"{__name__=~"bare_a|bare_b"}"#;
+    let expected = [("bare_a", "a", "2.0"), ("bare_b", "b", "20.0")];
+    let assert_series = |result_type: &str, value_key: &str, data: &Value| {
+        assert_eq!(data["resultType"], result_type, "{data}");
+        let result = data["result"].as_array().unwrap();
+        assert_eq!(expected.len(), result.len(), "{data}");
+        let mut by_name = BTreeMap::new();
+        for series in result {
+            let metric = series["metric"].clone();
+            let name = metric["__name__"]
+                .as_str()
+                .unwrap_or_else(|| panic!("series has no name: {data}"))
+                .to_string();
+            assert!(
+                by_name
+                    .insert(name.clone(), (metric, series[value_key].clone()))
+                    .is_none(),
+                "duplicate series {name}: {data}"
+            );
+        }
+        for &(name, host, value) in &expected {
+            let (metric, actual) = by_name
+                .get(name)
+                .unwrap_or_else(|| panic!("missing series {name}: {data}"));
+            assert_eq!(&json!({"__name__": name, "host": host}), metric, "{data}");
+            let expected_value = match value_key {
+                "value" => json!([2.0, value]),
+                "values" => json!([[2.0, value]]),
+                other => panic!("unexpected value key {other}"),
+            };
+            assert_eq!(&expected_value, actual, "{data}");
+        }
+    };
+
+    let res = client
+        .get(&format!(
+            "/v1/prometheus/api/v1/query?query={}&time=2",
+            encode(query)
+        ))
+        .header("x-greptime-hints", "query.experimental_native_promql=true")
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::OK, "instant bare selector");
+    let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+    assert_eq!(body.status, "success", "instant: {:?}", body.error);
+    assert_series(
+        "vector",
+        "value",
+        &serde_json::to_value(&body.data).unwrap(),
+    );
+    assert!(
+        executes_fused_series(&observer.take_plan()),
+        "instant bare selector did not execute the native route"
+    );
+
+    let res = client
+        .get(&format!(
+            "/v1/prometheus/api/v1/query_range?query={}&start=2&end=2&step=1s",
+            encode(query)
+        ))
+        .header("x-greptime-hints", "query.experimental_native_promql=true")
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::OK, "range bare selector");
+    let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+    assert_eq!(body.status, "success", "range: {:?}", body.error);
+    assert_series(
+        "matrix",
+        "values",
+        &serde_json::to_value(&body.data).unwrap(),
+    );
+    assert!(
+        executes_fused_series(&observer.take_plan()),
+        "range bare selector did not execute the native route"
+    );
+
+    instance.guard.remove_all().await;
+}
+
+/// Native non-bare expressions with several discovery selectors are evaluated as written and
+/// authorized per discovered table, while operation, static target, legacy and bare-selector
+/// gates remain enforced.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_prometheus_native_multi_discovery_permissions() {
+    struct Checker {
+        deny_operation: AtomicBool,
+    }
+
+    impl auth::PermissionChecker for Checker {
+        fn check_permission(
+            &self,
+            _: auth::UserInfoRef,
+            req: auth::PermissionReq,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            if self.deny_operation.load(Ordering::Relaxed)
+                && matches!(req, auth::PermissionReq::Action(auth::PROMQL_QUERY))
+            {
+                return Ok(auth::PermissionResp::Reject);
+            }
+            Ok(auth::PermissionResp::Allow)
+        }
+
+        fn check_permission_with_table_targets(
+            &self,
+            _: auth::UserInfoRef,
+            req: auth::PermissionReq,
+            targets: auth::PermissionTableTargets,
+            _: Option<&str>,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            let denied = matches!(req, auth::PermissionReq::Action(auth::PROMQL_QUERY))
+                && (self.deny_operation.load(Ordering::Relaxed)
+                    || match targets {
+                        auth::PermissionTableTargets::Unresolved => true,
+                        auth::PermissionTableTargets::Resolved(targets) => {
+                            targets.iter().any(|target| target.table == "deny_secret")
+                        }
+                    });
+            Ok(if denied {
+                auth::PermissionResp::Reject
+            } else {
+                auth::PermissionResp::Allow
+            })
+        }
+    }
+
+    async fn query_range(client: &TestClient, query: &str, native: bool) -> TestResponse {
+        client
+            .get(&format!(
+                "/v1/prometheus/api/v1/query_range?query={}&start=0&end=0&step=1s",
+                encode(query)
+            ))
+            .header(
+                "x-greptime-hints",
+                if native {
+                    "query.experimental_native_promql=true"
+                } else {
+                    "query.experimental_native_promql=false"
+                },
+            )
+            .send()
+            .await
+    }
+
+    async fn assert_denied(client: &TestClient, query: &str, native: bool, context: &str) {
+        let res = query_range(client, query, native).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{context}");
+        let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+        assert_eq!(body.status, "error", "{context}");
+        assert_eq!(
+            body.error_type.as_deref(),
+            Some("PermissionDenied"),
+            "{context}"
+        );
+    }
+
+    let checker = Arc::new(Checker {
+        deny_operation: AtomicBool::new(false),
+    });
+    let observer = Arc::new(PromRouteObserver::default());
+    let plugins = Plugins::default();
+    plugins.insert::<auth::PermissionCheckerRef>(checker.clone());
+    plugins.insert::<PromQueryInterceptorRef<servers::error::Error>>(observer.clone());
+    let mut instance = native_promql_standalone(
+        "prom_native_multi_discovery_permissions",
+        StorageType::File,
+        0,
+        plugins,
+    )
+    .await;
+    let client = prom_client(&instance).await;
+
+    for sql in [
+        "CREATE TABLE perm_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table' = 'true')",
+        "CREATE TABLE allow_left_1 (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'perm_phy')",
+        "CREATE TABLE allow_left_2 (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'perm_phy')",
+        "CREATE TABLE allow_right_1 (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'perm_phy')",
+        "CREATE TABLE allow_right_2 (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'perm_phy')",
+        "CREATE TABLE deny_secret (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'perm_phy')",
+        "INSERT INTO allow_left_1 (host, val, ts) VALUES ('h', 1, 0)",
+        "INSERT INTO allow_left_2 (host, val, ts) VALUES ('h', 2, 0)",
+        "INSERT INTO allow_right_1 (host, val, ts) VALUES ('h', 10, 0)",
+        "INSERT INTO allow_right_2 (host, val, ts) VALUES ('h', 20, 0)",
+        "INSERT INTO deny_secret (host, val, ts) VALUES ('h', 1000, 0)",
+    ] {
+        let res = client
+            .get(&format!("/v1/sql?db=public&sql={}", encode(sql)))
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "{sql}");
+    }
+
+    let dual_regex = r#"sum({__name__=~"allow_left_.*"}) + sum({__name__=~"allow_right_.*"})"#;
+    let restricted =
+        r#"sum({__name__=~"allow_left_.*|deny_secret"}) + sum({__name__=~"allow_right_.*"})"#;
+    let expected = json!({
+        "resultType": "matrix",
+        "result": [{"metric": {}, "values": [[0.0, "33.0"]]}]
+    });
+    for query in [dual_regex, restricted] {
+        let res = query_range(&client, query, true).await;
+        assert_eq!(res.status(), StatusCode::OK, "{query}");
+        let text = res.text().await;
+        assert!(
+            !text.contains("deny_secret") && !text.contains("1000"),
+            "{query}: {text}"
+        );
+        let body = serde_json::from_str::<PrometheusJsonResponse>(&text).unwrap();
+        assert_eq!(body.status, "success", "{query}: {:?}", body.error);
+        assert_eq!(
+            serde_json::to_value(&body.data).unwrap(),
+            expected,
+            "{query}"
+        );
+        assert!(
+            executes_fused_series(&observer.take_plan()),
+            "{query} did not execute the native fused-series route"
+        );
+    }
+
+    let static_denied =
+        r#"deny_secret + {__name__=~"allow_left_.*"} + {__name__=~"allow_right_.*"}"#;
+    assert_denied(&client, static_denied, true, static_denied).await;
+
+    checker.deny_operation.store(true, Ordering::Relaxed);
+    assert_denied(&client, dual_regex, true, "denied operation").await;
+    checker.deny_operation.store(false, Ordering::Relaxed);
+
+    let unresolvable = r#"sum({__name__=~"allow_left_.*"}) + info(allow_left_1, {__schema__="public", version="v1"})"#;
+    assert_denied(&client, unresolvable, true, unresolvable).await;
+
+    assert_denied(&client, dual_regex, false, "legacy dual regex").await;
+
+    let bare = r#"{__name__=~"allow_left_.*|deny_secret"}"#;
+    assert_denied(&client, bare, true, "native bare selector").await;
+
+    instance.guard.remove_all().await;
 }
 
 async fn prom_client(instance: &tests_integration::standalone::GreptimeDbStandalone) -> TestClient {
