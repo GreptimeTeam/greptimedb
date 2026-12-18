@@ -866,6 +866,32 @@ mod tests {
                 "{client_value} without a query ID"
             );
         }
+
+        // Empty or non-UUID remote query IDs must never enable BulkOnce even when
+        // the policy extension matches the raw string.
+        for invalid_id in ["", "not-a-uuid"] {
+            let mut wire = api::v1::QueryContext::from(&QueryContext::with("greptime", "public"));
+            wire.extensions.insert(
+                REMOTE_QUERY_ID_EXTENSION_KEY.to_string(),
+                invalid_id.to_string(),
+            );
+            wire.extensions.insert(
+                SCAN_READ_POLICY_EXTENSION_KEY.to_string(),
+                format!("bulk_once:{invalid_id}"),
+            );
+            assert_eq!(
+                ScanReadPolicy::Default,
+                read_policy_from_wire(wire.clone()),
+                "invalid remote_query_id={invalid_id:?}"
+            );
+
+            let invalid_ctx = QueryContext::try_from(wire).unwrap();
+            assert_eq!(
+                ScanReadPolicy::Default,
+                scan_read_policy(&with_bulk_once_scans(&invalid_ctx)),
+                "with_bulk_once_scans with invalid remote_query_id={invalid_id:?}"
+            );
+        }
     }
 
     #[test]

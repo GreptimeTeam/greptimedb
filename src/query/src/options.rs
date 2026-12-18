@@ -391,7 +391,7 @@ pub fn remote_dyn_filter_pushdown_enabled_from_extensions(
 /// Frontends that do not reserve the key forward it from clients. They do reserve the
 /// remote query ID, so only an internal query can carry the matching one.
 fn bulk_once_extension(query_ctx: &QueryContext) -> Option<String> {
-    let remote_query_id = query_ctx.remote_query_id()?;
+    let remote_query_id = query_ctx.remote_query_id_value()?;
     Some(format!("bulk_once:{remote_query_id}"))
 }
 
