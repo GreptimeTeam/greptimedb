@@ -1,0 +1,25 @@
+tests-fuzz/targets/ddl/fuzz_repartition_metric_table.rs
+  s_15b02f1dcfa7d3::t_f6d0ddf1d13d4e 62,466-468,470-471,475-509,553-556,566-567
+.github/workflows/integration.yml
+  s_15b02f1dcfa7d3::t_f6d0ddf1d13d4e 667-681
+tests-fuzz/src/validator/row.rs
+  s_15b02f1dcfa7d3::t_f6d0ddf1d13d4e 157-172
+tests-fuzz/targets/ddl/fuzz_repartition_table.rs
+  s_15b02f1dcfa7d3::t_f6d0ddf1d13d4e 506-509,514-515
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1d90450c16db0b48a07ca8c838f4891a8292b589",
+  "prompts": {},
+  "sessions": {
+    "s_15b02f1dcfa7d3": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28387-ec5b-7810-b5d4-239c801898ff",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
