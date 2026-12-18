@@ -2345,7 +2345,7 @@ fn subtree_aggregate_operands(prom_expr: &PromExpr) -> bool {
         let PromExpr::Binary(binary) = inner else {
             return false;
         };
-        // A set operation keeps one side's samples rather than answering a value from both.
+        // The composition binder has no set-operator kernel, so planning both sides would only decline.
         if binary.op.is_set_operator() {
             return false;
         }
