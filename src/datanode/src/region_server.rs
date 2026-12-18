@@ -5182,6 +5182,8 @@ mod tests {
             let retry = server.handle_request(logical, drop_request()).await;
             assert_eq!(0, retry.unwrap().affected_rows);
             mito.stop().await.unwrap();
+            // Mito leaves the WAL running, so end it before the next one opens the same objects.
+            wal.crash().await;
 
             let (_wal, mito, metric, server) = start(true).await;
             assert!(metric.loaded_logical_regions(physical).is_empty());
@@ -5240,10 +5242,14 @@ mod tests {
             .filter_map(|(id, saved)| saved.map(|_| id))
             .collect::<Vec<_>>();
         assert_eq!(vec![ready], claimed);
+        assert!(matches!(
+            region_map.get(&ready).unwrap().value(),
+            RegionEngineWithStatus::Deregistering(_)
+        ));
         region_map.insert(ready, RegionEngineWithStatus::Ready(metric.clone()));
 
-        // A physical drop without force fails while logical regions remain.
-        server
+        // The engine rejects a physical drop without force while logical regions remain.
+        let err = server
             .handle_request(
                 physical,
                 RegionRequest::Drop(RegionDropRequest {
@@ -5254,6 +5260,7 @@ mod tests {
             )
             .await
             .unwrap_err();
+        assert_eq!(StatusCode::InvalidArguments, err.status_code(), "{err:?}");
         assert!(matches!(
             region_map.get(&ready).unwrap().value(),
             RegionEngineWithStatus::Ready(_)
