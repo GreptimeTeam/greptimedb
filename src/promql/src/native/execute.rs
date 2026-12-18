@@ -1142,7 +1142,9 @@ impl HeldInput {
             }
             NativeChunk::Raw(chunk) => {
                 let mut allocations = Vec::new();
-                buffer_allocation(&chunk.primary_key, &mut allocations);
+                if let Some(key) = chunk.identity.primary_key() {
+                    buffer_allocation(key, &mut allocations);
+                }
                 buffer_allocation(chunk.time.as_buffer().inner(), &mut allocations);
                 sample_allocations_into(&chunk.fields, &mut allocations);
                 allocations.extend(table_allocations(&chunk.fields));
