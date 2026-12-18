@@ -1715,6 +1715,13 @@ impl CacheManager {
         self.range_result_cache.is_some()
     }
 
+    /// Returns the number of cached range-scan entries held by this manager.
+    pub fn range_result_cache_entry_count(&self) -> u64 {
+        self.range_result_cache
+            .as_ref()
+            .map_or(0, |cache| cache.entry_count())
+    }
+
     #[cfg(test)]
     pub(crate) fn range_result_cache_size(&self) -> usize {
         self.range_result_cache_size as usize

@@ -813,7 +813,16 @@ mod tests {
         );
         assert!(pages.known_file_size(hot, &ranges).await.is_some());
 
-        // A bulk-once read neither fills the page cache nor drops the hot pages.
+        // Replace the remote object with different same-length bytes so a
+        // bulk-once read cannot accidentally succeed by reading the warmed hot pages.
+        remote
+            .write("remote.parquet", b"SECOND".as_slice())
+            .await
+            .unwrap();
+        let updated_bytes = vec![Bytes::from_static(b"SEC"), Bytes::from_static(b"OND")];
+
+        // A bulk-once read bypasses the warmed hot pages, fills no cold pages,
+        // and leaves the warmed hot pages intact for default reads.
         let cold = new_id();
         for id in [hot, cold] {
             assert_eq!(
@@ -821,11 +830,18 @@ mod tests {
                     .fetch_bytes_with_cache(&ranges)
                     .await
                     .unwrap(),
-                remote_bytes
+                updated_bytes
             );
         }
         assert!(pages.known_file_size(cold, &ranges).await.is_none());
         assert!(pages.known_file_size(hot, &ranges).await.is_some());
+        assert_eq!(
+            fetch(hot, "remote.parquet", &enable_all)
+                .fetch_bytes_with_cache(&ranges)
+                .await
+                .unwrap(),
+            remote_bytes
+        );
 
         // It reads a file the write cache holds, without the remote copy.
         let warm = new_id();

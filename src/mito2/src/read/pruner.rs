@@ -245,9 +245,16 @@ impl PartitionPruner {
             .row_group_indices
             .iter()
             .all(|index| self.is_known_pruned(*index, &mut reader_metrics));
-        part_metrics.merge_reader_metrics(&reader_metrics, None);
         if pruned {
-            self.skip_partition_range(part_range, part_metrics);
+            for index in &range_meta.row_group_indices {
+                self.pruner.skip_file_range(*index, &mut reader_metrics);
+            }
+        }
+        if reader_metrics.filter_metrics.files_manifest_pruned > 0
+            || reader_metrics.metadata_mem_size != 0
+            || reader_metrics.num_range_builders != 0
+        {
+            part_metrics.merge_reader_metrics(&reader_metrics, None);
         }
         pruned
     }
@@ -264,7 +271,9 @@ impl PartitionPruner {
         for index in &range_meta.row_group_indices {
             self.pruner.skip_file_range(*index, &mut reader_metrics);
         }
-        part_metrics.merge_reader_metrics(&reader_metrics, None);
+        if reader_metrics.metadata_mem_size != 0 || reader_metrics.num_range_builders != 0 {
+            part_metrics.merge_reader_metrics(&reader_metrics, None);
+        }
     }
 
     fn is_known_pruned(&self, index: RowGroupIndex, reader_metrics: &mut ReaderMetrics) -> bool {

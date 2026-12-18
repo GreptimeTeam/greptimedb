@@ -261,24 +261,24 @@ async fn physical_export_distributed_roundtrip() {
     roundtrip(cluster.fe_instance()).await;
 }
 
-/// Number of region scans that missed the range result cache in this process.
-fn range_cache_loads() -> u64 {
-    let metrics = common_telemetry::dump_metrics().unwrap();
-    metrics
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("greptime_mito_range_cache_worker_events_total{event=\"started\"} ")
-        })
-        .map_or(0, |value| value.parse().unwrap())
+/// Number of cached range-scan entries across the given datanode cache managers.
+fn range_cache_entries(caches: &[mito2::cache::CacheManagerRef]) -> u64 {
+    caches
+        .iter()
+        .map(|cache| cache.range_result_cache_entry_count())
+        .sum()
 }
 
 /// Exports must not fill the range result cache, which the same scan from a query does.
-async fn export_bypasses_range_cache(instance: &Arc<Instance>) {
+async fn export_bypasses_range_cache(
+    instance: &Arc<Instance>,
+    caches: &[mito2::cache::CacheManagerRef],
+) {
     let destination = tempfile::tempdir_in(common_test_util::find_workspace_path(".")).unwrap();
     let (names, tables, physical) =
         create_metric_export_source_tables(instance, "phy", "sparse").await;
     sql(instance, &format!("ADMIN flush_table('{physical}')")).await;
-    let before = range_cache_loads();
+    let before = range_cache_entries(caches);
 
     let uri = url::Url::from_file_path(destination.path().join("copy.parquet")).unwrap();
     let output = sql(
@@ -308,11 +308,11 @@ async fn export_bypasses_range_cache(instance: &Arc<Instance>) {
         assert_eq!(summary.files, tables.len());
         assert_eq!(summary.rows, if tables.len() == 1 { 4 } else { 8 });
     }
-    assert_eq!(range_cache_loads(), before);
+    assert_eq!(range_cache_entries(caches), before);
 
     let rows = values(instance, &format!("SELECT * FROM \"{}\"", names[0])).await;
     assert_eq!(rows.len(), 4);
-    assert!(range_cache_loads() > before);
+    assert!(range_cache_entries(caches) > before);
 
     // The policy travels beside the plan and must leave the plan alone.
     let explain = format!("EXPLAIN SELECT * FROM {physical} ORDER BY __table_id");
@@ -340,7 +340,8 @@ async fn export_bypasses_range_cache_standalone() {
     let standalone = GreptimeDbStandaloneBuilder::new("export_range_cache")
         .build()
         .await;
-    export_bypasses_range_cache(standalone.fe_instance()).await;
+    let caches = [standalone.mito_engine.cache_manager()];
+    export_bypasses_range_cache(standalone.fe_instance(), &caches).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -356,7 +357,12 @@ async fn export_bypasses_range_cache_distributed() {
         )
         .build(false)
         .await;
-    export_bypasses_range_cache(cluster.fe_instance()).await;
+    let caches: Vec<_> = cluster
+        .datanode_instances
+        .values()
+        .map(|dn| dn.region_server().mito_engine().unwrap().cache_manager())
+        .collect();
+    export_bypasses_range_cache(cluster.fe_instance(), &caches).await;
 }
 
 fn database_export_request(directory: &std::path::Path) -> table::requests::CopyDatabaseRequest {
