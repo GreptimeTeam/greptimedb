@@ -266,7 +266,6 @@ where
 
     let encoder = DataRowEncoder::new(pg_schema.clone());
     let row_stream = RecordBatchRowStream::new(
-        query_ctx.clone(),
         pg_schema.clone(),
         schema.clone(),
         recordbatches_stream,
@@ -371,7 +370,6 @@ where
     };
 
     let row_stream = RecordBatchRowStream::new(
-        query_ctx.clone(),
         pg_schema.clone(),
         schema.clone(),
         recordbatches_stream,
@@ -572,10 +570,6 @@ impl ExtendedQueryHandler for PostgresServerHandlerInner {
         }
 
         let output = match sql_plan {
-            SqlPlan::Empty => {
-                // early return if query is empty
-                return Ok(Response::EmptyQuery);
-            }
             SqlPlan::Shortcut(query) => {
                 if let Some(mut resps) = fixtures::process(query, query_ctx.clone()) {
                     send_warning_opt(client, query_ctx).await?;

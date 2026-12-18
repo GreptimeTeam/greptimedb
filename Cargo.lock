@@ -14148,7 +14148,6 @@ dependencies = [
  "servers-api",
  "session",
  "simd-json",
- "simdutf8",
  "snafu 0.8.6",
  "snap",
  "sql",

@@ -457,27 +457,6 @@ pub(crate) fn parse_request_catalog_and_schema<B>(
     }
 }
 
-pub fn extract_catalog_and_schema<B>(request: &Request<B>) -> (String, String) {
-    // parse database from header
-    let dbname = request
-        .headers()
-        .get(GreptimeDbName::name())
-        // eat this invalid ascii error and give user the final IllegalParam error
-        .and_then(|header| header.to_str().ok())
-        .filter(|db| !db.is_empty())
-        .or_else(|| {
-            let query = request.uri().query().unwrap_or_default();
-            if is_influxdb_v2_request(request) {
-                extract_db_from_query(query).or_else(|| extract_bucket_from_query(query))
-            } else {
-                extract_db_from_query(query)
-            }
-        })
-        .unwrap_or(DEFAULT_SCHEMA_NAME);
-
-    parse_catalog_and_schema_from_db_string(dbname)
-}
-
 fn extract_timezone<B>(request: &Request<B>) -> Timezone {
     // parse timezone from header
     let timezone = request
@@ -1180,19 +1159,6 @@ pub(crate) mod tests {
         }
 
         Ok(req.body(()).unwrap())
-    }
-
-    #[test]
-    fn test_db_name_header() {
-        let http_api_version = crate::http::HTTP_API_VERSION;
-        let req = Request::builder()
-            .uri(format!("http://localhost/{http_api_version}/sql").as_str())
-            .header(GreptimeDbName::name(), "greptime-tomcat")
-            .body(())
-            .unwrap();
-
-        let db = extract_catalog_and_schema(&req);
-        assert_eq!(db, ("greptime".to_string(), "tomcat".to_string()));
     }
 
     #[test]
