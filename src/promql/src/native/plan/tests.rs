@@ -24,8 +24,8 @@ use super::{
     AggregateKind, AggregateStage, BoundAggregate, BoundInput, BoundInstant, BoundMap, BoundScalar,
     BoundVectorOp, BoundWindow, Grouping, InstantValue, MapOp, NativeExpr, NativeNode, NativeTree,
     NativeType, ParameterizedOp, aggregate_state_binding, duplicates_canonical_labels,
-    fused_output_tags, leaves_a_drop_to_the_storage_keys, native_node_supported,
-    reads_across_series, unifies_its_own_contributions,
+    fused_output_tags, isolated_candidate_ranking, leaves_a_drop_to_the_storage_keys,
+    native_node_supported, reads_across_series, unifies_its_own_contributions,
 };
 use crate::extension_plan::FieldKind;
 use crate::extension_plan::{FusedSeries, FusedSeriesBinding, InputLocality};
@@ -2716,6 +2716,52 @@ fn a_drop_the_labels_prove_is_counted_only_when_its_keys_do_not() {
         &single,
         false,
     ));
+}
+
+#[test]
+fn isolated_candidate_ranking_accepts_bottomk_grouping_and_fractional_or_sub_unit_k() {
+    let out = grid(0, 60_000, 4);
+    let candidate = |k, top, group| NativeNode {
+        expr: NativeExpr::Vector {
+            input: Box::new(instant_sample(input_with_fields(1), Arc::clone(&out))),
+            op: BoundVectorOp::TopK { k, top, group },
+        },
+        output: evaluated(fields(1), Arc::clone(&out)),
+    };
+    let ungrouped = || -> Grouping { Grouping::By(Arc::new([])) };
+    for (name, k, top, group) in [
+        ("topk(1)", 1.0, true, ungrouped()),
+        ("bottomk(1)", 1.0, false, ungrouped()),
+        (
+            "topk(1) by host",
+            1.0,
+            true,
+            Grouping::By(Arc::new(["host".into()])),
+        ),
+        (
+            "topk(1) without host",
+            1.0,
+            true,
+            Grouping::Without(Arc::new(["host".into()])),
+        ),
+        ("topk(1.5)", 1.5, true, ungrouped()),
+        ("topk(0.5)", 0.5, true, ungrouped()),
+    ] {
+        let node = candidate(k, top, group);
+        assert!(isolated_candidate_ranking(&node), "{name}");
+        assert!(node.validate().is_ok(), "{name}");
+    }
+    for (name, k) in [
+        ("NaN", f64::NAN),
+        ("+Inf", f64::INFINITY),
+        ("-Inf", f64::NEG_INFINITY),
+        ("2^63", 9_223_372_036_854_774_784.0),
+    ] {
+        assert!(
+            !isolated_candidate_ranking(&candidate(k, true, ungrouped())),
+            "{name}"
+        );
+    }
 }
 
 /// Grouped `topk(1)` and an aggregate can each produce more than one series, which a rewrite above

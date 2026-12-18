@@ -2078,23 +2078,35 @@ mod tests {
                 .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
                 .build(),
         );
-        let stmt = QueryLanguageParser::parse_promql(
-            &PromQuery {
-                query: "sum(rerouted_metric)".to_string(),
-                start: "300".to_string(),
-                end: "300".to_string(),
-                step: "1s".to_string(),
-                lookback: "300s".to_string(),
-                alias: None,
-            },
-            &query_ctx,
-        )
-        .unwrap();
-        let plan = engine
-            .planner()
-            .plan(&stmt, query_ctx.clone())
-            .await
+        let mut plans = Vec::new();
+        for query in ["sum(rerouted_metric)", "topk(1, rerouted_metric)"] {
+            let stmt = QueryLanguageParser::parse_promql(
+                &PromQuery {
+                    query: query.to_string(),
+                    start: "300".to_string(),
+                    end: "300".to_string(),
+                    step: "1s".to_string(),
+                    lookback: "300s".to_string(),
+                    alias: None,
+                },
+                &query_ctx,
+            )
             .unwrap();
+            let plan = engine
+                .planner()
+                .plan(&stmt, query_ctx.clone())
+                .await
+                .unwrap();
+            assert!(
+                !plan
+                    .display_indent()
+                    .to_string()
+                    .contains("RawSeriesSource"),
+                "{query}: {}",
+                plan.display_indent()
+            );
+            plans.push((query, plan));
+        }
         let topk_stmt = QueryLanguageParser::parse_promql(
             &PromQuery {
                 query: "topk(1, rate(rerouted_metric[5m]))".to_string(),
@@ -2122,18 +2134,22 @@ mod tests {
             .plan(&sql_stmt, query_ctx.clone())
             .await
             .unwrap();
-        for plan in [&plan, &topk_plan] {
-            assert!(
-                !plan
-                    .display_indent()
-                    .to_string()
-                    .contains("RawSeriesSource"),
-                "{}",
-                plan.display_indent()
-            );
-        }
+        assert!(
+            !topk_plan
+                .display_indent()
+                .to_string()
+                .contains("RawSeriesSource"),
+            "{}",
+            topk_plan.display_indent()
+        );
         let state = engine.engine_state().session_state();
-        for plan in [&plan, &topk_plan, &sql_plan] {
+        for (query, plan) in &plans {
+            state
+                .create_physical_plan(plan)
+                .await
+                .unwrap_or_else(|error| panic!("{query}: {error}"));
+        }
+        for plan in [&topk_plan, &sql_plan] {
             state.create_physical_plan(plan).await.unwrap();
         }
 
@@ -2154,7 +2170,17 @@ mod tests {
             .await
             .unwrap();
 
-        for plan in [&plan, &topk_plan, &sql_plan] {
+        for (query, plan) in &plans {
+            let error =
+                crate::error::Error::from(state.create_physical_plan(plan).await.unwrap_err());
+            assert_eq!(
+                error.status_code(),
+                StatusCode::RequestOutdated,
+                "{query}: {error}"
+            );
+            assert_eq!(error.retry_hint(), RetryHint::Retryable, "{query}: {error}");
+        }
+        for plan in [&topk_plan, &sql_plan] {
             let error =
                 crate::error::Error::from(state.create_physical_plan(plan).await.unwrap_err());
             assert_eq!(error.status_code(), StatusCode::RequestOutdated, "{error}");
@@ -2169,11 +2195,13 @@ mod tests {
             .invalidate(&[CacheIdent::TableId(1029)])
             .await
             .unwrap();
-        let error = state.create_physical_plan(&plan).await.unwrap_err();
-        assert!(
-            error.to_string().contains("Partition rule manager error"),
-            "{error}"
-        );
+        for (query, plan) in &plans {
+            let error = state.create_physical_plan(plan).await.unwrap_err();
+            assert!(
+                error.to_string().contains("Partition rule manager error"),
+                "{query}: {error}"
+            );
+        }
     }
 
     fn fused_node(plan: &LogicalPlan) -> Option<&promql::extension_plan::FusedSeries> {

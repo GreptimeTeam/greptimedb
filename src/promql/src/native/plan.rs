@@ -1582,6 +1582,82 @@ fn single_metric_name(node: &NativeNode, source_metrics: &[Option<Arc<str>>]) ->
     }
 }
 
+/// Whether `node` is a `topk` or `bottomk` with a fixed finite `k` below the int64 overflow ceiling
+/// over one bare instant selection of a raw source.
+///
+/// A per-partition ranking of disjoint whole series composes with a global ranking of the
+/// candidates: `topk(k, A ∪ B)` is `topk(k, topk(k, A) ∪ topk(k, B))`, and the same composition
+/// holds for `bottomk`, any grouping, a fractional `k` and a `k` below 1. This recognizes the
+/// candidate's expression shape only; commuting it needs the paired global ranking proved by
+/// [`paired_candidate_ranking`] as well. The shape carries no field kind, so the planner also
+/// checks the source and the statement's kind before placing it.
+pub fn isolated_candidate_ranking(node: &NativeNode) -> bool {
+    let NativeExpr::Vector {
+        input,
+        op: BoundVectorOp::TopK { k, .. },
+    } = &node.expr
+    else {
+        return false;
+    };
+    if !k.is_finite() || *k >= 9_223_372_036_854_774_784.0 {
+        return false;
+    }
+    let NativeExpr::Instant { input: raw, op } = &input.expr else {
+        return false;
+    };
+    let NativeExpr::Input(bound) = &raw.expr else {
+        return false;
+    };
+    op.value == InstantValue::Sample
+        && bound.source_index == 0
+        && raw
+            .output
+            .samples()
+            .is_some_and(|schema| schema.eval_grid.is_none())
+        && input
+            .output
+            .samples()
+            .is_some_and(|schema| schema.eval_grid.is_some() && schema.fields.len() == 1)
+        && node
+            .output
+            .samples()
+            .is_some_and(|schema| schema.eval_grid.is_some() && schema.fields.len() == 1)
+}
+
+/// Whether `final_node` is the global ranking of the isolated candidate `candidate`.
+///
+/// The final ranking must be the same fixed `topk` or `bottomk` over the evaluated vector the
+/// candidate answers, consuming that vector through its only direct source input, so ranking the
+/// candidates gives `topk(k, topk(k, x))` or `bottomk(k, bottomk(k, x))` and keeps the query's
+/// ranking. Expression shape or output format alone does not establish this pairing.
+pub fn paired_candidate_ranking(candidate: &NativeNode, final_node: &NativeNode) -> bool {
+    if !isolated_candidate_ranking(candidate) {
+        return false;
+    }
+    let NativeExpr::Vector {
+        op: candidate_op, ..
+    } = &candidate.expr
+    else {
+        return false;
+    };
+    let NativeExpr::Vector {
+        input,
+        op: final_op,
+    } = &final_node.expr
+    else {
+        return false;
+    };
+    if candidate_op != final_op {
+        return false;
+    }
+    let NativeExpr::Input(bound) = &input.expr else {
+        return false;
+    };
+    bound.source_index == 0
+        && bound.output == candidate.output
+        && final_node.output == candidate.output
+}
+
 /// Whether `node` reads the whole input vector at a point rather than one series at a time.
 ///
 /// Aggregates, vector-vector binaries, sets, `info`, vector operations, `scalar()`, per-point
