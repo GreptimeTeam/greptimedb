@@ -255,13 +255,10 @@ impl SpillBucket {
         let batch = decoder
             .decode(&mut messages)
             .context(error::ComputeArrowSnafu)?;
-        // Nothing may follow the batch but the end of the stream.
-        let next = decoder
-            .decode(&mut messages)
-            .context(error::ComputeArrowSnafu)?;
-        decoder.finish().context(error::ComputeArrowSnafu)?;
+        // The decoder stops after the batch, which nothing may follow but the end of
+        // the stream.
         batch
-            .filter(|batch| next.is_none() && batch.num_rows() == extent.size.rows)
+            .filter(|batch| messages.is_empty() && batch.num_rows() == extent.size.rows)
             .with_context(damaged)
     }
 
@@ -464,6 +461,52 @@ mod tests {
             lengths[1] < lengths[0] && lengths[2] < lengths[0],
             "{lengths:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn streams_with_more_than_one_end_are_rejected() {
+        let resources = TestResources::default();
+        let batch = message(300);
+        let size = RowGroupSize {
+            rows: 300,
+            ..Default::default()
+        };
+        for compression in COMPRESSIONS {
+            let bucket = bucket(&resources, compression).await;
+            let extent = bucket
+                .write(vec![charged(&resources, &batch).await], size)
+                .unwrap();
+            let path = bucket
+                .file
+                .lock()
+                .as_ref()
+                .unwrap()
+                .file
+                .path()
+                .unwrap()
+                .to_owned();
+            let stream = std::fs::read(&path).unwrap();
+            let messages = &stream[..stream.len() - END_OF_STREAM.len()];
+            for ends in [
+                [END_OF_STREAM, END_OF_STREAM].concat(),
+                [[0; 4].as_slice(), &END_OF_STREAM].concat(),
+            ] {
+                let damaged = [messages, &ends].concat();
+                let mut file = File::options().append(true).open(&path).unwrap();
+                file.write_all(&damaged).unwrap();
+                let offset = file.metadata().unwrap().len() - damaged.len() as u64;
+                let damaged = SpillExtent {
+                    offset,
+                    length: damaged.len() as u64,
+                    ..extent
+                };
+                assert!(
+                    bucket.read_extent(damaged).is_err(),
+                    "{compression:?} with ends {ends:?}"
+                );
+            }
+            assert_eq!(bucket.read_extent(extent).unwrap(), batch);
+        }
     }
 
     #[tokio::test]
