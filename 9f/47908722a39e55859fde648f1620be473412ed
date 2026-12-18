@@ -1,0 +1,206 @@
+.github/actions/github-script-tests/action.yml
+  h_623774b620da8e 40,42
+.github/scripts/metric-export-s3-bench.py
+  h_623774b620da8e 1-926
+.github/scripts/metric-export-s3-ops.py
+  h_623774b620da8e 1-330
+.github/scripts/tests/test_metric_export_s3_bench.py
+  h_623774b620da8e 1-893
+.github/workflows/metric-export-s3-bench.yml
+  h_623774b620da8e 1-297
+Cargo.lock
+  h_623774b620da8e 9136,10500,10502
+Cargo.toml
+  h_623774b620da8e 183
+config/config.md
+  h_623774b620da8e 216-217,221-222,739-740,744-745
+config/datanode.example.toml
+  h_623774b620da8e 669-671,674,693-706
+config/standalone.example.toml
+  h_623774b620da8e 933-935,938,957-970
+docs/how-to/metric-export-s3-bench.md
+  h_623774b620da8e 1-115
+src/cli/src/data.rs
+  h_623774b620da8e 21
+src/cli/src/data/export_v2/command.rs
+  h_623774b620da8e 921-923,927-937,2017-2075
+src/cli/src/data/import_v2.rs
+  h_623774b620da8e 42
+src/cli/src/data/import_v2/command.rs
+  h_623774b620da8e 41,69,230-233,295,298,300-302,306,308,310,728,733,812-904
+src/cli/src/data/import_v2/preflight.rs
+  h_623774b620da8e 1-350
+src/cli/src/data/schema_diff.rs
+  h_623774b620da8e 1-358
+src/cli/src/data/schema_export.rs
+  h_623774b620da8e 25,150,156,254
+src/cli/src/database.rs
+  h_623774b620da8e 109-112
+src/common/cache/src/sync_cache.rs
+  h_623774b620da8e 72-76
+src/common/datasource/src/error.rs
+  h_623774b620da8e 285-292,339
+src/common/datasource/src/lib.rs
+  h_623774b620da8e 24
+src/common/datasource/src/packed_writer.rs
+  h_623774b620da8e 23,30-33,35-36,52,71,126-129,131,135,205-207,213,216-231,244,344-350,372,378,396-417,435-436,470,488-568,587-588,594-596,720-986,1011,1148-1255,1343
+src/common/datasource/src/parquet_row_group.rs
+  h_623774b620da8e 1-1021
+src/common/datasource/src/parquet_writer.rs
+  h_623774b620da8e 15-16,26,32-34,44-48,64,102,115-116,132-135,142,171,183-186,188,197,199-313,317-318,321,324-325,352-353,357,371-378,388,393,446,628,635,678-683,841
+src/common/datasource/tests/row_group_memory.rs
+  h_623774b620da8e 1-166
+src/mito2/Cargo.toml
+  h_623774b620da8e 59,111
+src/mito2/src/cache.rs
+  h_623774b620da8e 24,59-61,742-746,752-765,770,779-781,814,855,871-873,905,930-932,958-960,975-977,991-993,1003-1005,1013-1015,1033,1051-1053,1069,1079,1096-1098,1123-1125,1145,1153-1155,1169-1171,1180-1182,1191-1193,1202-1204,1210-1211,1215-1217,1222-1226,1725-1731,3309-3431
+src/mito2/src/cache/columnar.rs
+  h_623774b620da8e 119-120,129-135,149,162,327,341-347,405-412,422,893-987
+src/mito2/src/cache/file_cache.rs
+  h_623774b620da8e 17,20,27-28,43,89-114,236,248-251,255,272-289,312-320,325-333,335-342,345-357,367-378,443,478-479,481-488,812,822,824-830,836,842-850,855-857,866-873,926-1000,1010-1041,1053-1059,1184-1185,1187,1435-1594
+src/mito2/src/cache/preload.rs
+  h_623774b620da8e 1-1527
+src/mito2/src/cache/range_cache.rs
+  h_623774b620da8e 128-133,299-304
+src/mito2/src/cache/write_cache.rs
+  h_623774b620da8e 34,77-78,84-108,142,765,778-792,1553-1556,1582-1590
+src/mito2/src/config.rs
+  h_623774b620da8e 30,151-153,155,167-179,280-281,396-403,497-512
+src/mito2/src/engine/edit_region_test.rs
+  h_623774b620da8e 16,21,26,32,49-51,446-740
+src/mito2/src/engine/index_build_test.rs
+  h_623774b620da8e 51,4647-4796
+src/mito2/src/engine/scan_test.rs
+  h_623774b620da8e 64,68,5417-5489
+src/mito2/src/engine/tail_replay_test.rs
+  h_623774b620da8e 3651-3653,3656-3657
+src/mito2/src/manifest/action.rs
+  h_623774b620da8e 411,422-424,428,435,445,452-453,1786,1797-1800,1840,1852,1855
+src/mito2/src/manifest/checkpointer.rs
+  h_623774b620da8e 69-71,75,77,81,83,87,157-159,163,370-372,386
+src/mito2/src/manifest/codec.rs
+  h_623774b620da8e 22,24,29,42,49,54-56,59-60,70,74,84,115,119,128,146-147,157,162,164-165,177,180,183-184,214-215,222,226-227,240,243,246-247
+src/mito2/src/metrics.rs
+  h_623774b620da8e 450-476
+src/mito2/src/read/pruner.rs
+  h_623774b620da8e 232-291,864
+src/mito2/src/read/range.rs
+  h_623774b620da8e 570-581
+src/mito2/src/read/range_cache.rs
+  h_623774b620da8e 478,1554-1764
+src/mito2/src/read/scan_region.rs
+  h_623774b620da8e 63-64,627-630,675,937,964,990,1136,1242,1303,1360,1541-1547,3486-3491
+src/mito2/src/read/seq_scan.rs
+  h_623774b620da8e 390-394,406-408,414-427,429-433
+src/mito2/src/read/series_scan/prepared/narthex.rs
+  h_623774b620da8e 25,152-170
+src/mito2/src/read/series_scan/prepared/tests.rs
+  h_623774b620da8e 82-172
+src/mito2/src/region/opener.rs
+  h_623774b620da8e 52,69,1201-1203,1210-1212,1314,1325
+src/mito2/src/remap_manifest.rs
+  h_623774b620da8e 27,29-32,34,92,94-95,104,110-111,115-117,122-123,862-866,868,870-871,875-876,879,881,883-886,888,898,906,909,911-913,946,1556-1557
+src/mito2/src/request.rs
+  h_623774b620da8e 1713
+src/mito2/src/series_index/artifact_writer.rs
+  h_623774b620da8e 17,86,91,187-188,191-219,239
+src/mito2/src/series_index/columnar/catalog.rs
+  h_623774b620da8e 56
+src/mito2/src/series_index/columnar/codec.rs
+  h_623774b620da8e 17-21,47-68,70-73,106-108,110-112,117-118,120-126,132,344-345,356-383,402-407,409-413,443-457,523-551
+src/mito2/src/series_index/columnar/tests.rs
+  h_623774b620da8e 54-80,247,255,263-287
+src/mito2/src/series_index/columnar/writer.rs
+  h_623774b620da8e 22,29-30,46,86-91,112,162,164,212,279-280,284-287,313,335,415,497-523,533,537,544,608-613,652-657,659-662,664-667,671-735
+src/mito2/src/series_index/columnar/writer/merge.rs
+  h_623774b620da8e 236,238,257
+src/mito2/src/series_index/identity.rs
+  h_623774b620da8e 209-252,256,261,369,384-424
+src/mito2/src/series_index/samples/writer.rs
+  h_623774b620da8e 97
+src/mito2/src/sst/index/bloom_filter/applier.rs
+  h_623774b620da8e 127-129,173,184-188,197,418
+src/mito2/src/sst/index/bloom_filter/applier/builder.rs
+  h_623774b620da8e 48,69,76-80,82,121
+src/mito2/src/sst/index/fulltext_index/applier.rs
+  h_623774b620da8e 222-228,728-730,754,759,768,923
+src/mito2/src/sst/index/fulltext_index/applier/builder.rs
+  h_623774b620da8e 112,133,140-144,146,184
+src/mito2/src/sst/index/inverted_index/applier.rs
+  h_623774b620da8e 130-132,186,199-203,212,363
+src/mito2/src/sst/index/inverted_index/applier/builder.rs
+  h_623774b620da8e 62,102,109-113,115,159
+src/mito2/src/sst/parquet/metadata.rs
+  h_623774b620da8e 27,60-61,63,347-376,381,385-399,401-403,405,430-484
+src/mito2/src/sst/parquet/push_decoder.rs
+  h_623774b620da8e 769-877
+src/mito2/src/sst/parquet/reader.rs
+  h_623774b620da8e 1079-1081,1164-1166,1255-1257,1346-1348,2787-2788,2829-2832,2880-2882
+src/mito2/src/worker.rs
+  h_623774b620da8e 353-357,753-757
+src/mito2/src/worker/handle_manifest.rs
+  h_623774b620da8e 31,42,51,54,483-494,593-596,598-605,607-610,612,614,616,1329
+src/mito2/src/worker/handle_remap.rs
+  h_623774b620da8e 248,261-265,267-270,272,277-286,348-349,355,400-401,406-408,415,418,420,525-526
+src/operator/AGENTS.md
+  h_623774b620da8e 15
+src/operator/Cargo.toml
+  h_623774b620da8e 25,27
+src/operator/src/statement.rs
+  h_623774b620da8e 105,157-158,216
+src/operator/src/statement/copy_table_to.rs
+  h_623774b620da8e 45,193-196,375-379,568,669,714,746,811,857
+src/operator/src/statement/export_database.rs
+  h_623774b620da8e 20,24,29,36,221-224,233,237,259,281,301-304,325-378
+src/operator/src/statement/export_logical_tables.rs
+  h_623774b620da8e 22-25,32,35,41-43,52,67-68,71-81,87,89-96,103-106,112-119,122-126,141,260,339,381,387-392,399,402,415,452-456,460,462-463,465-485,490,492,498-499,501-503,511,515-536,542-544,550-551
+src/operator/src/statement/export_logical_tables/demux.rs
+  h_623774b620da8e 1-551
+src/operator/src/statement/export_logical_tables/exporter.rs
+  h_623774b620da8e 1-3171
+src/operator/src/statement/export_logical_tables/memory.rs
+  h_623774b620da8e 1-1394
+src/operator/src/statement/export_logical_tables/spill.rs
+  h_623774b620da8e 1-720
+src/operator/src/statement/export_logical_tables/tests.rs
+  h_623774b620da8e 17,23-27,29,34-129,131,148-151,210,219,236-238,321-323,327-331,333,382-412,455-464,491,494,527-547,551,683,796-799,801-812,980-986,996,1005-1008,1028,1077-1080,1083,1092,1108,1139,1189,1221,1254-1260,1265,1275-1284,1286,1296,1299,1305-1307,1313-1316,1321-1322,1339-1341
+src/operator/src/statement/export_logical_tables/writers.rs
+  h_623774b620da8e 17-18,25,31,38-39,42-47,108-113
+src/query/src/dummy_catalog.rs
+  h_623774b620da8e 56,559,750,756,815-896
+src/query/src/optimizer/parallelize_scan.rs
+  h_623774b620da8e 25,104-110,242-245,250,279-314
+src/query/src/optimizer/test_util.rs
+  h_623774b620da8e 48,333-336,345-349
+src/query/src/options.rs
+  h_623774b620da8e 25-27,389-419
+src/servers/dashboard/VERSION
+  h_623774b620da8e 1
+src/servers/src/http/hints.rs
+  h_623774b620da8e 80,110-113,135-139
+src/session/src/hints.rs
+  h_623774b620da8e 37-39,46,81
+src/store-api/src/storage.rs
+  h_623774b620da8e 33-34
+src/store-api/src/storage/requests.rs
+  h_623774b620da8e 48-57,207-208,304-311,403-408
+tests-integration/src/cluster/transport.rs
+  h_623774b620da8e 40,59-60,65,110-119,124-125,275,280-283,287-290
+tests-integration/tests/export_logical_tables.rs
+  h_623774b620da8e 109-112,266-524
+tests-integration/tests/http.rs
+  h_623774b620da8e 5461-5462
+tests/compatibility/ci.toml
+  h_623774b620da8e 9
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9f47908722a39e55859fde648f1620be473412ed",
+  "prompts": {},
+  "humans": {
+    "h_623774b620da8e": {
+      "author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
