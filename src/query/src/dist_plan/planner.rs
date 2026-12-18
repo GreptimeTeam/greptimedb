@@ -53,6 +53,7 @@ use table::table_name::TableName;
 
 use crate::dist_plan::MaterializedInput;
 use crate::dist_plan::PredicateExtractor;
+use crate::dist_plan::commutativity::requires_single_region_route;
 use crate::dist_plan::materialize_broadcast_join::MaterializeBroadcastJoin;
 use crate::dist_plan::materialize_exec::MaterializeExec;
 use crate::dist_plan::merge_scan::{
@@ -387,17 +388,25 @@ impl ExtensionPlanner for DistExtensionPlanner {
                 .map(Some)
         };
 
+        let requires_single_region = requires_single_region_route(input_plan)?;
         if merge_scan.is_placeholder() || Self::requires_frontend_scan(input_plan)? {
             // Region plans resolve table names again and would lose a visibility-checked provider.
+            if requires_single_region {
+                return Err(DataFusionError::Plan(
+                    "a region-local PromQL plan cannot execute on the frontend".into(),
+                ));
+            }
             return fallback(input_plan).await;
         }
 
         let optimized_plan = input_plan;
-        // A raw source or a plan that requires whole-series routes only answers correctly on the
-        // regions, so a routing failure is returned rather than replaced by a local plan.
+        // A raw source, a region-local multi-scan pair or a plan that requires whole-series routes
+        // only answers correctly on the regions, so a routing failure is returned rather than
+        // replaced by a local plan.
         let requires_regions = matches!(input_plan, LogicalPlan::Extension(extension)
             if extension.node.as_any().is::<promql::extension_plan::RawSeriesSource>())
-            || requires_whole_series_routes(input_plan)?;
+            || requires_whole_series_routes(input_plan)?
+            || requires_single_region;
         let Some(table_name) = Self::extract_full_table_name(input_plan)? else {
             if requires_regions {
                 return Err(DataFusionError::Plan(
@@ -552,6 +561,11 @@ impl DistExtensionPlanner {
             .find_physical_table_route_with_id(table_info.table_id())
             .await
             .context(PartitionRuleManagerSnafu)?;
+        if requires_single_region_route(logical_plan)?
+            && !physical_route_single_region(physical_table_id, &physical_table_route.region_routes)
+        {
+            return Err(routes_changed_error(table_name));
+        }
         let all_regions = physical_table_route
             .region_routes
             .iter()
@@ -1090,6 +1104,14 @@ fn physical_regions_disjoint(
         }
     }
     true
+}
+
+/// Whether the complete physical route has exactly one region, which owns every row.
+fn physical_route_single_region(physical_table_id: TableId, routes: &[RegionRoute]) -> bool {
+    let [route] = routes else {
+        return false;
+    };
+    route.region.id.table_id() == physical_table_id
 }
 
 fn partition_column_types(table_info: &TableInfo) -> Vec<(String, ConcreteDataType)> {
