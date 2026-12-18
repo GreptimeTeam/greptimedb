@@ -176,6 +176,10 @@ impl IndexCreator for FulltextIndexer {
         Self::abort(self).await.map_err(BoxedError::new)
     }
 
+    fn skipped_targets(&self) -> Vec<IndexTarget> {
+        Self::skipped_targets(self).cloned().collect()
+    }
+
     fn memory_usage(&self) -> usize {
         Self::memory_usage(self)
     }

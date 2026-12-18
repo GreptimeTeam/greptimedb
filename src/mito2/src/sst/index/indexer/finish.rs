@@ -45,6 +45,11 @@ impl Indexer {
                         self.do_abort().await;
                         return IndexOutput::default();
                     }
+                    for target in active.creator.skipped_targets() {
+                        for kind in &active.kinds {
+                            self.skipped.push((*kind, target.clone()));
+                        }
+                    }
                     output.entries.extend(entries);
                 }
                 Err(err) => {
