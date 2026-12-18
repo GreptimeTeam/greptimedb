@@ -590,25 +590,6 @@ impl PromPlanner {
         }
     }
 
-    /// The unit of the time index the scan inside a prepared input reads, whether the input is that
-    /// scan or the source above it.
-    fn prepared_time_unit(&self, prepared: &LogicalPlan) -> Result<RawTimeUnit> {
-        let scan = match prepared {
-            LogicalPlan::TableScan(table_scan) => Some(table_scan),
-            prepared => prepared.inputs().into_iter().find_map(|input| match input {
-                LogicalPlan::TableScan(table_scan) => Some(table_scan),
-                _ => None,
-            }),
-        };
-        let Some(scan) = scan else {
-            return Err(DataFusionError::Internal(
-                "a prepared input has no table scan to read its time unit from".to_string(),
-            ))
-            .context(DataFusionPlanningSnafu);
-        };
-        Ok(RawTimeUnit::from(self.scan_time_unit(scan)?))
-    }
-
     /// Offers a statement root to the native route, including a TQL `AS` alias over the expression
     /// it names.
     ///
@@ -1455,7 +1436,13 @@ impl PromPlanner {
                             .iter()
                             .map(|field| field.name.to_string())
                             .collect();
-                        let time_unit = self.prepared_time_unit(&scan)?;
+                        let LogicalPlan::TableScan(table_scan) = &scan else {
+                            return Err(DataFusionError::Internal(
+                                "a discovered selector's scan is not a table scan".to_string(),
+                            ))
+                            .context(DataFusionPlanningSnafu);
+                        };
+                        let time_unit = RawTimeUnit::from(self.scan_time_unit(table_scan)?);
                         let source = LogicalPlan::Extension(Extension {
                             node: Arc::new(
                                 RawSeriesSource::try_new(
@@ -1507,6 +1494,11 @@ impl PromPlanner {
                     };
                     tags.sort();
                     tags.dedup();
+                    let published_fields = schema
+                        .fields
+                        .iter()
+                        .map(|field| field.name.to_string())
+                        .collect::<Vec<_>>();
                     // The union hands the node above it one unit, so it states the finest unit the
                     // discovered tables store their time indexes in. A source whose own unit is
                     // coarser is widened into it, beside its re-declaration and above its own
@@ -1516,24 +1508,12 @@ impl PromPlanner {
                     let sources = sources
                         .into_iter()
                         .map(|(source, redeclared, unit): (LogicalPlan, _, RawTimeUnit)| {
+                            let time_unit = (unit != union_unit).then_some((unit, union_unit));
                             let fields = match redeclared {
                                 Some(fields) => fields,
-                                None if unit == union_unit => return Ok(source),
-                                None => match &source {
-                                    LogicalPlan::Extension(extension) => extension
-                                        .node
-                                        .as_any()
-                                        .downcast_ref::<RawSeriesSource>()
-                                        .map(|source| source.fields().to_vec()),
-                                    _ => None,
-                                }
-                                .ok_or_else(|| {
-                                    DataFusionError::Internal(
-                                        "a discovered source has no value fields".to_string(),
-                                    )
-                                })?,
+                                None if time_unit.is_none() => return Ok(source),
+                                None => published_fields.clone(),
                             };
-                            let time_unit = (unit != union_unit).then_some((unit, union_unit));
                             let redeclare = FrameRedeclare::try_new(source, fields, time_unit)?;
                             Ok(LogicalPlan::Extension(Extension {
                                 node: Arc::new(redeclare),
