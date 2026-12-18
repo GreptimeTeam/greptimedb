@@ -115,7 +115,6 @@ impl WindowedSortPhysicalRule {
                     } else {
                         Arc::new(PartSortExec::try_new(
                             first_sort_expr.clone(),
-                            sort_exec.fetch(),
                             scanner_info.partition_ranges.clone(),
                             sort_input,
                         )?)
@@ -123,7 +122,6 @@ impl WindowedSortPhysicalRule {
 
                     let windowed_sort_exec = WindowedSortExec::try_new(
                         first_sort_expr.clone(),
-                        sort_exec.fetch(),
                         scanner_info.partition_ranges,
                         new_input,
                     )?;
