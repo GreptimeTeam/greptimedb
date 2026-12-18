@@ -233,9 +233,9 @@ impl MergeCursor {
 
     fn map_columns(&mut self, writer: &ColumnarWriter) -> Result<()> {
         for (tag, dict) in &self.block.tags {
-            let ordinal = *writer
+            let ordinal = writer
                 .ordinals
-                .get(&tag.column_id)
+                .get(tag.column_id)
                 .ok_or_else(|| invalid("unknown series tag in merge"))?;
             self.columns.push(ColumnMap::new(ordinal, dict));
         }

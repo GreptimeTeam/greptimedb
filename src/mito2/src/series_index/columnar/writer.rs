@@ -16,8 +16,6 @@
 
 mod merge;
 
-use std::collections::HashMap;
-
 pub(crate) use merge::MergeCursor;
 
 use async_trait::async_trait;
@@ -45,7 +43,7 @@ use crate::series_index::columnar::{
     ColumnarSeriesFormat, Part, TimeBounds, catalog, invalid, require,
 };
 use crate::series_index::format::FormatWriter;
-use crate::series_index::identity::visit_series_labels;
+use crate::series_index::identity::{TagOrdinals, visit_series_labels};
 use crate::series_index::writer::{tag_columns, validate_metadata};
 use crate::series_index::{
     MAX_TS_COLUMN, MIN_TS_COLUMN, MetricSeriesId, ROW_COUNT_COLUMN, TSID_COLUMN,
@@ -107,7 +105,7 @@ pub(crate) struct ColumnarWriter {
     tags: Vec<(u32, std::sync::Arc<str>)>,
     offsets: SparseOffsetsCache,
     buffer: Vec<u8>,
-    ordinals: HashMap<u32, usize>,
+    ordinals: TagOrdinals,
     last_key: Vec<u8>,
     block: SeriesBlock,
     leaves: Vec<Vec<Block>>,
@@ -157,11 +155,7 @@ impl ColumnarWriter {
                 committed: false,
                 upload: None,
             },
-            ordinals: tags
-                .iter()
-                .enumerate()
-                .map(|(i, (id, _))| (*id, i))
-                .collect(),
+            ordinals: TagOrdinals::new(tags.iter().map(|(id, _)| *id)),
             block: SeriesBlock {
                 columns: (0..tags.len()).map(|_| None).collect(),
                 ..Default::default()
