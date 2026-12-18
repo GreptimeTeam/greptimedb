@@ -515,12 +515,12 @@ fn get_influxdb_credentials<B>(request: &Request<B>) -> Result<Option<(Username,
             return Ok(None);
         };
 
-        let query_str = urlencoding::decode(query_str).context(UrlDecodeSnafu)?;
-
-        match extract_influxdb_user_from_query(&query_str) {
+        match extract_influxdb_user_from_query(query_str) {
             (None, None) => Ok(None),
             (Some(username), Some(password)) => {
-                Ok(Some((username.to_string(), password.to_string().into())))
+                let username = urlencoding::decode(username).context(UrlDecodeSnafu)?;
+                let password = urlencoding::decode(password).context(UrlDecodeSnafu)?;
+                Ok(Some((username.into_owned(), password.into_owned().into())))
             }
             _ => InvalidParameterSnafu {
                 reason: "influxdb auth: username and password must be provided together"
@@ -1243,6 +1243,17 @@ pub(crate) mod tests {
             extract_influxdb_user_from_query("p=4&u=123"),
             (Some("123"), Some("4"))
         );
+    }
+
+    #[test]
+    fn test_influxdb_query_credentials_decoded_per_param() {
+        let req = Request::builder()
+            .uri("http://127.0.0.1/v1/influxdb/write?db=public&u=gr%26eptime&p=pa%26ss%3D1")
+            .body(())
+            .unwrap();
+        let (username, password) = get_influxdb_credentials(&req).unwrap().unwrap();
+        assert_eq!(username, "gr&eptime");
+        assert_eq!(password.expose_secret(), "pa&ss=1");
     }
 
     #[test]
