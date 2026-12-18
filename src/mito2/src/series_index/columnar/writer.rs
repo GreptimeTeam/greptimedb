@@ -547,7 +547,7 @@ impl SeriesBlock {
             None
         };
         self.table_id = table_id;
-        self.value_bytes += values;
+        self.value_bytes = self.value_bytes.saturating_add(values);
         Ok(pending)
     }
 
