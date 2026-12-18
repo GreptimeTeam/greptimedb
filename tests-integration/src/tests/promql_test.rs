@@ -12154,151 +12154,6 @@ fn same_table_ignoring_expected_columns(query: &str) -> Vec<String> {
     columns
 }
 
-/// Partitioning picks where a same-table pair with `ignoring(device)` adds: the retained `host`
-/// partition admits the regional addition under `MergeScan`, while the ignored `device` partition
-/// keeps the addition on the frontend over the two regions.
-#[tokio::test(flavor = "multi_thread")]
-async fn native_promql_same_table_ignoring_addition_placement() {
-    common_telemetry::init_default_ut_logging();
-    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
-        "native_promql_same_table_ignoring_addition",
-    ))
-    .await;
-    let instance = standalone.fe_instance().clone();
-    seed_same_table_ignoring_addition_fixture(&instance).await;
-    let expected_rows = same_table_ignoring_expected_rows();
-
-    let host_query = SAME_TABLE_IGNORING_HOST_QUERY;
-    let sql = format!("TQL EVAL (5, 5, '1s') {host_query}");
-    observer.clear();
-    let (columns, rows) =
-        native_labelled_rows(native_tql_output(&instance, &sql, true).await).await;
-    assert_eq!(
-        columns,
-        same_table_ignoring_expected_columns(host_query),
-        "host split columns: {sql}"
-    );
-    assert_eq!(rows, expected_rows, "host split rows: {sql}");
-
-    let root = observer.root_plan();
-    let root_tree = display_plan_tree(&root);
-    let shape = native_plan_shape(&root);
-    assert_eq!(0, shape.fused, "host split frontend tree: {root_tree}");
-    assert_eq!(
-        vec![2],
-        shape.regions_per_scan,
-        "host split merge scan selects both host ranges: {root_tree}"
-    );
-    assert!(
-        observer.take_raw_sources().is_empty(),
-        "the regional addition reads no raw per-input source: {root_tree}"
-    );
-    let region_fused = observer
-        .region_plans()
-        .into_iter()
-        .find_map(|plan| find_plan_node(&plan, "FusedSeriesExec"))
-        .unwrap_or_else(|| {
-            panic!(
-                "the host-partitioned addition runs inside a region plan: {:?}",
-                observer
-                    .region_plans()
-                    .iter()
-                    .map(display_plan_tree)
-                    .collect::<Vec<_>>()
-            )
-        });
-    let region_fused_display = datafusion::physical_plan::displayable(region_fused.as_ref())
-        .indent(true)
-        .to_string();
-    assert!(
-        region_fused_display.contains("ignoring [device]"),
-        "the region-side fused node adds the ignored-label pair: {region_fused_display}"
-    );
-
-    let device_query = SAME_TABLE_IGNORING_DEVICE_QUERY;
-    let sql = format!("TQL EVAL (5, 5, '1s') {device_query}");
-    observer.clear();
-    let (columns, rows) =
-        native_labelled_rows(native_tql_output(&instance, &sql, true).await).await;
-    assert_eq!(
-        columns,
-        same_table_ignoring_expected_columns(device_query),
-        "device split columns: {sql}"
-    );
-    assert_eq!(rows, expected_rows, "device split rows: {sql}");
-
-    let root = observer.root_plan();
-    let root_tree = display_plan_tree(&root);
-    let fused = find_plan_node(&root, "FusedSeriesExec")
-        .unwrap_or_else(|| panic!("the device-partitioned pair adds on the frontend: {root_tree}"));
-    let mut region_inputs = Vec::new();
-    native_region_inputs(&root, &mut region_inputs);
-    assert_eq!(
-        2,
-        region_inputs.len(),
-        "the device-partitioned fallback reads one region input per selector occurrence: {root_tree}"
-    );
-    let region_sets = region_inputs
-        .iter()
-        .map(|input| {
-            let scan = input
-                .downcast_ref::<MergeScanExec>()
-                .expect("each region input is a merge scan");
-            scan.regions().to_vec()
-        })
-        .collect::<Vec<_>>();
-    assert!(
-        region_sets.iter().all(|regions| regions.len() == 1),
-        "each selector reads its own device region: {root_tree}"
-    );
-    assert_ne!(
-        region_sets[0][0], region_sets[1][0],
-        "the two operands come from different regions: {root_tree}"
-    );
-    let shape = native_plan_shape(&root);
-    assert_eq!(1, shape.fused, "device split frontend tree: {root_tree}");
-    assert!(
-        !observer.take_raw_sources().is_empty(),
-        "the frontend fallback reads raw series from the regions: {root_tree}"
-    );
-    let fused_display = datafusion::physical_plan::displayable(fused.as_ref())
-        .indent(true)
-        .to_string();
-    assert!(
-        fused_display.contains("ignoring [device]"),
-        "the frontend fused node adds the ignored-label pair: {fused_display}"
-    );
-
-    let host_explain = native_output_text(
-        native_tql_output(
-            &instance,
-            &format!("TQL EXPLAIN (5, 5, '1s') {host_query}"),
-            true,
-        )
-        .await,
-    )
-    .await;
-    assert!(host_explain.contains("MergeScanExec"), "{host_explain}");
-    assert!(
-        !host_explain.contains("FusedSeriesExec"),
-        "the host-partitioned addition is not a frontend node in the EXPLAIN plan: {host_explain}"
-    );
-    let device_explain = native_output_text(
-        native_tql_output(
-            &instance,
-            &format!("TQL EXPLAIN (5, 5, '1s') {device_query}"),
-            true,
-        )
-        .await,
-    )
-    .await;
-    assert!(
-        device_explain.contains("FusedSeriesExec"),
-        "the device-partitioned fallback adds in the frontend EXPLAIN plan: {device_explain}"
-    );
-    assert!(device_explain.contains("MergeScanExec"), "{device_explain}");
-}
-
 /// Two-datanode TCP acceptance for where the same-table `ignoring(device)` addition runs: inside
 /// each `host` region, or on the frontend over two independent `device` region streams.
 #[tokio::test(flavor = "multi_thread")]
@@ -12401,7 +12256,27 @@ async fn distributed_native_promql_same_table_ignoring_addition_placement() {
             "the datanode {datanode_id} region-side fused node adds the ignored-label pair: \
              {region_fused_display}"
         );
+        assert!(
+            datanode_observers[index].take_raw_sources().is_empty(),
+            "datanode {datanode_id} fuses the host-partitioned addition without reading a raw \
+             per-input source: {frontend_tree}"
+        );
     }
+
+    let host_explain = native_output_text(
+        native_tql_output(
+            &instance,
+            &format!("TQL EXPLAIN (5, 5, '1s') {host_query}"),
+            true,
+        )
+        .await,
+    )
+    .await;
+    assert!(host_explain.contains("MergeScanExec"), "{host_explain}");
+    assert!(
+        !host_explain.contains("FusedSeriesExec"),
+        "the host-partitioned addition is not a frontend node in the EXPLAIN plan: {host_explain}"
+    );
 
     let device_query = SAME_TABLE_IGNORING_DEVICE_QUERY;
     let sql = format!("TQL EVAL (5, 5, '1s') {device_query}");
@@ -12484,7 +12359,27 @@ async fn distributed_native_promql_same_table_ignoring_addition_placement() {
              {:?}",
             observed.iter().map(display_plan_tree).collect::<Vec<_>>()
         );
+        assert!(
+            !datanode_observers[index].take_raw_sources().is_empty(),
+            "datanode {datanode_id} hands the frontend fallback its device region's raw series: \
+             {frontend_tree}"
+        );
     }
+
+    let device_explain = native_output_text(
+        native_tql_output(
+            &instance,
+            &format!("TQL EXPLAIN (5, 5, '1s') {device_query}"),
+            true,
+        )
+        .await,
+    )
+    .await;
+    assert!(
+        device_explain.contains("FusedSeriesExec"),
+        "the device-partitioned fallback adds in the frontend EXPLAIN plan: {device_explain}"
+    );
+    assert!(device_explain.contains("MergeScanExec"), "{device_explain}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
