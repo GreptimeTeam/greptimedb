@@ -21847,19 +21847,20 @@ async fn native_promql_subquery_frame_placement_answers_a_plain_metric() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The rollup cache over the widened allowlist.
+// The rollup cache over the widened shapes.
 //
-// The allowlist above decides which shapes a window may evaluate; the frontend's rollup cache is
-// what asks for those windows. It keeps one value per request shape and grid phase, holding the
-// contiguous span of output points that shape's reads filled, and serves a request from it only
-// from the request's first point on. The differentials below drive a cache-enabled instance
-// through the Prometheus range endpoint and compare every request the cache serves with the same
-// request bypassed (`nocache=1`), which runs the original plan over the whole span: a shape is
-// covered when the cache answers the rows the original plan answers, not when it agrees with
-// itself.
+// The window shapes above decide which expressions a window may evaluate; the frontend's
+// rollup cache is what asks for those windows. It keeps one value per request shape and grid
+// phase, holding the contiguous span of output points that shape's reads filled, and serves a
+// request from it only from the request's first point on. The differentials below drive a
+// cache-enabled instance through the Prometheus range endpoint and compare every request the
+// cache serves with the same request bypassed (`nocache=1`), which runs the original plan over
+// the whole span: a shape is covered when the cache answers the rows the original plan answers,
+// not when it agrees with itself.
 // ---------------------------------------------------------------------------------------------
 
-const ROLLUP_CACHE_TABLE: &str = "rollup_cache_allowlist";
+const ROLLUP_CACHE_TABLE: &str = "rollup_cache_shapes";
+const ROLLUP_CACHE_SECOND_TABLE: &str = "rollup_cache_second";
 /// The differential grid: one point a minute for an hour and a half, starting on a minute bound.
 const ROLLUP_CACHE_START_MS: i64 = 1_700_000_400_000;
 const ROLLUP_CACHE_STEP_MS: i64 = 60_000;
@@ -22051,12 +22052,12 @@ async fn rollup_cache_standalone(name: &str) -> crate::standalone::GreptimeDbSta
         .await
 }
 
-/// The widened allowlist end to end: every shape below is served by the rollup cache, and what it
+/// The widened shapes end to end: every shape below is served by the rollup cache, and what it
 /// serves is the rows the original plan answers.
 #[tokio::test(flavor = "multi_thread")]
-async fn rollup_cache_answers_the_widened_allowlist_like_the_original_plan() {
+async fn rollup_cache_answers_the_widened_shapes_like_the_original_plan() {
     common_telemetry::init_default_ut_logging();
-    let instance = rollup_cache_standalone("rollup_cache_allowlist").await;
+    let instance = rollup_cache_standalone("rollup_cache_shapes").await;
     let frontend = instance.fe_instance().clone();
     let cache = frontend
         .promql_rollup_cache()
@@ -22142,10 +22143,20 @@ async fn rollup_cache_serves_a_sliding_request_like_the_original_plan() {
         .promql_rollup_cache()
         .expect("the test instance installs the cache")
         .clone();
-    execute_all(&frontend, &rollup_cache_setup(), QueryContext::arc()).await;
+    let setup = rollup_cache_setup();
+    execute_all(&frontend, &setup, QueryContext::arc()).await;
+    execute_all(
+        &frontend,
+        &setup.replace(ROLLUP_CACHE_TABLE, ROLLUP_CACHE_SECOND_TABLE),
+        QueryContext::arc(),
+    )
+    .await;
     let app = prometheus_http_app(&frontend);
 
-    let query = format!("avg_over_time({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}])");
+    let query = format!(
+        "avg(avg_over_time({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}])) + \
+         max(max_over_time({ROLLUP_CACHE_SECOND_TABLE}[{ROLLUP_CACHE_RANGE}]))"
+    );
     let query = query.as_str();
     // The cold span, the span the request slides to, the union of the two, and the slide again on
     // a grid half a step later.

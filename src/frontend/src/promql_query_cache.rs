@@ -85,7 +85,7 @@ pub enum QueryRoute {
 /// The schema is a key dimension because a table can change its schema while keeping its
 /// id: the metric engine alters a table in place when a new label appears, so a span
 /// filled before the ALTER and one read after it hold different rows under the same
-/// `table_id`, and a hit of the first must never be merged with a fill of the second.
+/// source table ids, and a hit of the first must never be merged with a fill of the second.
 ///
 /// The arrow schema is the comparison itself: `Field` and `Schema` compare and hash the
 /// same name, type, nullability and metadata, and both sort a metadata map's keys before
@@ -141,9 +141,9 @@ fn text_bytes(text: &str) -> u64 {
 /// would let one request answer another's points, which is why the list is
 /// exhaustive rather than minimal.
 ///
-/// The query text and source table are redacted in [`fmt::Debug`], since a query
-/// name and its selectors can carry tenant data; the alias and the read preference
-/// are not query text and are printed.
+/// The query text and source table names are redacted in [`fmt::Debug`], since a
+/// query name and its selectors can carry tenant data; the alias and the read
+/// preference are not query text and are printed.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct QueryIdentity {
     /// The tenant the query runs as.
@@ -154,14 +154,15 @@ pub struct QueryIdentity {
     pub schema: String,
     /// The query text exactly as the caller wrote it.
     pub query: String,
-    /// The expression's named source table, without catalog or schema.
-    pub source_table: String,
-    /// The id of the table [`QueryIdentity::source_table`] resolved to.
+    /// Every named source table the expression reads, sorted by name, each paired
+    /// with the id its name resolved to, without catalog or schema.
     ///
     /// A name alone does not identify the data: a table dropped and created again
     /// under the same name is a different table with different rows, so a span
     /// keyed on the name would answer one table's points from another's rows.
-    pub table_id: TableId,
+    /// Every source contributes its pair, so two expressions reading different
+    /// source sets never share spans.
+    pub source_tables: Vec<(String, TableId)>,
     /// The evaluation step, in milliseconds.
     ///
     /// A span keyed on one grid must never be served to another, so the step is a
@@ -183,11 +184,11 @@ pub struct QueryIdentity {
     pub route: QueryRoute,
     /// The output schema of the plan the spans were read from.
     ///
-    /// Two requests over one table can carry the same `table_id` and still answer
-    /// differently shaped rows, because an ALTER changes the schema in place. The
-    /// dimension is what keeps the spans of one shape from answering the other, and it
-    /// is the plan's own output schema, so a request cannot declare a shape it does not
-    /// produce.
+    /// Two requests over one source set can carry the same table ids and still
+    /// answer differently shaped rows, because an ALTER changes the schema in
+    /// place. The dimension is what keeps the spans of one shape from answering the
+    /// other, and it is the plan's own output schema, so a request cannot declare a
+    /// shape it does not produce.
     pub output_schema: PlanSchema,
     /// The optional output alias of a PromQL statement
     /// (`QueryStatement::Promql(_, alias)`).
@@ -207,31 +208,38 @@ pub struct QueryIdentity {
 impl QueryIdentity {
     /// The heap bytes the key's text holds, which is what an entry is charged for it.
     fn key_bytes(&self) -> u64 {
-        [
+        let bytes = [
             Some(&self.tenant),
             Some(&self.catalog),
             Some(&self.schema),
             Some(&self.query),
-            Some(&self.source_table),
             self.alias.as_ref(),
             self.read_preference.as_ref(),
         ]
         .into_iter()
         .flatten()
         .map(|text| text_bytes(text))
-        .fold(self.output_schema.bytes(), u64::saturating_add)
+        .fold(self.output_schema.bytes(), u64::saturating_add);
+        self.source_tables
+            .iter()
+            .map(|(name, _)| text_bytes(name))
+            .fold(bytes, u64::saturating_add)
     }
 }
 
 impl fmt::Debug for QueryIdentity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let source_tables = self
+            .source_tables
+            .iter()
+            .map(|(_, table_id)| (REDACTED_QUERY, table_id))
+            .collect::<Vec<_>>();
         f.debug_struct("QueryIdentity")
             .field("tenant", &self.tenant)
             .field("catalog", &self.catalog)
             .field("schema", &self.schema)
             .field("query", &REDACTED_QUERY)
-            .field("source_table", &REDACTED_QUERY)
-            .field("table_id", &self.table_id)
+            .field("source_tables", &source_tables)
             .field("step_ms", &self.step_ms)
             .field("lookback_ms", &self.lookback_ms)
             .field("route", &self.route)
@@ -1302,7 +1310,7 @@ mod tests {
     #[test]
     fn a_non_windowable_expression_bypasses_the_cache() {
         let cache = cache();
-        let stmt = stmt_from("http_requests_total + other_metric", HEAD_MS, 10, STEP_MS);
+        let stmt = stmt_from("http_requests_total offset 1m", HEAD_MS, 10, STEP_MS);
         assert_eq!(
             cache.plan(&stmt, at(LATER_MS)),
             Err(BypassReason::NotWindowable)
@@ -1319,6 +1327,22 @@ mod tests {
         assert!(
             printed.contains(&TABLE_ID.to_string()),
             "the table id is part of the key, so it is printed: {printed}"
+        );
+
+        let multi = QueryIdentity {
+            source_tables: vec![
+                ("http_requests_total".to_string(), TABLE_ID),
+                ("request_duration_seconds".to_string(), TABLE_ID + 1),
+            ],
+            ..identity()
+        };
+        let printed = format!("{multi:?}");
+        assert!(!printed.contains("http_requests_total"));
+        assert!(!printed.contains("request_duration_seconds"));
+        assert!(printed.contains(REDACTED_QUERY));
+        assert!(
+            printed.contains(&(TABLE_ID + 1).to_string()),
+            "every source table id is printed: {printed}"
         );
     }
 
@@ -1801,7 +1825,7 @@ mod tests {
         // Dropping the table and creating it again under the same name leaves the request
         // otherwise identical and changes only the id the name resolves to.
         let recreated = Arc::new(QueryIdentity {
-            table_id: RECREATED_TABLE_ID,
+            source_tables: vec![("http_requests_total".to_string(), RECREATED_TABLE_ID)],
             ..identity()
         });
         let cover = cache.cover(&recreated, resident, Instant::now());
@@ -1815,6 +1839,44 @@ mod tests {
             "the span of the table that still exists is untouched"
         );
         assert_eq!(1, served(&cache, resident).slices().len());
+    }
+
+    #[test]
+    fn a_span_of_another_secondary_table_incarnation_is_another_entry() {
+        let cache = cache();
+        let resident = span(HEAD_MS, SPAN_STEPS);
+        let sources = |secondary_id| {
+            vec![
+                ("http_requests_total".to_string(), TABLE_ID),
+                ("request_duration_seconds".to_string(), secondary_id),
+            ]
+        };
+        let original = Arc::new(QueryIdentity {
+            source_tables: sources(TABLE_ID + 1),
+            ..identity()
+        });
+        cache.publish(&original, filled(resident));
+
+        // Only the secondary source is created again under its name: the primary
+        // source and every other dimension stay the same.
+        let recreated = Arc::new(QueryIdentity {
+            source_tables: sources(RECREATED_TABLE_ID),
+            ..identity()
+        });
+        let cover = cache.cover(&recreated, resident, Instant::now());
+        assert!(
+            cover.slices().is_empty(),
+            "the secondary source's other incarnation answers nothing"
+        );
+        assert_eq!(1, cache.entry_count());
+        assert_eq!(
+            1,
+            cache
+                .cover(&original, resident, Instant::now())
+                .slices()
+                .len(),
+            "the original source set is untouched"
+        );
     }
 
     #[test]
@@ -1893,7 +1955,7 @@ mod tests {
         let cache = PromqlRollupCache::new(tiny);
         for index in 0..6u32 {
             let identity = Arc::new(QueryIdentity {
-                table_id: TABLE_ID + index,
+                source_tables: vec![("http_requests_total".to_string(), TABLE_ID + index)],
                 ..identity()
             });
             cache.publish(&identity, filled(span(HEAD_MS, SPAN_STEPS)));
@@ -1929,6 +1991,23 @@ mod tests {
             long_weight - short_weight,
             u64::try_from(selector.len() - identity().query.len()).unwrap(),
             "the entry is charged every byte the key's text holds"
+        );
+
+        let multi_source = QueryIdentity {
+            source_tables: vec![
+                ("http_requests_total".to_string(), TABLE_ID),
+                ("request_duration_seconds".to_string(), TABLE_ID + 1),
+            ],
+            ..identity()
+        };
+        let multi_weight = u64::from(
+            value_weight(&multi_source, Some(&fill), None)
+                .expect("the multi-source key fits a weight"),
+        );
+        assert_eq!(
+            multi_weight - short_weight,
+            u64::try_from("request_duration_seconds".len()).unwrap(),
+            "every source table name is charged"
         );
     }
 
