@@ -162,7 +162,7 @@ impl CandidateRuns {
             .unwrap_or_else(|| Arc::from([]))
     }
 
-    /// Returns every candidate in key order. Their charge stays in `reservation`.
+    /// Returns one candidate per ID in strictly increasing order, including in append mode. Their charge stays in `reservation`.
     pub(crate) fn into_sorted(mut self, reservation: &MemoryReservation) -> Result<Vec<Candidate>> {
         self.finish_run(reservation)?;
         self.collapse(reservation)?;

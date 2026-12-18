@@ -180,13 +180,7 @@ impl TryFrom<&CompactionRegion> for CompactionContext {
             existing_indexes: &[],
         }));
         Ok(Self {
-            series_indexes: region
-                .current_version
-                .ssts
-                .series_indexes()
-                .values()
-                .cloned()
-                .collect(),
+            series_indexes: Arc::default(),
             region_id: region.region_id,
             region_options: region.region_options.clone(),
             version_options: region.current_version.options.clone(),
@@ -514,6 +508,14 @@ async fn invoke_sst_hook(
 }
 
 impl CompactionContext {
+    /// Pin only indexes the prepared reader can open for this unit, before
+    /// dropping the version that supplied both samples and label owners.
+    pub(crate) fn pin_series(&mut self, region: &CompactionRegion, inputs: &[FileHandle]) {
+        self.series_indexes = region.current_version.ssts.series_indexes().values()
+            .filter(|file| inputs.iter().any(|input| crate::sst::file::overlaps(&file.time_range(), &input.time_range())))
+            .cloned().collect();
+    }
+
     /// Missing sketch implementations must not block compaction after a downgrade.
     fn warn_missing_index_handlers<'a>(&self, inputs: impl Iterator<Item = &'a FileHandle>) {
         self.index_registry.warn_missing_compaction_handlers(
@@ -1177,7 +1179,8 @@ where
                 encode_runtime: EncodeRuntime::Compact,
             };
             let merger = self.merger.clone();
-            let context = context.clone();
+            let mut context = context.clone();
+            context.pin_series(compaction_region, &output.inputs);
             let uncommitted = self.uncommitted.clone();
             let cancellation = self.cancel_token.clone();
             let fut = async move {

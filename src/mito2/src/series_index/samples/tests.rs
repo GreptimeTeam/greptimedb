@@ -4154,7 +4154,7 @@ async fn ipc_id_selection_interns_one_prefix_per_series() {
         .await
         .unwrap()
         .read(SamplesReadRequest {
-            keys: Some(Arc::new(SampleKeySelection::from_iter(ids))),
+            keys: Some(Arc::new(SampleKeySelection::from_sorted_ids(ids))),
             page_batches: true,
             start: Some(1),
             ..full_request()
@@ -4339,7 +4339,7 @@ async fn narthex_id_layout_and_legacy_selection(#[values(false, true)] ipc_pages
         }
         let reader = format.reader(store.clone(), handle).await.unwrap();
         let mut req = full_request();
-        req.keys = Some(Arc::new(SampleKeySelection::from_iter([id])));
+        req.keys = Some(Arc::new(SampleKeySelection::from_sorted_ids([id])));
         let batches = reader
             .read(req)
             .unwrap()

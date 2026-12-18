@@ -103,21 +103,14 @@ impl FromIterator<ExactSeriesKey> for SampleKeySelection {
     }
 }
 
-impl FromIterator<MetricSeriesId> for SampleKeySelection {
-    fn from_iter<T: IntoIterator<Item = MetricSeriesId>>(keys: T) -> Self {
-        let mut ids: Vec<_> = keys.into_iter().collect();
-        if !ids.is_sorted() {
-            ids.sort_unstable();
-        }
-        ids.dedup();
-        Self {
-            keys: BTreeSet::new(),
-            ids: ids.into_boxed_slice(),
-        }
-    }
-}
-
 impl SampleKeySelection {
+    /// IDs must be strictly increasing in (table ID, TSID) order.
+    pub(crate) fn from_sorted_ids(ids: impl IntoIterator<Item = MetricSeriesId>) -> Self {
+        let ids: Box<[_]> = ids.into_iter().collect();
+        debug_assert!(ids.windows(2).all(|w| w[0] < w[1]));
+        Self { keys: BTreeSet::new(), ids }
+    }
+
     pub(crate) fn by_id(&self) -> bool {
         self.keys.is_empty()
     }

@@ -935,16 +935,13 @@ impl ColumnarPreparedSource {
         let stream = async_stream::try_stream! {
             let _reservation = reservation;
             if range.is_empty() { return; }
-            // All sample readers share the same sorted ID slice.
+            // Slicing the result of CandidateRuns::into_sorted preserves strict ID order.
             let selection = MemoryConsumer::new("ColumnarSamplesSelection").register(&scan_pool);
             let sample_candidates = if samples.is_empty() { &[] } else { &candidates[range.clone()] };
             let selection_bytes = sample_candidates.len()
                 * std::mem::size_of::<MetricSeriesId>();
             selection.try_grow(selection_bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
-            let keys = Arc::new(sample_candidates
-                .iter()
-                .map(|candidate| candidate.key)
-                .collect::<SampleKeySelection>());
+            let keys = Arc::new(SampleKeySelection::from_sorted_ids(sample_candidates.iter().map(|candidate| candidate.key)));
             let mut sources = Vec::<RawInputStream>::new();
             for source in samples.iter() {
                 let candidates = candidates.clone();
@@ -1150,20 +1147,25 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
         range: Range<usize>,
     ) -> std::result::Result<SendableRawSeriesStream, BoxedError> {
         let direct = self.direct_raw_output();
-        let mut output = self.read_output(range, direct).map_err(BoxedError::new)?;
+        let mut output = self.read_output(range.clone(), direct).map_err(BoxedError::new)?;
         let candidates = self.candidates.clone();
         let reservation = self.reservation.clone();
         let raw = self.raw.clone();
         let chunks = async_stream::try_stream! {
             let _reservation = reservation;
             let mut pending: Option<RawSeriesChunk> = None;
-            let attach = |mut chunk: RawSeriesChunk| {
+            // Output is ordered by ID. Some candidates have no visible samples.
+            let mut remaining = &candidates[range];
+            let mut attach = |mut chunk: RawSeriesChunk| {
                 let SeriesIdentity::Metric(id) = chunk.identity else {
                     return Err(BoxedError::new(invalid("expected metric identity")));
                 };
-                let ordinal = candidates.binary_search_by_key(&id, |c| c.key)
-                    .map_err(|_| BoxedError::new(invalid("unknown merged series identity")))?;
-                chunk.metric = Some(candidates[ordinal].metric.clone()
+                while remaining.first().is_some_and(|c| c.key < id) {
+                    remaining = &remaining[1..];
+                }
+                let candidate = remaining.first().filter(|c| c.key == id)
+                    .ok_or_else(|| BoxedError::new(invalid("unknown merged series identity")))?;
+                chunk.metric = Some(candidate.metric.clone()
                     .ok_or_else(|| BoxedError::new(invalid("missing series labels")))?);
                 Ok(chunk)
             };
