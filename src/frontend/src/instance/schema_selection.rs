@@ -27,7 +27,7 @@ use sql::ast::{Ident, ObjectName, ObjectNamePart, ObjectNamePartExt, normalize_i
 use sql::statements::comment::CommentObject;
 use sql::statements::copy::{Copy, CopyDatabase};
 use sql::statements::statement::Statement;
-use sql::util::{extract_tables_from_statement_checked, visit_query_table_names_mut};
+use sql::util::{extract_tables_from_statement_checked, visit_statement_read_table_names_mut};
 
 use crate::error::{
     CatalogSnafu, Error, ExternalSnafu, InvalidSqlSnafu, PermissionSnafu, Result,
@@ -204,12 +204,14 @@ fn bare_table_name(name: &ObjectName) -> Option<String> {
 fn visit_read_table_names_mut(stmt: &mut Statement, mut visit: impl FnMut(&mut ObjectName)) {
     match stmt {
         Statement::DescribeTable(desc) => visit(desc.name_mut()),
-        Statement::Query(query) => visit_query_table_names_mut(query, visit),
-        Statement::DeclareCursor(cursor) => visit_query_table_names_mut(&mut cursor.query, visit),
         Statement::Explain(explain) => visit_read_table_names_mut(&mut explain.statement, visit),
-        Statement::CreateView(view) => visit_read_table_names_mut(&mut view.query, visit),
-        Statement::Copy(Copy::CopyQueryTo(copy)) => {
-            visit_read_table_names_mut(&mut copy.query, visit)
+        Statement::Query(_)
+        | Statement::Insert(_)
+        | Statement::Delete(_)
+        | Statement::DeclareCursor(_)
+        | Statement::CreateView(_)
+        | Statement::Copy(Copy::CopyQueryTo(_)) => {
+            visit_statement_read_table_names_mut(stmt, visit)
         }
         _ => {}
     }
