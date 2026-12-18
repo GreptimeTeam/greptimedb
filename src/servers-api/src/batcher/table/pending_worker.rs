@@ -81,6 +81,7 @@ pub(in crate::batcher::table) fn start_worker(
         let mut flushes: Vec<JoinHandle<()>> = Vec::new();
         let mut shutdown_rx = shutdown.subscribe();
         let mut closing = false;
+        let mut shutting_down = false;
         let idle_timer = sleep_until(Instant::now() + idle_timeout);
         tokio::pin!(idle_timer);
         loop {
@@ -92,7 +93,7 @@ pub(in crate::batcher::table) fn start_worker(
                             let next_identity = BatchIdentity::new(&batch);
                             if identity.as_ref().is_some_and(|identity| *identity != next_identity) {
                                 if let Some(old) = drain_batch(&mut pending, None)
-                                    && let Some(task) = spawn_flush(old, &flush_limiter, inserter.clone(), notifier.clone()).await {
+                                    && let Some(task) = dispatch_flush(old, shutting_down, &flush_limiter, inserter.clone(), notifier.clone()).await {
                                     flushes.push(task);
                                 }
                                 // Finish writes from the previous table definition before switching.
@@ -126,17 +127,25 @@ pub(in crate::batcher::table) fn start_worker(
                     idle_timer.as_mut().reset(Instant::now() + idle_timeout);
                     None
                 }
-                _ = shutdown_rx.recv() => {
-                    if let Some(batch) = drain_batch(&mut pending, None) {
-                        flush_batch(batch, inserter.clone(), notifier.clone()).await;
-                    }
-                    break;
+                _ = shutdown_rx.recv(), if !shutting_down => {
+                    // Queued submissions were already admitted, and some may be
+                    // acknowledged. Drain them; `None` flushes the remainder.
+                    rx.close();
+                    closing = true;
+                    shutting_down = true;
+                    None
                 }
             };
             if let Some(batch) = batch {
                 flushes.retain(|task| !task.is_finished());
-                if let Some(task) =
-                    spawn_flush(batch, &flush_limiter, inserter.clone(), notifier.clone()).await
+                if let Some(task) = dispatch_flush(
+                    batch,
+                    shutting_down,
+                    &flush_limiter,
+                    inserter.clone(),
+                    notifier.clone(),
+                )
+                .await
                 {
                     flushes.push(task);
                 }
@@ -165,12 +174,18 @@ fn drain_batch(
     })
 }
 
-async fn spawn_flush(
+/// Flushes inline during shutdown instead of waiting behind in-flight flushes for a permit.
+async fn dispatch_flush(
     batch: Batch,
+    shutting_down: bool,
     limiter: &FlushLimiter,
     inserter: Arc<Inserter>,
     notifier: FlowNotifier,
 ) -> Option<JoinHandle<()>> {
+    if shutting_down {
+        flush_batch(batch, inserter, notifier).await;
+        return None;
+    }
     match limiter.acquire().await {
         Ok(permit) => Some(spawn_global(async move {
             let _permit = permit;

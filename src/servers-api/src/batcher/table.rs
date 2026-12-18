@@ -906,6 +906,10 @@ mod tests {
 
     impl WorkerTest {
         async fn new(max_rows: usize, max_flushes: usize) -> Self {
+            Self::with_capacity(max_rows, max_flushes, 1).await
+        }
+
+        async fn with_capacity(max_rows: usize, max_flushes: usize, capacity: usize) -> Self {
             let backend = prepare_mocked_backend().await;
             let partitions = create_partition_rule_manager(backend.clone()).await;
             let (entered_tx, entered) = mpsc::unbounded_channel();
@@ -932,7 +936,7 @@ mod tests {
             let table = Arc::new(new_test_table_info(1, "table_1", [1, 2, 3].into_iter()));
             let key = batch_key_from_ctx(&table.name, &QueryContext::arc());
             let workers = Arc::new(WorkerRegistry::new());
-            let (tx, rx) = mpsc::channel(1);
+            let (tx, rx) = mpsc::channel(capacity);
             workers.get_or_insert_with(key.clone(), || tx.clone()).await;
             let (shutdown, _) = broadcast::channel(1);
             start_worker(
@@ -971,6 +975,23 @@ mod tests {
             changed_schema: bool,
             table_info: TableInfoRef,
         ) -> oneshot::Receiver<common_query::WriteProgress> {
+            let response_rx = self.enqueue(count, changed_schema, table_info).await;
+            // With capacity one, this proves the submitted command was dequeued.
+            drop(
+                timeout(WORKER_TIMEOUT, self.tx.reserve())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+            response_rx
+        }
+
+        async fn enqueue(
+            &self,
+            count: usize,
+            changed_schema: bool,
+            table_info: TableInfoRef,
+        ) -> oneshot::Receiver<common_query::WriteProgress> {
             let mut input = rows(1);
             input.rows = vec![input.rows[0].clone(); count];
             let mut batch = rows_to_record_batch(&input, &self.table).unwrap();
@@ -996,13 +1017,6 @@ mod tests {
                 }))
                 .await
                 .unwrap();
-            // With capacity one, this proves the submitted command was dequeued.
-            drop(
-                timeout(WORKER_TIMEOUT, self.tx.reserve())
-                    .await
-                    .unwrap()
-                    .unwrap(),
-            );
             response_rx
         }
 
@@ -1165,5 +1179,44 @@ mod tests {
             .unwrap()
             .into_result()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_drains_queued_submissions() {
+        const QUEUED: usize = 16;
+        const MAX_ROWS: usize = QUEUED + 2;
+        let mut worker = WorkerTest::with_capacity(MAX_ROWS, 2, QUEUED + 1).await;
+        let first = worker.enqueue(MAX_ROWS, false, worker.table.clone()).await;
+        let first_release = worker.entered().await;
+        // The schema change parks the worker on the in-flight flush, so later
+        // submissions stay queued until shutdown is already pending.
+        let mut receivers = vec![worker.enqueue(1, true, worker.table.clone()).await];
+        timeout(WORKER_TIMEOUT, async {
+            while worker.tx.capacity() != worker.tx.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        for _ in 0..QUEUED {
+            receivers.push(worker.enqueue(1, true, worker.table.clone()).await);
+        }
+        worker.shutdown.send(()).unwrap();
+        first_release.send(()).unwrap();
+        worker.entered().await.send(()).unwrap();
+        timeout(WORKER_TIMEOUT, first)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_result()
+            .unwrap();
+        for receiver in receivers {
+            let progress = timeout(WORKER_TIMEOUT, receiver)
+                .await
+                .unwrap()
+                .expect("queued submission was dropped on shutdown");
+            assert_eq!(1, progress.into_result().unwrap());
+        }
+        worker.stopped().await;
     }
 }
