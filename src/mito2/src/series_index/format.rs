@@ -93,9 +93,6 @@ impl TableIdSelection {
 
     /// Whether the inclusive table-ID span covers at least one admitted ID.
     pub(crate) fn intersects(&self, first: u32, last: u32) -> bool {
-        if first > last {
-            return false;
-        }
         match self {
             Self::Unrestricted => true,
             Self::Empty => false,

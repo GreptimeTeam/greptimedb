@@ -535,16 +535,20 @@ mod tests {
         TestEnv, flush_region, sparse_metric_create_request, sparse_metric_put,
     };
 
-    #[test]
-    fn table_id_in_list_extracts_exact_table_restriction_for_both_expression_forms() {
-        use datafusion_common::ScalarValue;
-
-        let schema = Schema::new(vec![
+    fn series_schema() -> Schema {
+        Schema::new(vec![
             Field::new(TABLE_ID_COLUMN, DataType::UInt32, false),
             Field::new(TSID_COLUMN, DataType::UInt64, false),
             Field::new(ROW_COUNT_COLUMN, DataType::UInt64, false),
             Field::new("tag_0", DataType::Utf8, true),
-        ]);
+        ])
+    }
+
+    #[test]
+    fn table_id_in_list_extracts_exact_table_restriction_for_both_expression_forms() {
+        use datafusion_common::ScalarValue;
+
+        let schema = series_schema();
         let table_id = col(TABLE_ID_COLUMN);
         let raw_in = table_id
             .clone()
@@ -597,12 +601,7 @@ mod tests {
 
     #[test]
     fn table_id_in_list_does_not_widen_equality_in_either_order() {
-        let schema = Schema::new(vec![
-            Field::new(TABLE_ID_COLUMN, DataType::UInt32, false),
-            Field::new(TSID_COLUMN, DataType::UInt64, false),
-            Field::new(ROW_COUNT_COLUMN, DataType::UInt64, false),
-            Field::new("tag_0", DataType::Utf8, true),
-        ]);
+        let schema = series_schema();
         let table_id = col(TABLE_ID_COLUMN);
         let equality = table_id.clone().eq(lit(7u32));
         let in_list = table_id

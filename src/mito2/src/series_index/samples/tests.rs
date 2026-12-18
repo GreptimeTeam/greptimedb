@@ -555,20 +555,8 @@ async fn cached_sample_tails_resolve_parts_in_the_current_directory() {
         .unwrap();
     store.delete(&source).await.unwrap();
 
-    let reads = Arc::new(Mutex::new(Vec::new()));
-    let observed = reads.clone();
-    let store = store.layer(
-        MockLayerBuilder::default()
-            .reader_factory(Arc::new(move |path, _, inner| {
-                Box::new(RecordingRead {
-                    inner,
-                    path: path.into(),
-                    reads: observed.clone(),
-                })
-            }))
-            .build()
-            .unwrap(),
-    );
+    let (layer, reads) = recording_layer(|_| {});
+    let store = store.layer(layer);
     let reader =
         reader::SamplesReader::open_cached(store, handle, other_dir, strategy.columnar_metadata())
             .await
@@ -1452,7 +1440,6 @@ async fn table_id_in_list_skips_unrelated_sample_parts_and_keeps_rows(#[case] ip
         &[batch(&meta, &input, false)],
     )
     .await;
-    let manifest = manifest(&store, &handle).await;
     let allowed = TableIdSelection::only([3, 1]);
     let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
     let all = reader
@@ -1488,6 +1475,7 @@ async fn table_id_in_list_skips_unrelated_sample_parts_and_keeps_rows(#[case] ip
     assert_eq!(expected_keys, keys);
 
     if !ipc_pages {
+        let manifest = manifest(&store, &handle).await;
         assert_eq!(3, manifest.files.len());
         let foreign = manifest
             .files
@@ -1501,18 +1489,7 @@ async fn table_id_in_list_skips_unrelated_sample_parts_and_keeps_rows(#[case] ip
             .filter(|part| part.first.table_id != 2)
             .map(|part| sample_part_path(&handle, part.part_id))
             .collect();
-        let reads = Arc::new(Mutex::new(Vec::new()));
-        let observed = reads.clone();
-        let layer = MockLayerBuilder::default()
-            .reader_factory(Arc::new(move |path, _, inner| {
-                Box::new(RecordingRead {
-                    inner,
-                    path: path.into(),
-                    reads: observed.clone(),
-                })
-            }))
-            .build()
-            .unwrap();
+        let (layer, reads) = recording_layer(|_| {});
         let reader = format.reader(store.layer(layer), handle).await.unwrap();
         reads.lock().unwrap().clear();
         let mut request = full_request();
@@ -1884,10 +1861,12 @@ async fn overlaps_selected_sample_reads(#[case] ipc_pages: bool) {
     assert_eq!(collect_rows(&batches), expected);
 }
 
+type ReadLog = Arc<Mutex<Vec<(String, mock::BytesRange)>>>;
+
 struct RecordingRead {
     inner: oio::Reader,
     path: String,
-    reads: Arc<Mutex<Vec<(String, mock::BytesRange)>>>,
+    reads: ReadLog,
 }
 impl mock::Read for RecordingRead {
     async fn open(
@@ -1902,6 +1881,24 @@ impl mock::Read for RecordingRead {
         self.inner.read(range).await
     }
 }
+
+fn recording_layer(on_reader: impl Fn(&str) + Send + Sync + 'static) -> (mock::MockLayer, ReadLog) {
+    let reads: ReadLog = Arc::new(Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            on_reader(path);
+            Box::new(RecordingRead {
+                inner,
+                path: path.into(),
+                reads: observed.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
+    (layer, reads)
+}
+
 #[rstest::rstest]
 #[case::object_store(false)]
 #[case::direct_upload(true)]
@@ -1933,18 +1930,7 @@ async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges(#[ca
     let bytes = store.read(&path).await.unwrap().to_bytes();
     let groups = part_groups(&bytes);
     assert_eq!(4, groups.len());
-    let reads = Arc::new(Mutex::new(Vec::new()));
-    let observed = reads.clone();
-    let layer = MockLayerBuilder::default()
-        .reader_factory(Arc::new(move |path, _, inner| {
-            Box::new(RecordingRead {
-                inner,
-                path: path.into(),
-                reads: observed.clone(),
-            })
-        }))
-        .build()
-        .unwrap();
+    let (layer, reads) = recording_layer(|_| {});
     let reader = format
         .reader(store.clone().layer(layer), handle.clone())
         .await
@@ -2133,18 +2119,7 @@ async fn selective_reads_pin_the_artifact() {
         )],
     )
     .await;
-    let reads = Arc::new(Mutex::new(Vec::new()));
-    let observed = reads.clone();
-    let layer = MockLayerBuilder::default()
-        .reader_factory(Arc::new(move |path, _, inner| {
-            Box::new(RecordingRead {
-                inner,
-                path: path.into(),
-                reads: observed.clone(),
-            })
-        }))
-        .build()
-        .unwrap();
+    let (layer, reads) = recording_layer(|_| {});
     let tail_size = sample_parts(&handle)[0].tail_size;
     let reader = format
         .reader(store.layer(layer), handle.clone())
@@ -2917,31 +2892,14 @@ async fn batches_column_io_reuses_readers_and_releases_reservations() {
     };
     let part_size = samples.parts[0].file_size;
     let tail_size = samples.parts[0].tail_size;
-    let reads = Arc::new(Mutex::new(Vec::new()));
     let creations = Arc::new(AtomicUsize::new(0));
-    let observed = reads.clone();
     let opened = creations.clone();
-    let reader = format
-        .reader(
-            store.layer(
-                MockLayerBuilder::default()
-                    .reader_factory(Arc::new(move |path, _, inner| {
-                        if path.ends_with(".samples") {
-                            opened.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Box::new(RecordingRead {
-                            inner,
-                            path: path.into(),
-                            reads: observed.clone(),
-                        })
-                    }))
-                    .build()
-                    .unwrap(),
-            ),
-            handle,
-        )
-        .await
-        .unwrap();
+    let (layer, reads) = recording_layer(move |path| {
+        if path.ends_with(".samples") {
+            opened.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let reader = format.reader(store.layer(layer), handle).await.unwrap();
     reads.lock().unwrap().clear();
     let left = reader.read(full_request()).unwrap().try_collect::<Vec<_>>();
     let right = reader.read(full_request()).unwrap().try_collect::<Vec<_>>();
@@ -3021,31 +2979,14 @@ async fn boundary_blocks_fetch_remaining_columns_only_for_selected_rows() {
     ];
     let handle = build(&format, &store, m.clone(), &[batch(&m, &input, false)]).await;
     assert_eq!(2, manifest(&store, &handle).await.files.len());
-    let reads = Arc::new(Mutex::new(Vec::new()));
     let creations = Arc::new(AtomicUsize::new(0));
-    let observed = reads.clone();
     let opened = creations.clone();
-    let reader = format
-        .reader(
-            store.layer(
-                MockLayerBuilder::default()
-                    .reader_factory(Arc::new(move |path, _, inner| {
-                        if path.ends_with(".samples") {
-                            opened.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Box::new(RecordingRead {
-                            inner,
-                            path: path.into(),
-                            reads: observed.clone(),
-                        })
-                    }))
-                    .build()
-                    .unwrap(),
-            ),
-            handle,
-        )
-        .await
-        .unwrap();
+    let (layer, reads) = recording_layer(move |path| {
+        if path.ends_with(".samples") {
+            opened.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let reader = format.reader(store.layer(layer), handle).await.unwrap();
     reads.lock().unwrap().clear();
     let mut empty = full_request();
     empty.start = Some(1);
@@ -3104,26 +3045,8 @@ async fn series_read_windows_are_bounded_and_gap_rows_are_not_returned() {
         .map(|id| (1, id, 0, 1, 1, Some(id)))
         .collect::<Vec<_>>();
     let handle = build(&format, &store, m.clone(), &[batch(&m, &input, false)]).await;
-    let reads = Arc::new(Mutex::new(Vec::new()));
-    let observed = reads.clone();
-    let reader = format
-        .reader(
-            store.layer(
-                MockLayerBuilder::default()
-                    .reader_factory(Arc::new(move |path, _, inner| {
-                        Box::new(RecordingRead {
-                            inner,
-                            path: path.into(),
-                            reads: observed.clone(),
-                        })
-                    }))
-                    .build()
-                    .unwrap(),
-            ),
-            handle,
-        )
-        .await
-        .unwrap();
+    let (layer, reads) = recording_layer(|_| {});
+    let reader = format.reader(store.layer(layer), handle).await.unwrap();
     reads.lock().unwrap().clear();
     let all = reader
         .read(full_request())
@@ -3572,20 +3495,8 @@ async fn aligned_payload_cache_reuses_gap_bytes_across_readers() {
         &[batch(&m, &input, false)],
     )
     .await;
-    let reads = Arc::new(Mutex::new(Vec::new()));
-    let observed = reads.clone();
-    let store = store.layer(
-        MockLayerBuilder::default()
-            .reader_factory(Arc::new(move |path, _, inner| {
-                Box::new(RecordingRead {
-                    inner,
-                    path: path.into(),
-                    reads: observed.clone(),
-                })
-            }))
-            .build()
-            .unwrap(),
-    );
+    let (layer, reads) = recording_layer(|_| {});
+    let store = store.layer(layer);
     let strategy = CacheStrategy::EnableAll(Arc::new(
         CacheManager::builder()
             .page_cache_size(1024 * 1024)
@@ -3777,20 +3688,8 @@ async fn narthex_prepared_discovery_empty_projection_skips_payload() {
     )
     .await;
     let (_, framing, _, _) = root_page(&store, &handle).await;
-    let reads = Arc::new(Mutex::new(Vec::new()));
-    let observed = reads.clone();
-    let store = store.layer(
-        MockLayerBuilder::default()
-            .reader_factory(Arc::new(move |path, _, inner| {
-                Box::new(RecordingRead {
-                    inner,
-                    path: path.into(),
-                    reads: observed.clone(),
-                })
-            }))
-            .build()
-            .unwrap(),
-    );
+    let (layer, reads) = recording_layer(|_| {});
+    let store = store.layer(layer);
     let reader = reader::SamplesReader::open(store, handle, REGION_DIR)
         .await
         .unwrap();

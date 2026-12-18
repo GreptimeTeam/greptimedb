@@ -916,7 +916,7 @@ fn series_pushdown_preserves_predicate_semantics() {
     let (request, accepted) = series_read_request(&schema, &conjuncts);
     assert_eq!(vec![false], accepted);
     assert!(request.filters.is_empty());
-    assert!(request.table_ids.contains(10) && request.table_ids.contains(20));
+    assert!(request.table_ids.is_unrestricted());
     // A conjunct the reader cannot apply exactly is kept for the residual filters.
     let unsupported = Expr::Not(Box::new(col("tag").eq(lit("alpha"))));
     let predicate = Predicate::new(vec![unsupported]);
