@@ -93,6 +93,8 @@ use sql::statements::create::trigger::CreateTrigger;
 use sql::statements::create::{
     CreateExternalTable, CreateFlow, CreateTable, CreateTableLike, CreateView, Partitions,
 };
+#[cfg(feature = "enterprise")]
+use sql::statements::drop::UndropTable;
 use sql::statements::statement::Statement;
 use sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, UnaryOperator,
@@ -129,6 +131,21 @@ use crate::expr_helper::{self, RepartitionRequest, RepartitionSource};
 use crate::statement::StatementExecutor;
 use crate::statement::show::create_partitions_stmt;
 use crate::utils::{to_executor_context, to_executor_context_with_origin_frontend};
+
+/// A validated tombstone whose identity cannot change between authorization and submission.
+#[cfg(feature = "enterprise")]
+#[derive(Debug)]
+pub struct PreparedUndropTable {
+    info: TableInfo,
+}
+
+#[cfg(feature = "enterprise")]
+impl PreparedUndropTable {
+    /// Returns the dropped table's original metadata for authorization.
+    pub fn table_info(&self) -> &TableInfo {
+        &self.info
+    }
+}
 
 /// Options shared by SQL DDL submission paths.
 #[derive(Debug, Clone, Copy)]
@@ -1723,18 +1740,35 @@ impl StatementExecutor {
         Ok(Output::new_with_affected_rows(0))
     }
 
+    /// Resolves the dropped table before the frontend checks its permissions.
+    #[cfg(feature = "enterprise")]
+    pub async fn prepare_undrop_table(
+        &self,
+        stmt: &UndropTable,
+        query_ctx: &QueryContextRef,
+    ) -> Result<PreparedUndropTable> {
+        let (catalog, schema, table) = table_idents_to_full_name(stmt.table_name(), query_ctx)
+            .map_err(BoxedError::new)
+            .context(ExternalSnafu)?;
+        resolve_dropped_table(
+            &self.table_metadata_manager,
+            &TableName::new(catalog, schema, table),
+        )
+        .await
+    }
+
+    /// Submits the authorized table ID without resolving its name again.
     #[cfg(feature = "enterprise")]
     #[tracing::instrument(skip_all)]
     pub async fn undrop_table(
         &self,
-        table_name: TableName,
+        prepared: PreparedUndropTable,
         query_context: QueryContextRef,
     ) -> Result<Output> {
         execute_undrop_table(
-            &self.table_metadata_manager,
             &self.procedure_executor,
             &self.cache_invalidator,
-            table_name,
+            prepared,
             query_context,
         )
         .await
@@ -3308,27 +3342,45 @@ fn convert_value(
 }
 
 #[cfg(feature = "enterprise")]
-async fn execute_undrop_table(
+async fn resolve_dropped_table(
     table_metadata_manager: &TableMetadataManagerRef,
-    procedure_executor: &ProcedureExecutorRef,
-    cache_invalidator: &CacheInvalidatorRef,
-    table_name: TableName,
-    query_context: QueryContextRef,
-) -> Result<Output> {
+    table_name: &TableName,
+) -> Result<PreparedUndropTable> {
     // Undropping restores a table definition and could resurrect a
     // pre-canonical shape of a DDL-reserved table; rejected like CREATE.
     ensure_table_definition_writable(&table_name.schema_name, &table_name.table_name)?;
 
     let dropped = table_metadata_manager
-        .get_dropped_table(&table_name)
+        .get_dropped_table(table_name)
         .await
         .context(TableMetadataManagerSnafu)?
         .with_context(|| TableNotFoundSnafu {
             table_name: table_name.to_string(),
         })?;
+    let info = dropped.table_info_value.table_info;
+    ensure!(
+        info.table_id() == dropped.table_id && info.table_ref() == table_name.table_ref(),
+        error::UnexpectedSnafu {
+            violated: format!(
+                "Inconsistent tombstone for table '{table_name}' (id={})",
+                dropped.table_id
+            ),
+        }
+    );
+    Ok(PreparedUndropTable { info })
+}
 
+#[cfg(feature = "enterprise")]
+async fn execute_undrop_table(
+    procedure_executor: &ProcedureExecutorRef,
+    cache_invalidator: &CacheInvalidatorRef,
+    prepared: PreparedUndropTable,
+    query_context: QueryContextRef,
+) -> Result<Output> {
+    let info = prepared.info;
+    let table_id = info.table_id();
     let executor_context = to_executor_context(query_context, TriggerReason::Manual);
-    let request = SubmitDdlTaskRequest::new(DdlTask::new_undrop_table(dropped.table_id));
+    let request = SubmitDdlTaskRequest::new(DdlTask::new_undrop_table(table_id));
     procedure_executor
         .submit_ddl_task(executor_context, request)
         .await
@@ -3338,15 +3390,17 @@ async fn execute_undrop_table(
         .invalidate(
             &Context::default(),
             &[
-                CacheIdent::TableId(dropped.table_id),
-                CacheIdent::TableName(table_name),
+                CacheIdent::TableId(table_id),
+                CacheIdent::TableName(info.table_ref().into()),
             ],
         )
         .await
     {
         warn!(
             "Failed to invalidate cache after restoring table '{}' (id={}): {}",
-            dropped.table_name, dropped.table_id, err
+            info.table_ref(),
+            table_id,
+            err
         );
     }
 
@@ -3730,11 +3784,12 @@ mod test {
         let procedure = Arc::new(RecordingProcedureExecutor::default());
         let cache = Arc::new(RecordingCacheInvalidator::default());
 
+        let prepared = resolve_dropped_table(&manager, &name).await.unwrap();
+        assert_eq!(prepared.table_info().table_id(), 42);
         execute_undrop_table(
-            &manager,
             &(procedure.clone() as ProcedureExecutorRef),
             &(cache.clone() as CacheInvalidatorRef),
-            name.clone(),
+            prepared,
             QueryContext::arc(),
         )
         .await
@@ -3756,20 +3811,18 @@ mod test {
     #[cfg(feature = "enterprise")]
     #[tokio::test]
     async fn test_undrop_table_missing_tombstone_submits_nothing() {
-        let manager = Arc::new(TableMetadataManager::new(Arc::new(
-            MemoryKvBackend::default(),
-        )));
-        let procedure = Arc::new(RecordingProcedureExecutor::default());
-        let cache = Arc::new(RecordingCacheInvalidator::default());
-        let err = execute_undrop_table(
-            &manager,
-            &(procedure.clone() as ProcedureExecutorRef),
-            &(cache as CacheInvalidatorRef),
-            TableName::new("greptime", "public", "missing"),
-            QueryContext::arc(),
+        let (executor, _, procedure) = database_ddl_fixture().await;
+        let stmt = ParserContext::create_with_dialect(
+            "UNDROP TABLE missing",
+            &GreptimeDbDialect {},
+            ParseOptions::default(),
         )
-        .await
-        .unwrap_err();
+        .unwrap()
+        .remove(0);
+        let err = executor
+            .execute_sql(stmt, QueryContext::arc())
+            .await
+            .unwrap_err();
         assert!(matches!(err, crate::error::Error::TableNotFound { .. }));
         assert!(procedure.requests.lock().unwrap().is_empty());
     }
@@ -3785,10 +3838,9 @@ mod test {
         });
         let cache = Arc::new(RecordingCacheInvalidator::default());
         execute_undrop_table(
-            &manager,
             &(procedure as ProcedureExecutorRef),
             &(cache.clone() as CacheInvalidatorRef),
-            name,
+            resolve_dropped_table(&manager, &name).await.unwrap(),
             QueryContext::arc(),
         )
         .await
@@ -3807,10 +3859,9 @@ mod test {
             ..Default::default()
         });
         execute_undrop_table(
-            &manager,
             &(procedure.clone() as ProcedureExecutorRef),
             &(cache.clone() as CacheInvalidatorRef),
-            name.clone(),
+            resolve_dropped_table(&manager, &name).await.unwrap(),
             QueryContext::arc(),
         )
         .await
