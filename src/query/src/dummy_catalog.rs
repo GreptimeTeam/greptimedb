@@ -38,7 +38,6 @@ use datafusion_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datatypes::arrow::datatypes::{DataType as ArrowDataType, SchemaRef};
 use datatypes::data_type::DataType;
 use datatypes::types::json_type::JsonNativeType;
-use datatypes::value::Value;
 use futures::stream::BoxStream;
 use session::context::{QueryContext, QueryContextRef};
 use session::hints::{PROMETHEUS_METADATA_LABEL_QUERY, PROMETHEUS_METADATA_LABEL_QUERY_VALUE};
@@ -62,51 +61,6 @@ use table::table::scan::RegionScanExec;
 use crate::error::{GetRegionMetadataSnafu, Result};
 use crate::optimizer::slice_agg_cache::{slice_agg_cache_enabled, slicing_range};
 use crate::options::{FlowIncrementalMode, FlowQueryExtensions, scan_read_policy};
-
-/// Returns the non-empty allowed ids of the single exact `__table_id`
-/// restriction in `filters`. Equality, equality-OR, and standalone non-negated
-/// native UInt32 IN lists are accepted; every other shape is refused.
-pub(crate) fn table_id_restriction_ids(filters: &[Expr]) -> Option<Vec<TableId>> {
-    let mut ids = None;
-    for expr in filters
-        .iter()
-        .flat_map(datafusion_expr::utils::split_conjunction)
-    {
-        if !expr
-            .column_refs()
-            .iter()
-            .any(|column| column.name == DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
-        {
-            continue;
-        }
-        if ids.is_some() {
-            return None;
-        }
-        let filter = SimpleFilterEvaluator::try_new_with_column_type(expr, &|name| {
-            (name == DATA_SCHEMA_TABLE_ID_COLUMN_NAME).then_some(ArrowDataType::UInt32)
-        })?;
-        if filter.column_name() != DATA_SCHEMA_TABLE_ID_COLUMN_NAME {
-            return None;
-        }
-        let values = if filter.is_eq() {
-            vec![filter.literal_value()?]
-        } else {
-            filter.literal_list_values()?
-        };
-        if values.is_empty() {
-            return None;
-        }
-        let mut allowed = Vec::with_capacity(values.len());
-        for value in values {
-            let Value::UInt32(id) = value else {
-                return None;
-            };
-            allowed.push(id);
-        }
-        ids = Some(allowed);
-    }
-    ids
-}
 
 fn prometheus_metadata_refusal(reason: &'static str) -> DataFusionError {
     DataFusionError::Plan(format!(
@@ -320,7 +274,6 @@ impl DummyTableProvider {
     fn prometheus_metadata_tag_scan(
         &self,
         projection: Option<&Vec<usize>>,
-        request: &ScanRequest,
     ) -> datafusion::error::Result<Option<MetadataTagScan>> {
         if !self.has_prometheus_metadata_label_query_marker() {
             return Ok(None);
@@ -346,10 +299,7 @@ impl DummyTableProvider {
                 "the physical projection is not __table_id plus plain tags",
             ));
         }
-        let allowed_table_ids = table_id_restriction_ids(&request.filters).ok_or_else(|| {
-            prometheus_metadata_refusal("the physical scan lacks an exact __table_id restriction")
-        })?;
-        Ok(Some(MetadataTagScan::Physical(allowed_table_ids)))
+        Ok(Some(MetadataTagScan::Physical))
     }
 }
 
@@ -390,7 +340,7 @@ impl TableProvider for DummyTableProvider {
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             apply_cached_snapshot_to_request(query_ctx, self.region_id, is_sink_scan, &mut request);
         }
-        if let Some(metadata_tag_scan) = self.prometheus_metadata_tag_scan(projection, &request)? {
+        if let Some(metadata_tag_scan) = self.prometheus_metadata_tag_scan(projection)? {
             request.metadata_tag_scan = Some(metadata_tag_scan);
         }
 
@@ -1183,54 +1133,6 @@ mod tests {
     }
 
     #[test]
-    fn test_physical_metadata_distinct_requires_exact_u32_table_id_restriction() {
-        use datafusion_common::ScalarValue;
-        use datafusion_expr::{col, lit};
-
-        let table_id = || col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME);
-        let eq = |id: u32| table_id().eq(lit(id));
-        let or = |a: u32, b: u32| eq(a).or(eq(b));
-        let in_list =
-            |ids: &[u32]| table_id().in_list(ids.iter().map(|&id| lit(id)).collect(), false);
-        assert_eq!(table_id_restriction_ids(&[eq(10)]), Some(vec![10]));
-        assert_eq!(table_id_restriction_ids(&[or(10, 11)]), Some(vec![10, 11]));
-        assert_eq!(
-            table_id_restriction_ids(&[col("job").eq(lit("demo")), or(10, 11)]),
-            Some(vec![10, 11])
-        );
-        assert_eq!(table_id_restriction_ids(&[in_list(&[10])]), Some(vec![10]));
-        assert_eq!(
-            table_id_restriction_ids(&[in_list(&[10, 11, 12, 13, 14])]),
-            Some(vec![10, 11, 12, 13, 14])
-        );
-        assert_eq!(
-            table_id_restriction_ids(&[col("job").eq(lit("demo")), in_list(&[10, 11, 12, 13])]),
-            Some(vec![10, 11, 12, 13])
-        );
-        assert_eq!(table_id_restriction_ids(&[]), None);
-        for filters in [
-            vec![col("job").eq(lit("demo"))],
-            vec![eq(10), eq(11)],
-            vec![eq(10), eq(10)],
-            vec![table_id().not_eq(lit(10u32))],
-            vec![table_id().gt(lit(10u32))],
-            vec![table_id().eq(lit(10i64))],
-            vec![table_id().eq(lit(10u32)).or(col("job").eq(lit("demo")))],
-            vec![table_id().in_list(vec![lit(10u32), lit(11u32)], true)],
-            vec![table_id().in_list(Vec::<Expr>::new(), false)],
-            vec![table_id().in_list(vec![lit(10u32), lit(ScalarValue::UInt32(None))], false)],
-            vec![table_id().in_list(vec![lit(10u32), lit(11i64)], false)],
-            vec![table_id().in_list(vec![lit(10u32), col("job")], false)],
-            vec![in_list(&[10, 11]), in_list(&[10, 11])],
-            vec![in_list(&[10, 11]).or(eq(12))],
-            vec![eq(10).or(in_list(&[11, 12]))],
-            vec![in_list(&[10, 11]).or(col("job").eq(lit("demo")))],
-        ] {
-            assert_eq!(table_id_restriction_ids(&filters), None, "{filters:?}");
-        }
-    }
-
-    #[test]
     fn test_physical_metric_provider_requires_reserved_table_id_column() {
         let region_id = test_region_id();
         let metadata = physical_region_metadata(region_id);
@@ -1273,32 +1175,14 @@ mod tests {
         assert!(!provider.is_metadata_tag_projection(&[], true));
 
         let marked = provider_with_marker(provider);
-        let request = ScanRequest {
-            filters: vec![
-                datafusion_expr::col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).in_list(
-                    vec![datafusion_expr::lit(10u32), datafusion_expr::lit(11u32)],
-                    false,
-                ),
-            ],
-            ..Default::default()
-        };
         let target = marked
-            .prometheus_metadata_tag_scan(Some(&vec![table_index, pod_index]), &request)
+            .prometheus_metadata_tag_scan(Some(&vec![table_index, pod_index]))
             .unwrap()
-            .expect("marked physical projection with exact id filter");
-        assert_eq!(target, MetadataTagScan::Physical(vec![10, 11]));
+            .expect("marked physical projection is a metadata-only scan");
+        assert_eq!(target, MetadataTagScan::Physical);
         assert!(
             marked
-                .prometheus_metadata_tag_scan(
-                    Some(&vec![table_index, pod_index]),
-                    &ScanRequest::default()
-                )
-                .is_err(),
-            "physical metadata scans require an exact __table_id restriction"
-        );
-        assert!(
-            marked
-                .prometheus_metadata_tag_scan(Some(&vec![pod_index]), &request)
+                .prometheus_metadata_tag_scan(Some(&vec![pod_index]))
                 .is_err(),
             "physical metadata scans require the __table_id projection"
         );
@@ -1429,7 +1313,7 @@ mod tests {
         let unmarked = marked_logical_metric_provider(region_id, None);
         assert_eq!(
             unmarked
-                .prometheus_metadata_tag_scan(Some(&tag_projection), &ScanRequest::default())
+                .prometheus_metadata_tag_scan(Some(&tag_projection))
                 .unwrap(),
             None,
             "an unmarked scan keeps the ordinary scan path"
@@ -1440,13 +1324,13 @@ mod tests {
             marked_logical_metric_provider(region_id, Some(PROMETHEUS_METADATA_LABEL_QUERY_VALUE));
         assert_eq!(
             provider
-                .prometheus_metadata_tag_scan(Some(&tag_projection), &ScanRequest::default())
+                .prometheus_metadata_tag_scan(Some(&tag_projection))
                 .unwrap(),
             Some(MetadataTagScan::Logical(region_id.table_id()))
         );
         assert_eq!(
             provider
-                .prometheus_metadata_tag_scan(Some(&vec![]), &ScanRequest::default())
+                .prometheus_metadata_tag_scan(Some(&vec![]))
                 .unwrap(),
             Some(MetadataTagScan::Logical(region_id.table_id()))
         );
@@ -1457,7 +1341,7 @@ mod tests {
         let field_projection = vec![2];
         assert!(
             provider
-                .prometheus_metadata_tag_scan(Some(&field_projection), &ScanRequest::default())
+                .prometheus_metadata_tag_scan(Some(&field_projection))
                 .is_err()
         );
         let err = provider

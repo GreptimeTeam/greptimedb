@@ -683,10 +683,7 @@ mod test {
         );
 
         // check default projection
-        let physical_scan = Some(MetadataTagScan::Physical(vec![
-            logical_region_id.table_id(),
-            logical_region_id2.table_id(),
-        ]));
+        let physical_scan = Some(MetadataTagScan::Physical);
         let scan_req = ScanRequest {
             metadata_tag_scan: physical_scan.clone(),
             ..Default::default()
@@ -1113,14 +1110,14 @@ mod test {
         let table_a = logical_a.table_id();
         let table_b = logical_b.table_id();
 
-        // An exact `__table_id == id` filter pairs with `Physical(vec![id])`.
+        // An exact `__table_id == id` filter satisfies a physical metadata tag scan.
         let batches = collect_metadata_tag_batches(
             &env,
             physical_region_id,
             ScanRequest {
                 projection: Some(vec![table_id_index, job_index]),
                 filters: vec![table_id_column.clone().eq(lit(table_a))],
-                metadata_tag_scan: Some(MetadataTagScan::Physical(vec![table_a])),
+                metadata_tag_scan: Some(MetadataTagScan::Physical),
                 ..Default::default()
             },
         )
@@ -1137,7 +1134,7 @@ mod test {
         rows.sort();
         assert_eq!(rows, vec![(table_a, "a".to_string())]);
 
-        // Multiple allowed table ids pair with an `IN` restriction.
+        // An `IN` restriction selects multiple table ids.
         let batches = collect_metadata_tag_batches(
             &env,
             physical_region_id,
@@ -1148,7 +1145,7 @@ mod test {
                         .clone()
                         .in_list(vec![lit(table_a), lit(table_b)], false),
                 ],
-                metadata_tag_scan: Some(MetadataTagScan::Physical(vec![table_a, table_b])),
+                metadata_tag_scan: Some(MetadataTagScan::Physical),
                 preserve_pk_dictionary_encoding: true,
                 ..Default::default()
             },
@@ -1187,13 +1184,13 @@ mod test {
             physical_region_id,
             ScanRequest {
                 projection: Some(vec![table_id_index, job_index]),
-                filters: vec![table_id_column.eq(lit(table_a))],
-                metadata_tag_scan: Some(MetadataTagScan::Physical(vec![table_b])),
+                filters: vec![col("job").eq(lit("a"))],
+                metadata_tag_scan: Some(MetadataTagScan::Physical),
                 ..Default::default()
             },
         )
         .await
-        .expect_err("a mismatched physical table id set must not fall back to sample rows");
+        .expect_err("a physical metadata tag scan without a table id restriction must be refused");
         assert!(
             matches!(
                 error.status_code(),
