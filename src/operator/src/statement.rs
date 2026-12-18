@@ -25,6 +25,7 @@ mod describe;
 mod dml;
 pub mod export_database;
 pub mod export_logical_tables;
+mod export_timing;
 pub mod import_packed;
 mod kill;
 pub mod semantic_graph;
@@ -90,6 +91,7 @@ pub use self::admin::{
     AdminFunctionRecordingLayer, AdminFunctionRequest, AdminFunctionResponse, AdminFunctionService,
     AdminFunctionServiceRef, admin_output_schema,
 };
+pub use self::ddl::ddl_procedure_id_schema;
 use self::set::{
     set_bytea_output, set_datestyle, set_intervalstyle, set_timezone, validate_client_encoding,
 };
@@ -100,6 +102,7 @@ use crate::error::{
 };
 use crate::insert::InserterRef;
 use crate::statement::copy_database::{COPY_DATABASE_TIME_END_KEY, COPY_DATABASE_TIME_START_KEY};
+use crate::statement::export_logical_tables::memory::{ExportMemory, ExportMemoryLimits};
 use crate::statement::set::{set_experimental_dist_join, set_query_option};
 
 /// A configurator that customizes or enhances a [`StatementExecutor`].
@@ -151,6 +154,8 @@ pub struct StatementExecutor {
     admin_function_service: AdminFunctionServiceRef,
     pub(crate) local_file_access: LocalFileAccess,
     pub(crate) remote_storage_access: RemoteStorageAccess,
+    /// Memory and encode workers shared by all exports of this process.
+    export_memory: Arc<ExportMemory>,
     #[cfg(feature = "enterprise")]
     create_database_handler: Option<CreateDatabaseHandlerRef>,
     #[cfg(feature = "enterprise")]
@@ -208,6 +213,7 @@ impl StatementExecutor {
             admin_function_service,
             local_file_access,
             remote_storage_access,
+            export_memory: ExportMemory::new(ExportMemoryLimits::default()),
             #[cfg(feature = "enterprise")]
             create_database_handler: None,
             #[cfg(feature = "enterprise")]

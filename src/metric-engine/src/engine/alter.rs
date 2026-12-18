@@ -77,9 +77,13 @@ impl MetricEngineInner {
                     .await?;
                 append_manifest_info(&self.mito, physical_region_id, &mut manifest_infos);
                 encode_manifest_info_to_extensions(&manifest_infos, extension_return_value)?;
+                self.metadata_region
+                    .wait_durable([physical_region_id])
+                    .await?;
             } else {
                 let grouped_requests =
                     self.group_logical_region_requests_by_physical_region_id(requests)?;
+                let physical_region_ids = grouped_requests.keys().copied().collect::<Vec<_>>();
                 let mut manifest_infos = Vec::with_capacity(grouped_requests.len());
                 for (physical_region_id, requests) in grouped_requests {
                     self.alter_logical_regions(
@@ -91,6 +95,9 @@ impl MetricEngineInner {
                     append_manifest_info(&self.mito, physical_region_id, &mut manifest_infos);
                 }
                 encode_manifest_info_to_extensions(&manifest_infos, extension_return_value)?;
+                self.metadata_region
+                    .wait_durable(physical_region_ids)
+                    .await?;
             }
         }
         Ok(0)

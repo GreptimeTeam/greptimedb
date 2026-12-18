@@ -22,7 +22,6 @@ use crate::heartbeat::handler::{HandlerContext, InstructionHandler};
 
 pub struct RemapManifestHandler;
 
-#[async_trait::async_trait]
 impl InstructionHandler for RemapManifestHandler {
     type Instruction = RemapManifest;
     async fn handle(

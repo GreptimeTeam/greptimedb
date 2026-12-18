@@ -154,10 +154,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // First step: clear all staging manifest files.
         {
             let mut manager = region.manifest_ctx.manifest_manager.write().await;
-            // `set_entering_staging` has already stopped new normal manifest
-            // publications. Wait for an older checkpoint to finish cleanup
-            // before exposing staging to repartition remap readers.
-            manager.wait_for_pending_checkpoint().await;
+            // EnteringStaging fences new checkpoints. An older one that started publication
+            // must finish cleanup before remap can list and fetch its deltas.
+            manager.cancel_pending_checkpoint().await;
             manager
                 .clear_staging_manifest_and_dir()
                 .await

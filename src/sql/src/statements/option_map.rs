@@ -141,6 +141,17 @@ impl OptionMap {
         self.sql_pairs(false).map(|pair| pair.to_string()).collect()
     }
 
+    /// Writes a trailing WITH clause with credential values masked.
+    pub(crate) fn write_with_clause(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Non-scalar options are omitted from normal SQL display.
+        if self.sql_pairs(false).next().is_none() {
+            return Ok(());
+        }
+        f.write_str(" WITH (")?;
+        self.write_sql(f, ", ", "", false)?;
+        f.write_str(")")
+    }
+
     /// Streams the same pairs as `kv_pairs`, or all actual values for size validation.
     pub(crate) fn write_sql(
         &self,

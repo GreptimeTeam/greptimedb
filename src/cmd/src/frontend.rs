@@ -19,7 +19,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use cache::{build_fundamental_cache_registry, with_default_composite_cache_registry};
 use catalog::information_extension::DistributedInformationExtension;
 use catalog::information_schema::InformationExtensionRef;
@@ -45,7 +44,7 @@ use frontend::heartbeat::{
     FrontendHeartbeatExtensions, HeartbeatTask, heartbeat_response_handler_executor,
 };
 use frontend::instance::builder::FrontendBuilder;
-use frontend::server::Services;
+use frontend_server::FrontendServerBuilder;
 use meta_client::{MetaClientOptions, MetaClientRef, MetaClientType};
 use plugins::PluginOptions;
 use plugins::frontend::context::{
@@ -60,7 +59,7 @@ use tracing_appender::non_blocking::WorkerGuard;
 use crate::config::load_server_options;
 use crate::error::{self, OtherSnafu, Result};
 use crate::options::{GlobalOptions, GreptimeOptions};
-use crate::{App, create_resource_limit_metrics, log_versions, maybe_activate_heap_profile};
+use crate::{BuiltinApp, create_resource_limit_metrics, log_versions, maybe_activate_heap_profile};
 
 type FrontendOptions = GreptimeOptions<frontend::frontend::FrontendOptions>;
 type HeartbeatExtensionSetupFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
@@ -87,8 +86,7 @@ impl Instance {
     }
 }
 
-#[async_trait]
-impl App for Instance {
+impl BuiltinApp for Instance {
     fn name(&self) -> &str {
         APP_NAME
     }
@@ -560,7 +558,7 @@ impl StartCommand {
             heartbeat_extensions,
         ));
 
-        let servers = Services::new(opts, instance.clone(), plugins)
+        let servers = FrontendServerBuilder::new(opts, instance.clone(), plugins)
             .build()
             .context(error::StartFrontendSnafu)?;
 
@@ -637,6 +635,7 @@ fn create_heartbeat_task_with_extensions(
         executor,
         stat,
     )
+    .with_cache_invalidator(instance.cache_invalidator().clone())
     .with_extensions(extensions)
 }
 
@@ -646,6 +645,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use async_trait::async_trait;
     use auth::{Identity, Password, UserProviderRef};
     use clap::{CommandFactory, Parser};
     use common_base::readable_size::ReadableSize;

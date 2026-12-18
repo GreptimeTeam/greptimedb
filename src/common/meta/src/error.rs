@@ -1435,8 +1435,9 @@ impl ErrorExt for Error {
 
             SchemaAlreadyExists { .. } => StatusCode::DatabaseAlreadyExists,
 
-            ProcedureNotFound { .. }
-            | InvalidViewInfo { .. }
+            ProcedureNotFound { .. } => StatusCode::ResourceNotFound,
+
+            InvalidViewInfo { .. }
             | InvalidFlowOption { .. }
             | PrimaryKeyNotFound { .. }
             | EmptyKey { .. }

@@ -332,8 +332,14 @@ fn sanitize_index(raw: &str) -> Option<String> {
 }
 
 pub(crate) fn is_splunk_request<B>(req: &axum::extract::Request<B>) -> bool {
-    // Match only `/v1/splunk/<subpath>`
-    req.uri().path().starts_with("/v1/splunk/")
+    // Match only `/v1/splunk/<subpath>`, including inside nested routers where
+    // `req.uri().path()` has the `/v1/splunk` prefix stripped.
+    let path = req
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map(|uri| uri.0.path())
+        .unwrap_or_else(|| req.uri().path());
+    path.starts_with("/v1/splunk/")
 }
 /// Like `ingest_logs_inner`, but retags metadata columns (identity default) before insert.
 async fn ingest_events(

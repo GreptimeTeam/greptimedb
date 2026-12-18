@@ -50,11 +50,11 @@ use postgres_types::{IsNull, ToSql};
 use query::planner::DfLogicalPlanner;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
+use servers_api::error::{self as server_error, InferParameterTypesSnafu, Result};
 use session::context::QueryContextRef;
 use snafu::ResultExt;
 
 pub use self::error::{PgErrorCode, PgErrorSeverity};
-use crate::error::{self as server_error, InferParameterTypesSnafu, Result};
 use crate::postgres::handler::PgSqlPlan;
 use crate::postgres::utils::convert_err;
 
@@ -1614,10 +1614,10 @@ mod test {
                 value_data: Some(value_data),
             };
             let column_schema = native_histogram_column_schema().unwrap();
-            Value::from(pb_value_to_value_ref(
-                &pb_value,
-                column_schema.datatype_extension.as_ref(),
-            ))
+            Value::from(
+                pb_value_to_value_ref(&pb_value, column_schema.datatype_extension.as_ref())
+                    .unwrap(),
+            )
         }
 
         // One integer-count histogram and one float-count histogram, mirroring

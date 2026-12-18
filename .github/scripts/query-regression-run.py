@@ -44,6 +44,7 @@ DEFAULT_CASES = [
     "tests/perf/query_cases/promql_range_boundary/case.toml",
     "tests/perf/query_cases/promql_instant_last_row_9034/case.toml",
     "tests/perf/query_cases/mito_prefilter_all_match/case.toml",
+    "tests/perf/query_cases/sql_in_list_filter/case.toml",
 ]
 
 HEAVY_CASES = [

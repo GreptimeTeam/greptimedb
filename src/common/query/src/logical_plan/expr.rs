@@ -15,7 +15,7 @@
 use common_time::Timestamp;
 use common_time::range::TimestampRange;
 use common_time::timestamp::TimeUnit;
-use datafusion::arrow::datatypes::DataType as ArrowDataType;
+use datafusion_common::arrow::datatypes::DataType as ArrowDataType;
 use datafusion_common::{Column, ScalarValue};
 use datafusion_expr::expr::Expr;
 use datafusion_expr::{Operator, and, binary_expr};

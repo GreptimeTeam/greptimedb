@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use axum::serve::Listener;
 use common_telemetry::{debug, warn};
+use servers_api::error::{AddressBindSnafu, Result};
 use snafu::ResultExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
@@ -26,7 +27,6 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use tokio_util::either::Either;
 
-use crate::error::{AddressBindSnafu, Result};
 use crate::tls::TlsOption;
 
 // Bound incomplete handshakes without serializing all incoming connections.

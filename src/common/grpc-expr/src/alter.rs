@@ -67,10 +67,14 @@ fn json_settings_from_proto(settings: api::v1::JsonSettings) -> Result<JsonSetti
         .type_hints
         .into_iter()
         .map(|hint| {
-            let data_type = ConcreteDataType::from(
-                ColumnDataTypeWrapper::try_new(hint.data_type, hint.datatype_extension)
-                    .context(error::ColumnDataTypeSnafu)?,
-            );
+            let data_type = ColumnDataTypeWrapper::try_new(hint.data_type, hint.datatype_extension)
+                .and_then(ConcreteDataType::try_from)
+                .map_err(|err| {
+                    InvalidJsonSettingsSnafu {
+                        err: err.to_string(),
+                    }
+                    .build()
+                })?;
 
             Ok(JsonTypeHint {
                 path: hint.path,
@@ -239,9 +243,13 @@ pub fn alter_expr_to_request(
             let modify_column_type_requests = modify_column_types
                 .into_iter()
                 .map(|cct| {
-                    let target_type =
-                        ColumnDataTypeWrapper::new(cct.target_type(), cct.target_type_extension)
-                            .into();
+                    let target_type = ConcreteDataType::try_from(ColumnDataTypeWrapper::new(
+                        cct.target_type(),
+                        cct.target_type_extension,
+                    ))
+                    .context(InvalidColumnDefSnafu {
+                        column: &cct.column_name,
+                    })?;
 
                     Ok(ModifyColumnTypeRequest {
                         column_name: cct.column_name,
@@ -450,6 +458,8 @@ mod tests {
         AddColumn, AddColumns, ColumnDataType, ColumnDef, DropColumn, ModifyColumnType,
         Option as PbOption, SemanticType, SetTableOptions, UnsetTableOptions,
     };
+    use common_error::ext::ErrorExt;
+    use common_error::status_code::StatusCode;
     use datatypes::prelude::ConcreteDataType;
     use table::requests::REPARTITION_COLUMN_HINT_KEY;
 
@@ -472,6 +482,22 @@ mod tests {
             .unwrap();
             assert_eq!(enabled, settings.type_hints()[0].inverted_index);
         }
+    }
+
+    #[test]
+    fn test_json_settings_invalid_decimal_type_hint() {
+        let (_, decimal_extension) = ColumnDataTypeWrapper::decimal128_datatype(65, 30).to_parts();
+        let err = json_settings_from_proto(api::v1::JsonSettings {
+            type_hints: vec![api::v1::JsonTypeHint {
+                path: vec!["latency".into()],
+                data_type: ColumnDataType::Decimal128 as i32,
+                datatype_extension: decimal_extension,
+                ..Default::default()
+            }],
+            max_auto_expanded_paths: Some(0),
+        })
+        .unwrap_err();
+        assert_eq!(StatusCode::InvalidArguments, err.status_code(), "{err:?}");
     }
 
     #[test]
@@ -705,6 +731,27 @@ mod tests {
             ConcreteDataType::string_datatype(),
             modify_column_type.target_type
         );
+    }
+
+    #[test]
+    fn test_modify_column_type_invalid_decimal_expr() {
+        let (_, decimal_extension) = ColumnDataTypeWrapper::decimal128_datatype(65, 30).to_parts();
+        let expr = AlterTableExpr {
+            catalog_name: "test_catalog".to_string(),
+            schema_name: "test_schema".to_string(),
+            table_name: "monitor".to_string(),
+
+            kind: Some(Kind::ModifyColumnTypes(ModifyColumnTypes {
+                modify_column_types: vec![ModifyColumnType {
+                    column_name: "mem_usage".to_string(),
+                    target_type: ColumnDataType::Decimal128 as i32,
+                    target_type_extension: decimal_extension,
+                }],
+            })),
+        };
+
+        let err = alter_expr_to_request(1, expr, None).unwrap_err();
+        assert_eq!(StatusCode::InvalidArguments, err.status_code(), "{err:?}");
     }
 
     #[test]

@@ -30,8 +30,8 @@ use futures::{StreamExt, TryStreamExt};
 use snafu::ensure;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::{
-    PartitionRange, PrepareRequest, QueryScanContext, RegionScanner, RegionScannerRef,
-    ScannerProperties, StatisticsSplit,
+    MetadataAggrStats, PartitionRange, PrepareRequest, QueryScanContext, RegionScanner,
+    RegionScannerRef, ScannerProperties, StatisticsSplit,
 };
 use store_api::storage::TimeSeriesRowSelector;
 use tokio::sync::Semaphore;
@@ -147,6 +147,10 @@ impl SeqScan {
             ranges,
             self.stream_ctx.query_start,
         ));
+        part.properties = part
+            .properties
+            .with_total_rows_is_exact(false)
+            .with_metadata_aggr_stats(None);
         part.properties
             .set_logical_region(self.properties.is_logical_region());
         if let Some(region_id) = self.properties.query_load_region_id() {
@@ -206,18 +210,14 @@ impl SeqScan {
         debug_assert_eq!(1, self.properties.partitions.len());
         let partition_ranges = &self.properties.partitions[0];
 
-        if let Some(preparation) = &self.narthex_preparation {
-            let source = preparation
-                .prepare_batches(
-                    self.stream_ctx.clone(),
-                    partition_ranges.clone(),
-                    part_metrics,
-                    QueryScanContext::default().memory_pool,
-                )
-                .await?;
-            return source.read_batches(
-                0..store_api::region_engine::PreparedSeriesSource::num_series(source.as_ref()),
-            );
+        if self.stream_ctx.input.requires_narthex_preparation() {
+            return crate::read::series_scan::prepared::compact_samples(
+                &self.stream_ctx,
+                partition_ranges,
+                &part_metrics,
+                QueryScanContext::default().memory_pool,
+            )
+            .await;
         }
 
         let reader = Self::merge_all_flat_ranges_for_compaction(
@@ -383,6 +383,11 @@ impl SeqScan {
         file_scan_semaphore: Option<Arc<Semaphore>>,
         merge_semaphore: Option<Arc<Semaphore>>,
     ) -> Result<(BoxedRecordBatchStream, usize)> {
+        if may_cache_range_results(stream_ctx)
+            && partition_pruner.try_skip_pruned_partition_range(part_range, part_metrics)
+        {
+            return Ok((Box::pin(futures::stream::empty()), DEFAULT_READ_BATCH_SIZE));
+        }
         let cache_key =
             build_range_cache_key(stream_ctx, part_range, Some(&partition_pruner)).map(|key| {
                 if read_mode == FlatReadMode::CrossRangeMerge {
@@ -394,25 +399,34 @@ impl SeqScan {
         let ctx = stream_ctx.clone();
         let range = *part_range;
         let metrics = part_metrics.clone();
-        CachedRangeReader {
+        let pruner = partition_pruner.clone();
+        let mut built = false;
+        let source = CachedRangeReader {
             stream_ctx,
             part_range,
             key: cache_key,
             metrics: part_metrics,
         }
-        .build(move || async move {
-            Self::build_uncached_partition_range(
-                &ctx,
-                &range,
-                read_mode,
-                &metrics,
-                partition_pruner,
-                file_scan_semaphore,
-                merge_semaphore,
-            )
-            .await
+        .build(|| {
+            built = true;
+            async move {
+                Self::build_uncached_partition_range(
+                    &ctx,
+                    &range,
+                    read_mode,
+                    &metrics,
+                    pruner,
+                    file_scan_semaphore,
+                    merge_semaphore,
+                )
+                .await
+            }
         })
-        .await
+        .await?;
+        if !built {
+            partition_pruner.skip_partition_range(part_range, part_metrics);
+        }
+        Ok(source)
     }
 
     async fn build_uncached_partition_range(
@@ -689,14 +703,23 @@ impl RegionScanner for SeqScan {
         "SeqScan"
     }
 
+    fn statistics_split_stats(&self) -> Option<&MetadataAggrStats> {
+        if self.properties.distinguish_partition_range {
+            return None;
+        }
+        self.statistics_split.as_ref().map(|plan| &plan.stats)
+    }
+
     fn take_statistics_split(&mut self) -> Option<StatisticsSplit> {
         if self.properties.distinguish_partition_range {
             return None;
         }
+        let residual =
+            self.residual_scanner(&self.statistics_split.as_ref()?.remaining_file_indices)?;
         let plan = self.statistics_split.take()?;
         Some(StatisticsSplit {
-            exact_rows: plan.exact_rows,
-            residual: self.residual_scanner(&plan.remaining_file_indices)?,
+            stats: plan.stats,
+            residual,
         })
     }
 

@@ -1155,7 +1155,7 @@ async fn test_pick_result_refreshes_replaced_selected_file() {
     replacement.index_file_size = 128;
     version_control.apply_edit(
         Some(crate::manifest::action::RegionEdit {
-            files_to_add: vec![replacement],
+            files_to_add: vec![replacement.into()],
             files_to_remove: Vec::new(),
             timestamp_ms: None,
             compaction_time_window: None,
@@ -1511,7 +1511,7 @@ mod remote_units {
         let expired = plan.picker_output.outputs[0].inputs.pop().unwrap();
         plan.picker_output.expired_ssts = vec![expired.clone()];
         let seed = RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
-            files_to_add: vec![expired.meta_ref().clone()],
+            files_to_add: vec![expired.meta_ref().clone().into()],
             ..Default::default()
         }));
         manifest
@@ -4034,7 +4034,7 @@ async fn test_compaction_tasks_partial_memory_admission() {
                 10100 => 200,
                 _ => 1000,
             };
-            meta
+            meta.into()
         })
         .collect();
     version.apply_edit(

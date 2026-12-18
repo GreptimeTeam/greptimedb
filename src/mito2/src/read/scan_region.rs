@@ -22,7 +22,7 @@ pub use aggr::overlap as metadata_aggr_overlap;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::num::NonZeroU64;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Instant;
 
 use api::v1::SemanticType;
@@ -56,12 +56,12 @@ use smallvec::SmallVec;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
 use store_api::region_engine::{
-    PartitionRange, RegionScanner, RegionScannerRef, ScannerProperties, TimeRangeFingerprint,
-    TimeRangeRows,
+    MetadataAggrStats, PartitionRange, RegionScanner, RegionScannerRef, ScannerProperties,
+    TimeRangeFingerprint, TimeRangeRows,
 };
 use store_api::storage::{
-    ColumnId, RegionId, ScanRequest, SequenceNumber, SequenceRange, TimeSeriesDistribution,
-    TimeSeriesRowSelector,
+    ColumnId, RegionId, ScanReadPolicy, ScanRequest, SequenceNumber, SequenceRange,
+    TimeSeriesDistribution, TimeSeriesRowSelector,
 };
 use table::predicate::{
     Predicate, build_time_range_predicate, extract_time_range_without_bucketing,
@@ -105,6 +105,37 @@ use crate::sst::parquet::Json2RewriteTargets;
 use crate::sst::parquet::file_range::PreFilterMode;
 use crate::sst::parquet::reader::ReaderMetrics;
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
+
+const QUERY_IGNORE_FILE_NOT_FOUND_ENV: &str = "GREPTIME_QUERY_IGNORE_FILE_NOT_FOUND";
+
+/// Emergency switch for serving partial results when a referenced SST is missing.
+///
+/// The query and compaction readers share it: compaction reads a missing input as an empty
+/// range and then removes it from the manifest, so enabling the switch also accepts losing that
+/// input's rows.
+static QUERY_IGNORE_FILE_NOT_FOUND: LazyLock<bool> = LazyLock::new(|| {
+    match std::env::var(QUERY_IGNORE_FILE_NOT_FOUND_ENV).as_deref() {
+        Ok("true") => {
+            warn!(
+                "Queries may return partial results and compaction may drop missing rows because {QUERY_IGNORE_FILE_NOT_FOUND_ENV} is enabled"
+            );
+            true
+        }
+        Ok("false") | Err(std::env::VarError::NotPresent) => false,
+        _ => {
+            warn!("Invalid {QUERY_IGNORE_FILE_NOT_FOUND_ENV}, expected true or false");
+            false
+        }
+    }
+});
+
+/// Returns whether a read may skip a referenced SST that is gone.
+///
+/// Compaction consults the same switch as the query path. Skipping there is lossy, because the
+/// edit it publishes removes the skipped input from the manifest.
+pub(crate) fn ignore_file_not_found() -> bool {
+    *QUERY_IGNORE_FILE_NOT_FOUND
+}
 
 /// A scanner scans a region and returns a [SendableRecordBatchStream].
 pub(crate) enum Scanner {
@@ -593,6 +624,10 @@ impl ScanRegion {
             self.version.options.append_mode,
         );
 
+        // The index appliers read the cache strategy before the input builder applies the policy.
+        self.cache_strategy = self
+            .cache_strategy
+            .with_read_policy(self.request.read_policy);
         let (non_field_filters, field_filters) = self.partition_by_field_filters();
         let inverted_index_appliers = [
             self.build_invereted_index_applier(&non_field_filters),
@@ -612,6 +647,7 @@ impl ScanRegion {
             .with_predicate(predicate)
             .with_memtables(mem_range_builders)
             .with_files(files)
+            .with_ignore_file_not_found(*QUERY_IGNORE_FILE_NOT_FOUND)
             .with_narthex_format(
                 self.version.options.sst_format == Some(crate::sst::FormatType::Narthex),
             )
@@ -636,6 +672,7 @@ impl ScanRegion {
             .with_merge_mode(self.version.options.merge_mode())
             .with_series_row_selector(self.request.series_row_selector)
             .with_distribution(self.request.distribution)
+            .with_read_policy(self.request.read_policy)
             .with_explain_flat_format(
                 self.version.options.sst_format == Some(crate::sst::FormatType::Flat),
             )
@@ -678,22 +715,24 @@ impl ScanRegion {
         let mut input = input.build();
         input.row_preserving_request = request_preserves_rows(&self.request);
         if input.allows_exact_row_count() && input.files.is_empty() && input.memtables.is_empty() {
-            input.exact_num_rows = Some(0);
+            input.metadata_aggr_stats = Some(MetadataAggrStats::exact_rows(0));
         }
-        if input.exact_num_rows.is_none()
-            && self.experimental_metadata_aggr
-            && self.request.metadata_aggr_hint
-            && !(input.append_mode
-                && input.predicate_group().predicate_without_region().is_none()
-                && input.source_row_counts_are_exact())
+        if self.experimental_metadata_aggr
+            && let Some(hint) = self.request.metadata_aggr_hint.as_ref()
+            && !hint.is_empty()
+            && !(hint.required_columns.is_empty()
+                && (input.metadata_aggr_stats.is_some()
+                    || (input.append_mode
+                        && input.predicate_group().predicate_without_region().is_none()
+                        && input.source_row_counts_are_exact())))
         {
             // Reuse the scan's manifest time pruning, even for manifests from
             // older offline tools.
-            match aggr::prepare(&input, &self.request, allow_partial)
+            match aggr::prepare(&input, &self.request, hint, allow_partial)
                 .boxed()
                 .await
             {
-                Some(aggr::MetadataAggr::Exact(rows)) => input.exact_num_rows = Some(rows),
+                Some(aggr::MetadataAggr::Exact(stats)) => input.metadata_aggr_stats = Some(stats),
                 Some(aggr::MetadataAggr::Split(plan)) => input.statistics_split = Some(plan),
                 None => {}
             }
@@ -895,7 +934,7 @@ impl ScanRegion {
             ),
             self.access_layer.puffin_manager_factory().clone(),
         )
-        .with_file_cache(file_cache)
+        .with_file_cache(file_cache, self.cache_strategy.download_on_miss())
         .with_inverted_index_cache(inverted_index_cache)
         .with_puffin_metadata_cache(puffin_metadata_cache)
         .build(filters)
@@ -922,7 +961,7 @@ impl ScanRegion {
             self.version.metadata.as_ref(),
             self.access_layer.puffin_manager_factory().clone(),
         )
-        .with_file_cache(file_cache)
+        .with_file_cache(file_cache, self.cache_strategy.download_on_miss())
         .with_bloom_filter_index_cache(bloom_filter_index_cache)
         .with_puffin_metadata_cache(puffin_metadata_cache)
         .build(filters)
@@ -948,7 +987,7 @@ impl ScanRegion {
             self.access_layer.puffin_manager_factory().clone(),
             self.version.metadata.as_ref(),
         )
-        .with_file_cache(file_cache)
+        .with_file_cache(file_cache, self.cache_strategy.download_on_miss())
         .with_puffin_metadata_cache(puffin_metadata_cache)
         .with_bloom_filter_cache(bloom_filter_index_cache)
         .build(filters)
@@ -993,11 +1032,11 @@ fn time_range_covers_file(time_range: Option<&TimestampRange>, file: &FileHandle
 
 /// Common input for different scanners.
 pub struct ScanInput {
-    /// Count proven against this read view and the complete static predicate.
-    pub(crate) exact_num_rows: Option<usize>,
+    /// Statistics proven against this read view and the complete static predicate.
+    pub(crate) metadata_aggr_stats: Option<MetadataAggrStats>,
     /// Whether the request leaves the source rows visible before predicates.
     row_preserving_request: bool,
-    /// Exact and residual sources of a hinted COUNT, taken by the scanner.
+    /// Exact and residual sources of a hinted metadata aggregate, taken by the scanner.
     pub(crate) statistics_split: Option<StatisticsSplitPlan>,
     /// Pinned series-index snapshot and its storage, when configured.
     /// Whether to ignore range indexes while retaining series-index candidate discovery.
@@ -1094,6 +1133,7 @@ struct ScanAnalysis {
 /// Builder for a finalized [ScanInput].
 pub(crate) struct ScanInputBuilder {
     input: ScanInput,
+    read_policy: ScanReadPolicy,
 }
 
 impl ScanInput {
@@ -1109,7 +1149,7 @@ impl ScanInput {
             return None;
         }
         Some(Self {
-            exact_num_rows: None,
+            metadata_aggr_stats: None,
             row_preserving_request: self.row_preserving_request,
             statistics_split: None,
             access_layer: self.access_layer.clone(),
@@ -1159,7 +1199,7 @@ impl ScanInput {
     ) -> ScanInputBuilder {
         ScanInputBuilder {
             input: ScanInput {
-                exact_num_rows: None,
+                metadata_aggr_stats: None,
                 row_preserving_request: true,
                 statistics_split: None,
                 access_layer,
@@ -1199,6 +1239,7 @@ impl ScanInput {
                 #[cfg(feature = "enterprise")]
                 extension_ranges: Vec::new(),
             },
+            read_policy: ScanReadPolicy::Default,
         }
     }
 
@@ -1259,6 +1300,7 @@ impl ScanInputBuilder {
         if self.input.compaction {
             self.input.scan_memory_tracker = None;
         }
+        self.input.cache_strategy = self.input.cache_strategy.with_read_policy(self.read_policy);
         let input = &self.input;
         let eligible = !input.compaction
             && !input.files.is_empty()
@@ -1315,7 +1357,7 @@ impl ScanInputBuilder {
                     .is_some()
             {
                 time_only_exprs.push(expr);
-            } else {
+            } else if eligible {
                 filters.push(expr.to_string());
             }
         }
@@ -1493,6 +1535,13 @@ impl ScanInputBuilder {
     #[must_use]
     pub(crate) fn with_merge_mode(mut self, merge_mode: MergeMode) -> Self {
         self.input.merge_mode = merge_mode;
+        self
+    }
+
+    /// Sets how the scan uses caches that only pay off when it is repeated.
+    #[must_use]
+    pub(crate) fn with_read_policy(mut self, read_policy: ScanReadPolicy) -> Self {
+        self.read_policy = read_policy;
         self
     }
 
@@ -1978,7 +2027,7 @@ impl ScanInput {
             .with_append_mode(self.append_mode)
             .with_total_rows(rows.unwrap_or(usize::MAX))
             .with_total_rows_is_exact(exact)
-            .with_exact_num_rows(self.exact_num_rows);
+            .with_metadata_aggr_stats(self.metadata_aggr_stats.clone());
         if let Some(counters) = self.query_stat_counters.clone() {
             properties.set_query_stat_counters(counters);
         }
@@ -2948,6 +2997,57 @@ mod tests {
             .with_files(vec![file])
     }
 
+    #[tokio::test]
+    async fn test_query_missing_sst() {
+        use crate::memtable::time_partition::TimePartitions;
+        use crate::region::version::VersionBuilder;
+        use crate::sst::file_purger::NoopFilePurger;
+        use crate::test_util::memtable_util::EmptyMemtableBuilder;
+
+        let env = SchedulerEnv::new().await;
+        let metadata = Arc::new(metadata_with_primary_key(vec![0, 1], false));
+        let mutable = TimePartitions::new(
+            metadata.clone(),
+            Arc::new(EmptyMemtableBuilder::default()),
+            0,
+            None,
+        );
+        let version = VersionBuilder::new(metadata, mutable)
+            .add_files(
+                Arc::new(NoopFilePurger),
+                std::iter::once(FileMeta::default()),
+            )
+            .build();
+        let input = ScanRegion::new(
+            Arc::new(version),
+            env.access_layer.clone(),
+            ScanRequest::default(),
+            CacheStrategy::Disabled,
+        )
+        .scan_input()
+        .await
+        .unwrap();
+        let result = input
+            .prune_file(
+                &input.files[0],
+                PreFilterMode::SkipFields,
+                &mut ReaderMetrics::default(),
+            )
+            .await;
+        if std::env::var(QUERY_IGNORE_FILE_NOT_FOUND_ENV).as_deref() == Ok("true") {
+            let mut ranges = SmallVec::new();
+            result.unwrap().build_ranges(-1, &mut ranges);
+            assert!(ranges.is_empty());
+        } else {
+            assert!(
+                result
+                    .err()
+                    .expect("missing SST must fail the query")
+                    .is_object_not_found()
+            );
+        }
+    }
+
     #[test]
     fn test_partition_time_filter_after_unit_widening() {
         use datatypes::arrow::array::TimestampMicrosecondArray;
@@ -3382,6 +3482,12 @@ mod tests {
         .with_predicate(PredicateGroup::new(metadata.as_ref(), &filters).unwrap())
         .build();
         assert!(disabled.scan_fingerprint().is_none());
+
+        let bulk_once = new_scan_input(metadata.clone(), filters.clone())
+            .await
+            .with_read_policy(ScanReadPolicy::BulkOnce)
+            .build();
+        assert!(bulk_once.scan_fingerprint().is_none());
 
         let compaction = new_scan_input(metadata.clone(), filters.clone())
             .await

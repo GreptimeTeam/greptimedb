@@ -15,11 +15,13 @@ common-error.workspace = true
 common-grpc.workspace = true
 common-macro.workspace = true
 common-meta.workspace = true
-common-options.workspace = true
+common-plugins.workspace = true
 common-telemetry.workspace = true
 common-time.workspace = true
 futures.workspace = true
 humantime-serde.workspace = true
+lazy_static.workspace = true
+prometheus.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -32,5 +34,6 @@ tonic.workspace = true
 common-event-recorder.workspace = true
 futures.workspace = true
 meta-srv = { workspace = true, features = ["mock"] }
+tokio = { workspace = true, features = ["test-util"] }
 tracing = "0.1"
 tracing-subscriber.workspace = true

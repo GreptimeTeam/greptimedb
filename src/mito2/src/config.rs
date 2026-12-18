@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 
 use crate::cache::file_cache::DEFAULT_INDEX_CACHE_PERCENT;
+use crate::cache::preload::{DEFAULT_EDIT_PRELOAD_CONCURRENCY, MAX_EDIT_PRELOAD_CONCURRENCY};
 use crate::error::Result;
 use crate::gc::GcConfig;
 use crate::sst::DEFAULT_WRITE_BUFFER_SIZE;
@@ -147,9 +148,11 @@ pub struct MitoConfig {
     pub enable_write_cache: bool,
     /// File system path for write cache dir's root, defaults to `{data_home}`.
     pub write_cache_path: String,
-    /// Capacity for write cache.
+    /// Capacity for the local write cache. Parquet files and index files share it according to
+    /// `index_cache_percent`; least-recently-used entries are evicted when it is full, including
+    /// files preloaded for ingested edits. Setting it to 0 disables caching.
     pub write_cache_size: ReadableSize,
-    /// TTL for write cache.
+    /// Idle time to live for write cache entries. `None` disables expiry.
     #[serde(with = "humantime_serde")]
     pub write_cache_ttl: Option<Duration>,
     /// Preload index (puffin) files into cache on region open (default: true).
@@ -161,6 +164,19 @@ pub struct MitoConfig {
     /// Enable background downloading of files to the local cache when accessed during queries (default: true).
     /// When enabled, files will be asynchronously downloaded to improve performance for subsequent reads.
     pub enable_refill_cache_on_read: bool,
+    /// Max number of ingested files a region edit preloads into the write cache at the same
+    /// time (default: 16). Each added logical SST file (a Parquet file with its index, or one
+    /// Narthex file with all its parts) is queued after the manifest edit succeeds; this bounds
+    /// how many download at once. The queue holds up to eight times this many files; when it is
+    /// full, the least recent data is evicted from the region with the most queued files, or the
+    /// new file is dropped. Setting it to 0 disables the preload of ingested files.
+    pub ingested_file_preload_concurrency: usize,
+    /// Max network bandwidth the preload of ingested files may use per second
+    /// (default: unlimited). Setting it to 0 disables the limit.
+    /// Accepts a size, e.g. "100MiB".
+    /// The limit accounts for the bytes each preload read requests from the object store;
+    /// bytes an object store client retries after a failed request are not counted separately.
+    pub ingested_file_preload_max_bandwidth: ReadableSize,
     /// Capacity for manifest cache (default: 256MB).
     pub manifest_cache_size: ReadableSize,
 
@@ -207,13 +223,19 @@ pub struct MitoConfig {
     /// When enabled, forces using BulkMemtable and BulkMemtableBuilder.
     pub default_flat_format: bool,
 
-    /// Answers eligible scalar COUNT queries from SST metadata by default.
-    /// May read Parquet footers to verify row counts. Non-append files also require
-    /// proof of uniqueness and the absence of deletes. The SST metadata cache
+    /// Uses SST metadata by default for eligible ungrouped `COUNT`, `MIN(ts)`,
+    /// and `MAX(ts)` queries, where `ts` is the time index. Parquet footers can
+    /// verify file bounds and manifest row counts. Non-append files also require
+    /// proof of uniqueness and the absence of deletes. During planning, each
+    /// region scan can fetch up to 128 footers missing from both in-memory
+    /// metadata caches.
+    ///
+    /// The SST metadata cache
     /// (`region_engine.mito.sst_meta_cache_size`) is accounted separately from
     /// `region_engine.mito.scan_memory_limit` and `query.memory_pool_size`.
-    /// Partial counts use captured source containers without a single-instant
-    /// snapshot across partitions. Append-mode scans only use full metadata counts.
+    /// Partial aggregates use captured source containers without a single-instant
+    /// snapshot across partitions. Only sequential scans can combine metadata
+    /// and scanned rows.
     pub experimental_metadata_aggr: bool,
 
     pub gc: GcConfig,
@@ -255,6 +277,8 @@ impl Default for MitoConfig {
             preload_index_cache: true,
             index_cache_percent: DEFAULT_INDEX_CACHE_PERCENT,
             enable_refill_cache_on_read: true,
+            ingested_file_preload_concurrency: DEFAULT_EDIT_PRELOAD_CONCURRENCY,
+            ingested_file_preload_max_bandwidth: ReadableSize::mb(0),
             manifest_cache_size: ReadableSize::mb(256),
             sst_write_buffer_size: DEFAULT_WRITE_BUFFER_SIZE,
             max_concurrent_scan_files: DEFAULT_MAX_CONCURRENT_SCAN_FILES,
@@ -369,6 +393,14 @@ impl MitoConfig {
             self.index_cache_percent = DEFAULT_INDEX_CACHE_PERCENT;
         }
 
+        if self.ingested_file_preload_concurrency > MAX_EDIT_PRELOAD_CONCURRENCY {
+            warn!(
+                "Sanitize ingested_file_preload_concurrency {} to {}",
+                self.ingested_file_preload_concurrency, MAX_EDIT_PRELOAD_CONCURRENCY
+            );
+            self.ingested_file_preload_concurrency = MAX_EDIT_PRELOAD_CONCURRENCY;
+        }
+
         self.index.sanitize(data_home, &self.inverted_index)?;
 
         Ok(())
@@ -460,6 +492,22 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn test_sanitize_ingested_file_preload_concurrency() {
+        let mut config: MitoConfig = toml::from_str(&format!(
+            "ingested_file_preload_concurrency = {}",
+            MAX_EDIT_PRELOAD_CONCURRENCY + 1
+        ))
+        .unwrap();
+
+        config.sanitize("/data").unwrap();
+
+        assert_eq!(
+            MAX_EDIT_PRELOAD_CONCURRENCY,
+            config.ingested_file_preload_concurrency
+        );
     }
 
     #[test]
