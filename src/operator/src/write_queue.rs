@@ -14,56 +14,43 @@
 
 //! Foundation of the process-local write retry queue.
 //!
-//! This module contains only the layers that do not depend on record,
-//! completion or admission ownership:
+//! The queue is built in layers, each depending only on the layers below it:
 //!
 //! - `ledger` tracks the retained-memory budget and hands out charge guards.
 //! - `state` models the one-way queue lifecycle transitions.
 //! - `settlement` defines the terminal replay settlement and the evidence used
 //!   to derive it.
-//! - `record` holds the retry record, its retained request handle and the
-//!   planning metadata replay needs.
 //! - `completion` publishes a record's terminal settlement once and lets
 //!   observers wait for it.
-//! - `admission` accepts a record, reserves its budget charges and returns the
-//!   admitted record with its completion observer.
 //!
-//! The dependency direction is one-way: `record` depends on `ledger` and on
-//! the shared `write_request` row attribution, while record-specific request
-//! and Arrow IPC header validation stays in `record`; `completion` depends on
-//! `ledger` and `settlement`; `admission` depends on `record`, `completion`,
-//! `ledger`, `state` and `settlement`. `write_queue` does not depend on
-//! `write_dispatcher`; request facts shared by the queue and the dispatcher
-//! live in `write_request`. The lower layers never depend on the layers above
-//! them. This foundation provides no queue
-//! store, replay runtime, worker, transport submission or frontend
-//! integration, and the queue is not operational yet.
+//! The dependency direction is one-way: `completion` depends on `ledger` and
+//! `settlement`; the lower layers never depend on the layers above them. This
+//! foundation provides no queue store, replay runtime, worker, transport
+//! submission or frontend integration, and the queue is not operational yet.
 //!
-//! # Admission and completion
+//! # Completion
 //!
-//! Admission acceptance reserves the budget charges, assigns the entry id and
-//! creates the completion entry. It is the admission linearization point, not
-//! insertion into a queue store, not FIFO ordering and not replay
-//! authorization; a later store owner must insert the admitted record before it
-//! is replay-eligible.
+//! The completion entry publishes a record's terminal settlement exactly once
+//! and makes it observable to every waiter. A completion handle only observes
+//! settlement: waiting never settles, cancels or changes the record, and a
+//! deadline that expires before publication reports a timeout without altering
+//! the entry.
 //!
-//! The charges reserved by one acceptance have separate owners and separate
-//! lifetimes: the request charge belongs to the retained-request handle, the
-//! admitted record's own charge belongs to the admitted value, and the
-//! completion charge and record slot belong to the completion entry. The entry
-//! keeps its two charges accounted until its last observer is dropped, so a
-//! completion handle still holds completion accounting after the record is
-//! settled. Shared charges move with the request handle and are never released
-//! by record settlement.
+//! A settlement published strictly before a waiter's completion deadline is
+//! observed as [`CompletionWait::Settled`](completion::CompletionWait::Settled).
+//! A settlement published at or after that deadline, or a deadline that
+//! expires with no settlement, yields
+//! [`CompletionWait::Timeout`](completion::CompletionWait::Timeout). The
+//! deadline classifies settlement publication time and is independent of the
+//! record's retry deadline.
 //!
-//! Dropping an admitted record without an explicit settlement publishes
-//! [`FinalSettlement::ReplayNotSent`](settlement::FinalSettlement::ReplayNotSent).
-//! That fallback is valid only for this
-//! pre-replay core, which starts no replay and tracks no authorization or
-//! invocation state; a future replay integration must keep the settlement
-//! owner alive across the whole lifecycle and settle
-//! [`FinalSettlement::IssueUnknown`](settlement::FinalSettlement::IssueUnknown)
-//! from evidence once an invocation may have entered the transport boundary.
+//! The completion entry owns the completion charge and the record-slot charge
+//! passed when it is created, and releases them when its last owner is
+//! dropped. A retained [`CompletionHandle`](completion::CompletionHandle) keeps
+//! both accounted after the record itself is settled.
+//!
+//! Record admission, budget reservation and the admitted record's drop
+//! fallback belong to the admission layer, which is not part of this change.
 //!
 //! # Memory accounting
 //!
@@ -152,14 +139,10 @@
 //! not applied, and the record's first-round outcome never determines the
 //! settlement.
 //!
-//! The settlement owner's drop fallback and its limitations are documented on
-//! [`AdmittedRecord`](admission::AdmittedRecord).
+//! The settlement owner's drop fallback and its limitations belong to the
+//! admission layer, which is not part of this foundation.
 
-mod admission;
 mod completion;
 mod ledger;
 mod settlement;
 mod state;
-
-#[cfg(test)]
-pub(crate) mod tests;
