@@ -1236,41 +1236,29 @@ pub fn duplicates_canonical_labels(
     source_tags: &[Vec<String>],
     source_metrics: &[Option<Arc<str>>],
 ) -> bool {
+    if metadata_drop_input(node)
+        .is_some_and(|input| !metadata_labels_keep_series_apart(input, source_tags, source_metrics))
+    {
+        return true;
+    }
     match &node.expr {
         NativeExpr::Input(_)
         | NativeExpr::Scalar(_)
         | NativeExpr::EvalTime { .. }
         | NativeExpr::VectorOf { .. } => false,
         NativeExpr::Merge { .. } => false,
-        NativeExpr::Instant { input, op } => {
-            (op.value == InstantValue::Timestamp
-                && !metadata_labels_keep_series_apart(input, source_tags, source_metrics))
-                || duplicates_canonical_labels(input, source_tags, source_metrics)
-        }
-        NativeExpr::Window { input, op } | NativeExpr::ParameterizedWindow { input, op, .. } => {
-            (op.function.drops_metric_name()
-                && !metadata_labels_keep_series_apart(input, source_tags, source_metrics))
-                || duplicates_canonical_labels(input, source_tags, source_metrics)
-        }
-        NativeExpr::Timestamp { input } => {
-            !metadata_labels_keep_series_apart(input, source_tags, source_metrics)
-                || duplicates_canonical_labels(input, source_tags, source_metrics)
-        }
-        NativeExpr::ParameterizedMap { input, .. } => {
-            !metadata_labels_keep_series_apart(input, source_tags, source_metrics)
-                || duplicates_canonical_labels(input, source_tags, source_metrics)
-        }
-        NativeExpr::ParameterizedTopK { input, .. } => {
+        NativeExpr::Instant { input, .. }
+        | NativeExpr::Window { input, .. }
+        | NativeExpr::ParameterizedWindow { input, .. }
+        | NativeExpr::Timestamp { input }
+        | NativeExpr::ParameterizedMap { input, .. }
+        | NativeExpr::ParameterizedTopK { input, .. } => {
             duplicates_canonical_labels(input, source_tags, source_metrics)
         }
         NativeExpr::ScalarOf { .. } => false,
         NativeExpr::ParameterizedHistogram { .. } => false,
         NativeExpr::Map { input, op } => {
-            (op.ops
-                .iter()
-                .any(|operation| matches!(operation, MapOp::Math(_) | MapOp::Histogram(_)))
-                && !metadata_labels_keep_series_apart(input, source_tags, source_metrics))
-                || map_writes_existing_label(input, op, source_tags).unwrap_or(true)
+            map_writes_existing_label(input, op, source_tags).unwrap_or(true)
                 || duplicates_canonical_labels(input, source_tags, source_metrics)
         }
         NativeExpr::Aggregate { .. } | NativeExpr::ParameterizedAggregate { .. } => false,
@@ -1285,27 +1273,58 @@ pub fn duplicates_canonical_labels(
             | BoundVectorOp::Histogram(_)
             | BoundVectorOp::CountValues { .. } => false,
         },
-        NativeExpr::Binary {
-            left,
-            right,
-            matching,
-        } => {
-            let vector = |side: &NativeNode| side.output.samples().is_some();
-            match (vector(left), vector(right)) {
-                (true, true) => false,
-                // Arithmetic and `bool` broadcasts drop the metadata labels; a filtering comparison
-                // keeps them.
-                (true, false) | (false, true) => {
-                    let carried = if vector(left) { left } else { right };
-                    (matching.drops_metric_name()
-                        && !metadata_labels_keep_series_apart(carried, source_tags, source_metrics))
-                        || duplicates_canonical_labels(carried, source_tags, source_metrics)
-                }
-                (false, false) => false,
+        NativeExpr::Binary { left, right, .. } => {
+            match (
+                left.output.samples().is_some(),
+                right.output.samples().is_some(),
+            ) {
+                (true, false) => duplicates_canonical_labels(left, source_tags, source_metrics),
+                (false, true) => duplicates_canonical_labels(right, source_tags, source_metrics),
+                (true, true) | (false, false) => false,
             }
         }
         NativeExpr::Set { .. } => false,
         NativeExpr::Info { .. } => false,
+    }
+}
+
+/// The input whose series `node` hands over without [`PROMQL_METADATA_LABELS`], one output series
+/// per input series: an instant `timestamp`, a name-dropping window, `timestamp`, a parameterized
+/// map, a math or histogram map, and the vector side of an arithmetic or `bool` scalar broadcast (a
+/// filtering comparison keeps the labels). `None` for any other node, including those that drop the
+/// labels while filing their rows by result label set.
+fn metadata_drop_input(node: &NativeNode) -> Option<&NativeNode> {
+    match &node.expr {
+        NativeExpr::Instant { input, op } if op.value == InstantValue::Timestamp => Some(input),
+        NativeExpr::Window { input, op } | NativeExpr::ParameterizedWindow { input, op, .. }
+            if op.function.drops_metric_name() =>
+        {
+            Some(input)
+        }
+        NativeExpr::Timestamp { input } | NativeExpr::ParameterizedMap { input, .. } => Some(input),
+        NativeExpr::Map { input, op }
+            if op
+                .ops
+                .iter()
+                .any(|operation| matches!(operation, MapOp::Math(_) | MapOp::Histogram(_))) =>
+        {
+            Some(input)
+        }
+        NativeExpr::Binary {
+            left,
+            right,
+            matching,
+        } if matching.drops_metric_name() => {
+            match (
+                left.output.samples().is_some(),
+                right.output.samples().is_some(),
+            ) {
+                (true, false) => Some(left),
+                (false, true) => Some(right),
+                (true, true) | (false, false) => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -1428,40 +1447,7 @@ fn drops_metadata_labels_over_one_metric(
             && metadata_labels_keep_series_apart(carried, source_tags, source_metrics)
             && !canonical_below(carried)
     };
-    let dropped = match &node.expr {
-        NativeExpr::Instant { input, op } => {
-            op.value == InstantValue::Timestamp && decided_by_the_keys(input)
-        }
-        NativeExpr::Timestamp { input } => decided_by_the_keys(input),
-        NativeExpr::Window { input, op } | NativeExpr::ParameterizedWindow { input, op, .. } => {
-            op.function.drops_metric_name() && decided_by_the_keys(input)
-        }
-        NativeExpr::ParameterizedMap { input, .. } => decided_by_the_keys(input),
-        NativeExpr::Map { input, op } => {
-            op.ops
-                .iter()
-                .any(|operation| matches!(operation, MapOp::Math(_) | MapOp::Histogram(_)))
-                && decided_by_the_keys(input)
-        }
-        NativeExpr::Binary {
-            left,
-            right,
-            matching,
-        } => {
-            let carried = match (
-                left.output.samples().is_some(),
-                right.output.samples().is_some(),
-            ) {
-                (true, false) => Some(left.as_ref()),
-                (false, true) => Some(right.as_ref()),
-                _ => None,
-            };
-            carried
-                .is_some_and(|carried| matching.drops_metric_name() && decided_by_the_keys(carried))
-        }
-        _ => false,
-    };
-    dropped
+    metadata_drop_input(node).is_some_and(decided_by_the_keys)
         || node.expr.children().into_iter().any(|child| {
             drops_metadata_labels_over_one_metric(child, source_tags, source_metrics, keys_survive)
         })
