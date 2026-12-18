@@ -1206,7 +1206,8 @@ impl CacheStrategy {
     }
 
     /// Calls [CacheManager::index_result_cache()].
-    /// It returns None if the strategy is [CacheStrategy::Compaction] or [CacheStrategy::Disabled].
+    /// It returns None if the strategy is [CacheStrategy::Compaction],
+    /// [CacheStrategy::BulkOnce], or [CacheStrategy::Disabled].
     pub fn index_result_cache(&self) -> Option<&IndexResultCache> {
         match self {
             CacheStrategy::EnableAll(cache_manager) => cache_manager.index_result_cache(),
@@ -1217,6 +1218,11 @@ impl CacheStrategy {
     }
 
     /// Triggers download if the strategy is [CacheStrategy::EnableAll] and write cache is available.
+    ///
+    /// Like [CacheStrategy::Compaction], [CacheStrategy::BulkOnce] populates the SST metadata
+    /// cache without queueing background downloads so one-shot exports do not thrash local disk
+    /// cache; a subsequent [CacheStrategy::EnableAll] scan hitting that cached metadata will
+    /// therefore skip refill until the metadata entry is evicted.
     pub fn maybe_download_background(
         &self,
         index_key: IndexKey,
