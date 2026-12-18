@@ -19,6 +19,7 @@
 //! exclusively by the export attempt. Completion and cleanup of closed files
 //! belong to the caller's chunk protocol, not individual file completion.
 
+pub(crate) mod memory;
 pub(crate) mod writers;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
