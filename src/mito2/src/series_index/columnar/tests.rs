@@ -52,6 +52,33 @@ use crate::test_util::sst_util::{new_sparse_primary_key, sst_region_metadata_wit
 use crate::test_util::{TestEnv, new_noop_file_purger};
 
 #[test]
+fn reuse_only_small_level_one_encoders() {
+    assert_eq!(ColumnarSeriesFormat::default().zstd_level, 1);
+    let limit = codec::REUSABLE_INPUT_BYTES;
+    let before = codec::encoders_built();
+    for (level, len, created) in [
+        (3, 1024, 0),
+        (1, limit + 1, 0),
+        (1, 1024, 1),
+        (1, limit, 1),
+        (3, 1024, 1),
+        (1, limit + 1, 1),
+        (1, 0, 1),
+        (1, 1024, 1),
+    ] {
+        let input = vec![42; len];
+        let frame = codec::compress(&input, Compression::Zstd, level).unwrap();
+        assert_eq!(codec::encoders_built(), before + created);
+        assert_eq!(frame[4] & 4, 0, "unexpected checksum");
+        assert_eq!(
+            zstd::zstd_safe::get_frame_content_size(&frame).unwrap(),
+            Some(len as u64)
+        );
+        assert_eq!(zstd::stream::decode_all(&frame[..]).unwrap(), input);
+    }
+}
+
+#[test]
 fn varint_boundaries_and_truncated_values() {
     let mut encoded = Vec::new();
     let mut values = vec![0, u64::MAX];
@@ -217,7 +244,7 @@ fn sparse_dictionary_reuse_preserves_null_runs_and_bounds() {
     builder.append(1, "z");
     builder.append(3, "");
     builder.append(4, "z");
-    assert_eq!(builder.bounds(), Some(("", "z")));
+    assert_eq!(builder.bounds().unwrap(), Some(("", "z")));
     assert_eq!(builder.null_count(7), 4);
     builder.encode(7, &mut out).unwrap();
     let decoded = codec::decode_dictionary(&out, 7).unwrap();
@@ -225,12 +252,37 @@ fn sparse_dictionary_reuse_preserves_null_runs_and_bounds() {
     assert_eq!(decoded.values, [None, Some("z".into()), Some("".into())]);
 
     builder.clear();
-    assert_eq!(builder.bounds(), None);
+    assert_eq!(builder.bounds().unwrap(), None);
     builder.append(0, "a");
     builder.encode(1, &mut out).unwrap();
     let decoded = codec::decode_dictionary(&out, 1).unwrap();
     assert_eq!(decoded.codes, [1]);
     assert_eq!(decoded.values, [None, Some("a".into())]);
+}
+
+#[test]
+fn dictionary_offsets_survive_growth_and_repeated_values() {
+    let mut builder = codec::DictionaryBuilder::default();
+    for row in 0..512 {
+        assert_eq!(
+            builder.append(row, &format!("tag-{row:03}-λ")),
+            row as u32 + 1
+        );
+    }
+    for row in 0..512 {
+        let index = 511 - row;
+        assert_eq!(
+            builder.append(row + 512, &format!("tag-{index:03}-λ")),
+            index as u32 + 1
+        );
+    }
+    assert_eq!(builder.bounds().unwrap(), Some(("tag-000-λ", "tag-511-λ")));
+    let mut bytes = Vec::new();
+    builder.encode(1024, &mut bytes).unwrap();
+    let decoded = codec::decode_dictionary(&bytes, 1024).unwrap();
+    assert_eq!(decoded.values.len(), 513);
+    assert_eq!(decoded.codes[512], 512);
+    assert_eq!(decoded.codes[1023], 1);
 }
 
 #[test]

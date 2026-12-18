@@ -447,6 +447,33 @@ lazy_static! {
         "mito_write_cache_inflight_download_count",
         "mito write cache inflight download tasks",
     ).unwrap();
+    /// Number of logical files waiting in the edit preload queue.
+    pub static ref EDIT_PRELOAD_QUEUED_FILES: IntGauge = register_int_gauge!(
+        "mito_edit_preload_queued_files",
+        "mito edit preload queued files",
+    ).unwrap();
+    /// Number of edit preload files evicted from the queue to admit newer data.
+    pub static ref EDIT_PRELOAD_EVICTED_FILES: IntCounter = register_int_counter!(
+        "mito_edit_preload_evicted_files_total",
+        "mito edit preload files evicted from the queue",
+    ).unwrap();
+    /// Number of edit preload files dropped because the queue is full or cancelled.
+    pub static ref EDIT_PRELOAD_DROPPED_FILES: IntCounter = register_int_counter!(
+        "mito_edit_preload_dropped_files_total",
+        "mito edit preload files dropped before download",
+    ).unwrap();
+    /// Number of edit preload files skipped before downloading, by reason.
+    pub static ref EDIT_PRELOAD_SKIPPED_FILES: IntCounterVec = register_int_counter_vec!(
+        "mito_edit_preload_skipped_files_total",
+        "mito edit preload files skipped before download",
+        &["reason"],
+    ).unwrap();
+    /// Seconds edit preload reads spent waiting for bandwidth.
+    pub static ref EDIT_PRELOAD_RATE_LIMIT_WAIT_SECONDS: Histogram = register_histogram!(
+        "mito_edit_preload_rate_limit_wait_seconds",
+        "mito edit preload seconds spent waiting for bandwidth",
+        exponential_buckets(0.001, 10.0, 6).unwrap(),
+    ).unwrap();
     /// Upload bytes counter.
     pub static ref UPLOAD_BYTES_TOTAL: IntCounter = register_int_counter!(
         "mito_upload_bytes_total",
