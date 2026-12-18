@@ -330,6 +330,7 @@ impl UserDefinedLogicalNodeCore for RawSeriesSource {
 /// one the scan states, because the node fixed its schema at plan time and cannot repeat the scan's
 /// promise.
 struct DeclaredSeries {
+    identity: datatypes::series::frame::SeriesIdentityEncoding,
     /// The chunks this node hands over in process.
     chunks: SendableSeriesStream,
     /// The raw schema every chunk of that stream is bound to.
@@ -362,6 +363,9 @@ impl Stream for DeclaredSeries {
 }
 
 impl RawSeriesStream for DeclaredSeries {
+    fn identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        self.identity
+    }
     fn schema(&self) -> &Arc<SeriesSchema> {
         &self.schema
     }
@@ -474,7 +478,9 @@ fn pass_through_frame(
     // after it was decoded and re-encoded.
     let canonical =
         frame_schema_with(series_schema, FrameLabelMode::Explicit, None, ordering).ok()?;
-    (*canonical == **child).then(|| Arc::clone(child))
+    (*datatypes::series::frame::SeriesIdentityEncoding::from_schema(child).declare(canonical)
+        == **child)
+        .then(|| Arc::clone(child))
 }
 
 impl RawSeriesSourceExec {
@@ -501,7 +507,9 @@ impl RawSeriesSourceExec {
             )),
             Some(Arc::clone(&series_schema)),
         )?;
-        let published_frame = frame_schema(&fields)?;
+        let published_frame =
+            datatypes::series::frame::SeriesIdentityEncoding::from_schema(&input.schema())
+                .declare(frame_schema(&fields)?);
         // That preflight is all this node validates before it runs; a child that already writes
         // this node's frame then needs nothing but a re-declaration per batch.
         let pass_through = pass_through_frame(&input, &input.schema(), &series_schema);
@@ -650,6 +658,9 @@ impl ExecutionPlan for RawSeriesSourceExec {
         // time driver, so the packer may hold a partially filled batch across a pending period.
         pack_raw_series_with(
             Box::pin(DeclaredSeries {
+                identity: datatypes::series::frame::SeriesIdentityEncoding::from_schema(
+                    &self.frame_schema,
+                ),
                 chunks: self.execute_series(partition, context)?,
                 schema: Arc::clone(&self.series_schema),
             }),

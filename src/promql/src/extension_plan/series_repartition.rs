@@ -146,6 +146,7 @@ use datatypes::series::frame::{
     FrameContent, FrameLabelMode, LabelDecodeSpec, SeriesFrameDeclaration, SeriesFrameDecoder,
 };
 use datatypes::series::raw::RawSeriesChunk;
+use datatypes::series::raw::SeriesIdentity;
 use datatypes::series::samples::{Series, SeriesSchema};
 use datatypes::series::{SeriesLabels, SeriesOrdering};
 use futures::{Stream, StreamExt};
@@ -611,7 +612,10 @@ impl SeriesRepartitionExec {
                 .map_err(|error| DataFusionError::Plan(error.to_string()))?,
             )
         };
-        if rebuilt_input.is_some_and(|rebuilt| rebuilt != input.schema()) {
+        let encoding =
+            datatypes::series::frame::SeriesIdentityEncoding::from_schema(&input.schema());
+        let declared = encoding.declare(declared);
+        if rebuilt_input.is_some_and(|rebuilt| encoding.declare(rebuilt) != input.schema()) {
             return Err(DataFusionError::Plan(
                 "SeriesRepartition input frame carries a schema this node cannot re-declare"
                     .to_string(),
@@ -889,6 +893,9 @@ impl ExecutionPlan for SeriesRepartitionExec {
             )?,
             FrameContent::Raw => {
                 let raw = RawOutputStream {
+                    identity: datatypes::series::frame::SeriesIdentityEncoding::from_schema(
+                        &self.input.schema(),
+                    ),
                     inner: Some(Box::pin(inner)),
                     schema: Arc::clone(&self.series_schema),
                     ordering: if self.ordering == SeriesOrdering::Interleaved {
@@ -2201,7 +2208,7 @@ impl ChainChunk for RawSeriesChunk {
                 })?;
                 Ok(routing.output_labels(labels))
             }
-            _ => Ok(routing.output_key(self.primary_key.as_slice())),
+            _ => Ok(routing.output_key(&self.identity)),
         }
     }
 
@@ -2501,6 +2508,7 @@ impl Stream for EvaluatedOutputStream {
 
 /// Turns an owner's raw publications into the raw frame stream the packer consumes.
 struct RawOutputStream {
+    identity: datatypes::series::frame::SeriesIdentityEncoding,
     inner: Option<Pin<Box<RepartitionStream>>>,
     schema: Arc<SeriesSchema>,
     ordering: SeriesOrdering,
@@ -2536,6 +2544,9 @@ impl Stream for RawOutputStream {
 }
 
 impl RawSeriesStream for RawOutputStream {
+    fn identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        self.identity
+    }
     fn schema(&self) -> &Arc<SeriesSchema> {
         &self.schema
     }
@@ -2560,7 +2571,7 @@ impl RawSeriesStream for RawOutputStream {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum OwnerKey {
     Evaluated(ExactIdentity),
-    Raw(Vec<u8>),
+    Raw(SeriesIdentity),
     /// The Prometheus label set every stored series of one [`SeriesRouting::RawLabelSet`] owner
     /// shares.
     RawLabelSet(LabelSet),
@@ -2572,6 +2583,8 @@ impl OwnerKey {
     }
 }
 
+/// Unless routing by label set, send all fragments of a physical series to the same
+/// owner so it can detect disagreements between their labels.
 fn raw_identity(chunk: &RawSeriesChunk, by_label_set: bool) -> DataFusionResult<OwnerKey> {
     if by_label_set {
         let labels = chunk.metric.as_ref().ok_or_else(|| {
@@ -2579,14 +2592,16 @@ fn raw_identity(chunk: &RawSeriesChunk, by_label_set: bool) -> DataFusionResult<
         })?;
         return Ok(OwnerKey::RawLabelSet(label_set(labels)));
     }
-    Ok(OwnerKey::Raw(chunk.primary_key.as_slice().to_vec()))
+    // A frame slice can pin every other key for the lifetime of the owner.
+    Ok(OwnerKey::Raw(match &chunk.identity {
+        SeriesIdentity::PrimaryKey(key) => {
+            SeriesIdentity::PrimaryKey(key.as_slice().to_vec().into())
+        }
+        SeriesIdentity::Metric(id) => SeriesIdentity::Metric(*id),
+    }))
 }
 
-/// The raw identity of one chunk: its complete stored primary key and nothing else.
-///
-/// Labels are deliberately not part of the key. Two pieces of one physical key must always meet in
-/// the same owner so a label disagreement can be rejected there, instead of being split across
-/// owners that would each look consistent on its own.
+/// Charges one chunk for its visible slice. Inline IDs are included in the chunk size.
 fn raw_chunk_slice_bytes(chunk: &RawSeriesChunk) -> DataFusionResult<usize> {
     use datafusion::arrow::array::Array;
 
@@ -2633,7 +2648,7 @@ fn raw_chunk_slice_bytes(chunk: &RawSeriesChunk) -> DataFusionResult<usize> {
         fields_bytes = fields_bytes.saturating_add(field_bytes);
     }
     Ok(std::mem::size_of::<RawSeriesChunk>()
-        .saturating_add(chunk.primary_key.len())
+        .saturating_add(chunk.identity.primary_key().map_or(0, |key| key.len()))
         .saturating_add(metric_bytes)
         .saturating_add(
             chunk
@@ -2663,7 +2678,7 @@ struct PendingGroup {
 fn group_ready(
     group: &PendingGroup,
     eof: &[bool],
-    last_key_from: &[Option<Vec<u8>>],
+    last_key_from: &[Option<SeriesIdentity>],
     ordering: SeriesOrdering,
     completion: IdentityCompletion,
     key: &OwnerKey,
@@ -2820,7 +2835,7 @@ struct RepartitionStream {
     by_label_set: bool,
     groups: BTreeMap<OwnerKey, PendingGroup>,
     eof: Vec<bool>,
-    last_key_from: Vec<Option<Vec<u8>>>,
+    last_key_from: Vec<Option<SeriesIdentity>>,
     eof_metadata: Option<MemoryReservation>,
     inputs: usize,
     output: VecDeque<ReadySeries>,
@@ -3262,7 +3277,7 @@ impl Stream for RepartitionStream {
                                                 .sum::<usize>(),
                                         )
                                 }
-                                OwnerKey::Raw(key) => key.capacity(),
+                                OwnerKey::Raw(key) => key.retained_bytes(),
                                 OwnerKey::RawLabelSet(labels) => labels
                                     .capacity()
                                     .saturating_mul(std::mem::size_of::<(Arc<str>, Arc<str>)>())
@@ -3466,7 +3481,7 @@ impl Routing {
         (hasher.finish() % self.outputs as u64) as usize
     }
 
-    fn output_key(&self, key: &[u8]) -> usize {
+    fn output_key(&self, key: &(impl Hash + ?Sized)) -> usize {
         let mut hasher = XxHash64::with_seed(self.seed);
         key.hash(&mut hasher);
         (hasher.finish() % self.outputs as u64) as usize

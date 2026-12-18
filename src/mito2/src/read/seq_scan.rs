@@ -210,18 +210,14 @@ impl SeqScan {
         debug_assert_eq!(1, self.properties.partitions.len());
         let partition_ranges = &self.properties.partitions[0];
 
-        if let Some(preparation) = &self.narthex_preparation {
-            let source = preparation
-                .prepare_batches(
-                    self.stream_ctx.clone(),
-                    partition_ranges.clone(),
-                    part_metrics,
-                    QueryScanContext::default().memory_pool,
-                )
-                .await?;
-            return source.read_batches(
-                0..store_api::region_engine::PreparedSeriesSource::num_series(source.as_ref()),
-            );
+        if self.stream_ctx.input.requires_narthex_preparation() {
+            return crate::read::series_scan::prepared::compact_samples(
+                &self.stream_ctx,
+                partition_ranges,
+                &part_metrics,
+                QueryScanContext::default().memory_pool,
+            )
+            .await;
         }
 
         let reader = Self::merge_all_flat_ranges_for_compaction(

@@ -43,7 +43,7 @@ use crate::request::{
     WorkerRequestWithTime,
 };
 use crate::series_index::is_sparse_metric_metadata;
-use crate::sst::file::{FileHandle, FileMeta, RegionFileId};
+use crate::sst::file::{FileHandle, FileMeta, RegionFileId, overlaps};
 use crate::sst::index::IndexBuildType;
 use crate::sst::index::handler::PlanContext;
 use crate::sst::index::registry::IndexRegistryRef;
@@ -481,7 +481,28 @@ impl SeriesIndexTask {
                 }
                 additions.push(file.into());
             }
-            Ok(None) => indexer.abort().await,
+            Ok(None) => {
+                indexer.abort().await;
+                // A local sample file can retain a weaker partition rule after
+                // compaction. Keep the parent labels as evidence that applying
+                // the current rule yields no series. Only foreign samples can
+                // infer an empty partition from missing coverage.
+                if region
+                    .version()
+                    .ssts
+                    .levels()
+                    .iter()
+                    .flat_map(|level| level.files())
+                    .any(|sample| {
+                        sample.region_id() == region_id
+                            && inputs
+                                .iter()
+                                .any(|index| overlaps(&index.time_range(), &sample.time_range()))
+                    })
+                {
+                    return Ok(());
+                }
+            }
             Err(error) => {
                 indexer.abort().await;
                 if let Some(rank) = rank {

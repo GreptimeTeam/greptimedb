@@ -3722,6 +3722,13 @@ async fn test_narthex_rebuild_inherited_series(
     let rule = col("tag_0").eq(Value::String(tag.into()));
     install_series_partition(&region, &rule).await;
 
+    let parent = *region
+        .version()
+        .ssts
+        .series_indexes()
+        .keys()
+        .next()
+        .unwrap();
     assert_eq!(scan_timestamps(&engine, id).await, expected);
     engine
         .handle_request(id, build_series_index_request())
@@ -3731,7 +3738,10 @@ async fn test_narthex_rebuild_inherited_series(
     let version = region.version();
     let indexes = version.ssts.series_indexes();
     if expected.is_empty() {
-        assert!(indexes.is_empty());
+        // The fixture changes the rule in place. Samples still belong to
+        // this region, so a scan needs the parent index to prove emptiness.
+        assert_eq!(indexes.len(), 1);
+        assert!(indexes.contains_key(&parent));
     } else {
         assert_eq!(indexes.len(), 1);
         let file = indexes.values().next().unwrap();

@@ -16160,7 +16160,33 @@ async fn narthex_index_parts(
     (store, paths)
 }
 
-/// The columnar Float64 selector can discover keys from memtables and SSTs with missing indexes.
+/// Memtables supply labels directly. ID-only samples need their series index.
+async fn assert_missing_narthex_index(instance: &Arc<Instance>, sql: &str) {
+    for native in [false, true] {
+        // The scan error wraps the storage cause. Check the complete chain.
+        let error = match instance
+            .do_query(sql, native_query_context(native, 4))
+            .await
+            .remove(0)
+        {
+            Err(err) => format!("{err:?}"),
+            Ok(output) => {
+                let OutputData::Stream(stream) = output.data else {
+                    panic!("ID-only samples returned a result without their index");
+                };
+                let err = collect_batches(stream)
+                    .await
+                    .expect_err("missing series index");
+                format!("{err:?}")
+            }
+        };
+        assert!(
+            error.contains("series index unavailable"),
+            "native={native}: {error}"
+        );
+    }
+}
+
 #[rstest]
 #[case::memtable("memtable", false)]
 #[case::missing_index("missing_index", true)]
@@ -16173,7 +16199,7 @@ async fn native_promql_columnar_unindexed_float64_matches_legacy(
     const PHYSICAL: &str = "native_columnar_unindexed_phy";
     const TABLE: &str = "native_columnar_unindexed";
     let mito_config = mito2::config::MitoConfig {
-        // Keep background repair out of the fallback assertion.
+        // Keep background maintenance out of the missing-index check.
         experimental_series_index_maintenance_interval: Duration::from_secs(3600),
         ..Default::default()
     };
@@ -16215,7 +16241,11 @@ async fn native_promql_columnar_unindexed_float64_matches_legacy(
         (120_000, "b".to_string(), 80.0),
     ];
     let sql = format!("TQL EVAL (120, 120, '1m') sum_over_time({TABLE}[2m])");
-    // Legacy off first, so a red native query is about the fused route.
+    if flush {
+        assert_missing_narthex_index(&instance, &sql).await;
+        return;
+    }
+    // Compare both routes while the unindexed rows are still in memory.
     observer.clear();
     let legacy_rows = native_result_rows(native_tql_output(&instance, &sql, false).await).await;
     assert_eq!(legacy_rows, expected, "{stage}: existing plan must answer");
@@ -16244,7 +16274,7 @@ async fn native_promql_columnar_unindexed_float64_matches_legacy(
     );
 }
 
-/// A query over the first indexed SST and a second source without its index returns both series.
+/// An indexed SST cannot supply the missing coverage of a second SST.
 #[rstest]
 #[case::partial_memtable("partial_memtable", false)]
 #[case::partial_sst("partial_sst", true)]
@@ -16257,7 +16287,7 @@ async fn native_promql_columnar_partial_index_float64_matches_legacy(
     const PHYSICAL: &str = "native_columnar_partial_phy";
     const TABLE: &str = "native_columnar_partial";
     let mito_config = mito2::config::MitoConfig {
-        // Keep background repair out of the fallback assertion.
+        // Keep background maintenance out of the missing-index check.
         experimental_series_index_maintenance_interval: Duration::from_secs(3600),
         ..Default::default()
     };
@@ -16305,7 +16335,11 @@ async fn native_promql_columnar_partial_index_float64_matches_legacy(
         (120_000, "b".to_string(), 80.0),
     ];
     let sql = format!("TQL EVAL (120, 120, '1m') sum_over_time({TABLE}[2m])");
-    // Legacy off first, so a red native query is about the fused route.
+    if flush {
+        assert_missing_narthex_index(&instance, &sql).await;
+        return;
+    }
+    // Compare both routes while the unindexed rows are still in memory.
     observer.clear();
     let legacy_rows = native_result_rows(native_tql_output(&instance, &sql, false).await).await;
     assert_eq!(legacy_rows, expected, "{stage}: existing plan must answer");

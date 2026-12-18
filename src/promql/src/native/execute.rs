@@ -135,7 +135,7 @@ impl NativeChunk {
 /// fields.
 pub(crate) fn raw_bytes(chunk: &RawSeriesChunk) -> usize {
     std::mem::size_of::<RawSeriesChunk>()
-        .saturating_add(buffer_bytes(&chunk.primary_key))
+        .saturating_add(chunk.identity.retained_bytes())
         .saturating_add(chunk.metric.as_ref().map_or(0, metric_bytes))
         .saturating_add(buffer_bytes(chunk.time.as_buffer().inner()))
         .saturating_add(fields_bytes(&chunk.fields))
@@ -763,8 +763,7 @@ impl InstantRuntime {
     /// series is open.
     fn push(&mut self, chunk: RawSeriesChunk) -> Result<Option<EvaluatedChunk>> {
         if let Some(open) = self.chunks.first()
-            && (open.primary_key.as_slice() != chunk.primary_key.as_slice()
-                || open.metric != chunk.metric)
+            && (open.identity != chunk.identity || open.metric != chunk.metric)
         {
             return Err(series_changed());
         }
@@ -1105,6 +1104,9 @@ struct HeldInput {
     chunks: VecDeque<HeldChunk>,
     /// Per sample allocation and histogram table: its bytes and how many held chunks reference it.
     allocations: HashMap<usize, (usize, usize)>,
+    /// Removing keys can reduce HashMap's reported capacity due to tombstones
+    /// without freeing any storage. Keep the charged capacity until the queue drains.
+    charged_capacity: usize,
     /// The deque's slots and the allocation map's capacity, plus what each held chunk and each
     /// referenced allocation is billed.
     bytes: usize,
@@ -1126,8 +1128,7 @@ impl HeldInput {
             .capacity()
             .saturating_mul(std::mem::size_of::<HeldChunk>())
             .saturating_add(
-                self.allocations
-                    .capacity()
+                self.charged_capacity
                     .saturating_mul(std::mem::size_of::<(usize, (usize, usize))>()),
             )
     }
@@ -1143,7 +1144,9 @@ impl HeldInput {
             }
             NativeChunk::Raw(chunk) => {
                 let mut allocations = Vec::new();
-                buffer_allocation(&chunk.primary_key, &mut allocations);
+                if let Some(key) = chunk.identity.primary_key() {
+                    buffer_allocation(key, &mut allocations);
+                }
                 buffer_allocation(chunk.time.as_buffer().inner(), &mut allocations);
                 sample_allocations_into(&chunk.fields, &mut allocations);
                 allocations.extend(table_allocations(&chunk.fields));
@@ -1168,6 +1171,7 @@ impl HeldInput {
         self.allocations.try_reserve(fresh_count).map_err(|error| {
             DataFusionError::Execution(format!("cannot hold a pending input chunk: {error}"))
         })?;
+        self.charged_capacity = self.charged_capacity.max(self.allocations.capacity());
         self.chunks.try_reserve(1).map_err(|error| {
             DataFusionError::Execution(format!("cannot hold a pending input chunk: {error}"))
         })?;
