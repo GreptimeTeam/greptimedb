@@ -42,7 +42,7 @@ use moka::ops::compute::Op;
 use moka::sync::Cache;
 use promql_parser::parser::EvalStmt;
 use query::promql::label_values::signed_millis_since_epoch;
-use query::promql::window::{WindowError, WindowGrid, is_windowable};
+use query::promql::window::{WindowError, WindowGrid};
 use servers::error::{self as server_error, ExecuteQuerySnafu, UnexpectedResultSnafu};
 use snafu::ResultExt;
 use table::metadata::TableId;
@@ -172,13 +172,10 @@ pub struct QueryIdentity {
     pub step_ms: i64,
     /// The lookback delta planning applies, in milliseconds.
     ///
-    /// Nothing in today's window allowlist reads `lookback_delta`: only subqueries do, and
-    /// no subquery is windowable, so this dimension currently separates no two requests
-    /// and must stay anyway. The day the allowlist admits an expression that reads the
-    /// delta — `deriv`, `predict_linear`, `holt_winters`, a subquery — two requests over
-    /// one span with different deltas answer different points, and a key without it would
-    /// serve one request's points to the other. Widening the allowlist has to keep this
-    /// field; removing it is not a cleanup, it is a correctness bug waiting for that day.
+    /// Admitted instant selectors and range functions such as `deriv` and
+    /// `predict_linear` depend on the statement's lookback, so two requests over one span
+    /// with different deltas answer different points and a key without this field would
+    /// serve one request's points to the other.
     pub lookback_ms: i64,
     /// The planner that evaluated the query.
     pub route: QueryRoute,
@@ -384,7 +381,7 @@ impl Cover {
 /// Why a statement must not be cached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BypassReason {
-    /// The expression is outside the windowable allowlist
+    /// The expression is not a window-local expression
     /// ([`query::promql::window::is_windowable`]).
     NotWindowable,
     /// The statement's span or its step cannot be planned.
@@ -445,7 +442,7 @@ impl SpanPlan {
 ///
 /// The rule, in one place:
 ///
-/// - the expression has to be inside the windowable allowlist, because only there does one
+/// - the expression has to be a window-local expression, because only then does one
 ///   output point depend on nothing but its own window history — which is what makes the
 ///   rows of a completed read reusable for exactly the span it read;
 /// - every point before `now - tail` is cacheable, and nothing at or after it is: those
@@ -458,9 +455,6 @@ pub fn plan_spans(
     tail: Duration,
     now: SystemTime,
 ) -> Result<SpanPlan, BypassReason> {
-    if !is_windowable(&stmt.expr) {
-        return Err(BypassReason::NotWindowable);
-    }
     let grid = WindowGrid::of(stmt)?;
     let now_ms = signed_millis_since_epoch(now).map_err(|_| BypassReason::Overflow)?;
     let tail_ms = i64::try_from(tail.as_millis()).unwrap_or(i64::MAX);

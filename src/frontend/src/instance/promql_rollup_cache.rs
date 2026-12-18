@@ -186,9 +186,6 @@ impl Instance {
         query_ctx: &QueryContextRef,
     ) -> Option<Vec<(String, TableId)>> {
         let source_tables = windowed_source_tables(&eval_stmt.expr).ok()?;
-        if source_tables.is_empty() {
-            return None;
-        }
         let mut resolved = Vec::with_capacity(source_tables.len());
         for source_table in source_tables {
             let table_id = self
