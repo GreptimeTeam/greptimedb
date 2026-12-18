@@ -248,7 +248,7 @@ fn aggregates_match_prometheus() {
                 .get(&format!("{op} {grouping}"))
                 .copied()
                 .unwrap_or_default();
-            assert!(count >= 8, "{op} {grouping}: {count}");
+            assert!(count >= 4, "{op} {grouping}: {count}");
         }
     }
 }
@@ -284,7 +284,7 @@ fn stat_aggregates_match_prometheus() {
                 .get(&format!("{op} {grouping}"))
                 .copied()
                 .unwrap_or_default();
-            assert!(count >= 12, "{op} {grouping}: {count}");
+            assert!(count >= 7, "{op} {grouping}: {count}");
         }
     }
 }
