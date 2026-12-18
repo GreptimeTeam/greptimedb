@@ -702,8 +702,7 @@ impl PromPlanner {
                                         None => None,
                                     };
                                 if !reads_backing_from_itself {
-                                    physical_cache
-                                        .insert(physical_name.to_string(), resolved.clone());
+                                    physical_cache.insert(physical_name.clone(), resolved.clone());
                                 }
                                 resolved
                             }
@@ -798,7 +797,7 @@ impl PromPlanner {
                     || name == DATA_SCHEMA_TABLE_ID_COLUMN_NAME
                     || name == DATA_SCHEMA_TSID_COLUMN_NAME
                 {
-                    projected_names.push(name.to_string());
+                    projected_names.push(name.clone());
                 }
             }
             let reads_non_nullable_string_tag = projected_names.iter().any(|name| {
