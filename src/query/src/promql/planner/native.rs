@@ -34,7 +34,7 @@ use common_query::native_histogram::native_histogram_value_type;
 use common_query::series_frame::raw_series_frame_schema_with_ordering;
 use common_telemetry::debug;
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, TimeUnit as ArrowTimeUnit};
-use datafusion::common::{Column, DFSchema, DFSchemaRef};
+use datafusion::common::{Column, DFSchema, DFSchemaRef, TableReference};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::UserDefinedLogicalNode;
 use datafusion::logical_expr::{
@@ -566,6 +566,84 @@ impl PromPlanner {
             &table.table_info(),
         )
         .await)
+    }
+
+    /// The bare, metric-bound scans behind a discovered selector's sources, when every source can
+    /// run its own `Partial` aggregate on the regions it reads.
+    ///
+    /// A discovered selector prepares one source per metric and unions them. Splitting the fold by
+    /// source lets each region fold only the series it owns and ship aggregate state, which the
+    /// frontend concatenates for one `Final`. A source is admitted only when:
+    ///
+    /// - the physical table it scans keeps every stored series' samples in one region, since a
+    ///   `Partial` cannot reconcile a series split across regions;
+    /// - it reads a bare scan of the same physical table as every other source, without merging
+    ///   label sets. Preparation already holds every discovered source to the compiled prefix's
+    ///   field list and tick unit; a label-set merge (a named physical table) keeps the original
+    ///   route.
+    async fn discovered_split_inputs(
+        &self,
+        plan: &LogicalPlan,
+        tree: &NativeTree,
+        query_engine_state: &QueryEngineState,
+    ) -> Result<Option<Vec<SplitInput>>> {
+        let leaves = tree.root().inputs();
+        let [leaf] = leaves.as_slice() else {
+            return Ok(None);
+        };
+        if !leaf
+            .output
+            .samples()
+            .is_some_and(|schema| schema.eval_grid.is_none())
+        {
+            return Ok(None);
+        }
+        let sources: Vec<&LogicalPlan> = match plan {
+            LogicalPlan::Union(union) => union.inputs.iter().map(Arc::as_ref).collect(),
+            single => vec![single],
+        };
+        if sources.is_empty() {
+            return Ok(None);
+        }
+        let mut physical: Option<TableReference> = None;
+        let mut inputs = Vec::with_capacity(sources.len());
+        for source in sources {
+            let LogicalPlan::Extension(extension) = source else {
+                return Ok(None);
+            };
+            let Some(source) = extension.node.as_any().downcast_ref::<RawSeriesSource>() else {
+                return Ok(None);
+            };
+            if source.merges_label_sets() {
+                return Ok(None);
+            }
+            let source_inputs = source.inputs();
+            let [scan] = source_inputs.as_slice() else {
+                return Ok(None);
+            };
+            let scan = *scan;
+            let LogicalPlan::TableScan(table_scan) = scan else {
+                return Ok(None);
+            };
+            if *physical.get_or_insert_with(|| table_scan.table_name.clone())
+                != table_scan.table_name
+            {
+                return Ok(None);
+            }
+            if inputs.is_empty()
+                && !self
+                    .routes_keep_series_in_one_region(scan, query_engine_state)
+                    .await?
+            {
+                return Ok(None);
+            }
+            inputs.push(SplitInput {
+                input: scan.clone(),
+                tags: source.tags().to_vec(),
+                metric: Some(Arc::from(source.metric_name())),
+            });
+        }
+        Ok(Some(inputs))
     }
 
     /// The unit of the time index `scan` reads.
@@ -2019,21 +2097,43 @@ impl PromPlanner {
                 if format == FusedOutputFormat::SeriesFrame && frame_metadata.is_none() {
                     return Ok(declined("frame_operand_needs_an_evaluated_layout"));
                 }
-                let Some(rawinput) = children.into_iter().next() else {
-                    return Ok(declined("split_aggregate_has_no_input"));
+                // A discovered selector's per-metric sources are each a bare scan, so the fold
+                // splits per source: one metric-bound `Partial` runs on each source's regions, the
+                // frontend concatenates their states and one `Final` merges the groups.
+                let discovered = if spans_regions
+                    && statement_kind == Some(FieldKind::Float)
+                    && !canonical_merge
+                    && !any_split_series
+                {
+                    self.discovered_split_inputs(&children[0], &tree, query_engine_state)
+                        .await?
+                } else {
+                    None
                 };
-                let publish_grid = Arc::clone(&grid);
+                let inputs = match discovered {
+                    Some(inputs) => inputs,
+                    None => {
+                        let Some(rawinput) = children.into_iter().next() else {
+                            return Ok(declined("split_aggregate_has_no_input"));
+                        };
+                        vec![SplitInput {
+                            input: rawinput,
+                            tags: tags.clone(),
+                            metric: metric.clone(),
+                        }]
+                    }
+                };
                 let node = plan_split_aggregate(
                     Arc::from(expression.as_str()),
                     partial,
                     final_tree,
                     FusedSeriesBinding {
-                        grid: publish_grid,
+                        grid: Arc::clone(&grid),
                         time_index: time.clone(),
                         tags,
                         metric_name: metric,
                     },
-                    rawinput,
+                    inputs,
                     value_schema,
                     format,
                 )?;
@@ -2611,29 +2711,37 @@ fn fused_output_schema(
         .context(DataFusionPlanningSnafu)
 }
 
+/// One input of a split native aggregate: the plan a `Partial` folds and the metric and tag
+/// binding that input is read under.
+struct SplitInput {
+    input: LogicalPlan,
+    tags: Vec<String>,
+    metric: Option<Arc<str>>,
+}
+
 /// Builds the two nodes a split native aggregate runs in.
 ///
 /// A state-exporting [`FusedSeries`] runs the per-series prefix and the `Partial` aggregate over
-/// `rawinput`; the returned node runs the `Final` aggregate and the suffix in `format`. The
-/// physical planner puts a `SeriesRepartitionExec` between them. `value_schema`'s value columns
-/// must match the partial state's accumulator count.
+/// each input in `inputs`, bound to that input's metric and tags. One partial feeds the returned
+/// node's `Final` aggregate directly; several are unioned without deduplicating their state
+/// frames, and the single `Final` merges every group's contributions. The returned node runs the
+/// `Final` aggregate and the suffix in `format` under `binding`. The physical planner puts a
+/// `SeriesRepartitionExec` between them. `value_schema`'s value columns must match the partial
+/// state's accumulator count.
 fn plan_split_aggregate(
     promql: Arc<str>,
     partial: NativeTree,
     final_tree: NativeTree,
     binding: FusedSeriesBinding,
-    rawinput: LogicalPlan,
+    inputs: Vec<SplitInput>,
     value_schema: DFSchemaRef,
     format: FusedOutputFormat,
 ) -> Result<FusedSeries> {
-    let state_accumulators = match &partial.root().output {
-        NativeType::AggregateState(state) => state.accumulators.len(),
-        _ => {
-            return Err(DataFusionError::Plan(format!(
-                "the partial tree for `{promql}` does not produce aggregate state"
-            )))
-            .context(DataFusionPlanningSnafu);
-        }
+    let NativeType::AggregateState(state) = &partial.root().output else {
+        return Err(DataFusionError::Plan(format!(
+            "the partial tree for `{promql}` does not produce aggregate state"
+        )))
+        .context(DataFusionPlanningSnafu);
     };
     // Value columns are all floats or all histograms, which need not match the state's kind.
     let histogram_type = native_histogram_value_type().as_arrow_type();
@@ -2644,28 +2752,41 @@ fn plan_split_aggregate(
             field.data_type() == &ArrowDataType::Float64 || field.data_type() == &histogram_type
         })
         .count();
-    if values != state_accumulators {
+    let accumulators = state.accumulators.len();
+    if values != accumulators {
         return Err(DataFusionError::Plan(format!(
-            "the partial state for `{promql}` has {state_accumulators} accumulator(s), but the output schema declares \
+            "the partial state for `{promql}` has {accumulators} accumulator(s), but the output schema declares \
              {values} value column(s)"
         )))
         .context(DataFusionPlanningSnafu);
     }
     // The cut aggregate's grid differs from the statement's when a subquery above the cut re-grids.
-    let partial_binding = FusedSeriesBinding {
-        grid: match &partial.root().output {
-            NativeType::AggregateState(state) => Arc::clone(&state.grid),
-            _ => Arc::clone(&binding.grid),
-        },
-        ..binding.clone()
+    let mut partials = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let node = FusedSeries::try_new_state_export(
+            Arc::clone(&promql),
+            partial.clone(),
+            FusedSeriesBinding {
+                grid: Arc::clone(&state.grid),
+                time_index: binding.time_index.clone(),
+                tags: input.tags,
+                metric_name: input.metric,
+            },
+            vec![input.input],
+        )
+        .context(DataFusionPlanningSnafu)?;
+        partials.push(LogicalPlan::Extension(Extension {
+            node: Arc::new(node),
+        }));
+    }
+    let state_input = if partials.len() == 1 {
+        partials.remove(0)
+    } else {
+        LogicalPlan::Union(
+            Union::try_new_with_loose_types(partials.into_iter().map(Arc::new).collect())
+                .context(DataFusionPlanningSnafu)?,
+        )
     };
-    let partial = FusedSeries::try_new_state_export(
-        Arc::clone(&promql),
-        partial,
-        partial_binding,
-        vec![rawinput],
-    )
-    .context(DataFusionPlanningSnafu)?;
     let output_schema = match format {
         FusedOutputFormat::PlainRows => value_schema,
         FusedOutputFormat::SeriesFrame => {
@@ -2678,9 +2799,7 @@ fn plan_split_aggregate(
         promql,
         final_tree,
         binding,
-        vec![LogicalPlan::Extension(Extension {
-            node: Arc::new(partial),
-        })],
+        vec![state_input],
         output_schema,
         format,
     )

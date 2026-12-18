@@ -7929,6 +7929,289 @@ async fn distributed_native_promql_metric_discovery_reconciles_mixed_ordering() 
     }
 }
 
+/// A discovered-metric aggregate over one physical table exports one metric-bound `Partial` per
+/// metric from both datanodes' regions and folds every group in the single frontend `Final`.
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_native_promql_discovered_metrics_fold_partial_states_into_one_final() {
+    common_telemetry::init_default_ut_logging();
+    let observer = Arc::new(NativePlanObserver::default());
+    let frontend_plugins = Plugins::new();
+    let wrapper: PhysicalPlanWrapperRef = observer.clone();
+    frontend_plugins.insert(wrapper);
+    let datanode_observer = Arc::clone(&observer);
+    let cluster = GreptimeDbClusterBuilder::new("distributed_native_promql_discovered_states")
+        .await
+        .with_datanodes(2)
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
+        .with_frontend_plugins(frontend_plugins)
+        .with_datanode_plugins(move |_| {
+            let plugins = Plugins::new();
+            let wrapper: PhysicalPlanWrapperRef = datanode_observer.clone();
+            plugins.insert(wrapper);
+            plugins
+        })
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .build(false)
+        .await;
+    let instance = cluster.fe_instance().clone();
+    execute_all(
+        &instance,
+        r#"
+        CREATE TABLE disc_state_phy (
+            host STRING,
+            job STRING,
+            val DOUBLE,
+            ts TIMESTAMP TIME INDEX,
+            PRIMARY KEY (host, job)
+        ) PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+          ENGINE=metric WITH ('physical_metric_table' = 'true');
+        CREATE TABLE disc_state_alpha (
+            host STRING,
+            job STRING,
+            val DOUBLE,
+            ts TIMESTAMP TIME INDEX,
+            PRIMARY KEY (host, job)
+        ) ENGINE=metric WITH ('on_physical_table' = 'disc_state_phy');
+        CREATE TABLE disc_state_beta (
+            host STRING,
+            job STRING,
+            val DOUBLE,
+            ts TIMESTAMP TIME INDEX,
+            PRIMARY KEY (host, job)
+        ) ENGINE=metric WITH ('on_physical_table' = 'disc_state_phy');
+        INSERT INTO disc_state_alpha (host, job, ts, val) VALUES
+            ('a', 'api', 60000, 2), ('a', 'api', 120000, 4),
+            ('z', 'api', 60000, 10), ('z', 'api', 120000, 20);
+        INSERT INTO disc_state_beta (host, job, ts, val) VALUES
+            ('b', 'api', 60000, 6), ('b', 'api', 120000, 8),
+            ('c', 'api', 60000, 12), ('c', 'api', 120000, 16),
+            ('y', 'api', 60000, 10), ('y', 'api', 120000, 12);
+        "#,
+        QueryContext::arc(),
+    )
+    .await;
+
+    let expression = r#"avg by (job) ({__name__=~"disc_state_alpha|disc_state_beta", job="api"})"#;
+    let sql = format!("TQL EVAL (60, 120, '60s') {expression}");
+    observer.clear();
+    let output = instance
+        .do_query(&sql, native_query_context(true, 2))
+        .await
+        .remove(0)
+        .unwrap_or_else(|error| panic!("`{sql}` failed: {error}"));
+    let plan = output.meta.plan.clone().expect("frontend physical plan");
+    let (columns, rows) = native_labelled_rows(output).await;
+    let mut expected_columns = vec![
+        "__name__".to_string(),
+        "job".to_string(),
+        "ts".to_string(),
+        expression_name(expression),
+    ];
+    expected_columns.sort();
+    assert_eq!(expected_columns, columns, "{expression}");
+    let expected = vec![
+        (
+            60_000,
+            BTreeMap::from([("job".to_string(), "api".to_string())]),
+            8.0,
+        ),
+        (
+            120_000,
+            BTreeMap::from([("job".to_string(), "api".to_string())]),
+            12.0,
+        ),
+    ];
+    assert_eq!(
+        expected, rows,
+        "{expression}: both metrics and both datanodes contribute to job=api"
+    );
+    assert_eq!(cluster.network_do_get_active(), 0, "every body is drained");
+
+    fn fused_own_tree(node: &Arc<dyn ExecutionPlan>) -> String {
+        datafusion::physical_plan::displayable(node.as_ref())
+            .one_line()
+            .to_string()
+    }
+    fn scan_metric_names(node: &Arc<dyn ExecutionPlan>) -> std::collections::BTreeSet<String> {
+        let mut names = std::collections::BTreeSet::new();
+        let mut stack = vec![Arc::clone(node)];
+        while let Some(node) = stack.pop() {
+            if let Some(scan) = node.downcast_ref::<SeriesScanExec>()
+                && let RawLabelSource::PrimaryKey { metric_name, .. } = scan.scan_binding()
+            {
+                names.insert(metric_name.to_string());
+            }
+            stack.extend(node.children().into_iter().cloned());
+        }
+        names
+    }
+
+    let fused = observed_physical_nodes(&observer)
+        .into_iter()
+        .filter(|node| node.name() == "FusedSeriesExec")
+        .collect::<Vec<_>>();
+    let rendered = || {
+        fused
+            .iter()
+            .map(fused_own_tree)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let finals = fused
+        .iter()
+        .filter(|node| fused_own_tree(node).contains(" final"))
+        .cloned()
+        .collect::<Vec<_>>();
+    let partials = fused
+        .iter()
+        .filter(|node| fused_own_tree(node).contains(" partial"))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(
+        1,
+        finals.len(),
+        "one global Final folds the discovered states: {}",
+        rendered()
+    );
+    assert!(
+        partials.len() >= 2,
+        "each discovered metric exports region Partial state: {}",
+        rendered()
+    );
+
+    let frontend_fused = native_plan_nodes(&plan)
+        .into_iter()
+        .filter(|node| node.name() == "FusedSeriesExec")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        1,
+        frontend_fused.len(),
+        "the frontend answers with its one Final: {}",
+        display_plan_tree(&plan)
+    );
+    let final_tree = fused_own_tree(&frontend_fused[0]);
+    assert!(final_tree.contains(" final"), "{final_tree}");
+    assert!(
+        final_tree.contains("Aggregate: avg by [job] final"),
+        "{final_tree}"
+    );
+    assert!(
+        final_tree.contains("Input: aggregate state"),
+        "{final_tree}"
+    );
+    assert!(!final_tree.contains("Input: raw samples"), "{final_tree}");
+
+    for partial in &partials {
+        let tree = fused_own_tree(partial);
+        assert!(tree.contains("Aggregate: avg by [job] partial"), "{tree}");
+        assert!(tree.contains("Input: raw samples"), "{tree}");
+        let metrics = scan_metric_names(partial);
+        assert_eq!(
+            1,
+            metrics.len(),
+            "a region Partial is bound to one discovered metric: {metrics:?}\n{tree}"
+        );
+        let declaration =
+            datatypes::series::frame::SeriesFrameDeclaration::parse(partial.schema().as_ref())
+                .unwrap_or_else(|error| {
+                    panic!("invalid Partial frame declaration: {error}:\n{tree}")
+                });
+        assert_eq!(
+            datatypes::series::frame::FrameContent::AggregateState,
+            declaration.content(),
+            "a region Partial exports aggregate state: {tree}"
+        );
+    }
+    let partial_metrics = partials
+        .iter()
+        .flat_map(scan_metric_names)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        std::collections::BTreeSet::from([
+            "disc_state_alpha".to_string(),
+            "disc_state_beta".to_string(),
+        ]),
+        partial_metrics,
+        "both discovered metrics export metric-bound region states"
+    );
+
+    let merge_scans = native_plan_nodes(&plan)
+        .into_iter()
+        .filter_map(|node| {
+            node.downcast_ref::<MergeScanExec>()
+                .map(|scan| scan.regions().to_vec())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        partial_metrics.len(),
+        merge_scans.len(),
+        "one frontend region read per discovered metric: {}",
+        display_plan_tree(&plan)
+    );
+    for regions in &merge_scans {
+        assert_eq!(
+            2,
+            regions.len(),
+            "each discovered metric reads both regions: {}",
+            display_plan_tree(&plan)
+        );
+    }
+    let regions = merge_scans
+        .iter()
+        .flatten()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(2, regions.len(), "the fixture spans two regions");
+
+    let mut owners = BTreeMap::new();
+    for (datanode_id, datanode) in &cluster.datanode_instances {
+        let mito = datanode
+            .region_server()
+            .mito_engine()
+            .expect("the datanode serves mito regions");
+        let owned = regions
+            .iter()
+            .filter(|region_id| mito.find_region(**region_id).is_some())
+            .count();
+        if owned > 0 {
+            owners.insert(*datanode_id, owned);
+        }
+    }
+    assert_eq!(
+        2,
+        owners.len(),
+        "the fixture's two regions are owned by both datanodes: {owners:?}"
+    );
+    assert_eq!(
+        2,
+        owners.values().sum::<usize>(),
+        "each region belongs to one of the two datanodes: {owners:?}"
+    );
+
+    let counted =
+        r#"count by (__name__) ({__name__=~"disc_state_alpha|disc_state_beta", job="api"})"#;
+    let sql = format!("TQL EVAL (60, 60, '60s') {counted}");
+    let output = instance
+        .do_query(&sql, native_query_context(true, 2))
+        .await
+        .remove(0)
+        .unwrap_or_else(|error| panic!("`{sql}` failed: {error}"));
+    let (_, counted_rows) = native_labelled_rows(output).await;
+    let named = |name: &str| BTreeMap::from([("__name__".to_string(), name.to_string())]);
+    assert_eq!(
+        vec![
+            (60_000, named("disc_state_alpha"), 2.0),
+            (60_000, named("disc_state_beta"), 3.0),
+        ],
+        counted_rows,
+        "{counted}: one group per discovered metric, named and counted on its own"
+    );
+}
+
 /// A union composed under a grouping by the metric name reports one group per metric, over the
 /// wire.
 ///
