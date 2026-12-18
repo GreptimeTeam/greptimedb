@@ -78,7 +78,8 @@ impl MetricEngineInner {
         // close of a region that cannot flush.
         let data_region = self.mito.find_region(data_region_id);
         let data_region_closed = data_region.is_none();
-        let data_region_skips_wal = data_region.is_some_and(|region| region.skip_wal());
+        let data_region_skips_wal = data_region.is_some_and(|region| region.skip_wal())
+            || self.mito.has_skip_wal_writes(data_region_id);
         self.mito
             .handle_request(
                 data_region_id,
@@ -95,13 +96,17 @@ impl MetricEngineInner {
                 metadata_region_id
             );
         }
-        // Flush the metadata of a data region that skips the WAL, so a node that opens the region
-        // without this node's local WAL finds the logical tables of the rows in its SSTs. The
-        // metadata is still in the WAL if that fails, so the close goes on. Metadata that has no
-        // WAL, or whose flush the caller requests, is left to the close below.
+        // Flush the metadata of a data region that skips the WAL or holds rows written without it,
+        // so a node that opens the region without this node's local WAL finds the logical tables
+        // of the rows in its SSTs. The metadata is still in the WAL if that fails, so the close
+        // goes on. Metadata that has no WAL, or whose flush the caller requests, is left to the
+        // close below.
         let flush_metadata = data_region_skips_wal
             && !flush_on_close
-            && self.mito.role(metadata_region_id) == Some(RegionRole::Leader)
+            && matches!(
+                self.mito.role(metadata_region_id),
+                Some(RegionRole::Leader | RegionRole::DowngradingLeader)
+            )
             && self
                 .mito
                 .find_region(metadata_region_id)

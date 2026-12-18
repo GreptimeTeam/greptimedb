@@ -843,9 +843,10 @@ mod test {
     use store_api::metric_engine_consts::PHYSICAL_TABLE_METADATA_KEY;
     use store_api::mito_engine_options::{SKIP_WAL_KEY, WAL_OPTIONS_KEY};
     use store_api::region_request::{
-        PathType, RegionCancelCompactionRequest, RegionCleanUpRequest, RegionCloseRequest,
-        RegionDiscardPendingTailsRequest, RegionDropRequest, RegionFlushRequest, RegionOpenRequest,
-        RegionPutRequest, RegionRequest, RegionTruncateRequest,
+        AlterKind, PathType, RegionAlterRequest, RegionCancelCompactionRequest,
+        RegionCleanUpRequest, RegionCloseRequest, RegionDiscardPendingTailsRequest,
+        RegionDropRequest, RegionFlushRequest, RegionOpenRequest, RegionPutRequest, RegionRequest,
+        RegionTruncateRequest, SetRegionOption,
     };
 
     use super::*;
@@ -1379,6 +1380,7 @@ mod test {
     /// that a node without the local WAL still finds the logical regions.
     #[rstest]
     #[case::skip_wal(true, RegionRole::Leader, true)]
+    #[case::skip_wal_downgrading(true, RegionRole::DowngradingLeader, true)]
     #[case::skip_wal_follower(true, RegionRole::Follower, false)]
     #[case::ordinary(false, RegionRole::Leader, false)]
     #[tokio::test]
@@ -1417,6 +1419,65 @@ mod test {
             flushed,
             open_finds_logical_region(&env, options, true).await
         );
+    }
+
+    /// A close flushes the metadata region while the data region holds rows written without the
+    /// WAL, also after the table stopped skipping it.
+    #[tokio::test]
+    async fn test_close_flushes_metadata_region_after_skip_wal_is_turned_off() {
+        let env = TestEnv::new().await;
+        env.metric().inner.flush_task.stop().await.unwrap();
+        let physical_region_id = env.default_physical_region_id();
+        env.create_physical_region(
+            physical_region_id,
+            &TestEnv::default_table_dir(),
+            vec![(SKIP_WAL_KEY.to_string(), "true".to_string())],
+        )
+        .await;
+        let logical_region_id = env.default_logical_region_id();
+        env.create_logical_region(physical_region_id, logical_region_id)
+            .await;
+        let engine = env.metric();
+        engine
+            .handle_request(
+                logical_region_id,
+                RegionRequest::Put(RegionPutRequest {
+                    skip_wal: false,
+                    rows: Rows {
+                        schema: row_schema_with_tags(&["job"]),
+                        rows: build_rows(1, 5),
+                    },
+                    hint: None,
+                    partition_expr_version: None,
+                }),
+            )
+            .await
+            .unwrap();
+        engine
+            .handle_request(
+                physical_region_id,
+                RegionRequest::Alter(RegionAlterRequest {
+                    kind: AlterKind::SetRegionOptions {
+                        options: vec![SetRegionOption::SkipWal(false)],
+                    },
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            env.mito()
+                .has_skip_wal_writes(utils::to_data_region_id(physical_region_id))
+        );
+
+        engine
+            .handle_request(
+                physical_region_id,
+                RegionRequest::Close(RegionCloseRequest::default()),
+            )
+            .await
+            .unwrap();
+        let options = vec![(SKIP_WAL_KEY.to_string(), "false".to_string())];
+        assert!(open_finds_logical_region(&env, options, true).await);
     }
 
     /// A metadata region that fails to flush still closes, as its WAL keeps the metadata, unless it
