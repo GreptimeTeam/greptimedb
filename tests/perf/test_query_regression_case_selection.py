@@ -21,6 +21,11 @@ import sys
 import unittest
 from pathlib import Path
 
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11
+    import tomli as tomllib
+
 
 RUNNER_PATH = Path(__file__).parents[2] / ".github/scripts/query-regression-run.py"
 SPEC = importlib.util.spec_from_file_location("query_regression_run_under_test", RUNNER_PATH)
@@ -73,16 +78,29 @@ class QueryRegressionCaseSelectionTest(unittest.TestCase):
         case = "tests/perf/query_cases/sql_topk_order_by/case.toml"
         self.assertEqual(runner.split_cases([case]), [case])
 
-    def test_narthex_case_keeps_native_narrow_and_literal_queries(self) -> None:
+    def test_narthex_case_keeps_native_queries_and_thresholds(self) -> None:
         case_path = Path(__file__).parent / "query_cases/promql_discovery_shared_narthex/case.toml"
-        text = case_path.read_text()
-        self.assertIn(
-            "TQL ANALYZE VERBOSE FORMAT JSON (1704067200, 1704067245, '15s') "
-            "{__name__=~'^promql_discovery_metric_(000|016|031)$'}",
-            text,
-        )
-        self.assertIn("promql_discovery_metric_000", text)
-        self.assertEqual(text.count("\nrequire_native = true\n"), 4)
+        case = tomllib.loads(case_path.read_text(encoding="utf-8"))
+        queries = {entry["name"]: entry for entry in case["scenario"]["queries"]}
+        self.assertEqual(4, len(queries))
+        for name, entry in queries.items():
+            with self.subTest(query=name):
+                self.assertIs(entry.get("require_native"), True)
+                thresholds = entry.get("thresholds", {})
+                self.assertEqual(20, thresholds.get("max_candidate_latency_regression_pct"))
+
+        broad_regex = "promql_discovery_metric_[0-9]{3}"
+        self.assertIn(broad_regex, queries["broad_regex_discovery_all_metrics"]["query"])
+        aggregate = queries["broad_regex_discovery_sum_by_name"]["query"]
+        self.assertIn("sum by (__name__)", aggregate)
+        self.assertIn(broad_regex, aggregate)
+
+        narrow = queries["narrow_regex_discovery_three_metrics"]["query"]
+        self.assertIn("promql_discovery_metric_(000|016|031)", narrow)
+
+        literal = queries["literal_selector_control"]["query"]
+        self.assertIn("promql_discovery_metric_000", literal)
+        self.assertNotIn("=~", literal)
 
     def test_sst_float_bss_omits_base_encoding_for_older_binaries(self) -> None:
         case_path = Path(__file__).parent / "query_cases/sst_float_bss/case.toml"

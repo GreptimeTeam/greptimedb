@@ -4,9 +4,10 @@
 # A native selector that names no single metric (`{__name__=~'...'}`) discovers
 # the schema's logical metric tables. Every discovered metric here is a logical
 # table over one physical table, so the base plans one scan per metric and unions
-# them, while the candidate reads them through one physical series scan. The gate
-# is the regression threshold only: a nightly compares two builds that both carry
-# the change, where a speedup gate would fail.
+# them, while the candidate merges them into one scan of the physical table with
+# a `__table_id IN (...)` filter. The gate is the regression threshold only: a
+# nightly compares two builds that both carry the change, where a speedup gate
+# would fail.
 #
 # Fixture (the same setup SQL on both targets):
 #   * `promql_discovery_phys` - one metric-engine physical table with `sst_format = 'narthex'`.
@@ -17,8 +18,7 @@
 #   * `promql_discovery_control` - the metric the remote write fills. It is on the same
 #     physical table and matches none of the query regexes, the excluded control
 #     the PR's own discovery tests use.
-#   * `promql_discovery_seed` - an ordinary mito table, which metric discovery, enumerating only
-#     logical metric tables, never reads.
+#   * `promql_discovery_seed` - an ordinary mito table the setup SQL copies rows from.
 #
 # 32 discovered metrics stay under the planner's 1024-scan limit, so the base
 # can answer the same queries. Grid `(1704067200, 1704067245, '15s')` covers every
@@ -212,8 +212,9 @@ INSERT INTO promql_discovery_seed (greptime_timestamp, host, instance, greptime_
   "INSERT INTO promql_discovery_metric_031 (greptime_timestamp, host, instance, greptime_value) SELECT greptime_timestamp, host, instance, greptime_value FROM promql_discovery_seed",
 ]
 
-# Every one of the 32 logical metrics is discovered: on the base that is
-# 32 scans of the one physical table, on the candidate one scan.
+# Every one of the 32 logical metrics is discovered: the base plans 32 scans of
+# the one physical table, the candidate one scan with a `__table_id IN (...)`
+# filter.
 [[scenario.queries]]
 name = "broad_regex_discovery_all_metrics"
 kind = "tql"
@@ -238,9 +239,9 @@ iterations = 5
 [scenario.queries.thresholds]
 max_candidate_latency_regression_pct = 20
 
-# A 3-metric regex keeps the discovery path but not the breadth:
-# the base plans three scans here and the candidate one, so this query shows
-# the per-metric scan overhead without the whole fixture behind it.
+# A 3-metric regex keeps the discovery path but narrows the match: the base
+# plans three scans here and the candidate one, so this query shows the
+# per-metric scan overhead over the same physical table.
 [[scenario.queries]]
 name = "narrow_regex_discovery_three_metrics"
 kind = "tql"

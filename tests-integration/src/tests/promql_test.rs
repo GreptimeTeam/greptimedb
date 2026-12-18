@@ -11028,16 +11028,72 @@ async fn native_promql_cross_table_pairs_run_above_both_regions() {
     }
 }
 
-/// A nameless selector reads every metric it matches, and each output row keeps its own name.
-///
-/// The two metrics hold the same ordinary label `job="api"` and differ only in their values, so
-/// `__name__` is the one thing that tells their series apart: a plan that dropped it would report
-/// one label set twice, and a plan that bound one metric's name to both rows would report a name
-/// one of them does not carry. Each row's name is asserted together with its value, so a row cannot
-/// pass by carrying the right name and another metric's samples.
-///
-/// The aggregate form of the same selector folds the names away, so it is asserted separately in
-/// [`native_promql_discovery_under_an_aggregate_sums_the_discovered_metric`].
+fn labelled(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+        .collect()
+}
+
+fn assert_discovery_route(observer: &NativePlanObserver, series_scans: usize, context: &str) {
+    assert_eq!(
+        observed_series_scans(observer).len(),
+        series_scans,
+        "{context}: the discovered selector plans {series_scans} series scans over the one \
+         physical table"
+    );
+    assert!(
+        observed_physical_nodes(observer)
+            .iter()
+            .any(|node| node.name() == "FusedSeriesExec"),
+        "{context}: the discovered selector did not reach the fused node"
+    );
+}
+
+fn assert_no_join_discovery(observer: &NativePlanObserver, context: &str) {
+    let nodes = observed_physical_nodes(observer)
+        .iter()
+        .map(|node| node.name().to_string())
+        .collect::<Vec<_>>();
+    assert!(
+        nodes.iter().any(|name| name == "FusedSeriesExec"),
+        "{context}: did not reach the fused node: {nodes:?}"
+    );
+    assert!(
+        nodes.iter().all(|name| name != "JoinExec"),
+        "{context}: discovery joined metric tables instead of enumerating them: {nodes:?}"
+    );
+}
+
+/// Compares rows without dumping a large fixture on failure.
+fn assert_labelled_rows(
+    actual: &[(i64, BTreeMap<String, String>, f64)],
+    expected: &[(i64, BTreeMap<String, String>, f64)],
+    context: &str,
+) {
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "{context}: {} rows, expected {}",
+        actual.len(),
+        expected.len()
+    );
+    if let Some((index, (found, want))) = actual
+        .iter()
+        .zip(expected)
+        .enumerate()
+        .find(|(_, (found, want))| found != want)
+    {
+        panic!(
+            "{context}: row {index} of {} differs: actual={found:?}, expected={want:?}",
+            actual.len()
+        );
+    }
+}
+
+/// A nameless selector answers every metric it matches, and each output row keeps its own name:
+/// both metrics carry the same `job="api"` label and differ only in their values, so `__name__`
+/// is what tells their series apart.
 async fn assert_native_promql_discovery_names_each_metric_it_reads(
     instance_name: &str,
     physical: &str,
@@ -11067,19 +11123,13 @@ async fn assert_native_promql_discovery_names_each_metric_it_reads(
     )
     .await;
 
-    let labels = |pairs: &[(&str, &str)]| {
-        pairs
-            .iter()
-            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
-            .collect::<BTreeMap<_, _>>()
-    };
     let expected_rows = vec![
-        (0, labels(&[("__name__", alpha), ("job", "api")]), 1.0),
-        (0, labels(&[("__name__", beta), ("job", "api")]), 2.0),
+        (0, labelled(&[("__name__", alpha), ("job", "api")]), 1.0),
+        (0, labelled(&[("__name__", beta), ("job", "api")]), 2.0),
     ];
     let expected_groups = vec![
-        (0, labels(&[("__name__", alpha)]), 1.0),
-        (0, labels(&[("__name__", beta)]), 2.0),
+        (0, labelled(&[("__name__", alpha)]), 1.0),
+        (0, labelled(&[("__name__", beta)]), 2.0),
     ];
     for (phase, flush) in [("before flush", false), ("after flush", true)] {
         if flush {
@@ -11103,26 +11153,10 @@ async fn assert_native_promql_discovery_names_each_metric_it_reads(
             ),
         ] {
             observer.clear();
-            let (columns, rows) =
-                native_labelled_rows(discovery_query(&instance, &query).await).await;
-            assert_eq!(
-                observed_series_scans(&observer).len(),
-                expected_series_scans,
-                "`{form}` {phase}: the discovered selector reads the one physical table through \
-                 {expected_series_scans} series scans: {columns:?} {rows:?}"
-            );
-            assert!(
-                observed_physical_nodes(&observer)
-                    .into_iter()
-                    .any(|node| node.name() == "FusedSeriesExec"),
-                "`{form}` {phase}: the discovered selector did not reach the fused node: \
-                 {columns:?} {rows:?}"
-            );
-            assert_eq!(
-                rows, expected,
-                "`{form}` {phase}: each row reports its own metric's name, labels, time and \
-                 samples: {columns:?} {rows:?}"
-            );
+            let (_, rows) = native_labelled_rows(discovery_query(&instance, &query).await).await;
+            let context = format!("`{form}` {phase}");
+            assert_discovery_route(&observer, expected_series_scans, &context);
+            assert_labelled_rows(&rows, &expected, &context);
         }
     }
 }
@@ -11157,7 +11191,7 @@ async fn native_promql_discovery_names_each_metric_it_reads_narthex() {
     .await;
 }
 
-/// Dense primary keys take the per-metric path instead of the sparse shared scan.
+/// An explicit dense primary key encoding keeps one source per metric.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_discovery_names_each_metric_it_reads_dense() {
     common_telemetry::init_default_ut_logging();
@@ -11172,12 +11206,11 @@ async fn native_promql_discovery_names_each_metric_it_reads_dense() {
     .await;
 }
 
-/// Reads each case's selected metrics of `metric_count` real logical metrics on one explicit
-/// Narthex physical table.
+/// Covers `metric_count` logical metrics on one explicit Narthex physical table: every logical
+/// metric holds the same `job="api"` and `job="other"` rows at timestamp 0, and
+/// `native_scale_control` is excluded by every case's regex.
 ///
-/// Each case is a `(label, selected, name regex)` tuple. Every logical metric holds the same
-/// `job="api"` and `job="other"` rows at timestamp 0 with distinct values, and
-/// `native_scale_control` shares the matching labels but is excluded by the case's regex.
+/// Each case is a `(label, selected, name regex)` tuple.
 async fn native_promql_discovery_shared_scan_scale(
     instance: &Arc<Instance>,
     observer: &Arc<NativePlanObserver>,
@@ -11299,29 +11332,6 @@ async fn native_promql_discovery_shared_scan_scale(
         })
         .collect::<Vec<_>>();
 
-    let assert_rows = |actual: &[(i64, BTreeMap<String, String>, f64)],
-                       expected: &[(i64, BTreeMap<String, String>, f64)],
-                       context: &str| {
-        assert_eq!(
-            actual.len(),
-            expected.len(),
-            "{context}: {} rows, expected {}",
-            actual.len(),
-            expected.len()
-        );
-        let row_count = actual.len();
-        if let Some((index, (found, want))) = actual
-            .iter()
-            .zip(expected)
-            .enumerate()
-            .find(|(_, (found, want))| found != want)
-        {
-            panic!(
-                "{context}: row {index} of {row_count} differs: actual={found:?}, expected={want:?}"
-            );
-        }
-    };
-
     for (phase, flush) in [("before flush", false), ("after flush", true)] {
         if flush {
             execute_all(
@@ -11331,23 +11341,12 @@ async fn native_promql_discovery_shared_scan_scale(
             )
             .await;
         }
-        for (case, selector, selected, expected) in &prepared {
+        for (case, selector, _, expected) in &prepared {
             observer.clear();
             let (_, rows) = native_labelled_rows(discovery_query(instance, selector).await).await;
-            let scan_count = observed_series_scans(observer).len();
-            assert_eq!(
-                scan_count,
-                1,
-                "{case} {phase}: expected one SeriesScanExec for {} selected metrics",
-                selected.len()
-            );
-            assert!(
-                observed_physical_nodes(observer)
-                    .iter()
-                    .any(|node| node.name() == "FusedSeriesExec"),
-                "{case} {phase}: the discovered selector did not reach the fused node"
-            );
-            assert_rows(&rows, expected, &format!("{case} {phase}"));
+            let context = format!("{case} {phase}");
+            assert_discovery_route(observer, 1, &context);
+            assert_labelled_rows(&rows, expected, &context);
         }
     }
 
@@ -11357,17 +11356,8 @@ async fn native_promql_discovery_shared_scan_scale(
             discovery_query(instance, &format!("sum by (__name__) ({selector})")).await,
         )
         .await;
-        let scan_count = observed_series_scans(observer).len();
-        assert_eq!(
-            scan_count, 1,
-            "{case}: sum by (__name__): expected one SeriesScanExec"
-        );
-        assert!(
-            observed_physical_nodes(observer)
-                .iter()
-                .any(|node| node.name() == "FusedSeriesExec"),
-            "{case}: sum by (__name__): the discovered aggregate did not reach the fused node"
-        );
+        let context = format!("{case}: sum by (__name__)");
+        assert_discovery_route(observer, 1, &context);
         let mut expected_groups = selected
             .iter()
             .map(|index| {
@@ -11377,16 +11367,11 @@ async fn native_promql_discovery_shared_scan_scale(
             })
             .collect::<Vec<_>>();
         expected_groups.sort_by(|left, right| (&left.1, left.0).cmp(&(&right.1, right.0)));
-        assert_rows(
-            &groups,
-            &expected_groups,
-            &format!("{case}: sum by (__name__) after flush"),
-        );
+        assert_labelled_rows(&groups, &expected_groups, &context);
     }
 }
 
-/// The regular scale case reads 129 logical metrics on one explicit Narthex physical table through
-/// one shared series scan before and after flush.
+/// The regular scale case covers 129 logical metrics on one explicit Narthex physical table.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_discovery_shared_scan_129_metrics() {
     common_telemetry::init_default_ut_logging();
@@ -11404,9 +11389,8 @@ async fn native_promql_discovery_shared_scan_129_metrics() {
     native_promql_discovery_shared_scan_scale(&instance, &observer, 129, cases).await;
 }
 
-/// Opt-in large catalog: 10,000 real logical metrics on one explicit Narthex physical table. A
-/// compact regex selects three metrics and a compact broad regex selects all 10,000 on the same
-/// fixture, while excluding `native_scale_control`.
+/// Opt-in large catalog: 10,000 logical metrics on one explicit Narthex physical table, queried
+/// through a narrow 3-metric regex and a broad regex, both excluding `native_scale_control`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "opt-in: creates 10,000 logical metric tables and 20,000 rows"]
 async fn native_promql_discovery_shared_scan_10000_metrics() {
@@ -11444,9 +11428,8 @@ async fn native_promql_discovery_shared_scan_10000_metrics() {
     );
 }
 
-/// A discovered selector over two logical metrics sharing one physical table, where only one
-/// carries `pod`, keeps each remaining series' full name and labels: `pod!="excluded"` rejects the
-/// excluded pod and still matches the series whose logical table has no `pod` column.
+/// One discovered metric carries `pod` and one does not: `pod!="excluded"` rejects the excluded
+/// pod and still matches the series whose logical table has no `pod` column.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_discovery_keeps_heterogeneous_logical_tags() {
     common_telemetry::init_default_ut_logging();
@@ -11479,31 +11462,14 @@ async fn native_promql_discovery_keeps_heterogeneous_logical_tags() {
 
     let query = r#"{__name__=~"^(native_ht_alpha|native_ht_beta)$", job="api", pod!="excluded"}"#;
     observer.clear();
-    let (columns, rows) = native_labelled_rows(discovery_query(&instance, query).await).await;
-    assert_eq!(
-        observed_series_scans(&observer).len(),
-        1,
-        "the discovered selector reads the one physical table through one series scan: `{query}` \
-         {columns:?} {rows:?}"
-    );
-    assert!(
-        observed_physical_nodes(&observer)
-            .into_iter()
-            .any(|node| node.name() == "FusedSeriesExec"),
-        "the discovered selector did not reach the fused node: {columns:?} {rows:?}"
-    );
-    let labels = |pairs: &[(&str, &str)]| {
-        pairs
-            .iter()
-            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
-            .collect::<BTreeMap<_, _>>()
-    };
-    assert_eq!(
-        rows,
-        vec![
+    let (_, rows) = native_labelled_rows(discovery_query(&instance, query).await).await;
+    assert_discovery_route(&observer, 1, query);
+    assert_labelled_rows(
+        &rows,
+        &[
             (
                 0,
-                labels(&[
+                labelled(&[
                     ("__name__", "native_ht_alpha"),
                     ("job", "api"),
                     ("pod", "keep"),
@@ -11512,11 +11478,11 @@ async fn native_promql_discovery_keeps_heterogeneous_logical_tags() {
             ),
             (
                 0,
-                labels(&[("__name__", "native_ht_beta"), ("job", "api")]),
+                labelled(&[("__name__", "native_ht_beta"), ("job", "api")]),
                 2.5,
             ),
         ],
-        "each remaining series keeps its full name, own labels, time and value: {columns:?}"
+        query,
     );
 }
 
@@ -11969,14 +11935,11 @@ async fn native_labelled_rows(
     (columns, rows)
 }
 
-/// `sum({job="api"})` over one discovered metric is planned and executed natively, and folds the
-/// one series the matcher keeps.
+/// `sum({job="api"})` over one discovered metric is planned and executed natively, folding the
+/// metric's `api` series (2) and dropping the row the matcher rejects.
 ///
-/// The selector names no metric, so the frontend answers it by enumerating the schema's logical
-/// metric tables: one here, on its own physical metric table. The aggregate folds that metric's
-/// `api` series (2) and drops the row the matcher rejects. The observer proves the fused route is
-/// what ran - a fused node was planned, and none of the observed nodes is a join, since discovery
-/// enumerates the metric tables instead of joining them.
+/// Discovery enumerates the schema's logical metric tables, so the selector is planned over the
+/// metric's own physical metric table; a fused node and no join is what proves that route ran.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_discovery_under_an_aggregate_sums_the_discovered_metric() {
     common_telemetry::init_default_ut_logging();
@@ -11999,17 +11962,9 @@ async fn native_promql_discovery_under_an_aggregate_sums_the_discovered_metric()
     .await;
 
     observer.clear();
-    let (columns, rows) =
+    let (_, rows) =
         native_labelled_rows(discovery_query(&instance, r#"sum({job="api"})"#).await).await;
-    let observed = observed_physical_nodes(&observer);
-    assert!(
-        observed.iter().any(|node| node.name() == "FusedSeriesExec"),
-        "the aggregated discovery did not reach the fused node: {columns:?} {rows:?}"
-    );
-    assert!(
-        observed.iter().all(|node| node.name() != "JoinExec"),
-        "discovery joined metric tables instead of enumerating them: {columns:?} {rows:?}"
-    );
+    assert_no_join_discovery(&observer, r#"sum({job="api"})"#);
     let values = rows
         .iter()
         .map(|(_, labels, value)| (labels.len(), *value))
@@ -12025,13 +11980,9 @@ async fn native_promql_discovery_under_an_aggregate_sums_the_discovered_metric()
 /// `sum({job="api"})` over two discovered metrics is planned and executed natively, and keeps the
 /// two metrics apart when the aggregate groups by their name.
 ///
-/// The selector names no metric, so the frontend answers it by enumerating the schema's logical
-/// metric tables: two here, each on its own physical metric table. The aggregate folds both `api`
-/// series (2 and 3) and drops the rows the matcher rejects; grouping by `__name__` instead reports
-/// one group per metric, even though the ordinary labels of their series are identical. The
-/// observer proves the fused route is what ran for both statements - a fused node was planned, and
-/// none of the observed nodes is a join, since discovery enumerates the metric tables instead of
-/// joining them.
+/// Each metric sits on its own physical metric table: the aggregate folds both `api` series (2 and
+/// 3), and `sum by (__name__)` reports one group per metric even though their ordinary labels are
+/// identical.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_discovery_over_two_metrics_under_an_aggregate_sums_both() {
     common_telemetry::init_default_ut_logging();
@@ -12059,17 +12010,9 @@ async fn native_promql_discovery_over_two_metrics_under_an_aggregate_sums_both()
     .await;
 
     observer.clear();
-    let (columns, rows) =
+    let (_, rows) =
         native_labelled_rows(discovery_query(&instance, r#"sum({job="api"})"#).await).await;
-    let observed = observed_physical_nodes(&observer);
-    assert!(
-        observed.iter().any(|node| node.name() == "FusedSeriesExec"),
-        "the aggregated discovery did not reach the fused node: {columns:?} {rows:?}"
-    );
-    assert!(
-        observed.iter().all(|node| node.name() != "JoinExec"),
-        "discovery joined metric tables instead of enumerating them: {columns:?} {rows:?}"
-    );
+    assert_no_join_discovery(&observer, r#"sum({job="api"})"#);
     let values = rows
         .iter()
         .map(|(_, labels, value)| (labels.len(), *value))
@@ -12084,19 +12027,11 @@ async fn native_promql_discovery_over_two_metrics_under_an_aggregate_sums_both()
     // Grouping by the metric name must keep the two metrics apart even though their ordinary
     // labels are identical: two groups, each named after its own metric.
     observer.clear();
-    let (columns, groups) = native_labelled_rows(
+    let (_, groups) = native_labelled_rows(
         discovery_query(&instance, r#"sum by (__name__) ({job="api"})"#).await,
     )
     .await;
-    let observed = observed_physical_nodes(&observer);
-    assert!(
-        observed.iter().any(|node| node.name() == "FusedSeriesExec"),
-        "the grouped discovery did not reach the fused node: {columns:?} {groups:?}"
-    );
-    assert!(
-        observed.iter().all(|node| node.name() != "JoinExec"),
-        "discovery joined metric tables instead of enumerating them: {columns:?} {groups:?}"
-    );
+    assert_no_join_discovery(&observer, r#"sum by (__name__) ({job="api"})"#);
     // The answer's row order is a plan choice, so the groups are compared by name.
     let mut named = groups
         .iter()

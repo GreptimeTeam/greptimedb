@@ -62,7 +62,7 @@ use promql::native::plan::{
 use promql::vector_match::{Cardinality, FillValues, MatchingLabels};
 use promql_parser::label::{Labels, METRIC_NAME};
 use promql_parser::parser;
-use session::context::{MetricDiscoveryScope, QueryContext, QueryContextRef};
+use session::context::{MetricDiscoveryScope, QueryContext};
 use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
 use table::Table;
 use table::metadata::{FilterPushDownType, TableInfoBuilder, TableMetaBuilder};
@@ -981,77 +981,20 @@ async fn build_test_table_provider_with_tsid_tag_names(
     tag_names: &[Vec<String>],
     logical_field_order: Option<&[usize]>,
 ) -> DfTableSourceProvider {
-    build_test_table_provider_with_tsid_tag_names_and_physical_metadata(
+    build_test_table_provider_with_tsid_tag_names_and_physical_encoding(
         table_specs,
         tag_names,
         logical_field_order,
-        true,
-    )
-    .await
-}
-
-async fn build_test_table_provider_with_tsid_tag_names_and_physical_metadata(
-    table_specs: &[((String, String), usize, usize)],
-    tag_names: &[Vec<String>],
-    logical_field_order: Option<&[usize]>,
-    physical_metadata: bool,
-) -> DfTableSourceProvider {
-    build_test_table_provider_with_tsid_tag_names_and_physical_options(
-        table_specs,
-        tag_names,
-        logical_field_order,
-        physical_metadata,
         None,
     )
     .await
 }
 
-async fn build_test_table_provider_with_tsid_tag_names_and_physical_options(
+async fn build_test_table_provider_with_tsid_tag_names_and_physical_encoding(
     table_specs: &[((String, String), usize, usize)],
     tag_names: &[Vec<String>],
     logical_field_order: Option<&[usize]>,
-    physical_metadata: bool,
     physical_encoding: Option<(&str, &str)>,
-) -> DfTableSourceProvider {
-    build_test_table_provider_with_tsid_tag_fields_and_field_order_and_times(
-        table_specs,
-        tag_names,
-        logical_field_order,
-        &vec!["timestamp".to_string(); table_specs.len()],
-        physical_metadata,
-        physical_encoding,
-    )
-    .await
-}
-
-async fn build_test_table_provider_with_tsid_tag_fields_and_field_order_and_times(
-    table_specs: &[((String, String), usize, usize)],
-    tag_names: &[Vec<String>],
-    logical_field_order: Option<&[usize]>,
-    logical_times: &[String],
-    physical_metadata: bool,
-    physical_encoding: Option<(&str, &str)>,
-) -> DfTableSourceProvider {
-    build_test_table_provider_with_tsid_tag_fields_and_ctx(
-        table_specs,
-        tag_names,
-        logical_field_order,
-        logical_times,
-        physical_metadata,
-        physical_encoding,
-        QueryContext::arc(),
-    )
-    .await
-}
-
-async fn build_test_table_provider_with_tsid_tag_fields_and_ctx(
-    table_specs: &[((String, String), usize, usize)],
-    tag_names: &[Vec<String>],
-    logical_field_order: Option<&[usize]>,
-    logical_times: &[String],
-    physical_metadata: bool,
-    physical_encoding: Option<(&str, &str)>,
-    base_ctx: QueryContextRef,
 ) -> DfTableSourceProvider {
     let catalog_list = MemoryCatalogManager::with_default_setup();
 
@@ -1067,11 +1010,6 @@ async fn build_test_table_provider_with_tsid_tag_fields_and_ctx(
         .map(|(_, _, num_field)| *num_field)
         .max()
         .unwrap_or(0);
-    let physical_time_names = logical_times
-        .iter()
-        .filter(|name| name.as_str() != "timestamp")
-        .cloned()
-        .collect::<std::collections::BTreeSet<_>>();
 
     // Register a metric engine physical table with internal columns.
     {
@@ -1102,13 +1040,6 @@ async fn build_test_table_provider_with_tsid_tag_fields_and_ctx(
             )
             .with_time_index(true),
         );
-        for name in &physical_time_names {
-            columns.push(ColumnSchema::new(
-                name.clone(),
-                ConcreteDataType::timestamp_millisecond_datatype(),
-                false,
-            ));
-        }
         for i in 0..physical_num_field {
             columns.push(ColumnSchema::new(
                 format!("field_{i}"),
@@ -1120,26 +1051,21 @@ async fn build_test_table_provider_with_tsid_tag_fields_and_ctx(
         let schema = Arc::new(Schema::new(columns));
         let primary_key_indices = (0..(2 + physical_tag_names.len())).collect::<Vec<_>>();
         let mut options = table::requests::TableOptions::default();
-        if physical_metadata {
+        options
+            .extra_options
+            .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), "true".to_string());
+        if let Some((key, value)) = physical_encoding {
             options
                 .extra_options
-                .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), "true".to_string());
-            if let Some((key, value)) = physical_encoding {
-                options
-                    .extra_options
-                    .insert(key.to_string(), value.to_string());
-            }
+                .insert(key.to_string(), value.to_string());
         }
         let table_meta = TableMetaBuilder::empty()
             .schema(schema)
             .options(options)
             .primary_key_indices(primary_key_indices)
             .value_indices(
-                (2 + physical_tag_names.len()
-                    ..2 + physical_tag_names.len()
-                        + 1
-                        + physical_time_names.len()
-                        + physical_num_field)
+                (2 + physical_tag_names.len() + 1
+                    ..2 + physical_tag_names.len() + 1 + physical_num_field)
                     .collect(),
             )
             .engine(METRIC_ENGINE_NAME.to_string())
@@ -1170,7 +1096,6 @@ async fn build_test_table_provider_with_tsid_tag_fields_and_ctx(
     // Register metric engine logical tables without `__tsid`, referencing the physical table.
     for (idx, ((schema_name, table_name), _num_tag, num_field)) in table_specs.iter().enumerate() {
         let table_tags = &tag_names[idx];
-        let time_name = &logical_times[idx];
         let mut columns = vec![];
         for tag in table_tags {
             columns.push(ColumnSchema::new(
@@ -1181,7 +1106,7 @@ async fn build_test_table_provider_with_tsid_tag_fields_and_ctx(
         }
         columns.push(
             ColumnSchema::new(
-                time_name.clone(),
+                "timestamp".to_string(),
                 ConcreteDataType::timestamp_millisecond_datatype(),
                 false,
             )
@@ -1243,8 +1168,7 @@ async fn build_test_table_provider_with_tsid_tag_fields_and_ctx(
     // The scope is what discovery consults before it reads anything, and its default declines, so
     // a fixture that wants discovery to run has to say so.
     let query_ctx = {
-        let base = base_ctx;
-        let mut ctx = (*base).clone();
+        let mut ctx = (*QueryContext::arc()).clone();
         ctx.set_metric_discovery_scope(SCOPE.with(|scope| {
             scope
                 .borrow()
@@ -1263,29 +1187,20 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-async fn metric_discovery_provider(names: &[&str]) -> DfTableSourceProvider {
-    metric_discovery_provider_with_physical_metadata(names, true).await
-}
+type TableSpec = ((String, String), usize, usize);
 
-async fn metric_discovery_provider_with_physical_metadata(
-    names: &[&str],
-    physical_metadata: bool,
-) -> DfTableSourceProvider {
+fn metric_discovery_specs(names: &[&str]) -> (Vec<TableSpec>, Vec<Vec<String>>) {
     let specs = names
         .iter()
         .map(|name| ((DEFAULT_SCHEMA_NAME.to_string(), (*name).to_string()), 1, 1))
-        .collect::<Vec<_>>();
-    let tags = names
-        .iter()
-        .map(|_| vec!["tag_0".to_string()])
-        .collect::<Vec<_>>();
-    build_test_table_provider_with_tsid_tag_names_and_physical_metadata(
-        &specs,
-        &tags,
-        None,
-        physical_metadata,
-    )
-    .await
+        .collect();
+    let tags = names.iter().map(|_| vec!["tag_0".to_string()]).collect();
+    (specs, tags)
+}
+
+async fn metric_discovery_provider(names: &[&str]) -> DfTableSourceProvider {
+    let (specs, tags) = metric_discovery_specs(names);
+    build_test_table_provider_with_tsid_tag_names(&specs, &tags, None).await
 }
 
 async fn metric_discovery_provider_with_physical_encoding(
@@ -1293,19 +1208,11 @@ async fn metric_discovery_provider_with_physical_encoding(
     key: &str,
     value: &str,
 ) -> DfTableSourceProvider {
-    let specs = names
-        .iter()
-        .map(|name| ((DEFAULT_SCHEMA_NAME.to_string(), (*name).to_string()), 1, 1))
-        .collect::<Vec<_>>();
-    let tags = names
-        .iter()
-        .map(|_| vec!["tag_0".to_string()])
-        .collect::<Vec<_>>();
-    build_test_table_provider_with_tsid_tag_names_and_physical_options(
+    let (specs, tags) = metric_discovery_specs(names);
+    build_test_table_provider_with_tsid_tag_names_and_physical_encoding(
         &specs,
         &tags,
         None,
-        true,
         Some((key, value)),
     )
     .await
@@ -2676,8 +2583,7 @@ async fn native_metric_discovery_reads_only_what_the_scope_allows() {
     SCOPE.with(|scope| *scope.borrow_mut() = None);
 }
 
-/// A dense physical metric table keeps one unbound source per discovered metric: the shared scan
-/// reads bound table ids from sparse primary keys, which dense rows do not carry.
+/// An explicitly dense physical metric table keeps one unbound source per discovered metric.
 #[tokio::test]
 async fn native_metric_discovery_keeps_dense_physical_table_per_metric() {
     for key in [
@@ -2715,7 +2621,7 @@ async fn native_metric_discovery_keeps_dense_physical_table_per_metric() {
                 ("beta_total".to_string(), 0)
             ],
             sources,
-            "{key}: a dense physical table must not share a sparse-keyed scan: {plan:?}"
+            "{key}: a dense physical table keeps one source per metric: {plan:?}"
         );
     }
 }
@@ -2841,7 +2747,8 @@ async fn native_metric_discovery_limit_refuses_independent_scans() {
         .collect::<Vec<_>>();
     let name_refs = names.iter().map(String::as_str).collect::<Vec<_>>();
     let err = PromPlanner::stmt_to_plan_with_annotations(
-        metric_discovery_provider_with_physical_metadata(&name_refs, false).await,
+        metric_discovery_provider_with_physical_encoding(&name_refs, PRIMARY_KEY_ENCODING, "dense")
+            .await,
         &build_eval_stmt("{tag_0=\"x\"}"),
         &build_query_engine_state(),
         None,

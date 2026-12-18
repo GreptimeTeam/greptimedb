@@ -797,7 +797,11 @@ def prepare_targets(args: argparse.Namespace) -> dict[str, Any]:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--cases", action="append", help="'all', 'heavy', or comma/space separated case paths")
+    parser.add_argument(
+        "--cases",
+        action="append",
+        help="'all', 'nightly', 'heavy', or comma/space separated case paths",
+    )
     parser.add_argument("--base-src", type=Path, default=Path("base-src"))
     parser.add_argument("--candidate-src", type=Path, default=Path("candidate-src"))
     parser.add_argument("--base-bin", type=Path, default=configured_path(os.environ.get("BASE_BIN")))
