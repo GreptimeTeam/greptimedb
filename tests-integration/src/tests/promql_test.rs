@@ -22205,12 +22205,12 @@ async fn distributed_native_promql_histogram_count_and_sum_over_two_datanodes() 
         }
     }
 
+    type ExpectedRow = (i64, BTreeMap<String, String>, f64);
+
     /// The rows the independent count and sum formulas expect: at the `k`-th minute `api` holds
     /// `10 + k` observations and sum `1.5 * (k + 1)`, `web` holds `14 * (k + 1)` observations and
     /// sum `2.5 * (k + 1)`.
-    fn expected_rows(
-        function: NativeHistogramFunction,
-    ) -> Option<Vec<(i64, BTreeMap<String, String>, f64)>> {
+    fn expected_rows(function: NativeHistogramFunction) -> Option<Vec<ExpectedRow>> {
         if !matches!(
             function,
             NativeHistogramFunction::Count | NativeHistogramFunction::Sum
