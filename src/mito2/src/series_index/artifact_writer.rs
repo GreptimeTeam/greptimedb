@@ -14,8 +14,7 @@
 
 //! Owned outputs shared by immutable columnar artifacts.
 
-use bytes::Bytes;
-use object_store::{ObjectStore, Writer};
+use object_store::{Buffer, ObjectStore, Writer};
 use snafu::{IntoError, ResultExt};
 
 use crate::cache::file_cache::FileType;
@@ -84,12 +83,12 @@ impl Outputs {
         );
         Ok(())
     }
-    pub(super) async fn write(&mut self, bytes: Vec<u8>) -> Result<()> {
+    pub(super) async fn write(&mut self, bytes: impl Into<Buffer>) -> Result<()> {
         self.active
             .as_mut()
             .and_then(|f| f.writer.as_mut())
             .ok_or_else(|| invalid("artifact output is not open"))?
-            .write(Bytes::from(bytes))
+            .write(bytes)
             .await
             .context(OpenDalSnafu)?;
         Ok(())
@@ -185,7 +184,38 @@ impl Drop for Outputs {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+
     use super::*;
+
+    #[tokio::test]
+    async fn segmented_payload_crosses_chunk_boundary_in_order() {
+        let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
+        let mut outputs = Outputs {
+            store: store.clone(),
+            active: None,
+            paths: Vec::new(),
+            committed: false,
+            upload: None,
+        };
+        let chunk = DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize;
+        outputs.open("series".to_string()).await.unwrap();
+        outputs.write(vec![1]).await.unwrap();
+        let columns = vec![
+            Bytes::from(vec![2; chunk - 2]),
+            Bytes::from_static(&[3, 4]),
+            Bytes::from_static(&[5, 6]),
+        ];
+        outputs.write(Buffer::from(columns)).await.unwrap();
+        outputs.write(vec![7]).await.unwrap();
+        outputs.close(FileType::Series(0)).await.unwrap();
+        outputs.commit().await;
+
+        let bytes = store.read("series").await.unwrap().to_vec();
+        assert_eq!(bytes[0], 1);
+        assert!(bytes[1..chunk - 1].iter().all(|&b| b == 2));
+        assert_eq!(&bytes[chunk - 1..], &[3, 4, 5, 6, 7]);
+    }
 
     #[tokio::test]
     async fn test_abort_removes_narthex_directory() {
