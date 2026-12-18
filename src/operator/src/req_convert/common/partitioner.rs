@@ -3489,9 +3489,9 @@ mod tests {
         assert_eq!(rebuilt.len(), 3);
 
         let expected = [
-            (vec![70, 80], [1, 0, 0]),
-            (vec![20, 30], [0, 1, 0]),
-            (vec![1, 2], [0, 0, 1]),
+            (vec![70, 80], [Some(0), None]),
+            (vec![20, 30], [Some(1), None]),
+            (vec![1, 2], [None, Some(2)]),
         ];
         for (index, (request, attribution, _)) in rebuilt.iter().enumerate() {
             let region = index as u32 + 1;
@@ -3511,17 +3511,32 @@ mod tests {
             assert_eq!(attribution.row_count(), payload.len());
             assert!(attribution.is_tracked());
 
-            let before = [owner_a.written(), owner_b.written(), owner_c.written()];
-            attribution.record(payload.len()).unwrap();
-            let after = [owner_a.written(), owner_b.written(), owner_c.written()];
-            assert_eq!(
-                [
-                    after[0] - before[0],
-                    after[1] - before[1],
-                    after[2] - before[2],
-                ],
-                expected[index].1
-            );
+            // Filter one row at a time to verify each row keeps its owner in
+            // payload order.
+            for (row_index, expected_owner) in expected[index].1.iter().enumerate() {
+                let mut selected = vec![false; payload.len()];
+                selected[row_index] = true;
+                let mask = RegionMask::from(BooleanArray::from(selected));
+                let row_attribution = attribution.filter(&mask).unwrap();
+                assert_eq!(row_attribution.row_count(), 1);
+                assert_eq!(row_attribution.is_tracked(), expected_owner.is_some());
+
+                let before = [owner_a.written(), owner_b.written(), owner_c.written()];
+                row_attribution.record(1).unwrap();
+                let after = [owner_a.written(), owner_b.written(), owner_c.written()];
+                let mut expected_delta = [0; 3];
+                if let Some(owner) = expected_owner {
+                    expected_delta[*owner] = 1;
+                }
+                assert_eq!(
+                    [
+                        after[0] - before[0],
+                        after[1] - before[1],
+                        after[2] - before[2],
+                    ],
+                    expected_delta
+                );
+            }
         }
         assert_eq!(owner_a.written(), 1);
         assert_eq!(owner_b.written(), 1);
