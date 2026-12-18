@@ -267,6 +267,12 @@ impl RowGroupFile {
     }
 
     fn validate_ordinal(&self, ordinal: usize) -> Result<()> {
+        if self.file_writer.is_none() {
+            return Err(error::WriteParquetSnafu {
+                path: self.output.path(),
+            }
+            .into_error(ParquetError::General("Parquet writer is closed".into())));
+        }
         ensure!(
             self.limits
                 .is_none_or(|limits| ordinal < limits.max_row_groups),
@@ -734,6 +740,8 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, error::Error::ParquetWriterResource { .. }));
         file.finish(None).await.unwrap();
+        let error = file.push_encoded(encode(4), None).await.unwrap_err();
+        assert!(matches!(error, error::Error::WriteParquet { .. }));
         let bytes = store.read("file.parquet").await.unwrap().to_bytes();
         assert_eq!(read(bytes).0, 3);
     }
@@ -905,7 +913,7 @@ mod tests {
             store.clone(),
             "file.parquet",
             None,
-            0,
+            2,
             ParquetCreationPolicy::Overwrite,
         )
         .await
@@ -919,6 +927,13 @@ mod tests {
             }
         }
         assert!(matches!(result, Err(error::Error::WriteObject { .. })));
+        let later = encoder
+            .encode(file.next_ordinal() + 1, vec![group.clone()], None)
+            .unwrap();
+        assert!(matches!(
+            file.push_encoded(later, None).await,
+            Err(error::Error::WriteParquet { .. })
+        ));
         assert!(file.finish(None).await.is_err());
         file.abort().await.unwrap();
         assert!(!store.exists("file.parquet").await.unwrap());

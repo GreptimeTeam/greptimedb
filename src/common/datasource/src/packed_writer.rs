@@ -449,6 +449,11 @@ impl PackedTableWriter {
 /// and the backend holds back the parts before it: two for the resumable upload
 /// that GCS uses for conditional writes, one for every other multipart writer.
 ///
+/// This bound assumes a streaming/multipart export backend (such as `fs`, `s3`,
+/// `gcs`, `azblob`, or `oss`); in-memory test backends like OpenDAL's `memory`
+/// service buffer the entire object until `close` and are not bounded by this
+/// estimate.
+///
 /// `secure_fs` reports the same scheme as OpenDAL's `fs`, so it is charged for a
 /// held part although it only keeps the tail of its last write.
 pub(crate) fn upload_retained_bytes(

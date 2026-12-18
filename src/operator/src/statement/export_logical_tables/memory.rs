@@ -825,6 +825,12 @@ mod tests {
         });
         let (file, encoder) = open(&memory_store(), "t", 1).await;
         let parent = memory.admit_batch(batch, token).await.unwrap();
+        // Hold the full encode budget while submitting both jobs so neither can
+        // finish and get reaped by the second `submit`.
+        let hold = memory
+            .acquire_encode(estimate(4 * size), token)
+            .await
+            .unwrap();
         let mut pool = RowGroupEncoderPool::new(memory.clone(), 2, token);
         let half = batch.num_rows() / 2;
         for ordinal in 0..2 {
@@ -841,6 +847,7 @@ mod tests {
             };
             assert!(matches!(pool.submit(job).await, Ok(None)));
         }
+        drop(hold);
         (memory, pool, file)
     }
 
