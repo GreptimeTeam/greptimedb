@@ -249,7 +249,7 @@ async fn stage_manifests(
         } => {
             // A retry must not encode another copy of the files while waiting for the lock.
             let blobs = common_runtime::spawn_blocking_compact(move || {
-                source_manifest.encode_split(target_manifests)
+                source_manifest.encode_shared_files(target_manifests)
             })
             .await
             .context(error::JoinSnafu)??;

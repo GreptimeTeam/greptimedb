@@ -338,8 +338,9 @@ struct SharedManifestFiles<'a> {
 }
 
 impl RegionManifest {
-    /// Encodes each target manifest with the same serialized files and series indexes.
-    pub(crate) fn encode_split(
+    /// Encodes each target as standalone JSON. The buffers share the serialized
+    /// files and series indexes in memory.
+    pub(crate) fn encode_shared_files(
         &self,
         targets: HashMap<RegionId, Self>,
     ) -> Result<Vec<(RegionId, Buffer)>> {
@@ -1714,7 +1715,7 @@ mod tests {
         let id = manifest.metadata.region_id;
         let target_manifest = manifest_builder().try_build().unwrap();
         let blobs = manifest
-            .encode_split([(id, target_manifest)].into())
+            .encode_shared_files([(id, target_manifest)].into())
             .unwrap();
         let staging = blobs[0].1.to_vec();
         assert_eq!(manifest, RegionManifest::decode(&staging).unwrap());

@@ -24,8 +24,9 @@ pub use crate::error::{Error, Result};
 use crate::manifest::action::{RegionManifest, RemovedFilesRecord};
 use crate::sst::file::FileFormat;
 
-/// Defer encoding shared files until the worker holds the staging lock.
+/// Staging manifests with either shared or per-target files.
 pub(crate) enum StagingManifests {
+    /// The worker encodes the shared files once, after acquiring the staging lock.
     SharedFiles {
         source_manifest: Arc<RegionManifest>,
         target_manifests: HashMap<RegionId, RegionManifest>,
@@ -869,7 +870,9 @@ mod tests {
             assert!(target.files.is_empty());
             assert!(target.series_indexes.is_empty());
         }
-        let blobs = source_manifest.encode_split(target_manifests).unwrap();
+        let blobs = source_manifest
+            .encode_shared_files(target_manifests)
+            .unwrap();
         assert_eq!(blobs.len(), expected.len());
         for (id, blob) in blobs {
             let actual = RegionManifest::decode(&blob.to_vec()).unwrap();
