@@ -1,0 +1,33 @@
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "031b6be1b26c2456595c5878272877023db5ea01",
+  "prompts": {},
+  "sessions": {
+    "s_65c3d8db9d2f8f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a62-47be-7b83-b16c-0214dccc49a8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    },
+    "s_aec8b90950d6b0": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1aa71-d888-7410-b19c-49d7f644bd0a",
+        "model": "unknown"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    },
+    "s_e34fd7705c5d97": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1a5c8-659d-7ba3-b164-540806c9f233",
+        "model": "unknown"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
