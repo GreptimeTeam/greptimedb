@@ -433,10 +433,25 @@ pub async fn metadata_query(
 pub struct InstantQuery {
     query: Option<String>,
     lookback: Option<String>,
+    lookback_delta: Option<String>,
     time: Option<String>,
     timeout: Option<String>,
     db: Option<String>,
     experimental_narthex: Option<bool>,
+}
+
+fn resolve_lookback(
+    params_lookback: Option<String>,
+    params_lookback_delta: Option<String>,
+    form_lookback: Option<String>,
+    form_lookback_delta: Option<String>,
+) -> String {
+    lookback_or_default(
+        params_lookback
+            .or(params_lookback_delta)
+            .or(form_lookback)
+            .or(form_lookback_delta),
+    )
 }
 
 /// Helper macro which try to evaluate the expression and return its results.
@@ -492,7 +507,12 @@ pub async fn instant_query(
         start: time.clone(),
         end: time,
         step: "1s".to_string(),
-        lookback: lookback_or_default(params.lookback.or(form_params.lookback)),
+        lookback: resolve_lookback(
+            params.lookback,
+            params.lookback_delta,
+            form_params.lookback,
+            form_params.lookback_delta,
+        ),
         alias: None,
     };
     request_native_promql(
@@ -571,6 +591,7 @@ pub struct RangeQuery {
     end: Option<String>,
     step: Option<String>,
     lookback: Option<String>,
+    lookback_delta: Option<String>,
     timeout: Option<String>,
     db: Option<String>,
     nocache: Option<String>,
@@ -594,7 +615,12 @@ pub async fn range_query(
         start: params.start.or(form_params.start).unwrap_or_default(),
         end: params.end.or(form_params.end).unwrap_or_default(),
         step: params.step.or(form_params.step).unwrap_or_default(),
-        lookback: lookback_or_default(params.lookback.or(form_params.lookback)),
+        lookback: resolve_lookback(
+            params.lookback,
+            params.lookback_delta,
+            form_params.lookback,
+            form_params.lookback_delta,
+        ),
         alias: None,
     };
 
@@ -5930,5 +5956,183 @@ mod tests {
         )
         .await;
         assert_eq!(Some(StatusCode::PermissionDenied), response.status_code);
+    }
+
+    #[tokio::test]
+    async fn query_endpoints_accept_lookback_delta() {
+        struct LookbackProbe {
+            catalog_manager: CatalogManagerRef,
+            lookbacks: Mutex<Vec<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl PrometheusHandler for LookbackProbe {
+            async fn do_query(&self, _: &PromQuery, _: QueryContextRef) -> Result<Output> {
+                unreachable!("HTTP handlers execute parsed queries")
+            }
+
+            async fn do_query_parsed(
+                &self,
+                query: ParsedPromQuery,
+                _: QueryContextRef,
+            ) -> Result<Output> {
+                self.lookbacks
+                    .lock()
+                    .unwrap()
+                    .push(query.query().lookback.clone());
+                Ok(Output::new_with_record_batches(RecordBatches::empty()))
+            }
+
+            async fn check_query_permission(
+                &self,
+                _: &[PromQuery],
+                _: &QueryContextRef,
+            ) -> Result<()> {
+                Ok(())
+            }
+
+            async fn check_query_target_permission(
+                &self,
+                _: PermissionTableTargets,
+                _: &QueryContextRef,
+            ) -> Result<()> {
+                Ok(())
+            }
+
+            async fn filter_metadata_metric_names(
+                &self,
+                _: Vec<String>,
+                _: &str,
+                _: &QueryContextRef,
+            ) -> Result<Vec<String>> {
+                unreachable!()
+            }
+
+            async fn filter_metadata_schema_names(
+                &self,
+                _: Vec<String>,
+                _: &QueryContextRef,
+            ) -> Result<Vec<String>> {
+                unreachable!()
+            }
+
+            async fn query_metric_names(
+                &self,
+                _: Vec<Matcher>,
+                _: &str,
+                _: &QueryContextRef,
+            ) -> Result<Vec<String>> {
+                unreachable!()
+            }
+
+            async fn query_metric_names_by_labels(
+                &self,
+                _: Vec<Matcher>,
+                _: &str,
+                _: std::time::SystemTime,
+                _: std::time::SystemTime,
+                _: &QueryContextRef,
+            ) -> Result<Vec<String>> {
+                unreachable!()
+            }
+
+            async fn query_label_values(
+                &self,
+                _: String,
+                _: String,
+                _: Vec<Matcher>,
+                _: std::time::SystemTime,
+                _: std::time::SystemTime,
+                _: &QueryContextRef,
+            ) -> Result<Vec<String>> {
+                unreachable!()
+            }
+
+            fn catalog_manager(&self) -> CatalogManagerRef {
+                self.catalog_manager.clone()
+            }
+        }
+
+        let probe = Arc::new(LookbackProbe {
+            catalog_manager: MemoryCatalogManager::new(),
+            lookbacks: Mutex::new(Vec::new()),
+        });
+        let state: PrometheusHandlerRef = probe.clone();
+        let query_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+
+        // Instant query with lookback_delta in URL query string.
+        let instant_params = Query::<InstantQuery>::try_from_uri(
+            &"/api/v1/query?query=up&time=0&lookback_delta=1h"
+                .parse()
+                .unwrap(),
+        )
+        .unwrap();
+        instant_query(
+            None,
+            State(state.clone()),
+            instant_params,
+            Extension(query_ctx.clone()),
+            Form(InstantQuery::default()),
+        )
+        .await;
+
+        // Range query with lookback_delta in URL query string.
+        let range_params = Query::<RangeQuery>::try_from_uri(
+            &"/api/v1/query_range?query=up&start=0&end=60&step=15s&lookback_delta=30m"
+                .parse()
+                .unwrap(),
+        )
+        .unwrap();
+        range_query(
+            None,
+            State(state.clone()),
+            range_params,
+            Extension(query_ctx.clone()),
+            Form(RangeQuery::default()),
+        )
+        .await;
+
+        // Explicit lookback takes precedence over lookback_delta when both are supplied.
+        let both_params = Query::<InstantQuery>::try_from_uri(
+            &"/api/v1/query?query=up&time=0&lookback=2h&lookback_delta=1h"
+                .parse()
+                .unwrap(),
+        )
+        .unwrap();
+        instant_query(
+            None,
+            State(state.clone()),
+            both_params,
+            Extension(query_ctx.clone()),
+            Form(InstantQuery::default()),
+        )
+        .await;
+
+        // Form-encoded lookback_delta works when URL query does not specify lookback.
+        let form_params = Query::<RangeQuery>::try_from_uri(
+            &"/api/v1/query_range?query=up&start=0&end=60&step=15s&lookback_delta=45m"
+                .parse()
+                .unwrap(),
+        )
+        .unwrap()
+        .0;
+        range_query(
+            None,
+            State(state),
+            Query(RangeQuery::default()),
+            Extension(query_ctx),
+            Form(form_params),
+        )
+        .await;
+
+        assert_eq!(
+            *probe.lookbacks.lock().unwrap(),
+            vec![
+                "1h".to_string(),
+                "30m".to_string(),
+                "2h".to_string(),
+                "45m".to_string(),
+            ]
+        );
     }
 }
