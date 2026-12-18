@@ -1276,6 +1276,7 @@ mod tests {
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, Schema};
     use datatypes::series::frame::{FrameContent, SeriesFrameDeclaration};
+    use promql::range_eval::RangeFunction;
     use session::context::{
         MetricDiscoveryScope, QueryContext, QueryContextBuilder, QueryContextRef,
     };
@@ -2014,29 +2015,29 @@ mod tests {
             "avg_over_time",
             "max_over_time",
         ] {
-            for (with_dist_planner, target, aggregate, sourced) in [
+            for (with_dist_planner, target, sourced) in [
                 // The routes keep every series of this one scan in one region, so the window
                 // keeps the bare scan and evaluates where the series are read.
-                (false, "some_metric", false, false),
-                (true, "some_metric", false, false),
+                (false, "some_metric", false),
+                (true, "some_metric", false),
                 // A partition column that is not a tag splits one series across regions.
-                (true, "split_metric", false, true),
+                (true, "split_metric", true),
                 // The metadata partitions by a tag, but the routes split each series by time.
-                (true, "ts_routed_metric", false, true),
-                // A splittable aggregate keeps the bare scan on whole-series routes and keeps the
-                // raw source where a series can span regions.
-                (true, "some_metric", true, false),
-                (true, "split_metric", true, true),
-                (true, "ts_routed_metric", true, true),
+                (true, "ts_routed_metric", true),
             ] {
-                let window = format!("{function}({target}[5m])");
-                let query = if aggregate {
-                    format!("sum by (tag_0) ({window})")
-                } else {
-                    window
-                };
+                let query = format!("{function}({target}[5m])");
                 cases.push((with_dist_planner, query, None, None, sourced, "10"));
             }
+        }
+        // A splittable aggregate keeps the bare scan on whole-series routes and keeps the raw
+        // source where a series can span regions.
+        for (target, sourced) in [
+            ("some_metric", false),
+            ("split_metric", true),
+            ("ts_routed_metric", true),
+        ] {
+            let query = format!("sum by (tag_0) (rate({target}[5m]))");
+            cases.push((true, query, None, None, sourced, "10"));
         }
         for (with_dist_planner, query, alias, wrapper, sourced, end) in cases {
             let query = query.as_str();
@@ -2119,6 +2120,37 @@ mod tests {
         }
     }
 
+    /// The direct float window queries over `target` the routing tests plan.
+    fn direct_float_window_queries(target: &str) -> Vec<(String, RangeFunction)> {
+        let selector = format!("{target}[5m]");
+        vec![
+            (format!("rate({selector})"), RangeFunction::Rate),
+            (format!("increase({selector})"), RangeFunction::Increase),
+            (format!("irate({selector})"), RangeFunction::Irate),
+            (format!("delta({selector})"), RangeFunction::Delta),
+            (
+                format!("avg_over_time({selector})"),
+                RangeFunction::AvgOverTime,
+            ),
+            (
+                format!("max_over_time({selector})"),
+                RangeFunction::MaxOverTime,
+            ),
+            (
+                format!("first_over_time({selector})"),
+                RangeFunction::FirstOverTime,
+            ),
+            (
+                format!("last_over_time({selector})"),
+                RangeFunction::LastOverTime,
+            ),
+            (
+                format!("quantile_over_time(0.5, {selector})"),
+                RangeFunction::QuantileOverTime(0.5),
+            ),
+        ]
+    }
+
     /// A direct float window over a bare scan whose routes prove every series stays in one region
     /// runs its window on the regions and publishes rows from a frontend consumer: the producer is
     /// a `SeriesFrame` node bound to the scan's metric over that scan, and the consumer reads its
@@ -2137,21 +2169,8 @@ mod tests {
         );
         // The rows layout is the one the in-process engine publishes for the same statement.
         let standalone = create_promql_test_engine_with(options, false);
-        for (name, function) in [
-            ("rate", promql::range_eval::RangeFunction::Rate),
-            ("increase", promql::range_eval::RangeFunction::Increase),
-            ("irate", promql::range_eval::RangeFunction::Irate),
-            ("delta", promql::range_eval::RangeFunction::Delta),
-            (
-                "avg_over_time",
-                promql::range_eval::RangeFunction::AvgOverTime,
-            ),
-            (
-                "max_over_time",
-                promql::range_eval::RangeFunction::MaxOverTime,
-            ),
-        ] {
-            let query = format!("{name}(some_metric[5m])");
+        for (query, function) in direct_float_window_queries("some_metric") {
+            let expression = promql_parser::parser::parse(&query).unwrap().to_string();
             let plan = plan_remote_native_promql(&engine, &query_ctx, &query).await;
             let display = plan.display_indent().to_string();
             assert!(!display.contains("RawSeriesSource"), "{query}: {display}");
@@ -2205,7 +2224,13 @@ mod tests {
                 "{query}: the producer reads the bare scan: {display}"
             );
             assert_eq!(
-                vec!["timestamp", query.as_str(), "tag_0", "tag_1", "__name__"],
+                vec![
+                    "timestamp",
+                    expression.as_str(),
+                    "tag_0",
+                    "tag_1",
+                    "__name__"
+                ],
                 plan.schema()
                     .fields()
                     .iter()
@@ -2238,16 +2263,8 @@ mod tests {
                 .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
                 .build(),
         );
-        for function in [
-            "rate",
-            "increase",
-            "irate",
-            "delta",
-            "avg_over_time",
-            "max_over_time",
-        ] {
-            for target in ["split_metric", "ts_routed_metric"] {
-                let query = format!("{function}({target}[5m])");
+        for target in ["split_metric", "ts_routed_metric"] {
+            for (query, _) in direct_float_window_queries(target) {
                 let stmt = QueryLanguageParser::parse_promql(
                     &PromQuery {
                         query: query.clone(),
@@ -2287,6 +2304,128 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Plans `query` as an instant statement on `engine`, whose single evaluation point admits a
+    /// matrix root.
+    async fn plan_instant_promql(
+        engine: &QueryEngineRef,
+        query_ctx: &QueryContextRef,
+        query: &str,
+    ) -> LogicalPlan {
+        let stmt = QueryLanguageParser::parse_promql(
+            &PromQuery {
+                query: query.to_string(),
+                start: "300".to_string(),
+                end: "300".to_string(),
+                step: "5s".to_string(),
+                lookback: "300s".to_string(),
+                alias: None,
+            },
+            query_ctx,
+        )
+        .unwrap();
+        engine
+            .planner()
+            .plan(&stmt, query_ctx.clone())
+            .await
+            .unwrap()
+    }
+
+    /// A root instant subquery unwraps to its inner expression before compiling, so its tree is a
+    /// window over the raw scan and looks like a direct float window. The window still keeps the
+    /// raw source reassembly instead of becoming the direct-window frame producer.
+    #[tokio::test]
+    async fn test_direct_float_window_excludes_a_root_instant_subquery() {
+        let options = crate::options::QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        };
+        let (engine, _, _) = create_routed_promql_test_engine(options).await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+        let query = "rate(some_metric[5m])[10m:1m]";
+        let plan = plan_instant_promql(&engine, &query_ctx, query).await;
+        let display = plan.display_indent().to_string();
+        let fused = fused_series_nodes(&plan);
+        assert_eq!(1, fused.len(), "{query}: {display}");
+        assert_eq!(
+            promql::extension_plan::FusedOutputFormat::PlainRows,
+            fused[0].format(),
+            "{query}: {display}"
+        );
+        let children = fused[0].children();
+        assert_eq!(1, children.len(), "{query}: {display}");
+        let LogicalPlan::Extension(extension) = &children[0] else {
+            panic!("{query}: the subquery's window reads a raw source: {display}");
+        };
+        assert!(
+            extension
+                .node
+                .as_any()
+                .is::<promql::extension_plan::RawSeriesSource>(),
+            "{query}: the subquery's window reads a raw source: {display}"
+        );
+        assert!(
+            matches!(
+                &fused[0].tree().root().expr,
+                promql::native::plan::NativeExpr::Window { input, op }
+                    if op.input_grid.is_none()
+                        && matches!(
+                            &input.expr,
+                            promql::native::plan::NativeExpr::Input(_)
+                        )
+            ),
+            "{query}: the unwrapped inner expression is a raw window: {display}"
+        );
+    }
+
+    /// A window whose input is a subquery reads an evaluated child grid, not raw samples, so it is
+    /// not a direct float window and keeps the raw source reassembly.
+    #[tokio::test]
+    async fn test_direct_float_window_excludes_an_input_subquery() {
+        let options = crate::options::QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        };
+        let (engine, _, _) = create_routed_promql_test_engine(options).await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+        let query = "rate(some_metric[5m:1m])";
+        let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+        let display = plan.display_indent().to_string();
+        let fused = fused_series_nodes(&plan);
+        assert_eq!(1, fused.len(), "{query}: {display}");
+        assert_eq!(
+            promql::extension_plan::FusedOutputFormat::PlainRows,
+            fused[0].format(),
+            "{query}: {display}"
+        );
+        let children = fused[0].children();
+        assert_eq!(1, children.len(), "{query}: {display}");
+        let LogicalPlan::Extension(extension) = &children[0] else {
+            panic!("{query}: the subquery window reads a raw source: {display}");
+        };
+        assert!(
+            extension
+                .node
+                .as_any()
+                .is::<promql::extension_plan::RawSeriesSource>(),
+            "{query}: the subquery window reads a raw source: {display}"
+        );
+        assert!(
+            matches!(
+                &fused[0].tree().root().expr,
+                promql::native::plan::NativeExpr::Window { op, .. } if op.input_grid.is_some()
+            ),
+            "{query}: the window folds the subquery's evaluated grid: {display}"
+        );
     }
 
     /// Plans `query` over the `[0, 10]` range grid on `engine` with the native route requested.
