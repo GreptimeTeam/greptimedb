@@ -9857,19 +9857,20 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
     // Metadata bounds are optional: the historical fixture answers without
     // bounds and with only a historical start or end.
     for bounds in ["", "&end=10000", "&start=0"] {
-        for (endpoint, expected) in [
-            ("labels", &["__name__", "job", "pod"][..]),
-            ("series", &["nx_metric", "pod_a", "pod_b"][..]),
-            ("label/pod/values", &["pod_a", "pod_b"][..]),
-        ] {
+        for endpoint in ["labels", "series", "label/pod/values"] {
             let path = format!(
                 "/v1/prometheus/api/v1/{endpoint}?match[]=nx_metric{bounds}&experimental_narthex=true"
             );
             let (status, body) = get(&client, &path).await;
             assert_no_promql(&path);
             assert_eq!(StatusCode::OK, status, "{path}: {body}");
-            for value in expected {
-                assert!(body.contains(&format!(r#""{value}""#)), "{path}: {body}");
+            match endpoint {
+                "labels" => assert_eq!(labels, body, "{path}: {body}"),
+                "series" => assert_eq!(all_series, series_of(&body), "{path}: {body}"),
+                _ => assert_eq!(
+                    r#"{"status":"success","data":["pod_a","pod_b"]}"#, body,
+                    "{path}: {body}"
+                ),
             }
         }
     }
