@@ -88,6 +88,16 @@ pub enum BinaryKind {
     Comparison(ComparisonOp),
 }
 
+impl std::fmt::Display for BinaryOp {
+    /// The operator as written in the query.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.kind() {
+            BinaryKind::Arithmetic(op) => op.fmt(f),
+            BinaryKind::Comparison(op) => op.fmt(f),
+        }
+    }
+}
+
 impl BinaryOp {
     /// The kernel operation this operator names. Every float evaluation path, broadcast and
     /// constant folding included, must go through this.
@@ -2007,24 +2017,17 @@ impl<'a> Operand<'a> {
     }
 }
 
-/// The operator symbol when `op` has no histogram form for these operand types, for the legacy
+/// `op` when it is arithmetic without a histogram form for these operand types, for the legacy
 /// dropped-sample info. Supported operations declined for other reasons (incompatible bucket
 /// layouts) return `None`.
 fn unsupported_histogram_arithmetic(
     op: BinaryOp,
     lhs: &SampleRef<'_>,
     rhs: &SampleRef<'_>,
-) -> Option<&'static str> {
-    let symbol = match op {
-        BinaryOp::Add => "+",
-        BinaryOp::Sub => "-",
-        BinaryOp::Mul => "*",
-        BinaryOp::Div => "/",
-        BinaryOp::Mod => "%",
-        BinaryOp::Pow => "^",
-        BinaryOp::Atan2 => "atan2",
-        _ => return None,
-    };
+) -> Option<BinaryOp> {
+    if op.is_comparison() {
+        return None;
+    }
     let unsupported = match (lhs, rhs) {
         (SampleRef::Histogram(_), SampleRef::Histogram(_)) => {
             !matches!(op, BinaryOp::Add | BinaryOp::Sub)
@@ -2035,7 +2038,7 @@ fn unsupported_histogram_arithmetic(
         (SampleRef::Float(_), SampleRef::Histogram(_)) => op != BinaryOp::Mul,
         _ => false,
     };
-    unsupported.then_some(symbol)
+    unsupported.then_some(op)
 }
 
 /// Prometheus `vectorElemBinop` over present samples: the value and whether to keep it, or
