@@ -19,7 +19,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
-use common_base::Plugins;
 use common_telemetry::warn;
 use common_time::util::current_time_millis;
 use serde::{Deserialize, Serialize};
@@ -30,13 +29,13 @@ use store_api::storage::{FileId, RegionId};
 
 use crate::access_layer::AccessLayer;
 use crate::cache::write_cache::WriteCacheRef;
-use crate::config::MitoConfig;
+use crate::compaction::compactor::CompactionRegionBase;
 use crate::error::{
     BuildIndexAsyncSnafu, InvalidRequestSnafu, Result, SeriesIndexMergeExpiredSnafu,
 };
 use crate::manifest::action::RegionManifest;
 use crate::region::options::{IndexOptions, RegionOptions};
-use crate::region::{ManifestContextRef, parse_partition_expr};
+use crate::region::parse_partition_expr;
 use crate::sst::FormatType;
 use crate::sst::file::{FileFormat, FileHandle, FileMeta, PartitionExprRef, RegionFileId};
 use crate::sst::file_purger::NoopFilePurger;
@@ -93,39 +92,17 @@ pub struct SeriesIndexMergeJob {
 /// It does not construct a samples snapshot or own a file-purger scheduler.
 #[derive(Clone)]
 pub struct SeriesIndexMergeRegion {
-    region_id: RegionId,
-    metadata: RegionMetadataRef,
-    region_options: RegionOptions,
-    engine_config: Arc<MitoConfig>,
-    access_layer: Arc<AccessLayer>,
-    manifest_ctx: ManifestContextRef,
-    plugins: Plugins,
+    base: CompactionRegionBase,
 }
 
 impl SeriesIndexMergeRegion {
-    pub(crate) fn new(
-        region_id: RegionId,
-        metadata: RegionMetadataRef,
-        region_options: RegionOptions,
-        engine_config: Arc<MitoConfig>,
-        access_layer: Arc<AccessLayer>,
-        manifest_ctx: ManifestContextRef,
-        plugins: Plugins,
-    ) -> Self {
-        Self {
-            region_id,
-            metadata,
-            region_options,
-            engine_config,
-            access_layer,
-            manifest_ctx,
-            plugins,
-        }
+    pub(crate) fn new(base: CompactionRegionBase) -> Self {
+        Self { base }
     }
 
     /// Returns the target region id.
     pub fn region_id(&self) -> RegionId {
-        self.region_id
+        self.base.region_id
     }
 
     /// Validates and executes one merge against the current target manifest.
@@ -142,12 +119,14 @@ pub async fn merge_series_indexes_for_compaction(
     region: &SeriesIndexMergeRegion,
     input: &SeriesIndexMergeInput,
 ) -> Result<SeriesIndexMergeOutput> {
-    let region_id = region.region_id;
+    let base = &region.base;
+    let region_id = base.region_id;
     ensure_not_expired(region_id, input.expires_at_millis)?;
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = base.manifest_ctx.manifest().await;
     ensure!(
-        region.metadata.schema_version == manifest.metadata.schema_version
-            && region.metadata.partition_expr_version == manifest.metadata.partition_expr_version,
+        base.region_metadata.schema_version == manifest.metadata.schema_version
+            && base.region_metadata.partition_expr_version
+                == manifest.metadata.partition_expr_version,
         InvalidRequestSnafu {
             region_id,
             reason: "Target region manifest changed while opening the merge executor",
@@ -155,13 +134,13 @@ pub async fn merge_series_indexes_for_compaction(
     );
     let handles = validate_merge_input(&manifest, region_id, input)?;
     let metadata = manifest.metadata.clone();
-    let index_options = region.region_options.index_options.clone();
+    let index_options = base.region_options.index_options.clone();
     let registry = IndexRegistry::from_config(
-        &region.engine_config,
-        region.plugins.get::<IndexKindProviderRef>(),
+        &base.engine_config,
+        base.plugins.get::<IndexKindProviderRef>(),
     )?;
     let new_index = write_merged_series_index(
-        &region.access_layer,
+        &base.access_layer,
         None,
         metadata,
         index_options,
