@@ -2268,11 +2268,15 @@ mod tests {
         }
     }
 
-    /// One math operation over a direct float window on whole-series routes evaluates the window
-    /// and the math where the series are read, and the frontend reads the evaluated frames. Nested
-    /// math, dynamic bounds, label maps and the other wrapper shapes keep the raw reassembly.
+    /// The region evaluates the entire pointwise chain, leaving only frame-to-row conversion
+    /// on the frontend. Adding a new label preserves the original series keys.
     #[tokio::test]
-    async fn test_single_math_over_direct_float_window_pushes_the_evaluated_frame() {
+    async fn test_math_over_direct_float_window_pushes_the_evaluated_frame() {
+        use promql::extension_plan::{
+            FusedOutputFormat, IdentityCompletion, SeriesRepartitionExec, SeriesRouting,
+        };
+        use promql::native::plan::NativeExpr;
+
         let options = crate::options::QueryOptions {
             experimental_native_promql: true,
             ..Default::default()
@@ -2283,154 +2287,89 @@ mod tests {
                 .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
                 .build(),
         );
-        // The rows layout is the one the in-process engine publishes for the same statement.
         let standalone = create_promql_test_engine_with(options, false);
-        for (query, function, math) in [
-            (
-                "abs(rate(some_metric[5m]))",
-                promql::range_eval::RangeFunction::Rate,
-                promql::map::MathOp::Abs,
-            ),
-            (
-                "clamp_min(rate(some_metric[5m]), 0.08)",
-                promql::range_eval::RangeFunction::Rate,
-                promql::map::MathOp::ClampMin { min: 0.08 },
-            ),
-            (
-                "clamp_max(rate(some_metric[5m]), 0.08)",
-                promql::range_eval::RangeFunction::Rate,
-                promql::map::MathOp::ClampMax { max: 0.08 },
-            ),
-            (
-                "clamp_min(increase(some_metric[5m]), 0.08)",
-                promql::range_eval::RangeFunction::Increase,
-                promql::map::MathOp::ClampMin { min: 0.08 },
-            ),
-            (
-                "abs(irate(some_metric[5m]))",
-                promql::range_eval::RangeFunction::Irate,
-                promql::map::MathOp::Abs,
-            ),
-            (
-                "clamp_max(delta(some_metric[5m]), 0.08)",
-                promql::range_eval::RangeFunction::Delta,
-                promql::map::MathOp::ClampMax { max: 0.08 },
-            ),
-            (
-                "abs(avg_over_time(some_metric[5m]))",
-                promql::range_eval::RangeFunction::AvgOverTime,
-                promql::map::MathOp::Abs,
-            ),
-            (
-                "clamp_min(max_over_time(some_metric[5m]), 0.08)",
-                promql::range_eval::RangeFunction::MaxOverTime,
-                promql::map::MathOp::ClampMin { min: 0.08 },
-            ),
-        ] {
-            let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
-            let display = plan.display_indent().to_string();
-            assert!(!display.contains("RawSeriesSource"), "{query}: {display}");
-            let fused = fused_series_nodes(&plan);
-            assert_eq!(2, fused.len(), "{query}: {display}");
-            let consumer = fused
-                .iter()
-                .find(|node| {
-                    matches!(
-                        node.tree().root().expr,
-                        promql::native::plan::NativeExpr::Input(_)
-                    )
-                })
-                .expect("the rows consumer reads its producer's evaluated frame");
-            let children = consumer.children();
-            assert_eq!(1, children.len(), "{query}: {display}");
-            let LogicalPlan::Extension(extension) = &children[0] else {
-                panic!("{query}: the producer is a FusedSeries node: {display}");
-            };
-            let producer = extension
-                .node
-                .as_any()
-                .downcast_ref::<promql::extension_plan::FusedSeries>()
-                .expect("the consumer's child is the producer");
-            assert_eq!(
-                promql::extension_plan::FusedOutputFormat::SeriesFrame,
-                producer.format(),
-                "{query}: {display}"
-            );
-            assert_eq!(
-                Some("some_metric"),
-                producer.binding().metric_name.as_deref(),
-                "{query}: {display}"
-            );
-            let promql::native::plan::NativeExpr::Map { input, op } = &producer.tree().root().expr
-            else {
-                panic!("{query}: the producer runs the math map over its input: {display}");
-            };
-            let [promql::native::plan::MapOp::Math(only)] = &op.ops[..] else {
-                panic!("{query}: the producer runs one math operation: {display}");
-            };
-            assert_eq!(math, *only, "{query}: {display}");
-            assert!(
-                matches!(
-                    &input.expr,
-                    promql::native::plan::NativeExpr::Window { input, op }
-                        if std::mem::discriminant(&op.function)
-                            == std::mem::discriminant(&function)
-                            && matches!(
-                                &input.expr,
-                                promql::native::plan::NativeExpr::Input(_)
-                            )
-                ),
-                "{query}: the producer runs the window over its raw input: {display}"
-            );
-            let producer_children = producer.children();
-            assert!(
-                matches!(producer_children, [LogicalPlan::TableScan(_)]),
-                "{query}: the producer reads the bare scan: {display}"
-            );
-            let expression = promql_parser::parser::parse(query).unwrap().to_string();
-            assert_eq!(
-                vec![
-                    "timestamp",
-                    expression.as_str(),
-                    "tag_0",
-                    "tag_1",
-                    "__name__"
-                ],
-                plan.schema()
-                    .fields()
-                    .iter()
-                    .map(|field| field.name().as_str())
-                    .collect::<Vec<_>>(),
-                "{query}: {display}"
-            );
-            let standalone_plan = plan_remote_native_promql(&standalone, &query_ctx, query).await;
-            assert_eq!(
-                standalone_plan.schema().as_arrow(),
-                plan.schema().as_arrow(),
-                "{query}: the frontend consumer preserves the statement's rows layout"
-            );
-        }
-
+        let state = engine.engine_state().session_state();
         for query in [
+            "abs(rate(some_metric[5m]))",
+            "clamp_min(rate(some_metric[5m]), 0.08)",
+            "clamp_max(rate(some_metric[5m]), 0.08)",
+            "clamp_min(increase(some_metric[5m]), 0.08)",
+            "abs(irate(some_metric[5m]))",
+            "clamp_max(delta(some_metric[5m]), 0.08)",
+            "abs(avg_over_time(some_metric[5m]))",
+            "clamp_min(max_over_time(some_metric[5m]), 0.08)",
             "clamp_min(abs(rate(some_metric[5m])), 0.08)",
             "clamp_min(rate(some_metric[5m]), time())",
-            "clamp_min(label_join(rate(some_metric[5m]), \"l\", \"-\", \"tag_0\"), 0.08)",
+            r#"clamp_min(label_join(rate(some_metric[5m]), "l", "-", "tag_0"), 0.08)"#,
         ] {
             let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
-            let display = plan.display_indent().to_string();
-            assert!(
-                display.contains("RawSeriesSource"),
-                "{query}: only one math operation over a direct float window pushes the evaluated \
-                 frame: {display}"
-            );
-            let fused = fused_series_nodes(&plan);
-            assert_eq!(1, fused.len(), "{query}: {display}");
+            let local = plan_remote_native_promql(&standalone, &query_ctx, query).await;
             assert_eq!(
-                promql::extension_plan::FusedOutputFormat::PlainRows,
-                fused[0].format(),
-                "{query}: {display}"
+                local.schema().as_arrow(),
+                plan.schema().as_arrow(),
+                "{query}"
             );
+            let nodes = fused_series_nodes(&plan);
+            let [consumer, producer] = nodes.as_slice() else {
+                panic!(
+                    "{query}: expected a rows consumer and a frame producer: {}",
+                    plan.display_indent()
+                );
+            };
+            assert_eq!(consumer.format(), FusedOutputFormat::PlainRows, "{query}");
+            assert!(
+                matches!(consumer.tree().root().expr, NativeExpr::Input(_)),
+                "{query}"
+            );
+            assert_eq!(producer.format(), FusedOutputFormat::SeriesFrame, "{query}");
+            assert_eq!(
+                producer.binding().metric_name.as_deref(),
+                Some("some_metric"),
+                "{query}"
+            );
+            // Nothing in the standalone expression, including a data-free parameter, may be
+            // left above the exchange.
+            assert_eq!(
+                producer.tree(),
+                fused_series_nodes(&local)[0].tree(),
+                "{query}"
+            );
+
+            let physical = state.create_physical_plan(&plan).await.unwrap();
+            let mut wires = Vec::new();
+            physical
+                .apply(|node| {
+                    if node
+                        .downcast_ref::<crate::dist_plan::MergeScanExec>()
+                        .is_some()
+                    {
+                        let frame = SeriesFrameDeclaration::parse(node.schema().as_ref()).unwrap();
+                        wires.push(frame.content());
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+                .unwrap();
+            assert_eq!(wires, [FrameContent::Evaluated], "{query}");
         }
+
+        // Replacing tag_1 can collapse series that differ only in that label. Collect the
+        // rewritten keys across partitions before applying the outer clamp.
+        let query = r#"clamp_min(label_join(rate(some_metric[5m]), "tag_1", "-", "tag_0"), 0.08)"#;
+        let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+        let physical = state.create_physical_plan(&plan).await.unwrap();
+        assert!(
+            physical
+                .exists(|node| {
+                    Ok(node
+                        .downcast_ref::<SeriesRepartitionExec>()
+                        .is_some_and(|router| {
+                            matches!(router.routing_policy(), SeriesRouting::CanonicalLabels)
+                                && router.identity_completion() == IdentityCompletion::MergeInputs
+                        }))
+                })
+                .unwrap(),
+            "{query}: expected canonical label collection"
+        );
     }
 
     /// A direct float window whose table splits series across regions, or whose routes do not
