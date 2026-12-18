@@ -11100,7 +11100,6 @@ async fn assert_native_promql_discovery_names_each_metric_it_reads(
     alpha: &str,
     beta: &str,
     physical_options: &str,
-    expected_series_scans: usize,
 ) {
     let (standalone, observer) =
         native_test_instance(GreptimeDbStandaloneBuilder::new(instance_name)).await;
@@ -11155,7 +11154,7 @@ async fn assert_native_promql_discovery_names_each_metric_it_reads(
             observer.clear();
             let (_, rows) = native_labelled_rows(discovery_query(&instance, &query).await).await;
             let context = format!("`{form}` {phase}");
-            assert_discovery_route(&observer, expected_series_scans, &context);
+            assert_discovery_route(&observer, 1, &context);
             assert_labelled_rows(&rows, &expected, &context);
         }
     }
@@ -11171,7 +11170,6 @@ async fn native_promql_discovery_names_each_metric_it_reads() {
         "native_dn_alpha",
         "native_dn_beta",
         "",
-        1,
     )
     .await;
 }
@@ -11186,12 +11184,11 @@ async fn native_promql_discovery_names_each_metric_it_reads_narthex() {
         "native_dn_narthex_alpha",
         "native_dn_narthex_beta",
         r#", "sst_format" = "narthex""#,
-        1,
     )
     .await;
 }
 
-/// An explicit dense primary key encoding keeps one source per metric.
+/// An explicit dense primary key encoding shares one scan before and after a flush.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_discovery_names_each_metric_it_reads_dense() {
     common_telemetry::init_default_ut_logging();
@@ -11201,7 +11198,6 @@ async fn native_promql_discovery_names_each_metric_it_reads_dense() {
         "native_dn_dense_alpha",
         "native_dn_dense_beta",
         r#", "primary_key_encoding" = "dense""#,
-        2,
     )
     .await;
 }

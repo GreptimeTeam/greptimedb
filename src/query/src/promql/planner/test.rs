@@ -18,9 +18,7 @@ use crate::promql::planner::native::{
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use store_api::metric_engine_consts::{
-    MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING, PHYSICAL_TABLE_METADATA_KEY, PRIMARY_KEY_ENCODING,
-};
+use store_api::metric_engine_consts::PHYSICAL_TABLE_METADATA_KEY;
 
 use catalog::RegisterTableRequest;
 use catalog::memory::{MemoryCatalogManager, new_memory_catalog_manager};
@@ -976,30 +974,42 @@ const DEFAULT_ENGINE: &str = "";
 /// `Dictionary(UInt32, Utf8)` where a blank-engine fixture sees `Utf8`.
 const NATIVE_ENGINE: &str = MITO_ENGINE;
 
+#[derive(Clone, Copy)]
+enum PhysicalTableLayout {
+    Shared { tags_nullable: bool },
+    PerLogical,
+}
+
 async fn build_test_table_provider_with_tsid_tag_names(
     table_specs: &[((String, String), usize, usize)],
     tag_names: &[Vec<String>],
     logical_field_order: Option<&[usize]>,
 ) -> DfTableSourceProvider {
-    build_test_table_provider_with_tsid_tag_names_and_physical_encoding(
+    build_test_table_provider_with_tsid_tag_names_and_physical_tables(
         table_specs,
         tag_names,
         logical_field_order,
-        None,
+        PhysicalTableLayout::Shared {
+            tags_nullable: true,
+        },
     )
     .await
 }
 
-async fn build_test_table_provider_with_tsid_tag_names_and_physical_encoding(
+async fn build_test_table_provider_with_tsid_tag_names_and_physical_tables(
     table_specs: &[((String, String), usize, usize)],
     tag_names: &[Vec<String>],
     logical_field_order: Option<&[usize]>,
-    physical_encoding: Option<(&str, &str)>,
+    layout: PhysicalTableLayout,
 ) -> DfTableSourceProvider {
     let catalog_list = MemoryCatalogManager::with_default_setup();
 
     let physical_table_name = "phy";
     let physical_table_id = 999u32;
+    let physical_tags_nullable = match layout {
+        PhysicalTableLayout::Shared { tags_nullable } => tags_nullable,
+        PhysicalTableLayout::PerLogical => true,
+    };
     let physical_tag_names = tag_names
         .iter()
         .flatten()
@@ -1010,6 +1020,14 @@ async fn build_test_table_provider_with_tsid_tag_names_and_physical_encoding(
         .map(|(_, _, num_field)| *num_field)
         .max()
         .unwrap_or(0);
+    let logical_physical_names = match layout {
+        PhysicalTableLayout::PerLogical => (0..table_specs.len())
+            .map(|index| format!("{physical_table_name}_{index}"))
+            .collect::<Vec<_>>(),
+        PhysicalTableLayout::Shared { .. } => {
+            vec![physical_table_name.to_string(); table_specs.len()]
+        }
+    };
 
     // Register a metric engine physical table with internal columns.
     {
@@ -1029,7 +1047,7 @@ async fn build_test_table_provider_with_tsid_tag_names_and_physical_encoding(
             columns.push(ColumnSchema::new(
                 tag.clone(),
                 ConcreteDataType::string_datatype(),
-                false,
+                physical_tags_nullable,
             ));
         }
         columns.push(
@@ -1054,11 +1072,6 @@ async fn build_test_table_provider_with_tsid_tag_names_and_physical_encoding(
         options
             .extra_options
             .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), "true".to_string());
-        if let Some((key, value)) = physical_encoding {
-            options
-                .extra_options
-                .insert(key.to_string(), value.to_string());
-        }
         let table_meta = TableMetaBuilder::empty()
             .schema(schema)
             .options(options)
@@ -1078,19 +1091,32 @@ async fn build_test_table_provider_with_tsid_tag_names_and_physical_encoding(
             .meta(table_meta)
             .build()
             .unwrap();
-        let table = EmptyTable::from_table_info(&table_info);
-
-        assert!(
-            catalog_list
-                .register_table_sync(RegisterTableRequest {
-                    catalog: DEFAULT_CATALOG_NAME.to_string(),
-                    schema: DEFAULT_SCHEMA_NAME.to_string(),
-                    table_name: physical_table_name.to_string(),
-                    table_id: physical_table_id,
-                    table,
+        let physical_tables = match layout {
+            PhysicalTableLayout::PerLogical => logical_physical_names
+                .iter()
+                .enumerate()
+                .map(|(index, name)| {
+                    let mut info = table_info.clone();
+                    info.ident.table_id = 10_000u32 + index as u32;
+                    info.name = name.clone();
+                    info
                 })
-                .is_ok()
-        );
+                .collect::<Vec<_>>(),
+            PhysicalTableLayout::Shared { .. } => vec![table_info],
+        };
+        for info in &physical_tables {
+            assert!(
+                catalog_list
+                    .register_table_sync(RegisterTableRequest {
+                        catalog: DEFAULT_CATALOG_NAME.to_string(),
+                        schema: DEFAULT_SCHEMA_NAME.to_string(),
+                        table_name: info.name.clone(),
+                        table_id: info.ident.table_id,
+                        table: EmptyTable::from_table_info(info),
+                    })
+                    .is_ok()
+            );
+        }
     }
 
     // Register metric engine logical tables without `__tsid`, referencing the physical table.
@@ -1133,7 +1159,7 @@ async fn build_test_table_provider_with_tsid_tag_names_and_physical_encoding(
         let mut options = table::requests::TableOptions::default();
         options.extra_options.insert(
             LOGICAL_TABLE_METADATA_KEY.to_string(),
-            physical_table_name.to_string(),
+            logical_physical_names[idx].clone(),
         );
         let table_id = 1024u32 + idx as u32;
         let table_meta = TableMetaBuilder::empty()
@@ -1201,21 +1227,6 @@ fn metric_discovery_specs(names: &[&str]) -> (Vec<TableSpec>, Vec<Vec<String>>) 
 async fn metric_discovery_provider(names: &[&str]) -> DfTableSourceProvider {
     let (specs, tags) = metric_discovery_specs(names);
     build_test_table_provider_with_tsid_tag_names(&specs, &tags, None).await
-}
-
-async fn metric_discovery_provider_with_physical_encoding(
-    names: &[&str],
-    key: &str,
-    value: &str,
-) -> DfTableSourceProvider {
-    let (specs, tags) = metric_discovery_specs(names);
-    build_test_table_provider_with_tsid_tag_names_and_physical_encoding(
-        &specs,
-        &tags,
-        None,
-        Some((key, value)),
-    )
-    .await
 }
 
 async fn build_test_table_provider(
@@ -2583,95 +2594,41 @@ async fn native_metric_discovery_reads_only_what_the_scope_allows() {
     SCOPE.with(|scope| *scope.borrow_mut() = None);
 }
 
-/// An explicitly dense physical metric table keeps one unbound source per discovered metric.
-#[tokio::test]
-async fn native_metric_discovery_keeps_dense_physical_table_per_metric() {
-    for key in [
-        PRIMARY_KEY_ENCODING,
-        MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING,
-    ] {
-        let plan = build_native_fused_plan_with_provider(
-            "{tag_0=\"x\"}",
-            true,
-            metric_discovery_provider_with_physical_encoding(
-                &["alpha_total", "beta_total"],
-                key,
-                "dense",
-            )
-            .await,
-        )
-        .await;
-        assert!(find_fused_series(&plan).is_some(), "{key}: {plan:?}");
-        fn visit(plan: &LogicalPlan, sources: &mut Vec<(String, usize)>) {
-            if let LogicalPlan::Extension(Extension { node }) = plan
-                && let Some(source) = node.as_any().downcast_ref::<RawSeriesSource>()
-            {
-                sources.push((source.metric_name().to_string(), source.bindings().len()));
-            }
-            for input in plan.inputs() {
-                visit(input, sources);
-            }
-        }
-        let mut sources = Vec::new();
-        visit(&plan, &mut sources);
-        sources.sort();
-        assert_eq!(
-            vec![
-                ("alpha_total".to_string(), 0),
-                ("beta_total".to_string(), 0)
-            ],
-            sources,
-            "{key}: a dense physical table keeps one source per metric: {plan:?}"
-        );
-    }
-}
-
 /// Compatible discovered metrics on one physical table share one scan and one source carrying
-/// their logical table-id to name bindings: with no encoding option, or an explicit sparse one,
-/// including a case-insensitive value and the legacy partition-tree option, matching the metric
-/// engine's default sparse encoding.
+/// their logical table-id to name bindings.
 #[tokio::test]
-async fn native_metric_discovery_groups_explicit_sparse_physical_table() {
-    for encoding in [
-        None,
-        Some((PRIMARY_KEY_ENCODING, "sparse")),
-        Some((PRIMARY_KEY_ENCODING, "SPARSE")),
-        Some((MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING, "sparse")),
-    ] {
-        let provider = match encoding {
-            Some((key, value)) => {
-                metric_discovery_provider_with_physical_encoding(
-                    &["alpha_total", "beta_total"],
-                    key,
-                    value,
-                )
-                .await
-            }
-            None => metric_discovery_provider(&["alpha_total", "beta_total"]).await,
-        };
-        let plan = build_native_fused_plan_with_provider("{tag_0=\"x\"}", true, provider).await;
-        let source = fused_raw_source(&plan);
-        let names = source
-            .bindings()
-            .iter()
-            .map(|(_, name)| name.to_string())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            vec!["alpha_total".to_string(), "beta_total".to_string()],
-            names,
-            "{encoding:?}: {plan:?}"
-        );
-        assert!(
-            source.tags().iter().any(|tag| tag == "__name__"),
-            "{encoding:?}: {source:?}"
-        );
-    }
+async fn native_metric_discovery_shares_one_scan_for_physical_metrics() {
+    let plan = build_native_fused_plan_with_provider(
+        "{tag_0=\"x\"}",
+        true,
+        metric_discovery_provider(&["alpha_total", "beta_total"]).await,
+    )
+    .await;
+    let source = fused_raw_source(&plan);
+    let names = source
+        .bindings()
+        .iter()
+        .map(|(_, name)| name.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        vec!["alpha_total".to_string(), "beta_total".to_string()],
+        names,
+        "{plan:?}"
+    );
+    assert!(
+        source.tags().iter().any(|tag| tag == "__name__"),
+        "{source:?}"
+    );
 }
 
-/// A tag present in only some grouped metrics becomes nullable for matcher translation, while a
-/// tag every metric carries keeps its direct predicate.
+/// A non-nullable physical tag keeps a metric that misses it on its own scan: a shared scan would
+/// translate the matcher over a schema that denies the missing tag's NULL, while the metric's own
+/// projection reads the missing tag as the empty string.
 #[tokio::test]
-async fn native_metric_discovery_marks_only_partial_union_tags_nullable() {
+async fn native_metric_discovery_keeps_missing_tag_rows_on_non_nullable_physical_catalog()
+-> datafusion::error::Result<()> {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+
     let specs = [
         (
             (DEFAULT_SCHEMA_NAME.to_string(), "alpha_total".to_string()),
@@ -2688,40 +2645,75 @@ async fn native_metric_discovery_marks_only_partial_union_tags_nullable() {
         vec!["tag_0".to_string(), "tag_1".to_string()],
         vec!["tag_0".to_string()],
     ];
-    let provider = build_test_table_provider_with_tsid_tag_names(&specs, &tags, None).await;
-    let plan = build_native_fused_plan_with_provider(
-        r#"{__name__=~"alpha_total|beta_total", tag_0!="x", tag_1!="y"}"#,
-        true,
-        provider,
+    let provider = build_test_table_provider_with_tsid_tag_names_and_physical_tables(
+        &specs,
+        &tags,
+        None,
+        PhysicalTableLayout::Shared {
+            tags_nullable: false,
+        },
     )
     .await;
-    let source = fused_raw_source(&plan);
-    assert_eq!(2, source.bindings().len(), "{plan:?}");
-    let scans = table_scans(&plan);
-    assert_eq!(1, scans.len(), "{plan:?}");
-    let scan = &scans[0];
-    let tag_0_filter = DfExpr::Column(Column::from_name("tag_0")).not_eq(DfExpr::Literal(
-        ScalarValue::Utf8(Some("x".to_string())),
+    let state = build_query_engine_state();
+    let plan = PromPlanner::stmt_to_plan_with_annotations(
+        provider,
+        &build_eval_stmt(r#"{__name__=~"alpha_total|beta_total", tag_1!="y"}"#),
+        &state,
         None,
-    ));
-    let tag_1_filter = DfExpr::Column(Column::from_name("tag_1"))
-        .is_null()
-        .or(
-            DfExpr::Column(Column::from_name("tag_1")).not_eq(DfExpr::Literal(
-                ScalarValue::Utf8(Some("y".to_string())),
-                None,
-            )),
-        );
-    assert!(
-        scan.filters.contains(&tag_0_filter),
-        "a tag every discovered metric carries needs no null guard: {:?}",
-        scan.filters
+        true,
+    )
+    .await?;
+    let optimized = state.optimize_logical_plan(plan)?;
+
+    let mut beta_scans = 0usize;
+    let mut beta_projects_tag_1 = false;
+    let mut beta_filters_tag_1 = false;
+    let mut beta_filters_false = false;
+    let _ = optimized.apply(|node| {
+        if let LogicalPlan::Extension(Extension { node }) = node
+            && let Some(source) = node.as_any().downcast_ref::<RawSeriesSource>()
+            && source.metric_name() == "beta_total"
+            && source.bindings().is_empty()
+            && let Some(LogicalPlan::TableScan(scan)) = source.inputs().into_iter().next()
+        {
+            beta_scans += 1;
+            beta_projects_tag_1 = scan
+                .projected_schema
+                .fields()
+                .iter()
+                .any(|field| field.name() == "tag_1");
+            for filter in &scan.filters {
+                let _ = filter.apply(|expr| {
+                    if matches!(expr, DfExpr::Column(column) if column.name == "tag_1") {
+                        beta_filters_tag_1 = true;
+                    }
+                    if matches!(expr, DfExpr::Literal(ScalarValue::Boolean(Some(false)), _)) {
+                        beta_filters_false = true;
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })?;
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+
+    assert_eq!(
+        1, beta_scans,
+        "beta keeps an independent scan: {optimized:?}"
     );
     assert!(
-        scan.filters.contains(&tag_1_filter),
-        "a tag only some discovered metrics carry accepts a null row: {:?}",
-        scan.filters
+        !beta_projects_tag_1,
+        "beta's scan projects no tag_1: {optimized:?}"
     );
+    assert!(
+        !beta_filters_tag_1,
+        "beta's filters never test tag_1: {optimized:?}"
+    );
+    assert!(
+        !beta_filters_false,
+        "beta's filters never reject every row: {optimized:?}"
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -2746,9 +2738,16 @@ async fn native_metric_discovery_limit_refuses_independent_scans() {
         .map(|index| format!("independent_metric_{index}"))
         .collect::<Vec<_>>();
     let name_refs = names.iter().map(String::as_str).collect::<Vec<_>>();
+    let (specs, tags) = metric_discovery_specs(&name_refs);
+    let provider = build_test_table_provider_with_tsid_tag_names_and_physical_tables(
+        &specs,
+        &tags,
+        None,
+        PhysicalTableLayout::PerLogical,
+    )
+    .await;
     let err = PromPlanner::stmt_to_plan_with_annotations(
-        metric_discovery_provider_with_physical_encoding(&name_refs, PRIMARY_KEY_ENCODING, "dense")
-            .await,
+        provider,
         &build_eval_stmt("{tag_0=\"x\"}"),
         &build_query_engine_state(),
         None,

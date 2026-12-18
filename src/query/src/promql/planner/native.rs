@@ -76,8 +76,7 @@ use promql_parser::parser::{
 use session::context::{MetricDiscoveryScope, QueryContextRef};
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::{
-    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING,
-    METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY, PRIMARY_KEY_ENCODING,
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
 };
 use store_api::region_engine::RawLabelSource;
 
@@ -220,23 +219,6 @@ struct DiscoveredGroupKey {
     schema: String,
     table_id: u32,
     time: String,
-}
-
-/// Whether a physical metric-engine table's discovered metrics share one scan.
-///
-/// The metric engine defaults its data regions to sparse encoding, but an absent option is not
-/// proof of sparse storage: a table created before the option existed may use dense keys, which
-/// the bound-key reader also decodes. Only an explicit non-sparse value opts out, and a legacy
-/// partition-tree value applies when the top-level option is absent.
-fn metric_table_shares_discovered_scan(table_info: &table::metadata::TableInfo) -> bool {
-    let options = &table_info.meta.options.extra_options;
-    match options
-        .get(PRIMARY_KEY_ENCODING)
-        .or_else(|| options.get(MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING))
-    {
-        Some(encoding) => encoding.eq_ignore_ascii_case("sparse"),
-        None => true,
-    }
 }
 
 /// A fully placed native operand and the evaluated layout its frame carries.
@@ -628,9 +610,18 @@ impl PromPlanner {
             (LogicalPlan::TableScan(table_scan), Some(logical_id)) => {
                 let table = self.table_from_source(&table_scan.source)?;
                 let info = table.table_info();
+                // A shared scan's projection is the union of its members' columns, so a member that
+                // misses a tag reads NULL there. A physical schema that calls that tag non-nullable
+                // lets the analyzer simplify the matcher's `IS NULL` away and drop those rows, so
+                // such a member keeps its own scan instead.
+                let reads_non_nullable_string_tag =
+                    table_scan.projected_schema.fields().iter().any(|field| {
+                        !field.is_nullable()
+                            && Self::string_value_data_type(field.data_type()).is_some()
+                    });
                 if info.meta.engine != METRIC_ENGINE_NAME
                     || !info.is_physical_table()
-                    || !metric_table_shares_discovered_scan(&info)
+                    || reads_non_nullable_string_tag
                 {
                     DiscoveredGroup::Single(DiscoveredSource {
                         scan: LogicalPlan::TableScan(table_scan),
@@ -766,9 +757,6 @@ impl PromPlanner {
         alternative_groups: &[AlternativeGroup],
     ) -> Result<LogicalPlan> {
         let mut projected_names = std::collections::HashSet::new();
-        let mut tag_owners: std::collections::HashMap<&str, usize> =
-            std::collections::HashMap::new();
-        let mut entry_tags = std::collections::HashSet::new();
         for entry in std::iter::once(first).chain(rest) {
             let source_schema = entry.scan.source.schema();
             let indices = entry
@@ -778,12 +766,6 @@ impl PromPlanner {
                 .unwrap_or_else(|| (0..source_schema.fields().len()).collect());
             for index in indices {
                 projected_names.insert(source_schema.field(index).name().clone());
-            }
-            entry_tags.clear();
-            for tag in &entry.tags {
-                if tag.as_str() != METRIC_NAME && entry_tags.insert(tag.as_str()) {
-                    *tag_owners.entry(tag.as_str()).or_default() += 1;
-                }
             }
         }
         let base = first.scan.clone();
@@ -813,44 +795,14 @@ impl PromPlanner {
         scan.filters.clear();
         let scan_plan = LogicalPlan::TableScan(scan.clone());
         let scan_schema = scan_plan.schema();
-        // A tag missing from one logical table is stored as NULL on its physical rows. Mark such
-        // union tags nullable for matcher translation so a negative matcher keeps those rows, as
-        // an absent label reads as the empty string in PromQL.
-        let nullable_tags: std::collections::HashSet<&str> = tag_owners
-            .into_iter()
-            .filter(|(_, owners)| *owners < 1 + rest.len())
-            .map(|(tag, _)| tag)
-            .collect();
-        let matcher_schema = if nullable_tags.is_empty() {
-            scan_schema.clone()
-        } else {
-            let fields = scan_schema
-                .fields()
-                .iter()
-                .enumerate()
-                .map(|(index, field)| {
-                    let (qualifier, _) = scan_schema.qualified_field(index);
-                    let field = if nullable_tags.contains(field.name().as_str()) {
-                        field.as_ref().clone().with_nullable(true)
-                    } else {
-                        field.as_ref().clone()
-                    };
-                    (qualifier.cloned(), Arc::new(field))
-                })
-                .collect();
-            Arc::new(
-                DFSchema::new_with_metadata(fields, scan_schema.metadata().clone())
-                    .context(DataFusionPlanningSnafu)?,
-            )
-        };
         let id_column = DfExpr::Column(Column::from_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME));
         let ids = bindings
             .iter()
             .map(|(id, _)| datafusion::prelude::lit(*id))
             .collect();
         let mut filters = vec![id_column.in_list(ids, false)];
-        filters.extend(Self::matchers_to_expr(matchers.clone(), &matcher_schema)?);
-        filters.extend(alternative_conjuncts(alternative_groups, &matcher_schema)?);
+        filters.extend(Self::matchers_to_expr(matchers.clone(), scan_schema)?);
+        filters.extend(alternative_conjuncts(alternative_groups, scan_schema)?);
         scan.filters = filters;
         Ok(LogicalPlan::TableScan(scan))
     }
