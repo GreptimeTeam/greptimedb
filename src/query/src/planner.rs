@@ -2814,8 +2814,9 @@ mod tests {
         assert!(display.contains("RawSeriesSource"), "{display}");
     }
 
-    /// Physical planning revalidates the complete route by the retained key, even when the chosen
-    /// route has at most one region, and never falls back locally when the route is unavailable.
+    /// Physical planning revalidates the complete route by the retained key: a route that still
+    /// matches the captured layout and table shape is refused when one leader is staging, and a
+    /// missing route never falls back locally.
     #[tokio::test]
     async fn test_native_regional_binary_pair_rechecks_full_route_at_physical_planning() {
         use common_error::ext::{ErrorExt, RetryHint};
@@ -2856,18 +2857,21 @@ mod tests {
         let state = engine.engine_state().session_state();
         state.create_physical_plan(&plan).await.unwrap();
 
-        // A one-region route that splits by time cannot route the retained key, even though the
-        // selected-region disjointness check would accept one region.
-        let split_by_time = TableRouteValue::physical(vec![test_region_route(
-            1030,
-            1,
-            Some(col("timestamp").lt(Value::Int64(150_000))),
-        )]);
+        // Both routes keep the captured tag_0 layout while the table keeps its admitted shape, so
+        // the layout and table-shape guards accept the route; the staging leader is the only reason
+        // the retained-key proof of the full route fails.
+        let mut staged_route =
+            test_region_route(1030, 1, Some(col("tag_0").lt(Value::String("m".into()))));
+        staged_route.set_leader_staging();
+        let staged = TableRouteValue::physical(vec![
+            staged_route,
+            test_region_route(1030, 2, Some(col("tag_0").gt_eq(Value::String("m".into())))),
+        ]);
         backend
             .put(
                 PutRequest::new()
                     .with_key(TableRouteKey::new(1030).to_bytes())
-                    .with_value(split_by_time.try_as_raw_value().unwrap()),
+                    .with_value(staged.try_as_raw_value().unwrap()),
             )
             .await
             .unwrap();
