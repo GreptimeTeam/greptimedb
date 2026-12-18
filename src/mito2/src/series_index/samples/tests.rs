@@ -1605,9 +1605,9 @@ async fn empty_selection_and_validation() {
     req.end = Some(1);
     assert!(reader.read(req).is_err());
     let mut req = request(&[]);
-    req.keys = Some(Arc::new(SampleKeySelection::from_sorted_ids(std::iter::empty::<
-        MetricSeriesId,
-    >())));
+    req.keys = Some(Arc::new(SampleKeySelection::from_sorted_ids(
+        std::iter::empty::<MetricSeriesId>(),
+    )));
     assert!(
         reader
             .read(req)

@@ -612,7 +612,10 @@ impl SeriesRepartitionExec {
                 .map_err(|error| DataFusionError::Plan(error.to_string()))?,
             )
         };
-        if rebuilt_input.is_some_and(|rebuilt| rebuilt != input.schema()) {
+        let encoding =
+            datatypes::series::frame::SeriesIdentityEncoding::from_schema(&input.schema());
+        let declared = encoding.declare(declared);
+        if rebuilt_input.is_some_and(|rebuilt| encoding.declare(rebuilt) != input.schema()) {
             return Err(DataFusionError::Plan(
                 "SeriesRepartition input frame carries a schema this node cannot re-declare"
                     .to_string(),
@@ -890,6 +893,9 @@ impl ExecutionPlan for SeriesRepartitionExec {
             )?,
             FrameContent::Raw => {
                 let raw = RawOutputStream {
+                    identity: datatypes::series::frame::SeriesIdentityEncoding::from_schema(
+                        &self.input.schema(),
+                    ),
                     inner: Some(Box::pin(inner)),
                     schema: Arc::clone(&self.series_schema),
                     ordering: if self.ordering == SeriesOrdering::Interleaved {
@@ -2502,6 +2508,7 @@ impl Stream for EvaluatedOutputStream {
 
 /// Turns an owner's raw publications into the raw frame stream the packer consumes.
 struct RawOutputStream {
+    identity: datatypes::series::frame::SeriesIdentityEncoding,
     inner: Option<Pin<Box<RepartitionStream>>>,
     schema: Arc<SeriesSchema>,
     ordering: SeriesOrdering,
@@ -2537,6 +2544,9 @@ impl Stream for RawOutputStream {
 }
 
 impl RawSeriesStream for RawOutputStream {
+    fn identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        self.identity
+    }
     fn schema(&self) -> &Arc<SeriesSchema> {
         &self.schema
     }

@@ -67,6 +67,7 @@ pub fn materialize_raw_labels(
     };
 
     Ok(Box::pin(MaterializedRawSeriesStream {
+        identity: source.identity_encoding(),
         source: Some(source),
         schema,
         ordering,
@@ -76,6 +77,7 @@ pub fn materialize_raw_labels(
 }
 
 struct MaterializedRawSeriesStream {
+    identity: datatypes::series::frame::SeriesIdentityEncoding,
     source: Option<SendableRawSeriesStream>,
     schema: Arc<SeriesSchema>,
     ordering: SeriesOrdering,
@@ -116,6 +118,9 @@ impl Stream for MaterializedRawSeriesStream {
 }
 
 impl RawSeriesStream for MaterializedRawSeriesStream {
+    fn identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        self.identity
+    }
     fn schema(&self) -> &Arc<SeriesSchema> {
         &self.schema
     }

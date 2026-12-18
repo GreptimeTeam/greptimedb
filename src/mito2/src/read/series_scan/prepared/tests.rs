@@ -1168,6 +1168,10 @@ async fn identity_merge_preserves_tag_and_mixed_predicates(#[case] last_non_null
             assert_eq!(schema.as_ref(), stream.schema().as_ref());
             assert!(same_labels(stream.label_source(), &binding));
             assert_eq!(explicit, stream.label_decode_spec().is_none());
+            assert_eq!(
+                scanner.raw_series_identity_encoding(),
+                stream.identity_encoding()
+            );
             assert_eq!(SeriesOrdering::KeyThenTime, stream.ordering());
             assert_eq!(scanner.raw_series_ordering().unwrap(), stream.ordering());
             let chunks = stream.try_collect::<Vec<_>>().await.unwrap();

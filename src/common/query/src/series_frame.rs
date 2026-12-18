@@ -247,7 +247,13 @@ pub fn pack_raw_series_with(
     let labels = declared_label_mode(&decode);
     // The declared frame schema carries the producer ordering and the label decode description;
     // every ready batch is published under it, including when no row is ever produced.
-    let frame_schema = frame_schema_with(&schema, labels, decode.as_ref(), ordering)?;
+    let encoding = source.identity_encoding();
+    let frame_schema = encoding.declare(frame_schema_with(
+        &schema,
+        labels,
+        decode.as_ref(),
+        ordering,
+    )?);
     let builder = SeriesFrameBuilder::try_new(
         &schema,
         labels,
@@ -255,6 +261,7 @@ pub fn pack_raw_series_with(
         SeriesFrameBuilder::DEFAULT_MAX_ROWS,
         SeriesFrameBuilder::DEFAULT_MAX_BYTES,
     )
+    .and_then(|builder| builder.with_identity(encoding))
     .map_err(codec_error)?;
     Ok(Box::pin(PackStream {
         source: Some(source),
@@ -1449,6 +1456,9 @@ struct UnpackStream {
 }
 
 impl RawSeriesStream for UnpackStream {
+    fn identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        datatypes::series::frame::SeriesIdentityEncoding::from_schema(&self.frame_schema)
+    }
     fn schema(&self) -> &Arc<SeriesSchema> {
         &self.schema
     }

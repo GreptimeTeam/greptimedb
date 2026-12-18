@@ -7810,3 +7810,17 @@ async fn a_merged_field_is_charged_what_the_queue_holds_once_the_merge_charge_is
     drop(inner);
     assert_eq!(0, pool.reserved(), "the finished read holds nothing");
 }
+
+#[test]
+fn raw_identity_charges_only_its_slice_and_detaches_owner() {
+    let mut chunk = raw_chunk("k", Some(raw_metric("h")), &[1], vec![Some(1.)], true);
+    let compact = raw_chunk_slice_bytes(&chunk).unwrap();
+    let frame = Buffer::from(vec![b'k'; 64 * 1024]);
+    chunk.identity = SeriesIdentity::PrimaryKey(frame.slice_with_length(1024, 1));
+    assert_eq!(compact, raw_chunk_slice_bytes(&chunk).unwrap());
+    let OwnerKey::Raw(key) = raw_identity(&chunk, false).unwrap() else {
+        panic!("expected raw identity")
+    };
+    assert_eq!(key, chunk.identity);
+    assert!(key.retained_bytes() < frame.len());
+}

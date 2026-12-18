@@ -692,6 +692,10 @@ pub const NO_BOUND_LABEL_SOURCE: RawLabelSource = RawLabelSource::Explicit;
 /// label layout the stream's own chunks declare. Stream finality applies to all related input
 /// series, not aggregate groups or vector-match state.
 pub trait RawSeriesStream: Stream<Item = Result<RawSeriesChunk, BoxedError>> + Send {
+    /// Identity layout shared by every chunk, known before the first poll.
+    fn identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        Default::default()
+    }
     /// Returns the schema shared by all chunks; raw schemas have no evaluation grid.
     fn schema(&self) -> &Arc<SeriesSchema>;
     /// Returns scan-bound label metadata. The binding does not dictate representation:
@@ -890,6 +894,11 @@ pub trait RegionScanner: Debug + DisplayAs + Send {
         _label_source: &RawLabelSource,
     ) -> Result<Option<Arc<SeriesSchema>>, BoxedError> {
         Ok(None)
+    }
+
+    /// The transport identity used by this scanner's raw streams.
+    fn raw_series_identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        Default::default()
     }
 
     /// Whether raw chunks carry complete explicit labels under this scan binding.

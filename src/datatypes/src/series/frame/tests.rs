@@ -6626,7 +6626,7 @@ fn typed_metric_identity_round_trips_with_explicit_labels() {
     let mode = FrameLabelMode::Explicit;
     let mut chunk = float_chunk(
         &schema,
-        METRIC_PREFIX,
+        b"\xffGTMETRIC\x01",
         Some(metric(Some("cpu"), &[])),
         vec![1],
         vec![Some(2.0)],
@@ -6641,6 +6641,26 @@ fn typed_metric_identity_round_trips_with_explicit_labels() {
     ] {
         chunk.identity = identity;
         let frames = pack_raw_series_chunk(&schema, mode, None, &chunk).unwrap();
+        assert_eq!(
+            SeriesIdentityEncoding::from_schema(&frames[0].schema()),
+            SeriesIdentityEncoding::of(&chunk.identity)
+        );
+        let keys = frames[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap();
+        if let Some(key) = chunk.identity.primary_key() {
+            assert_eq!(keys.value(0), key.as_slice());
+            let wrong = SeriesIdentityEncoding::MetricId.declare(frames[0].schema());
+            let malformed = RecordBatch::try_new(wrong, frames[0].columns().to_vec()).unwrap();
+            assert!(unpack_raw_series_frame(&schema, mode, None, &malformed).is_err());
+        } else {
+            assert_eq!(keys.value(0), &[0xff; 12]);
+            let mut builder = SeriesFrameBuilder::try_new(&schema, mode, None, 1, 1024).unwrap();
+            let mut cursor = SeriesFrameCursor::try_new_raw(&schema, mode, chunk.clone()).unwrap();
+            assert!(cursor.append_to(&mut builder).is_err());
+        }
         let rows = unpack_raw_series_frame(&schema, mode, None, &frames[0]).unwrap();
         assert_eq!(chunk.identity, rows[0].identity);
         assert_eq!(chunk.metric, rows[0].metric);

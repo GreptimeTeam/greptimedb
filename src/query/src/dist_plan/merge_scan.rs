@@ -52,7 +52,7 @@ use datafusion_common::{DFSchemaRef, DataFusionError, Result, Statistics};
 use datafusion_expr::{Expr, Extension, FetchType, LogicalPlan, UserDefinedLogicalNodeCore};
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalSortExpr};
 use datatypes::extension::json::is_any_json_extension_type;
-use datatypes::series::frame::SeriesFrameDeclaration;
+use datatypes::series::frame::{SeriesFrameDeclaration, SeriesIdentityEncoding};
 use futures_util::StreamExt;
 use greptime_proto::v1::region::RegionRequestHeader;
 use meter_core::data::ReadItem;
@@ -294,6 +294,20 @@ fn first_producer_local_ordinal(phase: FilterPushdownPhase) -> usize {
 fn remote_dyn_filter_enabled(query_ctx: &QueryContextRef) -> Result<bool> {
     remote_dyn_filter_pushdown_enabled_from_extensions(&query_ctx.extensions())
         .map_err(|err| DataFusionError::External(Box::new(err)))
+}
+
+fn raw_transport_schema(
+    planned: &ArrowSchemaRef,
+    advertised: &ArrowSchema,
+    shared: &std::sync::OnceLock<SeriesIdentityEncoding>,
+) -> Result<ArrowSchemaRef> {
+    let encoding = SeriesIdentityEncoding::from_schema(advertised);
+    if *shared.get_or_init(|| encoding) != encoding {
+        return Err(remote_schema_mismatch(
+            "inconsistent raw series identity across regions",
+        ));
+    }
+    Ok(encoding.declare(planned.clone()))
 }
 
 fn remote_schema_mismatch(message: impl Into<String>) -> DataFusionError {
@@ -749,6 +763,9 @@ pub struct MergeScanExec {
     plan: LogicalPlan,
     arrow_schema: ArrowSchemaRef,
     remote_schema: ArrowSchemaRef,
+    // The logical raw source is planned before storage declares its identity.
+    // Every partition must agree before keys can be routed as opaque bytes.
+    remote_identity: Arc<std::sync::OnceLock<SeriesIdentityEncoding>>,
     region_query_handler: RegionQueryHandlerRef,
     metric: ExecutionPlanMetricsSet,
     scan_metric: MergeScanMetric,
@@ -848,6 +865,7 @@ impl MergeScanExec {
             plan,
             arrow_schema,
             remote_schema,
+            remote_identity: Arc::default(),
             region_query_handler,
             metric,
             scan_metric,
@@ -958,6 +976,11 @@ impl MergeScanExec {
         let metric = self.scan_metric.clone();
         let arrow_schema = self.arrow_schema.clone();
         let remote_schema = self.remote_schema.clone();
+        let remote_identity = self.remote_identity.clone();
+        let raw_source = matches!(
+            &self.plan,
+            LogicalPlan::Extension(extension) if extension.node.as_any().is::<RawSeriesSource>()
+        );
         let query_ctx = self.query_ctx.clone();
         let sub_stage_metrics_moved = self.sub_stage_metrics.clone();
         let partition_metrics_moved = self.partition_metrics.clone();
@@ -1164,8 +1187,15 @@ impl MergeScanExec {
                     subscriber_rollback.disarm();
                 }
                 let mut advertised_schema = stream.schema().arrow_schema().clone();
+                // Explicit raw identities are opaque after the interleaved merge.
+                // Validate the physical declaration before dropping transport metadata.
+                let expected = if raw_source {
+                    raw_transport_schema(&remote_schema, &advertised_schema, &remote_identity)?
+                } else {
+                    remote_schema.clone()
+                };
                 validate_remote_schema(
-                    remote_schema.as_ref(),
+                    expected.as_ref(),
                     advertised_schema.as_ref(),
                     "advertised remote stream",
                 )
@@ -1228,7 +1258,7 @@ impl MergeScanExec {
                     let df_batch = batch.into_df_record_batch();
                     if !Arc::ptr_eq(&advertised_schema, df_batch.schema_ref()) {
                         validate_remote_schema(
-                            remote_schema.as_ref(),
+                            expected.as_ref(),
                             df_batch.schema_ref().as_ref(),
                             "remote record batch",
                         )
@@ -4638,6 +4668,19 @@ mod tests {
         let errors_before = merge_scan_schema_error_count_for_test();
         assert!(collect_merge_scan(exec).await.is_err());
         assert_eq!(merge_scan_schema_error_count_for_test(), errors_before + 1);
+    }
+
+    #[test]
+    fn raw_regions_must_agree_on_identity() {
+        let raw = raw_test_series_schema();
+        let planned = frame::series_frame_schema(&raw, FrameLabelMode::Explicit, None).unwrap();
+        let metric = SeriesIdentityEncoding::MetricId.declare(planned.clone());
+        for (first, second) in [(&metric, &planned), (&planned, &metric)] {
+            let shared = Default::default();
+            let expected = raw_transport_schema(&planned, first, &shared).unwrap();
+            validate_remote_schema(&expected, first, "test").unwrap();
+            assert!(raw_transport_schema(&planned, second, &shared).is_err());
+        }
     }
 
     #[tokio::test]

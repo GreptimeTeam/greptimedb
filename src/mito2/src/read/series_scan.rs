@@ -779,6 +779,14 @@ impl RegionScanner for SeriesScan {
             .map(|preparation| preparation.schema))
     }
 
+    fn raw_series_identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        if self.mode == SeriesScanMode::Prepared {
+            datatypes::series::frame::SeriesIdentityEncoding::MetricId
+        } else {
+            Default::default()
+        }
+    }
+
     fn raw_series_has_explicit_labels(&self, labels: &RawLabelSource) -> Result<bool, BoxedError> {
         Ok(self.mode == SeriesScanMode::Prepared && self.prepare_raw_scan(labels)?.is_some())
     }

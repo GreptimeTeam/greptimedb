@@ -127,6 +127,7 @@ pub(super) fn chunk(
 }
 
 struct RawStream {
+    identity: datatypes::series::frame::SeriesIdentityEncoding,
     schema: Arc<SeriesSchema>,
     label_source: RawLabelSource,
     /// The label decode description this stream declares, derived from `label_source` once.
@@ -148,6 +149,9 @@ impl Stream for RawStream {
 }
 
 impl RawSeriesStream for RawStream {
+    fn identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        self.identity
+    }
     fn schema(&self) -> &Arc<SeriesSchema> {
         &self.schema
     }
@@ -552,6 +556,7 @@ pub(crate) fn make_stream(
         schema,
         label_source,
         label_decode_spec,
+        identity: Default::default(),
         ordering,
         inner: Box::pin(stream),
     })
@@ -567,6 +572,7 @@ pub(crate) fn from_stream(
 ) -> SendableRawSeriesStream {
     Box::pin(RawStream {
         schema,
+        identity: datatypes::series::frame::SeriesIdentityEncoding::MetricId,
         label_decode_spec: if explicit_labels {
             None
         } else {

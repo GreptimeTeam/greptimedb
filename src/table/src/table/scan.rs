@@ -738,7 +738,14 @@ impl RegionScanExec {
         } else {
             label_source.clone()
         };
-        let arrow_schema = raw_series_frame_schema_with_ordering(&schema, &frame_labels, ordering)?;
+        let arrow_schema =
+            scanner
+                .raw_series_identity_encoding()
+                .declare(raw_series_frame_schema_with_ordering(
+                    &schema,
+                    &frame_labels,
+                    ordering,
+                )?);
         let partition_count = scanner.properties().num_partitions().max(1);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(arrow_schema.clone()),
@@ -836,7 +843,12 @@ impl SeriesScanExec {
         } else {
             FrameLabelMode::Explicit
         };
-        if frame_schema_with(inner.schema(), labels, decode, inner.ordering())? != self.arrow_schema
+        if inner.identity_encoding().declare(frame_schema_with(
+            inner.schema(),
+            labels,
+            decode,
+            inner.ordering(),
+        )?) != self.arrow_schema
         {
             return Err(DataFusionError::Execution(
                 "raw series label representation changed after planning".into(),
@@ -898,7 +910,13 @@ impl SeriesScanExec {
             self.scan_binding.clone()
         };
         let current_frame =
-            raw_series_frame_schema_with_ordering(&current, &frame_labels, current_ordering)?;
+            scanner
+                .raw_series_identity_encoding()
+                .declare(raw_series_frame_schema_with_ordering(
+                    &current,
+                    &frame_labels,
+                    current_ordering,
+                )?);
         if current_frame != self.arrow_schema
             || scanner.properties().num_partitions().max(1) != partitions
         {
@@ -1019,6 +1037,9 @@ fn raw_scan_error(error: impl std::fmt::Display) -> BoxedError {
 }
 
 impl RawSeriesStream for RawScanStream {
+    fn identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        self.inner.identity_encoding()
+    }
     fn schema(&self) -> &Arc<SeriesSchema> {
         self.inner.schema()
     }
