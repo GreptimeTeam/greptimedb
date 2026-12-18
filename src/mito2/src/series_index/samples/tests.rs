@@ -4200,3 +4200,63 @@ async fn streamed_sst_selects_ipc_at_short_series_cutoff() {
         assert_eq!(rows, collect_rows(&batches));
     }
 }
+
+#[tokio::test]
+async fn compaction_packs_single_series_fragments_into_ipc_pages() {
+    use crate::test_util::sst_util::new_flat_source_from_record_batches;
+
+    let meta = metadata();
+    let rows: Vec<Sample> = (0..2051u64)
+        .map(|id| {
+            (
+                1,
+                id,
+                42,
+                id + 1,
+                (id % 2) as u8,
+                (id % 3 != 0).then_some(id),
+            )
+        })
+        .collect();
+    // Each input has its own dictionary with a different key at index zero.
+    let fragments = rows.chunks(1).map(|row| batch(&meta, row, true)).collect();
+    let source = new_flat_source_from_record_batches(fragments);
+    let packed = writer::coalesce_compaction_batches(source)
+        .into_stream()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let format = ColumnarSamplesFormat {
+        ipc_pages: true,
+        ..Default::default()
+    };
+    let store = store();
+    let handle = build(&format, &store, meta, &packed).await;
+    let reader = format.reader(store, handle).await.unwrap();
+    let pages = reader
+        .read(SamplesReadRequest {
+            page_batches: true,
+            ..full_request()
+        })
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        pages.iter().map(|p| p.num_rows()).collect::<Vec<_>>(),
+        [1024, 1024, 3]
+    );
+    assert_eq!(collect_rows(&pages), rows);
+}
+
+#[tokio::test]
+async fn compaction_propagates_source_error_before_flushing_partial_page() {
+    let fragment = batch(&metadata(), &[(1, 1, 1, 1, 1, None)], true);
+    let source = crate::read::FlatSource::new_iter(
+        fragment.schema(),
+        Box::new([Ok(fragment), Err(invalid("failed merge"))].into_iter()),
+    );
+    let mut packed = writer::coalesce_compaction_batches(source);
+    let error = packed.next_batch().await.unwrap_err();
+    assert!(error.to_string().contains("failed merge"));
+}
