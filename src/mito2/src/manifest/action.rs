@@ -330,8 +330,7 @@ impl RegionManifest {
 /// Temporary remap output. Only targets inheriting the same inventory share a blob.
 /// File expressions retain their original ranges, independently of the target ranges.
 #[derive(Serialize, Deserialize)]
-pub(crate) struct RemappedManifest {
-    #[serde(rename = "partitions")]
+pub(crate) struct RemapStagingBlob {
     pub(crate) partition_exprs: HashMap<RegionId, String>,
     #[serde(with = "codec::file_list")]
     pub(crate) files: Vec<FileMetaRef>,
@@ -339,8 +338,8 @@ pub(crate) struct RemappedManifest {
     pub(crate) series_indexes: Vec<FileMetaRef>,
 }
 
-impl RemappedManifest {
-    const BLOB_KEY_PREFIX: &'static str = "remapped_v1_";
+impl RemapStagingBlob {
+    const BLOB_KEY_PREFIX: &'static str = "remap_staging_v1_";
 
     pub(crate) fn blob_key(region_id: RegionId) -> String {
         format!("{}{}", Self::BLOB_KEY_PREFIX, region_id.as_u64())
@@ -378,7 +377,7 @@ impl RemappedManifest {
         })
     }
 
-    pub(crate) fn decode(path: &str, bytes: &[u8]) -> Result<Self> {
+    pub(crate) fn decode_staged(path: &str, bytes: &[u8]) -> Result<Self> {
         if !path.starts_with(Self::BLOB_KEY_PREFIX) {
             // Older remap workers stage a full manifest for each target.
             return Self::from_target(RegionManifest::decode(bytes)?);

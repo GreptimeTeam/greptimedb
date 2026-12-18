@@ -183,7 +183,7 @@ impl EnterStagingRegion {
         let result = handle_multiple_results(&results);
         match result {
             HandleMultipleResult::AllSuccessful => {
-                ctx.volatile_ctx.use_remapped_manifest =
+                ctx.volatile_ctx.use_remap_staging_blob =
                     results.iter().all(|result| matches!(result, Ok(true)));
                 Ok(())
             }
@@ -295,7 +295,7 @@ impl EnterStagingRegion {
                 let elapsed = now.elapsed();
                 let InstructionReply::EnterStagingRegions(EnterStagingRegionsReply {
                     replies,
-                    supports_remapped_manifest,
+                    supports_remap_staging_blob,
                 }) = reply
                 else {
                     return error::UnexpectedInstructionReplySnafu {
@@ -321,7 +321,7 @@ impl EnterStagingRegion {
                     peer, total, ready, not_ready, with_error, elapsed
                 );
 
-                Ok(supports_remapped_manifest)
+                Ok(supports_remap_staging_blob)
             },
             Err(error::Error::MailboxChannelClosed {..})=> error::RetryLaterSnafu {
                 reason: format!(
@@ -743,12 +743,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_negotiate_remapped_manifest_support() {
-        assert_remapped_manifest_support(true).await;
-        assert_remapped_manifest_support(false).await;
+    async fn test_negotiate_remap_staging_blob_support() {
+        assert_remap_staging_blob_support(true).await;
+        assert_remap_staging_blob_support(false).await;
     }
 
-    async fn assert_remapped_manifest_support(all_supported: bool) {
+    async fn assert_remap_staging_blob_support(all_supported: bool) {
         let mut env = TestingEnv::new();
         let table_id = 1024;
         let targets = test_targets();
@@ -789,7 +789,7 @@ mod tests {
             .enter_staging_regions(&mut ctx)
             .await
             .unwrap();
-        assert_eq!(ctx.volatile_ctx.use_remapped_manifest, all_supported);
+        assert_eq!(ctx.volatile_ctx.use_remap_staging_blob, all_supported);
     }
 
     #[tokio::test]

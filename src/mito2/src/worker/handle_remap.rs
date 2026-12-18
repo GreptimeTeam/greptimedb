@@ -27,7 +27,7 @@ use store_api::storage::RegionId;
 use tokio::sync::mpsc;
 
 use crate::error::{self, FetchManifestsSnafu, InvalidRequestSnafu, MissingManifestSnafu, Result};
-use crate::manifest::action::{RegionManifest, RemappedManifest};
+use crate::manifest::action::{RegionManifest, RemapStagingBlob};
 use crate::manifest::codec;
 use crate::manifest::storage::staging::StagingBlobStorage;
 use crate::manifest::storage::utils::CHUNK_SIZE;
@@ -102,7 +102,7 @@ impl<S> RegionWorkerLoop<S> {
                 request.input_regions,
                 request.new_partition_exprs,
                 request.region_mapping,
-                request.use_remapped_manifest,
+                request.use_remap_staging_blob,
             )
             .await;
 
@@ -121,7 +121,7 @@ impl<S> RegionWorkerLoop<S> {
         input_regions: Vec<RegionId>,
         new_partition_exprs: HashMap<RegionId, PartitionExpr>,
         region_mapping: HashMap<RegionId, Vec<RegionId>>,
-        use_remapped_manifest: bool,
+        use_remap_staging_blob: bool,
     ) -> Result<HashMap<RegionId, String>> {
         let now = Instant::now();
         let local = if input_regions == [region.region_id]
@@ -187,7 +187,7 @@ impl<S> RegionWorkerLoop<S> {
         let paths = stage_manifests(
             storage.staging_storage().blob_storage(),
             remap_result,
-            use_remapped_manifest,
+            use_remap_staging_blob,
         )
         .await?;
         info!(
@@ -242,14 +242,14 @@ async fn run_remap_targets<V>(
 async fn stage_manifests(
     storage: &StagingBlobStorage,
     manifests: StagingManifests,
-    use_remapped_manifest: bool,
+    use_remap_staging_blob: bool,
 ) -> Result<HashMap<RegionId, String>> {
     match manifests {
         StagingManifests::PerTarget(targets) => {
             let uploads = targets.into_iter().map(|(id, target)| async move {
-                if use_remapped_manifest {
-                    stage_manifest(storage, id, RemappedManifest::blob_key(id), move || {
-                        RemappedManifest::from_target(target)
+                if use_remap_staging_blob {
+                    stage_manifest(storage, id, RemapStagingBlob::blob_key(id), move || {
+                        RemapStagingBlob::from_target(target)
                     })
                     .await
                 } else {
@@ -258,12 +258,12 @@ async fn stage_manifests(
             });
             run_remap_targets(uploads).await
         }
-        StagingManifests::Shared { source, targets } if use_remapped_manifest => {
+        StagingManifests::Shared { source, targets } if use_remap_staging_blob => {
             let id = source.metadata.region_id;
-            let key = RemappedManifest::blob_key(id);
+            let key = RemapStagingBlob::blob_key(id);
             let paths = targets.keys().map(|id| (*id, key.clone())).collect();
             stage_manifest(storage, id, key, move || {
-                RemappedManifest::from_split(&source, &targets)
+                RemapStagingBlob::from_split(&source, &targets)
             })
             .await?;
             Ok(paths)

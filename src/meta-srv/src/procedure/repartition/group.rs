@@ -304,7 +304,7 @@ pub struct Context {
 pub struct VolatileContext {
     pub metrics: Metrics,
     /// After recovery, remap falls back to standalone blobs unless staging is negotiated again.
-    pub use_remapped_manifest: bool,
+    pub use_remap_staging_blob: bool,
 }
 
 impl Context {

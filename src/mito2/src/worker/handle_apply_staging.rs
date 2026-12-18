@@ -19,7 +19,7 @@ use store_api::storage::RegionId;
 use tokio::sync::oneshot;
 
 use crate::error::{RegionStateSnafu, Result, StagingPartitionExprMismatchSnafu, UnexpectedSnafu};
-use crate::manifest::action::{RegionEdit, RemappedManifest};
+use crate::manifest::action::{RegionEdit, RemapStagingBlob};
 use crate::manifest::storage::manifest_dir;
 use crate::manifest::storage::staging::{StagingBlobStorage, staging_blob_path};
 use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
@@ -166,7 +166,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             region.access_layer().object_store().clone(),
         );
         let bytes = staging_blob_storage.get(&request.manifest_path).await?;
-        RemappedManifest::decode(&request.manifest_path, &bytes)?
+        RemapStagingBlob::decode_staged(&request.manifest_path, &bytes)?
             .into_region_edit(region.region_id, &request.partition_expr)
     }
 }

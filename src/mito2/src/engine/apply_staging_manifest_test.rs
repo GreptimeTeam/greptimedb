@@ -39,7 +39,7 @@ use crate::config::MitoConfig;
 use crate::error::Error;
 use crate::manifest::action::{
     RegionChange, RegionEdit, RegionManifest, RegionMetaAction, RegionMetaActionList,
-    RemappedManifest,
+    RemapStagingBlob,
 };
 use crate::sst::FormatType;
 use crate::sst::file::FileMeta;
@@ -105,7 +105,7 @@ async fn test_apply_staging_manifest_preserves_metadata_aggr_evidence(
     let remapped = engine
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
-            use_remapped_manifest: false,
+            use_remap_staging_blob: false,
             region_id: source,
             input_regions: vec![source],
             region_mapping: [(source, vec![target])].into_iter().collect(),
@@ -273,7 +273,7 @@ async fn test_apply_staging_manifest_sequence_domain_with_format(
     let result = engine
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
-            use_remapped_manifest: false,
+            use_remap_staging_blob: false,
             region_id: source,
             input_regions: vec![source],
             region_mapping: [(source, vec![target])].into_iter().collect(),
@@ -506,7 +506,7 @@ async fn test_apply_staging_manifest_keeps_the_creator_row_sequence_proof() {
     let remapped = engine
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
-            use_remapped_manifest: false,
+            use_remap_staging_blob: false,
             region_id: source,
             input_regions: vec![source],
             region_mapping: [(source, vec![target])].into_iter().collect(),
@@ -726,7 +726,7 @@ async fn test_apply_staging_manifest_mismatched_partition_expr_with_format(flat_
     let result = engine
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
-            use_remapped_manifest: false,
+            use_remap_staging_blob: false,
             region_id,
             input_regions: vec![region_id],
             region_mapping: [(region_id, vec![region_id])].into_iter().collect(),
@@ -802,7 +802,7 @@ async fn test_apply_staging_manifest_success_with_format(flat_format: bool) {
     let result = engine
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
-            use_remapped_manifest: false,
+            use_remap_staging_blob: false,
             region_id,
             input_regions: vec![region_id],
             region_mapping: [(region_id, vec![new_region_id_1, new_region_id_2])]
@@ -1091,7 +1091,7 @@ async fn test_apply_staging_manifest_change_edit_different_columns_fails_with_fo
     let remap_result = engine
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
-            use_remapped_manifest: false,
+            use_remap_staging_blob: false,
             region_id,
             input_regions: vec![region_id],
             region_mapping: [(region_id, vec![region_id])].into_iter().collect(),
@@ -1231,7 +1231,7 @@ async fn test_apply_staging_manifest_preserves_unflushed_memtable_with_format(fl
     let remap_result = engine
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
-            use_remapped_manifest: false,
+            use_remap_staging_blob: false,
             region_id,
             input_regions: vec![region_id],
             region_mapping: [(region_id, vec![region_id])].into_iter().collect(),
@@ -1271,7 +1271,7 @@ async fn test_apply_staging_manifest_preserves_unflushed_memtable_with_format(fl
 #[case::standalone(false)]
 #[case::shared(true)]
 #[tokio::test]
-async fn test_split_preserves_partition_filtering(#[case] use_remapped_manifest: bool) {
+async fn test_split_preserves_partition_filtering(#[case] use_remap_staging_blob: bool) {
     common_telemetry::init_default_ut_logging();
     let mut env = TestEnv::with_prefix("split-duplicate").await;
     let engine = env.create_engine(MitoConfig::default()).await;
@@ -1330,7 +1330,7 @@ async fn test_split_preserves_partition_filtering(#[case] use_remapped_manifest:
     let remap_result = engine
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
-            use_remapped_manifest,
+            use_remap_staging_blob,
             region_id: source_region_id,
             input_regions: vec![source_region_id],
             region_mapping: [(
@@ -1358,7 +1358,7 @@ async fn test_split_preserves_partition_filtering(#[case] use_remapped_manifest:
     assert_eq!(
         remap_result.manifest_paths[&target_region_id_1]
             == remap_result.manifest_paths[&target_region_id_2],
-        use_remapped_manifest
+        use_remap_staging_blob
     );
 
     let request = CreateRequestBuilder::new()
@@ -1614,7 +1614,7 @@ async fn test_merge_repartition_data_integrity() {
     let remap_result = engine
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
-            use_remapped_manifest: true,
+            use_remap_staging_blob: true,
             region_id: target_region_id,
             input_regions: vec![source_region_id_1, source_region_id_2],
             region_mapping: [
@@ -1640,14 +1640,13 @@ async fn test_merge_repartition_data_integrity() {
     let manifest_storage = manager.store();
     let blob_store = manifest_storage.staging_storage().blob_storage();
 
-    let target_manifest_bytes = blob_store
+    let blob_bytes = blob_store
         .get(&remap_result.manifest_paths[&target_region_id])
         .await
         .unwrap();
-    let target_manifest =
-        serde_json::from_slice::<RemappedManifest>(&target_manifest_bytes).unwrap();
+    let blob = serde_json::from_slice::<RemapStagingBlob>(&blob_bytes).unwrap();
     assert_eq!(
-        target_manifest.partition_exprs,
+        blob.partition_exprs,
         [(
             target_region_id,
             target_partition_expr.as_json_str().unwrap()
@@ -1656,9 +1655,9 @@ async fn test_merge_repartition_data_integrity() {
     );
 
     assert_eq!(
-        target_manifest.files.len(),
+        blob.files.len(),
         source_1_file_count + source_2_file_count,
-        "Target manifest should have all files from both source regions"
+        "Staging blob should have all files from both source regions"
     );
 
     drop(manager);
@@ -1773,7 +1772,7 @@ async fn test_apply_staging_manifest_retries_failed_commit(#[case] landed: bool)
     let remap_result = engine
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
-            use_remapped_manifest: false,
+            use_remap_staging_blob: false,
             region_id,
             input_regions: vec![region_id],
             region_mapping: [(region_id, vec![region_id])].into_iter().collect(),

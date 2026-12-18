@@ -1180,7 +1180,7 @@ impl WorkerRequest {
             region_mapping,
             new_partition_exprs,
             validate_only,
-            use_remapped_manifest,
+            use_remap_staging_blob,
         }: store_api::region_engine::RemapManifestsRequest,
     ) -> Result<(WorkerRequest, Receiver<Result<HashMap<RegionId, String>>>)> {
         let (sender, receiver) = oneshot::channel();
@@ -1202,7 +1202,7 @@ impl WorkerRequest {
             region_mapping,
             new_partition_exprs,
             validate_only,
-            use_remapped_manifest,
+            use_remap_staging_blob,
             sender,
         };
 
@@ -1785,7 +1785,7 @@ pub(crate) struct RemapManifestsRequest {
     pub(crate) new_partition_exprs: HashMap<RegionId, PartitionExpr>,
     /// Only verify the ownership rule of [`Self::region_id`] instead of remapping.
     pub(crate) validate_only: bool,
-    pub(crate) use_remapped_manifest: bool,
+    pub(crate) use_remap_staging_blob: bool,
     /// Sender for the result of the remap operation.
     ///
     /// The result is a map from region IDs to their corresponding staging manifest paths.

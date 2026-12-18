@@ -803,7 +803,7 @@ mod tests {
         use datatypes::schema::ColumnDefaultConstraint;
 
         use crate::manifest::action::{
-            RegionMetaAction, RegionMetaActionList, RemappedManifest, RemovedFile,
+            RegionMetaAction, RegionMetaActionList, RemapStagingBlob, RemovedFile,
         };
 
         let source = RegionId::new(23, 33);
@@ -868,10 +868,10 @@ mod tests {
             assert!(target.files.is_empty());
             assert!(target.series_indexes.is_empty());
         }
-        let key = RemappedManifest::blob_key(source.metadata.region_id);
-        let shared = RemappedManifest::from_split(&source, &targets).unwrap();
+        let key = RemapStagingBlob::blob_key(source.metadata.region_id);
+        let shared = RemapStagingBlob::from_split(&source, &targets).unwrap();
         let bytes = crate::manifest::codec::encode(&shared).unwrap();
-        let shared = RemappedManifest::decode(&key, &bytes).unwrap();
+        let shared = RemapStagingBlob::decode_staged(&key, &bytes).unwrap();
         assert_eq!(shared.files.len(), source.files.len());
         for file in &shared.files {
             assert_eq!(file, &source.files[&file.file_id]);
@@ -889,7 +889,7 @@ mod tests {
         let wrong_target = RegionId::new(23, 35);
         let expr = shared.partition_exprs[&child].clone();
         for id in [wrong_target, source.metadata.region_id] {
-            let other = RemappedManifest::decode(&key, &bytes).unwrap();
+            let other = RemapStagingBlob::decode_staged(&key, &bytes).unwrap();
             assert!(matches!(
                 other.into_region_edit(id, &expr),
                 Err(Error::StagingPartitionExprMismatch { .. })

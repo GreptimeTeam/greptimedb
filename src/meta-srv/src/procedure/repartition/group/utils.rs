@@ -226,7 +226,7 @@ fn build_validate_only_instruction(
         region_mapping: HashMap::from([(region_id, targets)]),
         new_partition_exprs,
         validate_only: true,
-        use_remapped_manifest: false,
+        use_remap_staging_blob: false,
     })
 }
 

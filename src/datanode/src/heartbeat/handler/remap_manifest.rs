@@ -35,7 +35,7 @@ impl InstructionHandler for RemapManifestHandler {
             region_mapping,
             new_partition_exprs,
             validate_only,
-            use_remapped_manifest,
+            use_remap_staging_blob,
         } = request;
         info!(
             "Datanode received remap manifest request, region_id: {}, input_regions: {}, target_regions: {}, validate_only: {}",
@@ -68,7 +68,7 @@ impl InstructionHandler for RemapManifestHandler {
             .region_server
             .remap_manifests(RemapManifestsRequest {
                 validate_only,
-                use_remapped_manifest,
+                use_remap_staging_blob,
                 region_id,
                 input_regions,
                 region_mapping,
@@ -136,7 +136,7 @@ mod tests {
                 &handler_context,
                 RemapManifest {
                     validate_only: false,
-                    use_remapped_manifest: false,
+                    use_remap_staging_blob: false,
                     region_id,
                     input_regions: vec![],
                     region_mapping: HashMap::new(),
@@ -168,7 +168,7 @@ mod tests {
                 &handler_context,
                 RemapManifest {
                     validate_only: false,
-                    use_remapped_manifest: false,
+                    use_remap_staging_blob: false,
                     region_id,
                     input_regions: vec![],
                     region_mapping: HashMap::new(),
@@ -234,7 +234,7 @@ mod tests {
                 &handler_context,
                 RemapManifest {
                     validate_only: false,
-                    use_remapped_manifest: false,
+                    use_remap_staging_blob: false,
                     region_id,
                     input_regions: vec![region_id, region_id2],
                     region_mapping: HashMap::from([
@@ -260,7 +260,7 @@ mod tests {
                 &handler_context,
                 RemapManifest {
                     validate_only: false,
-                    use_remapped_manifest: false,
+                    use_remap_staging_blob: false,
                     region_id,
                     input_regions: vec![region_id],
                     region_mapping: HashMap::from([
