@@ -24,8 +24,8 @@ use super::{
     AggregateKind, AggregateStage, BoundAggregate, BoundInput, BoundInstant, BoundMap, BoundScalar,
     BoundVectorOp, BoundWindow, Grouping, InstantValue, MapOp, NativeExpr, NativeNode, NativeTree,
     NativeType, ParameterizedOp, aggregate_state_binding, duplicates_canonical_labels,
-    fused_output_tags, leaves_a_drop_to_the_storage_keys, native_node_supported,
-    reads_across_series, unifies_its_own_contributions,
+    fused_output_tags, has_only_data_free_parameter_windows, leaves_a_drop_to_the_storage_keys,
+    native_node_supported, reads_across_series, unifies_its_own_contributions,
 };
 use crate::extension_plan::FieldKind;
 use crate::extension_plan::{FusedSeries, FusedSeriesBinding, InputLocality};
@@ -462,6 +462,10 @@ fn a_parameterized_window_reads_its_parameter_across_series() {
         reads_across_series(&node),
         "a window folding a parameter read from a whole vector is not region-local"
     );
+    assert!(
+        !has_only_data_free_parameter_windows(&node),
+        "a parameter read from a whole vector is not data-free"
+    );
     // A window whose φ is a constant is the plain `Window`; binding one here would leave the
     // parameter's chunk unread.
     let literal =
@@ -496,8 +500,8 @@ fn a_parameterized_window_reads_its_parameter_across_series() {
     );
 }
 
-/// A parameter that reads no data is still read from the fold's parameter chunks, so the fold is
-/// not region-local: `time() / 120` needs the whole vector in one partition like any per-point φ.
+/// A parameter that reads no data is still classified across series: that is the placement policy
+/// keeping a dynamic φ above the regions, not a whole-vector read.
 #[test]
 fn a_data_free_parameter_window_reads_across_series() {
     let out = grid(0, 60_000, 4);
@@ -514,15 +518,19 @@ fn a_data_free_parameter_window_reads_across_series() {
     };
     let node = parameterized_window_on(input(), Arc::clone(&out), parameter);
     assert!(
+        has_only_data_free_parameter_windows(&node),
+        "the fold's parameter reads no data"
+    );
+    assert!(
         reads_across_series(&node),
-        "a parameter that reads no data is still folded per point"
+        "a per-point fold is classified across series by placement policy"
     );
     assert!(
         matches!(
             crate::extension_plan::input_locality(&node),
             InputLocality::SinglePartition
         ),
-        "a per-point fold needs every series in one partition"
+        "a per-point fold is placed on one partition by policy"
     );
     assert!(
         !crate::native::segment::region_local_segment(&node),

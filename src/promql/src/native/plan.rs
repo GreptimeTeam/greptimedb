@@ -1586,9 +1586,10 @@ fn single_metric_name(node: &NativeNode, source_metrics: &[Option<Arc<str>>]) ->
 ///
 /// Aggregates, vector-vector binaries, sets, `info`, vector operations, `scalar()`, per-point
 /// `topk`/histogram/aggregate/window operations and `Merge` do; so does a window over an input
-/// that may hand over fragments of one label set. A region-side placement and the native route's
-/// admission both ask this and must agree, so it passes no source facts to
-/// [`unifies_its_own_contributions`].
+/// that may hand over fragments of one label set. A per-point window is included even when its
+/// parameter reads no data: that placement keeps a dynamic φ above the regions. A region-side
+/// placement and the native route's admission both ask this and must agree, so it passes no
+/// source facts to [`unifies_its_own_contributions`].
 pub fn reads_across_series(node: &NativeNode) -> bool {
     match &node.expr {
         NativeExpr::Input(_) | NativeExpr::Scalar(_) | NativeExpr::EvalTime { .. } => false,
@@ -1623,6 +1624,31 @@ pub fn reads_across_series(node: &NativeNode) -> bool {
         | NativeExpr::Info { .. }
         | NativeExpr::Merge { .. } => true,
     }
+}
+
+/// Whether `node` holds a per-point range fold and every such fold's parameter reads no data.
+///
+/// `quantile_over_time(time() / 120, m[5m])` evaluates each series on its own: its parameter
+/// reads no series. [`reads_across_series`] still reports the fold so the placement policy keeps
+/// a dynamic φ above the regions; a planner reading the tree's one scan through explicit-label
+/// frames can therefore run the fold where those frames gather. `false` when a per-point fold's
+/// parameter reads data or the tree has no such fold.
+pub fn has_only_data_free_parameter_windows(node: &NativeNode) -> bool {
+    fn walk(node: &NativeNode, found: &mut bool) -> bool {
+        match &node.expr {
+            NativeExpr::ParameterizedWindow { parameter, .. } if parameter.is_data_free() => {
+                *found = true;
+            }
+            NativeExpr::ParameterizedWindow { .. } => return false,
+            _ => {}
+        }
+        node.expr
+            .children()
+            .into_iter()
+            .all(|child| walk(child, found))
+    }
+    let mut found = false;
+    walk(node, &mut found) && found
 }
 
 /// A validated bound evaluation tree. It carries no run-time state, so one tree serves every
