@@ -1137,7 +1137,7 @@ impl NativeNode {
 
     /// This node with every input leaf replaced by `f(leaf, input)`, called in [`Self::inputs`]
     /// order.
-    pub fn map_inputs(
+    pub(crate) fn map_inputs(
         &self,
         f: &mut impl FnMut(&NativeNode, &BoundInput) -> NativeNode,
     ) -> NativeNode {

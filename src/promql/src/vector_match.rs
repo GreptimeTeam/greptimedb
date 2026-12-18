@@ -167,7 +167,7 @@ pub struct BinaryMatching {
 
 impl BinaryMatching {
     /// Whether the result drops the metric name: every operation but a filtering comparison does.
-    pub fn drops_metric_name(&self) -> bool {
+    pub(crate) fn drops_metric_name(&self) -> bool {
         !self.op.is_comparison() || self.return_bool
     }
 }
