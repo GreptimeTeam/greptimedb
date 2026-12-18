@@ -8191,6 +8191,25 @@ async fn distributed_native_promql_discovered_metrics_fold_partial_states_into_o
         owners.values().sum::<usize>(),
         "each region belongs to one of the two datanodes: {owners:?}"
     );
+
+    let counted =
+        r#"count by (__name__) ({__name__=~"disc_state_alpha|disc_state_beta", job="api"})"#;
+    let sql = format!("TQL EVAL (60, 60, '60s') {counted}");
+    let output = instance
+        .do_query(&sql, native_query_context(true, 2))
+        .await
+        .remove(0)
+        .unwrap_or_else(|error| panic!("`{sql}` failed: {error}"));
+    let (_, counted_rows) = native_labelled_rows(output).await;
+    let named = |name: &str| BTreeMap::from([("__name__".to_string(), name.to_string())]);
+    assert_eq!(
+        vec![
+            (60_000, named("disc_state_alpha"), 2.0),
+            (60_000, named("disc_state_beta"), 3.0),
+        ],
+        counted_rows,
+        "{counted}: one group per discovered metric, named and counted on its own"
+    );
 }
 
 /// A union composed under a grouping by the metric name reports one group per metric, over the
