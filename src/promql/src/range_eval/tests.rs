@@ -3873,7 +3873,7 @@ fn histogram_range_functions_match_prometheus() {
         }
     }
     assert!(
-        floats_checked > 500 && histograms_checked > 150,
+        floats_checked > 1_000 && histograms_checked > 500,
         "{floats_checked} floats, {histograms_checked} histograms"
     );
 }
