@@ -33,6 +33,7 @@ use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use snafu::ResultExt;
 use store_api::storage::{FileId, RegionId};
 use tokio::sync::mpsc::{Sender, UnboundedReceiver};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::access_layer::TempFileCleaner;
 use crate::cache::cache_size::{
@@ -64,6 +65,21 @@ const MIN_CACHE_CAPACITY: u64 = 512 * 1024 * 1024;
 
 /// Channel capacity for background download tasks.
 const DOWNLOAD_TASK_CHANNEL_SIZE: usize = 64;
+
+// Bound the payload retained by the queue separately from its task count.
+pub(crate) const RANGE_WRITE_BUDGET: usize = 16 * 1024 * 1024;
+// Charge small files for index and filesystem overhead to bound the entry count.
+const MIN_RANGE_CHARGE: u64 = 64 * 1024;
+
+enum Refill {
+    Download(DownloadTask),
+    Range {
+        key: IndexKey,
+        data: Bytes,
+        _pin: crate::sst::file::FileHandle,
+        _permit: OwnedSemaphorePermit,
+    },
+}
 
 /// A task to download a file in the background.
 struct DownloadTask {
@@ -117,7 +133,9 @@ impl FileCacheInner {
     /// Returns the appropriate memory index for the given file type.
     fn index(&self, file_type: FileType) -> &FileCacheIndex {
         match file_type {
-            FileType::Parquet | FileType::Samples(_) => &self.parquet_index,
+            FileType::Parquet | FileType::ParquetRange(..) | FileType::Samples(_) => {
+                &self.parquet_index
+            }
             FileType::Puffin(_) | FileType::Series(_) => &self.puffin_index,
         }
     }
@@ -210,7 +228,7 @@ impl FileCacheInner {
         let file_type = index_key.file_type;
         let timer = WRITE_CACHE_DOWNLOAD_ELAPSED
             .with_label_values(&[match file_type {
-                FileType::Parquet => "download_parquet",
+                FileType::Parquet | FileType::ParquetRange(..) => "download_parquet",
                 FileType::Series(_) => "download_series",
                 FileType::Samples(_) => "download_samples",
                 FileType::Puffin { .. } => "download_puffin",
@@ -307,7 +325,8 @@ pub(crate) struct FileCache {
     /// Inner cache state shared with background worker.
     inner: Arc<FileCacheInner>,
     /// Channel for background download tasks. None if background worker is disabled.
-    download_task_tx: Option<Sender<DownloadTask>>,
+    download_task_tx: Option<Sender<Refill>>,
+    range_budget: Arc<Semaphore>,
 }
 
 pub(crate) type FileCacheRef = Arc<FileCache>;
@@ -372,17 +391,37 @@ impl FileCache {
         FileCache {
             inner,
             download_task_tx,
+            range_budget: Arc::new(Semaphore::new(RANGE_WRITE_BUDGET)),
         }
     }
 
     /// Spawns a background worker to process download tasks.
     fn spawn_download_worker(
         inner: Arc<FileCacheInner>,
-        mut download_task_rx: tokio::sync::mpsc::Receiver<DownloadTask>,
+        mut download_task_rx: tokio::sync::mpsc::Receiver<Refill>,
     ) {
         tokio::spawn(async move {
             info!("Background download worker started");
             while let Some(task) = download_task_rx.recv().await {
+                let task = match task {
+                    Refill::Download(task) => task,
+                    Refill::Range {
+                        key,
+                        data,
+                        _pin,
+                        _permit,
+                    } => {
+                        if !inner.contains_key(&key) {
+                            let file_size = data.len() as u64;
+                            let path = inner.cache_file_path(key);
+                            match inner.local_store.write(&path, data).await {
+                                Ok(_) => inner.put(key, IndexValue { file_size }).await,
+                                Err(e) => warn!(e; "Failed to cache Parquet range {}", path),
+                            }
+                        }
+                        continue;
+                    }
+                };
                 // Check if the file is already in the cache
                 if inner.contains_key(&task.index_key) {
                     debug!(
@@ -415,9 +454,10 @@ impl FileCache {
     ) -> FileCacheIndex {
         let bytes_per_unit = disk_cache_bytes_per_unit(capacity);
         let mut builder = Cache::builder()
+            .support_invalidation_closures()
             .eviction_policy(EvictionPolicy::lru())
-            .weigher(move |_: &IndexKey, value: &IndexValue| {
-                disk_cache_weight(value.file_size, bytes_per_unit)
+            .weigher(move |key: &IndexKey, value: &IndexValue| {
+                disk_cache_weight(key.cache_charge(value.file_size), bytes_per_unit)
             })
             .max_capacity(capacity / bytes_per_unit)
             .async_eviction_listener(move |key, value, cause| {
@@ -490,6 +530,104 @@ impl FileCache {
         None
     }
 
+    fn admits_range(range: &Range<u64>) -> bool {
+        (1..=RANGE_WRITE_BUDGET as u64).contains(&range.end.saturating_sub(range.start))
+    }
+
+    /// Reuse decoder bytes without a second remote read.
+    pub(crate) fn refill_ranges(
+        &self,
+        file: &crate::sst::file::FileHandle,
+        ranges: &[Range<u64>],
+        data: &[Bytes],
+    ) {
+        let Some(tx) = &self.download_task_tx else {
+            return;
+        };
+        let key = IndexKey::new(
+            file.region_id(),
+            file.file_id().file_id(),
+            FileType::Parquet,
+        );
+        let size = file.meta_ref().file_size;
+        if size <= MIN_RANGE_CHARGE || self.contains_key(&key) {
+            return;
+        }
+        for (range, bytes) in ranges.iter().zip(data) {
+            let key = IndexKey {
+                file_type: FileType::ParquetRange(range.start, range.end),
+                ..key
+            };
+            if !Self::admits_range(range)
+                || range.end > size
+                || range.end.checked_sub(range.start) != Some(bytes.len() as u64)
+                || !self.can_retain(key, bytes.len() as u64)
+                || self.contains_key(&key)
+            {
+                continue;
+            }
+            let Ok(permit) = self
+                .range_budget
+                .clone()
+                .try_acquire_many_owned(key.cache_charge(bytes.len() as u64) as u32)
+            else {
+                continue;
+            };
+            let Ok(slot) = tx.try_reserve() else {
+                break;
+            };
+            slot.send(Refill::Range {
+                key,
+                data: Bytes::copy_from_slice(bytes),
+                _pin: file.clone(),
+                _permit: permit,
+            });
+        }
+    }
+
+    /// Return exact hits with their original positions, including repeated ranges.
+    pub(crate) async fn read_parquet_ranges(
+        &self,
+        key: IndexKey,
+        ranges: &[Range<u64>],
+    ) -> Vec<(usize, Bytes)> {
+        let mut hits = Vec::new();
+        for (position, range) in ranges.iter().enumerate() {
+            if !Self::admits_range(range) {
+                continue;
+            }
+            let key = IndexKey {
+                file_type: FileType::ParquetRange(range.start, range.end),
+                ..key
+            };
+            let Some(value) = self.get(key).await else {
+                continue;
+            };
+            match self
+                .inner
+                .local_store
+                .read(&self.cache_file_path(key))
+                .await
+            {
+                Ok(data)
+                    if data.len() as u64 == value.file_size
+                        && range.end - range.start == value.file_size =>
+                {
+                    hits.push((position, data.to_bytes()));
+                }
+                _ => {
+                    self.inner.parquet_index.cache.remove(&key).await;
+                }
+            }
+        }
+        if hits.len() == ranges.len() {
+            CACHE_HIT.with_label_values(&[FILE_TYPE]).inc();
+        } else {
+            CACHE_MISS.with_label_values(&[FILE_TYPE]).inc();
+        }
+        hits
+    }
+
     /// Reads ranges from the cache.
     pub(crate) async fn read_ranges(
         &self,
@@ -553,6 +691,20 @@ impl FileCache {
     /// It always tries to remove the file from the local store because we may not have the file
     /// in the memory index if upload is failed.
     pub(crate) async fn remove(&self, key: IndexKey) {
+        if key.file_type == FileType::Parquet
+            && let Err(e) = self
+                .inner
+                .parquet_index
+                .cache
+                .invalidate_entries_if(move |k, _| {
+                    k.file_id == key.file_id
+                        && k.region_id == key.region_id
+                        && matches!(k.file_type, FileType::ParquetRange(..))
+                })
+        {
+            warn!("Failed to invalidate Parquet ranges for {key}: {e:?}");
+        }
+
         let file_path = self.inner.cache_file_path(key);
         self.inner.memory_index(key.file_type).remove(&key).await;
         // Always delete the file from the local store.
@@ -725,7 +877,9 @@ impl FileCache {
 
     /// Checks whether the file fits on its own in the selected cache.
     fn can_retain(&self, key: IndexKey, size: u64) -> bool {
-        self.inner.index(key.file_type).can_fit(size, 0)
+        self.inner
+            .index(key.file_type)
+            .can_fit(key.cache_charge(size), 0)
     }
 
     /// Checks whether a preload fits without evicting an existing entry.
@@ -782,6 +936,10 @@ impl FileCache {
         remote_store: ObjectStore,
         file_size: u64,
     ) {
+        // For larger SSTs, wait for the decoder to identify the bytes it needs.
+        if index_key.file_type == FileType::Parquet && file_size > MIN_RANGE_CHARGE {
+            return;
+        }
         self.queue_download(index_key, remote_path, remote_store, file_size, None);
     }
 
@@ -810,7 +968,7 @@ impl FileCache {
         };
 
         // Try to send the task; if the channel is full, just drop it
-        if let Err(e) = tx.try_send(task) {
+        if let Err(e) = tx.try_send(Refill::Download(task)) {
             debug!(
                 "Failed to queue background download task for region {}, file {}: {:?}",
                 index_key.region_id, index_key.file_id, e
@@ -828,6 +986,13 @@ pub struct IndexKey {
 }
 
 impl IndexKey {
+    fn cache_charge(&self, size: u64) -> u64 {
+        match self.file_type {
+            FileType::ParquetRange(..) => size.max(MIN_RANGE_CHARGE),
+            _ => size,
+        }
+    }
+
     /// Narthex objects are in part-ID order.
     pub(crate) fn narthex_objects(
         file: &crate::sst::file::FileMeta,
@@ -878,6 +1043,8 @@ impl fmt::Display for IndexKey {
 pub enum FileType {
     /// Parquet file.
     Parquet,
+    /// Local cache entry for a half-open interval in an immutable Parquet file.
+    ParquetRange(u64, u64),
     /// Puffin file.
     Puffin(u64),
     /// Immutable numbered Narthex part.
@@ -900,6 +1067,7 @@ impl fmt::Display for FileType {
             FileType::Samples(part) => write!(f, "{part}.samples"),
             FileType::Series(part) => write!(f, "{part}.series"),
             FileType::Parquet => write!(f, "parquet"),
+            FileType::ParquetRange(start, end) => write!(f, "{start}-{end}.range"),
             FileType::Puffin(version) => write!(f, "{}.puffin", version),
         }
     }
@@ -908,6 +1076,11 @@ impl fmt::Display for FileType {
 impl FileType {
     /// Parses the file type from string.
     pub(crate) fn parse(s: &str) -> Option<FileType> {
+        if let Some(range) = s.strip_suffix(".range") {
+            let (start, end) = range.split_once('-')?;
+            let (start, end) = (start.parse().ok()?, end.parse().ok()?);
+            return (start < end).then_some(Self::ParquetRange(start, end));
+        }
         if let Some(part) = s.strip_suffix(".series") {
             return part.parse().ok().map(Self::Series);
         }
@@ -920,7 +1093,7 @@ impl FileType {
     /// Returns the metric label for this file type.
     fn metric_label(&self) -> &'static str {
         match self {
-            FileType::Parquet | FileType::Samples(_) => FILE_TYPE,
+            FileType::Parquet | FileType::ParquetRange(..) | FileType::Samples(_) => FILE_TYPE,
             FileType::Puffin(_) | FileType::Series(_) => INDEX_TYPE,
         }
     }
@@ -1114,6 +1287,80 @@ mod tests {
         assert!(cache.reader(key).await.is_none());
         // Key is removed.
         assert!(!cache.inner.parquet_index.cache.contains_key(&key));
+    }
+
+    #[tokio::test]
+    async fn parquet_ranges_survive_restart_without_becoming_complete_files() {
+        use crate::sst::file::{FileHandle, FileMeta};
+        use crate::test_util::new_noop_file_purger;
+
+        let dir = create_temp_dir("");
+        let store = new_fs_store(dir.path().to_str().unwrap());
+        let cache = FileCache::new(store.clone(), ReadableSize::mb(2), None, None, true);
+        let key = IndexKey::new(RegionId::new(2000, 0), FileId::random(), FileType::Parquet);
+        let file = FileHandle::new(
+            FileMeta {
+                region_id: key.region_id,
+                file_id: key.file_id,
+                file_size: 2 << 20,
+                ..Default::default()
+            },
+            new_noop_file_purger(),
+        );
+        let ranges = [0..65536, 131072..196608];
+        let data = [Bytes::from(vec![1; 65536]), Bytes::from(vec![2; 65536])];
+        assert!(!cache.can_preload(key, file.meta_ref().file_size));
+        cache.refill_ranges(&file, &ranges, &data);
+        // Acquiring the entire budget waits for both queued writes to finish.
+        let permit = tokio::time::timeout(
+            Duration::from_secs(5),
+            cache.range_budget.acquire_many(RANGE_WRITE_BUDGET as u32),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            cache.read_parquet_ranges(key, &ranges).await,
+            [(0, data[0].clone()), (1, data[1].clone())]
+        );
+        drop(permit);
+        drop(cache);
+
+        let cache = FileCache::new(store.clone(), ReadableSize::mb(2), None, None, false);
+        cache.inner.recover(None).await.unwrap();
+        assert!(!cache.contains_key(&key));
+        assert_eq!(
+            cache
+                .read_parquet_ranges(key, &[ranges[1].clone(), ranges[0].clone()])
+                .await,
+            [(0, data[1].clone()), (1, data[0].clone())]
+        );
+        let other = IndexKey {
+            region_id: RegionId::new(2001, 0),
+            ..key
+        };
+        assert!(cache.read_parquet_ranges(other, &ranges).await.is_empty());
+
+        let first = IndexKey {
+            file_type: FileType::ParquetRange(0, 65536),
+            ..key
+        };
+        store
+            .write(&cache.cache_file_path(first), b"truncated".as_slice())
+            .await
+            .unwrap();
+        assert_eq!(
+            cache.read_parquet_ranges(key, &ranges).await,
+            [(1, data[1].clone())]
+        );
+        assert!(!cache.contains_key(&first));
+        cache.remove(key).await;
+        assert!(
+            cache
+                .read_parquet_ranges(key, &ranges[1..])
+                .await
+                .is_empty()
+        );
     }
 
     #[tokio::test]
