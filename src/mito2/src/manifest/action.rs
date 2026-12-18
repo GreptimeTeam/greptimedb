@@ -15,18 +15,25 @@
 //! Defines [RegionMetaAction] related structs and [RegionCheckpoint].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
 use std::time::Duration;
 
+use bytes::Bytes;
 use chrono::Utc;
 use common_telemetry::warn;
+use object_store::Buffer;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use snafu::{OptionExt, ResultExt};
 use store_api::ManifestVersion;
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::{FileId, IndexVersion, RegionId, SequenceNumber};
 use strum::Display;
 
-use crate::error::{RegionMetadataNotFoundSnafu, Result, SerdeJsonSnafu, Utf8Snafu};
+use crate::error::{
+    RegionMetadataNotFoundSnafu, Result, SerdeJsonSnafu, SerializeManifestSnafu, Utf8Snafu,
+};
+use crate::manifest::codec;
 use crate::manifest::manager::RemoveFileOptions;
 use crate::region::ManifestStats;
 use crate::sst::FormatType;
@@ -86,10 +93,16 @@ pub struct RegionChange {
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct RegionEdit {
-    pub files_to_add: Vec<FileMeta>,
+    #[serde(with = "codec::file_list")]
+    pub files_to_add: Vec<FileMetaRef>,
+    #[serde(with = "codec::file_list")]
     pub files_to_remove: Vec<FileMeta>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub series_indexes_to_add: Vec<FileMeta>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "codec::file_list"
+    )]
+    pub series_indexes_to_add: Vec<FileMetaRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub series_indexes_to_remove: Vec<file::RegionFileId>,
     /// event unix timestamp in milliseconds, help to determine file deletion time.
@@ -207,8 +220,13 @@ pub struct RegionManifest {
     /// Metadata of the region.
     pub metadata: RegionMetadataRef,
     /// SST files.
+    #[serde(with = "codec::file_map")]
     pub files: HashMap<FileId, FileMetaRef>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "HashMap::is_empty",
+        with = "codec::file_map"
+    )]
     pub series_indexes: HashMap<FileId, FileMetaRef>,
     /// Removed files, which are not in the current manifest but may still be kept for a while.
     /// This is a list of (set of files, timestamp) pairs, where the timestamp is the time when
@@ -304,7 +322,59 @@ impl PartialEq for RegionManifest {
 
 impl RegionManifest {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
-        serde_json::from_slice(bytes).context(SerdeJsonSnafu)
+        codec::decode(bytes.len(), || serde_json::from_slice(bytes)).context(SerdeJsonSnafu)
+    }
+}
+
+#[derive(Serialize)]
+struct SplitFiles<'a> {
+    #[serde(serialize_with = "codec::file_map::serialize")]
+    files: &'a HashMap<FileId, FileMetaRef>,
+    #[serde(
+        skip_serializing_if = "HashMap::is_empty",
+        serialize_with = "codec::file_map::serialize"
+    )]
+    series_indexes: &'a HashMap<FileId, FileMetaRef>,
+}
+
+impl RegionManifest {
+    /// Encodes standalone JSON blobs sharing only the unchanged split inventory in memory.
+    pub(crate) fn encode_split(
+        &self,
+        targets: HashMap<RegionId, Self>,
+    ) -> Result<Vec<(RegionId, Buffer)>> {
+        let files = SplitFiles {
+            files: &self.files,
+            series_indexes: &self.series_indexes,
+        };
+        let mut bytes = codec::encode(&files).context(SerializeManifestSnafu {
+            region_id: self.metadata.region_id,
+        })?;
+        // Join the inventory and target objects at their outer braces.
+        bytes.pop();
+        bytes.push(b',');
+        let prefix = Bytes::from(bytes);
+        targets
+            .into_iter()
+            .map(|(region_id, target)| {
+                debug_assert!(target.files.is_empty() && target.series_indexes.is_empty());
+                let bytes =
+                    serde_json::to_vec(&target).context(SerializeManifestSnafu { region_id })?;
+                let blob = Self::with_split_files(&prefix, &bytes)
+                    .context(SerializeManifestSnafu { region_id })?;
+                Ok((region_id, blob))
+            })
+            .collect()
+    }
+
+    fn with_split_files(prefix: &Bytes, target: &[u8]) -> serde_json::Result<Buffer> {
+        // Parse only the small target shell. Raw values preserve every metadata field,
+        // including decimal defaults outside the integer range of serde_json::Value.
+        let mut fields: BTreeMap<&str, &RawValue> = serde_json::from_slice(target)?;
+        fields.remove("files");
+        fields.remove("series_indexes");
+        let suffix = Bytes::from(serde_json::to_vec(&fields)?);
+        Ok(Buffer::from_iter([prefix.clone(), suffix.slice(1..)]))
     }
 }
 
@@ -434,7 +504,6 @@ impl RegionManifestBuilder {
 
         let mut removed_files = vec![];
         for file in edit.files_to_add {
-            let file = FileMetaRef::from(file);
             let file = self.file_metadata_interner.intern(file);
             if let Some(old_file) = self.files.insert(file.file_id, file.clone())
                 && let Some(old_index) = old_file.index_version()
@@ -445,7 +514,7 @@ impl RegionManifestBuilder {
             }
         }
         for file in edit.series_indexes_to_add {
-            let file = self.file_metadata_interner.intern(file.into());
+            let file = self.file_metadata_interner.intern(file);
             self.series_indexes.insert(file.file_id, file);
         }
         for id in edit.series_indexes_to_remove {
@@ -721,15 +790,21 @@ impl RegionCheckpoint {
         self.last_version
     }
 
+    /// Encodes this checkpoint as JSON.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let json = serde_json::to_string(&self).context(SerdeJsonSnafu)?;
+        let mut bytes = Vec::new();
+        self.encode_to(&mut bytes)?;
+        Ok(bytes)
+    }
 
-        Ok(json.into_bytes())
+    /// Writes the checkpoint to a sink that can stop a long encode.
+    pub(crate) fn encode_to(&self, writer: impl Write) -> Result<()> {
+        codec::encode_to(writer, self).context(SerdeJsonSnafu)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let data = std::str::from_utf8(bytes).context(Utf8Snafu)?;
-        serde_json::from_str(data).context(SerdeJsonSnafu)
+        codec::decode(data.len(), || serde_json::from_str(data)).context(SerdeJsonSnafu)
     }
 }
 
@@ -814,14 +889,12 @@ impl RegionMetaActionList {
 impl RegionMetaActionList {
     /// Encode self into json in the form of string lines.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let json = serde_json::to_string(&self).context(SerdeJsonSnafu)?;
-
-        Ok(json.into_bytes())
+        codec::encode(self).context(SerdeJsonSnafu)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let data = std::str::from_utf8(bytes).context(Utf8Snafu)?;
-        serde_json::from_str(data).context(SerdeJsonSnafu)
+        codec::decode(data.len(), || serde_json::from_str(data)).context(SerdeJsonSnafu)
     }
 }
 
@@ -1198,7 +1271,7 @@ mod tests {
         builder.apply_edit(
             1,
             RegionEdit {
-                files_to_add: vec![current.clone()],
+                files_to_add: vec![current.clone().into()],
                 files_to_remove: Vec::new(),
                 timestamp_ms: None,
                 compaction_time_window: None,
@@ -1231,7 +1304,7 @@ mod tests {
         builder.apply_edit(
             1,
             RegionEdit {
-                files_to_add: vec![current],
+                files_to_add: vec![current.into()],
                 files_to_remove: Vec::new(),
                 timestamp_ms: None,
                 compaction_time_window: None,
@@ -1625,6 +1698,85 @@ mod tests {
     }
 
     #[test]
+    fn test_large_manifest_json_round_trip() {
+        let mut manifest = manifest_builder().try_build().unwrap();
+        let mut edit = RegionEdit::default();
+        for i in 0..=codec::BATCH_SIZE as u128 {
+            let file = FileMeta {
+                file_id: FileId::from_bytes(i.to_be_bytes()),
+                file_size: i as u64,
+                ..Default::default()
+            };
+            let file = FileMetaRef::from(file);
+            manifest.files.insert(file.file_id, file.clone());
+            edit.files_to_add.push(file);
+        }
+        let id = manifest.metadata.region_id;
+        let shell = manifest_builder().try_build().unwrap();
+        let blobs = manifest.encode_split([(id, shell)].into()).unwrap();
+        let staging = blobs[0].1.to_vec();
+        assert_eq!(manifest, RegionManifest::decode(&staging).unwrap());
+        assert_eq!(manifest, serde_json::from_slice(&staging).unwrap());
+        let mut short = vec![0; staging.len() / 2];
+        let error = codec::encode_to(short.as_mut_slice(), &manifest).unwrap_err();
+        assert_eq!(Some(std::io::ErrorKind::WriteZero), error.io_error_kind());
+
+        let checkpoint = RegionCheckpoint {
+            last_version: 42,
+            compacted_actions: 7,
+            checkpoint: Some(manifest),
+        };
+        let bytes = serde_json::to_vec(&checkpoint).unwrap();
+        assert_eq!(bytes, checkpoint.encode().unwrap());
+        assert_eq!(checkpoint, RegionCheckpoint::decode(&bytes).unwrap());
+        codec::assert_decode_attempts::<RegionCheckpoint>(&bytes, 1);
+
+        let actions = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit));
+        let mut bytes = serde_json::to_vec(&actions).unwrap();
+        assert_eq!(bytes, actions.encode().unwrap());
+        assert_eq!(actions, RegionMetaActionList::decode(&bytes).unwrap());
+        codec::assert_decode_attempts::<RegionMetaActionList>(&bytes, 1);
+
+        // The inner file error must still point into the original document.
+        let key = b"\"file_size\":";
+        let at = bytes.windows(key.len()).rposition(|w| w == key).unwrap() + key.len();
+        bytes[at] = b'-';
+        codec::assert_decode_attempts::<RegionMetaActionList>(&bytes, 2);
+        let expected = serde_json::from_slice::<RegionMetaActionList>(&bytes).unwrap_err();
+        let crate::error::Error::SerdeJson { error, .. } =
+            RegionMetaActionList::decode(&bytes).unwrap_err()
+        else {
+            panic!("expected a JSON error");
+        };
+        assert_eq!(expected.to_string(), error.to_string());
+    }
+
+    #[test]
+    fn test_duplicate_file_across_json_batches() {
+        let shell = manifest_builder().try_build().unwrap();
+        let id = FileId::from_bytes([1; 16]);
+        let mut file = FileMeta {
+            file_id: id,
+            file_size: 1,
+            ..Default::default()
+        };
+        let key = serde_json::to_string(&id).unwrap();
+        let entry = format!("{key}:{},", serde_json::to_string(&file).unwrap());
+        file.file_size = 2;
+        let files = format!(
+            "\"files\":{{{}{key}:{}}}",
+            entry.repeat(codec::BATCH_SIZE),
+            serde_json::to_string(&file).unwrap()
+        );
+        let json = serde_json::to_string(&shell)
+            .unwrap()
+            .replace("\"files\":{}", &files);
+        let decoded = RegionManifest::decode(json.as_bytes()).unwrap();
+        assert_eq!(1, decoded.files.len());
+        assert_eq!(2, decoded.files[&id].file_size);
+    }
+
+    #[test]
     fn test_narthex_manifest_fixture() {
         let bytes = include_bytes!("../../../../tests/compatibility/manifest/narthex/delta.json");
         let (_, _, edit) = RegionMetaActionList::decode(bytes)
@@ -1638,6 +1790,14 @@ mod tests {
         assert_eq!(edit.series_indexes_to_add.len(), 1);
         let index = edit.series_indexes_to_add[0].clone();
         assert!(index.valid_inventory());
+        // Older readers expect plain FileMeta arrays, with no reference wrapper.
+        for (field, files) in [
+            ("files_to_add", &edit.files_to_add),
+            ("series_indexes_to_add", &edit.series_indexes_to_add),
+        ] {
+            let owned: Vec<FileMeta> = serde_json::from_value(encoded[field].clone()).unwrap();
+            assert!(owned.iter().eq(files.iter().map(AsRef::as_ref)));
+        }
         // Old writers could include a per-file coverage flag. New readers accept
         // those manifests and omit the obsolete field when serializing them.
         assert!(
@@ -1656,19 +1816,19 @@ mod tests {
         let encoded = serde_json::to_vec(&checkpoint).unwrap();
         let restored = RegionManifest::decode(&encoded).unwrap();
         assert_eq!(checkpoint, restored);
-        assert_eq!(restored.series_indexes[&index.file_id].as_ref(), &index);
+        assert_eq!(restored.series_indexes[&index.file_id], index);
         let mut builder =
             RegionManifestBuilder::with_checkpoint(Some(restored), Default::default());
         builder.apply_edit(
             2,
             RegionEdit {
-                files_to_remove: vec![first],
+                files_to_remove: vec![first.as_ref().clone()],
                 ..Default::default()
             },
         );
         let replaced = builder.try_build().unwrap();
         assert_eq!(replaced.files.len(), 1);
-        assert_eq!(replaced.series_indexes[&index.file_id].as_ref(), &index);
+        assert_eq!(replaced.series_indexes[&index.file_id], index);
         assert_eq!(checkpoint.series_indexes.len(), 1);
         let id = index.file_id();
         let mut builder =
@@ -1703,7 +1863,7 @@ mod tests {
         let (_, _, mut edit) = RegionMetaActionList::decode(bytes)
             .unwrap()
             .split_region_change_and_edit();
-        let series = &mut edit.series_indexes_to_add[0];
+        let series = edit.series_indexes_to_add[0].make_mut();
         series.available_indexes.push(file::IndexType::HllIndex);
         series.index_version = 7;
         let id = series.file_id();

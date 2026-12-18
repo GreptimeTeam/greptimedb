@@ -14,7 +14,11 @@
 
 //! Streaming aggregation and owned OpenDAL outputs.
 
+mod merge;
+
 use std::collections::HashMap;
+
+pub(crate) use merge::MergeCursor;
 
 use async_trait::async_trait;
 use common_time::Timestamp;
@@ -45,10 +49,31 @@ use crate::series_index::writer::{tag_columns, validate_metadata};
 use crate::series_index::{
     MAX_TS_COLUMN, MIN_TS_COLUMN, MetricSeriesId, ROW_COUNT_COLUMN, TSID_COLUMN,
 };
-use crate::sst::file::{NarthexPartMeta, NarthexSeriesIndexMeta};
+use crate::sst::file::{FileTimeRange, NarthexPartMeta, NarthexSeriesIndexMeta};
 
 /// Bound decoded block size, allowing one oversized series on its own.
 const BLOCK_BYTE_BUDGET: usize = 8 * 1024 * 1024;
+
+type EncodedBlock = (Block, Vec<Vec<u8>>);
+
+/// Bounds are normalized before aggregation, including for files with different units.
+struct SeriesStats {
+    count: u64,
+    min: i64,
+    max: i64,
+}
+
+impl SeriesStats {
+    fn new(bounds: TimeBounds, count: u64, (min, max): FileTimeRange) -> Result<Self> {
+        let min = bounds.floor(min.convert_to(bounds.unit).map_or(i64::MIN, |t| t.value()));
+        let max = bounds.ceil(
+            max.convert_to_ceil(bounds.unit)
+                .map_or(i64::MAX, |t| t.value()),
+        );
+        require(min <= max, "reversed series time bounds")?;
+        Ok(Self { count, min, max })
+    }
+}
 
 #[derive(Default)]
 struct SeriesBlock {
@@ -165,27 +190,10 @@ impl ColumnarWriter {
         min: Timestamp,
         max: Timestamp,
     ) -> Result<()> {
-        let unit = self.time_bounds.unit;
-        let min = self
-            .time_bounds
-            .floor(min.convert_to(unit).map_or(i64::MIN, |t| t.value()));
-        let max = self
-            .time_bounds
-            .ceil(max.convert_to_ceil(unit).map_or(i64::MAX, |t| t.value()));
-        if min > max {
-            return Err(invalid("reversed series time bounds"));
-        }
+        let stats = SeriesStats::new(self.time_bounds, count, (min, max))?;
         if let Some(row) = self.block.counts.len().checked_sub(1) {
             match key.cmp(&self.last_key) {
-                std::cmp::Ordering::Equal => {
-                    let block = &mut self.block;
-                    block.counts[row] = block.counts[row]
-                        .checked_add(count)
-                        .ok_or_else(|| invalid("series row count overflow"))?;
-                    block.mins[row] = (block.mins[row] as i64).min(min) as u64;
-                    block.maxs[row] = (block.maxs[row] as i64).max(max) as u64;
-                    return Ok(());
-                }
+                std::cmp::Ordering::Equal => return self.block.aggregate(row, stats),
                 std::cmp::Ordering::Less => {
                     return Err(invalid("series input is not sorted by primary key"));
                 }
@@ -195,19 +203,7 @@ impl ColumnarWriter {
 
         let mut view = SparsePrimaryKeyView::new(key, &mut self.offsets).context(DecodeSnafu)?;
         let block = &mut self.block;
-        // Budget the decoded representation including null slots, regardless of
-        // how many values the dictionaries share.
-        let bytes =
-            key.len() + size_of::<[u64; 4]>() + self.tags.len() * size_of::<Option<String>>();
-        let pending = if !block.counts.is_empty()
-            && (block.table_id != view.table_id()
-                || block.counts.len() >= self.options.block_rows
-                || block.decoded_bytes.saturating_add(bytes) > BLOCK_BYTE_BUDGET)
-        {
-            Some(block.encode(&self.tags, &self.options)?)
-        } else {
-            None
-        };
+        let pending = block.prepare_row(&self.tags, &self.options, view.table_id(), key.len())?;
         let row = block.tsids.len();
         visit_series_labels(
             &mut view,
@@ -219,12 +215,7 @@ impl ColumnarWriter {
                     .append(row, value);
             },
         )?;
-        block.table_id = view.table_id();
-        block.tsids.push(view.tsid());
-        block.counts.push(count);
-        block.mins.push(min as u64);
-        block.maxs.push(max as u64);
-        block.decoded_bytes += bytes;
+        block.push(view.tsid(), stats);
         self.last_key.clear();
         self.last_key.extend_from_slice(key);
         if let Some((block, chunks)) = pending {
@@ -502,11 +493,51 @@ pub(crate) fn timestamp_values(
 }
 
 impl SeriesBlock {
+    /// Only a new exact key can split a block. The two input paths use the same
+    /// encoded length so a merge and a flush make identical packing decisions.
+    fn prepare_row(
+        &mut self,
+        tags: &[(u32, std::sync::Arc<str>)],
+        options: &ColumnarSeriesFormat,
+        table_id: u32,
+        key_len: usize,
+    ) -> Result<Option<EncodedBlock>> {
+        let bytes = key_len + size_of::<[u64; 4]>() + tags.len() * size_of::<Option<String>>();
+        let pending = if !self.counts.is_empty()
+            && (self.table_id != table_id
+                || self.counts.len() >= options.block_rows
+                || self.decoded_bytes.saturating_add(bytes) > BLOCK_BYTE_BUDGET)
+        {
+            Some(self.encode(tags, options)?)
+        } else {
+            None
+        };
+        self.table_id = table_id;
+        self.decoded_bytes += bytes;
+        Ok(pending)
+    }
+
+    fn push(&mut self, tsid: u64, stats: SeriesStats) {
+        self.tsids.push(tsid);
+        self.counts.push(stats.count);
+        self.mins.push(stats.min as u64);
+        self.maxs.push(stats.max as u64);
+    }
+
+    fn aggregate(&mut self, row: usize, stats: SeriesStats) -> Result<()> {
+        self.counts[row] = self.counts[row]
+            .checked_add(stats.count)
+            .ok_or_else(|| invalid("series row count overflow"))?;
+        self.mins[row] = (self.mins[row] as i64).min(stats.min) as u64;
+        self.maxs[row] = (self.maxs[row] as i64).max(stats.max) as u64;
+        Ok(())
+    }
+
     fn encode(
         &mut self,
         tags: &[(u32, std::sync::Arc<str>)],
         options: &ColumnarSeriesFormat,
-    ) -> Result<(Block, Vec<Vec<u8>>)> {
+    ) -> Result<EncodedBlock> {
         let mut block = Block {
             table_id: self.table_id,
             first: *self

@@ -20,7 +20,7 @@ use common_base::Plugins;
 use common_telemetry::info;
 use common_version::{short_version, verbose_version};
 use datanode::datanode::DatanodeBuilder;
-use datanode::service::DatanodeServiceBuilder;
+use datanode_server::DatanodeServerBuilder;
 use meta_client::MetaClientType;
 use snafu::{OptionExt, ResultExt};
 use tracing_appender::non_blocking::WorkerGuard;
@@ -134,7 +134,7 @@ impl InstanceBuilder {
             .await
             .context(StartDatanodeSnafu)?;
 
-        let services = DatanodeServiceBuilder::new(&self.opts.component)
+        let services = DatanodeServerBuilder::new(&self.opts.component)
             .with_default_grpc_server(&datanode.region_server())
             .enable_http_service()
             .build()

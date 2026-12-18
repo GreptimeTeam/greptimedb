@@ -44,7 +44,7 @@ use moka::sync::Cache;
 use promql_parser::parser::EvalStmt;
 use query::promql::label_values::signed_millis_since_epoch;
 use query::promql::window::{WindowError, WindowGrid};
-use servers::error::{self as server_error, ExecuteQuerySnafu, UnexpectedResultSnafu};
+use servers_api::error::{self as server_error, ExecuteQuerySnafu, UnexpectedResultSnafu};
 use snafu::ResultExt;
 use table::metadata::TableId;
 

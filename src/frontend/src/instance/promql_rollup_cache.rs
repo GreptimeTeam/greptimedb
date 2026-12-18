@@ -33,7 +33,7 @@ use promql_parser::parser::EvalStmt;
 use query::parser::{PromQuery, QueryStatement};
 use query::promql::planner::plan_is_native;
 use query::promql::window::{WindowGrid, windowed_eval_stmt, windowed_source_tables};
-use servers::error::{self as server_error, ExecuteQuerySnafu, UnexpectedResultSnafu};
+use servers_api::error::{self as server_error, ExecuteQuerySnafu, UnexpectedResultSnafu};
 use session::context::{QueryContextRef, REMOTE_QUERY_ID_EXTENSION_KEY, generate_remote_query_id};
 use snafu::ResultExt;
 use table::metadata::TableId;

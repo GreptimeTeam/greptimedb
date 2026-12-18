@@ -40,10 +40,10 @@ use datafusion::datasource::DefaultTableSource;
 use futures::Stream;
 use futures::stream::StreamExt;
 use query::parser::PromQuery;
-use servers::error as server_error;
-use servers::http::prom_store::PHYSICAL_TABLE_PARAM;
-use servers::interceptor::{GrpcQueryInterceptor, GrpcQueryInterceptorRef};
-use servers::query_handler::grpc::GrpcQueryHandler;
+use servers_api::error as server_error;
+use servers_api::http::prom_store::PHYSICAL_TABLE_PARAM;
+use servers_api::interceptor::{GrpcQueryInterceptor, GrpcQueryInterceptorRef};
+use servers_api::query_handler::grpc::GrpcQueryHandler;
 use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt, ensure};
 use table::TableRef;
@@ -353,7 +353,7 @@ impl GrpcQueryHandler for Instance {
 
     fn handle_put_record_batch_stream(
         &self,
-        stream: servers::grpc::flight::PutRecordBatchRequestStream,
+        stream: servers_api::grpc::flight::PutRecordBatchRequestStream,
         ctx: QueryContextRef,
     ) -> Pin<Box<dyn Stream<Item = server_error::Result<DoPutResponse>> + Send>> {
         Box::pin(
@@ -455,7 +455,7 @@ impl Instance {
 
     fn handle_put_record_batch_stream_inner(
         &self,
-        mut stream: servers::grpc::flight::PutRecordBatchRequestStream,
+        mut stream: servers_api::grpc::flight::PutRecordBatchRequestStream,
         ctx: QueryContextRef,
     ) -> Pin<Box<dyn Stream<Item = Result<DoPutResponse>> + Send>> {
         // Clone all necessary data to make it 'static

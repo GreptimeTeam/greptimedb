@@ -124,10 +124,13 @@ async fn test_apply_staging_manifest_preserves_metadata_aggr_evidence(
             .edit_region(
                 target,
                 RegionEdit {
-                    files_to_add: vec![FileMeta {
-                        partition_expr: Some(target_partition.into()),
-                        ..source_file.as_ref().clone()
-                    }],
+                    files_to_add: vec![
+                        FileMeta {
+                            partition_expr: Some(target_partition.into()),
+                            ..source_file.as_ref().clone()
+                        }
+                        .into(),
+                    ],
                     ..Default::default()
                 },
             )
@@ -1770,11 +1773,14 @@ async fn test_apply_staging_manifest_retries_failed_commit(#[case] landed: bool)
     assert!(region.is_staging());
     // Until the retry, another edit is refused without closing the region.
     let edit = RegionEdit {
-        files_to_add: vec![FileMeta {
-            region_id,
-            file_id: FileId::random(),
-            ..Default::default()
-        }],
+        files_to_add: vec![
+            FileMeta {
+                region_id,
+                file_id: FileId::random(),
+                ..Default::default()
+            }
+            .into(),
+        ],
         ..Default::default()
     };
     let (sender, receiver) = tokio::sync::oneshot::channel();

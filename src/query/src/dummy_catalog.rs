@@ -800,7 +800,7 @@ mod tests {
                 TableProviderFilterPushDown::Exact,
                 TableProviderFilterPushDown::Inexact,
                 TableProviderFilterPushDown::Inexact,
-                TableProviderFilterPushDown::Inexact,
+                TableProviderFilterPushDown::Exact,
                 TableProviderFilterPushDown::Inexact,
             ]
         );

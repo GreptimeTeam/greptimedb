@@ -16,15 +16,15 @@ use ::auth::{
     AuthMethod, DefaultPermissionChecker, METASRV_ADMIN, PermissionCheckerRef, PermissionReq,
     PermissionResp, UserProviderRef,
 };
-use api::v1::Basic;
 use axum::Json;
 use axum::extract::{Request, State};
 use axum::http::{self, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+#[cfg(test)]
 use base64::Engine;
+#[cfg(test)]
 use base64::prelude::BASE64_STANDARD;
-use common_base::secrets::{ExposeSecret, SecretString};
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
 use common_catalog::{build_db_string, parse_catalog_and_schema_from_db_string};
 use common_error::ext::ErrorExt;
@@ -33,14 +33,11 @@ use common_time::Timezone;
 use common_time::timezone::parse_timezone;
 use headers::Header;
 use serde::Serialize;
+pub use servers_api::http::authorize::AuthScheme;
+use servers_api::http::authorize::{Password, Username, decode_basic};
 use session::context::{QueryContext, QueryContextBuilder};
 use snafu::{OptionExt, ResultExt, ensure};
 
-use crate::error::{
-    self, AuthSnafu, InvalidAuthHeaderInvisibleASCIISnafu, InvalidAuthHeaderSnafu,
-    InvalidParameterSnafu, NotFoundAuthHeaderSnafu, NotFoundInfluxAuthSnafu, Result,
-    UnsupportedAuthSchemeSnafu, UrlDecodeSnafu,
-};
 use crate::http::header::{GREPTIME_TIMEZONE_HEADER_NAME, GreptimeDbName};
 use crate::http::result::admin_response::AdminResponseFormat;
 use crate::http::result::error_result::ErrorResponse;
@@ -49,6 +46,11 @@ use crate::http::{
     AUTHORIZATION_HEADER, HTTP_API_PREFIX_WITHOUT_TRAILING_SLASH, PUBLIC_API_PREFIX, is_namespace,
 };
 use crate::influxdb::{is_influxdb_request, is_influxdb_v2_request};
+use servers_api::error::{
+    self, AuthSnafu, InvalidAuthHeaderInvisibleASCIISnafu, InvalidAuthHeaderSnafu,
+    InvalidParameterSnafu, NotFoundAuthHeaderSnafu, NotFoundInfluxAuthSnafu, Result,
+    UnsupportedAuthSchemeSnafu, UrlDecodeSnafu,
+};
 
 /// AuthState is a holder state for [`UserProviderRef`]
 /// during [`check_http_auth`] function in axum's middleware
@@ -565,46 +567,6 @@ pub fn extract_username_and_password<B>(request: &Request<B>) -> Result<(Usernam
     })
 }
 
-#[derive(Debug)]
-pub enum AuthScheme {
-    Basic(Username, Password),
-}
-
-type Username = String;
-type Password = SecretString;
-
-impl TryFrom<&str> for AuthScheme {
-    type Error = error::Error;
-
-    fn try_from(value: &str) -> Result<Self> {
-        let (scheme, encoded_credentials) =
-            value.split_once(' ').context(InvalidAuthHeaderSnafu)?;
-
-        ensure!(!encoded_credentials.contains(' '), InvalidAuthHeaderSnafu);
-
-        match scheme.to_lowercase().as_str() {
-            "basic" => decode_basic(encoded_credentials)
-                .map(|(username, password)| AuthScheme::Basic(username, password)),
-            other => UnsupportedAuthSchemeSnafu { name: other }.fail(),
-        }
-    }
-}
-
-impl From<AuthScheme> for api::v1::auth_header::AuthScheme {
-    fn from(value: AuthScheme) -> Self {
-        match value {
-            AuthScheme::Basic(username, password) => {
-                api::v1::auth_header::AuthScheme::Basic(Basic {
-                    username,
-                    password: password.expose_secret().clone(),
-                })
-            }
-        }
-    }
-}
-
-type Credential<'a> = &'a str;
-
 /// Extracts an opaque bearer token from an `Authorization: Bearer <token>`
 /// header (the standard or `x-greptime-auth` header).
 ///
@@ -638,20 +600,6 @@ fn auth_header<B>(req: &Request<B>) -> Result<AuthScheme> {
         .context(InvalidAuthHeaderInvisibleASCIISnafu)?;
 
     auth_header.try_into()
-}
-
-fn decode_basic(credential: Credential) -> Result<(Username, Password)> {
-    let decoded = BASE64_STANDARD
-        .decode(credential)
-        .context(error::InvalidBase64ValueSnafu)?;
-    let as_utf8 =
-        String::from_utf8(decoded).context(error::InvalidAuthHeaderInvalidUtf8ValueSnafu)?;
-
-    if let Some((user_id, password)) = as_utf8.split_once(':') {
-        return Ok((user_id.to_string(), password.to_string().into()));
-    }
-
-    InvalidAuthHeaderSnafu {}.fail()
 }
 
 fn is_authenticated_v1_path(path: &str) -> bool {
