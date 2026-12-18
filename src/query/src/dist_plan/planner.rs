@@ -55,8 +55,8 @@ use crate::dist_plan::PredicateExtractor;
 use crate::dist_plan::materialize_broadcast_join::MaterializeBroadcastJoin;
 use crate::dist_plan::materialize_exec::MaterializeExec;
 use crate::dist_plan::merge_scan::{
-    MergeScanBroadcast, MergeScanExec, MergeScanLogicalPlan, RouteLayout, exports_native_state,
-    routes_changed_error,
+    MergeScanBroadcast, MergeScanExec, MergeScanLogicalPlan, RouteLayout,
+    requires_whole_series_routes, routes_changed_error,
 };
 use crate::dist_plan::merge_sort::{MergeSortExec, MergeSortLogicalPlan};
 use crate::dist_plan::region_pruner::{ConstraintPruner, partition_comparison_matches};
@@ -399,11 +399,11 @@ impl ExtensionPlanner for DistExtensionPlanner {
         }
 
         let optimized_plan = input_plan;
-        // A raw source or a native `Partial` only answers correctly on the regions, so a routing
-        // failure is returned rather than replaced by a local plan.
+        // A raw source or a plan that requires whole-series routes only answers correctly on the
+        // regions, so a routing failure is returned rather than replaced by a local plan.
         let requires_regions = matches!(input_plan, LogicalPlan::Extension(extension)
             if extension.node.as_any().is::<promql::extension_plan::RawSeriesSource>())
-            || exports_native_state(input_plan)?;
+            || requires_whole_series_routes(input_plan)?;
         let Some(table_name) = Self::extract_full_table_name(input_plan)? else {
             if requires_regions {
                 return Err(DataFusionError::Plan(

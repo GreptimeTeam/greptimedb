@@ -261,6 +261,110 @@ async fn physical_export_distributed_roundtrip() {
     roundtrip(cluster.fe_instance()).await;
 }
 
+/// Number of cached range-scan entries across the given datanode cache managers.
+fn range_cache_entries(caches: &[mito2::cache::CacheManagerRef]) -> u64 {
+    caches
+        .iter()
+        .map(|cache| cache.range_result_cache_entry_count())
+        .sum()
+}
+
+/// Exports must not fill the range result cache, which the same scan from a query does.
+async fn export_bypasses_range_cache(
+    instance: &Arc<Instance>,
+    caches: &[mito2::cache::CacheManagerRef],
+) {
+    let destination = tempfile::tempdir_in(common_test_util::find_workspace_path(".")).unwrap();
+    let (names, tables, physical) =
+        create_metric_export_source_tables(instance, "phy", "sparse").await;
+    sql(instance, &format!("ADMIN flush_table('{physical}')")).await;
+    let before = range_cache_entries(caches);
+
+    let uri = url::Url::from_file_path(destination.path().join("copy.parquet")).unwrap();
+    let output = sql(
+        instance,
+        &format!("COPY \"{}\" TO '{uri}' WITH (FORMAT='parquet')", names[0]),
+    )
+    .await;
+    assert!(matches!(output.data, OutputData::AffectedRows(4)));
+
+    let physical_table = table(instance, &physical).await;
+    for tables in [&tables[..1], &tables[..]] {
+        let unit = LogicalTableExport::try_new(physical_table.clone(), tables).unwrap();
+        let directory = destination.path().join(format!("export_{}", tables.len()));
+        let summary = instance
+            .statement_executor()
+            .export_logical_tables(
+                &unit,
+                directory.to_str().unwrap(),
+                &Default::default(),
+                None,
+                LogicalTableExportLimits::default(),
+                &CancellationToken::new(),
+                QueryContext::arc(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(summary.files, tables.len());
+        assert_eq!(summary.rows, if tables.len() == 1 { 4 } else { 8 });
+    }
+    assert_eq!(range_cache_entries(caches), before);
+
+    let rows = values(instance, &format!("SELECT * FROM \"{}\"", names[0])).await;
+    assert_eq!(rows.len(), 4);
+    assert!(range_cache_entries(caches) > before);
+
+    // The policy travels beside the plan and must leave the plan alone.
+    let explain = format!("EXPLAIN SELECT * FROM {physical} ORDER BY __table_id");
+    let mut plans = Vec::new();
+    for query_ctx in [
+        QueryContext::arc(),
+        query::options::with_bulk_once_scans(&QueryContext::arc()),
+    ] {
+        let output = servers::query_handler::sql::SqlQueryHandler::do_query(
+            instance.as_ref(),
+            &explain,
+            query_ctx,
+        )
+        .await
+        .remove(0)
+        .unwrap();
+        plans.push(output.data.pretty_print().await);
+    }
+    assert!(plans[0].contains("MergeScan"), "{}", plans[0]);
+    assert_eq!(plans[0], plans[1]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn export_bypasses_range_cache_standalone() {
+    let standalone = GreptimeDbStandaloneBuilder::new("export_range_cache")
+        .build()
+        .await;
+    let caches = [standalone.mito_engine.cache_manager()];
+    export_bypasses_range_cache(standalone.fe_instance(), &caches).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn export_bypasses_range_cache_distributed() {
+    let cluster = GreptimeDbClusterBuilder::new("export_range_cache")
+        .await
+        .with_datanodes(2)
+        .with_local_file_access(
+            common_datasource::object_store::LocalFileAccess::sandboxed(
+                common_test_util::find_workspace_path("."),
+            )
+            .unwrap(),
+        )
+        .build(false)
+        .await;
+    let caches: Vec<_> = cluster
+        .datanode_instances
+        .values()
+        .map(|dn| dn.region_server().mito_engine().unwrap().cache_manager())
+        .collect();
+    export_bypasses_range_cache(cluster.fe_instance(), &caches).await;
+}
+
 fn database_export_request(directory: &std::path::Path) -> table::requests::CopyDatabaseRequest {
     table::requests::CopyDatabaseRequest {
         catalog_name: "greptime".into(),
