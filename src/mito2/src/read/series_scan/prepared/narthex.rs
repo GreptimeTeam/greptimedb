@@ -104,7 +104,6 @@ pub(crate) async fn open_sources(
     ranges: &[PartitionRange],
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     stream_all: bool,
-    partition: Option<&partition::expr::PartitionExpr>,
 ) -> Result<(Vec<PreparedSamplesSource>, SeriesDiscovery)> {
     let mut samples = Vec::new();
     let mut series = SeriesDiscovery::default();
@@ -200,12 +199,6 @@ pub(crate) async fn open_sources(
         samples.push(PreparedSamplesSource {
             reader,
             clips_time_range: true,
-            // Only a local, sequence-stamped bulk file has the destination's admission
-            // check. A normal flush can copy the region rule onto unfiltered rows.
-            partition_matches: sequence.is_some()
-                && file.region_id() == context.input.region_metadata().region_id
-                && partition.is_some()
-                && file.meta_ref().partition_expr.as_deref() == partition,
         });
     }
     let mut seen = BTreeSet::new();
@@ -230,7 +223,6 @@ pub(crate) async fn open_sources(
                 samples.push(PreparedSamplesSource {
                     reader,
                     clips_time_range: false,
-                    partition_matches: false,
                 });
             }
         }

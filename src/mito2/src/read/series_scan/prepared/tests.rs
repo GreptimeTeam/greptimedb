@@ -48,22 +48,14 @@ use crate::test_util::sst_util::{new_sparse_primary_key, sst_region_metadata_wit
 use crate::test_util::{TestEnv, flush_region};
 
 #[test]
-fn narthex_partition_filter_ignores_empty_and_matching_rules() {
+fn narthex_partition_filter_ignores_only_empty_rules() {
     // Frontend-created unpartitioned regions persist Some("") rather than None.
-    assert!(narthex_partition_filter(None, None).unwrap().is_none());
-    assert!(narthex_partition_filter(Some(""), None).unwrap().is_none());
+    assert!(narthex_partition_filter(None).unwrap().is_none());
+    assert!(narthex_partition_filter(Some("")).unwrap().is_none());
     let rule = partition::expr::col("tag").eq(Value::from("api"));
     let json = rule.as_json_str().unwrap();
-    assert!(
-        narthex_partition_filter(Some(&json), Some(&rule))
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(
-        narthex_partition_filter(Some(&json), None).unwrap(),
-        Some(rule)
-    );
-    assert!(narthex_partition_filter(Some("invalid"), None).is_err());
+    assert_eq!(narthex_partition_filter(Some(&json)).unwrap(), Some(rule));
+    assert!(narthex_partition_filter(Some("invalid")).is_err());
 }
 
 async fn fixture() -> (TestEnv, MitoEngine, MitoRegionRef) {
@@ -157,7 +149,7 @@ async fn cold_sample_opens_overlap_and_preserve_file_order() {
     // Serial opens deadlock on the first tail. Unordered opens return the second TSID first.
     let (sources, _) = tokio::time::timeout(
         Duration::from_secs(10),
-        narthex::open_sources(&context, &context.partition_ranges(), &pool, false, None),
+        narthex::open_sources(&context, &context.partition_ranges(), &pool, false),
     )
     .await
     .expect("the second tail must finish while the first is blocked")
@@ -581,7 +573,6 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
                         requests: requests.clone(),
                     }),
                     clips_time_range: source.clips_time_range,
-                    partition_matches: source.partition_matches,
                 })
                 .collect(),
         ),
@@ -2204,11 +2195,87 @@ async fn authoritative_fixture_with(
     (env, engine, region)
 }
 
+// Imports can have a local file ID, an admission sequence and the current rule
+// without ever having been checked against that rule.
+#[tokio::test]
+async fn imported_sample_pair_with_matching_rule_still_filters_other_partition() {
+    use crate::manifest::action::RegionEdit;
+    use crate::sst::file::FileMeta;
+    use crate::test_util::sst_util::new_flat_source_from_record_batches;
+    use datatypes::arrow::array::{
+        BinaryArray, Float64Array, TimestampMillisecondArray, UInt8Array, UInt64Array,
+    };
+
+    let rule = partition::expr::col("tag_0").lt(Value::from("b"));
+    let (_env, engine, region) =
+        authoritative_fixture_with("last_row", Some(rule.as_json_str().unwrap())).await;
+    let metadata = region.metadata();
+    let keys = [
+        new_sparse_primary_key(&["a"], &metadata, 10, 1),
+        new_sparse_primary_key(&["b"], &metadata, 10, 2),
+    ];
+    let batch = RecordBatch::try_from_iter([
+        (
+            "field_0",
+            Arc::new(Float64Array::from(vec![1.0, 2.0])) as ArrayRef,
+        ),
+        (
+            "ts",
+            Arc::new(TimestampMillisecondArray::from(vec![2000, 2500])),
+        ),
+        (
+            "__primary_key",
+            Arc::new(BinaryArray::from_iter_values(keys.iter())),
+        ),
+        ("__sequence", Arc::new(UInt64Array::from_value(0, 2))),
+        (
+            "__op_type",
+            Arc::new(UInt8Array::from_value(api::v1::OpType::Put as u8, 2)),
+        ),
+    ])
+    .unwrap();
+    let source = new_flat_source_from_record_batches(vec![batch]);
+    let (samples, mut index) = region
+        .access_layer
+        .write_narthex_pair(metadata, source, true)
+        .await
+        .unwrap();
+    let file = FileMeta {
+        region_id: region.region_id,
+        file_id: samples.file_id,
+        file_size: samples.file_size,
+        num_rows: samples.num_rows as u64,
+        num_series: samples.num_series,
+        format: samples.format,
+        time_range: samples.time_range,
+        partition_expr: Some(rule.clone().into()),
+        ..Default::default()
+    };
+    index.partition_expr = file.partition_expr.clone();
+    engine
+        .edit_region(
+            region.region_id,
+            RegionEdit {
+                files_to_add: vec![file.into()],
+                series_indexes_to_add: vec![index.into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let version = region.version();
+    let imported = version.ssts.levels()[0].files().next().unwrap().meta_ref();
+    assert!(imported.sequence.is_some() && !imported.preserve_row_sequence);
+    assert_eq!(imported.partition_expr.as_deref(), Some(&rule));
+
+    assert_split_scan_values(&region, &[1.0]).await;
+    engine.stop().await.unwrap();
+}
+
 // A split child can inherit files containing both partitions. A strict compaction
 // window must still read the full sparse key without enumerating any candidates.
 #[tokio::test]
 async fn narthex_streams_sparse_split_keys_once() {
-    use common_time::{Timestamp, range::TimestampRange};
     let rule = partition::expr::col("tag_0").eq(Value::from("a"));
     let (_env, engine, region) =
         authoritative_fixture_with("last_row", Some(rule.as_json_str().unwrap())).await;
@@ -2216,40 +2283,53 @@ async fn narthex_streams_sparse_split_keys_once() {
         write_with_tags(&engine, &region, 7, 2000, Some(value), &[tag, "x"]).await;
         flush_region(&engine, region.region_id, None).await;
     }
+    assert_split_scan_values(&region, &[3.0]).await;
+    engine.stop().await.unwrap();
+}
+
+async fn assert_split_scan_values(region: &MitoRegionRef, expected: &[f64]) {
+    use common_time::{Timestamp, range::TimestampRange};
+
     let version = region.version();
-    for compaction in [true, false] {
+    let window = TimestampRange::new(
+        Timestamp::new_millisecond(1000),
+        Timestamp::new_millisecond(3000),
+    );
+    // Compare discovery, bounded streaming and compaction. Compaction does
+    // not replay query predicates after merging, so it catches leaked rows.
+    for (compaction, range) in [(false, None), (false, window), (true, window)] {
         let mapper = FlatProjectionMapper::new(
             &version.metadata,
             0..version.metadata.column_metadatas.len(),
         )
         .unwrap();
-        let input =
-            ScanInput::builder(region.access_layer.clone(), mapper)
-                .with_files(
-                    version
-                        .ssts
-                        .levels()
-                        .iter()
-                        .flat_map(|level| level.files())
-                        .cloned()
-                        .collect(),
+        let input = ScanInput::builder(region.access_layer.clone(), mapper)
+            .with_files(
+                version
+                    .ssts
+                    .levels()
+                    .iter()
+                    .flat_map(|level| level.files())
+                    .cloned()
+                    .collect(),
+            )
+            .with_narthex_format(true)
+            .with_compaction(compaction)
+            .with_predicate(
+                PredicateGroup::new(
+                    &version.metadata,
+                    &[
+                        col("ts").gt_eq(lit(datafusion_common::ScalarValue::TimestampMillisecond(
+                            Some(1000),
+                            None,
+                        ))),
+                    ],
                 )
-                .with_narthex_format(true)
-                .with_compaction(compaction)
-                .with_predicate(
-                    PredicateGroup::new(
-                        &version.metadata,
-                        &[col("ts").gt_eq(lit(
-                            datafusion_common::ScalarValue::TimestampMillisecond(Some(1000), None),
-                        ))],
-                    )
-                    .unwrap(),
-                )
-                .with_time_range(TimestampRange::new(
-                    Timestamp::new_millisecond(1000),
-                    Timestamp::new_millisecond(3000),
-                ))
-                .build();
+                .unwrap(),
+            )
+            .with_time_range(range)
+            .with_narthex_series_indexes(version.ssts.series_indexes().values().cloned().collect())
+            .build();
         let scan = SeriesScan::new(input);
         let mut values = Vec::new();
         for partition in [1, 0] {
@@ -2283,10 +2363,10 @@ async fn narthex_streams_sparse_split_keys_once() {
             }
         }
         let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
-        assert!(source.stream_all && source.candidates.is_empty());
-        assert_eq!(vec![3.0], values);
+        assert_eq!(range.is_some(), source.stream_all);
+        assert_eq!(source.stream_all, source.candidates.is_empty());
+        assert_eq!(values, expected, "compaction={compaction}, range={range:?}");
     }
-    engine.stop().await.unwrap();
 }
 
 /// A time-partitioned region keeps only its own rows, though a file shared after repartition
@@ -3209,4 +3289,30 @@ fn narthex_series_range_agrees_with_row_partition() {
             );
         }
     }
+}
+
+#[test]
+fn partition_filter_does_not_pin_rejected_ipc_chunk() {
+    let metadata = Arc::new(sst_region_metadata_with_encoding(
+        PrimaryKeyEncoding::Sparse,
+    ));
+    let rule = partition::expr::col("tag_0").lt(Value::from("b"));
+    let filter = SamplePartitionFilter::try_new(&rule, &metadata).unwrap();
+    let mut scratch = PartitionScratch::default();
+    let mut bytes = new_sparse_primary_key(&["b"], &metadata, 10, 7);
+    let len = bytes.len();
+    bytes.resize(len + 4096, 0);
+    let chunk = bytes::Bytes::from(bytes);
+    let key = ExactSeriesKey::from_ipc_directory(
+        MetricSeriesId {
+            table_id: 10,
+            tsid: 7,
+        },
+        chunk.slice(..len),
+    );
+    let candidate = Candidate { key, metric: None };
+    assert!(!filter.accepts_key(&candidate, &mut scratch).unwrap());
+    drop(candidate);
+    assert!(chunk.is_unique(), "the scan scratch retained the IPC chunk");
+    drop(scratch);
 }

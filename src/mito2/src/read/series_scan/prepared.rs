@@ -315,7 +315,6 @@ pub(crate) struct PreparedSamplesSource {
     reader: Arc<dyn SamplesFormatReader>,
     // The SST reader clips the requested bounds before yielding rows.
     clips_time_range: bool,
-    partition_matches: bool,
 }
 
 /// Only Narthex index readers carry index time bounds. A failed index read can
@@ -366,7 +365,7 @@ impl ColumnarPreparedSource {
         // carries only a window and the region rule. Repartition sampling reads
         // a bounded time range and may repeat the region rule in its SQL.
         // Replay those predicates on samples instead of discovering every key.
-        let partition = narthex_partition_filter(metadata.partition_expr.as_deref(), None)?;
+        let partition = narthex_partition_filter(metadata.partition_expr.as_deref())?;
         let time_name = &metadata.time_index_column().column_schema.name;
         let stream_all = batch_output
             && input.num_memtables() == 0
@@ -386,14 +385,8 @@ impl ColumnarPreparedSource {
                                 .all(|c| &c.name == time_name || routing.contains(c.name.as_str()))
                         })
                     }));
-        let (samples, mut series) = narthex::open_sources(
-            &context,
-            &ranges,
-            &scan_pool,
-            stream_all,
-            partition.as_ref(),
-        )
-        .await?;
+        let (samples, mut series) =
+            narthex::open_sources(&context, &ranges, &scan_pool, stream_all).await?;
         preparation_metrics.add_elapsed("columnar_prepare_coverage", started.elapsed());
         preparation_metrics
             .counts
@@ -953,7 +946,9 @@ impl ColumnarPreparedSource {
                 let clips_time_range = source.clips_time_range;
                 let sample_schema = sample_schema.clone();
                 let scan_pool = scan_pool.clone();
-                let sample_partition = sample_partition.clone().filter(|_| !source.partition_matches);
+                // Imports may carry both a local admission sequence and the current
+                // partition expression without having gone through routing checks.
+                let sample_partition = sample_partition.clone();
                 let time_filters = time_filters.clone();
                 let keys = keys.clone();
                 sources.push(Box::pin(async_stream::try_stream! {
@@ -1542,19 +1537,11 @@ fn sample_projection(
         .collect()
 }
 
-/// Returns a partition rule only when metrics rows need filtering for this owner.
 fn narthex_partition_filter(
     region_partition: Option<&str>,
-    file_partition: Option<&partition::expr::PartitionExpr>,
 ) -> Result<Option<partition::expr::PartitionExpr>> {
-    Ok(region_partition
-        .map(|json| {
-            partition::expr::PartitionExpr::from_json_str(json)
-                .map_err(|error| invalid(error.to_string()))
-        })
-        .transpose()?
-        .flatten()
-        .filter(|partition| file_partition != Some(partition)))
+    partition::expr::PartitionExpr::from_json_str(region_partition.unwrap_or_default())
+        .map_err(|error| invalid(error.to_string()))
 }
 
 fn partition_on_tags_only(
@@ -1574,7 +1561,6 @@ fn partition_on_tags_only(
 struct PartitionScratch {
     offsets: mito_codec::row_converter::SparseOffsetsCache,
     buffer: Vec<u8>,
-    last: Option<(ExactSeriesKey, bool)>,
 }
 
 /// A single UTF-8 tag with inclusive lower and/or exclusive upper bounds.
@@ -1702,12 +1688,9 @@ impl SamplePartitionFilter {
     }
 
     fn accepts_key(&self, candidate: &Candidate, scratch: &mut PartitionScratch) -> Result<bool> {
-        if let Some((previous, keep)) = &scratch.last
-            && previous.bytes() == candidate.key.bytes()
-        {
-            return Ok(*keep);
-        }
-        let keep = if let Some(range) = &self.tag_range {
+        // A key can be a slice of a whole IPC chunk. Reuse the decoding
+        // scratch, but never retain the key after processing its series batch.
+        if let Some(range) = &self.tag_range {
             let mut labels = mito_codec::row_converter::sparse::SparsePrimaryKeyView::new(
                 candidate.key.bytes(),
                 &mut scratch.offsets,
@@ -1716,13 +1699,10 @@ impl SamplePartitionFilter {
             let value = labels
                 .label(range.id, &mut scratch.buffer)
                 .context(crate::error::DecodeSnafu)?;
-            range.contains(value)
-        } else {
-            let mask = self.evaluate(None, candidate, scratch)?;
-            mask.is_valid(0) && mask.value(0)
-        };
-        scratch.last = Some((candidate.key.clone(), keep));
-        Ok(keep)
+            return Ok(range.contains(value));
+        }
+        let mask = self.evaluate(None, candidate, scratch)?;
+        Ok(mask.is_valid(0) && mask.value(0))
     }
 
     fn filter(
