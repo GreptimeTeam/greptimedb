@@ -100,7 +100,7 @@ mod tests {
     use common_meta::error::Error;
     use datatypes::arrow::array::{DictionaryArray, Int32Array, StringArray, UInt32Array};
     use datatypes::arrow::datatypes::{DataType, Field, Schema};
-    use datatypes::arrow::record_batch::RecordBatch;
+    use datatypes::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 
     use super::*;
 
@@ -403,6 +403,45 @@ mod tests {
         };
         ipc.data_header = header.into();
 
+        assert_eq!(write_row_count(&request), 0);
+    }
+
+    #[test]
+    fn test_zero_column_negative_length_ipc_decodes_as_max_rows_and_write_row_count_is_zero() {
+        let batch = RecordBatch::try_new_with_options(
+            Arc::new(Schema::empty()),
+            vec![],
+            &RecordBatchOptions::new().with_row_count(Some(1)),
+        )
+        .unwrap();
+        let (schema, data_header, payload) =
+            common_grpc::flight::record_batch_to_ipc(batch).unwrap();
+        let mut header = data_header.to_vec();
+        set_record_batch_length(&mut header, -1);
+        let message = ipc::root_as_message(&header).unwrap();
+        assert_eq!(message.header_type(), ipc::MessageHeader::RecordBatch);
+        assert_eq!(message.header_as_record_batch().unwrap().length(), -1);
+        let data_header = bytes::Bytes::from(header);
+
+        let mut decoder = FlightDecoder::try_from_schema_bytes(&schema).unwrap();
+        let decoded = decoder
+            .try_decode_record_batch(&data_header, &payload)
+            .unwrap();
+        assert_eq!(decoded.num_columns(), 0);
+        assert_eq!(decoded.num_rows(), usize::MAX);
+
+        let request = RegionRequest {
+            header: None,
+            body: Some(Body::BulkInsert(BulkInsertRequest {
+                region_id: region(1).as_u64(),
+                body: Some(bulk_insert_request::Body::ArrowIpc(ArrowIpc {
+                    schema,
+                    data_header,
+                    payload,
+                })),
+                ..Default::default()
+            })),
+        };
         assert_eq!(write_row_count(&request), 0);
     }
 
