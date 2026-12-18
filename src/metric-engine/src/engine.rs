@@ -826,7 +826,7 @@ impl MetricEngineInner {
 mod test {
     use std::assert_matches;
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use api::v1::Rows;
     use common_meta::ddl::table_meta::TableMetadataAllocator;
@@ -1284,9 +1284,10 @@ mod test {
         );
     }
 
-    /// Opens the default physical region and returns whether its logical region is there.
+    /// Opens the physical region and returns whether the default logical region is there.
     async fn open_finds_logical_region(
         env: &TestEnv,
+        physical_region_id: RegionId,
         options: Vec<(String, String)>,
         skip_wal_replay: bool,
     ) -> bool {
@@ -1295,10 +1296,7 @@ mod test {
         request.skip_wal_replay = skip_wal_replay;
         let engine = env.metric();
         engine
-            .handle_request(
-                env.default_physical_region_id(),
-                RegionRequest::Open(request),
-            )
+            .handle_request(physical_region_id, RegionRequest::Open(request))
             .await
             .unwrap();
         engine.is_logical_region(env.default_logical_region_id())
@@ -1311,10 +1309,7 @@ mod test {
         let mut env = TestEnv::new().await;
         // The periodic metadata flush must not persist the logical region before the crash.
         env.metric().inner.flush_task.stop().await.unwrap();
-        let (physical_region_id, logical_region_id) = (
-            env.default_physical_region_id(),
-            env.default_logical_region_id(),
-        );
+        let logical_region_id = env.default_logical_region_id();
 
         let mut task = test_create_physical_table_task("phy");
         let table_options = &mut task.table_info.meta.options;
@@ -1327,14 +1322,21 @@ mod test {
             Arc::new(WalProvider::RaftEngine),
         );
         let metadata = allocator.create(&task).await.unwrap();
+        let [route] = metadata.table_route.region_routes.as_slice() else {
+            panic!("the table must have a single region");
+        };
+        let physical_region_id = route.region.id;
         let mut options = HashMap::from(&task.table_info.meta.options);
-        // The table has a single region, numbered 0.
         serialize_wal_options(
             &mut options,
-            RegionId::new(physical_region_id.table_id(), 0),
+            physical_region_id,
             &metadata.region_wal_options,
         )
         .unwrap();
+        assert_eq!(
+            Some(&serde_json::to_string(&WalOptions::RaftEngine).unwrap()),
+            options.get(WAL_OPTIONS_KEY)
+        );
         let options = options.into_iter().collect::<Vec<_>>();
 
         env.create_physical_region(
@@ -1363,7 +1365,7 @@ mod test {
 
         // Stops the engine without closing its regions.
         env.reopen_engine(Default::default()).await;
-        assert!(open_finds_logical_region(&env, options, false).await);
+        assert!(open_finds_logical_region(&env, physical_region_id, options, false).await);
         let stream = env
             .metric()
             .scan_to_stream(logical_region_id, ScanRequest::default())
@@ -1376,8 +1378,9 @@ mod test {
         );
     }
 
-    /// A default close flushes a leader metadata region only if the data region skips the WAL, so
-    /// that a node without the local WAL still finds the logical regions.
+    /// A default close flushes a leader metadata region only if the data region skips the WAL or
+    /// holds rows written without it (see the next test), so that a node without the local WAL
+    /// still finds the logical regions. A close that does not flush sends Mito no flush request.
     #[rstest]
     #[case::skip_wal(true, RegionRole::Leader, true)]
     #[case::skip_wal_downgrading(true, RegionRole::DowngradingLeader, true)]
@@ -1389,7 +1392,23 @@ mod test {
         #[case] metadata_role: RegionRole,
         #[case] flushed: bool,
     ) {
-        let env = TestEnv::new().await;
+        /// Counts the requests Mito's workers receive.
+        #[derive(Default)]
+        struct RequestCounter(AtomicUsize);
+
+        #[async_trait]
+        impl mito2::engine::listener::EventListener for RequestCounter {
+            fn on_recv_requests(&self, request_num: usize) {
+                self.0.fetch_add(request_num, Ordering::Relaxed);
+            }
+        }
+
+        let counter = Arc::new(RequestCounter::default());
+        let mut mito_env = mito2::test_util::TestEnv::new().await;
+        let mito = mito_env
+            .create_engine_with(Default::default(), None, Some(counter.clone()), None)
+            .await;
+        let env = TestEnv::with_mito_engine(mito_env, mito);
         env.metric().inner.flush_task.stop().await.unwrap();
         let physical_region_id = env.default_physical_region_id();
         let options = vec![(SKIP_WAL_KEY.to_string(), skip_wal.to_string())];
@@ -1408,6 +1427,7 @@ mod test {
             )
             .unwrap();
 
+        let requests_before_close = counter.0.load(Ordering::Relaxed);
         env.metric()
             .handle_request(
                 physical_region_id,
@@ -1415,9 +1435,13 @@ mod test {
             )
             .await
             .unwrap();
+        if !flushed {
+            // Only the closes of the data and metadata regions.
+            assert_eq!(2, counter.0.load(Ordering::Relaxed) - requests_before_close);
+        }
         assert_eq!(
             flushed,
-            open_finds_logical_region(&env, options, true).await
+            open_finds_logical_region(&env, physical_region_id, options, true).await
         );
     }
 
@@ -1477,7 +1501,7 @@ mod test {
             .await
             .unwrap();
         let options = vec![(SKIP_WAL_KEY.to_string(), "false".to_string())];
-        assert!(open_finds_logical_region(&env, options, true).await);
+        assert!(open_finds_logical_region(&env, physical_region_id, options, true).await);
     }
 
     /// A metadata region that fails to flush still closes, as its WAL keeps the metadata, unless it
@@ -1560,7 +1584,7 @@ mod test {
                 .is_region_exists(utils::to_metadata_region_id(physical_region_id))
         );
         if closes {
-            assert!(open_finds_logical_region(&env, options, false).await);
+            assert!(open_finds_logical_region(&env, physical_region_id, options, false).await);
         }
     }
 

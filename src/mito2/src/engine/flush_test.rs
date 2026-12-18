@@ -46,6 +46,7 @@ use store_api::region_request::{
 };
 use store_api::storage::{RegionId, ScanRequest, consts};
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 
 use crate::access_layer::AccessLayerRef;
 use crate::config::MitoConfig;
@@ -2284,11 +2285,11 @@ async fn test_topic_latest_entry_id_with_skip_wal_rows(factory: Option<LogStoreF
     // Starts a flush, which updates the id before and after it runs, and writes to the region while
     // the flush runs, so the memtable is empty at neither update.
     let flush_during_write = async |start: usize, skip_wal| {
-        let flush = tokio::spawn({
+        let mut flush = tokio::spawn({
             let engine = engine.clone();
             async move { flush_region(&engine, region_id, None).await }
         });
-        listener.wait_flush_begin().await;
+        wait_flush_begin(&listener, &mut flush).await;
         let id_at_begin = region.topic_latest_entry_id.load(Ordering::Relaxed);
         put(region_id, start, skip_wal).await;
         put(other_region_id, start, false).await;
@@ -2404,7 +2405,6 @@ async fn test_topic_latest_entry_id_of_promoted_follower(factory: Option<LogStor
     let region = follower_engine.get_region(region_id).unwrap();
     assert!(region.version_control.current().last_entry_id < flushed_entry_id);
 
-    region.topic_latest_entry_id.store(0, Ordering::Relaxed);
     follower_engine
         .handle_request(
             region_id,
@@ -2417,18 +2417,28 @@ async fn test_topic_latest_entry_id_of_promoted_follower(factory: Option<LogStor
         )
         .await
         .unwrap();
-    let flush = tokio::spawn({
+    // Reset after the put, so only an update with the row in the memtable can restore the id.
+    region.topic_latest_entry_id.store(0, Ordering::Relaxed);
+    let mut flush = tokio::spawn({
         let engine = follower_engine.clone();
         async move { flush_region(&engine, region_id, None).await }
     });
     // The flush request updates the id while the memtable still holds the row.
-    listener.wait_flush_begin().await;
+    wait_flush_begin(&listener, &mut flush).await;
     assert_eq!(
         flushed_entry_id,
         region.topic_latest_entry_id.load(Ordering::Relaxed)
     );
     listener.wake_flush();
     flush.await.unwrap();
+}
+
+/// Waits for the flush to begin, failing if `flush` ends first.
+async fn wait_flush_begin(listener: &AlterFlushListener, flush: &mut JoinHandle<()>) {
+    tokio::select! {
+        () = listener.wait_flush_begin() => {}
+        result = flush => panic!("The flush ended before it began: {result:?}"),
+    }
 }
 
 #[derive(Debug)]

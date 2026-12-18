@@ -305,8 +305,8 @@ pub struct MitoRegion {
     /// **Only used for remote WAL pruning.**
     ///
     /// The value will be updated to the latest offset of the topic
-    /// if region receives a flush request or schedules a periodic flush task
-    /// and the region's memtables are empty or all its WAL entries are flushed.
+    /// if region receives a flush request or schedules a periodic flush task,
+    /// no write is in flight and the region's memtables are empty or all its WAL entries are flushed.
     ///
     /// A replay of current region needs no WAL entries in range (flushed_entry_id, topic_latest_entry_id],
     /// which means these WAL entries maybe able to be pruned up to `topic_latest_entry_id`.
