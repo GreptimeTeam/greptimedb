@@ -56,8 +56,9 @@ pub fn has_deduped_sst_marker(metadata: &ParquetMetaData) -> bool {
 
 /// The estimated size of the footer and metadata need to read from the end of parquet file.
 const DEFAULT_PREFETCH_SIZE: u64 = 64 * 1024;
+const MAX_EXTRA_PREFETCH_SIZE: u64 = 96 * 1024;
 
-/// Original byte ranges retained between Skip and Optional for a single SST scan.
+/// Byte ranges including read-ahead retained between Skip and Optional for a single SST scan.
 /// The tail may also contain the offset index, which the Parquet reader can reuse.
 #[derive(Default)]
 pub(crate) struct FooterReads {
@@ -366,7 +367,8 @@ impl MetadataFetch for ObjectStoreFetch<'_> {
             if self.capture.is_some() && !suffix.is_empty() {
                 // Offset indexes precede the metadata. Spend the saved overlap plus
                 // at most 96 KiB, and never prefetch more than half the metadata.
-                let ahead = ((range.end - range.start) / 2).min(suffix.len() as u64 + 96 * 1024);
+                let ahead = ((range.end - range.start) / 2)
+                    .min(suffix.len() as u64 + MAX_EXTRA_PREFETCH_SIZE);
                 request.start = request.start.saturating_sub(ahead);
             }
             let data = self
@@ -420,6 +422,36 @@ mod tests {
     use super::*;
     use crate::sst::parquet::PARQUET_METADATA_KEY;
     use crate::test_util::sst_util::sst_region_metadata;
+
+    #[tokio::test]
+    async fn test_deferred_metadata_caps_extra_prefetch() {
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let file = Bytes::from(vec![1; 1024 * 1024]);
+        store.write("file", file.clone()).await.unwrap();
+        let reads = AtomicUsize::new(0);
+        let bytes = AtomicU64::new(0);
+        let mut footer = FooterReads::default();
+        let mut fetch = ObjectStoreFetch {
+            object_store: &store,
+            file_path: "file",
+            num_reads: &reads,
+            bytes_read: &bytes,
+            replay: None,
+            capture: Some(&mut footer),
+        };
+        let end = file.len() as u64;
+        let tail = end - DEFAULT_PREFETCH_SIZE;
+        fetch.fetch(tail..end).await.unwrap();
+        // Half the metadata exceeds the saved overlap plus 96 KiB, far from byte zero.
+        let metadata = end / 2..end - 8;
+        let len = metadata.end - metadata.start;
+        assert_eq!(fetch.fetch(metadata).await.unwrap().len() as u64, len);
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            bytes.load(Ordering::Relaxed),
+            DEFAULT_PREFETCH_SIZE + len + 96 * 1024
+        );
+    }
 
     #[tokio::test]
     async fn test_partial_offset_index_fetch_reads_only_the_prefix() {
