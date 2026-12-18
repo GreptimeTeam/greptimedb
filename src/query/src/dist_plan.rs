@@ -29,6 +29,7 @@ mod remote_dyn_filter_receiver;
 mod remote_dyn_filter_registry;
 
 pub use analyzer::{DistPlannerAnalyzer, DistPlannerOptions};
+pub(crate) use commutativity::requires_single_region_route;
 #[cfg(test)]
 pub(crate) use commutativity::{Categorizer, Commutativity};
 #[cfg(test)]

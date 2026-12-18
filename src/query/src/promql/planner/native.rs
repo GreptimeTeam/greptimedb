@@ -80,7 +80,7 @@ use store_api::metric_engine_consts::{
 use store_api::region_engine::RawLabelSource;
 use table::metadata::TableInfo;
 
-use crate::dist_plan::commutativity::requires_single_region_route;
+use crate::dist_plan::requires_single_region_route;
 use crate::parser::AliasExpr;
 use crate::promql::error::{
     DataFusionPlanningSnafu, NativeDeclinedSnafu, Result, TimeIndexNotFoundSnafu,
