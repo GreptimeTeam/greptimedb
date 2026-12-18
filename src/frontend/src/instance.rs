@@ -6008,7 +6008,12 @@ mod tests {
                 "WITH pg_class AS (SELECT 1) INSERT INTO pg_roles SELECT * FROM pg_class, pg_catalog.pg_roles",
                 1,
             ),
+            (
+                "WITH pg_class AS (SELECT 1) INSERT INTO pg_class SELECT * FROM pg_class, pg_catalog.pg_roles",
+                1,
+            ),
             ("DELETE FROM pg_class", 0),
+            ("DELETE FROM pg_class USING pg_catalog.pg_roles", 1),
             (
                 "DELETE FROM pg_class WHERE id IN (SELECT oid FROM pg_catalog.pg_class)",
                 1,
