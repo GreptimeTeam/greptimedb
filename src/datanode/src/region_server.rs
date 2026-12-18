@@ -1756,9 +1756,13 @@ impl RegionServerInner {
                     })?
                     .clone(),
             },
-            RegionChange::Deregisters => match current_region_status {
+            RegionChange::Deregisters { drop } => match current_region_status {
                 Some(status) => match status.clone() {
                     RegionEngineWithStatus::Registering(_) => {
+                        return error::RegionBusySnafu { region_id }.fail();
+                    }
+                    // An earlier drop may still fail, so a later drop must not report success.
+                    RegionEngineWithStatus::Deregistering(_) if *drop => {
                         return error::RegionBusySnafu { region_id }.fail();
                     }
                     RegionEngineWithStatus::Deregistering(_) => {
@@ -2054,7 +2058,7 @@ impl RegionServerInner {
                 .collect::<Result<Vec<_>>>()?,
             BatchRegionDdlRequest::Drop(requests) => requests
                 .iter()
-                .map(|(region_id, _)| (*region_id, RegionChange::Deregisters))
+                .map(|(region_id, _)| (*region_id, RegionChange::Deregisters { drop: true }))
                 .collect::<Vec<_>>(),
             BatchRegionDdlRequest::Alter(requests) => requests
                 .iter()
@@ -2145,7 +2149,8 @@ impl RegionServerInner {
                 let attribute = parse_region_attribute(&clean_up.engine, &clean_up.options)?;
                 RegionChange::OfflineCleanup(attribute)
             }
-            RegionRequest::Close(_) | RegionRequest::Drop(_) => RegionChange::Deregisters,
+            RegionRequest::Close(_) => RegionChange::Deregisters { drop: false },
+            RegionRequest::Drop(_) => RegionChange::Deregisters { drop: true },
             RegionRequest::Put(_) | RegionRequest::Delete(_) | RegionRequest::BulkInserts(_) => {
                 RegionChange::Ingest
             }
@@ -2166,8 +2171,8 @@ impl RegionServerInner {
             CurrentEngine::EarlyReturn(rows) => return Ok(RegionResponse::new(rows)),
         };
 
-        let logical_regions = if matches!(region_change, RegionChange::Deregisters) {
-            self.prepare_logical_regions_for_deregistration(&engine, region_id)
+        let logical_regions = if matches!(region_change, RegionChange::Deregisters { .. }) {
+            self.prepare_logical_regions_for_deregistration(&engine, region_id, &region_change)
         } else {
             Vec::new()
         };
@@ -2185,12 +2190,8 @@ impl RegionServerInner {
         match result {
             Ok(result) => {
                 for (logical_region, _) in logical_regions {
-                    self.set_region_status_ready(
-                        logical_region,
-                        engine.clone(),
-                        RegionChange::Deregisters,
-                    )
-                    .await?;
+                    self.set_region_status_ready(logical_region, engine.clone(), region_change)
+                        .await?;
                 }
                 // Sets corresponding region status to ready.
                 self.set_region_status_ready(region_id, engine.clone(), region_change)
@@ -2259,7 +2260,7 @@ impl RegionServerInner {
                     RegionEngineWithStatus::Registering(engine.clone()),
                 );
             }
-            RegionChange::Deregisters => {
+            RegionChange::Deregisters { .. } => {
                 self.region_map.insert(
                     region_id,
                     RegionEngineWithStatus::Deregistering(engine.clone()),
@@ -2281,7 +2282,7 @@ impl RegionServerInner {
                 self.region_map.remove(&region_id);
                 self.initializing_regions.remove(&region_id);
             }
-            RegionChange::Deregisters => {
+            RegionChange::Deregisters { .. } => {
                 self.region_map
                     .insert(region_id, RegionEngineWithStatus::Ready(engine.clone()));
             }
@@ -2325,7 +2326,7 @@ impl RegionServerInner {
                     }
                 }
             }
-            RegionChange::Deregisters => {
+            RegionChange::Deregisters { .. } => {
                 info!("Region {region_id} is deregistered from engine {engine_type}");
                 self.region_map
                     .remove(&region_id)
@@ -2347,6 +2348,7 @@ impl RegionServerInner {
         &self,
         engine: &RegionEngineRef,
         physical_region_id: RegionId,
+        region_change: &RegionChange,
     ) -> Vec<(RegionId, RegionEngineWithStatus)> {
         let Some(metric_engine) = engine.as_any().downcast_ref::<MetricEngine>() else {
             return Vec::new();
@@ -2357,7 +2359,7 @@ impl RegionServerInner {
             .filter_map(|id| self.region_map.get(&id).map(|status| (id, status.clone())))
             .collect::<Vec<_>>();
         for (region_id, _) in &logical_regions {
-            self.set_region_status_not_ready(*region_id, engine, &RegionChange::Deregisters);
+            self.set_region_status_not_ready(*region_id, engine, region_change);
         }
         logical_regions
     }
@@ -2538,7 +2540,10 @@ enum RegionChange {
     None,
     Register(RegionAttribute),
     OfflineCleanup(RegionAttribute),
-    Deregisters,
+    /// Closes or drops (`drop: true`) a region.
+    Deregisters {
+        drop: bool,
+    },
     Catchup,
     Ingest,
 }
@@ -3120,13 +3125,13 @@ mod tests {
 
         let region_id = RegionId::new(1, 1);
 
-        // Tries to drop/close a registering region.
+        // Tries to drop/close a deregistering region.
         mock_region_server.inner.region_map.insert(
             region_id,
             RegionEngineWithStatus::Deregistering(engine.clone()),
         );
 
-        let response = mock_region_server
+        let err = mock_region_server
             .handle_request(
                 region_id,
                 RegionRequest::Drop(RegionDropRequest {
@@ -3136,8 +3141,8 @@ mod tests {
                 }),
             )
             .await
-            .unwrap();
-        assert_eq!(response.affected_rows, 0);
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::RegionBusy);
 
         let status = mock_region_server
             .inner
@@ -3821,7 +3826,7 @@ mod tests {
             CurrentEngineTest {
                 region_id,
                 current_region_status: None,
-                region_change: RegionChange::Deregisters,
+                region_change: RegionChange::Deregisters { drop: false },
                 assert: Box::new(|result| {
                     let current_engine = result.unwrap();
                     assert_matches!(current_engine, CurrentEngine::EarlyReturn(_));
@@ -3830,7 +3835,7 @@ mod tests {
             CurrentEngineTest {
                 region_id,
                 current_region_status: Some(RegionEngineWithStatus::Registering(engine.clone())),
-                region_change: RegionChange::Deregisters,
+                region_change: RegionChange::Deregisters { drop: false },
                 assert: Box::new(|result| {
                     let err = result.unwrap_err();
                     assert_eq!(err.status_code(), StatusCode::RegionBusy);
@@ -3839,7 +3844,7 @@ mod tests {
             CurrentEngineTest {
                 region_id,
                 current_region_status: Some(RegionEngineWithStatus::Deregistering(engine.clone())),
-                region_change: RegionChange::Deregisters,
+                region_change: RegionChange::Deregisters { drop: false },
                 assert: Box::new(|result| {
                     let current_engine = result.unwrap();
                     assert_matches!(current_engine, CurrentEngine::EarlyReturn(_));
@@ -3847,8 +3852,26 @@ mod tests {
             },
             CurrentEngineTest {
                 region_id,
+                current_region_status: None,
+                region_change: RegionChange::Deregisters { drop: true },
+                assert: Box::new(|result| {
+                    let current_engine = result.unwrap();
+                    assert_matches!(current_engine, CurrentEngine::EarlyReturn(_));
+                }),
+            },
+            CurrentEngineTest {
+                region_id,
+                current_region_status: Some(RegionEngineWithStatus::Deregistering(engine.clone())),
+                region_change: RegionChange::Deregisters { drop: true },
+                assert: Box::new(|result| {
+                    let err = result.unwrap_err();
+                    assert_eq!(err.status_code(), StatusCode::RegionBusy);
+                }),
+            },
+            CurrentEngineTest {
+                region_id,
                 current_region_status: Some(RegionEngineWithStatus::Ready(engine.clone())),
-                region_change: RegionChange::Deregisters,
+                region_change: RegionChange::Deregisters { drop: false },
                 assert: Box::new(|result| {
                     let current_engine = result.unwrap();
                     assert_matches!(current_engine, CurrentEngine::Engine(_));
@@ -5015,6 +5038,147 @@ mod tests {
                     .mito_engine_for_batch_puts(&requests)
                     .is_none()
             );
+        }
+    }
+
+    /// A drop retried while the first drop of the same logical region still waits for its
+    /// metadata delete to be durable is busy until the first drop finishes, and really drops the
+    /// region if the first drop failed.
+    #[tokio::test]
+    async fn test_retried_logical_drop_waits_for_first_drop() {
+        use common_wal::config::object_store::AckMode;
+        use store_api::metric_engine_consts::{
+            LOGICAL_TABLE_METADATA_KEY, PHYSICAL_TABLE_METADATA_KEY,
+        };
+
+        common_telemetry::init_default_ut_logging();
+        let timeout = std::time::Duration::from_secs(30);
+        let drop_request = || {
+            RegionRequest::Drop(RegionDropRequest {
+                fast_path: false,
+                force: false,
+                partial_drop: false,
+            })
+        };
+        let physical = RegionId::new(10, 0);
+        let logical = RegionId::new(11, 0);
+        let physical_dir = "retried-drop/10/".to_string();
+        for ack_mode in [AckMode::Durable, AckMode::Enqueued] {
+            let objects = ObjectStore::new(Memory::default()).unwrap();
+            let wal_config = ObjectStoreWalConfig {
+                ack_mode,
+                ..Default::default()
+            };
+            let wal_options = serde_json::to_string(&WalOptions::ObjectStore(
+                ObjectStoreWalOptions::new(wal_config.node_prefix(0, FIXED_DIRECTORY_GENERATION)),
+            ))
+            .unwrap();
+            let mut env = TestEnv::with_prefix("retried-logical-drop").await;
+            // Starts a datanode and opens the physical region if it was created before.
+            let mut start = async |open: bool| {
+                let wal = ObjectStoreLogStore::try_new(
+                    objects.clone(),
+                    &wal_config,
+                    0,
+                    FIXED_DIRECTORY_GENERATION,
+                )
+                .await
+                .unwrap();
+                let mito = env
+                    .create_engine_with_log_store(MitoConfig::default(), wal.clone())
+                    .await;
+                let metric = Arc::new(
+                    MetricEngine::try_new(
+                        mito.clone(),
+                        metric_engine::config::EngineConfig::default(),
+                    )
+                    .unwrap(),
+                );
+                let mut server = mock_region_server();
+                server.register_engine(Arc::new(mito.clone()));
+                server.register_engine(metric.clone());
+                let options = HashMap::from([
+                    (PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new()),
+                    (WAL_OPTIONS_KEY.to_string(), wal_options.clone()),
+                ]);
+                if open {
+                    let open = RegionRequest::Open(RegionOpenRequest {
+                        engine: METRIC_ENGINE_NAME.to_string(),
+                        table_dir: physical_dir.clone(),
+                        path_type: PathType::Bare,
+                        options,
+                        skip_wal_replay: false,
+                        checkpoint: None,
+                        requirements: Default::default(),
+                    });
+                    server.handle_request(physical, open).await.unwrap();
+                    server
+                        .set_region_role(physical, RegionRole::Leader)
+                        .unwrap();
+                }
+                (wal, mito, metric, server)
+            };
+            // Holds the first drop at the upload of its metadata delete, checks that a retry is
+            // busy, then crashes the datanode or lets the upload run, and returns the first drop.
+            let first_drop = async |wal: &ObjectStoreLogStore, server: &RegionServer, crash| {
+                wal.hold_creates();
+                let first = tokio::spawn({
+                    let server = server.clone();
+                    async move { server.handle_request(logical, drop_request()).await }
+                });
+                tokio::time::timeout(timeout, wal.wait_for_parked_creates(1))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let err = server
+                    .handle_request(logical, drop_request())
+                    .await
+                    .unwrap_err();
+                assert_eq!(StatusCode::RegionBusy, err.status_code(), "{ack_mode:?}");
+                if crash {
+                    wal.crash().await;
+                } else {
+                    wal.release_creates();
+                }
+                tokio::time::timeout(timeout, first).await.unwrap().unwrap()
+            };
+
+            let (wal, mito, _, server) = start(false).await;
+            let mut create = metric_physical_create_request(physical_dir.clone());
+            create
+                .options
+                .insert(WAL_OPTIONS_KEY.to_string(), wal_options.clone());
+            server
+                .handle_request(physical, RegionRequest::Create(create.clone()))
+                .await
+                .unwrap();
+            create.table_dir = "retried-drop/11/".to_string();
+            create.options = HashMap::from([(
+                LOGICAL_TABLE_METADATA_KEY.to_string(),
+                physical.as_u64().to_string(),
+            )]);
+            server
+                .handle_request(logical, RegionRequest::Create(create))
+                .await
+                .unwrap();
+            // The datanode crashes before the delete is written, so the first drop fails.
+            let first = first_drop(&wal, &server, true).await;
+            assert!(first.is_err(), "{ack_mode:?}: {first:?}");
+            let _ = mito.stop().await;
+
+            // After the restart the logical region is back; its retried drop succeeds.
+            let (wal, mito, metric, server) = start(true).await;
+            assert_eq!(vec![logical], metric.loaded_logical_regions(physical));
+            let first = first_drop(&wal, &server, false).await;
+            assert_eq!(0, first.unwrap().affected_rows);
+            let retry = server.handle_request(logical, drop_request()).await;
+            assert_eq!(0, retry.unwrap().affected_rows);
+            let _ = mito.stop().await;
+
+            let (_wal, mito, metric, server) = start(true).await;
+            assert!(metric.loaded_logical_regions(physical).is_empty());
+            assert!(!server.inner.region_map.contains_key(&logical));
+            let _ = mito.stop().await;
         }
     }
 }
