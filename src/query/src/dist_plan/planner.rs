@@ -53,7 +53,6 @@ use table::table_name::TableName;
 
 use crate::dist_plan::MaterializedInput;
 use crate::dist_plan::PredicateExtractor;
-use crate::dist_plan::commutativity::requires_single_region_route;
 use crate::dist_plan::materialize_broadcast_join::MaterializeBroadcastJoin;
 use crate::dist_plan::materialize_exec::MaterializeExec;
 use crate::dist_plan::merge_scan::{
@@ -392,7 +391,6 @@ impl ExtensionPlanner for DistExtensionPlanner {
                 .map(Some)
         };
 
-        let optimized_plan = input_plan;
         // A raw source, a plan that requires whole-series routes, an admitted regional pair or a
         // bare multi-scan pair only answers correctly on the regions, so a routing failure is
         // returned rather than replaced by a local plan.
@@ -410,15 +408,12 @@ impl ExtensionPlanner for DistExtensionPlanner {
                     "a region-local PromQL plan cannot execute on the frontend".into(),
                 ));
             }
-            if requires_single_region_route(input_plan)? {
-                return Err(DataFusionError::Plan(
-                    "a region-local PromQL plan cannot execute on the frontend".into(),
-                ));
-            }
             return fallback(input_plan).await;
         }
+
+        let optimized_plan = input_plan;
         let Some(table_name) = Self::extract_full_table_name(input_plan)? else {
-            if requires_regions || requires_single_region_route(input_plan)? {
+            if requires_regions {
                 return Err(DataFusionError::Plan(
                     "a region-local series plan has no region route table".into(),
                 ));
@@ -435,10 +430,7 @@ impl ExtensionPlanner for DistExtensionPlanner {
             Err(error) if requires_regions || is_routes_changed_error(&error) => {
                 return Err(error);
             }
-            Err(error) => {
-                if requires_single_region_route(input_plan)? {
-                    return Err(error);
-                }
+            Err(_) => {
                 // Existing non-raw plans may still execute locally when no peers are found.
                 return fallback(optimized_plan).await;
             }
@@ -582,10 +574,11 @@ impl DistExtensionPlanner {
             .find_physical_table_route_with_id(table_info.table_id())
             .await
             .context(PartitionRuleManagerSnafu)?;
+        let single_region =
+            physical_route_single_region(physical_table_id, &physical_table_route.region_routes);
         if let Some(pair) = regional_pair {
             let routes = &physical_table_route.region_routes;
             let same_table = physical_table_id == table_info.table_id();
-            let single_region = physical_route_single_region(physical_table_id, routes);
             // A complete single-region route owns every row, so the table only needs the
             // shape the region-local optimization requires when several regions rely on
             // the retained key.
@@ -605,9 +598,7 @@ impl DistExtensionPlanner {
                 return Err(routes_changed_error(table_name));
             }
         }
-        if regional_route.requires_single_region()
-            && !physical_route_single_region(physical_table_id, &physical_table_route.region_routes)
-        {
+        if regional_route.requires_single_region() && !single_region {
             return Err(routes_changed_error(table_name));
         }
         let all_regions = physical_table_route
@@ -1188,7 +1179,7 @@ fn physical_route_single_region(physical_table_id: TableId, routes: &[RegionRout
 fn physical_route_routed_by_key(
     table_info: &TableInfo,
     physical_table_id: TableId,
-    routes: &[common_meta::rpc::router::RegionRoute],
+    routes: &[RegionRoute],
     retained_key: &str,
 ) -> bool {
     let columns = table_info.meta.schema.column_schemas();
