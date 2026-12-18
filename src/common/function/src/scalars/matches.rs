@@ -17,14 +17,18 @@ use std::fmt;
 use std::sync::Arc;
 
 use common_query::error::{InvalidFuncArgsSnafu, Result};
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
+use datafusion::arrow::array::{
+    Array, ArrayRef, AsArray, BooleanArray, UInt32Array, new_null_array,
+};
+use datafusion::arrow::compute::take;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeIterator, TreeNodeRecursion};
 use datafusion::common::{DFSchema, Result as DfResult};
-use datafusion::execution::SessionStateBuilder;
+use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::logical_expr::{self, ColumnarValue, Expr, Volatility};
 use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
 use datafusion_common::{DataFusionError, ScalarValue};
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
+use datafusion_expr::simplify::ExprSimplifyResult;
 use datafusion_expr::{ScalarFunctionArgs, Signature};
 use datatypes::arrow::array::RecordBatch;
 use datatypes::arrow::datatypes::{DataType, Field};
@@ -32,6 +36,8 @@ use snafu::{OptionExt, ensure};
 
 use crate::function::{Function, extract_args};
 use crate::function_registry::FunctionRegistry;
+use crate::scalars::matches_term::MatchesTermFunction;
+use crate::scalars::udf::create_udf;
 
 /// `matches` for full text search.
 ///
@@ -74,8 +80,47 @@ impl Function for MatchesFunction {
         &self.signature
     }
 
-    // TODO: read case-sensitive config
+    /// Expands a literal pattern into `matches_term` predicates so that index
+    /// pruning sees them.
+    fn simplify(&self, args: Vec<Expr>) -> DfResult<ExprSimplifyResult> {
+        let [
+            column,
+            Expr::Literal(
+                ScalarValue::Utf8(Some(pattern))
+                | ScalarValue::Utf8View(Some(pattern))
+                | ScalarValue::LargeUtf8(Some(pattern)),
+                _,
+            ),
+        ] = args.as_slice()
+        else {
+            return Ok(ExprSimplifyResult::Original(args));
+        };
+        // Each leaf gets its own copy of `column`, so a volatile column would be
+        // evaluated once per leaf instead of once per row.
+        if column.is_volatile() {
+            return Ok(ExprSimplifyResult::Original(args));
+        }
+        let ast = ParserContext::default()
+            .parse_pattern(pattern)?
+            .transform_ast()?;
+        Ok(ExprSimplifyResult::Simplified(
+            ast.into_term_expr(column.clone()),
+        ))
+    }
+
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
+        let scalar_pattern = match &args.args[1] {
+            ColumnarValue::Scalar(
+                ScalarValue::Utf8(p) | ScalarValue::Utf8View(p) | ScalarValue::LargeUtf8(p),
+            ) => Some(p.clone()),
+            ColumnarValue::Scalar(v) => {
+                return Err(DataFusionError::Execution(format!(
+                    "unsupported datatype {}",
+                    v.data_type()
+                )));
+            }
+            ColumnarValue::Array(_) => None,
+        };
         let [data_column, patterns] = extract_args(self.name(), &args)?;
 
         if data_column.is_empty() {
@@ -84,23 +129,61 @@ impl Function for MatchesFunction {
             ))));
         }
 
-        // Safety: both length and type are checked before
-        let pattern = match patterns.data_type() {
-            DataType::Utf8View => patterns.as_string_view().value(0),
-            DataType::Utf8 => patterns.as_string::<i32>().value(0),
-            DataType::LargeUtf8 => patterns.as_string::<i64>().value(0),
+        match scalar_pattern {
+            Some(Some(pattern)) => self.eval(data_column, &pattern, &Self::session_state()),
+            Some(None) => Ok(ColumnarValue::Array(new_null_array(
+                &DataType::Boolean,
+                data_column.len(),
+            ))),
+            None => self.eval_per_row(data_column, &patterns),
+        }
+    }
+}
+
+impl MatchesFunction {
+    /// Evaluates each distinct pattern once over the rows that carry it.
+    fn eval_per_row(&self, data: ArrayRef, patterns: &ArrayRef) -> DfResult<ColumnarValue> {
+        let patterns: Vec<Option<&str>> = match patterns.data_type() {
+            DataType::Utf8View => patterns.as_string_view().iter().collect(),
+            DataType::Utf8 => patterns.as_string::<i32>().iter().collect(),
+            DataType::LargeUtf8 => patterns.as_string::<i64>().iter().collect(),
             t => {
                 return Err(DataFusionError::Execution(format!(
                     "unsupported datatype {t}"
                 )));
             }
         };
-        self.eval(data_column, pattern)
+        let mut groups: HashMap<&str, Vec<u32>> = HashMap::new();
+        for (row, pattern) in patterns.iter().enumerate() {
+            if let Some(pattern) = pattern {
+                groups.entry(pattern).or_default().push(row as u32);
+            }
+        }
+        let session_state = Self::session_state();
+        let mut result = vec![None; data.len()];
+        for (pattern, rows) in groups {
+            let selected = take(&data, &UInt32Array::from(rows.clone()), None)?;
+            let matched = self
+                .eval(selected, pattern, &session_state)?
+                .into_array(rows.len())?;
+            let matched = matched.as_boolean();
+            for (i, row) in rows.into_iter().enumerate() {
+                result[row as usize] = matched.is_valid(i).then(|| matched.value(i));
+            }
+        }
+        Ok(ColumnarValue::Array(Arc::new(BooleanArray::from(result))))
     }
-}
 
-impl MatchesFunction {
-    fn eval(&self, data_array: ArrayRef, pattern: &str) -> DfResult<ColumnarValue> {
+    fn session_state() -> SessionState {
+        SessionStateBuilder::new().with_default_features().build()
+    }
+
+    fn eval(
+        &self,
+        data_array: ArrayRef,
+        pattern: &str,
+        session_state: &SessionState,
+    ) -> DfResult<ColumnarValue> {
         let data_type = data_array.data_type();
         if !data_type.is_string() {
             return Err(DataFusionError::Execution(format!(
@@ -112,14 +195,13 @@ impl MatchesFunction {
         let raw_ast = parser_context.parse_pattern(pattern)?;
         let ast = raw_ast.transform_ast()?;
 
-        let like_expr = ast.into_like_expr(col_name, data_type);
+        let term_expr = ast.into_term_expr(logical_expr::col(col_name));
         let input_schema = Self::input_schema(data_type);
-        let session_state = SessionStateBuilder::new().with_default_features().build();
         let planner = DefaultPhysicalPlanner::default();
         let physical_expr = planner.create_physical_expr(
-            &like_expr,
+            &term_expr,
             &input_schema,
-            &session_state,
+            session_state,
             &PhysicalPlanningContext::default(),
         )?;
 
@@ -170,10 +252,10 @@ enum BinaryOp {
 }
 
 impl PatternAst {
-    fn into_like_expr(self, column: &str, data_type: &DataType) -> Expr {
+    fn into_term_expr(self, column: Expr) -> Expr {
         match self {
             PatternAst::Literal { op, pattern } => {
-                let expr = Self::convert_literal(column, &pattern, data_type);
+                let expr = Self::convert_literal(column, &pattern);
                 match op {
                     UnaryOp::Must => expr,
                     UnaryOp::Optional => expr,
@@ -186,7 +268,7 @@ impl PatternAst {
                 }
                 let exprs = children
                     .into_iter()
-                    .map(|child| child.into_like_expr(column, data_type));
+                    .map(|child| child.into_term_expr(column.clone()));
                 // safety: children is not empty
                 match op {
                     BinaryOp::And => exprs.reduce(Expr::and).unwrap(),
@@ -194,7 +276,7 @@ impl PatternAst {
                 }
             }
             PatternAst::Group { op, child } => {
-                let child = child.into_like_expr(column, data_type);
+                let child = child.into_term_expr(column);
                 match op {
                     UnaryOp::Must => child,
                     UnaryOp::Optional => child,
@@ -204,14 +286,14 @@ impl PatternAst {
         }
     }
 
-    fn convert_literal(column: &str, pattern: &str, data_type: &DataType) -> Expr {
-        let pattern = Some(format!("%{}%", crate::utils::escape_like_pattern(pattern)));
-        let pattern = match data_type {
-            DataType::Utf8View => ScalarValue::Utf8View(pattern),
-            DataType::LargeUtf8 => ScalarValue::LargeUtf8(pattern),
-            _ => ScalarValue::Utf8(pattern),
-        };
-        logical_expr::col(column).like(Expr::Literal(pattern, None))
+    /// A leaf matches whole words regardless of case, the way search queries
+    /// read, so it is the same predicate as `matches_term(lower(col), ..)`.
+    fn convert_literal(column: Expr, pattern: &str) -> Expr {
+        let matches_term = create_udf(Arc::new(MatchesTermFunction::default()));
+        matches_term.call(vec![
+            datafusion::functions::string::expr_fn::lower(column),
+            logical_expr::lit(pattern.to_lowercase()),
+        ])
     }
 
     /// Transform this AST with preset rules to make it correct.
@@ -1318,7 +1400,7 @@ mod test {
             ] {
                 let expected: ArrayRef = Arc::new(BooleanArray::from(expected));
                 let actual = function
-                    .eval(input.clone(), pattern)
+                    .eval(input.clone(), pattern, &MatchesFunction::session_state())
                     .unwrap()
                     .to_array(3)
                     .unwrap();
@@ -1446,5 +1528,109 @@ mod test {
             let expected: ArrayRef = Arc::new(BooleanArray::from(expected));
             assert_eq!(expected.as_ref(), actual.as_ref(), "{pattern}");
         }
+    }
+
+    #[test]
+    fn matches_whole_words_ignoring_case() {
+        let input: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("terror"),
+            Some("Error: disk"),
+            Some("error2"),
+            Some("connection refused"),
+            None,
+        ]));
+        let f = MatchesFunction::default();
+        for (pattern, expected) in [
+            (
+                "err",
+                vec![Some(false), Some(false), Some(false), Some(false), None],
+            ),
+            (
+                "ERROR",
+                vec![Some(false), Some(true), Some(false), Some(false), None],
+            ),
+            (
+                "error2",
+                vec![Some(false), Some(false), Some(true), Some(false), None],
+            ),
+            (
+                "\"Connection Refused\"",
+                vec![Some(false), Some(false), Some(false), Some(true), None],
+            ),
+            (
+                "-error",
+                vec![Some(true), Some(false), Some(true), Some(true), None],
+            ),
+        ] {
+            let expected: ArrayRef = Arc::new(BooleanArray::from(expected));
+            let actual = f
+                .eval(input.clone(), pattern, &MatchesFunction::session_state())
+                .unwrap()
+                .to_array(5)
+                .unwrap();
+            assert_eq!(expected.as_ref(), actual.as_ref(), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn matches_uses_each_row_pattern() {
+        let body: ArrayRef = Arc::new(StringArray::from(vec!["error", "failed", "error"]));
+        let pattern: ArrayRef =
+            Arc::new(StringArray::from(vec![Some("error"), Some("failed"), None]));
+        let args = ScalarFunctionArgs {
+            args: vec![ColumnarValue::Array(body), ColumnarValue::Array(pattern)],
+            arg_fields: vec![],
+            number_rows: 3,
+            return_field: Arc::new(Field::new("x", DataType::Boolean, true)),
+            config_options: Arc::new(ConfigOptions::new()),
+        };
+        let actual = MatchesFunction::default()
+            .invoke_with_args(args)
+            .and_then(|x| x.to_array(3))
+            .unwrap();
+        let expected: ArrayRef = Arc::new(BooleanArray::from(vec![Some(true), Some(true), None]));
+        assert_eq!(expected.as_ref(), actual.as_ref());
+    }
+
+    #[test]
+    fn simplify_expands_literal_pattern_into_matches_term() {
+        use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
+
+        let args = vec![
+            logical_expr::col("body"),
+            logical_expr::lit("error -timeout"),
+        ];
+        let ExprSimplifyResult::Simplified(expr) = create_udf(Arc::new(MatchesFunction::default()))
+            .simplify(args, &SimplifyContext::default())
+            .unwrap()
+        else {
+            panic!("literal pattern is not expanded");
+        };
+        assert_eq!(
+            expr.to_string(),
+            "NOT matches_term(lower(body), Utf8(\"timeout\")) AND matches_term(lower(body), Utf8(\"error\"))"
+        );
+
+        let args = vec![logical_expr::col("body"), logical_expr::col("pattern")];
+        assert!(matches!(
+            create_udf(Arc::new(MatchesFunction::default()))
+                .simplify(args, &SimplifyContext::default())
+                .unwrap(),
+            ExprSimplifyResult::Original(_)
+        ));
+
+        let volatile = logical_expr::when(
+            datafusion::functions::math::expr_fn::random().lt(logical_expr::lit(0.5)),
+            logical_expr::lit("error"),
+        )
+        .otherwise(logical_expr::lit("timeout"))
+        .unwrap();
+        let args = vec![volatile, logical_expr::lit("error AND timeout")];
+        assert!(matches!(
+            create_udf(Arc::new(MatchesFunction::default()))
+                .simplify(args, &SimplifyContext::default())
+                .unwrap(),
+            ExprSimplifyResult::Original(_)
+        ));
     }
 }

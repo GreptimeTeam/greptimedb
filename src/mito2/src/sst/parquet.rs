@@ -4344,8 +4344,7 @@ mod tests {
         assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 2);
         assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 100);
 
-        // Test 2: Filter by text_tantivy field using matches (tantivy backend)
-        // Expected: RG 2 and RG 3 (rows 100-200) which have "lazy" in query
+        // Test 2: Tantivy blobs no longer prune, so every row group is kept.
         let preds = vec![Expr::ScalarFunction(ScalarFunction {
             args: vec![col("text_tantivy"), "lazy".lit()],
             func: matches_func(),
@@ -4381,16 +4380,9 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        // Verify selection contains RG 2 and RG 3 (text_tantivy="lazy dog")
-        assert_eq!(selection.row_group_count(), 2);
-        assert_eq!(50, selection.get(2).unwrap().row_count());
-        assert_eq!(50, selection.get(3).unwrap().row_count());
-
-        // Verify filtering metrics
-        assert_eq!(metrics.filter_metrics.rg_total, 4);
-        assert_eq!(metrics.filter_metrics.rg_minmax_filtered, 0);
-        assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 2);
-        assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 100);
+        assert!(fulltext_applier.is_none());
+        assert_eq!(selection.row_group_count(), 4);
+        assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 0);
     }
 
     /// Builds the fulltext bloom applier for `preds` and returns the row groups the reader

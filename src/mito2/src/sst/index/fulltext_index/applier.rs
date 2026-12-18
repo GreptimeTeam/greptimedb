@@ -25,7 +25,6 @@ use datatypes::schema::{FulltextBackend, FulltextOptions};
 use index::bloom_filter::applier::{BloomFilterApplier, InListPredicate};
 use index::bloom_filter::reader::{BloomFilterReadMetrics, BloomFilterReaderImpl};
 use index::fulltext_index::Config;
-use index::fulltext_index::search::{FulltextIndexSearcher, RowId, TantivyFulltextIndexSearcher};
 use index::target::IndexTarget;
 use object_store::ObjectStore;
 use puffin::puffin_manager::cache::PuffinMetadataCacheRef;
@@ -47,10 +46,10 @@ use crate::error::{
 use crate::metrics::INDEX_APPLY_ELAPSED;
 use crate::sst::file::RegionIndexId;
 use crate::sst::index::column::fulltext_target_options;
+use crate::sst::index::fulltext_index::INDEX_BLOB_TYPE_BLOOM;
 use crate::sst::index::fulltext_index::applier::builder::{FulltextRequest, OrBranchLeaf};
-use crate::sst::index::fulltext_index::{INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_TANTIVY};
 use crate::sst::index::puffin_manager::{
-    PuffinManagerFactory, SstPuffinBlob, SstPuffinDir, SstPuffinManager, SstPuffinReader,
+    PuffinManagerFactory, SstPuffinBlob, SstPuffinManager, SstPuffinReader,
 };
 use crate::sst::index::{TYPE_FULLTEXT_INDEX, trigger_index_background_download};
 
@@ -63,12 +62,6 @@ pub struct FulltextIndexApplyMetrics {
     pub apply_elapsed: std::time::Duration,
     /// Number of blob cache misses.
     pub blob_cache_miss: usize,
-    /// Number of directory cache hits.
-    pub dir_cache_hit: usize,
-    /// Number of directory cache misses.
-    pub dir_cache_miss: usize,
-    /// Elapsed time to initialize directory data.
-    pub dir_init_elapsed: std::time::Duration,
     /// Metrics for bloom filter reads.
     pub bloom_filter_read_metrics: BloomFilterReadMetrics,
 }
@@ -78,9 +71,6 @@ impl std::fmt::Debug for FulltextIndexApplyMetrics {
         let Self {
             apply_elapsed,
             blob_cache_miss,
-            dir_cache_hit,
-            dir_cache_miss,
-            dir_init_elapsed,
             bloom_filter_read_metrics,
         } = self;
 
@@ -93,15 +83,6 @@ impl std::fmt::Debug for FulltextIndexApplyMetrics {
 
         if *blob_cache_miss > 0 {
             write!(f, ", \"blob_cache_miss\":{}", blob_cache_miss)?;
-        }
-        if *dir_cache_hit > 0 {
-            write!(f, ", \"dir_cache_hit\":{}", dir_cache_hit)?;
-        }
-        if *dir_cache_miss > 0 {
-            write!(f, ", \"dir_cache_miss\":{}", dir_cache_miss)?;
-        }
-        if !dir_init_elapsed.is_zero() {
-            write!(f, ", \"dir_init_elapsed\":\"{:?}\"", dir_init_elapsed)?;
         }
         write!(
             f,
@@ -119,27 +100,10 @@ impl FulltextIndexApplyMetrics {
         self.apply_elapsed.is_zero()
     }
 
-    /// Collects metrics from a directory read operation.
-    pub fn collect_dir_metrics(
-        &mut self,
-        elapsed: std::time::Duration,
-        dir_metrics: puffin::puffin_manager::DirMetrics,
-    ) {
-        self.dir_init_elapsed += elapsed;
-        if dir_metrics.cache_hit {
-            self.dir_cache_hit += 1;
-        } else {
-            self.dir_cache_miss += 1;
-        }
-    }
-
     /// Merges another metrics into this one.
     pub fn merge_from(&mut self, other: &Self) {
         self.apply_elapsed += other.apply_elapsed;
         self.blob_cache_miss += other.blob_cache_miss;
-        self.dir_cache_hit += other.dir_cache_hit;
-        self.dir_cache_miss += other.dir_cache_miss;
-        self.dir_init_elapsed += other.dir_init_elapsed;
         self.bloom_filter_read_metrics
             .merge_from(&other.bloom_filter_read_metrics);
     }
@@ -265,138 +229,6 @@ impl FulltextIndexApplier {
         expected.backend == actual.backend
             && expected.case_sensitive == actual.case_sensitive
             && (expected.backend == FulltextBackend::Bloom || expected.analyzer == actual.analyzer)
-    }
-}
-
-impl FulltextIndexApplier {
-    /// Applies fine-grained fulltext index to the specified SST file.
-    /// Returns the row ids that match the queries.
-    ///
-    /// # Arguments
-    /// * `file_id` - The region file ID to apply predicates to
-    /// * `file_size_hint` - Optional hint for file size to avoid extra metadata reads
-    /// * `requests` - Compatible requests for this SST
-    /// * `metrics` - Optional mutable reference to collect metrics on demand
-    #[tracing::instrument(
-        skip_all,
-        fields(file_id = %file_id)
-    )]
-    pub async fn apply_fine(
-        &self,
-        file_id: RegionIndexId,
-        file_size_hint: Option<u64>,
-        requests: &BTreeMap<IndexTarget, FulltextRequest>,
-        mut metrics: Option<&mut FulltextIndexApplyMetrics>,
-    ) -> Result<Option<BTreeSet<RowId>>> {
-        let apply_start = Instant::now();
-
-        let mut row_ids: Option<BTreeSet<RowId>> = None;
-        for (target, request) in requests.iter() {
-            // Tantivy tokens don't follow `matches_term` boundaries, e.g. `SimpleTokenizer`
-            // keeps "错误error日志" as one token, so terms, patterns and `OR` groups are
-            // left to the bloom backend.
-            if request.queries.is_empty() {
-                continue;
-            }
-
-            let Some(result) = self
-                .apply_fine_one_column(
-                    file_size_hint,
-                    file_id,
-                    target,
-                    request,
-                    metrics.as_deref_mut(),
-                )
-                .await?
-            else {
-                continue;
-            };
-
-            if let Some(ids) = row_ids.as_mut() {
-                ids.retain(|id| result.contains(id));
-            } else {
-                row_ids = Some(result);
-            }
-
-            if let Some(ids) = row_ids.as_ref()
-                && ids.is_empty()
-            {
-                break;
-            }
-        }
-
-        // Record elapsed time to histogram and collect metrics if requested
-        let elapsed = apply_start.elapsed();
-        INDEX_APPLY_ELAPSED
-            .with_label_values(&[TYPE_FULLTEXT_INDEX])
-            .observe(elapsed.as_secs_f64());
-
-        if let Some(m) = metrics {
-            m.apply_elapsed += elapsed;
-        }
-
-        Ok(row_ids)
-    }
-
-    async fn apply_fine_one_column(
-        &self,
-        file_size_hint: Option<u64>,
-        file_id: RegionIndexId,
-        target: &IndexTarget,
-        request: &FulltextRequest,
-        metrics: Option<&mut FulltextIndexApplyMetrics>,
-    ) -> Result<Option<BTreeSet<RowId>>> {
-        let target_key = target.encode();
-        let blob_key = format!("{INDEX_BLOB_TYPE_TANTIVY}-{target_key}");
-        let dir = self
-            .index_source
-            .dir(file_id, &blob_key, file_size_hint, metrics)
-            .await?;
-
-        let dir = match &dir {
-            Some(dir) => dir,
-            None => {
-                return Ok(None);
-            }
-        };
-
-        let config = Config::from_blob_metadata(dir.metadata()).context(ApplyFulltextIndexSnafu)?;
-        // JSON path fulltext settings can change after the SST is written. Check the rebuilt
-        // Tantivy index's analyzer and case sensitivity against the query before pruning rows.
-        if matches!(target, IndexTarget::JsonPath(_))
-            && !self.expected_options.get(target).is_some_and(|options| {
-                options.backend == FulltextBackend::Tantivy
-                    && super::fulltext_config(options) == config
-            })
-        {
-            return Ok(None);
-        }
-        let path = dir.path();
-
-        let searcher =
-            TantivyFulltextIndexSearcher::new(path, config).context(ApplyFulltextIndexSnafu)?;
-        let mut row_ids: Option<BTreeSet<RowId>> = None;
-
-        for query in &request.queries {
-            let result = searcher
-                .search(&query.0)
-                .await
-                .context(ApplyFulltextIndexSnafu)?;
-
-            if let Some(ids) = row_ids.as_mut() {
-                ids.retain(|id| result.contains(id));
-            } else {
-                row_ids = Some(result);
-            }
-
-            if let Some(ids) = row_ids.as_ref()
-                && ids.is_empty()
-            {
-                break;
-            }
-        }
-
-        Ok(row_ids)
     }
 }
 
@@ -797,58 +629,6 @@ impl IndexSource {
                     let res = reader.blob(key).await;
                     match res {
                         Ok(blob) => Ok(Some((reader.file_key(), blob))),
-                        Err(err) if err.is_blob_not_found() => Ok(None),
-                        Err(err) => Err(err).context(PuffinReadBlobSnafu),
-                    }
-                }
-            }
-        }
-    }
-
-    /// Returns the directory with the specified key from local cache or remote store.
-    ///
-    /// Returns `None` if the directory is not found.
-    async fn dir(
-        &self,
-        file_id: RegionIndexId,
-        key: &str,
-        file_size_hint: Option<u64>,
-        mut metrics: Option<&mut FulltextIndexApplyMetrics>,
-    ) -> Result<Option<GuardWithMetadata<SstPuffinDir>>> {
-        let (reader, fallbacked) = self.ensure_reader(file_id, file_size_hint).await?;
-
-        // Track cache miss if fallbacked to remote
-        if fallbacked && let Some(m) = &mut metrics {
-            m.blob_cache_miss += 1;
-        }
-
-        let start = metrics.as_ref().map(|_| Instant::now());
-        let res = reader.dir(key).await;
-        match res {
-            Ok((dir, dir_metrics)) => {
-                if let Some(m) = metrics {
-                    // Safety: start is Some when metrics is Some
-                    m.collect_dir_metrics(start.unwrap().elapsed(), dir_metrics);
-                }
-                Ok(Some(dir))
-            }
-            Err(err) if err.is_blob_not_found() => Ok(None),
-            Err(err) => {
-                if fallbacked {
-                    Err(err).context(PuffinReadBlobSnafu)
-                } else {
-                    warn!(err; "An unexpected error occurred while reading the cached index file. Fallback to remote index file.");
-                    let reader = self.build_remote(file_id, file_size_hint).await?;
-                    let start = metrics.as_ref().map(|_| Instant::now());
-                    let res = reader.dir(key).await;
-                    match res {
-                        Ok((dir, dir_metrics)) => {
-                            if let Some(m) = metrics {
-                                // Safety: start is Some when metrics is Some
-                                m.collect_dir_metrics(start.unwrap().elapsed(), dir_metrics);
-                            }
-                            Ok(Some(dir))
-                        }
                         Err(err) if err.is_blob_not_found() => Ok(None),
                         Err(err) => Err(err).context(PuffinReadBlobSnafu),
                     }
