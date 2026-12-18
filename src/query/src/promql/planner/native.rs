@@ -2114,9 +2114,9 @@ impl PromPlanner {
                     grid,
                 )));
             }
-            // One scan does not prove its region holds every contribution a cross-series consumer
-            // needs.
-            if required_placement && !multi_input {
+            // One bare scan does not prove its region holds every contribution a cross-series
+            // consumer needs; a per-source input reads frames from every region above the merge.
+            if required_placement && !multi_input && !per_source_inputs {
                 return Ok(declined("cross_series_consumer_over_one_scan"));
             }
         }

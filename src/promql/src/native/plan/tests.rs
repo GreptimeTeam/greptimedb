@@ -496,13 +496,12 @@ fn a_parameterized_window_reads_its_parameter_across_series() {
     );
 }
 
-/// A parameter that reads no data answers every partition alike, so the fold reads what its input
-/// does: it runs where the input is read, and a gather above it cuts it out as a segment of its own
-/// so the gather keeps every series while the fold keeps the scan width of its region.
+/// A parameter that reads no data is still read from the fold's parameter chunks, so the fold is
+/// not region-local: `time() / 120` needs the whole vector in one partition like any per-point φ.
 #[test]
-fn a_data_free_parameter_window_is_region_local_and_cuts_out_of_a_gather() {
+fn a_data_free_parameter_window_reads_across_series() {
     let out = grid(0, 60_000, 4);
-    let data_free_parameter = || NativeNode {
+    let parameter = NativeNode {
         expr: NativeExpr::Binary {
             left: Box::new(NativeNode {
                 expr: NativeExpr::EvalTime { date: None },
@@ -513,70 +512,22 @@ fn a_data_free_parameter_window_is_region_local_and_cuts_out_of_a_gather() {
         },
         output: NativeType::Scalar(Arc::clone(&out)),
     };
-    let fold = || parameterized_window_on(input(), Arc::clone(&out), data_free_parameter());
-    let node = fold();
+    let node = parameterized_window_on(input(), Arc::clone(&out), parameter);
     assert!(
-        !reads_across_series(&node),
-        "a parameter that reads no data needs no gather"
+        reads_across_series(&node),
+        "a parameter that reads no data is still folded per point"
     );
     assert!(
         matches!(
             crate::extension_plan::input_locality(&node),
-            InputLocality::PartitionLocal
+            InputLocality::SinglePartition
         ),
-        "the fold answers each series on its own"
+        "a per-point fold needs every series in one partition"
     );
-    assert!(crate::native::segment::region_local_segment(&node));
-
-    // A gather above the fold keeps only itself: the fold becomes a segment of its own, and a
-    // pointwise wrapper around the fold is cut with it rather than hidden from the cut.
-    let ranking = |inner: NativeNode| NativeNode {
-        expr: NativeExpr::Vector {
-            input: Box::new(inner),
-            op: BoundVectorOp::TopK {
-                k: 1.0,
-                top: true,
-                group: Grouping::By(Arc::from([])),
-            },
-        },
-        output: evaluated(fields(0), Arc::clone(&out)),
-    };
-    for (shape, tree, wrapped) in [
-        ("a ranking", ranking(fold()), false),
-        ("a map under a ranking", ranking(map_over(fold())), true),
-    ] {
-        let segment = crate::native::segment::cut_segments(&tree, false);
-        assert_eq!(1, segment.cut.len(), "{shape}: {:?}", segment.cut);
-        assert!(segment.sources.is_empty(), "{shape}");
-        let cut = &segment.cut[0];
-        assert_eq!(
-            wrapped,
-            matches!(cut.expr, NativeExpr::Map { .. }),
-            "{shape}: the cut is the fold alone or the map around it"
-        );
-        assert!(
-            cut.any(&|node| matches!(node.expr, NativeExpr::ParameterizedWindow { .. })),
-            "{shape}: the cut carries the fold"
-        );
-        assert_eq!(
-            vec![0],
-            cut.inputs()
-                .iter()
-                .map(|input| input.source_index)
-                .collect::<Vec<_>>(),
-            "{shape}: the cut reads the one scan"
-        );
-        let NativeExpr::Vector { input, .. } = &segment.node.expr else {
-            panic!(
-                "{shape}: the gather stays in the parent: {:?}",
-                segment.node.expr
-            );
-        };
-        assert!(
-            matches!(&input.expr, NativeExpr::Input(bound) if bound.source_index == 0),
-            "{shape}: the parent reads the cut in the fold's place"
-        );
-    }
+    assert!(
+        !crate::native::segment::region_local_segment(&node),
+        "a per-point fold must not run inside a region"
+    );
 }
 
 /// A literal hands over no chunk, so the fold would wait for a `φ` that never arrives.

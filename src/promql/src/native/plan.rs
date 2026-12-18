@@ -1585,9 +1585,10 @@ fn single_metric_name(node: &NativeNode, source_metrics: &[Option<Arc<str>>]) ->
 /// Whether `node` reads the whole input vector at a point rather than one series at a time.
 ///
 /// Aggregates, vector-vector binaries, sets, `info`, vector operations, `scalar()`, per-point
-/// `topk`/histogram functions and `Merge` do; so does a window over an input that may hand over
-/// fragments of one label set. A region-side placement and the native route's admission both ask
-/// this and must agree, so it passes no source facts to [`unifies_its_own_contributions`].
+/// `topk`/histogram/aggregate/window operations and `Merge` do; so does a window over an input
+/// that may hand over fragments of one label set. A region-side placement and the native route's
+/// admission both ask this and must agree, so it passes no source facts to
+/// [`unifies_its_own_contributions`].
 pub fn reads_across_series(node: &NativeNode) -> bool {
     match &node.expr {
         NativeExpr::Input(_) | NativeExpr::Scalar(_) | NativeExpr::EvalTime { .. } => false,
@@ -1612,17 +1613,9 @@ pub fn reads_across_series(node: &NativeNode) -> bool {
                 true
             }
         }
-        NativeExpr::ParameterizedTopK { .. } | NativeExpr::ParameterizedHistogram { .. } => true,
-        // A window folding a parameter read from a whole vector needs that vector gathered. A
-        // parameter that reads no data answers the same value in every partition, so the fold
-        // reads only what its input does.
-        NativeExpr::ParameterizedWindow {
-            input, parameter, ..
-        } => {
-            !parameter.is_data_free()
-                || matches!(unifies_its_own_contributions(input, &[], &[]), Some(false))
-                || reads_across_series(input)
-        }
+        NativeExpr::ParameterizedTopK { .. }
+        | NativeExpr::ParameterizedHistogram { .. }
+        | NativeExpr::ParameterizedWindow { .. } => true,
         NativeExpr::Aggregate { .. }
         | NativeExpr::ParameterizedAggregate { .. }
         | NativeExpr::Vector { .. }
