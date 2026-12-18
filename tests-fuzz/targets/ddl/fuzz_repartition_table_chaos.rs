@@ -54,7 +54,7 @@ use tests_fuzz::utils::cluster_info::{
 use tests_fuzz::utils::network_chaos::{
     inject_datanode_metasrv_network_partition, recover_network_chaos,
 };
-use tests_fuzz::utils::procedure::procedure_state as fetch_procedure_state_json;
+use tests_fuzz::utils::procedure::{self, ProcedureTerminalState};
 use tests_fuzz::utils::retry::retry_with_backoff;
 use tests_fuzz::utils::{
     Connections, GT_FUZZ_CLUSTER_NAME, GT_FUZZ_CLUSTER_NAMESPACE, get_fuzz_override,
@@ -117,12 +117,6 @@ impl Arbitrary<'_> for FuzzInput {
             chaos_hold_secs,
         })
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProcedureTerminalState {
-    Done,
-    Failed,
 }
 
 fn generate_create_expr<R: Rng + 'static>(
@@ -345,15 +339,8 @@ async fn fetch_procedure_state(
     ctx: &FuzzContext,
     procedure_id: &str,
 ) -> Result<Option<ProcedureTerminalState>> {
-    let output = fetch_procedure_state_json(&ctx.greptime, procedure_id).await;
-
-    Ok(if output.contains("Done") {
-        Some(ProcedureTerminalState::Done)
-    } else if output.contains("Failed") {
-        Some(ProcedureTerminalState::Failed)
-    } else {
-        None
-    })
+    let output = procedure::procedure_state(&ctx.greptime, procedure_id).await;
+    Ok(procedure::parse_procedure_terminal_state(&output))
 }
 
 async fn wait_for_procedure_terminal_state(

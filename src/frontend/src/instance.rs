@@ -86,16 +86,16 @@ use query::metrics::OnDone;
 use query::parser::{PromQuery, QueryStatement};
 use query::query_engine::DescribeResult;
 use query::query_engine::options::{QueryOptions, validate_catalog_and_schema};
-use servers::batcher::logical_table::LogicalTablePendingRowsBatcher;
-use servers::error::{self as server_error, AuthSnafu, ExecuteQuerySnafu};
-use servers::interceptor::{
+use servers_api::batcher::logical_table::LogicalTablePendingRowsBatcher;
+use servers_api::error::{self as server_error, AuthSnafu, ExecuteQuerySnafu};
+use servers_api::interceptor::{
     PromQueryInterceptor, PromQueryInterceptorRef, SqlQueryInterceptor, SqlQueryInterceptorRef,
 };
-use servers::prometheus_handler::{
+use servers_api::prometheus_handler::{
     ParsedPromQuery, PrometheusHandler, resolve_schema_from_matchers,
 };
-use servers::query_handler::sql::SqlQueryHandler;
-use servers::request_memory_limiter::ServerMemoryLimiter;
+use servers_api::query_handler::sql::SqlQueryHandler;
+use servers_api::request_memory_limiter::ServerMemoryLimiter;
 use session::context::{Channel, MetricDiscoveryScope, QueryContextRef};
 use session::table_name::table_idents_to_full_name;
 use snafu::prelude::*;
@@ -135,8 +135,8 @@ fn deduplicate_permission_targets(targets: PermissionTableTargets) -> Permission
 }
 
 /// The frontend instance contains necessary components, and implements many
-/// traits, like [`servers::query_handler::grpc::GrpcQueryHandler`],
-/// [`servers::query_handler::sql::SqlQueryHandler`], etc.
+/// traits, like [`servers_api::query_handler::grpc::GrpcQueryHandler`],
+/// [`servers_api::query_handler::sql::SqlQueryHandler`], etc.
 #[derive(Clone)]
 pub struct Instance {
     server_memory_limiter: ServerMemoryLimiter,
@@ -251,6 +251,21 @@ impl Instance {
         self.promql_rollup_cache.as_ref()
     }
 
+    /// Adds one span to an enabled rollup cache for tests of the reset endpoint.
+    #[cfg(feature = "testing")]
+    pub fn seed_promql_rollup_cache(&self) {
+        use common_recordbatch::RecordBatches;
+
+        use crate::promql_query_cache::Fill;
+        use crate::promql_query_cache::test_support::{identity, span};
+
+        let cache = self.promql_rollup_cache().expect("rollup cache is enabled");
+        cache.publish(
+            &Arc::new(identity()),
+            Fill::new(span(0, 5), RecordBatches::empty()),
+        );
+    }
+
     /// Empties this frontend's local rollup cache.
     ///
     /// The cache is process-local. This does not affect other frontends, source
@@ -266,7 +281,8 @@ impl Instance {
         self.suspend.clone()
     }
 
-    pub(crate) fn is_suspended(&self) -> bool {
+    /// Returns whether the frontend has suspended request handling.
+    pub fn is_suspended(&self) -> bool {
         self.suspend.load(atomic::Ordering::Relaxed)
     }
 }
@@ -908,7 +924,7 @@ impl Instance {
         query: &str,
         query_ctx: QueryContextRef,
     ) -> Result<Vec<Output>> {
-        use servers::query_handler::sql::{
+        use servers_api::query_handler::sql::{
             MAX_LOGICAL_TABLE_DDL_BYTES, MAX_LOGICAL_TABLE_DDL_STATEMENTS,
         };
         ensure!(!self.is_suspended(), error::SuspendedSnafu);
@@ -1991,9 +2007,9 @@ impl Instance {
 impl PrometheusHandler for Instance {
     async fn query_exemplars(
         &self,
-        query: servers::exemplar::query::Query,
+        query: servers_api::exemplar::query::Query,
         ctx: QueryContextRef,
-    ) -> server_error::Result<Vec<servers::exemplar::query::Series>> {
+    ) -> server_error::Result<Vec<servers_api::exemplar::query::Series>> {
         self.query_exemplars_inner(query, ctx).await
     }
 
@@ -2112,7 +2128,7 @@ impl PrometheusHandler for Instance {
 
                 let output = CancellableFuture::new(query_fut, ticket.cancellation_handle.clone())
                     .await
-                    .map_err(|_| servers::error::CancelledSnafu.build())?
+                    .map_err(|_| servers_api::error::CancelledSnafu.build())?
                     .map_err(BoxedError::new)
                     .context(ExecuteQuerySnafu)?;
                 map_query_output(output)
@@ -2143,6 +2159,20 @@ impl PrometheusHandler for Instance {
             unreachable!("query is parsed from promql")
         };
         interceptor.pre_execute(query.query(), &eval_stmt.expr, None, query_ctx)
+    }
+
+    async fn uses_fused_series_planner(
+        &self,
+        query_ctx: &QueryContextRef,
+    ) -> server_error::Result<bool> {
+        query::promql::planner::native_promql_resolved(
+            query_ctx,
+            self.query_engine
+                .engine_state()
+                .experimental_native_promql(),
+        )
+        .map_err(BoxedError::new)
+        .context(ExecuteQuerySnafu)
     }
 
     async fn check_query_permission(
@@ -8122,6 +8152,51 @@ mod tests {
             .collect::<Vec<_>>();
         tables.sort_unstable();
         tables
+    }
+
+    /// An instance whose engine-wide native PromQL default is `engine_default`.
+    async fn test_instance_with_native_promql_default(
+        engine_default: bool,
+    ) -> TestResult<Instance> {
+        let kv_backend = Arc::new(MemoryKvBackend::new());
+        let process_manager = Arc::new(ProcessManager::new("native-default".to_string(), None));
+        let catalog_manager = catalog::memory::MemoryCatalogManager::with_default_setup();
+        catalog_manager.register_process_list_table(process_manager.clone());
+        let mut options = FrontendOptions::default();
+        options.query.experimental_native_promql = engine_default;
+        FrontendBuilder::new(
+            options,
+            kv_backend.clone(),
+            test_cache_registry(kv_backend)?,
+            catalog_manager,
+            Arc::new(client::client_manager::NodeClients::default()),
+            Arc::new(NoopProcedureExecutor),
+            process_manager,
+        )
+        .try_build()
+        .await
+        .context(BuildFrontendSnafu)
+    }
+
+    /// The planner a statement will be planned on is what the query states over the engine-wide
+    /// default - the same resolution planning and discovery scoping read.
+    #[tokio::test]
+    async fn test_uses_fused_series_planner_follows_the_stated_value_and_the_default()
+    -> TestResult<()> {
+        let instance = test_instance_with_native_promql_default(true).await?;
+        let ctx = test_query_ctx(1);
+        assert!(instance.uses_fused_series_planner(&ctx).await.unwrap());
+
+        // A session `SET` states the option without any request hint.
+        let instance = test_instance_with_native_promql_default(false).await?;
+        let ctx = test_query_ctx(1);
+        ctx.configuration_parameter()
+            .set_query_option(NATIVE_PROMQL_OPTION, "true")
+            .unwrap();
+        assert!(ctx.extension(NATIVE_PROMQL_OPTION).is_none());
+        assert!(instance.uses_fused_series_planner(&ctx).await.unwrap());
+
+        Ok(())
     }
 
     /// A session `SET` turns the native route on without any request hint, so the scope has to be

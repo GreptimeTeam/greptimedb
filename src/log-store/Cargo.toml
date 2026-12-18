@@ -47,6 +47,7 @@ snafu.workspace = true
 store-api.workspace = true
 tokio.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }
+url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

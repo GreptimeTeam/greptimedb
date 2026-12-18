@@ -43,11 +43,11 @@ fn is_resources_exhausted(error: &DataFusionError) -> bool {
 }
 
 use super::{
-    BinaryRuntime, InputId, InputSlot, InstantRuntime, NativeChunk, NativeExecutionState,
-    NativeExecutor, NodeState, PairKernel, Reader, RetainedInput, RuntimeNode, RuntimeOp, Side,
-    SourceFacts, TreeBuilder, buffered_fields, buffered_time, evaluated_bytes, grid_chunk_bytes,
-    grid_end_ms, grid_position, map_chunk, map_workspace_bytes, raw_bytes, vector_series_with_k,
-    vector_workspace_bytes,
+    BinaryRuntime, HeldChunk, HeldInput, InputId, InputSlot, InstantRuntime, NativeChunk,
+    NativeExecutionState, NativeExecutor, NodeState, PairKernel, Reader, RetainedInput,
+    RuntimeNode, RuntimeOp, Side, SourceFacts, TreeBuilder, buffered_fields, buffered_time,
+    evaluated_bytes, grid_chunk_bytes, grid_end_ms, grid_position, map_chunk, map_workspace_bytes,
+    raw_bytes, vector_series_with_k, vector_workspace_bytes,
 };
 use crate::evaluated::EvaluatedChunk;
 use crate::extension_plan::FieldKind;
@@ -2080,6 +2080,9 @@ fn node_metrics(execution: &NativeExecutor) -> Vec<Weak<NodeMetrics>> {
                 input, parameter, ..
             }
             | RuntimeOp::ParameterizedAggregate {
+                input, parameter, ..
+            }
+            | RuntimeOp::ParameterizedWindow {
                 input, parameter, ..
             } => {
                 walk(input, out);
@@ -11614,6 +11617,655 @@ fn a_quantile_over_no_input_answers_nothing() {
         groups_of(&output)
     );
     assert_eq!(pool.reserved(), 0);
+}
+
+/// A window folding a φ read at every point folds its one anchored window with that point's φ: a
+/// window holding 1, 2 and 3 answers the φ-quantile of each point's φ.
+///
+/// The φ is a whole grid of scalars, which only arrives once the input ended: the raw samples are
+/// read first, held, and folded when the φ is installed. The pool is empty again afterwards.
+#[test]
+fn a_parameterized_window_folds_its_window_with_each_points_parameter() {
+    let out = grid(0, 1_000, 3);
+    // One series of 1, 2 and 3 at 0s, 1s and 2s; the window is anchored at 2s and 10s wide, so it
+    // holds all three samples at every point.
+    let schema = raw_schema();
+    let rows = [(0, 1.0), (1_000, 2.0), (2_000, 3.0)];
+    let chunk = raw_chunk(
+        &schema,
+        &rows.iter().map(|(ts, _)| *ts).collect::<Vec<_>>(),
+        &rows.iter().map(|(_, value)| *value).collect::<Vec<_>>(),
+        true,
+    );
+    let quantiles = [0.0, 0.5, 1.0];
+    // The φ of each point, read from a second source: 0, 0.5 and 1.
+    let phi = evaluated_chunk_of(
+        &evaluated_schema(Arc::clone(&out)),
+        metric(),
+        0,
+        quantiles.iter().map(|quantile| Some(*quantile)).collect(),
+        true,
+    );
+    let tree = NativeTree::try_new(parameterized_window(
+        input(),
+        RangeFunction::QuantileOverTime(0.0),
+        10_000,
+        Some(2_000),
+        scalar_of(evaluated_input_with_source_index(Arc::clone(&out), 1)),
+        Arc::clone(&out),
+    ))
+    .expect("the fixture is a legal tree");
+    let pool = bounded_pool(1 << 20);
+    let mut execution = executor(&tree, Arc::clone(&pool));
+    execution.push_evaluated(InputId::new(1), phi).unwrap();
+    execution.push_raw(InputId::new(0), chunk).unwrap();
+    let output = execution.finish().unwrap();
+    assert_eq!(pool.reserved(), 0, "the fold left the pool holding input");
+    // The window holds 1, 2 and 3 at every point, so only the point's φ decides its answer.
+    assert_eq!(
+        decided(&output),
+        vec![(0, Some(1.0)), (1, Some(2.0)), (2, Some(3.0))]
+    );
+}
+
+/// A window folding `function` whose parameter is read at each output grid point, as
+/// `quantile_over_time(scalar(a), m[5m])` is bound.
+fn parameterized_window(
+    inner: NativeNode,
+    function: RangeFunction,
+    range_ms: i64,
+    anchor_ms: Option<i64>,
+    parameter: NativeNode,
+    output_grid: Arc<EvalGrid>,
+) -> NativeNode {
+    let fields = inner
+        .output
+        .samples()
+        .expect("a window reads samples")
+        .fields
+        .clone();
+    let output = NativeType::Samples(Arc::new(SeriesSchema {
+        fields,
+        eval_grid: Some(Arc::clone(&output_grid)),
+    }));
+    NativeNode {
+        expr: NativeExpr::ParameterizedWindow {
+            input: Box::new(inner),
+            op: BoundWindow {
+                function,
+                window: RangeWindow {
+                    range_ms,
+                    offset_ms: 0,
+                    anchor_ms,
+                    modifier: None,
+                },
+                input_grid: None,
+                output_grid,
+            },
+            parameter: Box::new(parameter),
+        },
+        output,
+    }
+}
+
+/// The scalar a window reads its per-point φ from is still reserved when the values are built, so
+/// the pool has to admit them beside it. A pool that cannot refuses the query instead of letting
+/// the values take memory the scalar is charged for.
+#[test]
+fn a_parameterized_window_reserves_its_values_beside_the_scalar_they_are_read_from() {
+    let points = 4_096usize;
+    let grid = grid(0, 60_000, points as u64);
+    let schema = evaluated_schema(Arc::clone(&grid));
+    let raw = raw_schema();
+    let tree = NativeTree::try_new(parameterized_window(
+        input(),
+        RangeFunction::QuantileOverTime(0.5),
+        600_000,
+        None,
+        scalar_of(evaluated_input_with_source_index(Arc::clone(&grid), 1)),
+        Arc::clone(&grid),
+    ))
+    .expect("the fixture is a legal tree");
+    let parameter = evaluated_chunk_of(&schema, metric(), 0, vec![Some(0.5); points], true);
+    // What the node holds when it reads the values out of the scalar, and the values themselves.
+    let scalar = series_bytes(&parameter.series);
+    let values = points * std::mem::size_of::<Option<f64>>();
+    let run = |pool: Arc<dyn MemoryPool>| -> Result<Vec<EvaluatedChunk>, DataFusionError> {
+        let mut execution = executor(&tree, pool);
+        execution.push_raw(InputId::new(0), raw_chunk(&raw, &[0], &[1.0], true))?;
+        execution.push_evaluated(InputId::new(1), parameter.clone())?;
+        execution.finish()
+    };
+
+    // The peak the run asks for, measured with a pool that admits everything.
+    let watched = Arc::new(GrowCallPool::new(1 << 30));
+    let observed: Arc<dyn MemoryPool> = Arc::clone(&watched) as Arc<dyn MemoryPool>;
+    let chunks = run(observed).expect("the run fits an unbounded pool");
+    // The only sample of the series is in the window of the first ten points; the points beyond
+    // reach back before it and get no answer.
+    let expected = decided(&chunks);
+    assert_eq!(
+        expected.len(),
+        10,
+        "the fold answered {} points",
+        expected.len()
+    );
+    assert!(
+        expected.iter().all(|(_, value)| *value == Some(1.0)),
+        "a decided point is not the sample the window holds"
+    );
+    let peak = watched.peak();
+    // The values are charged beside the scalar series they are read from, which is still alive.
+    assert!(
+        peak >= scalar + values,
+        "the values were not reserved beside the scalar they are read from: {peak} bytes asked for, \
+         {} for the scalar and {values} for the values",
+        scalar
+    );
+
+    // One byte short of the peak: refused, and nothing is kept.
+    let short = bounded_pool(peak - 1);
+    let error = run(Arc::clone(&short)).expect_err("the run asked for more than it holds at once");
+    assert!(is_resources_exhausted(&error), "{error}");
+    assert_eq!(short.reserved(), 0, "a refused fold kept its input");
+
+    // Exactly the peak: the same complete answer.
+    let pool = bounded_pool(peak);
+    let chunks = run(Arc::clone(&pool)).expect("the peak is what the run holds");
+    assert_eq!(
+        decided(&chunks),
+        expected,
+        "the budgeted run answered differently"
+    );
+    drop(chunks);
+    assert_eq!(pool.reserved(), 0, "a complete run kept its input");
+}
+
+/// A parameterized window reads its input before the parameter it folds with can answer, so the
+/// chunks it reads wait in a queue. Folding one of them settles the node's reservation on what the
+/// evaluator keeps, and the chunks still waiting are charged beside it until their turn comes.
+#[test]
+fn a_parameterized_window_keeps_the_chunks_waiting_for_its_parameter_charged() {
+    let grid = grid(0, 1_000, 4);
+    let schema = raw_schema();
+    let phi = evaluated_chunk_of(
+        &evaluated_schema(Arc::clone(&grid)),
+        metric(),
+        0,
+        vec![Some(0.5); 4],
+        true,
+    );
+    // One series in four chunks, of which only the last closes it.
+    let chunks: Vec<RawSeriesChunk> = (0..4)
+        .map(|row| raw_chunk(&schema, &[row * 1_000], &[row as f64 + 1.0], row == 3))
+        .collect();
+    let held: Vec<usize> = chunks.iter().map(raw_bytes).collect();
+    let tree = NativeTree::try_new(parameterized_window(
+        input(),
+        RangeFunction::QuantileOverTime(0.5),
+        1_000,
+        None,
+        scalar_of(evaluated_input_with_source_index(Arc::clone(&grid), 1)),
+        Arc::clone(&grid),
+    ))
+    .expect("the fixture is a legal tree");
+
+    // As soon as φ is installed the queue is folded, one chunk at a time, the rest still charged.
+    let pool = Arc::new(GrowCallPool::new(1 << 20));
+    let observed: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+    let mut execution = executor(&tree, Arc::clone(&observed));
+    for chunk in &chunks {
+        execution.push_raw(InputId::new(0), chunk.clone()).unwrap();
+    }
+    assert!(
+        execution.next_chunk().unwrap().is_none(),
+        "the window answered before its parameter did"
+    );
+    execution
+        .push_evaluated(InputId::new(1), phi.clone())
+        .unwrap();
+    execution.end_of_input().unwrap();
+    let mut output = vec![
+        execution
+            .next_chunk()
+            .unwrap()
+            .expect("the chunks waiting are folded once the parameter answers"),
+    ];
+    let reserved = execution.state().reserved_bytes();
+    assert!(
+        reserved >= held[3],
+        "the window gave the chunks still waiting back: {reserved} bytes held, one of them alone \
+         holds {}",
+        held[3]
+    );
+    assert_eq!(
+        reserved,
+        observed.reserved(),
+        "the nodes' reservations are not what the pool holds"
+    );
+    {
+        let live = execution.state().live.as_ref().expect("the queue is live");
+        assert!(
+            !live.root.settled(&live.inputs),
+            "a parameterized window with chunks still waiting reported settled"
+        );
+    }
+    while output.len() < chunks.len() - 1 {
+        output.push(
+            execution
+                .next_chunk()
+                .unwrap()
+                .expect("each remaining held chunk answers its own point"),
+        );
+    }
+
+    // Record what the last drain releases before it runs: the queue still holds only that chunk
+    // beside its container, so the fold must bill the chunk and not the container.
+    let (released, container) = {
+        let live = execution.state().live.as_ref().expect("the queue is live");
+        let RuntimeOp::ParameterizedWindow { held, .. } = &live.root.op else {
+            panic!("the root is not the parameterized window the tree built");
+        };
+        assert_eq!(
+            held.chunks.len(),
+            1,
+            "the last chunk was folded before its own pull"
+        );
+        (held.bytes, held.container_bytes())
+    };
+    assert!(
+        container > 0 && released > container,
+        "the last held chunk does not leave container bytes to release: {released} held, \
+         {container} container"
+    );
+    let before = pool.grows("native.window at root").len();
+    output.push(
+        execution
+            .next_chunk()
+            .unwrap()
+            .expect("the last waiting chunk is folded when its turn comes"),
+    );
+    let grows = pool.grows("native.window at root");
+    let folded = grows[before..]
+        .first()
+        .copied()
+        .expect("the final fold grew its reservation");
+    assert_eq!(
+        folded,
+        released - container,
+        "the final fold charged {folded} bytes, not the last chunk's {} after its drain released \
+         {released} with the container",
+        released - container
+    );
+    assert!(
+        execution.next_chunk().unwrap().is_none(),
+        "the window answered a fifth point for four chunks"
+    );
+    // A window one step wide answers every point with the sample of that same point.
+    let expected: Vec<(usize, Option<f64>)> = (0..4)
+        .map(|point| (point, Some(point as f64 + 1.0)))
+        .collect();
+    assert_eq!(
+        decided(&output),
+        expected,
+        "a fold answered a point with a sample that is not its own"
+    );
+    drop(execution);
+    assert_eq!(observed.reserved(), 0, "the queue outlived its node");
+}
+
+/// A parameterized window holds its input until a `scalar()` parameter answers; the raw chunks of
+/// one shared frame bill their shared key, timestamp and sample buffers once, not once per chunk.
+/// Chunks that each retain a frame-sized allocation of their own are still billed in full.
+#[test]
+fn a_parameterized_window_bills_a_shared_raw_buffer_once() {
+    const CHUNKS: usize = 32;
+    const LEN: usize = 256;
+    const ROWS: usize = CHUNKS * LEN;
+    let grid = grid(0, LEN as i64, CHUNKS as u64);
+    let schema = raw_schema();
+    let timestamps = ScalarBuffer::from((0..ROWS).map(|at| at as i64).collect::<Vec<i64>>());
+    let values = Float64Array::from((0..ROWS).map(|at| at as f64).collect::<Vec<f64>>());
+    let key = Buffer::from_slice_ref(b"series-a".repeat(CHUNKS));
+    let shared: Vec<RawSeriesChunk> = (0..CHUNKS)
+        .map(|chunk| {
+            RawSeriesChunk::try_new(
+                &schema,
+                key.slice_with_length(chunk * 8, 8),
+                Some(metric()),
+                RawTimestamps::try_new(timestamps.slice(chunk * LEN, LEN)).unwrap(),
+                SeriesFields::one(Samples::from_float(values.slice(chunk * LEN, LEN))),
+                chunk + 1 == CHUNKS,
+            )
+            .unwrap()
+        })
+        .collect();
+    let per_chunk = raw_bytes(&shared[0]);
+    let allocation = ROWS * std::mem::size_of::<f64>() * 2;
+    assert!(
+        per_chunk >= allocation,
+        "one chunk of the frame bills {per_chunk} bytes, less than the {allocation} its shared \
+         timestamp and sample buffers hold"
+    );
+    let per_chunk_total = per_chunk.saturating_mul(CHUNKS);
+    assert!(
+        per_chunk_total > 8 * allocation,
+        "billing the shared frame per chunk costs {per_chunk_total} bytes, too little to tell \
+         from billing it once"
+    );
+    // Each chunk keeps a frame-sized allocation of its own alive.
+    let independent: Vec<RawSeriesChunk> = (0..CHUNKS)
+        .map(|chunk| {
+            let timestamps =
+                ScalarBuffer::from((0..ROWS).map(|at| at as i64).collect::<Vec<i64>>());
+            let values = Float64Array::from((0..ROWS).map(|at| at as f64).collect::<Vec<f64>>());
+            RawSeriesChunk::try_new(
+                &schema,
+                Buffer::from_slice_ref(b"series-a"),
+                Some(metric()),
+                RawTimestamps::try_new(timestamps.slice(chunk * LEN, LEN)).unwrap(),
+                SeriesFields::one(Samples::from_float(values.slice(chunk * LEN, LEN))),
+                chunk + 1 == CHUNKS,
+            )
+            .unwrap()
+        })
+        .collect();
+    assert!(
+        raw_bytes(&independent[0]) >= allocation,
+        "an independently allocated chunk bills less than the frame-sized buffers it retains"
+    );
+    let tree = NativeTree::try_new(parameterized_window(
+        input(),
+        RangeFunction::QuantileOverTime(0.5),
+        300,
+        None,
+        scalar_of(evaluated_input_with_source_index(Arc::clone(&grid), 1)),
+        Arc::clone(&grid),
+    ))
+    .expect("the fixture is a legal tree");
+    let parameter = evaluated_chunk_of(
+        &evaluated_schema(Arc::clone(&grid)),
+        metric(),
+        0,
+        vec![Some(0.5); CHUNKS],
+        true,
+    );
+    let run = |chunks: &[RawSeriesChunk],
+               pool: Arc<dyn MemoryPool>|
+     -> Result<Vec<EvaluatedChunk>, DataFusionError> {
+        let mut execution = executor(&tree, Arc::clone(&pool));
+        for chunk in chunks {
+            if let Err(error) = execution.push_raw(InputId::new(0), chunk.clone()) {
+                assert_eq!(pool.reserved(), 0, "a refused chunk stayed reserved");
+                return Err(error);
+            }
+            match execution.next_chunk() {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    return Err(DataFusionError::Execution(
+                        "the window answered before its parameter did".to_string(),
+                    ));
+                }
+                Err(error) => {
+                    assert_eq!(pool.reserved(), 0, "a refused chunk stayed reserved");
+                    return Err(error);
+                }
+            }
+        }
+        execution.push_evaluated(InputId::new(1), parameter.clone())?;
+        execution.finish()
+    };
+
+    let budget = 4 * allocation;
+    assert!(
+        budget > allocation && budget < CHUNKS * allocation,
+        "the budget {budget} is not between one and {CHUNKS} backing allocations of {allocation} \
+         bytes"
+    );
+    let pool = bounded_pool(budget);
+    let shared_output =
+        run(&shared, Arc::clone(&pool)).expect("the shared frame fits within the budget");
+    assert_eq!(pool.reserved(), 0, "a complete run kept the shared frame");
+
+    let expected: Vec<(usize, Option<f64>)> = (0..CHUNKS)
+        .map(|point| {
+            let eval_ts = (point * LEN) as i64;
+            // `(eval_ts - 300, eval_ts]` holds samples whose values equal their millisecond
+            // timestamps: 257 samples at the second point, then 300 samples and their median.
+            let median = match point {
+                0 => 0.0,
+                1 => 128.0,
+                _ => eval_ts as f64 - 149.5,
+            };
+            (point, Some(median))
+        })
+        .collect();
+    let shared_points = decided(&shared_output);
+    assert_eq!(
+        shared_points.len(),
+        CHUNKS,
+        "the window answered {} points",
+        shared_points.len()
+    );
+    for ((point, value), (expected_point, expected_value)) in shared_points.iter().zip(&expected) {
+        assert_eq!(
+            point, expected_point,
+            "the window answered point {point} instead of {expected_point}"
+        );
+        let value = value.expect("a decided grid point carries a value");
+        let expected_value = expected_value.expect("every grid point of the fixture is decided");
+        assert!(
+            (value - expected_value).abs() <= 1e-9,
+            "point {point} folded to {value}, expected the window median {expected_value}"
+        );
+    }
+
+    let refused = bounded_pool(budget);
+    let error = run(&independent, Arc::clone(&refused))
+        .expect_err("independent frame-sized allocations fit one shared frame's budget");
+    assert!(is_resources_exhausted(&error), "{error}");
+    assert_eq!(
+        refused.reserved(),
+        0,
+        "a refused independent chunk stayed reserved"
+    );
+
+    let large = bounded_pool(1 << 30);
+    let independent_output =
+        run(&independent, Arc::clone(&large)).expect("the independent chunks fit a large limit");
+    assert_eq!(
+        decided(&independent_output),
+        expected,
+        "the independent run answered differently"
+    );
+    assert_eq!(
+        large.reserved(),
+        0,
+        "a complete run kept the independent chunks"
+    );
+    drop(shared_output);
+    drop(independent_output);
+}
+
+/// A drain keeps the allocation map's capacity charged while it still holds chunks, gives the map
+/// and the deque back with the last chunk, and returns that chunk's own charge rather than the
+/// container its drain released.
+#[test]
+fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
+    let pool = pool();
+    let mut state = NodeState::new(
+        "native.window at root",
+        Arc::new(NodeMetrics::default()),
+        &pool,
+    );
+    let mut held = HeldInput::default();
+    let schema = raw_schema();
+    for timestamp in [0i64, 60_000] {
+        held.hold(
+            NativeChunk::Raw(raw_chunk(&schema, &[timestamp], &[1.0], true)),
+            &mut state.buffer,
+        )
+        .unwrap();
+    }
+    let entry = std::mem::size_of::<(usize, (usize, usize))>();
+    let map_capacity = held.allocations.capacity();
+    let (_, charge, released) = held.pop().expect("the queue holds two chunks");
+    assert_eq!(
+        released, charge,
+        "a partial drain released more than its chunk's charge"
+    );
+    state.buffer.shrink(released).unwrap();
+    assert_eq!(
+        held.chunks.len(),
+        1,
+        "the partial drain left the wrong queue"
+    );
+    assert!(
+        held.allocations.len() < map_capacity,
+        "the allocation map has no spare capacity, so charging it is not what this checks"
+    );
+    assert_eq!(
+        held.allocations.capacity(),
+        map_capacity,
+        "the partial drain dropped the allocation map's capacity"
+    );
+    assert_eq!(
+        state.buffer.reservation.size(),
+        held.bytes,
+        "the node's reservation is not what the held queue still bills"
+    );
+    let owed = held.bytes;
+    let container = held.chunks.capacity() * std::mem::size_of::<HeldChunk>()
+        + held.allocations.capacity() * entry;
+    let (_, charge, released) = held.pop().expect("the queue holds one more chunk");
+    assert_eq!(
+        released, owed,
+        "the last drain did not release everything the queue held"
+    );
+    assert_eq!(
+        charge,
+        owed - container,
+        "the last chunk was charged the container its drain released"
+    );
+    assert!(
+        charge < released,
+        "the last chunk's charge did not leave out the container"
+    );
+    assert_eq!(held.bytes, 0, "the drained queue kept a charge");
+    state.buffer.shrink(released).unwrap();
+    assert_eq!(pool.reserved(), 0, "the drained queue kept its map");
+}
+
+/// A parameterized window over a map holds the complementary fragments of one label set while its
+/// per-point φ comes from `scalar()` over a collecting window. That window flushes only once its
+/// own input settled, in the same ending pass that finds this window's input already drained into
+/// it; the fragments must still be collected and merged before the fold, not folded one by one.
+/// Merged, `{1, 3}` answers φ = 0.5 with 2 at the one output point; folded separately, the two
+/// pieces answer 1 and 3 as two answers for the one label set.
+#[test]
+fn a_parameterized_window_merges_complementary_fragments_held_for_a_collecting_parameter() {
+    let inner_grid = grid(0, 60_000, 2);
+    let outer_grid = grid(60_000, 60_000, 1);
+    let schema = evaluated_schema(Arc::clone(&inner_grid));
+    // `abs` drops the names, so both sources map onto `{job="x"}`, each holding one of the two
+    // complementary samples the label set is made of.
+    let matrix = map(evaluated_input(Arc::clone(&inner_grid)), vec![MathOp::Abs]);
+    // `scalar(sum_over_time(abs(phi)[10m]))`: a collecting window above a map, so φ arrives only
+    // after that window flushed its own collected input.
+    let parameter = scalar_of(window_with(
+        map(
+            evaluated_input_with_source_index(Arc::clone(&outer_grid), 1),
+            vec![MathOp::Abs],
+        ),
+        RangeFunction::SumOverTime,
+        600_000,
+        Some(Arc::clone(&outer_grid)),
+        Arc::clone(&outer_grid),
+    ));
+    let tree = NativeTree::try_new(NativeNode {
+        expr: NativeExpr::ParameterizedWindow {
+            input: Box::new(matrix),
+            op: BoundWindow {
+                function: RangeFunction::QuantileOverTime(0.0),
+                window: RangeWindow {
+                    range_ms: 120_000,
+                    offset_ms: 0,
+                    anchor_ms: None,
+                    modifier: None,
+                },
+                input_grid: Some(Arc::clone(&inner_grid)),
+                output_grid: Arc::clone(&outer_grid),
+            },
+            parameter: Box::new(parameter),
+        },
+        output: evaluated(Arc::clone(&outer_grid)),
+    })
+    .expect("the fixture is a legal tree");
+    let pool = pool();
+    let mut execution = executor(&tree, Arc::clone(&pool));
+    execution
+        .push_evaluated(
+            InputId::new(0),
+            evaluated_chunk_of(
+                &schema,
+                named_metric("a", "x"),
+                0,
+                vec![Some(1.0), None],
+                true,
+            ),
+        )
+        .unwrap();
+    execution
+        .push_evaluated(
+            InputId::new(0),
+            evaluated_chunk_of(
+                &schema,
+                named_metric("b", "x"),
+                0,
+                vec![None, Some(3.0)],
+                true,
+            ),
+        )
+        .unwrap();
+    execution
+        .push_evaluated(
+            InputId::new(1),
+            evaluated_chunk_of(
+                &evaluated_schema(Arc::clone(&outer_grid)),
+                metric(),
+                0,
+                vec![Some(0.5)],
+                true,
+            ),
+        )
+        .unwrap();
+    // Nothing settles while the parameter's collecting window has not flushed.
+    assert!(
+        execution.next_chunk().unwrap().is_none(),
+        "the window answered before its parameter's collecting window flushed"
+    );
+    execution.end_of_input().unwrap();
+    let answer = execution
+        .next_chunk()
+        .unwrap()
+        .expect("the window answers once its parameter arrived");
+    assert_eq!(
+        decided(std::slice::from_ref(&answer)),
+        vec![(0, Some(2.0))],
+        "the window folded the complementary fragments one by one instead of as one series"
+    );
+    assert_eq!(
+        answer.series.metric.name(),
+        None,
+        "abs dropped the metric name"
+    );
+    assert_eq!(answer.series.metric.get("job"), Some("x"));
+    assert!(answer.is_last, "the merged label set closed on its answer");
+    assert!(
+        execution.next_chunk().unwrap().is_none(),
+        "the one merged label set answered more than once"
+    );
+    assert_eq!(pool.reserved(), 0, "the run kept its input");
 }
 
 /// A `Complete` aggregate over `inner` whose one argument is read per point from `parameter`.

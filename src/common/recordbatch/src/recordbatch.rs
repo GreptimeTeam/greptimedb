@@ -17,12 +17,12 @@ use std::mem::size_of;
 use std::slice;
 use std::sync::Arc;
 
-use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion_common::arrow::array::ArrayRef;
 use datafusion_common::arrow::compute;
 use datafusion_common::arrow::datatypes::{
     DataType as ArrowDataType, Field, SchemaRef as ArrowSchemaRef,
 };
+use datafusion_common::arrow::util::pretty::pretty_format_batches;
 use datatypes::arrow::array::{Array, AsArray, OffsetSizeTrait, RecordBatchOptions};
 use datatypes::arrow::util::bit_util;
 use datatypes::prelude::DataType;

@@ -117,25 +117,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 return;
             }
 
-            let files_to_add = staging_manifest
-                .files
-                .values()
-                .map(|meta| meta.as_ref().clone())
-                .collect::<Vec<_>>();
-            let series_indexes_to_add = staging_manifest
-                .series_indexes
-                .values()
-                .map(|meta| meta.as_ref().clone())
-                .collect();
             let edit = RegionEdit {
-                files_to_add,
-                series_indexes_to_add,
-                files_to_remove: vec![],
+                files_to_add: staging_manifest.files.into_values().collect(),
+                series_indexes_to_add: staging_manifest.series_indexes.into_values().collect(),
                 timestamp_ms: Some(Utc::now().timestamp_millis()),
-                compaction_time_window: None,
-                flushed_entry_id: None,
-                flushed_sequence: None,
-                committed_sequence: None,
                 ..Default::default()
             };
 

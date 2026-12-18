@@ -46,13 +46,15 @@ use operator::insert::{
 use operator::statement::StatementExecutor;
 use prost::Message;
 use query::query_engine::options::{QueryOptions, validate_catalog_and_schema};
-use servers::batcher::logical_table::PendingRowsSchemaAlterer;
-use servers::error::{self, AuthSnafu, Result as ServerResult};
-use servers::http::header::{CONTENT_ENCODING_SNAPPY, CONTENT_TYPE_PROTOBUF, collect_plan_metrics};
-use servers::http::prom_store::PHYSICAL_TABLE_PARAM;
-use servers::interceptor::{PromStoreProtocolInterceptor, PromStoreProtocolInterceptorRef};
-use servers::prom_store;
-use servers::query_handler::{
+use servers_api::batcher::logical_table::PendingRowsSchemaAlterer;
+use servers_api::error::{self, AuthSnafu, Result as ServerResult};
+use servers_api::http::header::{
+    CONTENT_ENCODING_SNAPPY, CONTENT_TYPE_PROTOBUF, collect_plan_metrics,
+};
+use servers_api::http::prom_store::PHYSICAL_TABLE_PARAM;
+use servers_api::interceptor::{PromStoreProtocolInterceptor, PromStoreProtocolInterceptorRef};
+use servers_api::prom_store;
+use servers_api::query_handler::{
     PromStoreProtocolHandler, PromStoreProtocolHandlerRef, PromStoreResponse,
 };
 use session::context::QueryContextRef;
@@ -523,7 +525,7 @@ impl PromStoreProtocolHandler for Instance {
             .context(AuthSnafu)?;
         let interceptor_ref = self
             .plugins
-            .get::<PromStoreProtocolInterceptorRef<servers::error::Error>>();
+            .get::<PromStoreProtocolInterceptorRef<servers_api::error::Error>>();
         interceptor_ref.pre_write_exemplars(exemplars, ctx.clone())?;
         if exemplars.is_empty() {
             return Ok(());
@@ -558,7 +560,7 @@ impl PromStoreProtocolHandler for Instance {
             .context(AuthSnafu)?;
         let interceptor_ref = self
             .plugins
-            .get::<PromStoreProtocolInterceptorRef<servers::error::Error>>();
+            .get::<PromStoreProtocolInterceptorRef<servers_api::error::Error>>();
         interceptor_ref.pre_write(request, ctx.clone())?;
         self.check_row_insert_permission(request, &ctx, PermissionReq::Action(PROM_STORE_WRITE))
             .context(AuthSnafu)?;
@@ -635,7 +637,7 @@ impl PromStoreProtocolHandler for Instance {
 
         let interceptor_ref = self
             .plugins
-            .get::<PromStoreProtocolInterceptorRef<servers::error::Error>>();
+            .get::<PromStoreProtocolInterceptorRef<servers_api::error::Error>>();
         interceptor_ref.pre_read(&request, ctx.clone())?;
         let ctx = Arc::new(ctx.fork());
 

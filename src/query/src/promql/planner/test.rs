@@ -4441,6 +4441,33 @@ async fn native_fused_histogram_window_over_a_microsecond_time_index_is_declined
     );
 }
 
+/// A per-point quantile window keeps one time per sample as a plain window does, so a raw histogram
+/// window over a sub-millisecond time index is declined at planning rather than failing while it
+/// ingests a timestamp it cannot carry.
+#[tokio::test]
+async fn native_fused_parameterized_histogram_window_over_a_microsecond_time_index_is_declined() {
+    let table_provider = build_test_table_provider_with_options(
+        &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
+        1,
+        1,
+        vec![],
+        ConcreteDataType::timestamp_microsecond_datatype(),
+        false,
+        native_histogram_value_type().clone(),
+        MITO_ENGINE,
+    )
+    .await;
+    assert_eq!(
+        "histogram_over_a_sub_millisecond_time_index",
+        native_decline_reason(
+            "quantile_over_time(time() / 120, some_metric[5m])",
+            table_provider
+        )
+        .await,
+        "a per-point histogram window needs a millisecond timeline"
+    );
+}
+
 /// An append-mode table is served by the fused node, not handed back to the existing plan: its raw
 /// series stream collapses a repeated timestamp to the row the existing plan reads, so both agree.
 #[tokio::test]
@@ -6613,6 +6640,9 @@ async fn native_fused_binary_keeps_independent_scan_occurrences() {
                 }
                 | NativeExpr::ParameterizedAggregate {
                     input, parameter, ..
+                }
+                | NativeExpr::ParameterizedWindow {
+                    input, parameter, ..
                 } => {
                     sources(input, out);
                     sources(parameter, out);
@@ -7390,6 +7420,9 @@ async fn native_fused_three_selector_trees_bind_every_occurrence() {
                 }
                 | NativeExpr::ParameterizedAggregate {
                     input, parameter, ..
+                }
+                | NativeExpr::ParameterizedWindow {
+                    input, parameter, ..
                 } => {
                     child(input);
                     child(parameter);
@@ -7746,6 +7779,88 @@ async fn native_fused_ranking_over_a_bare_float_metric_keeps_one_ranking_without
             "`{query}` must not run a standalone candidate: {}",
             prefix.tree()
         );
+    }
+}
+
+/// Whether a per-point fold sits anywhere in `plan`, including inside a native tree.
+fn holds_parameterized_window(plan: &LogicalPlan) -> bool {
+    let own = match plan {
+        LogicalPlan::Extension(Extension { node }) => node
+            .as_any()
+            .downcast_ref::<FusedSeries>()
+            .is_some_and(|fused| {
+                fused
+                    .tree()
+                    .root()
+                    .any(&|node| matches!(node.expr, NativeExpr::ParameterizedWindow { .. }))
+            }),
+        _ => false,
+    };
+    own || plan.inputs().into_iter().any(holds_parameterized_window)
+}
+
+/// The plans a `MergeScan` sends to a region, in the order the plan holds them.
+fn merge_scan_remote_inputs<'a>(plan: &'a LogicalPlan, inputs: &mut Vec<&'a LogicalPlan>) {
+    if let LogicalPlan::Extension(Extension { node }) = plan
+        && let Some(merge_scan) = node
+            .as_any()
+            .downcast_ref::<crate::dist_plan::MergeScanLogicalPlan>()
+    {
+        inputs.push(merge_scan.input());
+    }
+    for input in plan.inputs() {
+        merge_scan_remote_inputs(input, inputs);
+    }
+}
+
+/// A per-point fold stays on the frontend above the merge scans: keeping a dynamic φ out of the
+/// regions is placement policy, not a whole-vector dependency, since a `time()` φ reads no series.
+#[tokio::test]
+async fn native_fused_parameterized_window_stays_above_the_merge_scan() {
+    let state = build_dist_query_engine_state();
+    let analyze = |plan: LogicalPlan| {
+        datafusion_optimizer::analyzer::AnalyzerRule::analyze(
+            &crate::dist_plan::DistPlannerAnalyzer::default(),
+            plan,
+            &datafusion_common::config::ConfigOptions::default(),
+        )
+        .unwrap()
+    };
+    for query in [
+        "quantile_over_time(time() / 120, some_metric[2m1s] @ 120)",
+        "abs(quantile_over_time(time() / 120, some_metric[2m1s] @ 120))",
+        "topk(1, quantile_over_time(time() / 120, some_metric[2m1s] @ 120))",
+        "quantile_over_time(scalar(some_metric), some_metric[2m1s] @ 120)",
+    ] {
+        let plan = PromPlanner::stmt_to_plan_with_annotations(
+            build_native_fused_table_provider().await,
+            &build_eval_stmt(query),
+            &state,
+            None,
+            true,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("`{query}` plans natively: {error}"));
+        let analyzed = analyze(plan);
+        assert!(
+            holds_parameterized_window(&analyzed),
+            "`{query}` keeps the per-point fold above the merge scan: {}",
+            analyzed.display_indent()
+        );
+        let mut inputs = Vec::new();
+        merge_scan_remote_inputs(&analyzed, &mut inputs);
+        assert!(
+            !inputs.is_empty(),
+            "`{query}` reads a region: {}",
+            analyzed.display_indent()
+        );
+        for input in inputs {
+            assert!(
+                !holds_parameterized_window(input),
+                "`{query}` must not hand the fold to a region: {}",
+                input.display_indent()
+            );
+        }
     }
 }
 

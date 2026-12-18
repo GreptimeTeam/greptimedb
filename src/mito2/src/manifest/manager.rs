@@ -130,7 +130,7 @@ pub struct RemoveFileOptions {
 /// }
 /// class RegionEdit {
 ///     -VersionNumber region_version
-///     -Vec~FileMeta~ files_to_add
+///     -Vec~FileMetaRef~ files_to_add
 ///     -Vec~FileMeta~ files_to_remove
 ///     -SequenceNumber flushed_sequence
 /// }
@@ -178,6 +178,9 @@ pub struct RegionManifestManager {
     staged: StagedActions,
     stats: ManifestStats,
     stopped: bool,
+    /// A delta may have landed without being installed. A later successful commit
+    /// can advance past it, so version equality alone no longer proves replay equivalence.
+    may_have_unapplied_manifest_update: bool,
 }
 
 /// Actions appended while a region is staging. They take no version and write nothing until
@@ -216,6 +219,10 @@ impl StagedActions {
 }
 
 impl RegionManifestManager {
+    pub(crate) fn file_metadata_interner(&self) -> &FileMetadataInternerRef {
+        &self.file_metadata_interner
+    }
+
     /// Constructs a region's manifest and persist it.
     pub async fn new(
         metadata: RegionMetadataRef,
@@ -299,6 +306,7 @@ impl RegionManifestManager {
             staged: StagedActions::default(),
             stats: stats.clone(),
             stopped: false,
+            may_have_unapplied_manifest_update: false,
         };
         Ok(manager)
     }
@@ -474,6 +482,7 @@ impl RegionManifestManager {
             staged: StagedActions::default(),
             stats: stats.clone(),
             stopped: false,
+            may_have_unapplied_manifest_update: false,
         };
         Ok(Some(manager))
     }
@@ -711,7 +720,12 @@ impl RegionManifestManager {
 
         for action in &action_list.actions {
             if let RegionMetaAction::Edit(edit) = action {
-                for file in edit.files_to_add.iter().chain(&edit.files_to_remove) {
+                for file in edit
+                    .files_to_add
+                    .iter()
+                    .map(AsRef::as_ref)
+                    .chain(&edit.files_to_remove)
+                {
                     ensure!(
                         file::is_supported_level(file.level),
                         crate::error::InvalidRequestSnafu {
@@ -746,6 +760,9 @@ impl RegionManifestManager {
         } else {
             self.increase_version()
         };
+        // Set this before awaiting storage: dropping the future can also lose a response.
+        let previous_uncertainty =
+            std::mem::replace(&mut self.may_have_unapplied_manifest_update, true);
         self.store.save(version, bytes).await?;
         if conditional {
             if must_verify() {
@@ -768,6 +785,7 @@ impl RegionManifestManager {
             .checkpointer
             .update_manifest_removed_files(new_manifest)?;
         self.manifest = Arc::new(updated_manifest);
+        self.may_have_unapplied_manifest_update = previous_uncertainty;
         if allow_checkpoint {
             self.checkpointer
                 .maybe_do_checkpoint(self.manifest.as_ref())
@@ -885,6 +903,15 @@ impl RegionManifestManager {
         self.staged = StagedActions::default();
     }
 
+    /// Cancels a checkpoint still in preparation and waits out any publication and cleanup.
+    pub(crate) async fn cancel_pending_checkpoint(&mut self) {
+        // A cancelled encoder can finish in the background. It can no longer write or
+        // delete any object, so remap does not need to wait for it.
+        if !self.checkpointer.try_cancel_before_publication() {
+            self.wait_for_pending_checkpoint().await;
+        }
+    }
+
     /// Waits for an in-flight checkpoint to finish, including its cleanup.
     pub(crate) async fn wait_for_pending_checkpoint(&mut self) {
         self.checkpointer.wait_for_pending_checkpoint().await;
@@ -914,6 +941,11 @@ impl RegionManifestManager {
     /// Retrieves the current [RegionManifest].
     pub fn manifest(&self) -> Arc<RegionManifest> {
         self.manifest.clone()
+    }
+
+    /// Returns the committed view only if no publication was left unresolved since open.
+    pub(crate) fn committed_manifest_if_certain(&self) -> Option<Arc<RegionManifest>> {
+        (!self.stopped && !self.may_have_unapplied_manifest_update).then(|| self.manifest())
     }
 
     /// Returns the manifest with the staged actions applied, or `None` if nothing is staged.
@@ -1127,7 +1159,7 @@ mod test {
                 manager
                     .update(
                         RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
-                            files_to_add: vec![file.clone()],
+                            files_to_add: vec![file.clone().into()],
                             ..Default::default()
                         })),
                         false,

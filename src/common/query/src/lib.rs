@@ -38,7 +38,7 @@ use common_recordbatch::{
     RecordBatches, SendableRecordBatchMapper, SendableRecordBatchStream, map_dictionary_to_values,
     map_dictionary_to_values_schema,
 };
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion_physical_plan::ExecutionPlan;
 use serde::{Deserialize, Serialize};
 use snafu::IntoError;
 use sqlparser::ast::Ident;

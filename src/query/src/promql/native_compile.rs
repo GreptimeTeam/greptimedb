@@ -156,10 +156,12 @@ const SUPPORTED: &str = "a selector — `x`, optionally with an `offset` — a r
                          `histogram_fraction` over any of them (`sort_desc(x)`, \
                          `absent(x{job=\"a\"})`, `absent_over_time(x{job=\"a\"}[5m])`, \
                          `histogram_quantile(0.9, rate(x[5m]))`); a range function's own \
-                         constants sit where that function takes them, before \
+                         arguments sit where that function takes them, before \
                          the matrix for `quantile_over_time(0.9, x[5m])` and after it for \
                          `predict_linear(x[5m], 300)` and \
-                         `double_exponential_smoothing(x[5m], 0.5, 0.1)`";
+                         `double_exponential_smoothing(x[5m], 0.5, 0.1)`, and a \
+                         `quantile_over_time` also takes a scalar read at each point, as in \
+                         `quantile_over_time(scalar(a), x[5m])`";
 
 /// Compiles a single-selector `stmt` into a tree that reads `input`, bound as floats.
 ///
@@ -1477,17 +1479,60 @@ fn window_call(
     }
     let selector_index = signature.selector_index();
     let argument = &args[selector_index];
-    let function = signature.bind(name, args)?;
-    match unparen(argument) {
+    // Whether the fold reads its number at every output point, as
+    // `quantile_over_time(scalar(a), m[5m])` does. Decided before anything is bound: the compiler
+    // records one input per selector in binding order, and the matrix comes before the φ.
+    let per_point = signature.reads_a_parameter(args);
+    let function = match per_point {
+        // Unused: the fold reads φ from its parameter, as a per-point `topk` carries an unused `k`.
+        true => RangeFunction::QuantileOverTime(0.0),
+        false => signature.bind(name, args)?,
+    };
+    let node = match unparen(argument) {
         PromExpr::MatrixSelector(MatrixSelector { vs, range }) => {
-            window_selection(context, function, vs, range)
+            window_selection(context, function, vs, range)?
         }
-        PromExpr::Subquery(subquery) => subquery_window(context, name, function, subquery),
-        other => Err(not_implemented(&format!(
-            "a call to `{name}` whose matrix is `{other}`, where it has to be a range \
-             selector like `x[5m]` or a subquery like `x[5m:1m]`"
-        ))),
+        PromExpr::Subquery(subquery) => subquery_window(context, name, function, subquery)?,
+        other => {
+            return Err(not_implemented(&format!(
+                "a call to `{name}` whose matrix is `{other}`, where it has to be a range \
+                 selector like `x[5m]` or a subquery like `x[5m:1m]`"
+            )));
+        }
+    };
+    if !per_point {
+        return Ok(node);
     }
+    parameterized_window(node, compile_expr(context, unparen(&args[0]))?)
+}
+
+/// Rebinds the window `node` to read `parameter` at every output grid point instead of a constant
+/// fold argument, as `quantile_over_time(scalar(a), m[5m])` does.
+fn parameterized_window(node: NativeNode, parameter: NativeNode) -> Result<NativeNode> {
+    let NativeExpr::Window { input, op } = node.expr else {
+        return Err(DataFusionError::Internal(
+            "a range function's argument did not compile to a window".to_string(),
+        ));
+    };
+    let NativeType::Scalar(grid) = &parameter.output else {
+        return Err(not_implemented(&format!(
+            "a range function whose parameter `{parameter:?}` does not evaluate to a scalar"
+        )));
+    };
+    if grid.spec() != op.output_grid.spec() {
+        return Err(not_implemented(
+            "a range function whose parameter is evaluated on a grid other than its own",
+        ));
+    }
+    let output = node.output;
+    Ok(NativeNode {
+        expr: NativeExpr::ParameterizedWindow {
+            input,
+            op,
+            parameter: Box::new(parameter),
+        },
+        output,
+    })
 }
 
 /// Wraps the pointwise `op` (math, native histogram or label function) over `vector`; the output
@@ -2143,6 +2188,14 @@ impl RangeSignature {
             Self::ConstantAfterSelector(_) => "its range selector and a number",
             Self::TwoConstantsAfterSelector(_) => "its range selector and two numbers",
         }
+    }
+
+    /// Whether this signature reads its number at every output grid point rather than binding it as
+    /// a constant, as `quantile_over_time(scalar(a), m[5m])` does. Prometheus reads a function's
+    /// arguments at every step, so such a fold takes the φ of the point it answers.
+    fn reads_a_parameter(self, args: &[Box<PromExpr>]) -> bool {
+        matches!(self, Self::ConstantBeforeSelector(_))
+            && constant_value(unparen(&args[0])).is_none()
     }
 
     /// Binds the function from arguments that already passed the arity check.

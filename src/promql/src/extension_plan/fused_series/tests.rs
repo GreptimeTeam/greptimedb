@@ -654,6 +654,9 @@ fn declaring_orderings(tree: &NativeTree, orderings: &[SeriesOrdering]) -> Nativ
             }
             | NativeExpr::ParameterizedAggregate {
                 input, parameter, ..
+            }
+            | NativeExpr::ParameterizedWindow {
+                input, parameter, ..
             } => {
                 **input = rewrite(input, orderings, seen);
                 **parameter = rewrite(parameter, orderings, seen);
@@ -11386,4 +11389,123 @@ async fn the_two_entry_points_cannot_be_mixed_on_one_execution() {
     let message = error.to_string();
     assert!(message.contains("already read as frames"), "{message}");
     assert!(message.contains("cannot read it as chunks"), "{message}");
+}
+
+/// The tree for `quantile_over_time(<parameter>, m[5m])` over `points` positions, every evaluated
+/// node on the one grid the compiler binds for the statement.
+fn parameterized_window_tree(
+    points: u64,
+    parameter: impl FnOnce(&Arc<EvalGrid>) -> NativeNode,
+) -> (NativeTree, Arc<EvalGrid>) {
+    let grid = Arc::new(
+        EvalGrid::try_deferred(
+            GridSpec::try_new(GRID_START, GRID_STEP, points).expect("the grid spec is legal"),
+        )
+        .expect("the grid is legal"),
+    );
+    let raw = NativeType::Samples(raw_schema());
+    let output = NativeType::Samples(Arc::new(SeriesSchema {
+        fields: raw_schema().fields.clone(),
+        eval_grid: Some(Arc::clone(&grid)),
+    }));
+    let tree = NativeTree::try_new(NativeNode {
+        expr: NativeExpr::ParameterizedWindow {
+            input: Box::new(NativeNode {
+                expr: NativeExpr::Input(BoundInput {
+                    output: raw.clone(),
+                    source_index: 0,
+                    ordering: SeriesOrdering::Contiguous,
+                    time_unit: Default::default(),
+                }),
+                output: raw,
+            }),
+            op: BoundWindow {
+                function: RangeFunction::QuantileOverTime(0.0),
+                window: RangeWindow {
+                    range_ms: RANGE_MS,
+                    offset_ms: 0,
+                    anchor_ms: None,
+                    modifier: None,
+                },
+                // The input is raw samples, so it has no grid of its own.
+                input_grid: None,
+                output_grid: Arc::clone(&grid),
+            },
+            parameter: Box::new(parameter(&grid)),
+        },
+        output,
+    })
+    .expect("a parameterized window is a legal tree");
+    (tree, grid)
+}
+
+/// `tree` through the wire a distributed plan travels: the node's own envelope, decoded again.
+fn round_tripped(tree: NativeTree) -> FusedSeries {
+    let node = fused(tree);
+    let bytes = node.serialize().expect("the node encodes");
+    FusedSeries::deserialize(&bytes).expect("the node decodes")
+}
+
+/// The wire encodes a grid by its spec, so the decoded parameter's grid is an instance of its own.
+/// Every point folds the one sample set all five windows hold, so only the point's own φ separates
+/// the answers: `time() / 600` is 0.5 through 0.9 at those points, and each answers differently.
+#[tokio::test]
+async fn a_round_tripped_parameterized_window_folds_each_point_with_its_own_parameter() {
+    let (tree, _) = parameterized_window_tree(GRID_LEN, |grid| {
+        let scalar = |value| NativeNode {
+            expr: NativeExpr::Scalar(BoundScalar { value }),
+            output: NativeType::Scalar(Arc::clone(grid)),
+        };
+        NativeNode {
+            expr: NativeExpr::Binary {
+                left: Box::new(NativeNode {
+                    expr: NativeExpr::EvalTime { date: None },
+                    output: NativeType::Scalar(Arc::clone(grid)),
+                }),
+                right: Box::new(scalar(600.0)),
+                matching: BinaryMatching {
+                    op: BinaryOp::Div,
+                    return_bool: false,
+                    labels: MatchingLabels::Ignoring(Vec::new()),
+                    cardinality: Cardinality::OneToOne,
+                    fill: FillValues::default(),
+                },
+            },
+            output: NativeType::Scalar(Arc::clone(grid)),
+        }
+    });
+    let samples = [
+        (250_000, 1.0),
+        (260_000, 2.0),
+        (270_000, 3.0),
+        (280_000, 4.0),
+        (290_000, 5.0),
+    ];
+    let exec = plan_of(
+        round_tripped(tree),
+        memory_exec(frames(&[series_chunk("web-1", &samples, true)])),
+    )
+    .expect("the decoded node runs");
+    let answer = rows(
+        &collect(exec, SessionContext::default().task_ctx())
+            .await
+            .expect("the decoded node answers"),
+    );
+    assert_eq!(
+        grid_timestamps(),
+        answer.iter().map(|row| row.0).collect::<Vec<_>>()
+    );
+    let values = answer
+        .iter()
+        .map(|row| row.1.expect("every grid point answers"))
+        .collect::<Vec<_>>();
+    let expected = [3.0, 3.4, 3.8, 4.2, 4.6];
+    assert_eq!(expected.len(), values.len(), "{values:?}");
+    assert!(
+        values
+            .iter()
+            .zip(expected)
+            .all(|(value, expected)| (expected - value).abs() < 1e-9),
+        "each point folds the five samples with its own φ: {values:?} is not {expected:?}"
+    );
 }

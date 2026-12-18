@@ -28,7 +28,7 @@ use super::{
     native_node_supported, reads_across_series, unifies_its_own_contributions,
 };
 use crate::extension_plan::FieldKind;
-use crate::extension_plan::{FusedSeries, FusedSeriesBinding};
+use crate::extension_plan::{FusedSeries, FusedSeriesBinding, InputLocality};
 use crate::histogram_eval::NativeHistogramFunction;
 use crate::info::InfoSelector;
 use crate::map::MathOp;
@@ -275,6 +275,64 @@ fn window_on(
     }
 }
 
+/// A window folding `quantile_over_time` with a φ read at every point, as
+/// `quantile_over_time(scalar(a), m[5m])` is bound.
+fn parameterized_window_on(
+    inner: NativeNode,
+    out: Arc<EvalGrid>,
+    parameter: NativeNode,
+) -> NativeNode {
+    let fields = inner
+        .output
+        .samples()
+        .expect("a window reads samples")
+        .fields
+        .clone();
+    NativeNode {
+        expr: NativeExpr::ParameterizedWindow {
+            input: Box::new(inner),
+            op: BoundWindow {
+                function: RangeFunction::QuantileOverTime(0.0),
+                window: RangeWindow {
+                    range_ms: 300_000,
+                    offset_ms: 0,
+                    anchor_ms: None,
+                    modifier: None,
+                },
+                input_grid: None,
+                output_grid: Arc::clone(&out),
+            },
+            parameter: Box::new(parameter),
+        },
+        output: evaluated(fields, out),
+    }
+}
+
+/// A scan of one field whose chunks are already evaluated, such as a subquery's inner result.
+fn evaluated_field_input(source_index: usize, out: Arc<EvalGrid>) -> NativeNode {
+    let output = evaluated(fields(1), out);
+    NativeNode {
+        expr: NativeExpr::Input(BoundInput {
+            output: output.clone(),
+            source_index,
+            ordering: SeriesOrdering::Contiguous,
+            time_unit: Default::default(),
+        }),
+        output,
+    }
+}
+
+/// `scalar(v)` over the evaluated vector `inner`, which answers one value per grid point.
+fn scalar_of_on(inner: NativeNode) -> NativeNode {
+    let out = inner.output.grid().expect("scalar() reads a grid").clone();
+    NativeNode {
+        expr: NativeExpr::ScalarOf {
+            input: Box::new(inner),
+        },
+        output: NativeType::Scalar(out),
+    }
+}
+
 fn map_over(inner: NativeNode) -> NativeNode {
     let out = inner.output.grid().expect("a map needs a grid").clone();
     NativeNode {
@@ -385,6 +443,90 @@ fn a_parameterized_histogram_produces_samples() {
     assert!(
         error.to_string().contains("does not produce samples"),
         "{error}"
+    );
+}
+
+/// A window folding a φ read at every point validates, is admitted, and is placed above the scans it
+/// reads: its parameter is answered from a whole vector.
+#[test]
+fn a_parameterized_window_reads_its_parameter_across_series() {
+    let out = grid(0, 60_000, 4);
+    let parameter = scalar_of_on(evaluated_field_input(1, Arc::clone(&out)));
+    let node = parameterized_window_on(input(), Arc::clone(&out), parameter);
+    node.validate().expect("a per-point window is a legal tree");
+    assert!(
+        native_node_supported(&node),
+        "the admission predicate refuses a tree `validate` admits"
+    );
+    assert!(
+        reads_across_series(&node),
+        "a window folding a parameter read from a whole vector is not region-local"
+    );
+    // A window whose φ is a constant is the plain `Window`; binding one here would leave the
+    // parameter's chunk unread.
+    let literal =
+        parameterized_window_on(input(), Arc::clone(&out), scalar_on(0.5, Arc::clone(&out)));
+    let error = literal
+        .validate()
+        .expect_err("a fold that can never read its parameter was admitted");
+    assert!(
+        error.to_string().contains("not a literal"),
+        "the literal parameter was refused for another reason: {error}"
+    );
+    assert!(
+        !native_node_supported(&literal),
+        "the admission predicate admits a tree `validate` refuses"
+    );
+    // Only `quantile_over_time` reads a parameter per point.
+    let mut other = parameterized_window_on(
+        input(),
+        Arc::clone(&out),
+        scalar_of_on(evaluated_field_input(1, Arc::clone(&out))),
+    );
+    let NativeExpr::ParameterizedWindow { op, .. } = &mut other.expr else {
+        unreachable!()
+    };
+    op.function = RangeFunction::SumOverTime;
+    let error = other
+        .validate()
+        .expect_err("a fold without a parameter was admitted");
+    assert!(
+        error.to_string().contains("reads no parameter"),
+        "the fold was refused for another reason: {error}"
+    );
+}
+
+/// A parameter that reads no data is still classified across series: that is the placement policy
+/// keeping a dynamic φ above the regions, not a whole-vector read.
+#[test]
+fn a_data_free_parameter_window_reads_across_series() {
+    let out = grid(0, 60_000, 4);
+    let parameter = NativeNode {
+        expr: NativeExpr::Binary {
+            left: Box::new(NativeNode {
+                expr: NativeExpr::EvalTime { date: None },
+                output: NativeType::Scalar(Arc::clone(&out)),
+            }),
+            right: Box::new(scalar_on(120.0, Arc::clone(&out))),
+            matching: add(),
+        },
+        output: NativeType::Scalar(Arc::clone(&out)),
+    };
+    let node = parameterized_window_on(input(), Arc::clone(&out), parameter);
+    assert!(
+        reads_across_series(&node),
+        "a per-point fold is classified across series by placement policy"
+    );
+    assert!(
+        matches!(
+            crate::extension_plan::input_locality(&node),
+            InputLocality::SinglePartition
+        ),
+        "a per-point fold is placed on one partition by policy"
+    );
+    assert!(
+        !crate::native::segment::region_local_segment(&node),
+        "a per-point fold must not run inside a region"
     );
 }
 
@@ -3073,6 +3215,25 @@ fn native_expr_variant_indices_are_a_wire_contract() {
             18,
             "ParameterizedAggregate",
         ),
+        (
+            NativeExpr::ParameterizedWindow {
+                input: Box::new(input()),
+                op: BoundWindow {
+                    function: RangeFunction::QuantileOverTime(0.0),
+                    window: RangeWindow {
+                        range_ms: 300_000,
+                        offset_ms: 0,
+                        anchor_ms: None,
+                        modifier: None,
+                    },
+                    input_grid: None,
+                    output_grid: on_grid(),
+                },
+                parameter: Box::new(scalar_of_on(evaluated_field_input(1, on_grid()))),
+            },
+            19,
+            "ParameterizedWindow",
+        ),
     ];
     for (expr, index, variant) in cases {
         assert_eq!(index, tag(&expr), "{variant} changed the index it encodes");
@@ -3114,6 +3275,11 @@ fn native_tree_non_prefix_shapes_round_trip() {
         output: evaluated(Arc::new([]), Arc::clone(&grid)),
     };
     let aggregate = partial_aggregate(window_on(input(), None, Arc::clone(&grid)));
+    let per_point_window = parameterized_window_on(
+        input(),
+        Arc::clone(&grid),
+        scalar_of_on(evaluated_field_input(1, Arc::clone(&grid))),
+    );
     let set = NativeNode {
         expr: NativeExpr::Set {
             left: Box::new(lhs),
@@ -3131,6 +3297,7 @@ fn native_tree_non_prefix_shapes_round_trip() {
         NativeTree::try_new(scalar_on(3.0, Arc::clone(&grid))).unwrap(),
         NativeTree::try_new(binary).unwrap(),
         NativeTree::try_new(aggregate).unwrap(),
+        NativeTree::try_new(per_point_window).unwrap(),
         NativeTree::try_new(set).unwrap(),
     ];
     for tree in trees {
