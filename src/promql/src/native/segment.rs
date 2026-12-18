@@ -580,7 +580,7 @@ fn find_input_node(node: &NativeNode, source_index: usize) -> Option<&BoundInput
 /// Whether `plan` is a typed empty input: an `EmptyRelation` declaring an explicit-label series
 /// frame, raw for a discovered selector that matched no table or evaluated for a subquery body
 /// whose grid names no point.
-pub fn is_empty_discovered_input(plan: &LogicalPlan) -> bool {
+pub fn is_typed_empty_input(plan: &LogicalPlan) -> bool {
     let LogicalPlan::EmptyRelation(relation) = plan else {
         return false;
     };
@@ -635,7 +635,7 @@ fn build_evaluated_segment(
             .samples()
             .is_some_and(|schema| schema.eval_grid.is_some())
             || is_sourced_plan(&child)
-            || is_empty_discovered_input(&child)
+            || is_typed_empty_input(&child)
         {
             inputs.push(child);
             local_tags.push(source_tags.get(index)?.clone());
@@ -742,7 +742,7 @@ fn build_inner_segment(
         let mut children = Vec::with_capacity(sources.len());
         for (local_index, &source_index) in sources.iter().enumerate() {
             let scan = scans.get(local_index)?;
-            if is_sourced_plan(scan) || is_empty_discovered_input(scan) {
+            if is_sourced_plan(scan) || is_typed_empty_input(scan) {
                 children.push(scan.clone());
                 continue;
             }

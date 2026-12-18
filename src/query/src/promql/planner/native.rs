@@ -66,7 +66,7 @@ use promql::native::segment::{
 };
 // Re-exported for the dist planner's commutativity check, `crate::planner` and tests.
 pub(crate) use promql::native::segment::{
-    independent_scan_pair, is_empty_discovered_input, pointwise_operand,
+    independent_scan_pair, is_typed_empty_input, pointwise_operand,
 };
 use promql::raw_time::RawTimeUnit;
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher, Matchers};
@@ -1163,11 +1163,14 @@ impl PromPlanner {
                         let Some(tags) = tags else {
                             return Ok(declined("data_free_root_has_no_labels"));
                         };
-                        children.push(empty_discovered_frame(&input.schema)?);
+                        children.push(typed_empty_frame(&input.schema)?);
                         source_tags.push(tags.clone());
                     }
                     CompiledInputOrigin::Selector { .. } => {
-                        return Ok(declined("selector_in_a_data_free_statement"));
+                        return Err(DataFusionError::Internal(
+                            "a data-free statement compiled a selector input".into(),
+                        ))
+                        .context(DataFusionPlanningSnafu);
                     }
                 }
             }
@@ -1557,7 +1560,7 @@ impl PromPlanner {
         // nameless input that is neither sourced nor empty has no name to bind.
         if reads_presence(prom_expr)
             && prepared.iter().any(|(scan, _, metric, ..)| {
-                !is_empty_discovered_input(scan) && metric.is_none() && !is_sourced_plan(scan)
+                !is_typed_empty_input(scan) && metric.is_none() && !is_sourced_plan(scan)
             })
         {
             return Ok(declined("presence_over_a_nameless_selector"));
@@ -1569,10 +1572,10 @@ impl PromPlanner {
         let local_layouts = local_empty_layouts(&set_operations, &prepared);
         let statement_layout = prepared
             .iter()
-            .find(|(scan, ..)| !is_empty_discovered_input(scan))
+            .find(|(scan, ..)| !is_typed_empty_input(scan))
             .map(|(_, schema, ..)| Arc::clone(schema));
         for index in 0..prepared.len() {
-            if !is_empty_discovered_input(&prepared[index].0) {
+            if !is_typed_empty_input(&prepared[index].0) {
                 continue;
             }
             let Some(schema) = local_layouts[index]
@@ -1581,7 +1584,7 @@ impl PromPlanner {
             else {
                 continue;
             };
-            prepared[index].0 = empty_discovered_frame(&schema)?;
+            prepared[index].0 = typed_empty_frame(&schema)?;
             prepared[index].1 = Arc::clone(&schema);
         }
         // The compiler binds selectors in the same pre-order as
@@ -1661,6 +1664,16 @@ impl PromPlanner {
             }
             Err(e) => return Err(e).context(DataFusionPlanningSnafu),
         };
+        // Every prepared selector is bound once; a typed empty subquery body binds its selectors
+        // into one input, so `compiled.inputs` is not the binding count.
+        if bind_index.get() != prepared.len() {
+            return Err(DataFusionError::Internal(format!(
+                "the compiler bound {} selectors but the planner prepared {}",
+                bind_index.get(),
+                prepared.len()
+            )))
+            .context(DataFusionPlanningSnafu);
+        }
         // A range selector root drops rows stale in any field, so it does not also become stored
         // rows. Rows answer the statement; a frame is a binary operand and keeps reading samples.
         if sample_window.is_some() {
@@ -1699,7 +1712,7 @@ impl PromPlanner {
                     };
                     let schema = Arc::clone(&compiled_input.schema);
                     used_prepared.push((
-                        empty_discovered_frame(&schema)?,
+                        typed_empty_frame(&schema)?,
                         schema,
                         metric,
                         time,
@@ -1720,14 +1733,14 @@ impl PromPlanner {
             prepared
                 .iter()
                 .map(|(scan, ..)| scan)
-                .filter(|scan| !is_empty_discovered_input(scan)),
+                .filter(|scan| !is_typed_empty_input(scan)),
         ) || logical_ids_differ;
         let named_by_a_real_input = prepared
             .iter()
-            .any(|(scan, ..)| !is_empty_discovered_input(scan));
+            .any(|(scan, ..)| !is_typed_empty_input(scan));
         let Some((_, _, metric, time, tags, _, _, _)) = prepared
             .iter()
-            .find(|(scan, ..)| !is_empty_discovered_input(scan))
+            .find(|(scan, ..)| !is_typed_empty_input(scan))
             .or_else(|| prepared.first())
         else {
             return Ok(declined("statement_prepared_no_readable_input"));
@@ -2064,9 +2077,7 @@ impl PromPlanner {
             || (multi_input
                 && (any_partitioned
                     || required_placement
-                    || prepared
-                        .iter()
-                        .any(|(scan, ..)| is_empty_discovered_input(scan))));
+                    || prepared.iter().any(|(scan, ..)| is_typed_empty_input(scan))));
         let any_split_series = prepared.iter().any(|input| input.6);
         let mut isolated_candidate_scan = spans_regions
             && selectors.len() == 1
@@ -2099,7 +2110,7 @@ impl PromPlanner {
         let children = prepared
             .into_iter()
             .map(|(scan, schema, metric, _, tags, _, split_series, _)| {
-                if is_empty_discovered_input(&scan) {
+                if is_typed_empty_input(&scan) {
                     return Ok(scan);
                 }
                 // A split series always needs a raw source to reconcile its fragments, even when
@@ -2477,7 +2488,7 @@ impl PromPlanner {
 /// The typed empty input of a discovered selector that matched no metric table: an empty raw-series
 /// frame with explicit labels, no metric name, and `schema`'s fields.
 fn empty_discovered_input(time_index: String, schema: Arc<SeriesSchema>) -> Result<PreparedInput> {
-    let input = empty_discovered_frame(&schema)?;
+    let input = typed_empty_frame(&schema)?;
     // No table, so not partitioned, and no key metadata proves `keys_survive`.
     Ok((
         input,
@@ -2493,7 +2504,7 @@ fn empty_discovered_input(time_index: String, schema: Arc<SeriesSchema>) -> Resu
 
 /// An empty explicit-label series frame declaring `schema`; a raw or evaluated schema decides its
 /// content.
-fn empty_discovered_frame(schema: &SeriesSchema) -> Result<LogicalPlan> {
+fn typed_empty_frame(schema: &SeriesSchema) -> Result<LogicalPlan> {
     let frame = frame_schema_with(schema, FrameLabelMode::Explicit, None, NATIVE_ORDERING)
         .context(DataFusionPlanningSnafu)?;
     Ok(LogicalPlan::EmptyRelation(EmptyRelation {
@@ -3452,7 +3463,7 @@ fn local_empty_layouts(
     let real = |index: usize| {
         prepared
             .get(index)
-            .is_some_and(|(scan, ..)| !is_empty_discovered_input(scan))
+            .is_some_and(|(scan, ..)| !is_typed_empty_input(scan))
     };
     // Operations are recorded inside out, so the innermost one decides first.
     for operation in set_operations {

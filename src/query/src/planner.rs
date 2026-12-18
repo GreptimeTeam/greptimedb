@@ -2693,7 +2693,7 @@ mod tests {
         assert!(!empty.is_empty(), "{query} has no empty input");
         for node in empty {
             assert!(
-                crate::promql::planner::native::is_empty_discovered_input(node),
+                crate::promql::planner::native::is_typed_empty_input(node),
                 "{query}: {node:?}"
             );
             let LogicalPlan::EmptyRelation(relation) = node else {
