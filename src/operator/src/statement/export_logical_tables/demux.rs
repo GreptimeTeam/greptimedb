@@ -60,15 +60,37 @@ impl RowGroupSize {
 
     /// Estimates the memory to encode these rows with a logical `schema`.
     pub(crate) fn encode_estimate(&self, schema: &Schema) -> EncodeEstimate {
-        let columns = schema.flattened_fields().len();
+        let fields = schema.flattened_fields();
+        let timestamps = fields
+            .iter()
+            .filter(|field| matches!(field.data_type(), DataType::Timestamp(_, _)))
+            .count();
+        // Parquet encodes timestamps and booleans without a dictionary.
+        let booleans = fields
+            .iter()
+            .filter(|field| *field.data_type() == DataType::Boolean)
+            .count();
+        let dictionaries = fields.len() - timestamps - booleans;
+        let dictionary_bytes = self
+            .rows
+            .saturating_mul(DICTIONARY_ROW_BYTES)
+            .saturating_add(DICTIONARY_BASE_BYTES)
+            .min(DICTIONARY_BYTES);
+        // The values in a dictionary page are part of the output, but the page may have
+        // room for as many more.
+        let dictionary_bytes = self
+            .value_bytes
+            .saturating_add(dictionaries * dictionary_bytes)
+            .min(dictionaries * DICTIONARY_BYTES);
+        // Nested values are copied when they are converted.
+        let copied_bytes = if schema.fields().iter().any(|f| f.data_type().is_nested()) {
+            self.value_bytes
+        } else {
+            0
+        };
         EncodeEstimate {
-            // Nested values are copied when they are converted.
-            scratch_bytes: if schema.fields().iter().any(|f| f.data_type().is_nested()) {
-                self.value_bytes
-            } else {
-                self.value_bytes.min(columns * COLUMN_SCRATCH_BYTES)
-            },
-            output_bytes: self.value_bytes + columns * COLUMN_METADATA_BYTES,
+            scratch_bytes: timestamps * DELTA_BUFFER_BYTES + dictionary_bytes + copied_bytes,
+            output_bytes: self.value_bytes + fields.len() * COLUMN_METADATA_BYTES,
         }
     }
 }
@@ -85,8 +107,18 @@ impl Add for RowGroupSize {
     }
 }
 
-/// Dictionary and unfinished pages of one column writer.
-const COLUMN_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
+/// Memory of a column dictionary for each row, beside the values in its page: a range
+/// and a hash table slot for each value, and an index for each row, in vectors that
+/// grow to twice their length.
+const DICTIONARY_ROW_BYTES: usize = 64;
+/// Hash table that Parquet allocates for each dictionary up front.
+const DICTIONARY_BASE_BYTES: usize = 96 * 1024;
+/// Most memory of one column dictionary. Parquet writes a dictionary page and falls back
+/// to plain pages once the page holds 1 MiB, so that a dictionary has at most about
+/// 262,000 values. Strings of 3 bytes take most, about 7 MiB.
+const DICTIONARY_BYTES: usize = 8 * 1024 * 1024;
+/// Buffer that Parquet allocates up front to encode the deltas of a timestamp column.
+const DELTA_BUFFER_BYTES: usize = 1024 * 1024;
 /// Page headers and footer entries of one column.
 const COLUMN_METADATA_BYTES: usize = 4 * 1024;
 /// Most bytes that Parquet adds to a value of [`parquet_width`]. Until its dictionary is
@@ -438,6 +470,81 @@ mod tests {
                 );
                 drop(encoded);
                 file.abort().await.unwrap();
+            }
+        }
+    }
+
+    /// Returns the most memory that Parquet reports while it encodes `batch` as one row
+    /// group, in batches of a scan.
+    async fn writer_memory(batch: &RecordBatch) -> usize {
+        let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
+        let (file, encoder) = RowGroupFile::open_with_creation(
+            batch.schema(),
+            store,
+            "t",
+            Some(LogicalTableExportLimits::default().writer),
+            0,
+            ParquetCreationPolicy::Overwrite,
+        )
+        .await
+        .unwrap();
+        let mut writer = encoder.start(0).unwrap();
+        let mut memory = 0;
+        for start in (0..batch.num_rows()).step_by(8192) {
+            let rows = batch.slice(start, 8192.min(batch.num_rows() - start));
+            writer.write_batch(&rows, None).unwrap();
+            memory = memory.max(writer.memory_size());
+        }
+        writer.finish(None).unwrap();
+        file.abort().await.unwrap();
+        memory
+    }
+
+    #[tokio::test]
+    async fn dictionaries_of_many_short_strings_fit_their_reservation() {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        // Distinct strings of 3 bytes fill the dictionary page the most before it is full.
+        let value = |row: usize| {
+            let row = row % 131_073;
+            [row % 64, row / 64 % 64, row / 4096]
+                .map(|digit| ALPHABET[digit] as char)
+                .iter()
+                .collect::<String>()
+        };
+        let mut random = Random(0x9e37_79b9_7f4a_7c15);
+        for rows in [32, 200_000] {
+            let mut columns = vec![
+                (
+                    "ts".to_string(),
+                    Arc::new(TimestampMillisecondArray::from_iter_values(
+                        (0..rows as i64).map(|row| row * 1000),
+                    )) as ArrayRef,
+                ),
+                (
+                    "value".to_string(),
+                    Arc::new(Float64Array::from_iter_values(
+                        (0..rows).map(|_| f64::from_bits(random.next())),
+                    )),
+                ),
+            ];
+            for column in 0..8 {
+                let values = StringArray::from_iter_values((0..rows).map(value));
+                columns.push((format!("tag{column}"), Arc::new(values)));
+            }
+            let batch = RecordBatch::try_from_iter(columns).unwrap();
+            let size = RowGroupSize {
+                rows,
+                memory_bytes: batch_memory_size(&batch),
+                value_bytes: value_bytes_bound(&batch).unwrap(),
+            };
+            let estimate = size.encode_estimate(&batch.schema());
+            let memory = writer_memory(&batch).await;
+            assert!(
+                estimate.scratch_bytes + estimate.output_bytes >= memory,
+                "{rows} rows: {estimate:?} < {memory}"
+            );
+            if rows == 32 {
+                assert!(estimate.scratch_bytes < 2 << 20, "{estimate:?}");
             }
         }
     }

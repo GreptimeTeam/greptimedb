@@ -164,6 +164,14 @@ impl RowGroupBatchWriter {
         Ok(())
     }
 
+    /// Returns the memory that the column writers report for their buffers and pages.
+    pub fn memory_size(&self) -> usize {
+        self.writers
+            .iter()
+            .map(ArrowColumnWriter::memory_size)
+            .sum()
+    }
+
     /// Closes the column writers and returns the encoded row group.
     pub fn finish(self, cancellation: Option<&CancellationToken>) -> Result<EncodedRowGroup> {
         let mut chunks = Vec::with_capacity(self.writers.len());
