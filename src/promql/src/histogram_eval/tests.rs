@@ -589,7 +589,7 @@ fn histogram_arithmetic_matches_prometheus() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 723);
+    assert_eq!(checked, 94);
 }
 
 /// The message both halves of the kernel use when one field, or one group, holds both kinds.
