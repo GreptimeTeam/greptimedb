@@ -18091,6 +18091,142 @@ async fn native_promql_dynamic_quantile() {
     );
 }
 
+/// The values of a native `TQL EVAL` answer over series without labels, with the fused-route check
+/// every native case makes.
+async fn native_float_values(
+    instance: &Arc<Instance>,
+    observer: &NativePlanObserver,
+    sql: &str,
+) -> Vec<(i64, f64)> {
+    observer.clear();
+    let (columns, rows) = native_labelled_rows(native_tql_output(instance, sql, true).await).await;
+    assert!(
+        observer.fused().is_some(),
+        "the statement did not run natively: {sql}: {columns:?} {rows:?}"
+    );
+    assert!(
+        rows.iter().all(|(_, labels, _)| labels.is_empty()),
+        "`{sql}` reported labels: {rows:?}"
+    );
+    rows.into_iter().map(|(ts, _, value)| (ts, value)).collect()
+}
+
+/// A `quantile_over_time` whose φ is not a constant reads it at each TQL evaluation timestamp and
+/// folds the window its matrix anchored with that step's φ, as Prometheus does.
+///
+/// The fixtures are the upstream `at_modifier.test` block: `arg` holds 0, 0.5, 1 and 0.75 at 0s,
+/// 30s, 60s and 90s, and `metric` holds 1 to 5 at 0s..120s. Anchored at 2m the window holds all
+/// five samples at every step, so only that step's φ decides the answer - 1, 3, 5 and 4 for
+/// φ = 0, 0.5, 1 and 0.75 - and the subquery form folds the same window. Without the anchor the
+/// window follows the step and its answers interpolate as the window grows. A constant φ keeps the
+/// constant fold, and a φ that no sample answers still folds with the answer the window has.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_dynamic_quantile_over_time() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_dynamic_quantile_over_time",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE dyn_qot_arg (ts TIMESTAMP TIME INDEX, val DOUBLE);
+         INSERT INTO dyn_qot_arg (ts, val) VALUES (0, 0), (30000, 0.5), (60000, 1), (90000, 0.75);
+         CREATE TABLE dyn_qot_metric (ts TIMESTAMP TIME INDEX, val DOUBLE);
+         INSERT INTO dyn_qot_metric (ts, val) VALUES
+         (0, 1), (30000, 2), (60000, 3), (90000, 4), (120000, 5);
+         CREATE TABLE dyn_qot_up (ts TIMESTAMP TIME INDEX, val DOUBLE);
+         INSERT INTO dyn_qot_up (ts, val) VALUES (0, 1), (10000, 2), (20000, 3)",
+        QueryContext::arc(),
+    )
+    .await;
+
+    // `eval range from 0 to 1m30s step 30s`, and the same statement as an instant query at 0s.
+    let range = |query: &str| format!("TQL EVAL (0, 90, '30s') {query}");
+    let instant = |query: &str| format!("TQL EVAL (0, 0, '30s') {query}");
+    let steps = |values: [f64; 4]| {
+        vec![
+            (0, values[0]),
+            (30_000, values[1]),
+            (60_000, values[2]),
+            (90_000, values[3]),
+        ]
+    };
+
+    // The anchored selector: one window, folded once per step with that step's φ.
+    let anchored = "quantile_over_time(scalar(dyn_qot_arg), dyn_qot_metric[2m1s] @ 2m)";
+    assert_eq!(
+        native_float_values(&instance, &observer, &range(anchored)).await,
+        steps([1.0, 3.0, 5.0, 4.0]),
+        "{anchored}"
+    );
+    assert_eq!(
+        native_float_values(&instance, &observer, &instant(anchored)).await,
+        vec![(0, 1.0)],
+        "{anchored}"
+    );
+
+    // The anchored subquery: the same inner samples, on the subquery's own grid.
+    let anchored_subquery =
+        "quantile_over_time(scalar(dyn_qot_arg), dyn_qot_metric[2m1s:30s] @ 2m)";
+    assert_eq!(
+        native_float_values(&instance, &observer, &range(anchored_subquery)).await,
+        steps([1.0, 3.0, 5.0, 4.0]),
+        "{anchored_subquery}"
+    );
+    assert_eq!(
+        native_float_values(&instance, &observer, &instant(anchored_subquery)).await,
+        vec![(0, 1.0)],
+        "{anchored_subquery}"
+    );
+
+    // `time() / 120` is 0, 0.25, 0.5 and 0.75 at 0s, 30s, 60s and 90s, and the anchored window
+    // holds all five samples.
+    let data_free = "quantile_over_time(time() / 120, dyn_qot_metric[2m1s] @ 2m)";
+    assert_eq!(
+        native_float_values(&instance, &observer, &range(data_free)).await,
+        steps([1.0, 2.0, 3.0, 4.0]),
+        "{data_free}"
+    );
+
+    // A constant φ is the constant fold, which reads no parameter chunk.
+    let constant = "quantile_over_time(0.5, dyn_qot_metric[2m1s:30s] @ 2m)";
+    assert_eq!(
+        native_float_values(&instance, &observer, &range(constant)).await,
+        steps([3.0, 3.0, 3.0, 3.0]),
+        "{constant}"
+    );
+
+    // Without the anchor the window ends at each step, so it grows and the φ of that step picks
+    // from it: the median of 1; 1,2; 1,2,3; then the 0.75-quantile of 1,2,3,4.
+    let unanchored = "quantile_over_time(scalar(dyn_qot_arg), dyn_qot_metric[2m1s:30s])";
+    assert_eq!(
+        native_float_values(&instance, &observer, &range(unanchored)).await,
+        steps([1.0, 1.5, 3.0, 3.25]),
+        "{unanchored}"
+    );
+
+    // A pointwise wrapper does not change the answer, and the tree still runs natively.
+    let wrapped = format!("abs({anchored})");
+    assert_eq!(
+        native_float_values(&instance, &observer, &range(&wrapped)).await,
+        steps([1.0, 3.0, 5.0, 4.0]),
+        "{wrapped}"
+    );
+
+    // The window anchored here holds no sample of `up`, which ends at 20s: the statement answers
+    // no row rather than a row per step.
+    let empty = "TQL EVAL (1111111, 1111111, '30s') \
+                 quantile_over_time(scalar(dyn_qot_up) + 1, {__name__=\"dyn_qot_up\"}[1h:1m] @ 1111111)";
+    observer.clear();
+    let (columns, rows) =
+        native_labelled_rows(native_tql_output(&instance, empty, true).await).await;
+    assert!(
+        rows.is_empty(),
+        "the empty window answered rows: {columns:?} {rows:?}"
+    );
+}
+
 /// A dynamic `topk` parameter is evaluated at each TQL evaluation timestamp. `time() / 60 + 1`
 /// truncates to k = 1, 2, 3 at 0s, 60s, and 120s respectively.
 #[tokio::test(flavor = "multi_thread")]

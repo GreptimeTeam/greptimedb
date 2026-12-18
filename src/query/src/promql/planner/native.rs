@@ -1771,16 +1771,19 @@ impl PromPlanner {
         // A window retains a histogram sample with the window time it was read at, which only a raw
         // input finer than a millisecond produces; `RangeEvaluator::ingest` has no such form.
         if compiled.tree.root().any(&|node| {
-            matches!(&node.expr, NativeExpr::Window { input, .. }
-                if input
+            matches!(
+                &node.expr,
+                NativeExpr::Window { input, .. } | NativeExpr::ParameterizedWindow { input, .. }
+                    if input
                         .output
                         .samples()
                         .is_some_and(|schema| schema.eval_grid.is_none())
-                    && input.output_field_kind(statement_kind) == Some(FieldKind::Histogram)
-                    && input
-                        .inputs()
-                        .into_iter()
-                        .any(|input| !input.time_unit.is_whole_millis()))
+                        && input.output_field_kind(statement_kind) == Some(FieldKind::Histogram)
+                        && input
+                            .inputs()
+                            .into_iter()
+                            .any(|input| !input.time_unit.is_whole_millis())
+            )
         }) {
             return Ok(declined("histogram_over_a_sub_millisecond_time_index"));
         }
@@ -2110,9 +2113,9 @@ impl PromPlanner {
                     grid,
                 )));
             }
-            // One scan does not prove its region holds every contribution a cross-series consumer
-            // needs.
-            if required_placement && !multi_input {
+            // One bare scan does not prove its region holds every contribution a cross-series
+            // consumer needs; a per-source input reads frames from every region above the merge.
+            if required_placement && !multi_input && !per_source_inputs {
                 return Ok(declined("cross_series_consumer_over_one_scan"));
             }
         }
@@ -3032,6 +3035,16 @@ fn collect_selectors_with_set_operations<'a>(
                 return false;
             };
             return collect_selectors_with_set_operations(stmt, vector, out, set_operations)
+                && parameters.iter().all(|parameter| {
+                    collect_selectors_with_set_operations(stmt, parameter, out, set_operations)
+                });
+        }
+        // The compiler binds the matrix before a `quantile_over_time` φ, which it reads per point.
+        PromExpr::Call(call) if call.func.name == "quantile_over_time" => {
+            let Some((matrix, parameters)) = call.args.args.split_last() else {
+                return false;
+            };
+            return collect_selectors_with_set_operations(stmt, matrix, out, set_operations)
                 && parameters.iter().all(|parameter| {
                     collect_selectors_with_set_operations(stmt, parameter, out, set_operations)
                 });
