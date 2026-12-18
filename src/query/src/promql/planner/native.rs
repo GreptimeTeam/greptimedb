@@ -222,7 +222,7 @@ fn native_planned(
 }
 
 /// Whether `tree` is one direct float `rate` over one raw scan input.
-pub(crate) fn direct_rate_window(tree: &NativeTree) -> bool {
+fn direct_rate_window(tree: &NativeTree) -> bool {
     let NativeType::Samples(schema) = &tree.root().output else {
         return false;
     };
