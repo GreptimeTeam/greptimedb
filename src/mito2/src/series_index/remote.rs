@@ -82,7 +82,7 @@ pub struct SeriesIndexMergeJob {
     pub region_options: RegionOptions,
     /// Merge inputs and output reservation.
     pub merge_input: SeriesIndexMergeInput,
-    /// Time the Datanode selected the inputs, used for metrics.
+    /// Time the Datanode prepared the job for remote submission, used for metrics.
     pub start_time: Instant,
     /// Monotonic Datanode deadline for the complete remote attempt.
     pub deadline: Instant,
