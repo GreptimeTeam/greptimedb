@@ -25,10 +25,10 @@
 //! Widening is exact - a coarser tick is a whole number of the finer one - and a tick whose product
 //! does not fit is refused rather than wrapped.
 //!
-//! A re-declaration moves nothing: the payload, the labels, the timestamp values, the ordering and
-//! every nullability stay the input's, and a batch is published by re-binding the struct array over
-//! the arrays it already holds, so no value is moved. Only a widened frame carries a new timestamp
-//! array, holding just the ticks its own batches show.
+//! A re-declaration moves nothing: the payload, the labels, the ordering and every nullability stay
+//! the input's, and a batch is published by re-binding the struct array over the arrays it already
+//! holds, so no value is moved. Only a widened frame carries a new timestamp array; its ticks are
+//! the ones its own batches show, multiplied into its unit.
 
 use std::sync::Arc;
 
@@ -325,33 +325,20 @@ fn widened_time(
         .as_any()
         .downcast_ref::<Int64Array>()
         .ok_or_else(|| malformed("timestamps are not 64-bit"))?;
+    // `OffsetBuffer` keeps `rows + 1` nonnegative monotonic offsets for the sliced list.
     let offsets = timestamps.value_offsets();
-    let (Some(&first), Some(&last)) = (offsets.first(), offsets.last()) else {
-        return Err(malformed("timestamps carry no offsets"));
-    };
-    let (Ok(first), Ok(last)) = (usize::try_from(first), usize::try_from(last)) else {
-        return Err(malformed("timestamps carry a negative offset"));
-    };
+    let first = offsets[0] as usize;
+    let last = offsets[rows] as usize;
     let Some(visible) = ticks.values().get(first..last) else {
         return Err(malformed("timestamps address ticks they do not carry"));
     };
-    let nulls = ticks
-        .nulls()
-        .map(|nulls| nulls.slice(first, last.saturating_sub(first)));
+    let nulls = ticks.nulls().map(|nulls| nulls.slice(first, last - first));
     let widened = from.widen_ticks(visible, to)?;
     let values = Int64Array::new(ScalarBuffer::from(widened), nulls);
     let DataType::List(member) = timestamps.data_type() else {
         return Err(malformed("timestamps are not a list"));
     };
     // The rows keep the windows they had, counted from the first tick this batch shows.
-    for pair in offsets.windows(2) {
-        let length = pair[1]
-            .checked_sub(pair[0])
-            .ok_or_else(|| malformed("offsets do not ascend"))?;
-        if length < 0 {
-            return Err(malformed("offsets are not a length"));
-        }
-    }
     let widened = ListArray::new(
         Arc::clone(member),
         timestamps.offsets().clone().subtract(offsets[0]),
