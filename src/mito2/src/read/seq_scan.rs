@@ -383,6 +383,11 @@ impl SeqScan {
         file_scan_semaphore: Option<Arc<Semaphore>>,
         merge_semaphore: Option<Arc<Semaphore>>,
     ) -> Result<(BoxedRecordBatchStream, usize)> {
+        if may_cache_range_results(stream_ctx)
+            && partition_pruner.try_skip_pruned_partition_range(part_range, part_metrics)
+        {
+            return Ok((Box::pin(futures::stream::empty()), DEFAULT_READ_BATCH_SIZE));
+        }
         let cache_key =
             build_range_cache_key(stream_ctx, part_range, Some(&partition_pruner)).map(|key| {
                 if read_mode == FlatReadMode::CrossRangeMerge {
@@ -394,25 +399,34 @@ impl SeqScan {
         let ctx = stream_ctx.clone();
         let range = *part_range;
         let metrics = part_metrics.clone();
-        CachedRangeReader {
+        let pruner = partition_pruner.clone();
+        let mut built = false;
+        let source = CachedRangeReader {
             stream_ctx,
             part_range,
             key: cache_key,
             metrics: part_metrics,
         }
-        .build(move || async move {
-            Self::build_uncached_partition_range(
-                &ctx,
-                &range,
-                read_mode,
-                &metrics,
-                partition_pruner,
-                file_scan_semaphore,
-                merge_semaphore,
-            )
-            .await
+        .build(|| {
+            built = true;
+            async move {
+                Self::build_uncached_partition_range(
+                    &ctx,
+                    &range,
+                    read_mode,
+                    &metrics,
+                    pruner,
+                    file_scan_semaphore,
+                    merge_semaphore,
+                )
+                .await
+            }
         })
-        .await
+        .await?;
+        if !built {
+            partition_pruner.skip_partition_range(part_range, part_metrics);
+        }
+        Ok(source)
     }
 
     async fn build_uncached_partition_range(

@@ -1012,11 +1012,6 @@ impl MetricsMemoryPool {
             inner: bounded_memory_pool(limit, policy),
         }
     }
-
-    #[inline]
-    fn update_metrics(&self) {
-        QUERY_MEMORY_POOL_USAGE_BYTES.set(self.inner.reserved() as i64);
-    }
 }
 
 impl fmt::Display for MetricsMemoryPool {
@@ -1038,14 +1033,27 @@ impl MemoryPool for MetricsMemoryPool {
         self.inner.unregister(consumer);
     }
 
+    // A request for no bytes asks the pool for nothing: it is not a reservation, so it is not
+    // admitted, refused or recorded. Passing it on is what turns "the pool is oversubscribed"
+    // into a refusal of a call that would not have changed the figure.
+
     fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        if additional == 0 {
+            return;
+        }
         self.inner.grow(reservation, additional);
-        self.update_metrics();
+        // Move the gauge by the granted delta instead of setting it from `reserved()`: two
+        // threads that each read `reserved()` and then set the gauge can publish a stale figure
+        // after the other published the newer one, and no later read can tell that happened.
+        QUERY_MEMORY_POOL_USAGE_BYTES.add(additional as i64);
     }
 
     fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+        if shrink == 0 {
+            return;
+        }
         self.inner.shrink(reservation, shrink);
-        self.update_metrics();
+        QUERY_MEMORY_POOL_USAGE_BYTES.sub(shrink as i64);
     }
 
     fn try_grow(
@@ -1053,11 +1061,14 @@ impl MemoryPool for MetricsMemoryPool {
         reservation: &MemoryReservation,
         additional: usize,
     ) -> datafusion_common::Result<()> {
-        let result = self.inner.try_grow(reservation, additional);
-        if result.is_err() {
-            QUERY_MEMORY_POOL_REJECTED_TOTAL.inc();
+        if additional == 0 {
+            return Ok(());
         }
-        self.update_metrics();
+        let result = self.inner.try_grow(reservation, additional);
+        match &result {
+            Ok(()) => QUERY_MEMORY_POOL_USAGE_BYTES.add(additional as i64),
+            Err(_) => QUERY_MEMORY_POOL_REJECTED_TOTAL.inc(),
+        }
         result
     }
 
@@ -1073,6 +1084,7 @@ impl MemoryPool for MetricsMemoryPool {
 #[cfg(test)]
 mod tests {
     mod factorized_join_agg_tests;
+
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use common_base::Plugins;
@@ -1978,8 +1990,7 @@ mod tests {
     fn nested_memory_pool_rejects_scoped_reservation_over_the_node_limit() {
         // Node pool of 100B and a looser 4KB flow budget: only the node pool can
         // reject, so a scoped query cannot spend more than the node allows.
-        let node: Arc<dyn MemoryPool> =
-            Arc::new(MetricsMemoryPool::new(100, QueryMemoryPoolPolicy::Greedy));
+        let node: Arc<dyn MemoryPool> = bounded_memory_pool(100, QueryMemoryPoolPolicy::Greedy);
         let flow = bounded_memory_pool(4096, QueryMemoryPoolPolicy::Fair);
         let pool: Arc<dyn MemoryPool> = Arc::new(NestedMemoryPool::new(node.clone(), flow.clone()));
 
@@ -2011,8 +2022,7 @@ mod tests {
     #[test]
     fn nested_memory_pools_share_the_node_budget_across_flows() {
         // One 100B node pool, two independent flows with 4KB budgets each.
-        let node: Arc<dyn MemoryPool> =
-            Arc::new(MetricsMemoryPool::new(100, QueryMemoryPoolPolicy::Greedy));
+        let node: Arc<dyn MemoryPool> = bounded_memory_pool(100, QueryMemoryPoolPolicy::Greedy);
         let flow_a = bounded_memory_pool(4096, QueryMemoryPoolPolicy::Fair);
         let flow_b = bounded_memory_pool(4096, QueryMemoryPoolPolicy::Fair);
         let scope_a: Arc<dyn MemoryPool> =
@@ -2048,8 +2058,7 @@ mod tests {
     fn nested_memory_pool_rolls_back_the_node_charge_when_the_flow_refuses() {
         // Node pool of 1KB and a tight 100B flow budget: the flow is the
         // binding limit, so the node charge must be undone on rejection.
-        let node: Arc<dyn MemoryPool> =
-            Arc::new(MetricsMemoryPool::new(1024, QueryMemoryPoolPolicy::Greedy));
+        let node: Arc<dyn MemoryPool> = bounded_memory_pool(1024, QueryMemoryPoolPolicy::Greedy);
         let flow = bounded_memory_pool(100, QueryMemoryPoolPolicy::Fair);
         let pool: Arc<dyn MemoryPool> = Arc::new(NestedMemoryPool::new(node.clone(), flow.clone()));
 
@@ -2280,6 +2289,119 @@ mod tests {
         if let Err(error) = result {
             assert!(format!("{error}").contains("DiskManager is disabled"));
         }
+    }
+
+    // These tests read and move the process-wide pool gauges, as do tests outside this module,
+    // so they rely on `cargo nextest` running each test in its own process.
+
+    #[test]
+    fn test_metrics_memory_pool_does_not_refuse_or_record_zero_bytes() {
+        let baseline = QUERY_MEMORY_POOL_USAGE_BYTES.get();
+        let metrics_pool = Arc::new(MetricsMemoryPool::new(100, QueryMemoryPoolPolicy::Greedy));
+        let pool: Arc<dyn MemoryPool> = metrics_pool.clone();
+        let reservation = MemoryConsumer::new("zero").register(&pool);
+        // `MemoryPool::grow` is the infallible path and always grants, so a pool can hold more than
+        // its limit. A request for nothing must not turn that into a refusal.
+        reservation.grow(120);
+        assert_eq!(pool.reserved(), 120);
+        assert_eq!(
+            QUERY_MEMORY_POOL_USAGE_BYTES.get(),
+            baseline + 120,
+            "the granted 120 bytes are published"
+        );
+
+        reservation.try_grow(0).expect("a no-op reserves nothing");
+        reservation
+            .try_shrink(0)
+            .expect("a no-op gives back nothing");
+        reservation
+            .try_resize(120)
+            .expect("the figure does not move");
+        assert_eq!(pool.reserved(), 120);
+        assert_eq!(
+            QUERY_MEMORY_POOL_USAGE_BYTES.get(),
+            baseline + 120,
+            "a zero-byte call leaves the gauge where it was"
+        );
+
+        // The pool still refuses what would not fit, and still counts the refusal.
+        let rejected = QUERY_MEMORY_POOL_REJECTED_TOTAL.get();
+        let error = reservation
+            .try_grow(1)
+            .expect_err("a real request is still refused");
+        assert!(
+            matches!(error, DataFusionError::ResourcesExhausted(_)),
+            "{error:?}"
+        );
+        assert!(QUERY_MEMORY_POOL_REJECTED_TOTAL.get() > rejected);
+        assert_eq!(pool.reserved(), 120);
+        assert_eq!(
+            QUERY_MEMORY_POOL_USAGE_BYTES.get(),
+            baseline + 120,
+            "a refusal does not move the gauge"
+        );
+
+        drop(reservation);
+        assert_eq!(
+            QUERY_MEMORY_POOL_USAGE_BYTES.get(),
+            baseline,
+            "draining the reservation returns the gauge"
+        );
+    }
+
+    #[test]
+    fn test_metrics_memory_pool_moves_the_gauge_by_the_granted_delta() {
+        let baseline = QUERY_MEMORY_POOL_USAGE_BYTES.get();
+        let metrics_pool = Arc::new(MetricsMemoryPool::new(1000, QueryMemoryPoolPolicy::Greedy));
+        let pool: Arc<dyn MemoryPool> = metrics_pool.clone();
+        let reservation = MemoryConsumer::new("gauge").register(&pool);
+
+        reservation.try_grow(300).unwrap();
+        assert_eq!(QUERY_MEMORY_POOL_USAGE_BYTES.get(), baseline + 300);
+        reservation.grow(200);
+        assert_eq!(QUERY_MEMORY_POOL_USAGE_BYTES.get(), baseline + 500);
+        reservation.try_shrink(100).unwrap();
+        assert_eq!(QUERY_MEMORY_POOL_USAGE_BYTES.get(), baseline + 400);
+        // `try_resize` reaches the pool as a growth or a release of the difference, so the gauge
+        // follows it in both directions.
+        reservation.try_resize(700).unwrap();
+        assert_eq!(QUERY_MEMORY_POOL_USAGE_BYTES.get(), baseline + 700);
+        reservation.try_resize(150).unwrap();
+        assert_eq!(QUERY_MEMORY_POOL_USAGE_BYTES.get(), baseline + 150);
+        reservation.try_shrink(150).unwrap();
+        assert_eq!(pool.reserved(), 0);
+        assert_eq!(QUERY_MEMORY_POOL_USAGE_BYTES.get(), baseline);
+    }
+
+    #[test]
+    fn test_metrics_memory_pool_gauge_survives_concurrent_reservations() {
+        let baseline = QUERY_MEMORY_POOL_USAGE_BYTES.get();
+        let pool: Arc<dyn MemoryPool> = Arc::new(MetricsMemoryPool::new(
+            1 << 20,
+            QueryMemoryPoolPolicy::Greedy,
+        ));
+        let threads: Vec<_> = (0..4)
+            .map(|worker| {
+                let pool = Arc::clone(&pool);
+                std::thread::spawn(move || {
+                    let reservation =
+                        MemoryConsumer::new(format!("gauge-{worker}")).register(&pool);
+                    for _ in 0..50 {
+                        reservation.try_grow(64).unwrap();
+                        reservation.try_shrink(64).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(pool.reserved(), 0);
+        assert_eq!(
+            QUERY_MEMORY_POOL_USAGE_BYTES.get(),
+            baseline,
+            "concurrent grow/shrink pairs cancel out in the gauge"
+        );
     }
 
     #[test]

@@ -16,11 +16,10 @@
 
 mod merge;
 
-use std::collections::HashMap;
-
 pub(crate) use merge::MergeCursor;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use common_time::Timestamp;
 use common_time::timestamp::TimeUnit;
 use datatypes::arrow::array::{Array, BinaryArray, DictionaryArray};
@@ -28,7 +27,7 @@ use datatypes::arrow::datatypes::UInt32Type;
 use datatypes::arrow::record_batch::RecordBatch;
 use mito_codec::row_converter::SparseOffsetsCache;
 use mito_codec::row_converter::sparse::SparsePrimaryKeyView;
-use object_store::ObjectStore;
+use object_store::{Buffer, ObjectStore};
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::FileId;
@@ -44,7 +43,7 @@ use crate::series_index::columnar::{
     ColumnarSeriesFormat, Part, TimeBounds, catalog, invalid, require,
 };
 use crate::series_index::format::FormatWriter;
-use crate::series_index::identity::visit_series_labels;
+use crate::series_index::identity::{TagOrdinals, visit_series_labels};
 use crate::series_index::writer::{tag_columns, validate_metadata};
 use crate::series_index::{
     MAX_TS_COLUMN, MIN_TS_COLUMN, MetricSeriesId, ROW_COUNT_COLUMN, TSID_COLUMN,
@@ -106,7 +105,7 @@ pub(crate) struct ColumnarWriter {
     tags: Vec<(u32, std::sync::Arc<str>)>,
     offsets: SparseOffsetsCache,
     buffer: Vec<u8>,
-    ordinals: HashMap<u32, usize>,
+    ordinals: TagOrdinals,
     block: SeriesBlock,
     leaves: Vec<Vec<Block>>,
     leaf_bytes: usize,
@@ -155,11 +154,7 @@ impl ColumnarWriter {
                 committed: false,
                 upload: None,
             },
-            ordinals: tags
-                .iter()
-                .enumerate()
-                .map(|(i, (id, _))| (*id, i))
-                .collect(),
+            ordinals: TagOrdinals::new(tags.iter().map(|(id, _)| *id)),
             block: SeriesBlock {
                 columns: (0..tags.len()).map(|_| None).collect(),
                 ..Default::default()
@@ -176,8 +171,7 @@ impl ColumnarWriter {
         })
     }
 
-    /// Keep the last series open across batches and block boundaries. Two keys
-    /// sharing a table and TSID can still identify distinct series.
+    /// Aggregate consecutive rows with the same table ID and TSID across batches.
     ///
     /// `min` and `max` bound the input rows of `key`. They are rounded outward to the writer's
     /// time unit and bound granularity; a bound that overflows the unit becomes unbounded.
@@ -288,11 +282,15 @@ impl ColumnarWriter {
             self.finish_part(false).await?;
         }
         self.ensure_part().await?;
-        for (column, chunk) in block.columns.iter_mut().zip(chunks) {
+        debug_assert_eq!(block.columns.len(), chunks.len());
+        for column in &mut block.columns {
             column.payload.offset = self.position;
             self.position = column.payload.end()?;
-            self.outputs.write(chunk).await?;
         }
+        // Submit the already encoded columns together without copying their payloads.
+        // OpenDAL still controls multipart boundaries across blocks.
+        let payload = chunks.into_iter().map(Bytes::from).collect::<Buffer>();
+        self.outputs.write(payload).await?;
         if self.leaves.is_empty() || self.leaf_bytes + descriptor.len() > self.options.page_bytes {
             self.leaves.push(Vec::new());
             self.leaf_bytes = 12;
@@ -318,7 +316,7 @@ impl ColumnarWriter {
                     "series",
                 ))
                 .await?;
-            self.outputs.write(metadata::header()).await?;
+            self.outputs.write(metadata::header().into()).await?;
             self.position = metadata::HEADER_SIZE;
         }
         Ok(())
@@ -340,7 +338,7 @@ impl ColumnarWriter {
             true,
         )?;
         self.position = payload.end()?;
-        self.outputs.write(bytes).await?;
+        self.outputs.write(bytes.into()).await?;
         Ok(PageReference {
             first,
             last,
@@ -420,7 +418,7 @@ impl ColumnarWriter {
             metadata_size: self.position - metadata_start,
             extension_size: 0,
         };
-        self.outputs.write(trailer.encode()).await?;
+        self.outputs.write(trailer.encode().into()).await?;
         self.outputs.close(FileType::Series(part_id)).await?;
         self.parts[part_id as usize].file_size = file_length;
         self.position = 0;
@@ -681,7 +679,7 @@ impl EncodedSeries {
 pub(crate) struct BulkSeriesEncoder {
     output: EncodedSeries,
     options: ColumnarSeriesFormat,
-    ordinals: HashMap<u32, usize>,
+    ordinals: TagOrdinals,
     offsets: SparseOffsetsCache,
     buffer: Vec<u8>,
     block: SeriesBlock,
@@ -695,11 +693,7 @@ impl BulkSeriesEncoder {
                 columns: (0..tags.len()).map(|_| None).collect(),
                 ..Default::default()
             },
-            ordinals: tags
-                .iter()
-                .enumerate()
-                .map(|(i, (id, _))| (*id, i))
-                .collect(),
+            ordinals: TagOrdinals::new(tags.iter().map(|(id, _)| *id)),
             output: EncodedSeries {
                 tags,
                 bounds: TimeBounds::new(metadata.time_index_type().unit()),

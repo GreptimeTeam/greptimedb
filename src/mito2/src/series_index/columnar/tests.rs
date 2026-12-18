@@ -52,6 +52,33 @@ use crate::test_util::sst_util::{new_sparse_primary_key, sst_region_metadata_wit
 use crate::test_util::{TestEnv, new_noop_file_purger};
 
 #[test]
+fn reuse_only_small_level_one_encoders() {
+    assert_eq!(ColumnarSeriesFormat::default().zstd_level, 1);
+    let limit = codec::REUSABLE_INPUT_BYTES;
+    let before = codec::encoders_built();
+    for (level, len, created) in [
+        (3, 1024, 0),
+        (1, limit + 1, 0),
+        (1, 1024, 1),
+        (1, limit, 1),
+        (3, 1024, 1),
+        (1, limit + 1, 1),
+        (1, 0, 1),
+        (1, 1024, 1),
+    ] {
+        let input = vec![42; len];
+        let frame = codec::compress(&input, Compression::Zstd, level).unwrap();
+        assert_eq!(codec::encoders_built(), before + created);
+        assert_eq!(frame[4] & 4, 0, "unexpected checksum");
+        assert_eq!(
+            zstd::zstd_safe::get_frame_content_size(&frame).unwrap(),
+            Some(len as u64)
+        );
+        assert_eq!(zstd::stream::decode_all(&frame[..]).unwrap(), input);
+    }
+}
+
+#[test]
 fn varint_boundaries_and_truncated_values() {
     let mut encoded = Vec::new();
     let mut values = vec![0, u64::MAX];
@@ -2441,6 +2468,18 @@ async fn series_merge_combines_equal_ids_across_parts() {
         (key(5, &["b", "x"]), 8, minute(1), minute(2)),
     ];
     let inputs = [(old, left), (meta.clone(), right)];
+    // The same TSID occurs under several labels. Only the matching exact keys
+    // contribute, including counts and bounds from both inputs.
+    let mut child = meta.clone();
+    let rule = partition::expr::col("tag_0").eq(datatypes::value::Value::String("a".into()));
+    Arc::make_mut(&mut child).set_partition_expr(Some(rule.as_json_str().unwrap()));
+    assert_eq!(
+        merged_rows(&child, &format, inputs.clone()).await.unwrap(),
+        [
+            (key(&["a", "z"]), 9, minute(-1), minute(4)),
+            (key(&["a", "z", "rack"]), 7, minute(0), minute(1)),
+        ]
+    );
     assert_eq!(
         merged_rows(&meta, &format, inputs).await.unwrap(),
         [

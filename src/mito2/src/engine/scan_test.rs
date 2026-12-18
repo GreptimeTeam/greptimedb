@@ -61,10 +61,11 @@ use store_api::region_request::{
 };
 use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 use store_api::storage::{
-    FileId, RegionId, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector,
+    FileId, RegionId, ScanReadPolicy, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector,
 };
 use table::table::scan::RegionScanExec;
 
+use crate::cache::CacheStrategy;
 use crate::config::MitoConfig;
 use crate::error::Error;
 use crate::manifest::action::RegionEdit;
@@ -5427,6 +5428,79 @@ async fn test_range_cache_key_separates_sequence_ranges() {
         second,
         "different (C, H] shared a range-cache entry"
     );
+}
+
+#[tokio::test]
+async fn test_bulk_once_scan_leaves_range_and_page_caches_untouched() {
+    for distribution in [None, Some(TimeSeriesDistribution::PerSeries)] {
+        check_bulk_once_scan_leaves_range_and_page_caches_untouched(distribution).await;
+    }
+}
+
+async fn check_bulk_once_scan_leaves_range_and_page_caches_untouched(
+    distribution: Option<TimeSeriesDistribution>,
+) {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            default_flat_format: true,
+            range_result_cache_size: ReadableSize::mb(64),
+            page_cache_size: ReadableSize::mb(64),
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let schema = test_util::rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let rows = test_util::build_rows(0, 6);
+    test_util::put_rows(&engine, region_id, Rows { schema, rows }).await;
+    test_util::flush_region(&engine, region_id, None).await;
+    let cache = CacheStrategy::EnableAll(engine.cache_manager());
+    let version = engine.get_region(region_id).unwrap().version();
+    let file_id = version.ssts.levels()[0]
+        .files
+        .values()
+        .next()
+        .unwrap()
+        .file_id();
+    // The first page holds the first column chunk, which every scan here reads.
+    let first_page = 4..5;
+
+    // Returns the rows, how many scans and results the range cache has seen so far,
+    // and whether the page cache holds the first page of the file.
+    let scan = async |read_policy| {
+        let request = ScanRequest {
+            filters: vec![col("tag_0").gt_eq(lit("2"))],
+            read_policy,
+            distribution,
+            ..Default::default()
+        };
+        let scanner = engine.scanner(region_id, request).await.unwrap();
+        assert!(!matches!(scanner, Scanner::Unordered(_)));
+        let stream = scanner.scan().await.unwrap();
+        let batches = RecordBatches::try_collect(stream).await.unwrap();
+        let pages = cache.parquet_page_cache().unwrap();
+        (
+            batches.pretty_print().unwrap(),
+            cache.range_result_cache().unwrap().generation(),
+            pages
+                .known_file_size(file_id, std::slice::from_ref(&first_page))
+                .await
+                .is_some(),
+        )
+    };
+
+    let (bulk_rows, generation, cached) = scan(ScanReadPolicy::BulkOnce).await;
+    assert_eq!(0, generation);
+    assert!(!cached);
+    let (rows, generation, cached) = scan(ScanReadPolicy::Default).await;
+    assert!(generation > 0);
+    assert!(cached);
+    assert_eq!(rows, bulk_rows);
 }
 
 #[tokio::test]

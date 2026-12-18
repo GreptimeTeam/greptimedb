@@ -93,7 +93,7 @@ impl Destination {
 
     async fn write(&mut self, bytes: Vec<u8>) -> Result<()> {
         match self {
-            Self::Store { outputs, .. } => outputs.write(bytes).await,
+            Self::Store { outputs, .. } => outputs.write(bytes.into()).await,
             Self::Memory { current, .. } => {
                 current.as_mut().expect("open memory object").extend(bytes);
                 Ok(())

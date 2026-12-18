@@ -32,8 +32,10 @@ use common_time::util::current_time_millis;
 use common_wal::config::object_store::{AckMode, FIXED_DIRECTORY_GENERATION, ObjectStoreWalConfig};
 use common_wal::options::{ObjectStoreWalOptions, WAL_OPTIONS_KEY, WalOptions};
 use datatypes::value::Value;
+use futures::future::BoxFuture;
 use futures::{FutureExt, TryStreamExt};
 use log_store::ObjectStoreLogStore;
+use log_store::noop::log_store::NoopLogStore;
 use object_store::ObjectStore;
 use object_store::layers::mock::{self, BytesRange, MockLayerBuilder, RpRead, oio};
 use object_store::services::Memory;
@@ -53,7 +55,7 @@ use store_api::region_request::{
     StagingPartitionDirective,
 };
 use store_api::storage::{FileId, RegionId, ScanRequest};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, Semaphore, oneshot};
 
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
@@ -75,6 +77,8 @@ use crate::test_util::{
 use crate::time_provider::StdTimeProvider;
 use crate::time_provider::mock::MockTimeProvider;
 use crate::wal::EntryId;
+use crate::wal::entry_distributor::WalSource;
+use crate::wal::raw_entry_reader::{EntryStream, RawEntryReader, RegionEntryStream};
 use crate::worker::CHECK_REGION_INTERVAL;
 
 pub(crate) fn wal_config() -> ObjectStoreWalConfig {
@@ -438,39 +442,191 @@ async fn test_open_region_replays_only_its_own_entries() {
     assert_eq!(3, count_rows(&engine, region_a).await);
 }
 
+/// Counts the reads of several regions.
+struct RegionsReader(Arc<dyn RawEntryReader>, Arc<AtomicUsize>);
+
+impl RawEntryReader for RegionsReader {
+    fn read(&self, provider: &Provider, id: EntryId) -> Result<EntryStream<'static>, Error> {
+        self.0.read(provider, id)
+    }
+
+    fn read_regions(
+        &self,
+        regions: Vec<(RegionId, Provider, EntryId)>,
+    ) -> BoxFuture<'_, Result<RegionEntryStream<'static>, Error>> {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        self.0.read_regions(regions)
+    }
+}
+
+/// Opens regions in one batch, first while the last object with entries of region 2 is missing.
+/// Region 3 has entries after that object.
+#[rstest]
 #[tokio::test]
-async fn test_batch_open_regions_with_object_store_wal() {
+async fn test_batch_open_regions_with_object_store_wal(#[values(1, 4)] parallelism: usize) {
     let mut env = TestEnv::with_prefix("object-store-wal-batch-open").await;
-    let (engine, _) = new_engine(&mut env).await;
+    let wal = ObjectStore::new(Memory::default()).unwrap();
+    let log_store =
+        ObjectStoreLogStore::try_new(wal.clone(), &wal_config(), 0, FIXED_DIRECTORY_GENERATION)
+            .await
+            .unwrap();
+    let engine = env
+        .create_engine_with_log_store(MitoConfig::default(), log_store)
+        .await;
 
     let mut regions = Vec::new();
-    for i in 1..=3 {
+    for i in [1, 3, 2] {
         let region_id = RegionId::new(1, i);
         let num_rows = i as usize + 1;
         let table_dir = create_region_with_rows(&engine, region_id, 0, num_rows).await;
-        close_region(&engine, region_id).await;
         regions.push((region_id, table_dir, num_rows));
     }
+    let broken = RegionId::new(1, 2);
+    let schema = rows_schema(&CreateRequestBuilder::new().build());
+    put_range(&engine, broken, &schema, 3, 5).await;
+    regions[2].2 = 5;
+    let objects = wal
+        .list_with("cluster-a/wal/")
+        .recursive(true)
+        .await
+        .unwrap();
+    let lost = objects.iter().map(|object| object.path()).max().unwrap();
+    let content = wal.read(lost).await.unwrap();
+    wal.delete(lost).await.unwrap();
+    put_range(&engine, regions[1].0, &schema, 4, 6).await;
+    regions[1].2 = 6;
 
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reader = RegionsReader(engine.inner.wal_raw_entry_reader().unwrap(), reads.clone());
+    *engine.inner.wal_raw_entry_reader.write().unwrap() = Some(Arc::new(reader));
     let requests = regions
         .iter()
         .map(|(region_id, table_dir, _)| (*region_id, open_request(table_dir.clone())))
-        .collect();
-    let responses = engine
-        .handle_batch_open_requests(4, requests)
-        .await
-        .unwrap();
-    assert_eq!(regions.len(), responses.len());
-    for (_, response) in responses {
-        response.unwrap();
+        .collect::<Vec<_>>();
+    for is_lost in [true, false] {
+        for (region_id, _, _) in &regions {
+            close_region(&engine, *region_id).await;
+        }
+        let responses = engine.handle_batch_open_requests(parallelism, requests.clone());
+        let responses = tokio::time::timeout(Duration::from_secs(60), responses)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(regions.len(), responses.len());
+        for (region_id, response) in responses {
+            let is_open = !is_lost || region_id != broken;
+            assert_eq!(is_open, response.is_ok(), "{region_id}: {response:?}");
+            assert_eq!(is_open, engine.is_region_exists(region_id));
+        }
+        for (region_id, _, num_rows) in &regions {
+            if !is_lost || *region_id != broken {
+                let provider = object_store_provider(*region_id);
+                assert_eq!(provider, engine.get_region(*region_id).unwrap().provider);
+                assert_eq!(*num_rows, count_rows(&engine, *region_id).await);
+            }
+        }
+        wal.write(lost, content.clone()).await.unwrap();
     }
 
-    for (region_id, _, num_rows) in regions {
-        assert_eq!(
-            object_store_provider(region_id),
-            engine.get_region(region_id).unwrap().provider
-        );
-        assert_eq!(num_rows, count_rows(&engine, region_id).await);
+    // Each batch took one read, and a region on its own takes none.
+    close_region(&engine, broken).await;
+    let alone = engine.handle_batch_open_requests(parallelism, requests[2..].to_vec());
+    alone.await.unwrap().remove(0).1.unwrap();
+    assert_eq!(5, count_rows(&engine, broken).await);
+    assert_eq!(2, reads.load(Ordering::Relaxed));
+}
+
+/// Holds a read of a manifest file until it gets a permit, then fails it.
+struct HeldManifestReader(Arc<Semaphore>);
+
+impl oio::StreamRead for HeldManifestReader {
+    async fn open(&self, range: BytesRange) -> mock::Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
+        let _permit = self.0.acquire().await.unwrap();
+        FailedManifestReader.open(range).await
+    }
+}
+
+/// With one permit, the second region of a batch is not submitted before the first asks for its
+/// entries or fails.
+#[tokio::test]
+async fn test_batch_open_holds_regions_back_without_a_permit() {
+    let held = Arc::new(Mutex::new(None));
+    let release = Arc::new(Semaphore::new(0));
+    let (held_dir, gate) = (held.clone(), release.clone());
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _args, inner| {
+            match held_dir.lock().unwrap().as_deref() {
+                Some(dir) if path.contains("/manifest/") && path.contains(dir) => {
+                    Box::new(oio::StreamReader::new(HeldManifestReader(gate.clone())))
+                }
+                _ => inner,
+            }
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::with_prefix("object-store-wal-open-permits")
+        .await
+        .with_mock_layer(layer);
+    let (engine, _) = new_engine(&mut env).await;
+    let mut requests = Vec::new();
+    for region_id in [RegionId::new(1, 1), RegionId::new(1, 2)] {
+        let table_dir = create_region_with_rows(&engine, region_id, 0, 3).await;
+        close_region(&engine, region_id).await;
+        requests.push((region_id, open_request(table_dir)));
+    }
+    let (first, request) = &requests[0];
+    let dir = region_dir_from_table_dir(&request.table_dir, *first, PathType::Bare);
+    *held.lock().unwrap() = Some(dir);
+    let batch = engine.inner.open_regions_together(
+        WalSource::PerRegion,
+        requests.clone(),
+        Arc::new(Semaphore::new(1)),
+    );
+    let mut batch = Box::pin(batch);
+    assert!(batch.as_mut().now_or_never().is_none());
+
+    // Had the batch submitted the second region, this open would wait for the first one too.
+    let wait = Duration::from_secs(10);
+    let (second, request) = requests[1].clone();
+    let alone = engine.handle_request(second, RegionRequest::Open(request));
+    tokio::time::timeout(wait, alone).await.unwrap().unwrap();
+    assert_eq!(3, count_rows(&engine, second).await);
+
+    release.add_permits(1);
+    let mut responses = tokio::time::timeout(wait, batch).await.unwrap().unwrap();
+    assert_eq!(
+        (second, 0),
+        responses.pop().map(|(id, r)| (id, r.unwrap())).unwrap()
+    );
+    let (region_id, response) = responses.pop().unwrap();
+    assert_eq!(*first, region_id);
+    response.unwrap_err();
+    assert!(!engine.is_region_exists(region_id));
+}
+
+/// Regions with object store WAL options open in one batch on a log store without entries.
+#[tokio::test]
+async fn test_batch_open_regions_with_noop_wal() {
+    let mut env = TestEnv::with_prefix("noop-wal-batch-open").await;
+    let engine = env
+        .create_engine_with_log_store(MitoConfig::default(), Arc::new(NoopLogStore))
+        .await;
+    let mut requests = Vec::new();
+    for region_id in [RegionId::new(1, 1), RegionId::new(1, 2)] {
+        requests.push((
+            region_id,
+            open_request(create_region(&engine, region_id).await.0),
+        ));
+        close_region(&engine, region_id).await;
+    }
+    let responses = engine.handle_batch_open_requests(1, requests.clone());
+    let responses = tokio::time::timeout(Duration::from_secs(60), responses).await;
+    let responses = responses.unwrap().unwrap();
+    assert_eq!(requests.len(), responses.len());
+    for ((expected, _), (region_id, response)) in requests.iter().zip(responses) {
+        assert_eq!(*expected, region_id);
+        response.unwrap();
+        assert!(engine.is_region_exists(region_id));
     }
 }
 

@@ -2161,6 +2161,20 @@ impl PrometheusHandler for Instance {
         interceptor.pre_execute(query.query(), &eval_stmt.expr, None, query_ctx)
     }
 
+    async fn uses_fused_series_planner(
+        &self,
+        query_ctx: &QueryContextRef,
+    ) -> server_error::Result<bool> {
+        query::promql::planner::native_promql_resolved(
+            query_ctx,
+            self.query_engine
+                .engine_state()
+                .experimental_native_promql(),
+        )
+        .map_err(BoxedError::new)
+        .context(ExecuteQuerySnafu)
+    }
+
     async fn check_query_permission(
         &self,
         queries: &[PromQuery],
@@ -8138,6 +8152,51 @@ mod tests {
             .collect::<Vec<_>>();
         tables.sort_unstable();
         tables
+    }
+
+    /// An instance whose engine-wide native PromQL default is `engine_default`.
+    async fn test_instance_with_native_promql_default(
+        engine_default: bool,
+    ) -> TestResult<Instance> {
+        let kv_backend = Arc::new(MemoryKvBackend::new());
+        let process_manager = Arc::new(ProcessManager::new("native-default".to_string(), None));
+        let catalog_manager = catalog::memory::MemoryCatalogManager::with_default_setup();
+        catalog_manager.register_process_list_table(process_manager.clone());
+        let mut options = FrontendOptions::default();
+        options.query.experimental_native_promql = engine_default;
+        FrontendBuilder::new(
+            options,
+            kv_backend.clone(),
+            test_cache_registry(kv_backend)?,
+            catalog_manager,
+            Arc::new(client::client_manager::NodeClients::default()),
+            Arc::new(NoopProcedureExecutor),
+            process_manager,
+        )
+        .try_build()
+        .await
+        .context(BuildFrontendSnafu)
+    }
+
+    /// The planner a statement will be planned on is what the query states over the engine-wide
+    /// default - the same resolution planning and discovery scoping read.
+    #[tokio::test]
+    async fn test_uses_fused_series_planner_follows_the_stated_value_and_the_default()
+    -> TestResult<()> {
+        let instance = test_instance_with_native_promql_default(true).await?;
+        let ctx = test_query_ctx(1);
+        assert!(instance.uses_fused_series_planner(&ctx).await.unwrap());
+
+        // A session `SET` states the option without any request hint.
+        let instance = test_instance_with_native_promql_default(false).await?;
+        let ctx = test_query_ctx(1);
+        ctx.configuration_parameter()
+            .set_query_option(NATIVE_PROMQL_OPTION, "true")
+            .unwrap();
+        assert!(ctx.extension(NATIVE_PROMQL_OPTION).is_none());
+        assert!(instance.uses_fused_series_planner(&ctx).await.unwrap());
+
+        Ok(())
     }
 
     /// A session `SET` turns the native route on without any request hint, so the scope has to be

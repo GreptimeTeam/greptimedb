@@ -53,7 +53,7 @@ async fn write(outputs: &mut Outputs, position: &mut u64, bytes: Vec<u8>) -> Res
     *position = position
         .checked_add(bytes.len() as u64)
         .ok_or_else(|| invalid("series catalog offset overflow"))?;
-    outputs.write(bytes).await
+    outputs.write(bytes.into()).await
 }
 
 fn header(count: usize, compression: Compression, stored: u64, decoded: u64) -> Vec<u8> {
