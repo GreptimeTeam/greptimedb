@@ -35,7 +35,9 @@ use datatypes::series::time::{EvalGrid, GridRunPair, GridSpan, TimeAxis};
 use datatypes::series::{Label, SeriesLabels};
 
 use crate::functions::{NativeHistogramAdd, NativeHistogramSub};
-use crate::grid_series::{GridSample, GridSeriesBuilder, METADATA_LABELS, external, owned};
+use crate::grid_series::{
+    GridSample, GridSeriesBuilder, METADATA_LABELS, external, owned, render_label_set,
+};
 use crate::histogram_eval::float_histogram::FloatHistogram;
 use crate::map::{ArithmeticOp, ComparisonOp};
 
@@ -951,7 +953,7 @@ fn binary_field(
             format!(
                 "multiple matches for labels {} at {} ms: many-to-one matching must be explicit \
                  (group_left/group_right)",
-                render(key),
+                render_label_set(key),
                 timestamp_at(point)
             ),
         ));
@@ -965,7 +967,7 @@ fn binary_field(
                 format!(
                     "multiple matches for labels {} at {} ms: grouping labels must ensure \
                      unique matches",
-                    render(&duplicate.key),
+                    render_label_set(&duplicate.key),
                     timestamp_at(duplicate.point)
                 ),
             )
@@ -1470,7 +1472,7 @@ fn duplicate_message(key: &GroupKey, side: &str, timestamp: i64) -> String {
         "found duplicate series for the match group {} on the {side} hand-side of the \
          operation at {timestamp} ms; many-to-many matching not allowed: matching labels must be \
          unique on one side",
-        render(key),
+        render_label_set(key),
     )
 }
 
@@ -1793,14 +1795,6 @@ fn key_of(metric: &SeriesLabels) -> GroupKey {
         key.insert(0, (Arc::from("__name__"), Arc::from(name)));
     }
     key
-}
-
-fn render(key: &GroupKey) -> String {
-    let labels: Vec<_> = key
-        .iter()
-        .map(|(name, value)| format!("{name}=\"{value}\""))
-        .collect();
-    format!("{{{}}}", labels.join(", "))
 }
 
 /// Groups the series of `operand` by their match group.
@@ -2177,7 +2171,7 @@ struct Duplicate {
 fn same_labelset(key: &GroupKey, timestamp: i64) -> String {
     format!(
         "vector cannot contain metrics with the same labelset {} at {timestamp} ms",
-        render(key)
+        render_label_set(key)
     )
 }
 
