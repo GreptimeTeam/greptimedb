@@ -1244,10 +1244,7 @@ async fn run_attempt(
         .is_some();
     let remote_started_std = std::time::Instant::now();
     let cancellation = attempt.state.cancel_token();
-    let mut use_remote = false;
-    let mut fallback_to_local = false;
-    let mut resolved_options = attempt.options.clone();
-    if supports_series {
+    let (fallback_to_local, resolved_options) = if supports_series && attempt.remote_eligible {
         let compaction = if attempt.options.compaction_override {
             attempt.options.compaction.clone()
         } else {
@@ -1271,15 +1268,15 @@ async fn run_attempt(
         if let Err(error) = ensure_live_attempt(&resources, &attempt) {
             return classify_live_error(error);
         }
-        if attempt.remote_eligible && compaction.remote_compaction() {
-            use_remote = true;
-            fallback_to_local = compaction.fallback_to_local();
-            resolved_options.compaction = compaction;
+        if !compaction.remote_compaction() {
+            return run_local(resources, attempt).await;
         }
-    }
-    if !use_remote {
+        let mut options = attempt.options.clone();
+        options.compaction = compaction;
+        (options.compaction.fallback_to_local(), options)
+    } else {
         return run_local(resources, attempt).await;
-    }
+    };
 
     let window = resources.unknown_file_lingering_time;
     if window <= REMOTE_MERGE_BUDGET_MARGIN {
@@ -2137,6 +2134,117 @@ mod tests {
             .unwrap();
         task.handle_completion(completion);
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
+        engine.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_local_only_attempt_skips_dynamic_option_fetch() {
+        use common_meta::cache::{new_schema_cache, new_table_schema_cache};
+        use common_meta::key::SchemaMetadataManager;
+        use common_meta::kv_backend::KvBackendRef;
+        use common_meta::kv_backend::test_util::MockKvBackendBuilder;
+        use moka::future::CacheBuilder;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let plugins = remote_plugins(Arc::new(RejectingMerger {
+            kind: SubmissionFailure::Rejected,
+            calls: calls.clone(),
+        }));
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine_with_plugins(
+                MitoConfig {
+                    schedule_compaction_after_edit: false,
+                    experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                    ..Default::default()
+                },
+                plugins.clone(),
+            )
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        let mut create = sparse_metric_create_request("narthex");
+        create.options.insert("ttl".to_string(), "1h".to_string());
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+        let stale_scope = {
+            use datatypes::value::Value;
+            use partition::expr::col;
+            let expr = col("shard").lt(Value::UInt32(1));
+            crate::region::parse_partition_expr(Some(&expr.as_json_str().unwrap()))
+                .unwrap()
+                .unwrap()
+        };
+        let edit = RegionEdit {
+            series_indexes_to_add: vec![
+                FileMeta {
+                    region_id,
+                    file_id: FileId::random(),
+                    file_size: 1024,
+                    partition_expr: Some(stale_scope.into()),
+                    time_range: (
+                        common_time::Timestamp::new_second(0),
+                        common_time::Timestamp::new_second(0),
+                    ),
+                    ..Default::default()
+                }
+                .into(),
+            ],
+            ..Default::default()
+        };
+        region
+            .manifest_ctx
+            .update_manifest(
+                RegionLeaderState::Writable,
+                RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
+                false,
+            )
+            .await
+            .unwrap();
+        region.apply_published_edit(edit, &[]).await;
+
+        let kv_backend: KvBackendRef = Arc::new(MockKvBackendBuilder::default().build().unwrap());
+        let schema_metadata_manager = Arc::new(SchemaMetadataManager::new(
+            Arc::new(new_table_schema_cache(
+                "series-index-local-table-schema-cache".to_string(),
+                CacheBuilder::default().build(),
+                kv_backend.clone(),
+            )),
+            Arc::new(new_schema_cache(
+                "series-index-local-schema-cache".to_string(),
+                CacheBuilder::default().build(),
+                kv_backend,
+            )),
+        ));
+        let (state, receiver) = SeriesIndexTaskState::new(0, 8);
+        let regions = Arc::new(RegionMap::default());
+        regions.insert_region(region);
+
+        let resources = Arc::new(SeriesTaskResources {
+            worker_id: 0,
+            write_cache: None,
+            regions,
+            schema_metadata_manager,
+            state: Arc::new(state),
+            registry: Arc::new(IndexRegistry::from_config(&MitoConfig::default(), None).unwrap()),
+            plugins,
+            unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
+            local_semaphore: Arc::new(Semaphore::new(1)),
+            periodic_maintenance_runs: AtomicUsize::new(0),
+        });
+        let mut task = test_series_index_task(resources, receiver, Duration::from_secs(3600));
+        task.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
+        task.try_schedule_ready(None);
+        let completion = tokio::time::timeout(Duration::from_secs(10), task.drivers.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(completion.outcome, AttemptOutcome::Failed(_)));
+        task.handle_completion(completion);
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
         engine.stop().await.unwrap();
     }
 
