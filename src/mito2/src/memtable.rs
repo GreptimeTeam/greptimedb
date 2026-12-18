@@ -289,6 +289,8 @@ pub struct RangesOptions {
     pub sequence: Option<SequenceRange>,
     /// Maximum number of rows readers should produce in one batch.
     pub batch_size: usize,
+    /// Whether callers only read primary keys and never sample columns.
+    pub keys_only: bool,
 }
 
 impl Default for RangesOptions {
@@ -299,6 +301,7 @@ impl Default for RangesOptions {
             predicate: PredicateGroup::default(),
             sequence: None,
             batch_size: crate::sst::parquet::DEFAULT_READ_BATCH_SIZE,
+            keys_only: false,
         }
     }
 }
@@ -312,6 +315,7 @@ impl RangesOptions {
             predicate: PredicateGroup::default(),
             sequence: None,
             batch_size: crate::sst::parquet::DEFAULT_READ_BATCH_SIZE,
+            keys_only: false,
         }
     }
 
@@ -340,6 +344,13 @@ impl RangesOptions {
     #[must_use]
     pub fn with_batch_size(mut self, batch_size: usize) -> Self {
         self.batch_size = batch_size.clamp(1, crate::sst::parquet::DEFAULT_READ_BATCH_SIZE);
+        self
+    }
+
+    /// Sets whether callers only read primary keys.
+    #[must_use]
+    pub fn with_keys_only(mut self, keys_only: bool) -> Self {
+        self.keys_only = keys_only;
         self
     }
 }
@@ -494,15 +505,6 @@ pub trait Memtable: Send + Sync + fmt::Debug {
         projection: Option<&[ColumnId]>,
         options: RangesOptions,
     ) -> Result<MemtableRanges>;
-
-    /// Returns the ranges needed to discover primary keys without reading samples.
-    ///
-    /// Metadata tag scans only consume [`MemtableRange::primary_keys`]. The ranges keep
-    /// all keys and the memtable's approximate time bounds, without materializing or
-    /// sorting sample columns.
-    fn metadata_ranges(&self) -> Result<MemtableRanges> {
-        self.ranges(None, RangesOptions::default())
-    }
 
     /// Returns true if the memtable is empty.
     fn is_empty(&self) -> bool;
