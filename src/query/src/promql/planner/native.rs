@@ -38,7 +38,7 @@ use datafusion::common::{Column, DFSchema, DFSchemaRef, TableReference};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::UserDefinedLogicalNode;
 use datafusion::logical_expr::{
-    EmptyRelation, Extension, LogicalPlan, LogicalPlanBuilder, TableScanBuilder, TableSource, Union,
+    EmptyRelation, Extension, LogicalPlan, LogicalPlanBuilder, TableScanBuilder, Union,
 };
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::Expr as DfExpr;
@@ -575,8 +575,8 @@ impl PromPlanner {
     /// source lets each region fold only the series it owns and ship aggregate state, which the
     /// frontend concatenates for one `Final`. A source is admitted only when:
     ///
-    /// - its route keeps every stored series' samples in one region, since a `Partial` cannot
-    ///   reconcile a series split across regions;
+    /// - the physical table it scans keeps every stored series' samples in one region, since a
+    ///   `Partial` cannot reconcile a series split across regions;
     /// - it reads a bare scan of the same physical table as every other source, without merging
     ///   label sets. Preparation already holds every discovered source to the compiled prefix's
     ///   field list and tick unit; a label-set merge (a named physical table) keeps the original
@@ -606,7 +606,6 @@ impl PromPlanner {
             return Ok(None);
         }
         let mut physical: Option<TableReference> = None;
-        let mut route_proven_source: Option<Arc<dyn TableSource>> = None;
         let mut inputs = Vec::with_capacity(sources.len());
         for source in sources {
             let LogicalPlan::Extension(extension) = source else {
@@ -631,17 +630,13 @@ impl PromPlanner {
             {
                 return Ok(None);
             }
-            let route_proven_here = route_proven_source
-                .as_ref()
-                .is_some_and(|proven| Arc::ptr_eq(proven, &table_scan.source));
-            if !route_proven_here
+            if inputs.is_empty()
                 && !self
                     .routes_keep_series_in_one_region(scan, query_engine_state)
                     .await?
             {
                 return Ok(None);
             }
-            route_proven_source = Some(Arc::clone(&table_scan.source));
             inputs.push(SplitInput {
                 input: scan.clone(),
                 tags: source.tags().to_vec(),
