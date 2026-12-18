@@ -1111,17 +1111,21 @@ impl PromPlanner {
             };
             let tree = compiled.tree;
             let mut children = Vec::with_capacity(compiled.inputs.len());
+            let mut source_tags = Vec::with_capacity(compiled.inputs.len());
             for input in compiled.inputs.iter() {
                 match &input.origin {
-                    CompiledInputOrigin::TypedEmpty { .. } => {
+                    CompiledInputOrigin::TypedEmpty { tags, .. } => {
+                        let Some(tags) = tags else {
+                            return Ok(declined("data_free_root_has_no_labels"));
+                        };
                         children.push(empty_discovered_frame(&input.schema)?);
+                        source_tags.push(tags.clone());
                     }
                     CompiledInputOrigin::Selector { .. } => {
                         return Ok(declined("selector_in_a_data_free_statement"));
                     }
                 }
             }
-            let source_tags = vec![Vec::new(); children.len()];
             // A frame consumer decodes series, and a composition binds a scalar side as the scalar
             // it is, so a scalar published as a frame could not be read.
             let evaluated = matches!(
@@ -1559,6 +1563,18 @@ impl PromPlanner {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
+        // Each selector's runtime label names, `__name__` included for a metric-bound scan; a typed
+        // empty subquery body derives the labels it publishes from them while it is compiled.
+        let selector_tags = prepared
+            .iter()
+            .map(|(_, _, metric, _, tags, _, _, _)| {
+                let mut tags = tags.clone();
+                if metric.is_some() && !tags.iter().any(|tag| tag == METRIC_NAME) {
+                    tags.push(METRIC_NAME.to_string());
+                }
+                tags
+            })
+            .collect::<Vec<_>>();
         let bind_index = std::cell::Cell::new(0usize);
         let mut compile_stmt = stmt.clone();
         compile_stmt.expr = effective_expr.clone();
@@ -1594,6 +1610,7 @@ impl PromPlanner {
             Arc::clone(&grid),
             // An aggregate's state depends on it: a `sum` over histograms is not a float sum.
             statement_kind,
+            &selector_tags,
         ) {
             Ok(v) => v,
             Err(DataFusionError::NotImplemented(_)) => {
@@ -1625,19 +1642,17 @@ impl PromPlanner {
                     };
                     used_prepared.push(entry.clone());
                 }
-                CompiledInputOrigin::TypedEmpty { layout_binding, .. } => {
+                CompiledInputOrigin::TypedEmpty {
+                    layout_binding,
+                    tags,
+                    ..
+                } => {
                     let (metric, time) = (*layout_binding)
                         .and_then(|binding| prepared.get(binding))
                         .map(|(_, _, metric, time, ..)| (metric.clone(), time.clone()))
                         .unwrap_or_else(|| (None, DEFAULT_TIME_INDEX_COLUMN.to_string()));
-                    let Some(tags) = typed_empty_input_tags(&compiled_input.origin, &prepared)
-                    else {
+                    let Some(tags) = tags else {
                         return Ok(declined("typed_empty_has_no_output_tags"));
-                    };
-                    let metric = if tags.iter().any(|tag| tag == METRIC_NAME) {
-                        metric
-                    } else {
-                        None
                     };
                     let schema = Arc::clone(&compiled_input.schema);
                     used_prepared.push((
@@ -1645,10 +1660,11 @@ impl PromPlanner {
                         schema,
                         metric,
                         time,
-                        tags,
+                        tags.clone(),
                         false,
                         false,
-                        false,
+                        // An evaluated empty frame has no key columns to leave ambiguous.
+                        true,
                     ));
                 }
             }
@@ -3154,32 +3170,6 @@ fn collect_selectors_with_set_operations<'a>(
         _ => {}
     }
     true
-}
-
-/// The tags a typed empty input publishes, from its compiled body and the body's selector tags.
-fn typed_empty_input_tags(
-    origin: &CompiledInputOrigin,
-    prepared: &[PreparedInput],
-) -> Option<Vec<String>> {
-    match origin {
-        CompiledInputOrigin::Selector { binding_index, .. } => {
-            let (_, _, metric, _, tags, ..) = prepared.get(*binding_index)?;
-            let mut tags = tags.clone();
-            if metric.is_some() && !tags.iter().any(|tag| tag == METRIC_NAME) {
-                tags.push(METRIC_NAME.to_string());
-            }
-            Some(tags)
-        }
-        CompiledInputOrigin::TypedEmpty {
-            body, body_inputs, ..
-        } => {
-            let source_tags = body_inputs
-                .iter()
-                .map(|input| typed_empty_input_tags(input, prepared))
-                .collect::<Option<Vec<_>>>()?;
-            fused_output_tags(body, &source_tags)
-        }
-    }
 }
 
 /// The index of the real input each zero-match input is laid out by, in `prepared` order.
