@@ -15595,12 +15595,13 @@ async fn native_promql_columnar_config_preserves_parquet_raw_scan() {
 }
 
 /// The positive counterpart of the test above: a sparse physical metric table whose series
-/// index is published in the columnar format fuses a `Float64` selector and matches the old plan.
+/// index is published in the columnar format fuses a `Float64` selector and matches a flat control.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_columnar_fused_series_matches_legacy() {
     common_telemetry::init_default_ut_logging();
     const PHYSICAL: &str = "native_columnar_fused_phy";
     const TABLE: &str = "native_columnar_fused";
+    const FLAT: &str = "native_columnar_fused_flat";
     let builder = GreptimeDbStandaloneBuilder::new("native_promql_columnar_fused");
     let (standalone, observer) = native_test_instance(builder).await;
     let instance = standalone.fe_instance().clone();
@@ -15691,11 +15692,24 @@ async fn native_promql_columnar_fused_series_matches_legacy() {
         })
         .sum::<usize>();
     assert_eq!(output_values, 2, "both series must report one value");
-    // Native off: the same rows must come from the existing plan.
+    // The legacy route answers the same rows from a real flat table without fusing.
+    execute_all(
+        &instance,
+        &format!(
+            "CREATE TABLE {FLAT} (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, PRIMARY KEY (host)) \
+             ENGINE=mito WITH ('sst_format' = 'flat'); \
+             INSERT INTO {FLAT} (host, ts, val) VALUES ('a', 60000, 10), ('a', 120000, 30), \
+             ('b', 60000, 20), ('b', 120000, 60);"
+        ),
+        QueryContext::arc(),
+    )
+    .await;
+    let flat_sql = format!("TQL EVAL (120, 120, '1m') sum_over_time({FLAT}[2m])");
     observer.clear();
-    let legacy_rows = native_result_rows(native_tql_output(&instance, &sql, false).await).await;
-    assert_eq!(native_rows, legacy_rows, "same rows on both routes");
+    let legacy_rows =
+        native_result_rows(native_tql_output(&instance, &flat_sql, false).await).await;
     assert!(observer.fused().is_none(), "the legacy route must not fuse");
+    assert_eq!(legacy_rows, expected, "the flat control reports the sums");
     // An instant selector preserves identities across scan partitions even when frames carry
     // explicit labels. The binding, rather than the frame encoding, proves completeness.
     observer.clear();
@@ -15744,7 +15758,8 @@ async fn narthex_index_parts(
     (store, paths)
 }
 
-/// The columnar Float64 selector can discover keys from memtables and SSTs with missing indexes.
+/// The columnar Float64 selector discovers keys from memtables and SSTs with missing indexes; the
+/// fused route answers the expected sums without a legacy query on Narthex.
 #[rstest]
 #[case::memtable("memtable", false)]
 #[case::missing_index("missing_index", true)]
@@ -15799,11 +15814,6 @@ async fn native_promql_columnar_unindexed_float64_matches_legacy(
         (120_000, "b".to_string(), 80.0),
     ];
     let sql = format!("TQL EVAL (120, 120, '1m') sum_over_time({TABLE}[2m])");
-    // Legacy off first, so a red native query is about the fused route.
-    observer.clear();
-    let legacy_rows = native_result_rows(native_tql_output(&instance, &sql, false).await).await;
-    assert_eq!(legacy_rows, expected, "{stage}: existing plan must answer");
-    assert!(observer.fused().is_none(), "{stage}: legacy must not fuse");
     observer.clear();
     let native_rows = native_result_rows(native_tql_output(&instance, &sql, true).await).await;
     // Drained first, so the counter below describes execution, not planning; `take` requires the
@@ -15822,13 +15832,10 @@ async fn native_promql_columnar_unindexed_float64_matches_legacy(
         })
         .sum::<usize>();
     assert_eq!(output_values, 2, "{stage}: two values, one per series");
-    assert_eq!(
-        native_rows, legacy_rows,
-        "{stage}: same rows on both routes"
-    );
 }
 
-/// A query over the first indexed SST and a second source without its index returns both series.
+/// A query over the first indexed SST and a second source without its index returns both series on
+/// the fused route without a legacy query on Narthex.
 #[rstest]
 #[case::partial_memtable("partial_memtable", false)]
 #[case::partial_sst("partial_sst", true)]
@@ -15889,11 +15896,6 @@ async fn native_promql_columnar_partial_index_float64_matches_legacy(
         (120_000, "b".to_string(), 80.0),
     ];
     let sql = format!("TQL EVAL (120, 120, '1m') sum_over_time({TABLE}[2m])");
-    // Legacy off first, so a red native query is about the fused route.
-    observer.clear();
-    let legacy_rows = native_result_rows(native_tql_output(&instance, &sql, false).await).await;
-    assert_eq!(legacy_rows, expected, "{stage}: existing plan must answer");
-    assert!(observer.fused().is_none(), "{stage}: legacy must not fuse");
     observer.clear();
     let native_rows = native_result_rows(native_tql_output(&instance, &sql, true).await).await;
     // Drained first, so the counter below describes execution, not planning; `take` requires the
@@ -15912,10 +15914,6 @@ async fn native_promql_columnar_partial_index_float64_matches_legacy(
         })
         .sum::<usize>();
     assert_eq!(output_values, 2, "{stage}: two values, one per series");
-    assert_eq!(
-        native_rows, legacy_rows,
-        "{stage}: same rows on both routes"
-    );
 }
 
 /// One row of a native or legacy answer as (time, host, value): the host is empty for an unlabelled
@@ -20904,48 +20902,71 @@ async fn narthex_native_histograms_match_parquet() {
         use datatypes::arrow::array::StructArray;
 
         let narthex = tables[0].0;
+        let flat = tables[1].0;
         let metrics = tables.iter().map(|(metric, _)| *metric).collect::<Vec<_>>();
         // The aggregates over histograms run on the existing route only: the native planner
-        // fails to plan their split state, whatever the storage.
-        for (query, routes) in [
-            ("histogram_quantile(0.9, rate({m}[5m]))", &[false, true][..]),
-            ("histogram_count(rate({m}[5m]))", &[false, true]),
-            ("histogram_sum({m})", &[false, true]),
+        // fails to plan their split state, whatever the storage. The existing route answers
+        // the flat table; Narthex answers only on the native route.
+        for (query, supports_native) in [
+            ("histogram_quantile(0.9, rate({m}[5m]))", true),
+            ("histogram_count(rate({m}[5m]))", true),
+            ("histogram_sum({m})", true),
             (
                 "histogram_quantile(0.5, sum by (job) (rate({m}[5m])))",
-                &[false],
+                false,
             ),
-            ("histogram_count(sum by (job) (rate({m}[5m])))", &[false]),
+            ("histogram_count(sum by (job) (rate({m}[5m])))", false),
         ] {
-            for &native in routes {
-                let mut answers = Vec::new();
-                for metric in &metrics {
-                    let query = query.replace("{m}", metric);
-                    let sql = format!("TQL EVAL (0, 600, '60s') {query}");
-                    if native {
-                        let analyze = native_tql_output(
-                            instance,
-                            &format!("TQL ANALYZE (0, 600, '60s') {query}"),
-                            true,
-                        )
-                        .await;
-                        assert!(
-                            native_output_text(analyze)
-                                .await
-                                .contains("FusedSeriesExec"),
-                            "{stage}: {sql} did not run natively"
-                        );
-                    }
-                    let output = native_tql_output(instance, &sql, native).await;
-                    answers.push(float_answer_rows(output).await);
+            let flat_query = query.replace("{m}", flat);
+            let flat_sql = format!("TQL EVAL (0, 600, '60s') {flat_query}");
+            let legacy =
+                float_answer_rows(native_tql_output(instance, &flat_sql, false).await).await;
+            assert!(!legacy.is_empty(), "{stage}: {flat_sql} answered nothing");
+            if !supports_native {
+                continue;
+            }
+            let flat_analyze = native_tql_output(
+                instance,
+                &format!("TQL ANALYZE (0, 600, '60s') {flat_query}"),
+                true,
+            )
+            .await;
+            assert!(
+                native_output_text(flat_analyze)
+                    .await
+                    .contains("FusedSeriesExec"),
+                "{stage}: {flat_sql} did not run natively"
+            );
+            let native_flat =
+                float_answer_rows(native_tql_output(instance, &flat_sql, true).await).await;
+            assert!(
+                !native_flat.is_empty(),
+                "{stage}: {flat_sql} answered nothing natively"
+            );
+            for metric in &metrics {
+                if *metric == flat {
+                    continue;
                 }
-                assert!(!answers[1].is_empty(), "{stage}: {query} answered nothing");
-                for (metric, answer) in metrics.iter().zip(&answers) {
-                    assert_eq!(
-                        answer, &answers[1],
-                        "{stage}: {query} (native: {native}) differs between {metric} and Parquet"
-                    );
-                }
+                let query = query.replace("{m}", metric);
+                let sql = format!("TQL EVAL (0, 600, '60s') {query}");
+                let analyze = native_tql_output(
+                    instance,
+                    &format!("TQL ANALYZE (0, 600, '60s') {query}"),
+                    true,
+                )
+                .await;
+                assert!(
+                    native_output_text(analyze)
+                        .await
+                        .contains("FusedSeriesExec"),
+                    "{stage}: {sql} did not run natively"
+                );
+                let output = native_tql_output(instance, &sql, true).await;
+                let answer = float_answer_rows(output).await;
+                assert_eq!(
+                    answer, native_flat,
+                    "{stage}: {query} differs from Native Flat"
+                );
             }
         }
 
@@ -21642,9 +21663,9 @@ fn merge_scan_region_counts(plan: &Arc<dyn ExecutionPlan>) -> Vec<usize> {
     counts
 }
 
-/// Holds SQL, legacy and native plans over one unpartitioned Narthex table, splits that table by
-/// value through the repartition DDL, and checks every held plan is refused as `RequestOutdated`
-/// while fresh SQL and native plans answer both regions.
+/// Holds SQL and native plans over one unpartitioned Narthex table and a legacy plan over the
+/// same rows in a flat table, splits both by value through the repartition DDL, and checks every
+/// held plan is refused as `RequestOutdated` while fresh SQL and native plans answer both regions.
 #[tokio::test(flavor = "multi_thread")]
 async fn distributed_narthex_value_repartition_rejects_stale_plans() {
     common_telemetry::init_default_ut_logging();
@@ -21690,7 +21711,11 @@ async fn distributed_narthex_value_repartition_rejects_stale_plans() {
          CREATE TABLE nx_route (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, PRIMARY KEY (host)) \
          ENGINE=metric WITH ('on_physical_table' = 'nx_route_phy'); \
          INSERT INTO nx_route (host, ts, val) VALUES ('h0', 60000, 60), ('h0', 240000, 240); \
-         ADMIN FLUSH_TABLE('nx_route_phy');",
+         ADMIN FLUSH_TABLE('nx_route_phy'); \
+         CREATE TABLE nx_route_flat (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, \
+         PRIMARY KEY (host)) ENGINE=mito WITH ('sst_format' = 'flat', 'append_mode' = 'true'); \
+         INSERT INTO nx_route_flat (host, ts, val) VALUES ('h0', 60000, 60), ('h0', 240000, 240); \
+         ADMIN FLUSH_TABLE('nx_route_flat');",
         native_ctx.clone(),
     )
     .await;
@@ -21701,7 +21726,12 @@ async fn distributed_narthex_value_repartition_rejects_stale_plans() {
     let sql_statement =
         QueryLanguageParser::parse_sql("SELECT host, ts, val FROM nx_route ORDER BY ts", &sql_ctx)
             .unwrap();
-    let legacy_sum = promql_statement("sum(nx_route)", &legacy_ctx, at, interval, lookback);
+    let flat_sql_statement = QueryLanguageParser::parse_sql(
+        "SELECT host, ts, val FROM nx_route_flat ORDER BY ts",
+        &sql_ctx,
+    )
+    .unwrap();
+    let legacy_sum = promql_statement("sum(nx_route_flat)", &legacy_ctx, at, interval, lookback);
     let native_sum = promql_statement("sum(nx_route)", &native_ctx, at, interval, lookback);
     let native_topk = promql_statement(
         "topk(1, rate(nx_route[5m]))",
@@ -21739,6 +21769,12 @@ async fn distributed_narthex_value_repartition_rejects_stale_plans() {
         QueryContext::arc(),
     )
     .await;
+    execute_all(
+        &instance,
+        "ALTER TABLE nx_route_flat PARTITION ON COLUMNS (val) (val < 150, val >= 150)",
+        QueryContext::arc(),
+    )
+    .await;
 
     let fresh_sql = fresh_rows_until_split(&instance, &sql_statement, sql_ctx.clone()).await;
     assert_eq!(
@@ -21754,6 +21790,16 @@ async fn distributed_narthex_value_repartition_rejects_stale_plans() {
         vec![(300_000, "h0".to_string(), 1.0)],
         fresh_native,
         "a fresh native plan rates the split series at 1.0"
+    );
+    let fresh_flat_sql =
+        fresh_rows_until_split(&instance, &flat_sql_statement, sql_ctx.clone()).await;
+    assert_eq!(
+        vec![
+            (60_000, "h0".to_string(), 60.0),
+            (240_000, "h0".to_string(), 240.0),
+        ],
+        fresh_flat_sql,
+        "a fresh flat SQL plan reads both value-partitioned rows"
     );
 
     for (label, plan, context) in [

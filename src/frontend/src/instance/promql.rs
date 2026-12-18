@@ -16,11 +16,12 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use auth::PermissionTableTarget;
+use auth::{PROMQL_QUERY, PermissionReq, PermissionTableTarget, PermissionTableTargets};
 use catalog::information_schema::TABLES;
 use client::OutputData;
 use common_catalog::consts::INFORMATION_SCHEMA_NAME;
 use common_catalog::format_full_table_name;
+use common_error::ext::BoxedError;
 use common_recordbatch::{RecordBatch, util};
 use common_telemetry::tracing;
 use datafusion_expr::LogicalPlan;
@@ -29,6 +30,7 @@ use futures::StreamExt;
 use promql_parser::label::{Matcher, Matchers};
 use query::promql;
 use query::promql::planner::PromPlanner;
+use servers::error::{self as server_error, ExecuteQuerySnafu};
 use servers::prometheus;
 use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt};
@@ -67,6 +69,22 @@ impl Instance {
         schema: &str,
         ctx: &QueryContextRef,
     ) -> Result<Vec<String>> {
+        self.handle_query_metric_names_with_limit(
+            matchers,
+            schema,
+            ctx,
+            Some(prometheus::MAX_METRICS_NUM),
+        )
+        .await
+    }
+
+    async fn handle_query_metric_names_with_limit(
+        &self,
+        matchers: Vec<Matcher>,
+        schema: &str,
+        ctx: &QueryContextRef,
+        limit: Option<usize>,
+    ) -> Result<Vec<String>> {
         let _timer = crate::metrics::PROMQL_QUERY_METRICS_ELAPSED
             .with_label_values(&[ctx.get_db_string().as_str()])
             .start_timer();
@@ -93,7 +111,7 @@ impl Instance {
             })?;
 
         let logical_plan =
-            prometheus::metric_name_matchers_to_plan(dataframe, matchers, schema, ctx)
+            prometheus::metric_name_matchers_to_plan(dataframe, matchers, schema, ctx, limit)
                 .context(PrometheusMetricNamesQueryPlanSnafu)?;
 
         let results = self
@@ -121,6 +139,66 @@ impl Instance {
         }
 
         Ok(results)
+    }
+
+    /// Resolves the metrics a Legacy discovery statement expands into.
+    ///
+    /// Enumerates every matching metric table once, authorizes the statically named and discovered
+    /// targets together, rejects the statement when a target in that group is backed by Narthex
+    /// storage, and bounds the returned names to the Flat expansion limit.
+    pub(crate) async fn handle_legacy_discovery_metric_names(
+        &self,
+        static_targets: Vec<PermissionTableTarget>,
+        matchers: Vec<Matcher>,
+        schema: &str,
+        ctx: &QueryContextRef,
+    ) -> server_error::Result<Vec<String>> {
+        let mut metric_names = self
+            .handle_query_metric_names_with_limit(matchers, schema, ctx, None)
+            .await
+            .map_err(BoxedError::new)
+            .context(ExecuteQuerySnafu)?;
+
+        let mut targets = static_targets;
+        targets.extend(
+            metric_names.iter().map(|name| {
+                PermissionTableTarget::new(ctx.current_catalog(), schema, name.as_str())
+            }),
+        );
+        self.check_server_table_permission(
+            ctx,
+            PermissionReq::Action(PROMQL_QUERY),
+            PermissionTableTargets::resolved(targets.clone()),
+        )
+        .await?;
+
+        let tables = targets
+            .into_iter()
+            .map(|target| (Some(target.schema), target.table))
+            .collect::<Vec<_>>();
+
+        let engine_context = self
+            .query_engine
+            .engine_context(ctx.clone())
+            .map_err(BoxedError::new)
+            .context(ExecuteQuerySnafu)?;
+        if let Some(table) = query::planner::first_narthex_table(
+            self.query_engine.engine_state(),
+            &engine_context,
+            &tables,
+        )
+        .await
+        .map_err(BoxedError::new)
+        .context(ExecuteQuerySnafu)?
+        {
+            return Err(BoxedError::new(
+                query::promql::error::NarthexTableUnsupportedSnafu { table }.build(),
+            ))
+            .context(ExecuteQuerySnafu);
+        }
+
+        metric_names.truncate(prometheus::MAX_METRICS_NUM);
+        Ok(metric_names)
     }
 
     /// Handles a metric names query constrained by matchers on ordinary labels.

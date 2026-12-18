@@ -102,6 +102,7 @@ use promql_parser::parser::{
 };
 use regex::{self, Regex};
 use snafu::{OptionExt, ResultExt, ensure};
+use sql::util::walk_prom_expr;
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
     METRIC_ENGINE_NAME, is_metric_engine_internal_column,
@@ -124,6 +125,7 @@ use crate::promql::error::{
     ZeroRangeSelectorSnafu, ZeroSubqueryStepSnafu,
 };
 use crate::promql::label_values::signed_millis_since_epoch;
+use crate::promql::native_compile::{InfoInput, info_input};
 use crate::query_engine::QueryEngineState;
 
 /// Step of a subquery without an explicit one (`x[5m:]`). Prometheus uses the global
@@ -214,8 +216,10 @@ struct PromPlannerContext {
     /// The matcher for selectors (normal matchers).
     selector_matcher: Vec<Matcher>,
     schema_name: Option<String>,
-    /// Native PromQL was requested for this query, even while a legacy layout is planned inside it.
-    native_promql_requested: bool,
+    /// Whether a legacy scan may read a Narthex-backed table: native planning does, and so does
+    /// planning a statement only for the schema a relation publishes; a client statement that
+    /// asked for the legacy route does not.
+    allow_legacy_narthex: bool,
     /// The range in millisecond of range selector. None if there is no range selector.
     range: Option<Millisecond>,
     /// The offset in milliseconds the window of the last planned range selector is folded with,
@@ -391,7 +395,7 @@ impl PromPlanner {
         promql_annotations: Option<PromqlAnnotationCollector>,
         native_fused: bool,
     ) -> Result<LogicalPlan> {
-        Self::stmt_to_plan_with_native_policy(
+        Self::stmt_to_plan_with_native_route(
             table_provider,
             stmt,
             query_engine_state,
@@ -402,16 +406,18 @@ impl PromPlanner {
         .await
     }
 
-    pub(crate) async fn stmt_to_plan_with_native_policy(
+    /// `allow_legacy_narthex` permits scans of a legacy layout to read a Narthex-backed table; the
+    /// native route does, and so does planning the schema a relation publishes.
+    pub(crate) async fn stmt_to_plan_with_native_route(
         table_provider: DfTableSourceProvider,
         stmt: &EvalStmt,
         query_engine_state: &QueryEngineState,
         promql_annotations: Option<PromqlAnnotationCollector>,
         native_fused: bool,
-        native_promql_requested: bool,
+        allow_legacy_narthex: bool,
     ) -> Result<LogicalPlan> {
         let mut ctx = PromPlannerContext::from_eval_stmt(stmt)?;
-        ctx.native_promql_requested = native_promql_requested;
+        ctx.allow_legacy_narthex = allow_legacy_narthex;
         let mut planner = Self {
             table_provider,
             ctx,
@@ -2733,28 +2739,9 @@ impl PromPlanner {
     ) -> Result<Matchers> {
         self.ctx.reset();
 
-        let metric_name;
-        if let Some(name) = name.clone() {
-            metric_name = Some(name);
-            ensure!(
-                label_matchers.find_matchers(METRIC_NAME).is_empty(),
-                MultipleMetricMatchersSnafu
-            );
-        } else {
-            let mut matches = label_matchers.find_matchers(METRIC_NAME);
-            ensure!(!matches.is_empty(), NoMetricMatcherSnafu);
-            ensure!(matches.len() == 1, MultipleMetricMatchersSnafu);
-            ensure!(
-                matches[0].op == MatchOp::Equal,
-                UnsupportedMatcherOpSnafu {
-                    matcher_op: matches[0].op.to_string(),
-                    matcher: METRIC_NAME
-                }
-            );
-            metric_name = matches.pop().map(|m| m.value);
-        }
-
-        self.ctx.table_name = metric_name;
+        let (schema_name, metric_name) = selector_binding(label_matchers, name)?;
+        self.ctx.table_name = Some(metric_name);
+        self.ctx.schema_name = schema_name;
 
         // Deduplicate in place instead of through a `HashSet`: the scan filter is built in
         // this order, and a hashed order makes the plan of one query vary between runs.
@@ -2767,14 +2754,7 @@ impl PromPlanner {
                     .get_or_insert_default()
                     .push(matcher.clone());
             } else if matcher.name == SCHEMA_COLUMN_MATCHER || matcher.name == DB_COLUMN_MATCHER {
-                ensure!(
-                    matcher.op == MatchOp::Equal,
-                    UnsupportedMatcherOpSnafu {
-                        matcher: matcher.name.clone(),
-                        matcher_op: matcher.op.to_string(),
-                    }
-                );
-                self.ctx.schema_name = Some(matcher.value.clone());
+                continue;
             } else if matcher.name != METRIC_NAME {
                 self.ctx.selector_matcher.push(matcher.clone());
                 if !matchers.contains(matcher) {
@@ -3186,13 +3166,7 @@ impl PromPlanner {
     }
 
     fn table_from_source(&self, source: &Arc<dyn TableSource>) -> Result<table::TableRef> {
-        Ok(source
-            .downcast_ref::<DefaultTableSource>()
-            .context(UnknownTableSnafu)?
-            .table_provider
-            .downcast_ref::<DfTableProviderAdapter>()
-            .context(UnknownTableSnafu)?
-            .table())
+        table_from_source(source)
     }
 
     fn table_ref(&self) -> Result<TableReference> {
@@ -3334,89 +3308,18 @@ impl PromPlanner {
     /// # Panic
     /// If the filter is empty
     async fn create_table_scan_plan(&mut self, table_ref: TableReference) -> Result<LogicalPlan> {
-        let provider = self
-            .table_provider
-            .resolve_table(table_ref.clone())
-            .await
-            .context(CatalogSnafu)?;
-
-        let logical_table = self.table_from_source(&provider)?;
-        let logical_info = logical_table.table_info();
-
-        // Try to rewrite the table scan to physical table scan if possible.
-        let mut maybe_phy_table_ref = table_ref.clone();
-        let mut scan_provider = provider;
-        let mut table_id_filter: Option<u32> = None;
-
-        // If it's a metric engine logical table, scan its physical table directly and filter by
-        // `__table_id = logical_table_id` to get access to internal columns like `__tsid`.
-        if logical_info.meta.engine == METRIC_ENGINE_NAME
-            && let Some(physical_table_name) = logical_info
-                .meta
-                .options
-                .extra_options
-                .get(LOGICAL_TABLE_METADATA_KEY)
-        {
-            let physical_table_info = self
-                .table_provider
-                .physical_table_info(logical_info.table_id())
-                .await
-                .context(CatalogSnafu)?;
-            if let Some(info) = physical_table_info.as_ref() {
-                self.ensure_legacy_backing_supported(&logical_info.name, info.as_ref())?;
-            }
-
-            let physical_name = physical_table_info
-                .as_ref()
-                .map_or(physical_table_name.as_str(), |info| info.name.as_str());
-            let physical_table_ref = if let Some(schema_name) = &self.ctx.schema_name {
-                TableReference::partial(schema_name.as_str(), physical_name)
-            } else {
-                TableReference::bare(physical_name)
-            };
-
-            let physical_provider = match self
-                .table_provider
-                .resolve_table(physical_table_ref.clone())
-                .await
-            {
-                Ok(provider) => provider,
-                Err(e) if e.status_code() == StatusCode::TableNotFound => {
-                    // Fall back to scanning the logical table. It still works, but without
-                    // `__tsid` optimization.
-                    scan_provider.clone()
-                }
-                Err(e) => return Err(e).context(CatalogSnafu),
-            };
-
-            if !Arc::ptr_eq(&physical_provider, &scan_provider) {
-                // Only rewrite when internal columns exist in physical schema.
-                let physical_table = self.table_from_source(&physical_provider)?;
-                self.ensure_legacy_backing_supported(
-                    &logical_info.name,
-                    physical_table.table_info().as_ref(),
-                )?;
-
-                let has_table_id = physical_table
-                    .schema()
-                    .column_schema_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
-                    .is_some();
-                let has_tsid = physical_table
-                    .schema()
-                    .column_schema_by_name(DATA_SCHEMA_TSID_COLUMN_NAME)
-                    .is_some_and(|col| matches!(col.data_type, ConcreteDataType::UInt64(_)));
-
-                if has_table_id && has_tsid {
-                    scan_provider = physical_provider;
-                    maybe_phy_table_ref = physical_table_ref;
-                    table_id_filter = Some(logical_info.ident.table_id);
-                }
-            } else if physical_table_info.is_none() {
-                self.ensure_legacy_backing_supported(&logical_info.name, logical_info.as_ref())?;
-            }
-        } else {
-            self.ensure_legacy_backing_supported(&logical_info.name, logical_info.as_ref())?;
+        let resolved = resolve_scan_table(
+            &mut self.table_provider,
+            self.ctx.schema_name.as_deref(),
+            table_ref.clone(),
+        )
+        .await?;
+        for backing in &resolved.backing {
+            self.ensure_legacy_backing_supported(&resolved.logical_name, backing.as_ref())?;
         }
+        let maybe_phy_table_ref = resolved.table_ref;
+        let scan_provider = resolved.source;
+        let table_id_filter = resolved.table_id_filter;
 
         let scan_table = self.table_from_source(&scan_provider)?;
 
@@ -3593,7 +3496,7 @@ impl PromPlanner {
         backing_table: &table::metadata::TableInfo,
     ) -> Result<()> {
         ensure!(
-            self.ctx.native_promql_requested || !is_narthex_table_info(backing_table),
+            self.ctx.allow_legacy_narthex || !is_narthex_table_info(backing_table),
             NarthexTableUnsupportedSnafu {
                 table: logical_table.to_string(),
             }
@@ -6987,6 +6890,112 @@ impl PromPlanner {
     }
 }
 
+fn table_from_source(source: &Arc<dyn TableSource>) -> Result<table::TableRef> {
+    Ok(source
+        .downcast_ref::<DefaultTableSource>()
+        .context(UnknownTableSnafu)?
+        .table_provider
+        .downcast_ref::<DfTableProviderAdapter>()
+        .context(UnknownTableSnafu)?
+        .table())
+}
+
+/// The logical table a scan names and the physical table its binding resolves to.
+struct ResolvedScanTable {
+    /// The source the scan reads: the physical source when it can be read instead.
+    source: Arc<dyn TableSource>,
+    /// The table reference the scan names, rewritten with the physical table when it reads one.
+    table_ref: TableReference,
+    /// The logical table's name, for errors.
+    logical_name: String,
+    /// The logical table id to filter by when reading its physical table.
+    table_id_filter: Option<u32>,
+    /// The metadata of every table the scan checks: the route binding and the resolved physical
+    /// table when they exist, otherwise the logical table itself.
+    backing: Vec<table::metadata::TableInfoRef>,
+}
+
+/// Resolves `table_ref` and, for a metric-engine logical table, the physical table that actually
+/// backs it: the table route binding first, then its `on_physical_table` option name.
+async fn resolve_scan_table(
+    table_provider: &mut DfTableSourceProvider,
+    schema_name: Option<&str>,
+    table_ref: TableReference,
+) -> Result<ResolvedScanTable> {
+    let provider = table_provider
+        .resolve_table(table_ref.clone())
+        .await
+        .context(CatalogSnafu)?;
+    let logical_table = table_from_source(&provider)?;
+    let logical_info = logical_table.table_info();
+
+    let mut resolved = ResolvedScanTable {
+        source: provider.clone(),
+        table_ref: table_ref.clone(),
+        logical_name: logical_info.name.clone(),
+        table_id_filter: None,
+        backing: Vec::new(),
+    };
+
+    if logical_info.meta.engine == METRIC_ENGINE_NAME
+        && let Some(physical_table_name) = logical_info
+            .meta
+            .options
+            .extra_options
+            .get(LOGICAL_TABLE_METADATA_KEY)
+    {
+        let physical_table_info = table_provider
+            .physical_table_info(logical_info.table_id())
+            .await
+            .context(CatalogSnafu)?;
+        if let Some(info) = physical_table_info.as_ref() {
+            resolved.backing.push(info.clone());
+        }
+        let physical_name = physical_table_info
+            .as_ref()
+            .map_or(physical_table_name.as_str(), |info| info.name.as_str());
+        let physical_table_ref = match schema_name {
+            Some(schema_name) => TableReference::partial(schema_name, physical_name),
+            None => TableReference::bare(physical_name),
+        };
+        let physical_provider = match table_provider
+            .resolve_table(physical_table_ref.clone())
+            .await
+        {
+            Ok(provider) => provider,
+            // Fall back to scanning the logical table. It still works, but without `__tsid`
+            // optimization.
+            Err(e) if e.status_code() == StatusCode::TableNotFound => provider.clone(),
+            Err(e) => return Err(e).context(CatalogSnafu),
+        };
+
+        if !Arc::ptr_eq(&physical_provider, &provider) {
+            // Only rewrite when internal columns exist in physical schema.
+            let physical_table = table_from_source(&physical_provider)?;
+            resolved.backing.push(physical_table.table_info());
+            let has_table_id = physical_table
+                .schema()
+                .column_schema_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                .is_some();
+            let has_tsid = physical_table
+                .schema()
+                .column_schema_by_name(DATA_SCHEMA_TSID_COLUMN_NAME)
+                .is_some_and(|col| matches!(col.data_type, ConcreteDataType::UInt64(_)));
+
+            if has_table_id && has_tsid {
+                resolved.source = physical_provider;
+                resolved.table_ref = physical_table_ref;
+                resolved.table_id_filter = Some(logical_info.ident.table_id);
+            }
+        } else if physical_table_info.is_none() {
+            resolved.backing.push(logical_info.clone());
+        }
+    } else {
+        resolved.backing.push(logical_info.clone());
+    }
+    Ok(resolved)
+}
+
 fn is_narthex_table_info(table_info: &table::metadata::TableInfo) -> bool {
     table_info
         .meta
@@ -6994,6 +7003,173 @@ fn is_narthex_table_info(table_info: &table::metadata::TableInfo) -> bool {
         .extra_options
         .get(SST_FORMAT_KEY)
         .is_some_and(|format| format.eq_ignore_ascii_case(NARTHEX_SST_FORMAT))
+}
+
+/// The `(schema, table)` a selector's `name` and `label_matchers` bind to, under the same rules
+/// [`PromPlanner::preprocess_label_matchers`] enforces: a selector names either `name` or one
+/// equality `__name__` matcher, and its schema comes from the last equality `__schema__` or
+/// `__database__` matcher.
+fn selector_binding(
+    label_matchers: &Matchers,
+    name: &Option<String>,
+) -> Result<(Option<String>, String)> {
+    let metric_name = if let Some(name) = name {
+        ensure!(
+            label_matchers.find_matchers(METRIC_NAME).is_empty(),
+            MultipleMetricMatchersSnafu
+        );
+        name.clone()
+    } else {
+        let matches = label_matchers.find_matchers(METRIC_NAME);
+        ensure!(!matches.is_empty(), NoMetricMatcherSnafu);
+        ensure!(matches.len() == 1, MultipleMetricMatchersSnafu);
+        ensure!(
+            matches[0].op == MatchOp::Equal,
+            UnsupportedMatcherOpSnafu {
+                matcher_op: matches[0].op.to_string(),
+                matcher: METRIC_NAME
+            }
+        );
+        matches[0].value.clone()
+    };
+
+    let mut schema_name = None;
+    for matcher in &label_matchers.matchers {
+        if matcher.name == SCHEMA_COLUMN_MATCHER || matcher.name == DB_COLUMN_MATCHER {
+            ensure!(
+                matcher.op == MatchOp::Equal,
+                UnsupportedMatcherOpSnafu {
+                    matcher: matcher.name.clone(),
+                    matcher_op: matcher.op.to_string(),
+                }
+            );
+            schema_name = Some(matcher.value.clone());
+        }
+    }
+    Ok((schema_name, metric_name))
+}
+
+/// The `(schema, table)` a selector binds to, when its matchers name one table.
+pub(crate) fn selector_table(selector: &VectorSelector) -> Option<(Option<String>, String)> {
+    selector_binding(&selector.matchers, &selector.name).ok()
+}
+
+/// What a statement's selectors ask of the route when no option states it.
+pub(crate) struct StatementTables {
+    /// A selector names no metric and is answered by discovering the schema's metric tables.
+    pub(crate) discovers: bool,
+    /// The `(schema, table)` each exact-named selector binds to, in statement order.
+    pub(crate) named: Vec<(Option<String>, String)>,
+}
+
+/// Reads the statement's selectors as the planner reads them.
+///
+/// `info`'s label selector names the info table rather than a metric of its own, so it is neither
+/// a discovery nor a table the statement names; the info table `info` reads (the implicit
+/// `target_info` or the one its `__name__` matcher names) is. Aggregate parameters are part of the
+/// expression.
+pub(crate) fn statement_tables(stmt: &EvalStmt) -> StatementTables {
+    struct Selectors<'a> {
+        stmt: &'a EvalStmt,
+        discovers: bool,
+        named: Vec<(Option<String>, String)>,
+        /// Addresses of the label selectors of `info` calls, compared only.
+        info_label_selectors: Vec<usize>,
+    }
+
+    impl Selectors<'_> {
+        fn record(&mut self, selector: &VectorSelector) {
+            if discovers_metric_name(selector) {
+                self.discovers = true;
+            } else if let Some((schema, table)) = selector_table(selector) {
+                self.named.push((schema, table));
+            }
+        }
+    }
+
+    impl promql_parser::util::ExprVisitor for Selectors<'_> {
+        type Error = std::convert::Infallible;
+
+        fn pre_visit(&mut self, expr: &PromExpr) -> std::result::Result<bool, Self::Error> {
+            match expr {
+                PromExpr::Call(call) if call.func.name == "info" => {
+                    if let Some(PromExpr::VectorSelector(labels)) =
+                        call.args.args.get(1).map(|labels| labels.as_ref())
+                    {
+                        self.info_label_selectors
+                            .push(std::ptr::from_ref(labels) as usize);
+                    }
+                }
+                PromExpr::VectorSelector(selector)
+                    if !self
+                        .info_label_selectors
+                        .contains(&(std::ptr::from_ref(selector) as usize)) =>
+                {
+                    self.record(selector);
+                }
+                PromExpr::MatrixSelector(selector) => self.record(&selector.vs),
+                _ => {}
+            }
+            Ok(!self.discovers)
+        }
+
+        fn post_visit(&mut self, expr: &PromExpr) -> std::result::Result<bool, Self::Error> {
+            if let PromExpr::Call(call) = expr
+                && call.func.name == "info"
+                && let Ok(InfoInput { selector, .. }) = info_input(self.stmt, &call.args.args)
+            {
+                self.record(&selector);
+            }
+            Ok(!self.discovers)
+        }
+    }
+
+    let mut selectors = Selectors {
+        stmt,
+        discovers: false,
+        named: Vec::new(),
+        info_label_selectors: Vec::new(),
+    };
+    let _ = walk_prom_expr(&mut selectors, &stmt.expr);
+    StatementTables {
+        discovers: selectors.discovers,
+        named: selectors.named,
+    }
+}
+
+/// The first of `tables` that is actually backed by a Narthex table, if any.
+///
+/// Each distinct table is resolved once through `table_provider`, with the same binding a scan
+/// uses. A table that does not exist backs no Narthex storage: the planner answers a missing
+/// metric as an empty vector.
+pub(crate) async fn named_tables_back_narthex(
+    table_provider: &mut DfTableSourceProvider,
+    tables: &[(Option<String>, String)],
+) -> Result<Option<String>> {
+    let mut seen = HashSet::new();
+    for (schema, table) in tables {
+        if !seen.insert((schema.as_deref(), table.as_str())) {
+            continue;
+        }
+        let table_ref = match schema {
+            Some(schema) => TableReference::partial(schema.as_str(), table.as_str()),
+            None => TableReference::bare(table.as_str()),
+        };
+        match resolve_scan_table(table_provider, schema.as_deref(), table_ref).await {
+            Ok(resolved) => {
+                if resolved
+                    .backing
+                    .iter()
+                    .any(|info| is_narthex_table_info(info))
+                {
+                    return Ok(Some(resolved.logical_name));
+                }
+            }
+            Err(error) if error.status_code() == StatusCode::TableNotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
 }
 
 #[derive(Default, Debug)]

@@ -216,8 +216,24 @@ impl PrometheusJsonResponse {
     }
 
     /// Merges data and annotations from another expanded PromQL query response.
+    ///
+    /// The first error is kept, a failed response never carries partial data, and
+    /// annotations merge and deduplicate in every case.
     pub(crate) fn append_query_response(&mut self, mut other: Self) {
-        self.data.append(other.data);
+        let self_failed = self.error.is_some();
+        let other_failed = other.error.is_some();
+        if !self_failed && !other_failed {
+            self.data.append(other.data);
+        } else if other_failed && !self_failed {
+            self.status = other.status;
+            self.error = other.error.take();
+            self.error_type = other.error_type.take();
+            self.status_code = other.status_code;
+            self.data = PrometheusResponse::None;
+            self.resp_metrics.clear();
+        } else {
+            self.data = PrometheusResponse::None;
+        }
         merge_annotations(&mut self.warnings, other.warnings.take());
         merge_annotations(&mut self.infos, other.infos.take());
     }
@@ -1122,6 +1138,35 @@ mod tests {
                 ..
             }) if series.len() == 1 && series[0].values.len() == 3
         ));
+    }
+
+    #[test]
+    fn append_query_response_keeps_the_first_error() {
+        let success = || {
+            PrometheusJsonResponse::success(PrometheusResponse::PromData(PromData {
+                result_type: "vector".to_string(),
+                result: PromQueryResult::Vector(Vec::new()),
+            }))
+        };
+        let error = |error_type, message| PrometheusJsonResponse::error(error_type, message);
+
+        let mut response = error(StatusCode::Unsupported, "first");
+        response.append_query_response(success());
+        assert_eq!(Some("first".to_string()), response.error);
+        assert_eq!(Some(StatusCode::Unsupported), response.status_code);
+        assert!(matches!(response.data, PrometheusResponse::None));
+
+        let mut response = success();
+        response.append_query_response(error(StatusCode::InvalidArguments, "last"));
+        assert_eq!(Some("last".to_string()), response.error);
+        assert_eq!(Some(StatusCode::InvalidArguments), response.status_code);
+        assert!(matches!(response.data, PrometheusResponse::None));
+
+        let mut response = error(StatusCode::Unsupported, "first");
+        response.append_query_response(error(StatusCode::InvalidArguments, "last"));
+        assert_eq!(Some("first".to_string()), response.error);
+        assert_eq!(Some(StatusCode::Unsupported), response.status_code);
+        assert!(matches!(response.data, PrometheusResponse::None));
     }
 
     #[tokio::test]

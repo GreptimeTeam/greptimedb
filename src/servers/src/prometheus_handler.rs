@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use auth::PermissionTableTargets;
+use auth::{PermissionTableTarget, PermissionTableTargets};
 use catalog::CatalogManagerRef;
 use common_query::Output;
 use promql_parser::label::{MatchOp, Matcher};
@@ -206,6 +206,20 @@ pub trait PrometheusHandler {
     /// Query metric table names by the `__name__` matchers.
     async fn query_metric_names(
         &self,
+        matchers: Vec<Matcher>,
+        schema: &str,
+        ctx: &QueryContextRef,
+    ) -> Result<Vec<String>>;
+
+    /// Resolve the metric names a Legacy discovery statement expands into.
+    ///
+    /// `static_targets` are the statement's statically named targets, already authorized by the
+    /// caller. Discovered targets are authorized together with them before any target is checked
+    /// for Narthex backing; a target backed by Narthex storage is rejected by the Legacy route.
+    /// The returned names are bounded by the Flat expansion limit.
+    async fn legacy_discovery_metric_names(
+        &self,
+        static_targets: Vec<PermissionTableTarget>,
         matchers: Vec<Matcher>,
         schema: &str,
         ctx: &QueryContextRef,

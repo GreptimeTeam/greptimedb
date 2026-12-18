@@ -63,6 +63,41 @@ pub fn reads_default_info_metric(labels: &PromVectorSelector) -> bool {
         })
 }
 
+/// Walks `expr` depth-first like `promql_parser::util::walk_expr`, also visiting every
+/// aggregate's `param`.
+///
+/// `promql_parser::util::walk_expr` in promql-parser 0.10 omits `AggregateExpr::param`, so a
+/// visitor cannot see a selector a parameter contains. The parameter is visited after the
+/// aggregate's input expression, and nested aggregates are handled the same way.
+pub fn walk_prom_expr<V: ExprVisitor>(
+    visitor: &mut V,
+    expr: &PromExpr,
+) -> std::result::Result<bool, V::Error> {
+    struct AggregateParams<'a, V> {
+        visitor: &'a mut V,
+    }
+
+    impl<V: ExprVisitor> ExprVisitor for AggregateParams<'_, V> {
+        type Error = V::Error;
+
+        fn pre_visit(&mut self, expr: &PromExpr) -> std::result::Result<bool, Self::Error> {
+            self.visitor.pre_visit(expr)
+        }
+
+        fn post_visit(&mut self, expr: &PromExpr) -> std::result::Result<bool, Self::Error> {
+            if let PromExpr::Aggregate(aggregate) = expr
+                && let Some(param) = &aggregate.param
+                && !walk_expr(self, param)?
+            {
+                return Ok(false);
+            }
+            self.visitor.post_visit(expr)
+        }
+    }
+
+    walk_expr(&mut AggregateParams { visitor }, expr)
+}
+
 /// Format an [ObjectName] without any quote of its idents.
 pub fn format_raw_object_name(name: &ObjectName) -> String {
     struct Inner<'a> {
@@ -594,7 +629,7 @@ fn extract_tables_from_prom_expr(expr: &PromExpr, names: &mut HashSet<ObjectName
         complete: true,
         default_info_selectors: Vec::new(),
     };
-    let _ = walk_expr(&mut collector, expr);
+    let _ = walk_prom_expr(&mut collector, expr);
     collector.complete
 }
 
@@ -907,6 +942,43 @@ TQL EVAL (now() - '15s'::interval, now(), '5s') count_values("status_code", {__n
                 r#"info(cpu, {version="v1" or version="v2"})"#,
                 false,
                 vec!["cpu"],
+            ),
+            // Aggregate parameters are part of the expression, including nested ones.
+            (
+                r#"quantile(scalar(secret_metric), some_metric)"#,
+                true,
+                vec!["secret_metric", "some_metric"],
+            ),
+            (
+                r#"quantile(scalar(topk(scalar(inner_metric), inner_vectors)), outer_vectors)"#,
+                true,
+                vec!["inner_metric", "inner_vectors", "outer_vectors"],
+            ),
+            // `info`'s default table and label-selector exception apply inside parameters too.
+            (
+                r#"quantile(scalar(info(secret_metric, {version="v1"})), some_metric)"#,
+                true,
+                vec!["secret_metric", "some_metric", "target_info"],
+            ),
+            (
+                r#"quantile(scalar(info(secret_metric, {__name__="build_info"})), some_metric)"#,
+                true,
+                vec!["build_info", "secret_metric", "some_metric"],
+            ),
+            (
+                r#"quantile(scalar(info(secret_metric, {__name__=~".+_info"})), some_metric)"#,
+                false,
+                vec!["secret_metric", "some_metric"],
+            ),
+            (
+                r#"quantile(scalar(topk(scalar(info(secret_metric, {version="v1"})), inner_vectors)), outer_vectors)"#,
+                true,
+                vec![
+                    "inner_vectors",
+                    "outer_vectors",
+                    "secret_metric",
+                    "target_info",
+                ],
             ),
         ];
 

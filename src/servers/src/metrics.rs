@@ -832,6 +832,19 @@ mod tests {
             unreachable!()
         }
 
+        async fn legacy_discovery_metric_names(
+            &self,
+            _: Vec<auth::PermissionTableTarget>,
+            _: Vec<Matcher>,
+            _: &str,
+            _: &QueryContextRef,
+        ) -> Result<Vec<String>> {
+            crate::error::NotSupportedSnafu {
+                feat: "legacy discovery metric names",
+            }
+            .fail()
+        }
+
         async fn query_metric_names_by_labels(
             &self,
             _: Vec<Matcher>,
