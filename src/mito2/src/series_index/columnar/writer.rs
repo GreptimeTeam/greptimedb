@@ -22,8 +22,6 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use common_time::Timestamp;
 use common_time::timestamp::TimeUnit;
-use datatypes::arrow::array::{Array, BinaryArray, DictionaryArray};
-use datatypes::arrow::datatypes::UInt32Type;
 use datatypes::arrow::record_batch::RecordBatch;
 use mito_codec::row_converter::SparseOffsetsCache;
 use mito_codec::row_converter::sparse::{COLUMN_ID_ENCODE_SIZE, SparsePrimaryKeyView};
@@ -44,6 +42,7 @@ use crate::series_index::columnar::{
 };
 use crate::series_index::format::FormatWriter;
 use crate::series_index::identity::{TagOrdinals, visit_series_labels};
+use crate::series_index::samples::{SampleIds, series_id};
 use crate::series_index::writer::{tag_columns, validate_metadata};
 use crate::series_index::{
     MAX_TS_COLUMN, MIN_TS_COLUMN, MetricSeriesId, ROW_COUNT_COLUMN, TSID_COLUMN,
@@ -187,10 +186,38 @@ impl ColumnarWriter {
         max: Timestamp,
     ) -> Result<()> {
         let stats = SeriesStats::new(self.time_bounds, count, (min, max))?;
-        let mut view = SparsePrimaryKeyView::new(key, &mut self.offsets).context(DecodeSnafu)?;
+        self.append_run(series_id(key)?, key, stats).await
+    }
+
+    /// Append a nonempty run of one ID from a flat batch or an encoded sample page.
+    pub(crate) async fn append_samples(
+        &mut self,
+        id: MetricSeriesId,
+        key: &[u8],
+        times: &[i64],
+        unit: TimeUnit,
+    ) -> Result<()> {
+        // Standalone index builds can receive unordered timestamps within a run.
+        let (min, max) = times[1..]
+            .iter()
+            .fold((times[0], times[0]), |(lo, hi), &t| (lo.min(t), hi.max(t)));
+        let stats = SeriesStats::new(
+            self.time_bounds,
+            times.len() as u64,
+            (Timestamp::new(min, unit), Timestamp::new(max, unit)),
+        )?;
+        self.append_run(id, key, stats).await
+    }
+
+    async fn append_run(
+        &mut self,
+        id: MetricSeriesId,
+        key: &[u8],
+        stats: SeriesStats,
+    ) -> Result<()> {
         if let Some(row) = self.block.counts.len().checked_sub(1) {
             let last = (self.block.table_id, self.block.tsids[row]);
-            match (view.table_id(), view.tsid()).cmp(&last) {
+            match (id.table_id, id.tsid).cmp(&last) {
                 std::cmp::Ordering::Equal => return self.block.aggregate(row, stats),
                 std::cmp::Ordering::Less => {
                     return Err(invalid("series input is not sorted by primary key"));
@@ -200,7 +227,9 @@ impl ColumnarWriter {
         }
 
         let block = &mut self.block;
-        let pending = block.prepare_row(&self.tags, &self.options, view.table_id(), key.len())?;
+        // Only the first row of a new series needs its labels decoded.
+        let mut view = SparsePrimaryKeyView::new(key, &mut self.offsets).context(DecodeSnafu)?;
+        let pending = block.prepare_row(&self.tags, &self.options, id.table_id, key.len())?;
         let row = block.tsids.len();
         visit_series_labels(
             &mut view,
@@ -210,7 +239,7 @@ impl ColumnarWriter {
                 block.column(ordinal).append(row, value);
             },
         )?;
-        block.push(view.tsid(), stats);
+        block.push(id.tsid, stats);
         if let Some((block, chunks)) = pending {
             self.write_block(block, chunks).await?;
         }
@@ -237,32 +266,13 @@ impl ColumnarWriter {
         let (ts, unit) = timestamp_values(batch.column(
             crate::sst::parquet::flat_format::time_index_column_index(batch.num_columns()),
         ))?;
-        if let Some(keys) = pk.as_any().downcast_ref::<BinaryArray>() {
-            require(keys.null_count() == 0, "null series primary key")?;
-            for (row, key) in keys.iter().flatten().enumerate() {
-                let t = Timestamp::new(ts.value(row), unit);
-                self.append_key(key, 1, t, t).await?;
-            }
-        } else if let Some(keys) = pk.as_any().downcast_ref::<DictionaryArray<UInt32Type>>() {
-            require(keys.null_count() == 0, "null series primary key")?;
-            let values = keys
-                .values()
-                .as_any()
-                .downcast_ref::<BinaryArray>()
-                .ok_or_else(|| invalid("series dictionary values must be binary"))?;
-            for (row, key) in keys.keys().values().iter().enumerate() {
-                require(
-                    (*key as usize) < values.len() && !values.is_null(*key as usize),
-                    "invalid series dictionary primary key",
-                )?;
-                let t = Timestamp::new(ts.value(row), unit);
-                self.append_key(values.value(*key as usize), 1, t, t)
-                    .await?;
-            }
-        } else {
-            return Err(invalid(
-                "series primary key must be binary or UInt32 dictionary",
-            ));
+        let ids = SampleIds::new(pk.as_ref())?;
+        let mut row = 0;
+        while row < batch.num_rows() {
+            let (id, end) = ids.run(row, batch.num_rows())?;
+            self.append_samples(id, ids.bytes(row)?, &ts.values()[row..end], unit)
+                .await?;
+            row = end;
         }
         Ok(())
     }

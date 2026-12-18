@@ -86,9 +86,9 @@ pub(super) fn input_columns(
     Ok((samples, key))
 }
 
-struct Run {
-    id: MetricSeriesId,
-    end: u16,
+pub(super) struct Run {
+    pub(super) id: MetricSeriesId,
+    pub(super) end: u16,
 }
 
 struct Chunk {
@@ -115,6 +115,8 @@ pub(super) struct Encoder {
 }
 
 pub(super) struct EncodedPage {
+    pub(super) new_series: u64,
+    pub(super) runs: Vec<Run>,
     pub(super) sample: EncodedData,
     pub(super) key_area: Vec<u8>,
     pub(super) directory: Vec<u8>,
@@ -161,17 +163,18 @@ impl Encoder {
         let mut keys_in_page = Vec::<(&[u8], u16)>::new();
         if self.by_id {
             let ids = super::SampleIds::new(keys)?;
-            for row in first..first + samples.num_rows() {
-                let id = ids.id(row)?;
-                let end = (row - first + 1) as u16;
-                if let Some(last) = runs.last_mut() {
-                    require(last.id <= id, "unsorted IPC page IDs")?;
-                    if last.id == id {
-                        last.end = end;
-                        continue;
-                    }
-                }
-                runs.push(Run { id, end });
+            let mut row = first;
+            while row < first + samples.num_rows() {
+                let (id, end) = ids.run(row, first + samples.num_rows())?;
+                require(
+                    runs.last().is_none_or(|last| last.id < id),
+                    "unsorted IPC page IDs",
+                )?;
+                runs.push(Run {
+                    id,
+                    end: (end - first) as u16,
+                });
+                row = end;
             }
             require(
                 self.previous_id.is_none_or(|id| id <= runs[0].id),
@@ -311,6 +314,8 @@ impl Encoder {
             min,
             max,
         };
+        // A page split can cut a run in two. Count its ID only on the first page.
+        let new_series = runs.len() as u64 - u64::from(self.previous_id == Some(bounds.first));
         if self.by_id {
             self.previous_id = Some(bounds.last);
         } else {
@@ -319,6 +324,7 @@ impl Encoder {
                 .extend_from_slice(keys_in_page.last().unwrap().0);
         }
         Ok(Some(EncodedPage {
+            new_series,
             sample: data,
             key_area: std::mem::take(&mut self.key_area),
             directory: bytes.to_vec(),
@@ -332,6 +338,7 @@ impl Encoder {
                 key_end,
                 logical_key_end: key_end,
             },
+            runs,
         }))
     }
     pub(super) fn recycle_key_area(&mut self, bytes: Vec<u8>) {

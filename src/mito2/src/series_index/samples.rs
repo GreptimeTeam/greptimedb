@@ -447,7 +447,7 @@ impl<'a> SampleIds<'a> {
         })
     }
 
-    fn bytes(&self, row: usize) -> Result<&'a [u8]> {
+    pub(crate) fn bytes(&self, row: usize) -> Result<&'a [u8]> {
         let index = self.indices.map_or(row, |keys| keys.value(row) as usize);
         require(
             index < self.values.len() && self.values.is_valid(index),

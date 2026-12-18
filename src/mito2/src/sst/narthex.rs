@@ -61,15 +61,15 @@ use crate::sst::parquet::writer::{SstWriteContext, SstWriteGuard};
 /// Counts changes in a sorted key stream, including across independent Arrow dictionaries.
 fn count_series(keys: &dyn Array, previous: &mut Option<MetricSeriesId>) -> Result<u64> {
     let mut count = 0;
-    let mut count_id = |id| {
+    let ids = crate::series_index::samples::SampleIds::new(keys)?;
+    let mut row = 0;
+    while row < keys.len() {
+        let (id, end) = ids.run(row, keys.len())?;
         if Some(id) != *previous {
             count += 1;
             *previous = Some(id);
         }
-    };
-    let ids = crate::series_index::samples::SampleIds::new(keys)?;
-    for row in 0..keys.len() {
-        count_id(ids.id(row)?);
+        row = end;
     }
     Ok(count)
 }
@@ -317,7 +317,7 @@ async fn write_samples_inner(
     let mut exhausted = false;
     let mut sampled_rows = 0usize;
     let mut sampled_series = 0u64;
-    let mut sampled_key = None;
+    let mut sampled_id = None;
     while sampled_rows < LAYOUT_SAMPLE_ROWS {
         let Some(batch) = next_samples_batch(&mut source, cancellation.as_ref()).await? else {
             exhausted = true;
@@ -328,7 +328,7 @@ async fn write_samples_inner(
         }
         let take = batch.num_rows().min(LAYOUT_SAMPLE_ROWS - sampled_rows);
         let keys = sample_primary_keys(&batch)?.slice(0, take);
-        sampled_series += count_series(keys.as_ref(), &mut sampled_key)?;
+        sampled_series += count_series(keys.as_ref(), &mut sampled_id)?;
         sampled_rows += take;
         buffered.push_back(batch);
     }
@@ -394,8 +394,6 @@ async fn write_samples_inner(
         _ => Indexer::default(),
     };
     let mut rows = 0;
-    let mut series = 0;
-    let mut previous_key = None;
     let mut lower = i64::MAX;
     let mut upper = i64::MIN;
     let timestamp = &metadata.time_index_column().column_schema.name;
@@ -431,16 +429,14 @@ async fn write_samples_inner(
                 })?;
             lower = lower.min(min(&values).unwrap_or(lower));
             upper = upper.max(max(&values).unwrap_or(upper));
-            series += count_series(sample_primary_keys(&batch)?, &mut previous_key)?;
             rows += batch.num_rows();
             let batch = match options.override_sequence {
                 Some(sequence) => replace_sequence_column(&batch, sequence)?,
                 None => batch,
             };
-            if let Some(index) = &mut index {
-                index.writer.write(&batch).await?;
-            }
-            writer.write(&batch).await?;
+            writer
+                .write_with_index(&batch, index.as_mut().map(|index| index.writer.as_mut()))
+                .await?;
             series_indexes.update_flat(&batch).await;
         }
         Ok(())
@@ -458,6 +454,7 @@ async fn write_samples_inner(
         writer.abort().await?;
         return Ok(Default::default());
     }
+    let series = writer.num_series();
     let (file_size, meta) = match writer.finish().await {
         Ok(result) => result,
         Err(error) => {

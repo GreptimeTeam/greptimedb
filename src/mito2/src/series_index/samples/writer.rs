@@ -35,6 +35,7 @@ use store_api::storage::{FileId, consts};
 use crate::cache::file_cache::FileType;
 use crate::error::{ComputeArrowSnafu, Result, SerdeJsonSnafu};
 use crate::series_index::artifact_writer::Outputs;
+use crate::series_index::columnar::writer::{ColumnarWriter, timestamp_values};
 use crate::series_index::format::FormatWriter;
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::bulk::NarthexBulkPart;
@@ -242,6 +243,7 @@ pub(crate) struct SamplesWriter {
     /// Field values of `rows`, one entry per manifest field.
     fields: Vec<PendingField>,
     last: Option<(MetricSeriesId, i64, u64)>,
+    num_series: u64,
     ordinal: u64,
     leaves: Vec<Vec<Block>>,
     leaf_bytes: usize,
@@ -373,6 +375,7 @@ impl SamplesWriter {
             rows: Vec::new(),
             fields: pending_fields,
             last: None,
+            num_series: 0,
             ordinal: 0,
             leaves: Vec::new(),
             leaf_bytes: 12,
@@ -408,7 +411,7 @@ impl SamplesWriter {
 
     pub(crate) fn push_memory(&mut self, batch: &RecordBatch) -> Result<()> {
         // The memory destination has no asynchronous I/O or task dependencies.
-        self.write_batch(batch)
+        self.write_batch(batch, None)
             .now_or_never()
             .expect("memory writer is synchronous")
     }
@@ -441,7 +444,35 @@ impl SamplesWriter {
         self.ipc_encoder.as_mut().unwrap().sample_bytes_limit = limit;
     }
 
-    async fn write_ipc_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+    /// Distinct series emitted so far, including the current open block.
+    pub(crate) fn num_series(&self) -> u64 {
+        self.num_series
+    }
+
+    /// Feed the same ID runs to the optional series index without scanning the keys again.
+    pub(crate) async fn write_with_index(
+        &mut self,
+        batch: &RecordBatch,
+        index: Option<&mut ColumnarWriter>,
+    ) -> Result<()> {
+        require(!self.failed, "sample writer failed previously")?;
+        self.failed = true;
+        let result = if self.ipc_encoder.is_some() {
+            self.write_ipc_batch(batch, index).await
+        } else {
+            self.write_batch(batch, index).await
+        };
+        if result.is_ok() {
+            self.failed = false;
+        }
+        result
+    }
+
+    async fn write_ipc_batch(
+        &mut self,
+        batch: &RecordBatch,
+        mut index: Option<&mut ColumnarWriter>,
+    ) -> Result<()> {
         if batch.num_rows() == 0 {
             return Ok(());
         }
@@ -472,6 +503,23 @@ impl SamplesWriter {
                 require(rows > 1, "single IPC sample exceeds page byte limit")?;
                 rows /= 2;
             };
+            if let Some(index) = index.as_deref_mut() {
+                let ids = super::SampleIds::new(batch.column(key).as_ref())?;
+                let (times, unit) = timestamp_values(samples.column(0))?;
+                let mut first = offset;
+                for run in &page.runs {
+                    let end = offset + usize::from(run.end);
+                    index
+                        .append_samples(
+                            run.id,
+                            ids.bytes(first)?,
+                            &times.values()[first..end],
+                            unit,
+                        )
+                        .await?;
+                    first = end;
+                }
+            }
             let end = page.group.root.payload.end()?;
             let length = page.sample.ipc_message.len();
             self.output_buffer
@@ -495,6 +543,7 @@ impl SamplesWriter {
             self.output_buffer
                 .write(&mut self.outputs, &page.directory)
                 .await?;
+            self.num_series += page.new_series;
             encoder.recycle_key_area(page.key_area);
             offset += rows;
             self.groups.push(page.group);
@@ -507,7 +556,11 @@ impl SamplesWriter {
         Ok(())
     }
 
-    async fn write_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+    async fn write_batch(
+        &mut self,
+        batch: &RecordBatch,
+        mut index: Option<&mut ColumnarWriter>,
+    ) -> Result<()> {
         require(batch.num_columns() >= 4, "samples require flat batches")?;
         let column = |name: &str| {
             batch
@@ -521,7 +574,7 @@ impl SamplesWriter {
                 && time.null_count() == 0,
             "samples timestamp type/null mismatch",
         )?;
-        let (times, _) = timestamp_array_to_primitive(time)
+        let (times, unit) = timestamp_array_to_primitive(time)
             .ok_or_else(|| invalid("invalid sample timestamp array"))?;
         let sequence = column(consts::SEQUENCE_COLUMN_NAME)?
             .as_any()
@@ -554,85 +607,98 @@ impl SamplesWriter {
             .collect::<Result<Vec<_>>>()?;
         let keys = column(consts::PRIMARY_KEY_COLUMN_NAME)?;
         let ids = super::SampleIds::new(keys.as_ref())?;
-        for i in 0..batch.num_rows() {
-            let time = times.value(i);
-            let seq = sequence.value(i);
-            let op = operations.value(i);
-            require(op <= 1, "unknown sample operation")?;
-            let id = ids.id(i)?;
-            let by_id = self.manifest.schema.layout.by_id();
-            let key = if by_id { &[][..] } else { ids.bytes(i)? };
-            let new_series = if by_id {
-                self.last.is_none_or(|(previous, _, _)| id != previous)
-            } else {
-                self.series_key
-                    .as_ref()
-                    .is_none_or(|current| current.bytes() != key)
-            };
-            if let Some((previous, last_time, last_seq)) = self.last {
-                if new_series {
-                    let ordered = if by_id {
-                        previous < id
-                    } else {
-                        self.series_key
-                            .as_ref()
-                            .is_some_and(|prior| prior.bytes() < key)
-                    };
-                    require(ordered, "sample input is not sorted by primary key")?;
-                    self.flush_block().await?;
-                    self.ordinal = 0;
+        let mut row = 0;
+        while row < batch.num_rows() {
+            let (id, end) = ids.run(row, batch.num_rows())?;
+            if let Some(index) = index.as_deref_mut() {
+                index
+                    .append_samples(id, ids.bytes(row)?, &times.values()[row..end], unit.into())
+                    .await?;
+            }
+            for i in row..end {
+                let time = times.value(i);
+                let seq = sequence.value(i);
+                let op = operations.value(i);
+                require(op <= 1, "unknown sample operation")?;
+                let by_id = self.manifest.schema.layout.by_id();
+                let key = if by_id { &[][..] } else { ids.bytes(i)? };
+                let new_series = if by_id {
+                    self.last.is_none_or(|(previous, _, _)| id != previous)
                 } else {
-                    require(
-                        time > last_time || (time == last_time && seq <= last_seq),
-                        "sample input is not sorted",
-                    )?;
-                }
-            }
-            if let Destination::Memory { series, .. } = &mut self.outputs {
-                series.push(id, if new_series { ids.bytes(i)? } else { &[] }, time)?;
-            }
-            if !by_id && new_series {
-                self.series_key = ExactSeriesKey::from_prevalidated_sparse_key(key);
-            }
-            let mut bounds = self.histogram_bounds(&fields, i);
-            if self.rows.len() == self.options.block_rows
-                || !valid_rows(self.rows.len() + 1, fields.len())
-                || bounds.is_none()
-            {
-                self.flush_block().await?;
-                bounds = self.histogram_bounds(&fields, i);
-            }
-            let mut bounds = bounds
-                .ok_or_else(|| invalid("native histogram sample exceeds the chunk limit"))?
-                .into_iter();
-            self.rows.push(Row {
-                id,
-                time,
-                sequence: seq,
-                operation: op,
-            });
-            for (pending, input) in self.fields.iter_mut().zip(&fields) {
-                match (pending, input) {
-                    (PendingField::Float(values), FieldInput::Float(array)) => {
-                        values.push(array.is_valid(i).then(|| array.value(i).to_bits()));
+                    self.series_key
+                        .as_ref()
+                        .is_none_or(|current| current.bytes() != key)
+                };
+                self.num_series += u64::from(new_series);
+                if let Some((previous, last_time, last_seq)) = self.last {
+                    if new_series {
+                        let ordered = if by_id {
+                            previous < id
+                        } else {
+                            self.series_key
+                                .as_ref()
+                                .is_some_and(|prior| prior.bytes() < key)
+                        };
+                        require(ordered, "sample input is not sorted by primary key")?;
+                        self.flush_block().await?;
+                        self.ordinal = 0;
+                    } else {
+                        require(
+                            time > last_time || (time == last_time && seq <= last_seq),
+                            "sample input is not sorted",
+                        )?;
                     }
-                    (PendingField::Histogram { runs, bound }, FieldInput::Histogram(array, _)) => {
-                        *bound = bounds
-                            .next()
-                            .ok_or_else(|| invalid("missing native histogram bound"))?;
-                        match runs.last_mut() {
-                            Some((run, start, len))
-                                if Arc::ptr_eq(run, array) && *start + *len == i =>
-                            {
-                                *len += 1
-                            }
-                            _ => runs.push(((*array).clone(), i, 1)),
+                }
+                if let Destination::Memory { series, .. } = &mut self.outputs {
+                    series.push(id, if new_series { ids.bytes(i)? } else { &[] }, time)?;
+                }
+                if !by_id && new_series {
+                    self.series_key = ExactSeriesKey::from_prevalidated_sparse_key(key);
+                }
+                let mut bounds = self.histogram_bounds(&fields, i);
+                if self.rows.len() == self.options.block_rows
+                    || !valid_rows(self.rows.len() + 1, fields.len())
+                    || bounds.is_none()
+                {
+                    self.flush_block().await?;
+                    bounds = self.histogram_bounds(&fields, i);
+                }
+                let mut bounds = bounds
+                    .ok_or_else(|| invalid("native histogram sample exceeds the chunk limit"))?
+                    .into_iter();
+                self.rows.push(Row {
+                    id,
+                    time,
+                    sequence: seq,
+                    operation: op,
+                });
+                for (pending, input) in self.fields.iter_mut().zip(&fields) {
+                    match (pending, input) {
+                        (PendingField::Float(values), FieldInput::Float(array)) => {
+                            values.push(array.is_valid(i).then(|| array.value(i).to_bits()));
                         }
+                        (
+                            PendingField::Histogram { runs, bound },
+                            FieldInput::Histogram(array, _),
+                        ) => {
+                            *bound = bounds
+                                .next()
+                                .ok_or_else(|| invalid("missing native histogram bound"))?;
+                            match runs.last_mut() {
+                                Some((run, start, len))
+                                    if Arc::ptr_eq(run, array) && *start + *len == i =>
+                                {
+                                    *len += 1
+                                }
+                                _ => runs.push(((*array).clone(), i, 1)),
+                            }
+                        }
+                        _ => return Err(invalid("sample field kind changed between rows")),
                     }
-                    _ => return Err(invalid("sample field kind changed between rows")),
                 }
+                self.last = Some((id, time, seq));
             }
-            self.last = Some((id, time, seq));
+            row = end;
         }
         Ok(())
     }
@@ -904,17 +970,7 @@ impl FormatWriter for SamplesWriter {
     type Output = (u64, NarthexSamplesMeta);
 
     async fn write(&mut self, batch: &RecordBatch) -> Result<()> {
-        require(!self.failed, "sample writer failed previously")?;
-        self.failed = true;
-        let result = if self.ipc_encoder.is_some() {
-            self.write_ipc_batch(batch).await
-        } else {
-            self.write_batch(batch).await
-        };
-        if result.is_ok() {
-            self.failed = false;
-        }
-        result
+        self.write_with_index(batch, None).await
     }
     async fn finish(mut self: Box<Self>) -> Result<Self::Output> {
         let result = self.complete().await;

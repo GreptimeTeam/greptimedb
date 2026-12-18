@@ -2129,6 +2129,41 @@ async fn time_range_prunes_series_by_min_max() {
 }
 
 #[tokio::test]
+async fn series_runs_keep_interior_time_bounds_across_key_encodings() {
+    let store = store();
+    let meta = metadata();
+    let a = new_sparse_primary_key(&["a"], &meta, 1, 7);
+    let alias = new_sparse_primary_key(&["different"], &meta, 1, 7);
+    let b = new_sparse_primary_key(&["b"], &meta, 2, 7);
+    let first = batch(
+        &[a.clone(), alias.clone(), alias.clone(), a.clone()],
+        false,
+        0,
+    );
+    let mut columns = first.columns().to_vec();
+    columns[0] = Arc::new(datatypes::arrow::array::TimestampMillisecondArray::from(
+        vec![70_000, 1_000, 170_000, 80_000],
+    ));
+    let first = RecordBatch::try_new(first.schema(), columns).unwrap();
+    let second = batch(&[alias, a.clone(), b.clone()], true, 90_000);
+    let handle = build(&ColumnarSeriesFormat::default(), &store, &[first, second]).await;
+    let reader = super::reader::ColumnarReader::open(store, handle, &region_dir())
+        .await
+        .unwrap();
+    let rows = reader
+        .read_full_keys(entry().time_range)
+        .map_ok(|(key, count, min, max)| (key.bytes().to_vec(), count, min, max))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let ms = Timestamp::new_millisecond;
+    assert_eq!(
+        rows,
+        [(a, 6, ms(0), ms(180_000)), (b, 1, ms(60_000), ms(120_000))]
+    );
+}
+
+#[tokio::test]
 async fn appended_time_bounds_merge_into_the_writer_unit() {
     let store = store();
     let meta = metadata();

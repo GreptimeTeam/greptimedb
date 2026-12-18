@@ -79,6 +79,18 @@ fn sample_id_runs_compare_ids_across_dictionary_entries() {
     assert_eq!(ids.run(0, 5).unwrap(), (a, 4));
     assert_eq!(ids.run(1, 3).unwrap(), (a, 3));
     assert_eq!(ids.run(4, 5).unwrap(), (b, 5));
+
+    // A dictionary index change must still validate its referenced value.
+    let prefix = encode_metric_prefix(a);
+    for invalid in [None, Some(&prefix[..prefix.len() - 1])] {
+        let keys = DictionaryArray::<UInt32Type>::new(
+            UInt32Array::from(vec![0, 0, 1]),
+            Arc::new(BinaryArray::from(vec![Some(prefix.as_slice()), invalid])),
+        );
+        let ids = SampleIds::new(&keys).unwrap();
+        assert_eq!(ids.run(0, 2).unwrap(), (a, 2));
+        assert!(ids.run(0, 3).is_err());
+    }
 }
 
 #[test]
