@@ -1328,24 +1328,23 @@ impl PromPlanner {
                         )?);
                         continue;
                     }
-                    // A single `=` `__field__` matcher names the column the selector reads, so a
-                    // candidate lacking it is not a source; any other field selection stays for
-                    // each candidate to decide its own outcome. Applied after scope filtering and
-                    // before planning, so an out-of-scope table is neither read nor named.
+                    // A single positive `__field__` matcher selects candidate fields; an
+                    // unmatched regex reads no field, while a missing `=` column keeps the
+                    // per-table refusal. Out-of-scope tables were already dropped above.
                     if let Some([field]) = self.ctx.field_column_matcher.as_deref()
-                        && field.op == MatchOp::Equal
+                        && matches!(&field.op, MatchOp::Equal | MatchOp::Re(_))
                     {
                         let carries_field = |table: &table::TableRef| {
                             table
                                 .table_info()
                                 .meta
                                 .field_column_names()
-                                .any(|column| column == &field.value)
+                                .any(|column| field.is_match(column))
                         };
-                        // No candidate carries the field: keep the candidates so the refusal one
-                        // table alone states is still reported with its own field columns.
                         if metrics.iter().any(&carries_field) {
                             metrics.retain(carries_field);
+                        } else if matches!(&field.op, MatchOp::Re(_)) {
+                            return Ok(declined("selector_reads_no_field"));
                         }
                     }
                     if metrics.len() > MAX_DISCOVERED_METRICS {
@@ -1428,12 +1427,9 @@ impl PromPlanner {
                                 .map(|field| field.name.as_ref())
                                 .collect::<Vec<_>>();
                             if first_fields != metric_fields {
-                                // A discovered metric answers one sample per timestamp, so a
-                                // selector reads one value field per metric, and two metrics may
-                                // name it for themselves. The union states one layout, so this
-                                // one is re-declared under the first metric's name: the source
-                                // keeps reading its own column, and only the frame's declaration
-                                // changes.
+                                // Only a single-field layout naming its field differently can
+                                // be re-declared under the first metric's name; any other
+                                // difference is refused.
                                 if first_fields.len() != 1 || metric_fields.len() != 1 {
                                     return Err(DataFusionError::Plan(format!(
                                         "discovered metric {} has an unsupported field layout; expected {:?}, found {:?}",
@@ -2438,7 +2434,6 @@ fn is_sourced_plan(plan: &LogicalPlan) -> bool {
             LogicalPlan::Extension(extension)
                 if extension.node.as_any().is::<RawSeriesSource>()
                     || extension.node.as_any().is::<RowSeriesSource>()
-                    || extension.node.as_any().is::<FrameRedeclare>()
         )
 }
 
