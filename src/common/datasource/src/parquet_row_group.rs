@@ -103,6 +103,13 @@ impl RowGroupEncoder {
             );
             let mut writers = writers.iter_mut();
             for (field, column) in self.schema.fields().iter().zip(batch.columns()) {
+                ensure!(
+                    field.is_nullable() || column.logical_null_count() == 0,
+                    error::InvalidRowGroupSnafu {
+                        path: &*self.path,
+                        reason: format!("column '{}' is not nullable", field.name()),
+                    }
+                );
                 let leaves = compute_leaves(field, column)
                     .context(error::WriteParquetSnafu { path: &*self.path })?;
                 for (leaf, writer) in leaves.iter().zip(&mut writers) {
@@ -742,6 +749,83 @@ mod tests {
         let batch = batch(0, true).project(&[0, 1]).unwrap();
         assert!(matches!(
             encoder.encode(0, vec![batch], None),
+            Err(error::Error::InvalidRowGroup { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn encoder_rejects_logical_nulls_for_non_nullable_fields() {
+        use arrow::array::{Array, DictionaryArray, StringArray, UInt32Array};
+        use arrow::datatypes::{DataType, Field};
+
+        // Nullable primitive column containing a null is rejected for a required field,
+        // while a nullable column with no nulls is accepted.
+        let required_int_schema =
+            Arc::new(Schema::new(vec![Field::new("ts", DataType::Int64, false)]));
+        let (_file, encoder) = RowGroupFile::open_with_creation(
+            required_int_schema,
+            memory_store(),
+            "req_int.parquet",
+            None,
+            0,
+            ParquetCreationPolicy::Overwrite,
+        )
+        .await
+        .unwrap();
+        let nullable_int_schema =
+            Arc::new(Schema::new(vec![Field::new("ts", DataType::Int64, true)]));
+        let batch_with_null = RecordBatch::try_new(
+            nullable_int_schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![Some(1), None])) as ArrayRef],
+        )
+        .unwrap();
+        assert!(matches!(
+            encoder.encode(0, vec![batch_with_null], None),
+            Err(error::Error::InvalidRowGroup { .. })
+        ));
+        let batch_without_null = RecordBatch::try_new(
+            nullable_int_schema,
+            vec![Arc::new(Int64Array::from(vec![Some(1), Some(2)])) as ArrayRef],
+        )
+        .unwrap();
+        encoder.encode(0, vec![batch_without_null], None).unwrap();
+
+        // Dictionary column with non-null keys referencing a null value (null_count == 0,
+        // logical_null_count == 1) is also rejected for a required field.
+        let required_dict_schema = Arc::new(Schema::new(vec![Field::new(
+            "tag",
+            DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8)),
+            false,
+        )]));
+        let (_file, encoder) = RowGroupFile::open_with_creation(
+            required_dict_schema,
+            memory_store(),
+            "req_dict.parquet",
+            None,
+            0,
+            ParquetCreationPolicy::Overwrite,
+        )
+        .await
+        .unwrap();
+        let dict_with_null_value = DictionaryArray::try_new(
+            UInt32Array::from(vec![0u32, 1u32]),
+            Arc::new(StringArray::from(vec![Some("ok"), None])) as ArrayRef,
+        )
+        .unwrap();
+        assert_eq!(dict_with_null_value.null_count(), 0);
+        assert_eq!(dict_with_null_value.logical_null_count(), 1);
+        let nullable_dict_schema = Arc::new(Schema::new(vec![Field::new(
+            "tag",
+            dict_with_null_value.data_type().clone(),
+            true,
+        )]));
+        let dict_batch = RecordBatch::try_new(
+            nullable_dict_schema,
+            vec![Arc::new(dict_with_null_value) as ArrayRef],
+        )
+        .unwrap();
+        assert!(matches!(
+            encoder.encode(0, vec![dict_batch], None),
             Err(error::Error::InvalidRowGroup { .. })
         ));
     }
