@@ -21,6 +21,8 @@ mod tests {
 
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use cache::{build_fundamental_cache_registry, with_default_composite_cache_registry};
+    use common_error::ext::{BoxedError, ErrorExt};
+    use common_error::status_code::StatusCode;
     use common_meta::cache::{CacheRegistryBuilder, LayeredCacheRegistryBuilder};
     use common_meta::key::TableMetadataManager;
     use common_meta::kv_backend::memory::MemoryKvBackend;
@@ -31,7 +33,7 @@ mod tests {
     use datafusion::common::TableReference;
     use datafusion::logical_expr::builder::LogicalTableSource;
     use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder, col, lit};
-    use session::context::QueryContext;
+    use session::context::{Channel, QueryContext};
     use table::metadata::TableType;
 
     use super::DfTableSourceProvider;
@@ -40,6 +42,7 @@ mod tests {
     use crate::information_schema::NoopInformationExtension;
     use crate::kvbackend::KvBackendCatalogManagerBuilder;
     use crate::memory::MemoryCatalogManager;
+    use crate::system_schema::visibility::{MetadataObject, MetadataVisibilityProvider};
 
     #[test]
     fn test_catalog_without_query_extensions() {
@@ -98,11 +101,8 @@ mod tests {
         assert!(table_provider.resolve_table_ref(table_ref).is_ok());
     }
 
-    struct MockDecoder;
-    impl MockDecoder {
-        pub fn arc() -> Arc<Self> {
-            Arc::new(MockDecoder)
-        }
+    struct MockDecoder {
+        dependency: &'static str,
     }
 
     #[async_trait::async_trait]
@@ -110,10 +110,38 @@ mod tests {
         async fn decode(
             &self,
             _message: bytes::Bytes,
-            _catalog_list: Arc<dyn CatalogProviderList>,
+            catalog_list: Arc<dyn CatalogProviderList>,
             _optimize: bool,
         ) -> QueryResult<LogicalPlan> {
+            let schema = catalog_list
+                .catalog("greptime")
+                .unwrap()
+                .schema("pg_catalog")
+                .unwrap();
+            assert!(schema.table(self.dependency).await?.is_some());
             Ok(mock_plan())
+        }
+    }
+
+    struct PgClassVisibility;
+
+    impl MetadataVisibilityProvider for PgClassVisibility {
+        fn is_visible(
+            &self,
+            ctx: &QueryContext,
+            object: MetadataObject<'_>,
+        ) -> std::result::Result<bool, BoxedError> {
+            assert_eq!(ctx.extension("test_user"), Some("alice"));
+            Ok(matches!(
+                object,
+                MetadataObject::Table {
+                    catalog: "greptime",
+                    schema: "pg_catalog",
+                    table: "pg_class",
+                    is_system_object: true,
+                    ..
+                }
+            ))
         }
     }
 
@@ -138,7 +166,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_resolve_view() {
-        let query_ctx = Arc::new(QueryContext::with("greptime", "public"));
+        let mut query_ctx = QueryContext::with_channel("greptime", "public", Channel::Postgres);
+        query_ctx.set_extension("test_user", "alice");
+        let query_ctx = Arc::new(query_ctx);
         let backend = Arc::new(MemoryKvBackend::default());
         let layered_cache_builder = LayeredCacheRegistryBuilder::default()
             .add_cache_registry(CacheRegistryBuilder::default().build());
@@ -175,20 +205,26 @@ mod tests {
             .await
             .unwrap();
 
-        let mut table_provider = DfTableSourceProvider::new(
-            catalog_manager,
-            true,
-            query_ctx.clone(),
-            MockDecoder::arc(),
-            true,
-        );
+        let provider = |dependency| {
+            DfTableSourceProvider::new(
+                catalog_manager.clone(),
+                true,
+                query_ctx.clone(),
+                Arc::new(MockDecoder { dependency }),
+                true,
+            )
+        };
+        let mut table_provider = provider("pg_class");
 
         // View not found
         let table_ref = TableReference::bare("not_exists_view");
         assert!(table_provider.resolve_table(table_ref).await.is_err());
 
         let table_ref = TableReference::bare(view_info.name);
-        let source = table_provider.resolve_table(table_ref).await.unwrap();
+        let source = table_provider
+            .resolve_table(table_ref.clone())
+            .await
+            .unwrap();
         assert_eq!(
             r#"
 Projection: person.id AS a, person.name AS b
@@ -196,5 +232,15 @@ Projection: person.id AS a, person.name AS b
     TableScan: person"#,
             format!("\n{}", source.get_logical_plan().unwrap())
         );
+
+        catalog_manager.set_metadata_visibility_provider(Arc::new(PgClassVisibility));
+        provider("pg_class")
+            .resolve_table(table_ref.clone())
+            .await
+            .unwrap();
+        let Err(error) = provider("pg_roles").resolve_table(table_ref).await else {
+            panic!("pg_roles should be denied through the view");
+        };
+        assert_eq!(error.status_code(), StatusCode::AccessDenied, "{error:?}");
     }
 }

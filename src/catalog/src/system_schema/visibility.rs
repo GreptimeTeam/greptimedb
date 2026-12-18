@@ -141,6 +141,10 @@ impl RowVisibility {
         Ok(Self(Some((policy, Arc::new(query_ctx.fork())))))
     }
 
+    pub(crate) fn caller_context(&self) -> Option<&QueryContextRef> {
+        self.0.as_ref().map(|(_, ctx)| ctx)
+    }
+
     pub(crate) fn is_visible(&self, object: MetadataObject<'_>) -> Result<bool> {
         match &self.0 {
             Some((policy, ctx)) => policy.is_visible(ctx, object).context(InternalSnafu),

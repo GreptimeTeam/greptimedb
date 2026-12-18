@@ -251,13 +251,14 @@ impl InformationSchemaTablesBuilder {
     ) -> impl futures::Stream<Item = Result<RecordBatch>> {
         async_stream::try_stream!({
             let catalog_name = self.catalog_name.clone();
+            let query_ctx = self.query_ctx.clone();
             let catalog_manager = self
                 .catalog_manager
                 .upgrade()
                 .context(UpgradeWeakCatalogManagerRefSnafu)?;
             let visibility = RowVisibility::for_scan(
                 catalog_manager.as_ref(),
-                self.query_ctx.as_ref(),
+                query_ctx.as_ref(),
                 &catalog_name,
                 INFORMATION_SCHEMA_NAME,
             )?;
@@ -269,8 +270,12 @@ impl InformationSchemaTablesBuilder {
 
             let region_stats = Self::load_region_stats(&self.catalog_manager).await?;
 
-            for schema_name in catalog_manager.schema_names(&catalog_name, None).await? {
-                let table_stream = catalog_manager.tables(&catalog_name, &schema_name, None);
+            let schemas = catalog_manager
+                .schema_names(&catalog_name, query_ctx.as_deref())
+                .await?;
+            for schema_name in schemas {
+                let table_stream =
+                    catalog_manager.tables(&catalog_name, &schema_name, query_ctx.as_deref());
 
                 const BATCH_SIZE: usize = 128;
                 // Split tables into chunks
