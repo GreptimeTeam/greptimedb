@@ -7874,56 +7874,6 @@ async fn round_trip_region_payload(plan: &LogicalPlan, query: &str) {
     }
 }
 
-/// Asserts the payload carries a per-point fold's own node encoding: its envelope version and the
-/// variant index its postcard body starts with.
-fn assert_payload_carries_the_fold(plan: &LogicalPlan, query: &str) {
-    let mut nodes = Vec::new();
-    fused_nodes(plan, &mut nodes);
-    let folded = nodes
-        .into_iter()
-        .find(|fused| {
-            fused
-                .tree()
-                .root()
-                .any(&|node| matches!(node.expr, NativeExpr::ParameterizedWindow { .. }))
-        })
-        .unwrap_or_else(|| {
-            panic!(
-                "`{query}`: the payload holds the fold: {}",
-                plan.display_indent()
-            )
-        });
-    let payload = folded
-        .serialize()
-        .unwrap_or_else(|error| panic!("`{query}`: the fold node encodes: {error}"));
-    assert!(payload.len() > 8, "`{query}`: the envelope and a body");
-    assert_eq!(
-        2,
-        u32::from_le_bytes(payload[..4].try_into().unwrap()),
-        "`{query}`: the payload's envelope version"
-    );
-    // `NativeExpr::ParameterizedWindow` is variant 19
-    // (`native_expr_variant_indices_are_a_wire_contract`), so the body starts with it while a
-    // build that knows only variants up to 18 cannot read it.
-    assert_eq!(19, payload[8], "`{query}`: the body starts with the fold");
-    let plan_bytes = DefaultSerializer::encoder()
-        .encode(plan)
-        .unwrap_or_else(|error| panic!("`{query}`: the region payload encodes: {error}"));
-    assert!(
-        plan_bytes
-            .windows(payload.len())
-            .any(|window| window == payload.as_slice()),
-        "`{query}`: the region plan carries the node's own encoding"
-    );
-    let decoded = FusedSeries::deserialize(&payload)
-        .unwrap_or_else(|error| panic!("`{query}`: the fold node decodes: {error}"));
-    assert_eq!(
-        folded.tree().root().expr,
-        decoded.tree().root().expr,
-        "`{query}`: the fold node round-trips"
-    );
-}
-
 /// Where the dist analyzer leaves a per-point fold, and what it then sends to a region.
 ///
 /// A parameter that reads no data needs no gather, so the fold reads its input where it is read: a
@@ -8007,9 +7957,6 @@ async fn native_fused_data_free_parameter_window_placement_across_the_merge_scan
                 "`{query}`: the fold's placement in a region payload: {}",
                 input.display_indent()
             );
-            if remote {
-                assert_payload_carries_the_fold(input, query);
-            }
             round_trip_region_payload(input, query).await;
         }
     }

@@ -1107,8 +1107,20 @@ struct HeldChunk {
 }
 
 impl HeldInput {
+    /// The deque's slots and the allocation map's capacity.
+    fn container_bytes(&self) -> usize {
+        self.chunks
+            .capacity()
+            .saturating_mul(std::mem::size_of::<HeldChunk>())
+            .saturating_add(
+                self.allocations
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(usize, (usize, usize))>()),
+            )
+    }
+
     /// Holds `chunk`, reserving its charge in `buffer` before keeping it. A failed hold is
-    /// terminal: the allocation map may have grown before the error returns.
+    /// terminal: the allocation map and the deque may have grown before the error returns.
     fn hold(&mut self, chunk: NativeChunk, buffer: &mut NodeBuffer) -> Result<()> {
         let (allocations, beside) = match &chunk {
             NativeChunk::Evaluated(chunk) => {
@@ -1139,36 +1151,25 @@ impl HeldInput {
                 fresh_count += 1;
             }
         }
+        let container = self.container_bytes();
+        self.allocations.try_reserve(fresh_count).map_err(|error| {
+            DataFusionError::Execution(format!("cannot hold a pending input chunk: {error}"))
+        })?;
         let capacity = self.chunks.capacity();
         let target = if self.chunks.len() == capacity {
             capacity.saturating_mul(2).max(4)
         } else {
             capacity
         };
-        let entry = std::mem::size_of::<(usize, (usize, usize))>();
-        let map_capacity = self.allocations.capacity();
-        self.allocations.try_reserve(fresh_count).map_err(|error| {
-            DataFusionError::Execution(format!("cannot hold a pending input chunk: {error}"))
-        })?;
-        let map_growth = self
-            .allocations
-            .capacity()
-            .saturating_sub(map_capacity)
-            .saturating_mul(entry);
-        let bytes = beside
-            .saturating_add(fresh)
-            .saturating_add(map_growth)
-            .saturating_add(
-                target
-                    .saturating_sub(capacity)
-                    .saturating_mul(std::mem::size_of::<HeldChunk>()),
-            );
-        buffer.grow(bytes)?;
         self.chunks
             .try_reserve_exact(target.saturating_sub(self.chunks.len()))
             .map_err(|error| {
                 DataFusionError::Execution(format!("cannot hold a pending input chunk: {error}"))
             })?;
+        let bytes = beside
+            .saturating_add(fresh)
+            .saturating_add(self.container_bytes().saturating_sub(container));
+        buffer.grow(bytes)?;
         let mut references = Vec::with_capacity(allocations.len());
         for (identity, held) in allocations {
             self.allocations.entry(identity).or_insert((held, 0)).1 += 1;
@@ -1183,29 +1184,31 @@ impl HeldInput {
         Ok(())
     }
 
-    /// Hands out the oldest held chunk and stops billing it, and every allocation no other held
-    /// chunk references. Returns the chunk and the bytes released from its charge, including the
-    /// deque's and map's backing when the last chunk goes; once the last one is out,
-    /// [`Self::bytes`] is zero.
-    fn pop(&mut self) -> Option<(NativeChunk, usize)> {
+    /// Hands out the oldest held chunk with the bytes billed for it (`charge`) and the bytes its
+    /// removal releases (`released`): the chunk's own charge, plus the deque's slots and the
+    /// allocation map's capacity when the last chunk goes. A fold of the chunk bills `charge`, not
+    /// the container `released` gives back; once the last one is out, [`Self::bytes`] is zero.
+    fn pop(&mut self) -> Option<(NativeChunk, usize, usize)> {
         let held = self.chunks.pop_front()?;
-        let mut released = held.beside;
+        let mut charge = held.beside;
         for identity in held.references {
             if let Some((bytes, count)) = self.allocations.get_mut(&identity) {
                 *count -= 1;
                 if *count == 0 {
-                    released = released.saturating_add(*bytes);
+                    charge = charge.saturating_add(*bytes);
                     self.allocations.remove(&identity);
                 }
             }
         }
-        if self.chunks.is_empty() {
-            released = self.bytes;
+        let released = if self.chunks.is_empty() {
+            let released = self.bytes;
             *self = Self::default();
+            released
         } else {
-            self.bytes = self.bytes.saturating_sub(released);
-        }
-        Some((held.chunk, released))
+            self.bytes = self.bytes.saturating_sub(charge);
+            charge
+        };
+        Some((held.chunk, charge, released))
     }
 
     fn is_empty(&self) -> bool {
@@ -3859,12 +3862,12 @@ impl RuntimeNode {
                 loop {
                     // A chunk read before the parameter arrived is folded first, in arrival order.
                     let (chunk, charge) = match held.pop() {
-                        Some((chunk, released)) => {
+                        Some((chunk, charge, released)) => {
                             state
                                 .buffer
                                 .shrink(released)
                                 .map_err(|error| state.context(error))?;
-                            (chunk, released)
+                            (chunk, charge)
                         }
                         None => match input.pull(inputs, inputs_finished)? {
                             Some(chunk) => {
@@ -3971,7 +3974,7 @@ impl RuntimeNode {
                         .map_err(|error| state.context(error))
                         .map(|output| output.map(NativeChunk::Evaluated));
                 }
-                while let Some((chunk, _)) = operation.held.pop() {
+                while let Some((chunk, _, _)) = operation.held.pop() {
                     let chunk = expect_evaluated(chunk, "the map node held")?;
                     if let Some(output) = state
                         .parameterized_map(operation, chunk)
@@ -4091,7 +4094,7 @@ impl RuntimeNode {
                         "a broadcast scalar did not hand over its value".to_string(),
                     ));
                 }
-                while let Some((chunk, _)) = operation.held.pop() {
+                while let Some((chunk, _, _)) = operation.held.pop() {
                     if let Some(output) = state
                         .broadcast(operation, chunk)
                         .map_err(|error| state.context(error))?
@@ -4423,9 +4426,14 @@ impl RuntimeNode {
                 ..
             } => state.queued.is_empty() && (*produced || literal.is_none()),
             // A collecting window still holding its merge input owes output.
-            RuntimeOp::Window { merge, state, .. }
-            | RuntimeOp::ParameterizedWindow { merge, state, .. }
-            | RuntimeOp::Merge { merge, state, .. } => state.queued.is_empty() && merge.is_none(),
+            RuntimeOp::Window { merge, state, .. } | RuntimeOp::Merge { merge, state, .. } => {
+                state.queued.is_empty() && merge.is_none()
+            }
+            // A parameterized window still holding the chunks it read before its parameter
+            // answered owes their folds.
+            RuntimeOp::ParameterizedWindow {
+                merge, held, state, ..
+            } => state.queued.is_empty() && merge.is_none() && held.is_empty(),
             // Settled children are not enough: a whole-input kernel must also have run.
             RuntimeOp::Aggregate {
                 aggregate, state, ..

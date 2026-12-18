@@ -1514,16 +1514,6 @@ fn parameterized_window(node: NativeNode, parameter: NativeNode) -> Result<Nativ
             "a range function's argument did not compile to a window".to_string(),
         ));
     };
-    let NativeType::Scalar(grid) = &parameter.output else {
-        return Err(not_implemented(&format!(
-            "a range function whose parameter `{parameter:?}` does not evaluate to a scalar"
-        )));
-    };
-    if grid.spec() != op.output_grid.spec() {
-        return Err(not_implemented(
-            "a range function whose parameter is evaluated on a grid other than its own",
-        ));
-    }
     let output = node.output;
     Ok(NativeNode {
         expr: NativeExpr::ParameterizedWindow {

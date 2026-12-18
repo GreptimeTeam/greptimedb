@@ -1293,13 +1293,15 @@ fn same_source(node: &NativeNode) -> Option<usize> {
         | NativeExpr::ParameterizedMap { .. }
         // `scalar()`, `topk`, a histogram function and a fold with a per-point argument read the
         // whole vector at a point, so they answer one value (or a whole ranking, or one series per
-        // group) rather than one output series per input series.
+        // group) rather than one output series per input series; a data-free argument such as
+        // `time()` does not make a fold per-series.
         | NativeExpr::ScalarOf { .. }
         | NativeExpr::ParameterizedTopK { .. }
         | NativeExpr::ParameterizedHistogram { .. }
         | NativeExpr::ParameterizedAggregate { .. }
         // A window folding a parameter read from a whole vector reads across series, so it is no
-        // one source's per-series answer.
+        // one source's per-series answer; a data-free `time()` parameter is left to
+        // `reads_across_series` rather than claimed here.
         | NativeExpr::ParameterizedWindow { .. } => None,
     }
 }
@@ -1589,14 +1591,13 @@ fn state_routing(root: &NativeNode) -> Option<(StateGroup, SeriesRouting)> {
             }
             // A fold whose argument is read per point folds its group's whole sample set, and the
             // state it reads may sit under either child: as the vector it folds, or as the series
-            // its `scalar()` argument is answered from. Either way this node reads across groups,
-            // so neither half may be left to another owner.
+            // its `scalar()` argument is answered from (or, for a grid-bound window parameter,
+            // the parameter itself). Either way this node reads across groups, so neither half
+            // may be left to another owner.
             NativeExpr::ParameterizedAggregate {
                 input, parameter, ..
-            } => find(input, histogram, true).or_else(|| find(parameter, histogram, true)),
-            // A fold reading a parameter bound on the grid reads across groups: neither half may
-            // be left to another owner.
-            NativeExpr::ParameterizedWindow {
+            }
+            | NativeExpr::ParameterizedWindow {
                 input, parameter, ..
             } => find(input, histogram, true).or_else(|| find(parameter, histogram, true)),
             NativeExpr::Instant { input, .. }
