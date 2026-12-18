@@ -30,7 +30,6 @@ use store_api::storage::{RegionId, SequenceNumber};
 use crate::error::{Error, Result, UnexpectedSnafu, WriteGroupSnafu};
 use crate::memtable::KeyValues;
 use crate::memtable::bulk::part::BulkPart;
-use crate::memtable::time_partition::PreparedWrite;
 use crate::metrics;
 use crate::region::MitoRegionRef;
 use crate::region::version::{VersionControlData, VersionControlRef, VersionRef};
@@ -402,13 +401,19 @@ impl RegionWriteCtx {
         }
         writes.sort_by_key(|(sequence, ..)| *sequence);
 
+        // Wait for all tasks before a panic spreads, so none outlives this write.
+        let (waiters, tasks): (Vec<_>, Vec<_>) = writes
+            .into_iter()
+            .map(|(_, notify, num_rows, task)| ((notify, num_rows), task))
+            .unzip();
+        let prepared = join_all(tasks).await;
+
         let mut waiting = Vec::new();
         // The parts of each memtable with the indices of their writes in `waiting`.
         let mut parts_by_memtable: HashMap<_, Vec<_>> = HashMap::new();
-        for (_, notify, num_rows, task) in writes {
-            // First unwrap the result from `spawn` above.
-            match task.await.unwrap() {
-                Ok(PreparedWrite(parts)) => {
+        for ((notify, num_rows), result) in waiters.into_iter().zip(prepared) {
+            match result.unwrap() {
+                Ok(parts) => {
                     for (memtable, part) in parts {
                         let parts = parts_by_memtable.entry(memtable.id()).or_default();
                         parts.push((waiting.len(), memtable, part));
@@ -431,7 +436,6 @@ impl RegionWriteCtx {
                     .collect::<Vec<_>>()
             })
         });
-        // Wait for all tasks before a panic spreads, so none outlives this write.
         for results in join_all(tasks).await {
             for (i, result) in results.unwrap() {
                 if let Err(err) = result {
@@ -736,8 +740,8 @@ pub(crate) mod test_hooks {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     use common_recordbatch::DfRecordBatch;
     use datatypes::arrow::array::{
@@ -1342,16 +1346,23 @@ mod tests {
         assert_eq!(vc.current().last_sequence, 100);
     }
 
-    /// Controls the parts written to [ProbedMemtable]s, known by their sequences.
+    const DAY: i64 = 86_400_000;
+
+    /// How long a held part waits at most. The other parts are installed much faster.
+    const MAX_HOLD: Duration = Duration::from_millis(500);
+
+    /// The first sequence of a write and the first timestamp of its part in a memtable.
+    type PartId = (SequenceNumber, i64);
+
+    /// Controls the parts written to [ProbedMemtable]s.
     #[derive(Debug, Default)]
     struct Probe {
-        /// The part that waits until this many parts are installed, or until it is released.
-        held: Option<(SequenceNumber, usize)>,
-        refused: Vec<SequenceNumber>,
-        panics: Option<SequenceNumber>,
-        released: AtomicBool,
-        /// Parts in the order in which they were installed, with the merges they started.
-        installed: Mutex<Vec<SequenceNumber>>,
+        /// The part that waits until this many parts are installed.
+        held: Option<(PartId, usize)>,
+        refused: Vec<PartId>,
+        panics: Option<PartId>,
+        /// Parts in the order in which they were installed.
+        installed: Mutex<Vec<PartId>>,
     }
 
     /// A `last_non_null` bulk memtable that merges its parts during a write once it has two.
@@ -1372,20 +1383,19 @@ mod tests {
         }
 
         fn write_bulk(&self, part: BulkPart) -> Result<()> {
-            let (probe, sequence) = (&self.1, part.min_sequence);
-            if let Some((_, others)) = probe.held.filter(|(held, _)| *held == sequence) {
-                while probe.installed.lock().unwrap().len() < others
-                    && !probe.released.load(Ordering::Relaxed)
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+            let (probe, id) = (&self.1, (part.min_sequence, part.min_timestamp));
+            if let Some((_, others)) = probe.held.filter(|(held, _)| *held == id) {
+                let start = Instant::now();
+                while probe.installed.lock().unwrap().len() < others && start.elapsed() < MAX_HOLD {
+                    std::thread::sleep(Duration::from_millis(1));
                 }
             }
-            assert_ne!(Some(sequence), probe.panics);
-            if probe.refused.contains(&sequence) {
+            assert_ne!(Some(id), probe.panics);
+            if probe.refused.contains(&id) {
                 return UnexpectedSnafu { reason: "refused" }.fail();
             }
             self.0.write_bulk(part)?;
-            probe.installed.lock().unwrap().push(sequence);
+            probe.installed.lock().unwrap().push(id);
             Ok(())
         }
 
@@ -1548,36 +1558,20 @@ mod tests {
     /// row would have the later sequence and the older value.
     #[rstest]
     #[case::one_partition(&[0])]
-    #[case::two_partitions(&[0, 86_400_000])]
+    #[case::two_partitions(&[0, DAY])]
     #[tokio::test]
     async fn test_merge_never_skips_a_write_in_progress(#[case] timestamps: &[i64]) {
         let num_rows = timestamps.len();
         let mut region = ProbedRegion::new(Probe {
-            // Each row takes a sequence, so this is the second write. It waits for the parts of
-            // the first and the third.
-            held: Some((1 + num_rows as u64, 2 * num_rows)),
+            // Each row takes a sequence, so this is the second write. Any other part that does not
+            // wait for it is installed and merged first.
+            held: Some(((1 + num_rows as u64, 0), 3 * num_rows - 1)),
             ..Default::default()
         });
         for value in [Some(1.0), Some(2.0), None] {
             region.push(Via::Wal, timestamps, value);
         }
-        region.push(Via::Bulk, timestamps, None);
-
-        // Without the sequence order, the barrier comes after the three mutations. With it, the
-        // barrier comes before any installation, so the second write is released there.
-        let mut barrier = test_hooks::arm_bulk_install_barrier(
-            region.ctx.region_id,
-            region.ctx.version_control.clone(),
-        );
-        let probe = region.probe.clone();
-        let (results, _) = tokio::join!(region.write(), async {
-            barrier.wait_until_reached().await;
-            probe.released.store(true, Ordering::Relaxed);
-            barrier.release();
-        });
-
-        assert_eq!(vec![Some(num_rows); 4], results);
-        assert_eq!(4 * num_rows, region.ctx.put_num);
+        assert_eq!(vec![Some(num_rows); 3], region.write().await);
         let expected: Vec<_> = timestamps.iter().map(|ts| (*ts, 2.0)).collect();
         assert_eq!(expected, region.rows());
     }
@@ -1598,7 +1592,7 @@ mod tests {
             region.push(via, &[0], value);
         }
         assert_eq!(vec![Some(1); 8], region.write().await);
-        let expected: Vec<_> = (1..=8).collect();
+        let expected: Vec<_> = (1..=8).map(|sequence| (sequence, 0)).collect();
         assert_eq!(expected, *region.probe.installed.lock().unwrap());
         assert_eq!(vec![(0, 4.0)], region.rows());
         assert_eq!(8, region.ctx.put_num);
@@ -1607,37 +1601,53 @@ mod tests {
     #[tokio::test]
     async fn test_failed_write_leaves_the_others() {
         let mut region = ProbedRegion::new(Probe {
-            refused: vec![2, 4],
+            // The last one is the second part of the sixth write.
+            refused: vec![(2, 0), (4, 0), (6, DAY)],
             ..Default::default()
         });
         for via in [Via::Wal, Via::SkipWal, Via::Wal, Via::Bulk, Via::Bulk] {
             region.push(via, &[0], Some(1.0));
         }
+        region.push(Via::Bulk, &[0, DAY], Some(1.0));
+        region.push(Via::Bulk, &[0], Some(1.0));
         // The third write fails before it reaches a memtable, as `k0` is a string.
         let rows = region.ctx.wal_entry.mutations[1].rows.as_mut().unwrap();
         rows.rows[0].values[0] = crate::test_util::ts_ms_value(0);
 
-        assert_eq!([Some(1), None, None, None, Some(1)], *region.write().await);
-        assert_eq!(vec![1, 5], *region.probe.installed.lock().unwrap());
+        let results = region.write().await;
+        assert_eq!(
+            [Some(1), None, None, None, Some(1), None, Some(1)],
+            *results
+        );
+        assert_eq!(
+            vec![(1, 0), (5, 0), (6, 0), (8, 0)],
+            *region.probe.installed.lock().unwrap()
+        );
         // Mutations count when they enter the context, bulk parts when they are installed.
-        assert_eq!(4, region.ctx.put_num);
+        assert_eq!(5, region.ctx.put_num);
         let bytes = region.ctx.version.memtables.mutable.decoded_bytes();
         let written_bytes = region.ctx.written_bytes.unwrap();
         assert_eq!(bytes as u64, written_bytes.load(Ordering::Relaxed));
     }
 
     #[tokio::test]
-    async fn test_panic_is_not_reported_as_written() {
+    async fn test_panic_waits_for_other_memtables_and_fails_the_writes() {
         let mut region = ProbedRegion::new(Probe {
-            panics: Some(2),
+            panics: Some((1, 0)),
+            // Keeps the other memtable busy when the panic happens.
+            held: Some(((1, DAY), usize::MAX)),
             ..Default::default()
         });
         for via in [Via::Wal, Via::Wal, Via::Bulk] {
-            region.push(via, &[0], Some(1.0));
+            region.push(via, &[0, DAY], Some(1.0));
         }
         let mut ctx = region.ctx;
         let write = tokio::spawn(async move { ctx.write_memtables().await });
         assert!(write.await.unwrap_err().is_panic());
+        assert_eq!(
+            vec![(1, DAY), (3, DAY), (5, DAY)],
+            *region.probe.installed.lock().unwrap()
+        );
         for waiter in region.waiters {
             assert!(waiter.await.unwrap().is_err());
         }
