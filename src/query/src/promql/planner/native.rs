@@ -1937,11 +1937,12 @@ impl PromPlanner {
             && matches!(FusedSeries::split_aggregate(&tree, &time), Ok(Some(_)));
         // A direct float `rate` over one bare scan evaluates the window on the regions: each
         // region's `SeriesScan` holds whole series, so the window answers them and the frontend
-        // consumer publishes rows. Split series and an unproved route keep the raw reassembly.
+        // consumer publishes rows. Split series and an unproved route keep the raw reassembly, and
+        // a subquery root compiles its body on its own grid, so it is not a direct statement.
         let rate_candidate = single_bare_scan
             && statement_kind == Some(FieldKind::Float)
             && !required_placement
-            && prepared.len() == 1
+            && subquery_root.is_none()
             && prepared[0].2.is_some()
             && !prepared[0].6
             && matches!(prepared[0].0, LogicalPlan::TableScan(_))
@@ -2222,14 +2223,18 @@ impl PromPlanner {
         }
         let output_tags = match &tree.root().output {
             NativeType::Scalar(_) => Vec::new(),
-            NativeType::Samples(_) => match fused_output_tags(tree.root(), &source_tags) {
-                Some(output_tags) => with_row_name_column(tree.root(), output_tags),
-                None => return Ok(declined("root_has_no_output_labels")),
+            NativeType::Samples(_) => match &frame_metadata {
+                Some((_, tags)) => tags.clone(),
+                None => match fused_output_tags(tree.root(), &source_tags) {
+                    Some(output_tags) => output_tags,
+                    None => return Ok(declined("root_has_no_output_labels")),
+                },
             },
             NativeType::AggregateState(_) => {
                 return Ok(declined("aggregate_state_is_not_a_statement_answer"));
             }
         };
+        let row_tags = with_row_name_column(tree.root(), output_tags.clone());
         let Some(root_fields) = native_root_fields(tree.root()) else {
             return Ok(declined("root_has_no_value_columns"));
         };
@@ -2242,11 +2247,11 @@ impl PromPlanner {
             let value_names = expression_field_names(&expression, &root_fields);
             if value_names
                 .iter()
-                .any(|name| output_tags.iter().any(|tag| tag == name))
+                .any(|name| row_tags.iter().any(|tag| tag == name))
             {
                 return Ok(declined("value_column_collides_with_a_tag"));
             }
-            free_time_index(&time, &value_names, &output_tags)
+            free_time_index(&time, &value_names, &row_tags)
         };
 
         if required_placement || matches!(locality, InputLocality::SinglePartition) {
@@ -2290,7 +2295,7 @@ impl PromPlanner {
         let output_schema = match format {
             FusedOutputFormat::PlainRows => {
                 let Some(schema) =
-                    fused_output_schema(&expression, &root_fields, &output_tags, &time, root_kind)?
+                    fused_output_schema(&expression, &root_fields, &row_tags, &time, root_kind)?
                 else {
                     return Ok(declined("output_column_names_collide"));
                 };
@@ -2305,16 +2310,16 @@ impl PromPlanner {
             }
         };
         if rate_on_regions {
-            let Some(frame_tags) = fused_output_tags(root, &source_tags) else {
-                return Ok(declined("root_has_no_output_labels"));
+            let [child] = children.as_slice() else {
+                return Err(DataFusionError::Internal(
+                    "a direct rate over one bare scan reads one child".to_string(),
+                ))
+                .context(DataFusionPlanningSnafu);
             };
-            let Some(child) = children.into_iter().next() else {
-                return Ok(declined("rate_pushdown_has_no_scan"));
-            };
-            let Some(plan) = evaluated_frame_stages(
+            let plan = evaluated_frame_stages(
                 Arc::from(expression.as_str()),
                 tree,
-                child,
+                child.clone(),
                 FusedSeriesBinding {
                     grid: Arc::clone(&grid),
                     time_index: time.clone(),
@@ -2323,8 +2328,10 @@ impl PromPlanner {
                 },
                 format,
                 output_schema,
-                &frame_tags,
-            ) else {
+                &output_tags,
+            )
+            .context(DataFusionPlanningSnafu)?;
+            let Some(plan) = plan else {
                 return Ok(declined("evaluated_frame_stages_unavailable"));
             };
             return Ok(Some(native_planned(
