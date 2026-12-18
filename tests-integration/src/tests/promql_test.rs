@@ -21577,6 +21577,7 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
         }
     }
 
+    let mut direct = Vec::new();
     for (expression, folded) in [
         ("rate(rate_probe[5m])", false),
         ("sum(rate(rate_probe[5m]))", true),
@@ -21606,6 +21607,9 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
         let nodes = native_plan_nodes(&plan);
         let shape = native_plan_shape(&plan);
         let (_, rows) = native_labelled_rows(output).await;
+        if !folded {
+            direct = rows.iter().filter(|row| row.0 > 300_000).cloned().collect();
+        }
         let after = cluster
             .datanode_rpc_stats
             .iter()
@@ -21760,6 +21764,40 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
             "{expression}: both datanodes serve the scan: {served:?}"
         );
     }
+
+    let sql = "TQL EVAL (600, 600, '1s') rate(rate_probe[5m])[5m:1m]";
+    let output = instance
+        .do_query(sql, native_query_context(true, 2))
+        .await
+        .remove(0)
+        .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    let plan = output.meta.plan.clone().unwrap_or_else(|| panic!("{sql}"));
+    let display = datafusion::physical_plan::displayable(plan.as_ref())
+        .indent(true)
+        .to_string();
+    let (_, rows) = native_labelled_rows(output).await;
+    assert_eq!(rows.len(), direct.len(), "{sql}: {rows:?}");
+    for (actual, expected) in rows.iter().zip(&direct) {
+        assert_eq!((actual.0, &actual.1), (expected.0, &expected.1), "{sql}");
+        assert!((actual.2 - expected.2).abs() <= 1e-9, "{sql}: {actual:?}");
+    }
+    assert!(
+        display.contains("FusedSeriesExec") && display.contains("Input: raw samples"),
+        "{sql}: the frontend evaluates the subquery body over raw region frames: {display}"
+    );
+    assert_eq!(native_plan_shape(&plan).regions_per_scan, vec![2], "{sql}");
+    let scan = native_plan_nodes(&plan)
+        .into_iter()
+        .find(|node| node.is::<MergeScanExec>())
+        .unwrap_or_else(|| panic!("{sql}: no merge scan"));
+    let declaration = SeriesFrameDeclaration::parse(scan.schema().as_ref())
+        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    assert_eq!(declaration.content(), FrameContent::Raw, "{sql}: {display}");
+    let remote = format!("{scan:?}");
+    assert!(
+        remote.contains("RawSeriesSource") && !remote.contains("FusedSeries"),
+        "{sql}: {remote}"
+    );
 }
 
 /// A narthex table partitioned on its sample value keeps every write, so one series can hold
