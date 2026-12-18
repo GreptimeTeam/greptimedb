@@ -2405,8 +2405,10 @@ fn complete_series_input(plan: &dyn ExecutionPlan) -> Option<InputProof> {
     if let Some(source) = plan.downcast_ref::<RawSeriesSourceExec>() {
         // The provenance flag only says the child is a SeriesScanExec; it does not say the bound
         // tags cover the primary key. Check the child the same way the direct SeriesScanExec branch
-        // does, so a raw source cannot claim disjointness a bare scan would refuse.
-        if !source.is_per_series_scan() {
+        // does, so a raw source cannot claim disjointness a bare scan would refuse. A source that
+        // restores per-chunk metric names also invalidates the single-name proof of the child
+        // binding.
+        if !source.is_per_series_scan() || source.restores_bound_names() {
             return None;
         }
         return complete_series_input(source.children().first()?.as_ref());
