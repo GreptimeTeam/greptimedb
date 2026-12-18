@@ -523,18 +523,24 @@ impl SeriesIndexTask {
         }
         let now = Timestamp::new_millisecond(self.time_provider.current_time_millis());
         let version = region.version();
+        let sample_ranges: Vec<_> = version
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files())
+            .map(|sample| sample.time_range())
+            .collect();
         let expired: Vec<_> = version
             .ssts
             .series_indexes()
             .values()
             .filter(|file| {
+                // Retain an expired index while a live sample SST overlaps it: the two
+                // are rewritten independently.
                 file.is_expired(&now, &ttl)
-                    && !version
-                        .ssts
-                        .levels()
+                    && !sample_ranges
                         .iter()
-                        .flat_map(|level| level.files())
-                        .any(|sample| overlaps(&file.time_range(), &sample.time_range()))
+                        .any(|range| overlaps(&file.time_range(), range))
             })
             .cloned()
             .collect();
@@ -970,7 +976,6 @@ mod tests {
                 .flat_map(|level| level.files())
                 .any(|sample| sample.time_range().1 == Timestamp::new_millisecond(new_time))
         );
-        drop(version);
         let store = region.access_layer.object_store();
         assert!(store.exists(&path).await.unwrap());
         engine
