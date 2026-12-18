@@ -117,7 +117,7 @@ pub fn regional_placement(tree: &NativeTree, whole_series: &[bool]) -> Option<Re
         DataFree,
         Raw(usize),
         Evaluated(usize),
-        Frontend,
+        NotRegionLocal,
     }
 
     fn fold(
@@ -151,25 +151,25 @@ pub fn regional_placement(tree: &NativeTree, whole_series: &[bool]) -> Option<Re
             }
             NativeExpr::Window { op, .. } if op.input_grid.is_none() => match children[0].1 {
                 Placement::Raw(source) => Placement::Evaluated(source),
-                _ => Placement::Frontend,
+                _ => Placement::NotRegionLocal,
             },
             NativeExpr::Map { op, .. }
                 if op.ops.iter().any(|op| matches!(op, MapOp::Histogram(_))) =>
             {
-                Placement::Frontend
+                Placement::NotRegionLocal
             }
             expr if exportable(node) => {
                 pointwise_input(expr, |index, _| children[index].1 == Placement::DataFree)
-                    .map_or(Placement::Frontend, |(index, _)| children[index].1)
+                    .map_or(Placement::NotRegionLocal, |(index, _)| children[index].1)
             }
-            _ => Placement::Frontend,
+            _ => Placement::NotRegionLocal,
         };
         let children = children
             .into_iter()
             .map(|(child, location)| {
                 // A raw source alone never crosses an evaluated boundary. Only the first
                 // incompatible parent commits a pending region, independently for each input.
-                if placement == Placement::Frontend
+                if placement == Placement::NotRegionLocal
                     && let Placement::Evaluated(source) = location
                 {
                     let input = frame_input(source, &child.output);
