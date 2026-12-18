@@ -152,8 +152,9 @@ impl MetadataAggrHint {
 pub enum MetadataTagScan {
     /// A logical metric region; the value is its table id.
     Logical(u32),
-    /// A physical metric region restricted to these authorized table ids.
-    Physical(Vec<u32>),
+    /// A physical metric region whose accepted filters carry a non-empty exact
+    /// UInt32 `__table_id` equality, `IN` list, or equality `OR` restriction.
+    Physical,
 }
 
 #[derive(Default, Clone, Debug, PartialEq)]

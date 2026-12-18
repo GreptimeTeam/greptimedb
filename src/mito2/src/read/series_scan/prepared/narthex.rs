@@ -289,66 +289,61 @@ impl MetadataTagPlan {
             super::predicate_conjuncts(input.predicate_group().predicate_without_region());
         let time_index_name = metadata.time_index_column().column_schema.name.clone();
         let (mut request, accepted) = super::series_read_request(&meta_schema, &conjuncts);
-        let table_ids = {
+        let expected_table_id = match hint {
+            MetadataTagScan::Logical(table_id) => Some(*table_id),
+            MetadataTagScan::Physical => None,
+        };
+        fn matches_table_id(value: &Value, expected: Option<u32>) -> bool {
+            matches!(value, Value::UInt32(id) if expected.is_none_or(|expected| *id == expected))
+        }
+        let table_id_filter = {
             let mut table_filters = request
                 .filters
                 .iter()
                 .filter(|filter| filter.column_name() == TABLE_ID_COLUMN);
-            let restriction = match (table_filters.next(), table_filters.next()) {
+            match (table_filters.next(), table_filters.next()) {
                 (Some(filter), None) => Some(filter),
                 _ => None,
-            };
-            restriction.and_then(|filter| {
-                let values = if filter.is_eq() {
-                    vec![filter.literal_value()?]
-                } else {
-                    filter.literal_list_values()?
-                };
-                if values.is_empty() {
-                    return None;
-                }
-                values
-                    .into_iter()
-                    .map(|value| match value {
-                        Value::UInt32(id) => Some(id),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<u32>>>()
-            })
+            }
         };
+        let has_exact_table_id_restriction = table_id_filter.is_some_and(|filter| {
+            if filter.is_eq() {
+                filter
+                    .literal_value()
+                    .as_ref()
+                    .is_some_and(|value| matches_table_id(value, expected_table_id))
+            } else {
+                filter.literal_list_values().is_some_and(|values| {
+                    !values.is_empty()
+                        && values
+                            .iter()
+                            .all(|value| matches_table_id(value, expected_table_id))
+                        && expected_table_id.is_none_or(|_| values.len() == 1)
+                })
+            }
+        });
         match hint {
-            MetadataTagScan::Logical(table_id) => {
+            MetadataTagScan::Logical(_) => {
                 if table_id_columns != 0 {
                     return Err(invalid(
                         "logical metadata tag scans cannot project __table_id",
                     ));
                 }
-                if !logical_region || table_ids.as_deref() != Some(std::slice::from_ref(table_id)) {
+                if !logical_region || !has_exact_table_id_restriction {
                     return Err(invalid(
                         "logical metadata tag scan requires a logical region with an exact table id restriction",
                     ));
                 }
             }
-            MetadataTagScan::Physical(allowed_table_ids) => {
+            MetadataTagScan::Physical => {
                 if table_id_columns != 1 {
                     return Err(invalid(
                         "physical metadata tag scans must project __table_id exactly once",
                     ));
                 }
-                let matches = table_ids.is_some_and(|mut ids| {
-                    if allowed_table_ids.is_empty() {
-                        return false;
-                    }
-                    ids.sort_unstable();
-                    ids.dedup();
-                    let mut allowed = allowed_table_ids.clone();
-                    allowed.sort_unstable();
-                    allowed.dedup();
-                    ids == allowed
-                });
-                if !matches {
+                if !has_exact_table_id_restriction {
                     return Err(invalid(
-                        "physical metadata tag scan requires the exact allowed table id restriction",
+                        "physical metadata tag scan requires an exact table id restriction",
                     ));
                 }
             }
@@ -1456,14 +1451,10 @@ mod tests {
                 .or(col(TABLE_ID_COLUMN).eq(lit(11u32))),
         );
         let context = make_context(predicates, indexes.clone(), vec![table_index, tag_index]);
-        let batches = collect_single_partition(
-            context,
-            MetadataTagScan::Physical(vec![10, 11]),
-            false,
-            pool.clone(),
-        )
-        .await
-        .unwrap();
+        let batches =
+            collect_single_partition(context, MetadataTagScan::Physical, false, pool.clone())
+                .await
+                .unwrap();
         let mut rows = physical_tag_rows(&batches);
         rows.sort();
         assert_eq!(
@@ -1483,14 +1474,10 @@ mod tests {
         ));
         predicates.push(col("tag_0").eq(lit("c")));
         let context = make_context(predicates, indexes.clone(), vec![table_index, tag_index]);
-        let batches = collect_single_partition(
-            context,
-            MetadataTagScan::Physical(vec![10, 11, 12, 14, 15]),
-            false,
-            pool.clone(),
-        )
-        .await
-        .unwrap();
+        let batches =
+            collect_single_partition(context, MetadataTagScan::Physical, false, pool.clone())
+                .await
+                .unwrap();
         assert_eq!(
             vec![(10, Some("c".to_string()))],
             physical_tag_rows(&batches)
@@ -1505,14 +1492,10 @@ mod tests {
             lit("^(a|b)$"),
         ));
         let context = make_context(predicates, indexes.clone(), vec![table_index, tag_index]);
-        let batches = collect_single_partition(
-            context,
-            MetadataTagScan::Physical(vec![10, 11]),
-            false,
-            pool.clone(),
-        )
-        .await
-        .unwrap();
+        let batches =
+            collect_single_partition(context, MetadataTagScan::Physical, false, pool.clone())
+                .await
+                .unwrap();
         let mut rows = physical_tag_rows(&batches);
         rows.sort();
         assert_eq!(
@@ -1566,14 +1549,10 @@ mod tests {
         let mut predicates = time_filters();
         predicates.push(col(TABLE_ID_COLUMN).eq(lit(10u32)));
         let context = make_context(predicates, indexes.clone(), vec![tag_index, table_index]);
-        let batches = collect_single_partition(
-            context,
-            MetadataTagScan::Physical(vec![10]),
-            false,
-            pool.clone(),
-        )
-        .await
-        .unwrap();
+        let batches =
+            collect_single_partition(context, MetadataTagScan::Physical, false, pool.clone())
+                .await
+                .unwrap();
         let mut rows = Vec::new();
         for batch in &batches {
             let tags = batch
@@ -1620,7 +1599,7 @@ mod tests {
         let context = make_context(predicates, indexes.clone(), vec![table_index, tag_index]);
         let single = collect_single_partition(
             context.clone(),
-            MetadataTagScan::Physical(vec![10, 11]),
+            MetadataTagScan::Physical,
             false,
             pool.clone(),
         )
@@ -1629,7 +1608,7 @@ mod tests {
         let ranges = context.partition_ranges();
         assert_eq!(2, ranges.len());
         let partitions = [vec![ranges[0]], vec![ranges[1]]];
-        let hint = MetadataTagScan::Physical(vec![10, 11]);
+        let hint = MetadataTagScan::Physical;
         let mut combined = Vec::new();
         for partition in 0..2 {
             combined.extend(
@@ -1673,21 +1652,6 @@ mod tests {
         );
 
         let mut predicates = time_filters();
-        predicates.push(col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11u32)], false));
-        let context = make_context(predicates, indexes.clone(), vec![table_index, tag_index]);
-        assert!(
-            collect_single_partition(
-                context,
-                MetadataTagScan::Physical(vec![10]),
-                false,
-                pool.clone()
-            )
-            .await
-            .is_err(),
-            "a mismatched allowed table id set must be rejected"
-        );
-
-        let mut predicates = time_filters();
         predicates.push(col(TABLE_ID_COLUMN).eq(lit(10u32)));
         predicates.push(col("field_0").gt(lit(0.0)));
         let context = make_context(predicates, indexes.clone(), vec![tag_index]);
@@ -1718,14 +1682,9 @@ mod tests {
             vec![table_index, tag_index],
         );
         assert!(
-            collect_single_partition(
-                context,
-                MetadataTagScan::Physical(vec![10, 11]),
-                false,
-                pool.clone()
-            )
-            .await
-            .is_err(),
+            collect_single_partition(context, MetadataTagScan::Physical, false, pool.clone())
+                .await
+                .is_err(),
             "an uncovered sample window must be rejected"
         );
         assert_eq!(0, pool.reserved());
@@ -2023,7 +1982,7 @@ mod tests {
                     filters: vec![
                         col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11u32)], false),
                     ],
-                    metadata_tag_scan: Some(MetadataTagScan::Physical(vec![10, 11])),
+                    metadata_tag_scan: Some(MetadataTagScan::Physical),
                     ..Default::default()
                 },
             )
@@ -2044,26 +2003,35 @@ mod tests {
         );
         assert_eq!(0, pool.reserved());
 
-        let scanner = engine
-            .handle_query(
-                region_id,
-                ScanRequest {
-                    projection: Some(vec![table_index, tag_index]),
-                    filters: vec![
-                        col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11u32)], false),
-                    ],
-                    metadata_tag_scan: Some(MetadataTagScan::Physical(vec![10])),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        let metrics_set = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::default();
-        let ctx = QueryScanContext::default();
-        assert!(
-            scanner.scan_partition(&ctx, &metrics_set, 0).is_err(),
-            "an allowed table id set that does not match the IN restriction must be rejected"
-        );
+        for filters in [
+            vec![col("tag_0").eq(lit("a"))],
+            vec![col(TABLE_ID_COLUMN).not_eq(lit(10u32))],
+            vec![col(TABLE_ID_COLUMN).eq(lit(10i64))],
+            vec![
+                col(TABLE_ID_COLUMN).eq(lit(10u32)),
+                col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11u32)], false),
+            ],
+        ] {
+            let scanner = engine
+                .handle_query(
+                    region_id,
+                    ScanRequest {
+                        projection: Some(vec![table_index, tag_index]),
+                        filters,
+                        metadata_tag_scan: Some(MetadataTagScan::Physical),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let metrics_set =
+                datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::default();
+            let ctx = QueryScanContext::default();
+            assert!(
+                scanner.scan_partition(&ctx, &metrics_set, 0).is_err(),
+                "physical metadata tag scans require an exact table id restriction"
+            );
+        }
         assert_eq!(0, pool.reserved());
 
         {
@@ -2143,7 +2111,7 @@ mod tests {
                         filters: vec![
                             col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11u32)], false),
                         ],
-                        metadata_tag_scan: Some(MetadataTagScan::Physical(vec![10, 11])),
+                        metadata_tag_scan: Some(MetadataTagScan::Physical),
                         ..Default::default()
                     },
                 )
@@ -2165,6 +2133,31 @@ mod tests {
                 .collect()
         };
         assert_eq!(vec![10], scan_table_ids().await);
+        assert_eq!(0, pool.reserved());
+
+        let scanner = engine
+            .handle_query(
+                region_id,
+                ScanRequest {
+                    projection: Some(vec![table_index]),
+                    metadata_tag_scan: Some(MetadataTagScan::Physical),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let metrics_set = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::default();
+        let ctx = QueryScanContext::default();
+        let error = scanner
+            .scan_partition(&ctx, &metrics_set, 0)
+            .err()
+            .expect("a tag-only partition rule must not replace the table id filter");
+        assert!(
+            error
+                .to_string()
+                .contains("physical metadata tag scan requires an exact table id restriction"),
+            "{error}"
+        );
         assert_eq!(0, pool.reserved());
 
         flush_region(&engine, region_id, None).await;
