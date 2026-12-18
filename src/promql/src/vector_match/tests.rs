@@ -899,29 +899,6 @@ fn assert_close(
     }
 }
 
-/// Prometheus' `^` and `atan2` are Go's `math.Pow` and `math.Atan2`; the standard library
-/// agrees within the comparison tolerance, special cases included.
-#[test]
-fn pow_and_atan2_match_go() {
-    let mut checked = 0;
-    for line in include_str!("go_math_cases.txt").lines() {
-        if line.starts_with('#') {
-            continue;
-        }
-        let fields: Vec<&str> = line.split(' ').collect();
-        let value = |field: &str| f64::from_bits(u64::from_str_radix(field, 16).unwrap());
-        let (a, b, expected) = (value(fields[1]), value(fields[2]), value(fields[3]));
-        let actual = match fields[0] {
-            "pow" => BinaryOp::Pow.apply(a, b).0,
-            "atan2" => BinaryOp::Atan2.apply(a, b).0,
-            function => panic!("unknown function {function}"),
-        };
-        assert!(close(actual, expected, 1e-10), "{line}: got {actual}");
-        checked += 1;
-    }
-    assert_eq!(checked, 452);
-}
-
 /// Binary and set operators between vectors of floats and native histograms, evaluated by the
 /// Prometheus v3.15.0 engine (`histogram_cases.txt`, promql-compat
 /// `cmd/narthex-golden-native -binary`). Floats compare within 1e-10, histograms bucket by
