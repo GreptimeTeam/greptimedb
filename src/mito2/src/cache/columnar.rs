@@ -159,7 +159,7 @@ impl MetadataCache {
             memory: Some(manager.clone()),
             disk: manager.write_cache().cloned(),
             download_on_miss: false,
-            data_caches: false,
+            data_caches: true,
         })
     }
 }

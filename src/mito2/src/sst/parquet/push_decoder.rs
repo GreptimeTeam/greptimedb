@@ -816,10 +816,10 @@ mod tests {
         // Replace the remote object with different same-length bytes so a
         // bulk-once read cannot accidentally succeed by reading the warmed hot pages.
         remote
-            .write("remote.parquet", b"SECOND".as_slice())
+            .write("remote.parquet", b"012345".as_slice())
             .await
             .unwrap();
-        let updated_bytes = vec![Bytes::from_static(b"SEC"), Bytes::from_static(b"OND")];
+        let updated_bytes = vec![Bytes::from_static(b"012"), Bytes::from_static(b"345")];
 
         // A bulk-once read bypasses the warmed hot pages, fills no cold pages,
         // and leaves the warmed hot pages intact for default reads.
