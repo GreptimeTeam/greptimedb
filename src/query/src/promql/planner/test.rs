@@ -3128,9 +3128,9 @@ async fn native_metric_discovery_selects_the_named_field_within_the_scope() {
     );
 }
 
-/// Only a single positive `__field__` matcher (`=` or `=~`) narrows candidates by the fields they
-/// carry. Any other field selection is a condition over each table's own columns, so a candidate
-/// that cannot resolve it states the refusal one table alone states instead of being dropped.
+/// A `__field__` selection a candidate cannot resolve states the refusal one table alone states
+/// instead of being dropped: `=` keeps its missing column, and a table a positive regex drops
+/// still raises the missing column a literal `!=` names.
 #[tokio::test]
 async fn native_metric_discovery_refuses_a_field_selection_one_table_cannot_resolve() {
     for query in [
@@ -3152,10 +3152,25 @@ async fn native_metric_discovery_refuses_a_field_selection_one_table_cannot_reso
             "`{query}`: `sensor_b` lacks `pressure`, which the selection names"
         );
     }
+
+    assert_eq!(
+        "field_selector_names_a_column_the_table_lacks",
+        native_decline_reason(
+            r#"{__name__=~"sensor_a|sensor_b", __field__=~"pressure", __field__!="humidity"}"#,
+            distinctly_named_value_fields_provider(&[
+                ("sensor_a", &["pressure", "humidity"]),
+                ("sensor_b", &["temperature"]),
+            ])
+            .await,
+        )
+        .await,
+        "`sensor_b` matches no positive regex but still lacks the literal `!=` column"
+    );
 }
 
 /// A selection every candidate can resolve reads the same field from each; a positive `=~` matcher
-/// drops candidates carrying no matching field before any re-declaration.
+/// drops candidates carrying no matching field, even beside a `!~` matcher, before any
+/// re-declaration.
 #[tokio::test]
 async fn native_metric_discovery_resolves_a_field_selection_per_table() {
     let query =
@@ -3205,10 +3220,63 @@ async fn native_metric_discovery_resolves_a_field_selection_per_table() {
         discovered_union(&plan).is_none(),
         "`{query}`: one metric is left, so there is nothing to union or re-declare: {display}"
     );
+
+    let query = r#"{__name__=~"sensor_a|sensor_b", __field__=~"pressure", __field__!~"humidity"}"#;
+    let plan = build_native_fused_plan_with_provider(
+        query,
+        true,
+        distinctly_named_value_fields_provider(&[
+            ("sensor_a", &["pressure"]),
+            ("sensor_b", &["temperature"]),
+        ])
+        .await,
+    )
+    .await;
+    let display = plan.display_indent().to_string();
+    let mut bindings = Vec::new();
+    discovered_bindings(&plan, &mut bindings);
+    assert_eq!(
+        vec![("sensor_a".to_string(), vec!["pressure".to_string()])],
+        bindings,
+        "`{query}`: the positive regex picks the field, while `sensor_b` carries none: {display}"
+    );
+    assert!(
+        discovered_union(&plan).is_none(),
+        "`{query}`: one metric is left, so there is nothing to union: {display}"
+    );
+}
+
+/// Separate positive `=~` `__field__` matchers are an OR over fields: a table matching either
+/// regex is a candidate, and one matching neither is no source.
+#[tokio::test]
+async fn native_metric_discovery_positive_field_regexes_or_keeps_each_matching_table() {
+    let plan = build_native_fused_plan_with_provider(
+        r#"{__name__=~"sensor_a|sensor_b|sensor_c", __field__=~"pressure", __field__=~"temperature"}"#,
+        true,
+        distinctly_named_value_fields_provider(&[
+            ("sensor_a", &["pressure"]),
+            ("sensor_b", &["temperature"]),
+            ("sensor_c", &["humidity"]),
+        ])
+        .await,
+    )
+    .await;
+    let mut bindings = Vec::new();
+    discovered_bindings(&plan, &mut bindings);
+    assert_eq!(
+        vec![
+            ("sensor_a".to_string(), vec!["pressure".to_string()]),
+            ("sensor_b".to_string(), vec!["temperature".to_string()]),
+        ],
+        bindings,
+        "each metric matching one positive regex is a source: {}",
+        plan.display_indent()
+    );
 }
 
 /// A positive `=~` `__field__` matcher that matches no candidate field reads no field and refuses
-/// instead of falling back to every candidate's fields.
+/// instead of falling back to every candidate's fields, whether or not a `!~` matcher accompanies
+/// it.
 #[tokio::test]
 async fn native_metric_discovery_refuses_a_field_regex_no_metric_matches() {
     assert_eq!(
@@ -3223,6 +3291,20 @@ async fn native_metric_discovery_refuses_a_field_regex_no_metric_matches() {
         )
         .await,
         "no candidate carries a field matching the regex"
+    );
+
+    assert_eq!(
+        "selector_reads_no_field",
+        native_decline_reason(
+            r#"{__name__=~"sensor_a|sensor_b", __field__=~"pressure", __field__!~"humidity"}"#,
+            distinctly_named_value_fields_provider(&[
+                ("sensor_a", &["temperature"]),
+                ("sensor_b", &["temperature"]),
+            ])
+            .await,
+        )
+        .await,
+        "no candidate carries `pressure`, and the negative regex names no field"
     );
 }
 
