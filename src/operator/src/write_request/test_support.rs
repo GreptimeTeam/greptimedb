@@ -13,6 +13,10 @@
 // limitations under the License.
 
 //! Test-only helpers shared by write request and record tests.
+//!
+//! [`set_record_batch_length`] patches a serialized Arrow IPC RecordBatch
+//! length and is shared by `write_request` tests and the
+//! [`negative_record_batch_ipc_header`] fixture used by `record` tests.
 
 use std::sync::Arc;
 
@@ -22,11 +26,13 @@ use datatypes::arrow::datatypes::{DataType, Field, Schema};
 use datatypes::arrow::ipc;
 use datatypes::arrow::record_batch::RecordBatch;
 
-/// Builds an Arrow IPC header whose RecordBatch length is negative.
+/// Replaces the length field of the serialized Arrow IPC header's RecordBatch.
 ///
-/// The header is patched in its serialized FlatBuffer form, using checked
-/// arithmetic and bounds checks for every offset read or written.
-pub(crate) fn negative_record_batch_ipc_header() -> Vec<u8> {
+/// The header must contain a valid Arrow IPC message carrying a RecordBatch.
+/// Every offset is traversed with checked arithmetic and bounds validation, and
+/// the serialized length field is checked against the parsed RecordBatch length
+/// before it is modified.
+pub(crate) fn set_record_batch_length(header: &mut [u8], length: i64) {
     fn read_array<const N: usize>(buf: &[u8], pos: usize, what: &str) -> [u8; N] {
         let end = pos
             .checked_add(N)
@@ -96,16 +102,21 @@ pub(crate) fn negative_record_batch_ipc_header() -> Vec<u8> {
         field_pos
     }
 
-    let batch = RecordBatch::try_new(
-        Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
-        vec![Arc::new(Int32Array::from(vec![0; 3]))],
-    )
-    .unwrap();
-    let (_, data_header, _) = record_batch_to_ipc(batch).unwrap();
-    let mut header = data_header.to_vec();
+    let parsed_length = {
+        let message = ipc::root_as_message(header).expect("header is a valid Arrow IPC message");
+        assert_eq!(
+            message.header_type(),
+            ipc::MessageHeader::RecordBatch,
+            "message does not contain a RecordBatch"
+        );
+        message
+            .header_as_record_batch()
+            .expect("message does not contain a RecordBatch")
+            .length()
+    };
 
     let message_pos = usize::try_from(u32::from_le_bytes(read_array::<4>(
-        &header,
+        header,
         0,
         "message root offset",
     )))
@@ -115,9 +126,9 @@ pub(crate) fn negative_record_batch_ipc_header() -> Vec<u8> {
         "message position {message_pos} is out of bounds for buffer length {}",
         header.len()
     );
-    let header_field_pos = table_field_pos(&header, message_pos, ipc::Message::VT_HEADER as usize);
+    let header_field_pos = table_field_pos(header, message_pos, ipc::Message::VT_HEADER as usize);
     let header_offset = usize::try_from(u32::from_le_bytes(read_array::<4>(
-        &header,
+        header,
         header_field_pos,
         "message header offset",
     )))
@@ -131,28 +142,45 @@ pub(crate) fn negative_record_batch_ipc_header() -> Vec<u8> {
         header.len()
     );
     let length_pos = table_field_pos(
-        &header,
+        header,
         record_batch_pos,
         ipc::RecordBatch::VT_LENGTH as usize,
-    );
-    assert_eq!(
-        i64::from_le_bytes(read_array::<8>(&header, length_pos, "record batch length")),
-        3
     );
     let length_end = length_pos
         .checked_add(8)
         .unwrap_or_else(|| panic!("record batch length end overflow at {length_pos}"));
+    let current_length =
+        i64::from_le_bytes(read_array::<8>(header, length_pos, "record batch length"));
+    assert_eq!(
+        current_length, parsed_length,
+        "serialized RecordBatch length does not match the parsed message"
+    );
     header
         .get_mut(length_pos..length_end)
         .unwrap_or_else(|| {
             panic!("record batch length out of bounds at {length_pos}..{length_end}")
         })
-        .copy_from_slice(&(-1i64).to_le_bytes());
+        .copy_from_slice(&length.to_le_bytes());
 
-    let message = ipc::root_as_message(&header).unwrap();
+    let message = ipc::root_as_message(header).unwrap();
+    assert_eq!(message.header_type(), ipc::MessageHeader::RecordBatch);
     let batch = message
         .header_as_record_batch()
         .expect("patched header is still a RecordBatch");
-    assert_eq!(batch.length(), -1);
+    assert_eq!(batch.length(), length);
+}
+
+/// Builds an Arrow IPC header whose RecordBatch length is negative.
+///
+/// The header is patched through [`set_record_batch_length`].
+pub(crate) fn negative_record_batch_ipc_header() -> Vec<u8> {
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
+        vec![Arc::new(Int32Array::from(vec![0; 3]))],
+    )
+    .unwrap();
+    let (_, data_header, _) = record_batch_to_ipc(batch).unwrap();
+    let mut header = data_header.to_vec();
+    set_record_batch_length(&mut header, -1);
     header
 }

@@ -105,6 +105,7 @@ mod tests {
     use datatypes::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 
     use super::*;
+    use crate::write_request::test_support::set_record_batch_length;
 
     const TABLE_ID: u32 = 1024;
 
@@ -475,32 +476,6 @@ mod tests {
             ),
             "unexpected decoder error: {error}"
         );
-    }
-
-    fn set_record_batch_length(header: &mut [u8], length: i64) {
-        fn u16_at(bytes: &[u8], offset: usize) -> usize {
-            u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap()) as usize
-        }
-
-        fn u32_at(bytes: &[u8], offset: usize) -> usize {
-            u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize
-        }
-
-        fn i32_at(bytes: &[u8], offset: usize) -> isize {
-            i32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as isize
-        }
-
-        fn table_at(bytes: &[u8], offset: usize) -> usize {
-            (offset as isize - i32_at(bytes, offset)) as usize
-        }
-
-        let message = u32_at(header, 0);
-        let message_vtable = table_at(header, message);
-        let header_field = message + u16_at(header, message_vtable + 8);
-        let record_batch = header_field + u32_at(header, header_field);
-        let record_batch_vtable = table_at(header, record_batch);
-        let length_field = record_batch + u16_at(header, record_batch_vtable + 4);
-        header[length_field..length_field + 8].copy_from_slice(&length.to_le_bytes());
     }
 
     #[test]
