@@ -1220,9 +1220,7 @@ impl PromPlanner {
                     )
                 }
             };
-            // A subquery root that names no evaluation point answers no sample, whatever its body
-            // would publish: the body is planned for the statement's layout and the answer is that
-            // layout without rows.
+            // The body is still planned for the statement's layout, but no rows are published.
             if reads_nothing {
                 return Ok(Some(NativePlanned::Rows(LogicalPlan::EmptyRelation(
                     EmptyRelation {
@@ -1814,8 +1812,7 @@ impl PromPlanner {
             }
             free_time_index(&time, &value_names, &output_tags)
         };
-        // A matrix root that names no evaluation point answers the statement's own layout without
-        // rows, before any placement or scan work.
+        // Before any placement or scan work, the answer is the statement's own layout without rows.
         if reads_nothing {
             let Some(schema) = fused_output_schema(
                 &expression,
