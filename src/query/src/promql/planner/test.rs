@@ -15073,9 +15073,16 @@ async fn empty_subquery_grid_keeps_the_compiled_body_kind() {
         }
     }
 
-    for query in [
-        "sum_over_time(count(some_metric)[5s:10s])",
-        r#"sum_over_time(label_replace(some_metric, "dst", "$1", "tag_0", "(.*)")[5s:10s])"#,
+    for (query, label) in [
+        ("sum_over_time(count(some_metric)[5s:10s])", None),
+        (
+            r#"sum_over_time(label_replace(some_metric, "dst", "$1", "tag_0", "(.*)")[5s:10s])"#,
+            Some("dst"),
+        ),
+        (
+            r#"sum_over_time(label_replace(vector(1), "dst", "x", "src", ".*")[5s:10s])"#,
+            Some("dst"),
+        ),
     ] {
         let empty = plan_native_at_instant_with_provider(
             query,
@@ -15096,6 +15103,18 @@ async fn empty_subquery_grid_keeps_the_compiled_body_kind() {
             named.schema().as_arrow(),
             "`{query}` publishes a different layout at an empty child grid"
         );
+        if let Some(label) = label {
+            for (at, plan) in [(35, &empty), (40, &named)] {
+                assert!(
+                    plan.schema()
+                        .as_arrow()
+                        .fields()
+                        .iter()
+                        .any(|field| field.name().as_str() == label),
+                    "`{query}` at {at}s does not publish `{label}`: {plan:?}"
+                );
+            }
+        }
     }
 }
 

@@ -44,7 +44,7 @@ use promql::map_time::DateFunction;
 use promql::native::plan::{
     AggregateKind, AggregateStage, BoundAggregate, BoundInput, BoundInstant, BoundMap, BoundScalar,
     BoundSetOp, BoundVectorOp, BoundWindow, Grouping, InstantValue, MapOp, NativeExpr, NativeNode,
-    NativeTree, NativeType, ParameterizedOp,
+    NativeTree, NativeType, ParameterizedOp, fused_output_tags,
 };
 use promql::range_eval::{RangeFunction, RangeWindow, subquery_grid};
 use promql::select::{LabelMatcher, MatchOp, SortOrder, absent_labels};
@@ -117,13 +117,12 @@ pub enum CompiledInputOrigin {
     },
     /// The typed empty input standing in for a subquery body whose child grid names no evaluation
     /// point. `layout_binding` names the first selector of that body, whose time column the empty
-    /// input publishes; `body` and `body_inputs` describe the body's output layout, and
-    /// `output_kind` is the kind the body's root publishes.
+    /// input publishes; `tags` are the labels the body publishes (`None` when they cannot be
+    /// derived), and `output_kind` is the kind the body's root publishes.
     TypedEmpty {
         layout_binding: Option<usize>,
         output_kind: Option<FieldKind>,
-        body: Box<NativeNode>,
-        body_inputs: Arc<[CompiledInputOrigin]>,
+        tags: Option<Vec<String>>,
     },
 }
 
@@ -247,6 +246,7 @@ pub(crate) fn compile_statement(stmt: &EvalStmt) -> Result<NativeTree> {
         output_field,
         // No source, so no source kind; the walk reads it only at an input node.
         None,
+        &[],
     )?;
     Ok(compiled.tree)
 }
@@ -272,6 +272,7 @@ pub(crate) fn compile_statement_with_grid(
         output_field,
         Some(grid),
         None,
+        &[],
     )
 }
 
@@ -290,16 +291,21 @@ pub fn compile_selectors(
         ordering,
         Arc::from(VECTOR_FIELD),
         source_kind,
+        &[],
     )
 }
 
 /// Compiles `stmt` with an explicit evaluation grid. See [`compile_statement_with_grid`].
+///
+/// `selector_tags` carries the runtime label names of each selector binding occurrence, in binding
+/// order; a typed empty subquery body derives its published labels from them.
 pub(crate) fn compile_selectors_with_grid(
     stmt: &EvalStmt,
     bindings: &dyn Fn(&SelectorRequirement) -> Result<Arc<SeriesSchema>>,
     ordering: SeriesOrdering,
     grid: Arc<EvalGrid>,
     source_kind: Option<FieldKind>,
+    selector_tags: &[Vec<String>],
 ) -> Result<CompiledTree> {
     compile_selectors_with_grid_and_value_field(
         stmt,
@@ -308,6 +314,7 @@ pub(crate) fn compile_selectors_with_grid(
         Arc::from(VECTOR_FIELD),
         Some(grid),
         source_kind,
+        selector_tags,
     )
 }
 
@@ -317,6 +324,7 @@ fn compile_selectors_with_value_field(
     ordering: SeriesOrdering,
     value_field: Arc<str>,
     source_kind: Option<FieldKind>,
+    selector_tags: &[Vec<String>],
 ) -> Result<CompiledTree> {
     compile_selectors_with_grid_and_value_field(
         stmt,
@@ -325,6 +333,7 @@ fn compile_selectors_with_value_field(
         value_field,
         None,
         source_kind,
+        selector_tags,
     )
 }
 
@@ -335,6 +344,7 @@ fn compile_selectors_with_grid_and_value_field(
     value_field: Arc<str>,
     grid: Option<Arc<EvalGrid>>,
     source_kind: Option<FieldKind>,
+    selector_tags: &[Vec<String>],
 ) -> Result<CompiledTree> {
     if ordering == SeriesOrdering::Interleaved {
         return Err(not_implemented(
@@ -368,6 +378,7 @@ fn compile_selectors_with_grid_and_value_field(
         },
         value_field,
         source_kind,
+        selector_tags,
     };
     let tree = NativeTree::try_new(compile_expr(&context, &stmt.expr)?)?;
     let inputs = inputs.into_inner();
@@ -416,6 +427,8 @@ struct Context<'a> {
     value_field: Arc<str>,
     /// The field kind of the statement's sources; `None` for a statement without sources.
     source_kind: Option<FieldKind>,
+    /// The runtime label names each selector binding publishes, indexed by binding occurrence.
+    selector_tags: &'a [Vec<String>],
 }
 
 impl Context<'_> {
@@ -1885,6 +1898,7 @@ fn typed_empty_subquery_body(
         grid: Arc::clone(child_grid),
         value_field: Arc::clone(&context.value_field),
         source_kind: context.source_kind,
+        selector_tags: context.selector_tags,
     };
     let body = compile_expr(&body_context, expr)?;
     let output_kind = body_context.output_field_kind(&body);
@@ -1896,12 +1910,21 @@ fn typed_empty_subquery_body(
     };
     let fields = Arc::clone(&body_schema.fields);
     body.validate()?;
-    let body_inputs: Arc<[CompiledInputOrigin]> = layout_inputs
+    let source_tags = layout_inputs
         .into_inner()
         .into_iter()
-        .map(|input| input.origin)
-        .collect::<Vec<_>>()
-        .into();
+        .map(|input| match input.origin {
+            CompiledInputOrigin::Selector { binding_index, .. } => Some(
+                context
+                    .selector_tags
+                    .get(binding_index)
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+            CompiledInputOrigin::TypedEmpty { tags, .. } => tags,
+        })
+        .collect::<Option<Vec<_>>>();
+    let tags = source_tags.and_then(|source_tags| fused_output_tags(&body, &source_tags));
     let schema = Arc::new(SeriesSchema {
         fields,
         eval_grid: Some(Arc::clone(child_grid)),
@@ -1912,8 +1935,7 @@ fn typed_empty_subquery_body(
         origin: CompiledInputOrigin::TypedEmpty {
             layout_binding: (layout_start < layout_end).then_some(layout_start),
             output_kind,
-            body: Box::new(body),
-            body_inputs,
+            tags,
         },
         schema: Arc::clone(&schema),
         ordering: SeriesOrdering::Contiguous,
@@ -2006,6 +2028,7 @@ fn subquery_window(
                 grid: Arc::clone(&child_grid),
                 value_field: Arc::clone(&context.value_field),
                 source_kind: context.source_kind,
+                selector_tags: context.selector_tags,
             },
             expr,
         )?
