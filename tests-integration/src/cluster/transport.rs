@@ -236,6 +236,22 @@ pub(crate) async fn create_datanode_client(
     )
 }
 
+/// Creates a client of a datanode that refuses connections.
+pub(crate) fn create_offline_client(addr: &str) -> Client {
+    let channel_manager = ChannelManager::new();
+    channel_manager
+        .reset_with_connector(
+            addr,
+            service_fn(|_| async {
+                Err::<TokioIo<tokio::io::DuplexStream>, _>(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionRefused,
+                ))
+            }),
+        )
+        .unwrap();
+    Client::with_query_and_control_managers(channel_manager.clone(), channel_manager, [addr])
+}
+
 /// Counts Flight `DoGet` requests received by the wrapped server.
 #[derive(Clone)]
 struct CountRequests<S> {

@@ -37,7 +37,6 @@ use store_api::storage::RegionId;
 use table::metadata::TableId;
 use tokio::sync::{Mutex, mpsc};
 
-#[cfg(feature = "enterprise")]
 use crate::ddl::DdlContext;
 use crate::ddl::create_logical_tables::CreateLogicalTablesProcedure;
 #[cfg(feature = "enterprise")]
@@ -59,12 +58,11 @@ use crate::ddl::{DetectingRegion, RegionFailureDetectorController, TableMetadata
 #[cfg(feature = "enterprise")]
 use crate::error::{self, Error};
 #[cfg(feature = "enterprise")]
-use crate::key::MetadataKey;
-#[cfg(feature = "enterprise")]
 use crate::key::schema_name::SchemaNameKey;
 #[cfg(feature = "enterprise")]
 use crate::key::table_name::TableNameKey;
-use crate::key::table_route::TableRouteValue;
+use crate::key::table_route::{TableRouteKey, TableRouteValue};
+use crate::key::{MetadataKey, MetadataValue};
 #[cfg(feature = "enterprise")]
 use crate::kv_backend::KvBackend;
 use crate::kv_backend::memory::MemoryKvBackend;
@@ -72,9 +70,10 @@ use crate::peer::Peer;
 use crate::rpc::ddl::DropTableTask;
 #[cfg(feature = "enterprise")]
 use crate::rpc::ddl::{PurgeDroppedTableTask, UndropTableTask};
-use crate::rpc::router::{Region, RegionRoute};
+use crate::rpc::router::{LeaderState, Region, RegionRoute};
 #[cfg(feature = "enterprise")]
-use crate::rpc::store::{BatchDeleteRequest, PutRequest};
+use crate::rpc::store::BatchDeleteRequest;
+use crate::rpc::store::PutRequest;
 use crate::test_util::{MockDatanodeManager, new_ddl_context, new_ddl_context_with_kv_backend};
 
 #[cfg(feature = "enterprise")]
@@ -566,7 +565,10 @@ async fn test_on_datanode_drop_regions() {
     // Drop table
     let mut procedure = DropTableProcedure::new(task, ddl_context);
     procedure.on_prepare().await.unwrap();
-    procedure.on_datanode_drop_regions(false).await.unwrap();
+    procedure
+        .on_datanode_drop_regions(&new_test_procedure_context(), false)
+        .await
+        .unwrap();
 
     let check = |peer: Peer,
                  request: RegionRequest,
@@ -639,7 +641,10 @@ async fn test_on_datanode_drop_regions_remaps_addresses_when_retrying() {
     put_datanode_address(&ddl_context, 1, "new-leader").await;
     put_datanode_address(&ddl_context, 5, "new-follower").await;
 
-    procedure.on_datanode_drop_regions(true).await.unwrap();
+    procedure
+        .on_datanode_drop_regions(&new_test_procedure_context(), true)
+        .await
+        .unwrap();
 
     let mut peers = Vec::new();
     for _ in 0..2 {
@@ -2803,7 +2808,6 @@ async fn test_memory_region_keeper_guard_dropped_on_procedure_done() {
     let ddl_context = new_ddl_context_with_kv_backend(node_manager, kv_backend);
 
     let physical_table_id = create_physical_table(&ddl_context, "t").await;
-    let logical_table_id = create_logical_table(ddl_context.clone(), physical_table_id, "s").await;
 
     let inner_test = |task: DropTableTask| async {
         let mut procedure = DropTableProcedure::new(task, ddl_context.clone());
@@ -2843,7 +2847,6 @@ async fn test_memory_region_keeper_guard_dropped_on_procedure_done() {
         );
     };
 
-    inner_test(new_drop_table_task("s", logical_table_id, false)).await;
     inner_test(new_drop_table_task("t", physical_table_id, false)).await;
 }
 
@@ -2909,4 +2912,143 @@ async fn test_from_json() {
         procedure.dropping_regions.len(),
         num_operating_regions_after_recovery
     );
+}
+
+/// Returns a drop of a logical table that is about to drop the region on the datanodes, and the
+/// physical table id. Datanode 0 led the only region when the drop was prepared.
+async fn prepare_logical_drop(ddl_context: &DdlContext) -> (DropTableProcedure, TableId) {
+    let physical_table_id = create_physical_table(ddl_context, "phy").await;
+    let table_id = create_logical_table(ddl_context.clone(), physical_table_id, "foo").await;
+    let task = new_drop_table_task("foo", table_id, false);
+    let mut procedure = DropTableProcedure::new(task, ddl_context.clone());
+    execute_procedure_until(&mut procedure, |p| {
+        p.data.state == DropTableState::DatanodeDropRegions
+    })
+    .await;
+    (procedure, physical_table_id)
+}
+
+async fn put_physical_route(
+    ddl_context: &DdlContext,
+    physical_table_id: TableId,
+    leader_peer: Option<Peer>,
+    leader_state: Option<LeaderState>,
+) {
+    let table_route = TableRouteValue::physical(vec![RegionRoute {
+        region: Region::new_test(RegionId::new(physical_table_id, 0)),
+        leader_peer,
+        leader_state,
+        ..Default::default()
+    }]);
+    let request = PutRequest {
+        key: TableRouteKey::new(physical_table_id).to_bytes(),
+        value: table_route.try_as_raw_value().unwrap(),
+        ..Default::default()
+    };
+    let kv_backend = ddl_context.table_metadata_manager.kv_backend();
+    kv_backend.put(request).await.unwrap();
+}
+
+/// Asserts that the only request so far is a drop of the table's region, and returns its peer.
+fn expect_one_drop(rx: &mut mpsc::Receiver<(Peer, RegionRequest)>, table_id: TableId) -> Peer {
+    let (peer, request) = rx.try_recv().unwrap();
+    let Some(region_request::Body::Drop(drop)) = request.body else {
+        panic!("unexpected request: {request:?}");
+    };
+    assert_eq!(drop.region_id, RegionId::new(table_id, 0).as_u64());
+    assert!(rx.try_recv().is_err());
+    peer
+}
+
+#[tokio::test]
+async fn test_drop_logical_table_on_current_leader() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let node_manager = Arc::new(MockDatanodeManager::new(DatanodeWatcher::new(tx)));
+    let detector_controller = Arc::new(RecordingRegionFailureDetectorController::default());
+    let mut ddl_context = new_ddl_context(node_manager);
+    ddl_context.region_failure_detector_controller = detector_controller.clone();
+    let (mut procedure, physical_table_id) = prepare_logical_drop(&ddl_context).await;
+    assert!(ddl_context.memory_region_keeper.is_empty());
+    let new_leader = Some(Peer::empty(7));
+    put_physical_route(&ddl_context, physical_table_id, new_leader, None).await;
+
+    execute_procedure_until_done(&mut procedure).await;
+
+    assert_eq!(expect_one_drop(&mut rx, procedure.data.task.table_id).id, 7);
+    // The physical region is still alive.
+    assert!(detector_controller.deregistered().await.is_empty());
+}
+
+#[tokio::test]
+async fn test_drop_logical_table_retries_without_active_leader() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let node_manager = Arc::new(MockDatanodeManager::new(DatanodeWatcher::new(tx)));
+    let ddl_context = new_ddl_context(node_manager);
+    let (mut procedure, physical_table_id) = prepare_logical_drop(&ddl_context).await;
+    let ctx = new_test_procedure_context();
+
+    for (leader_peer, leader_state) in [
+        (Some(Peer::empty(0)), Some(LeaderState::Downgrading)),
+        (None, None),
+    ] {
+        put_physical_route(&ddl_context, physical_table_id, leader_peer, leader_state).await;
+        let err = procedure.execute(&ctx).await.unwrap_err();
+        assert!(err.is_retry_later(), "{err:?}");
+        assert!(rx.try_recv().is_err());
+    }
+
+    let new_leader = Some(Peer::empty(7));
+    put_physical_route(&ddl_context, physical_table_id, new_leader, None).await;
+    execute_procedure_until_done(&mut procedure).await;
+    assert_eq!(expect_one_drop(&mut rx, procedure.data.task.table_id).id, 7);
+}
+
+#[tokio::test]
+async fn test_drop_logical_table_without_physical_route() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let node_manager = Arc::new(MockDatanodeManager::new(DatanodeWatcher::new(tx)));
+    let ddl_context = new_ddl_context(node_manager);
+    let (mut procedure, physical_table_id) = prepare_logical_drop(&ddl_context).await;
+    let key = TableRouteKey::new(physical_table_id).to_bytes();
+    let kv_backend = ddl_context.table_metadata_manager.kv_backend();
+    kv_backend.delete(&key, false).await.unwrap();
+    put_datanode_address(&ddl_context, 0, "new-address").await;
+
+    execute_procedure_until_done(&mut procedure).await;
+
+    let peer = expect_one_drop(&mut rx, procedure.data.task.table_id);
+    assert_eq!(peer, Peer::new(0, "new-address"));
+}
+
+#[tokio::test]
+async fn test_recovered_drop_logical_table_on_current_leader() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let node_manager = Arc::new(MockDatanodeManager::new(DatanodeWatcher::new(tx)));
+    let ddl_context = new_ddl_context(node_manager);
+    let (procedure, physical_table_id) = prepare_logical_drop(&ddl_context).await;
+    // Keeps the fields without a default, which every version writes.
+    let mut data: serde_json::Value = serde_json::from_str(&procedure.dump().unwrap()).unwrap();
+    data.as_object_mut().unwrap().retain(|field, _| {
+        [
+            "state",
+            "task",
+            "physical_region_routes",
+            "physical_table_id",
+        ]
+        .contains(&field.as_str())
+    });
+    let new_leader = Some(Peer::empty(7));
+    put_physical_route(&ddl_context, physical_table_id, new_leader, None).await;
+
+    let mut procedure =
+        DropTableProcedure::from_json(&data.to_string(), ddl_context.clone()).unwrap();
+    assert_eq!(
+        procedure.data.physical_region_routes[0].leader_peer,
+        Some(Peer::empty(0))
+    );
+    procedure.recover().unwrap();
+    assert!(ddl_context.memory_region_keeper.is_empty());
+    execute_procedure_until_done(&mut procedure).await;
+
+    assert_eq!(expect_one_drop(&mut rx, procedure.data.task.table_id).id, 7);
 }

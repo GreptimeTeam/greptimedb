@@ -157,7 +157,13 @@ impl DropTableProcedure {
     }
 
     /// Register dropping regions if doesn't exist.
+    ///
+    /// Dropping a logical table keeps the physical regions and their route, so it registers none.
     fn register_dropping_regions(&mut self) -> Result<()> {
+        if self.data.parent_physical_table_id().is_some() {
+            return Ok(());
+        }
+
         let dropping_regions = operating_leader_region_roles(&self.data.physical_region_routes);
 
         if !self.dropping_regions.is_empty() {
@@ -284,8 +290,49 @@ impl DropTableProcedure {
         Ok(Status::executing(true))
     }
 
-    pub async fn on_datanode_drop_regions(&mut self, retrying: bool) -> Result<Status> {
-        if retrying {
+    /// Reloads the region routes of a logical table from the route of its physical table.
+    ///
+    /// Returns a retryable error if a region has no leader or its leader is downgrading.
+    async fn reload_physical_region_routes(&mut self, physical_table_id: TableId) -> Result<()> {
+        let storage = self
+            .context
+            .table_metadata_manager
+            .table_route_manager()
+            .table_route_storage();
+        let Some(table_route) = storage.get(physical_table_id).await? else {
+            // The physical table is being dropped too.
+            return storage
+                .remap_region_routes(&mut self.data.physical_region_routes)
+                .await;
+        };
+        let region_routes = table_route.region_routes()?;
+        if let Some(route) = region_routes
+            .iter()
+            .find(|route| route.leader_peer.is_none() || route.is_leader_downgrading())
+        {
+            let err_msg = format!("Region {} has no active leader", route.region.id);
+            return Err(error::Error::retry_later(
+                error::UnexpectedSnafu { err_msg }.build(),
+            ));
+        }
+        self.data.physical_region_routes = region_routes.clone();
+        Ok(())
+    }
+
+    pub async fn on_datanode_drop_regions(
+        &mut self,
+        ctx: &ProcedureContext,
+        retrying: bool,
+    ) -> Result<Status> {
+        let mut _route_guard = None;
+        if let Some(physical_table_id) = self.data.parent_physical_table_id() {
+            // Changing the leader of a region takes the write lock, so the leaders stay the same
+            // until the datanodes answer.
+            let table_lock = TableLock::Read(physical_table_id).into();
+            _route_guard = Some(ctx.provider.acquire_lock(&table_lock).await);
+            self.reload_physical_region_routes(physical_table_id)
+                .await?;
+        } else if retrying {
             info!(
                 "Remapping region routes addresses for retrying drop regions for table_id: {}",
                 self.data.table_id()
@@ -323,11 +370,14 @@ impl DropTableProcedure {
                 false,
             )
             .await?;
-        self.context
-            .deregister_failure_detectors(convert_region_routes_to_detecting_regions(
-                &self.data.physical_region_routes,
-            ))
-            .await;
+        // The physical regions of a logical table stay under failure detection.
+        if self.data.parent_physical_table_id().is_none() {
+            self.context
+                .deregister_failure_detectors(convert_region_routes_to_detecting_regions(
+                    &self.data.physical_region_routes,
+                ))
+                .await;
+        }
 
         self.data.state = DropTableState::DeleteTombstone;
         Ok(Status::executing(true))
@@ -391,7 +441,7 @@ impl Procedure for DropTableProcedure {
             DropTableState::InvalidateTableCache => self.on_broadcast().await,
             DropTableState::DatanodeDropRegions => {
                 let retrying = ctx.is_retrying().await.unwrap_or(false);
-                self.on_datanode_drop_regions(retrying).await
+                self.on_datanode_drop_regions(ctx, retrying).await
             }
             DropTableState::DeleteTombstone => self.on_delete_metadata_tombstone().await,
         }
@@ -514,6 +564,12 @@ impl DropTableData {
 
     fn table_id(&self) -> TableId {
         self.task.table_id
+    }
+
+    /// Returns the id of the physical table if the table is a logical table.
+    fn parent_physical_table_id(&self) -> Option<TableId> {
+        self.physical_table_id
+            .filter(|physical_table_id| *physical_table_id != self.table_id())
     }
 
     fn build_executor(&self) -> DropTableExecutor {
