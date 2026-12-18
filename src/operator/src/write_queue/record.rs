@@ -2093,6 +2093,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_unadmitted_record_drops_request_before_releasing_shared_charge() {
+        let ledger = MemoryBudget::new(u64::MAX, 10);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let payload = Bytes::from_owner(BudgetProbePayload {
+            budget: ledger.clone(),
+            dropped: Arc::clone(&dropped),
+            expected_retained_bytes: 50,
+        });
+        let request = bulk_insert_request(RegionId::new(TEST_TABLE_ID, 1), &payload);
+        drop(payload);
+        let shared = Arc::new(ledger.reserve(50).unwrap());
+        let record = record_with_request(request, 10, shared_guard_vec(&shared));
+        assert_eq!(Arc::strong_count(&shared), 2);
+
+        drop(shared);
+        assert_eq!(ledger.retained_bytes(), 50);
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        // Normal destruction of an untransferred request must release the
+        // request payload before the shared charge covering it.
+        drop(record);
+        assert!(dropped.load(Ordering::SeqCst));
+        assert_eq!(ledger.retained_bytes(), 0);
+        assert_eq!(ledger.retained_records(), 0);
+    }
+
+    #[test]
     fn test_retain_request_transfers_request_and_shared_charges_once() {
         let ledger = MemoryBudget::new(u64::MAX, 10);
         let shared = Arc::new(ledger.reserve(50).unwrap());
