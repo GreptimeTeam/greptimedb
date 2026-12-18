@@ -23,7 +23,8 @@ use datatypes::prelude::{ConcreteDataType, DataType};
 use datatypes::schema::ColumnSchema;
 use datatypes::types::TimestampType;
 use datatypes::value::{self, Value};
-use opensrv_mysql::{ParamValue, ValueInner, to_naive_datetime};
+use opensrv_mysql::{ColumnType, ParamValue, ValueInner, to_naive_datetime};
+use rust_decimal::prelude::ToPrimitive;
 use servers_api::error::{self, Result};
 use snafu::ResultExt;
 use sql::ast::{Expr, Value as ValueExpr, ValueWithSpan, VisitMut, visit_expressions_mut};
@@ -170,24 +171,7 @@ pub fn convert_value(
             }
             .fail(),
         },
-        ValueInner::Double(f) => match t {
-            ConcreteDataType::Int8(_) => Ok(ScalarValue::Int8(Some(f as i8))),
-            ConcreteDataType::Int16(_) => Ok(ScalarValue::Int16(Some(f as i16))),
-            ConcreteDataType::Int32(_) => Ok(ScalarValue::Int32(Some(f as i32))),
-            ConcreteDataType::Int64(_) => Ok(ScalarValue::Int64(Some(f as i64))),
-            ConcreteDataType::UInt8(_) => Ok(ScalarValue::UInt8(Some(f as u8))),
-            ConcreteDataType::UInt16(_) => Ok(ScalarValue::UInt16(Some(f as u16))),
-            ConcreteDataType::UInt32(_) => Ok(ScalarValue::UInt32(Some(f as u32))),
-            ConcreteDataType::UInt64(_) => Ok(ScalarValue::UInt64(Some(f as u64))),
-            ConcreteDataType::Float32(_) => Ok(ScalarValue::Float32(Some(f as f32))),
-            ConcreteDataType::Float64(_) => Ok(ScalarValue::Float64(Some(f))),
-
-            _ => error::PreparedStmtTypeMismatchSnafu {
-                expected: t,
-                actual: param.coltype,
-            }
-            .fail(),
-        },
+        ValueInner::Double(f) => double_to_scalar_value(f, t, param.coltype),
         ValueInner::NULL => value::to_null_scalar_value(t).context(error::ConvertScalarValueSnafu),
         ValueInner::Bytes(b) => match t {
             ConcreteDataType::String(t) => {
@@ -247,6 +231,59 @@ where
         }
         .build()
     })
+}
+
+fn double_to_scalar_value(
+    f: f64,
+    t: &ConcreteDataType,
+    coltype: ColumnType,
+) -> Result<ScalarValue> {
+    match t {
+        ConcreteDataType::Int8(_) => Ok(ScalarValue::Int8(Some(double_to_int(f, t, f64::to_i8)?))),
+        ConcreteDataType::Int16(_) => {
+            Ok(ScalarValue::Int16(Some(double_to_int(f, t, f64::to_i16)?)))
+        }
+        ConcreteDataType::Int32(_) => {
+            Ok(ScalarValue::Int32(Some(double_to_int(f, t, f64::to_i32)?)))
+        }
+        ConcreteDataType::Int64(_) => {
+            Ok(ScalarValue::Int64(Some(double_to_int(f, t, f64::to_i64)?)))
+        }
+        ConcreteDataType::UInt8(_) => {
+            Ok(ScalarValue::UInt8(Some(double_to_int(f, t, f64::to_u8)?)))
+        }
+        ConcreteDataType::UInt16(_) => {
+            Ok(ScalarValue::UInt16(Some(double_to_int(f, t, f64::to_u16)?)))
+        }
+        ConcreteDataType::UInt32(_) => {
+            Ok(ScalarValue::UInt32(Some(double_to_int(f, t, f64::to_u32)?)))
+        }
+        ConcreteDataType::UInt64(_) => {
+            Ok(ScalarValue::UInt64(Some(double_to_int(f, t, f64::to_u64)?)))
+        }
+        ConcreteDataType::Float32(_) => Ok(ScalarValue::Float32(Some(f as f32))),
+        ConcreteDataType::Float64(_) => Ok(ScalarValue::Float64(Some(f))),
+
+        _ => error::PreparedStmtTypeMismatchSnafu {
+            expected: t,
+            actual: coltype,
+        }
+        .fail(),
+    }
+}
+
+/// Converts a double to an integer, rejecting a fractional or non-finite value like an SQL
+/// number literal does.
+fn double_to_int<T>(f: f64, t: &ConcreteDataType, convert: fn(&f64) -> Option<T>) -> Result<T> {
+    if f.fract() == 0.0
+        && let Some(n) = convert(&f)
+    {
+        return Ok(n);
+    }
+    error::InvalidParameterSnafu {
+        reason: format!("parameter value {f} cannot be represented as {}", t.name()),
+    }
+    .fail()
 }
 
 /// Convert an MySQL expression to a scalar value.
@@ -373,6 +410,30 @@ mod tests {
     use sql::parser::{ParseOptions, ParserContext};
 
     use super::*;
+
+    #[test]
+    fn test_double_param_to_integer_rejects_lossy_values() {
+        let coltype = ColumnType::MYSQL_TYPE_DOUBLE;
+        assert_eq!(
+            ScalarValue::Int32(Some(-42)),
+            double_to_scalar_value(-42.0, &ConcreteDataType::int32_datatype(), coltype).unwrap()
+        );
+        let cases = [
+            (3.7, ConcreteDataType::int32_datatype()),
+            (-0.5, ConcreteDataType::int64_datatype()),
+            (1e20, ConcreteDataType::int64_datatype()),
+            (256.0, ConcreteDataType::uint8_datatype()),
+            (-1.0, ConcreteDataType::uint64_datatype()),
+            (f64::NAN, ConcreteDataType::int32_datatype()),
+            (f64::INFINITY, ConcreteDataType::uint64_datatype()),
+        ];
+        for (f, t) in cases {
+            assert!(
+                double_to_scalar_value(f, &t, coltype).is_err(),
+                "{f} -> {t:?}"
+            );
+        }
+    }
 
     #[test]
     fn test_format_placeholder() {
