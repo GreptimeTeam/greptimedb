@@ -154,11 +154,22 @@ pub(crate) async fn open_sources(
     }
     for i in indices {
         let file = &context.input.files[i];
-        let reader: Arc<dyn SamplesFormatReader> = Arc::new(open_samples(context, file).await?);
+        let reader = open_samples(context, file).await?;
         let range = file.time_range();
-        if !opened_ranges.iter().any(|index| overlaps(index, &range))
-            || failed_ranges.iter().any(|index| overlaps(index, &range))
+        let covered = opened_ranges.iter().any(|index| overlaps(index, &range));
+        let failed = failed_ranges.iter().any(|index| overlaps(index, &range));
+        // A child can retain shared samples after index maintenance drops all
+        // series in this range. An unreadable index cannot establish that.
+        if !covered
+            && !failed
+            && reader.reader.id_layout()
+            && let Some(rule) = context.input.predicate_group().region_partition_expr()
+            && file.meta_ref().partition_expr.as_deref() != Some(rule)
         {
+            continue;
+        }
+        let reader: Arc<dyn SamplesFormatReader> = Arc::new(reader);
+        if !covered || failed {
             series.readers.push_back((
                 Box::new(NarthexSeriesReader::new(
                     context.input.region_metadata().clone(),
@@ -210,10 +221,10 @@ pub(crate) async fn open_sources(
     Ok((samples, series))
 }
 
-pub(crate) async fn open_samples(
+pub(super) async fn open_samples(
     context: &StreamContext,
     file: &crate::sst::file::FileHandle,
-) -> Result<impl SamplesFormatReader + use<>> {
+) -> Result<NarthexSamplesReader> {
     let reader = SamplesReader::open_cached(
         context.input.access_layer.object_store().clone(),
         file.clone(),
@@ -229,7 +240,7 @@ pub(crate) async fn open_samples(
 }
 
 /// Applies COPY admission sequences before snapshot visibility and deduplication.
-struct NarthexSamplesReader {
+pub(super) struct NarthexSamplesReader {
     reader: SamplesReader,
     sequence: Option<u64>,
 }

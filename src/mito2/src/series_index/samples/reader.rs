@@ -288,6 +288,10 @@ pub(crate) struct SamplesReader {
     prefix: Arc<str>,
 }
 impl SamplesReader {
+    pub(crate) fn id_layout(&self) -> bool {
+        self.manifest.schema.layout.by_id()
+    }
+
     /// A foreign file belongs to a different sequence domain. A local file's sequence is
     /// normally only an upper bound; substitute it only when the producer opted in.
     pub(crate) fn sequence_override(&self, target: RegionId) -> Option<SequenceNumber> {
@@ -558,7 +562,7 @@ impl SamplesReader {
         request: SamplesReadRequest,
         allow_float_put: bool,
     ) -> Result<BoxStream<'static, Result<MergeSamples>>> {
-        let id_layout = self.manifest.schema.layout.by_id();
+        let id_layout = self.id_layout();
         require(
             !KEYS_ONLY || !id_layout,
             "Narthex series index unavailable for ID-only samples",
