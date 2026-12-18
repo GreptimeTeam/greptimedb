@@ -16,8 +16,6 @@
 
 mod merge;
 
-use std::collections::HashMap;
-
 pub(crate) use merge::MergeCursor;
 
 use async_trait::async_trait;
@@ -44,7 +42,7 @@ use crate::series_index::columnar::{
     ColumnarSeriesFormat, Part, TimeBounds, catalog, invalid, require,
 };
 use crate::series_index::format::FormatWriter;
-use crate::series_index::identity::visit_series_labels;
+use crate::series_index::identity::{TagOrdinals, visit_series_labels};
 use crate::series_index::writer::{tag_columns, validate_metadata};
 use crate::series_index::{
     MAX_TS_COLUMN, MIN_TS_COLUMN, MetricSeriesId, ROW_COUNT_COLUMN, TSID_COLUMN,
@@ -85,6 +83,9 @@ struct SeriesBlock {
     maxs: Vec<u64>,
     // A wide region can contain many tags that are absent from this table.
     columns: Vec<Option<Box<DictionaryBuilder>>>,
+    // Only these dictionaries contain values in the current block.
+    active: Vec<usize>,
+    retained_bytes: usize,
     decoded_bytes: usize,
 }
 
@@ -106,7 +107,7 @@ pub(crate) struct ColumnarWriter {
     tags: Vec<(u32, std::sync::Arc<str>)>,
     offsets: SparseOffsetsCache,
     buffer: Vec<u8>,
-    ordinals: HashMap<u32, usize>,
+    ordinals: TagOrdinals,
     last_key: Vec<u8>,
     block: SeriesBlock,
     leaves: Vec<Vec<Block>>,
@@ -156,11 +157,7 @@ impl ColumnarWriter {
                 committed: false,
                 upload: None,
             },
-            ordinals: tags
-                .iter()
-                .enumerate()
-                .map(|(i, (id, _))| (*id, i))
-                .collect(),
+            ordinals: TagOrdinals::new(tags.iter().map(|(id, _)| *id)),
             block: SeriesBlock {
                 columns: (0..tags.len()).map(|_| None).collect(),
                 ..Default::default()
@@ -210,9 +207,7 @@ impl ColumnarWriter {
             &self.ordinals,
             &mut self.buffer,
             |ordinal, value| {
-                block.columns[ordinal]
-                    .get_or_insert_with(Default::default)
-                    .append(row, value);
+                block.column(ordinal).append(row, value);
             },
         )?;
         block.push(view.tsid(), stats);
@@ -493,6 +488,16 @@ pub(crate) fn timestamp_values(
 }
 
 impl SeriesBlock {
+    fn column(&mut self, ordinal: usize) -> &mut DictionaryBuilder {
+        let column = self.columns[ordinal].get_or_insert_with(Default::default);
+        if column.is_empty() {
+            self.active.push(ordinal);
+            // An idle dictionary is no longer charged against the reuse budget.
+            self.retained_bytes -= column.capacity_bytes();
+        }
+        column
+    }
+
     /// Only a new exact key can split a block. The two input paths use the same
     /// encoded length so a merge and a flush make identical packing decisions.
     fn prepare_row(
@@ -577,10 +582,13 @@ impl SeriesBlock {
         }
         let mut tag_bounds = Vec::new();
         let mut scratch = Vec::new();
-        for (index, (_, name)) in tags.iter().enumerate() {
-            let Some(column) = &self.columns[index] else {
-                continue;
-            };
+        // Keep the same on-disk order, independent of label arrival order.
+        self.active.sort_unstable();
+        for &index in &self.active {
+            let name = &tags[index].1;
+            let column = self.columns[index]
+                .as_ref()
+                .ok_or_else(|| invalid("missing active column dictionary"))?;
             let Some((min, max)) = column.bounds() else {
                 continue;
             };
@@ -622,18 +630,64 @@ impl SeriesBlock {
         self.maxs.clear();
         self.decoded_bytes = 0;
         // Avoid retaining the sum of unrelated high-cardinality tables' peaks.
-        let mut retained = 0;
-        for slot in &mut self.columns {
-            if let Some(column) = slot {
-                let capacity = column.capacity_bytes();
-                if retained + capacity > BLOCK_BYTE_BUDGET {
-                    *slot = None;
-                } else {
-                    retained += capacity;
-                    column.clear();
-                }
+        for index in self.active.drain(..) {
+            let slot = &mut self.columns[index];
+            let column = slot
+                .as_mut()
+                .ok_or_else(|| invalid("missing active column dictionary"))?;
+            let capacity = column.capacity_bytes();
+            if self.retained_bytes + capacity > BLOCK_BYTE_BUDGET {
+                *slot = None;
+            } else {
+                column.clear();
+                self.retained_bytes += column.capacity_bytes();
             }
         }
         Ok((block, chunks))
+    }
+}
+
+#[test]
+fn narthex_active_ordinals_are_sorted_and_reset() {
+    let mut b = SeriesBlock {
+        columns: (0..3720).map(|_| None).collect(),
+        ..Default::default()
+    };
+    let tags: Vec<_> = (0..3720)
+        .map(|i| (i, std::sync::Arc::<str>::from(format!("t{i}"))))
+        .collect();
+    for i in [2, 8, 2] {
+        b.column(3719).append(0, "tail");
+        b.column(i).append(0, "x");
+        b.column(i).append(1, "y");
+        assert_eq!(b.active, vec![3719, i]);
+        for k in [7, 9] {
+            b.push(
+                k,
+                SeriesStats {
+                    count: 1,
+                    min: 1,
+                    max: 2,
+                },
+            );
+        }
+        let (block, _) = b.encode(&tags, &ColumnarSeriesFormat::default()).unwrap();
+        assert_eq!(
+            block
+                .columns
+                .iter()
+                .filter_map(|c| c.ordinal)
+                .collect::<Vec<_>>(),
+            vec![i as u32, 3719]
+        );
+        assert!(b.active.is_empty());
+        assert_eq!(
+            b.retained_bytes,
+            b.columns
+                .iter()
+                .flatten()
+                .map(|c| c.capacity_bytes())
+                .sum::<usize>()
+        );
     }
 }

@@ -206,15 +206,47 @@ impl fmt::Debug for Hex<'_> {
     }
 }
 
+/// Index compact IDs directly; never allocate a table proportional to sparse IDs.
+pub(crate) enum TagOrdinals {
+    Dense { first: ColumnId, slots: Vec<u32> },
+    Sparse(HashMap<ColumnId, usize>),
+}
+
+impl TagOrdinals {
+    pub(crate) fn new(ids: impl Iterator<Item = ColumnId> + Clone) -> Self {
+        let first = ids.clone().min().unwrap_or(0);
+        let span = u64::from(ids.clone().max().unwrap_or(0) - first) + 1;
+        if span > 2 * ids.clone().count() as u64 || span > u32::MAX as u64 {
+            return Self::Sparse(ids.enumerate().map(|(i, id)| (id, i)).collect());
+        }
+        let mut slots = vec![u32::MAX; span as usize];
+        for (i, id) in ids.enumerate() {
+            slots[(id - first) as usize] = i as u32;
+        }
+        Self::Dense { first, slots }
+    }
+
+    #[inline]
+    pub(super) fn get(&self, id: ColumnId) -> Option<usize> {
+        match self {
+            Self::Dense { first, slots } => {
+                let value = *slots.get(id.checked_sub(*first)? as usize)?;
+                (value != u32::MAX).then_some(value as usize)
+            }
+            Self::Sparse(map) => map.get(&id).copied(),
+        }
+    }
+}
+
 /// Visit projected labels without allocating a string per occurrence.
 pub(crate) fn visit_series_labels(
     view: &mut SparsePrimaryKeyView<'_, '_>,
-    ordinals: &HashMap<ColumnId, usize>,
+    ordinals: &TagOrdinals,
     buf: &mut Vec<u8>,
     mut visit: impl FnMut(usize, &str),
 ) -> Result<()> {
     view.visit_labels(|id, label| {
-        if let Some(&ordinal) = ordinals.get(&id)
+        if let Some(ordinal) = ordinals.get(id)
             && let Some(value) = label.decode(buf)?
         {
             visit(ordinal, value);
@@ -322,7 +354,7 @@ mod tests {
         assert!(encoded.len() > 8 * 1024, "{}", encoded.len());
         let exact = ExactSeriesKey::from_sparse_key(&encoded, &mut offsets).unwrap();
         assert_eq!(encoded, exact.bytes());
-        let tag_columns = HashMap::from([(0, 0), (1, 1)]);
+        let tag_columns = TagOrdinals::new([0, 1].into_iter());
         let mut view = SparsePrimaryKeyView::new(&encoded, &mut offsets).unwrap();
         let mut tags = [None, None];
         visit_series_labels(
@@ -335,6 +367,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(Some(label), tags[0]);
+    }
+
+    #[test]
+    fn sparse_and_dense_ordinals_keep_input_order() {
+        for ids in [[7, 5, 6], [7, u32::MAX, 6]] {
+            let map = TagOrdinals::new(ids.into_iter());
+            for (i, id) in ids.into_iter().enumerate() {
+                assert_eq!(map.get(id), Some(i));
+            }
+            assert_eq!(map.get(0), None);
+            assert_eq!(map.get(8), None);
+        }
     }
 
     #[test]
