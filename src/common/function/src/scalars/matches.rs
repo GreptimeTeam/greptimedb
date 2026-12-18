@@ -143,22 +143,27 @@ impl Function for MatchesFunction {
 impl MatchesFunction {
     /// Evaluates each distinct pattern once over the rows that carry it.
     fn eval_per_row(&self, data: ArrayRef, patterns: &ArrayRef) -> DfResult<ColumnarValue> {
-        let patterns: Vec<Option<&str>> = match patterns.data_type() {
-            DataType::Utf8View => patterns.as_string_view().iter().collect(),
-            DataType::Utf8 => patterns.as_string::<i32>().iter().collect(),
-            DataType::LargeUtf8 => patterns.as_string::<i64>().iter().collect(),
+        fn group<'a>(
+            patterns: impl Iterator<Item = Option<&'a str>>,
+        ) -> HashMap<&'a str, Vec<u32>> {
+            let mut groups: HashMap<_, Vec<u32>> = HashMap::new();
+            for (row, pattern) in patterns.enumerate() {
+                if let Some(pattern) = pattern {
+                    groups.entry(pattern).or_default().push(row as u32);
+                }
+            }
+            groups
+        }
+        let groups = match patterns.data_type() {
+            DataType::Utf8View => group(patterns.as_string_view().iter()),
+            DataType::Utf8 => group(patterns.as_string::<i32>().iter()),
+            DataType::LargeUtf8 => group(patterns.as_string::<i64>().iter()),
             t => {
                 return Err(DataFusionError::Execution(format!(
                     "unsupported datatype {t}"
                 )));
             }
         };
-        let mut groups: HashMap<&str, Vec<u32>> = HashMap::new();
-        for (row, pattern) in patterns.iter().enumerate() {
-            if let Some(pattern) = pattern {
-                groups.entry(pattern).or_default().push(row as u32);
-            }
-        }
         let session_state = Self::session_state();
         let mut result = vec![None; data.len()];
         for (pattern, rows) in groups {
@@ -286,8 +291,8 @@ impl PatternAst {
         }
     }
 
-    /// A leaf matches whole words regardless of case, the way search queries
-    /// read, so it is the same predicate as `matches_term(lower(col), ..)`.
+    /// A leaf is `matches_term(lower(col), lower(term))`, so `matches` is
+    /// case-insensitive whatever the column's index options are.
     fn convert_literal(column: Expr, pattern: &str) -> Expr {
         let matches_term = create_udf(Arc::new(MatchesTermFunction::default()));
         matches_term.call(vec![
@@ -1574,21 +1579,29 @@ mod test {
 
     #[test]
     fn matches_uses_each_row_pattern() {
-        let body: ArrayRef = Arc::new(StringArray::from(vec!["error", "failed", "error"]));
-        let pattern: ArrayRef =
-            Arc::new(StringArray::from(vec![Some("error"), Some("failed"), None]));
+        // Rows of the `error` pattern are not adjacent and get different results,
+        // so each result must land on its own row.
+        let rows = [
+            (Some("ERROR"), Some("error"), Some(true)),
+            (Some("timeout"), Some("failed"), Some(false)),
+            (Some("terror"), Some("error"), Some(false)),
+            (None, Some("error"), None),
+            (Some("failed"), None, None),
+        ];
+        let body: ArrayRef = Arc::new(StringArray::from_iter(rows.iter().map(|r| r.0)));
+        let pattern: ArrayRef = Arc::new(StringArray::from_iter(rows.iter().map(|r| r.1)));
         let args = ScalarFunctionArgs {
             args: vec![ColumnarValue::Array(body), ColumnarValue::Array(pattern)],
             arg_fields: vec![],
-            number_rows: 3,
+            number_rows: rows.len(),
             return_field: Arc::new(Field::new("x", DataType::Boolean, true)),
             config_options: Arc::new(ConfigOptions::new()),
         };
         let actual = MatchesFunction::default()
             .invoke_with_args(args)
-            .and_then(|x| x.to_array(3))
+            .and_then(|x| x.to_array(rows.len()))
             .unwrap();
-        let expected: ArrayRef = Arc::new(BooleanArray::from(vec![Some(true), Some(true), None]));
+        let expected: ArrayRef = Arc::new(BooleanArray::from_iter(rows.iter().map(|r| r.2)));
         assert_eq!(expected.as_ref(), actual.as_ref());
     }
 
