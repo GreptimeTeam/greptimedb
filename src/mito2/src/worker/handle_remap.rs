@@ -27,6 +27,7 @@ use tokio::sync::mpsc;
 
 use crate::error::{self, FetchManifestsSnafu, InvalidRequestSnafu, MissingManifestSnafu, Result};
 use crate::manifest::action::RegionManifest;
+use crate::manifest::codec;
 use crate::manifest::storage::staging::StagingBlobStorage;
 use crate::manifest::storage::utils::CHUNK_SIZE;
 use crate::region::{MitoRegionRef, RegionMetadataLoader};
@@ -281,7 +282,7 @@ async fn stage_manifest(
     } else {
         let (bytes, encode) = common_runtime::spawn_blocking_compact(move || {
             let start = Instant::now();
-            let bytes = serde_json::to_vec(&manifest);
+            let bytes = codec::encode(&manifest);
             (bytes, start.elapsed())
         })
         .await
@@ -313,7 +314,7 @@ async fn stream_manifest(
             blocked: Duration::ZERO,
         };
         let start = Instant::now();
-        serde_json::to_writer(&mut output, &manifest)
+        codec::encode_to(&mut output, &manifest)
             .and_then(|()| output.flush().map_err(serde_json::Error::io))
             .context(error::SerializeManifestSnafu { region_id })?;
         Ok::<_, error::Error>(start.elapsed() - output.blocked)
