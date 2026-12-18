@@ -161,7 +161,8 @@ pub fn prepare_metrics(
                     metric::Data::Gauge(mut data) => {
                         prepare_points!(data, Gauge, |point: &NumberDataPoint| point
                             .value
-                            .is_none())
+                            .is_none()
+                            && !has_no_recorded_value(point.flags))
                     }
                     metric::Data::Sum(mut data) => {
                         prepare_points!(data, Sum, |point: &NumberDataPoint| point.value.is_none()
