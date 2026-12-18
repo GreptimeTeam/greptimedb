@@ -157,7 +157,7 @@ async fn cold_sample_opens_overlap_and_preserve_file_order() {
     // Serial opens deadlock on the first tail. Unordered opens return the second TSID first.
     let (sources, _) = tokio::time::timeout(
         Duration::from_secs(10),
-        narthex::open_sources(&context, &context.partition_ranges(), &pool),
+        narthex::open_sources(&context, &context.partition_ranges(), &pool, false, None),
     )
     .await
     .expect("the second tail must finish while the first is blocked")
