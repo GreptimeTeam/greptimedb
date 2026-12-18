@@ -38,7 +38,7 @@ use parquet::arrow::push_decoder::ParquetPushDecoderBuilder;
 use snafu::{IntoError, OptionExt, ResultExt, ensure};
 
 use crate::cache::CacheStrategy;
-use crate::cache::file_cache::{FileType, IndexKey};
+use crate::cache::file_cache::{FileType, IndexKey, RANGE_WRITE_BUDGET};
 use crate::error::{
     Error, LoadParquetPageSnafu, OpenDalSnafu, ReadParquetSnafu, Result, UnexpectedSnafu,
 };
@@ -423,36 +423,89 @@ impl ParquetRangeReader<'_> {
             fetcher.region_file_id.file_id(),
             FileType::Parquet,
         );
-        let bytes = if fetcher.fetch_metrics.is_none() {
-            0
-        } else {
-            compute_total_range_size(ranges).1
-        };
-        let start = self.local.as_ref().map(|_| Instant::now());
-        if let Some(cache) = fetcher.cache_strategy.write_cache()
-            && let Some(data) = cache.file_cache().read_ranges(key, ranges).await
-        {
-            if let (Some(metrics), Some(start)) = (&self.local, start) {
-                metrics.lock().unwrap().record(ranges.len(), bytes, start);
+        let cache = fetcher.cache_strategy.write_cache().map(|c| c.file_cache());
+        let mut hits = Vec::new();
+        if let Some(cache) = &cache {
+            let start = self.local.as_ref().map(|_| Instant::now());
+            if cache.contains_key(&key)
+                && let Some(data) = cache.read_ranges(key, ranges).await
+            {
+                if let (Some(metrics), Some(start)) = (&self.local, start) {
+                    metrics.lock().unwrap().record(
+                        ranges.len(),
+                        compute_total_range_size(ranges).1,
+                        start,
+                    );
+                }
+                return Ok(data);
             }
-            return Ok(data);
+            hits = cache.read_parquet_ranges(key, ranges).await;
+            if !hits.is_empty()
+                && let (Some(metrics), Some(start)) = (&self.local, start)
+            {
+                let bytes = hits.iter().map(|(_, b)| b.len() as u64).sum();
+                metrics.lock().unwrap().record(hits.len(), bytes, start);
+            }
+            if hits.len() == ranges.len() {
+                return Ok(hits.into_iter().map(|(_, data)| data).collect());
+            }
         }
+        let missing;
+        let misses = if hits.is_empty() {
+            ranges
+        } else {
+            let mut positions = hits.iter().map(|(i, _)| *i).peekable();
+            missing = ranges
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| positions.next_if_eq(i).is_none())
+                .map(|(_, range)| range.clone())
+                .collect::<Vec<_>>();
+            &missing
+        };
         let _timer = READ_STAGE_ELAPSED
             .with_label_values(&["cache_miss_read"])
             .start_timer();
         let start = self.remote.as_ref().map(|_| Instant::now());
-        let data = fetch_byte_ranges(&fetcher.file_path, fetcher.object_store.clone(), ranges)
+        let data = fetch_byte_ranges(&fetcher.file_path, fetcher.object_store.clone(), misses)
             .await
             .context(OpenDalSnafu)?;
         if let (Some(metrics), Some(start)) = (&self.remote, start) {
-            metrics.lock().unwrap().record(ranges.len(), bytes, start);
+            metrics
+                .lock()
+                .unwrap()
+                .record(misses.len(), compute_total_range_size(misses).1, start);
         }
-        if let Some(file) = &fetcher.refill_pin
-            && let Some(cache) = fetcher.cache_strategy.write_cache()
-        {
-            cache.file_cache().refill_ranges(file, ranges, &data);
+        if let (Some(file), Some(cache)) = (&fetcher.refill_pin, cache) {
+            let size = file.meta_ref().file_size;
+            // Bound whole-file refill to twice the size of a single large miss.
+            if size > 0
+                && data
+                    .iter()
+                    .any(|b| b.len() > RANGE_WRITE_BUDGET && b.len() as u64 >= size.div_ceil(2))
+            {
+                cache.queue_download(
+                    key,
+                    fetcher.file_path.clone(),
+                    fetcher.object_store.clone(),
+                    size,
+                    Some(file.clone()),
+                );
+            } else {
+                cache.refill_ranges(file, misses, &data);
+            }
         }
-        Ok(data)
+        if hits.is_empty() {
+            return Ok(data);
+        }
+        let mut output = Vec::with_capacity(ranges.len());
+        let mut remote = data.into_iter();
+        for (position, bytes) in hits {
+            output.extend(remote.by_ref().take(position - output.len()));
+            output.push(bytes);
+        }
+        output.extend(remote);
+        Ok(output)
     }
 }
 
@@ -778,6 +831,95 @@ mod tests {
             fetcher.fetch_bytes_with_cache(&[0..3, 3..6]).await.unwrap(),
             vec![Bytes::from_static(b"rem"), Bytes::from_static(b"ote")]
         );
+    }
+
+    #[tokio::test]
+    async fn mixed_disk_ranges_fetch_only_misses_in_request_order() {
+        use crate::cache::CacheManager;
+        use crate::sst::file::FileMeta;
+        use crate::test_util::{TestEnv, new_noop_file_purger};
+        use common_base::readable_size::ReadableSize;
+        use common_test_util::temp_dir::create_temp_dir;
+        use object_store::services::{Fs, Memory};
+        use store_api::storage::{FileId, RegionId};
+
+        let env = TestEnv::new().await;
+        let dir = create_temp_dir("mixed-disk-ranges");
+        let local = ObjectStore::new(Fs::default().root(dir.path().to_str().unwrap())).unwrap();
+        let cache = env.create_write_cache(local, ReadableSize::mb(20)).await;
+        let files = cache.file_cache();
+        let id = RegionFileId::new(RegionId::new(1, 1), FileId::random());
+        let file = FileHandle::new(
+            FileMeta {
+                region_id: id.region_id(),
+                file_id: id.file_id(),
+                file_size: 8 << 20,
+                ..Default::default()
+            },
+            new_noop_file_purger(),
+        );
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let mut bytes = vec![0; 8 << 20];
+        bytes[1 << 20..2 << 20].fill(1);
+        bytes[3 << 20..5 << 20].fill(2);
+        store.write("mixed.parquet", bytes).await.unwrap();
+        let key = IndexKey::new(id.region_id(), id.file_id(), FileType::Parquet);
+        assert!(files.can_preload(key, file.meta_ref().file_size));
+        files.maybe_download_background(
+            key,
+            "mixed.parquet".into(),
+            store.clone(),
+            file.meta_ref().file_size,
+        );
+        let metrics = ParquetFetchMetrics::default();
+        let fetcher = SstParquetRangeFetcher::new(
+            id,
+            "mixed.parquet".into(),
+            store.clone(),
+            CacheStrategy::EnableAll(Arc::new(
+                CacheManager::builder().write_cache(Some(cache)).build(),
+            )),
+            Some(metrics.clone()),
+        )
+        .with_file_handle(&file);
+        let ranges = [3 << 20..5 << 20, 0..8192, 1 << 20..2 << 20];
+        let mut first = fetcher
+            .fetch_bytes_with_cache(&[ranges[0].clone(), ranges[2].clone()])
+            .await
+            .unwrap();
+        first.insert(1, Bytes::from(vec![0; 8192]));
+        let wait_for_range = |range: Range<u64>| {
+            let key = IndexKey::new(
+                id.region_id(),
+                id.file_id(),
+                FileType::ParquetRange(range.start, range.end),
+            );
+            let files = files.clone();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async move {
+                while !files.contains_key(&key) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+        };
+        wait_for_range(ranges[0].clone()).await.unwrap();
+        wait_for_range(ranges[2].clone()).await.unwrap();
+        // Leave only the new range on the remote. Refetching either hit must fail.
+        store.write("mixed.parquet", vec![0; 8192]).await.unwrap();
+        assert_eq!(
+            fetcher.fetch_bytes_with_cache(&ranges).await.unwrap(),
+            first
+        );
+        wait_for_range(ranges[1].clone()).await.unwrap();
+        assert!(!files.contains_key(&key));
+        store.delete("mixed.parquet").await.unwrap();
+        assert_eq!(
+            fetcher.fetch_bytes_with_cache(&ranges).await.unwrap(),
+            first
+        );
+        let data = metrics.data.lock().unwrap();
+        assert_eq!(data.page_size_to_fetch_write_cache, (6 << 20) + 8192);
+        assert_eq!(data.page_size_to_fetch_store, (3 << 20) + 8192);
+        assert_eq!(data.pages_to_fetch_store, 3);
     }
 
     #[tokio::test]
