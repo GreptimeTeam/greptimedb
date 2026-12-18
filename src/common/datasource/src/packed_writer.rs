@@ -343,11 +343,7 @@ impl PackedTableWriter {
             shared,
             name,
             path: format!("table-{id}.parquet"),
-            buffer: if ordinary {
-                Vec::new()
-            } else {
-                Vec::with_capacity(WRITE_BYTES)
-            },
+            buffer: Vec::new(),
             ordinary,
             standalone: None,
             written: Arc::default(),
@@ -363,6 +359,19 @@ impl PackedTableWriter {
     /// Parquet stream name, used as the object name when standalone and as an error label when packed.
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// Returns the encoded bytes this stream retains in memory until it finishes.
+    pub fn buffered_bytes(&self) -> usize {
+        match &self.standalone {
+            Some(upload) => upload_retained_bytes(
+                &upload.store,
+                upload.conditional,
+                upload.length,
+                upload.limits.part,
+            ),
+            None => self.buffer.capacity(),
+        }
     }
 
     pub(crate) async fn write(&mut self, bytes: Bytes) -> Result<()> {
@@ -382,6 +391,8 @@ impl PackedTableWriter {
             }
             upload.write(bytes).await?;
         } else {
+            // Amortized growth could retain twice the bytes of every open table.
+            self.buffer.reserve_exact(bytes.len());
             self.buffer.extend_from_slice(&bytes);
         }
         self.written.fetch_add(len, Ordering::Relaxed);
@@ -415,7 +426,7 @@ impl PackedTableWriter {
                 .append(
                     self.name.clone(),
                     // OpenDAL may retain each slice until the pack part fills.
-                    // Release the encoder's 8 MiB capacity before queuing it.
+                    // Release the buffer's spare capacity before queuing it.
                     Bytes::from(std::mem::take(&mut self.buffer).into_boxed_slice()),
                     rows,
                     token,
@@ -431,6 +442,37 @@ impl PackedTableWriter {
         }
         Ok(())
     }
+}
+
+/// Returns the bytes OpenDAL retains for an open upload of `length` bytes that
+/// has a concurrency of one. It queues the last part until more bytes arrive,
+/// and the backend holds back the parts before it: two for the resumable upload
+/// that GCS uses for conditional writes, one for every other multipart writer.
+///
+/// This bound assumes a streaming/multipart export backend (such as `fs`, `s3`,
+/// `gcs`, `azblob`, or `oss`); in-memory test backends like OpenDAL's `memory`
+/// service buffer the entire object until `close` and are not bounded by this
+/// estimate.
+///
+/// `secure_fs` reports the same scheme as OpenDAL's `fs`, so it is charged for a
+/// held part although it only keeps the tail of its last write.
+pub(crate) fn upload_retained_bytes(
+    store: &ObjectStore,
+    conditional: bool,
+    length: u64,
+    part: usize,
+) -> usize {
+    let part = part as u64;
+    let queued = match length % part {
+        0 => part,
+        tail => tail,
+    };
+    let held = if conditional && store.info().scheme() == "gcs" {
+        2 * part
+    } else {
+        part
+    };
+    length.min(queued + held) as usize
 }
 
 fn check_cancelled(token: Option<&CancellationToken>) -> Result<()> {
@@ -451,12 +493,16 @@ mod tests {
     use object_store::layers::mock::{
         Metadata, MockLayerBuilder, MockWriterFactory, ObservedWriter, WriterObservations, oio,
     };
+    use object_store::services;
+    use object_store::test_util::{MockHttpServer, http_response};
     use parquet::arrow::ParquetRecordBatchStreamBuilder;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
     use super::*;
     use crate::file_format::parquet::packed_reader::{PackReadWindows, PackedParquetReader};
-    use crate::parquet_writer::{ParquetFileWriter, ParquetWriterLimits};
+    use crate::parquet_writer::{
+        ParquetCreationPolicy, ParquetFileWriter, ParquetOutput, ParquetWriterLimits,
+    };
 
     #[tokio::test]
     async fn independent_streams_empty_and_spilled_roundtrip() {
@@ -577,6 +623,159 @@ mod tests {
                 arrow::compute::concat_batches(&expected.schema(), &actual).unwrap(),
                 expected
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn open_tables_retain_only_the_bytes_written() {
+        let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
+        let shared = PackedWriter::new(store).unwrap();
+        let mut table = PackedTableWriter::new(shared, "t".into(), 0, false);
+        assert_eq!(table.buffered_bytes(), 0);
+        // Amortized growth would double the buffer on the second write.
+        table.write(vec![0; 1000].into()).await.unwrap();
+        table.write(vec![0; 1].into()).await.unwrap();
+        assert_eq!(table.buffered_bytes(), 1001);
+    }
+
+    /// Counts the bytes of its allocation as live until the last reference drops.
+    struct LiveBytes(Vec<u8>, Arc<AtomicU64>);
+
+    impl LiveBytes {
+        fn allocate(len: usize, live: &Arc<AtomicU64>) -> Bytes {
+            live.fetch_add(len as u64, Ordering::SeqCst);
+            Bytes::from_owner(Self(vec![0; len], live.clone()))
+        }
+    }
+
+    impl AsRef<[u8]> for LiveBytes {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    impl Drop for LiveBytes {
+        fn drop(&mut self) {
+            self.1.fetch_sub(self.0.len() as u64, Ordering::SeqCst);
+        }
+    }
+
+    /// Serves the multipart uploads of S3 and the resumable uploads of GCS.
+    async fn upload_server() -> MockHttpServer {
+        MockHttpServer::start(|head| {
+            let header = |name: &str| {
+                head.lines().find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case(name)
+                        .then(|| value.trim().to_string())
+                })
+            };
+            if head.starts_with("POST") && head.contains("uploadType=resumable") {
+                let location = format!("http://{}/session", header("host").unwrap());
+                http_response("200 OK", &[("location", location)], "")
+            } else if let Some(range) = header("content-range") {
+                let end = range.split(['-', '/']).nth(1).unwrap();
+                let range = format!("bytes=0-{end}");
+                http_response("308 Permanent Redirect", &[("range", range)], "")
+            } else if head.starts_with("POST") {
+                let body = "<InitiateMultipartUploadResult><UploadId>id</UploadId>\
+                            </InitiateMultipartUploadResult>";
+                http_response("200 OK", &[], body)
+            } else {
+                http_response("200 OK", &[("etag", "\"etag\"".into())], "")
+            }
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn uploads_report_the_parts_their_backend_retains() {
+        let server = upload_server().await;
+        let endpoint = format!("http://127.0.0.1:{}", server.port);
+        let directory = common_test_util::temp_dir::create_temp_dir("upload-retention");
+        let gcs = ObjectStore::new(
+            services::Gcs::default()
+                .bucket("bucket")
+                .endpoint(&endpoint)
+                .skip_signature(),
+        )
+        .unwrap();
+        let s3 = ObjectStore::new(
+            services::S3::default()
+                .bucket("bucket")
+                .endpoint(&endpoint)
+                .region("region")
+                .skip_signature(),
+        )
+        .unwrap();
+        let fs = ObjectStore::new(services::Fs::default().root(directory.path().to_str().unwrap()))
+            .unwrap();
+
+        // Retained parts after 1, 2, 3, 4 and 5 written parts.
+        for (name, store, creation, retained_parts) in [
+            (
+                "conditional gcs",
+                &gcs,
+                ParquetCreationPolicy::IfNotExists,
+                [1, 2, 3, 3, 3],
+            ),
+            (
+                "gcs",
+                &gcs,
+                ParquetCreationPolicy::Overwrite,
+                [1, 2, 2, 2, 2],
+            ),
+            (
+                "conditional s3",
+                &s3,
+                ParquetCreationPolicy::IfNotExists,
+                [1, 2, 2, 2, 2],
+            ),
+            (
+                "conditional fs",
+                &fs,
+                ParquetCreationPolicy::IfNotExists,
+                [1, 2, 2, 2, 2],
+            ),
+        ] {
+            let live = Arc::new(AtomicU64::new(0));
+            let mut output = ParquetOutput::open(store.clone(), "file", 1, creation)
+                .await
+                .unwrap();
+            for parts in retained_parts {
+                output
+                    .write(LiveBytes::allocate(WRITE_BYTES, &live))
+                    .await
+                    .unwrap();
+                let expected = parts * WRITE_BYTES;
+                assert_eq!(output.buffered_bytes(), expected, "{name}");
+                // The HTTP client may release a sent body after its response arrives.
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while live.load(Ordering::SeqCst) != expected as u64 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{name} retains {live:?}, not {expected}"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn spilled_tables_report_conditional_gcs_parts() {
+        let server = upload_server().await;
+        let store = ObjectStore::new(
+            services::Gcs::default()
+                .bucket("bucket")
+                .endpoint(&format!("http://127.0.0.1:{}", server.port))
+                .skip_signature(),
+        )
+        .unwrap();
+        let shared = PackedWriter::new(store).unwrap();
+        let mut table = PackedTableWriter::new(shared, "t".into(), 0, true);
+        for parts in [1, 2, 3, 3] {
+            table.write(vec![0; WRITE_BYTES].into()).await.unwrap();
+            assert_eq!(table.buffered_bytes(), parts * WRITE_BYTES);
         }
     }
 
@@ -737,6 +936,114 @@ mod tests {
                     Bytes::from_static(b"winner")
                 );
             }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum CancelIndex {
+        BeforeClose,
+        AfterClose,
+    }
+
+    struct CancellingWriter {
+        writer: ObservedWriter,
+        token: CancellationToken,
+        cancel: CancelIndex,
+        arrays: usize,
+    }
+
+    impl oio::Write for CancellingWriter {
+        async fn write(&mut self, bytes: object_store::Buffer) -> object_store::Result<()> {
+            // The `tables` array is the second and last one, so its end follows the
+            // last check before the one that guards the close.
+            self.arrays += usize::from(bytes.to_bytes().as_ref() == b"]");
+            if self.cancel == CancelIndex::BeforeClose && self.arrays == 2 {
+                self.token.cancel();
+            }
+            self.writer.write(bytes).await
+        }
+
+        async fn close(&mut self) -> object_store::Result<Metadata> {
+            let metadata = self.writer.close().await?;
+            self.token.cancel();
+            Ok(metadata)
+        }
+
+        async fn abort(&mut self) -> object_store::Result<()> {
+            self.writer.abort().await
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_around_index_close_removes_only_an_unpublished_index() {
+        for cancel in [CancelIndex::BeforeClose, CancelIndex::AfterClose] {
+            let directory = common_test_util::temp_dir::create_temp_dir("packed-index-cancel");
+            let observations = Arc::new(std::sync::Mutex::new(WriterObservations::default()));
+            let token = CancellationToken::new();
+            let factory: MockWriterFactory = Arc::new({
+                let observations = Arc::downgrade(&observations);
+                let token = token.clone();
+                move |path, _, writer| {
+                    if path.trim_start_matches('/') != PACK_INDEX_FILE {
+                        return writer;
+                    }
+                    Box::new(CancellingWriter {
+                        writer: ObservedWriter::new(writer, observations.upgrade().unwrap()),
+                        token: token.clone(),
+                        cancel,
+                        arrays: 0,
+                    })
+                }
+            });
+            let store = object_store::secure_fs::SecureFsRoot::open(directory.path())
+                .unwrap()
+                .build_operator()
+                .layer(
+                    MockLayerBuilder::default()
+                        .writer_factory(factory)
+                        .build()
+                        .unwrap(),
+                );
+            // Parts of one byte submit the index while it is written.
+            let limits = UploadLimits {
+                part: 1,
+                object: 1024,
+            };
+            let shared = PackedWriter::with_limits(store.clone(), limits);
+            let mut table = PackedTableWriter::new(shared.clone(), "t".into(), 0, false);
+            table.write(Bytes::from_static(&[7; 12])).await.unwrap();
+            table.finish(1, None).await.unwrap();
+
+            let error = shared.finish(&token).await.unwrap_err();
+            assert!(
+                matches!(error, error::Error::ParquetWriteCancelled { .. }),
+                "{error:?}"
+            );
+            {
+                let observations = observations.lock().unwrap();
+                let calls = (observations.close_calls, observations.abort_calls);
+                match cancel {
+                    CancelIndex::BeforeClose => assert_eq!(calls, (0, 1)),
+                    CancelIndex::AfterClose => assert_eq!(calls, (1, 0)),
+                }
+            }
+            match cancel {
+                CancelIndex::BeforeClose => assert!(!store.exists(PACK_INDEX_FILE).await.unwrap()),
+                CancelIndex::AfterClose => {
+                    let index = store.read(PACK_INDEX_FILE).await.unwrap().to_bytes();
+                    let index: PackIndex = serde_json::from_slice(&index).unwrap();
+                    index.validate_membership(["t"]).unwrap();
+                }
+            }
+
+            // Neither the index writer nor a lock outlives the failed finish.
+            assert_eq!(Arc::strong_count(&observations), 1);
+            assert!(shared.index.try_lock().is_ok());
+            shared.abort().await.unwrap();
+            assert_eq!(
+                store.read("pack-000000.bin").await.unwrap().to_bytes(),
+                Bytes::from_static(&[7; 12])
+            );
         }
     }
 

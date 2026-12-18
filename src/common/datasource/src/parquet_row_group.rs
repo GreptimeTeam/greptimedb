@@ -1,0 +1,941 @@
+// Copyright 2023 Greptime Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Parquet files whose row groups are encoded independently of the file.
+//!
+//! A [`RowGroupEncoder`] encodes row groups on any thread and in any order. The
+//! [`RowGroupFile`] it was opened with splices them in ordinal order, so an open
+//! file holds no encoder. The output is identical to
+//! [`ParquetFileWriter`](crate::parquet_writer::ParquetFileWriter)'s for the same
+//! row groups.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::sync::Arc;
+
+use arrow::datatypes::SchemaRef;
+use arrow::record_batch::RecordBatch;
+use bytes::Bytes;
+use object_store::ObjectStore;
+use parquet::arrow::arrow_writer::{
+    ArrowColumnChunk, ArrowRowGroupWriterFactory, InMemoryPageStore, PageKey, PageStore,
+    PageStoreArgs, PageStoreFactory, compute_leaves,
+};
+use parquet::errors::ParquetError;
+use parquet::file::writer::SerializedFileWriter;
+use snafu::{IntoError, ResultExt, ensure};
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{self, Result};
+use crate::packed_writer::{PackedTableWriter, WRITE_BYTES};
+use crate::parquet_writer::{
+    ParquetCreationPolicy, ParquetOutput, ParquetWriterLimits, build_encoder, check_cancelled,
+};
+
+/// One encoded row group, ready to be pushed into its [`RowGroupFile`].
+pub struct EncodedRowGroup {
+    /// Position of the row group in its file.
+    pub ordinal: usize,
+    pub rows: u64,
+    /// Column chunks in leaf order.
+    pub chunks: Vec<ArrowColumnChunk>,
+    /// Encoded size of all column chunks, which is also the memory their pages use.
+    pub encoded_bytes: usize,
+}
+
+/// Encodes row groups of one file. Clones share the same immutable state.
+#[derive(Clone)]
+pub struct RowGroupEncoder {
+    factory: Arc<ArrowRowGroupWriterFactory>,
+    schema: SchemaRef,
+    path: Arc<str>,
+    limits: Option<ParquetWriterLimits>,
+}
+
+impl RowGroupEncoder {
+    /// Returns the path of the file, used as an error label.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Encodes `batches` as the row group at `ordinal`. This is CPU-bound, so
+    /// async callers run it on a blocking runtime.
+    pub fn encode(
+        &self,
+        ordinal: usize,
+        batches: Vec<RecordBatch>,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<EncodedRowGroup> {
+        let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+        ensure!(
+            self.limits
+                .is_none_or(|limits| rows <= limits.row_group_rows),
+            error::ParquetWriterResourceSnafu {
+                reason: "Parquet row group exceeds its row limit"
+            }
+        );
+        let mut writers = self
+            .factory
+            .create_column_writers(ordinal)
+            .context(error::WriteParquetSnafu { path: &*self.path })?;
+        for batch in batches {
+            ensure!(
+                batch.num_columns() == self.schema.fields().len(),
+                error::InvalidRowGroupSnafu {
+                    path: &*self.path,
+                    reason: format!(
+                        "expected {} columns, got {}",
+                        self.schema.fields().len(),
+                        batch.num_columns()
+                    ),
+                }
+            );
+            let mut writers = writers.iter_mut();
+            for (field, column) in self.schema.fields().iter().zip(batch.columns()) {
+                ensure!(
+                    field.is_nullable() || column.logical_null_count() == 0,
+                    error::InvalidRowGroupSnafu {
+                        path: &*self.path,
+                        reason: format!("column '{}' is not nullable", field.name()),
+                    }
+                );
+                let leaves = compute_leaves(field, column)
+                    .context(error::WriteParquetSnafu { path: &*self.path })?;
+                for (leaf, writer) in leaves.iter().zip(&mut writers) {
+                    check_cancelled(cancellation)?;
+                    writer
+                        .write(leaf)
+                        .context(error::WriteParquetSnafu { path: &*self.path })?;
+                }
+            }
+        }
+        let mut chunks = Vec::with_capacity(writers.len());
+        let mut encoded_bytes = 0;
+        for writer in writers {
+            check_cancelled(cancellation)?;
+            let chunk = writer
+                .close()
+                .context(error::WriteParquetSnafu { path: &*self.path })?;
+            encoded_bytes += chunk.close().bytes_written as usize;
+            chunks.push(chunk);
+        }
+        Ok(EncodedRowGroup {
+            ordinal,
+            rows: rows as u64,
+            chunks,
+            encoded_bytes,
+        })
+    }
+}
+
+/// Assembles encoded row groups into one Parquet file.
+///
+/// Callers must await each operation before aborting. After a failed write the
+/// file can only be aborted.
+pub struct RowGroupFile {
+    /// Taken while bytes are in flight, so an interrupted write cannot be published.
+    file_writer: Option<SerializedFileWriter<PartBuffer>>,
+    output: ParquetOutput,
+    limits: Option<ParquetWriterLimits>,
+    next_ordinal: usize,
+    /// Row groups waiting for an earlier ordinal.
+    pending: BTreeMap<usize, EncodedRowGroup>,
+    max_pending_reorders: usize,
+    rows: u64,
+}
+
+impl RowGroupFile {
+    /// Opens a file in a request-owned pack or standalone destination.
+    pub fn open_packed(
+        schema: SchemaRef,
+        limits: Option<ParquetWriterLimits>,
+        max_pending_reorders: usize,
+        packed: PackedTableWriter,
+    ) -> Result<(Self, RowGroupEncoder)> {
+        let (file_writer, encoder) = build_row_group_encoder(schema, limits, packed.path())?;
+        let output = ParquetOutput::packed(packed);
+        Ok((
+            Self::new(file_writer, output, limits, max_pending_reorders),
+            encoder,
+        ))
+    }
+
+    /// Opens a file at `path`. A conditional policy requires that the caller
+    /// verified backend support.
+    pub async fn open_with_creation(
+        schema: SchemaRef,
+        store: ObjectStore,
+        path: &str,
+        limits: Option<ParquetWriterLimits>,
+        max_pending_reorders: usize,
+        creation: ParquetCreationPolicy,
+    ) -> Result<(Self, RowGroupEncoder)> {
+        let (file_writer, encoder) = build_row_group_encoder(schema, limits, path)?;
+        let output = ParquetOutput::open(store, path, 1, creation).await?;
+        Ok((
+            Self::new(file_writer, output, limits, max_pending_reorders),
+            encoder,
+        ))
+    }
+
+    fn new(
+        file_writer: SerializedFileWriter<PartBuffer>,
+        output: ParquetOutput,
+        limits: Option<ParquetWriterLimits>,
+        max_pending_reorders: usize,
+    ) -> Self {
+        Self {
+            file_writer: Some(file_writer),
+            output,
+            limits,
+            next_ordinal: 0,
+            pending: BTreeMap::new(),
+            max_pending_reorders,
+            rows: 0,
+        }
+    }
+
+    /// Returns the ordinal of the next row group to append. A producer that only
+    /// encodes ordinals up to `next_ordinal() + max_pending_reorders` never
+    /// exceeds the reorder limit.
+    pub fn next_ordinal(&self) -> usize {
+        self.next_ordinal
+    }
+
+    /// Appends `group` and any pending successors, or holds it until its
+    /// predecessors arrive. Returns the encoded bytes the file now retains in
+    /// memory, including pending row groups and unfinished upload parts.
+    ///
+    /// A rejected ordinal leaves the file unchanged.
+    pub async fn push_encoded(
+        &mut self,
+        group: EncodedRowGroup,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<usize> {
+        check_cancelled(cancellation)?;
+        self.validate_ordinal(group.ordinal)?;
+        self.pending.insert(group.ordinal, group);
+        while let Some(group) = self.pending.remove(&self.next_ordinal) {
+            let rows = group.rows;
+            self.write_with(move |file_writer| append_row_group(file_writer, group))
+                .await?;
+            self.rows += rows;
+            self.next_ordinal += 1;
+            check_cancelled(cancellation)?;
+        }
+        let pending = self
+            .pending
+            .values()
+            .map(|group| group.encoded_bytes)
+            .sum::<usize>();
+        Ok(pending + self.output.buffered_bytes())
+    }
+
+    /// Writes the footer and closes the file. Fails if a row group is missing.
+    /// Retains the handle for [`Self::abort`] on error.
+    pub async fn finish(&mut self, cancellation: Option<&CancellationToken>) -> Result<()> {
+        check_cancelled(cancellation)?;
+        ensure!(
+            self.pending.is_empty(),
+            error::InvalidRowGroupSnafu {
+                path: self.output.path(),
+                reason: format!("row group {} is missing", self.next_ordinal),
+            }
+        );
+        self.write_with(|file_writer| file_writer.finish().map(drop))
+            .await?;
+        self.file_writer = None;
+        check_cancelled(cancellation)?;
+        self.output.close(self.rows, cancellation).await
+    }
+
+    /// Aborts after all in-flight operations complete, like
+    /// [`ParquetFileWriter::abort`](crate::parquet_writer::ParquetFileWriter::abort).
+    pub async fn abort(self) -> Result<()> {
+        self.output.abort().await
+    }
+
+    fn validate_ordinal(&self, ordinal: usize) -> Result<()> {
+        if self.file_writer.is_none() {
+            return Err(error::WriteParquetSnafu {
+                path: self.output.path(),
+            }
+            .into_error(ParquetError::General("Parquet writer is closed".into())));
+        }
+        ensure!(
+            self.limits
+                .is_none_or(|limits| ordinal < limits.max_row_groups),
+            error::ParquetWriterResourceSnafu {
+                reason: "Parquet row-group metadata budget exceeded"
+            }
+        );
+        ensure!(
+            ordinal >= self.next_ordinal && !self.pending.contains_key(&ordinal),
+            error::InvalidRowGroupSnafu {
+                path: self.output.path(),
+                reason: format!("duplicate row group {ordinal}"),
+            }
+        );
+        ensure!(
+            ordinal == self.next_ordinal || self.pending.len() < self.max_pending_reorders,
+            error::ParquetWriterResourceSnafu {
+                reason: "Parquet row-group reorder limit exceeded"
+            }
+        );
+        Ok(())
+    }
+
+    /// Runs `splice` on the blocking runtime, then writes the parts it produced.
+    async fn write_with(
+        &mut self,
+        splice: impl FnOnce(&mut SerializedFileWriter<PartBuffer>) -> parquet::errors::Result<()>
+        + Send
+        + 'static,
+    ) -> Result<()> {
+        let mut file_writer = self.file_writer.take().ok_or_else(|| {
+            error::WriteParquetSnafu {
+                path: self.output.path(),
+            }
+            .into_error(ParquetError::General("Parquet writer is closed".into()))
+        })?;
+        let (file_writer, parts) = common_runtime::spawn_blocking_global(move || {
+            splice(&mut file_writer)?;
+            let parts = file_writer.inner_mut().take_parts();
+            Ok((file_writer, parts))
+        })
+        .await
+        .context(error::JoinHandleSnafu)?
+        .context(error::WriteParquetSnafu {
+            path: self.output.path(),
+        })?;
+        for part in parts {
+            self.output.write(part).await?;
+        }
+        self.file_writer = Some(file_writer);
+        Ok(())
+    }
+}
+
+/// Collects a Parquet stream split at upload part boundaries. Each piece owns its
+/// allocation, so a part the upload retains never pins a whole row group.
+#[derive(Default)]
+struct PartBuffer {
+    parts: Vec<Vec<u8>>,
+    /// Length of the stream, including parts already taken.
+    written: usize,
+}
+
+impl PartBuffer {
+    fn take_parts(&mut self) -> Vec<Bytes> {
+        std::mem::take(&mut self.parts)
+            .into_iter()
+            .map(|part| part.into_boxed_slice().into())
+            .collect()
+    }
+}
+
+impl Write for PartBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let filled = self.written % WRITE_BYTES;
+        let room = WRITE_BYTES - filled;
+        let bytes = &bytes[..bytes.len().min(room)];
+        match self.parts.last_mut() {
+            Some(part) if filled > 0 => {
+                if part.capacity() - part.len() < bytes.len() {
+                    // Plain amortized growth could almost double a full part.
+                    part.reserve_exact(part.len().max(bytes.len()).min(room));
+                }
+                part.extend_from_slice(bytes);
+            }
+            _ => self.parts.push(bytes.to_vec()),
+        }
+        self.written += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Stores each page in an allocation of its own size. Parquet allocates a
+/// compressed dictionary page for its uncompressed size, and a page header for
+/// 1 KiB, and would retain the unused capacity.
+#[derive(Debug, Default)]
+struct CompactPageStore(InMemoryPageStore);
+
+impl PageStore for CompactPageStore {
+    fn put(&mut self, page: Bytes) -> parquet::errors::Result<PageKey> {
+        self.0.put(Bytes::copy_from_slice(&page))
+    }
+
+    fn take(&mut self, key: PageKey) -> parquet::errors::Result<Bytes> {
+        self.0.take(key)
+    }
+
+    fn memory_size(&self) -> usize {
+        self.0.memory_size()
+    }
+}
+
+#[derive(Debug)]
+struct CompactPageStoreFactory;
+
+impl PageStoreFactory for CompactPageStoreFactory {
+    fn create(&self, _args: &PageStoreArgs<'_>) -> parquet::errors::Result<Box<dyn PageStore>> {
+        Ok(Box::<CompactPageStore>::default())
+    }
+}
+
+fn build_row_group_encoder(
+    schema: SchemaRef,
+    limits: Option<ParquetWriterLimits>,
+    path: &str,
+) -> Result<(SerializedFileWriter<PartBuffer>, RowGroupEncoder)> {
+    let (file_writer, factory) = build_encoder(schema.clone(), limits, path)?
+        .into_serialized_writer()
+        .context(error::WriteParquetSnafu { path })?;
+    let encoder = RowGroupEncoder {
+        factory: Arc::new(factory.with_page_store_factory(Arc::new(CompactPageStoreFactory))),
+        schema,
+        path: path.into(),
+        limits,
+    };
+    Ok((file_writer, encoder))
+}
+
+/// Splices `group` into the file, releasing each page once it is copied.
+fn append_row_group(
+    file_writer: &mut SerializedFileWriter<PartBuffer>,
+    group: EncodedRowGroup,
+) -> parquet::errors::Result<()> {
+    let mut row_group = file_writer.next_row_group()?;
+    for chunk in group.chunks {
+        chunk.append_to_row_group(&mut row_group)?;
+    }
+    row_group.close()?;
+    // The writer buffers small writes, which would hide them from the caller.
+    file_writer.flush()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use arrow::array::{
+        Array, ArrayRef, DictionaryArray, Int64Array, StringArray, TimestampMillisecondArray,
+    };
+    use arrow::datatypes::{DataType, Field, Schema, TimeUnit, UInt32Type};
+    use object_store::layers::mock::{
+        Metadata, MockLayerBuilder, MockWriterFactory, ObservedWriter, WriterObservations, oio,
+    };
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    use super::*;
+    use crate::packed_snapshot::{ObjectKind, PACK_INDEX_FILE, PackIndex};
+    use crate::packed_writer::{PackedWriter, PackedWriterRef};
+    use crate::parquet_writer::ParquetFileWriter;
+
+    const ROWS: usize = 100;
+
+    fn limits() -> ParquetWriterLimits {
+        ParquetWriterLimits {
+            row_group_rows: ROWS,
+            flush_threshold_bytes: usize::MAX,
+            max_row_groups: 8,
+        }
+    }
+
+    fn schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("host", DataType::Utf8, true),
+            Field::new("value", DataType::Int64, true),
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+        ]))
+    }
+
+    /// Returns the rows of one row group, with the tag as a dictionary like a
+    /// Metric scan returns it or as the plain strings a reader returns.
+    fn batch(group: usize, dictionary: bool) -> RecordBatch {
+        let rows = group * ROWS..(group + 1) * ROWS;
+        let hosts = rows
+            .clone()
+            .map(|row| (row % 7 != 0).then(|| format!("host-{}", row % 5)))
+            .collect::<Vec<_>>();
+        let hosts = hosts.iter().map(Option::as_deref);
+        let (hosts, data_type): (ArrayRef, _) = if dictionary {
+            let array = hosts.collect::<DictionaryArray<UInt32Type>>();
+            let data_type = array.data_type().clone();
+            (Arc::new(array), data_type)
+        } else {
+            (Arc::new(hosts.collect::<StringArray>()), DataType::Utf8)
+        };
+        let mut fields = schema().fields().to_vec();
+        fields[0] = Arc::new(Field::new("host", data_type, true));
+        RecordBatch::try_new(
+            Arc::new(Schema::new(fields)),
+            vec![
+                hosts,
+                Arc::new(
+                    rows.clone()
+                        .map(|row| (row % 3 != 0).then_some(row as i64))
+                        .collect::<Int64Array>(),
+                ),
+                Arc::new(TimestampMillisecondArray::from_iter_values(
+                    rows.map(|row| row as i64),
+                )),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// Returns a row group of incompressible values, about 8 bytes per row.
+    fn random_batch(rows: usize) -> RecordBatch {
+        let mut state = 17u64;
+        let values = (0..rows).map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as i64
+        });
+        let values = Arc::new(Int64Array::from_iter_values(values)) as ArrayRef;
+        RecordBatch::try_from_iter([("value", values)]).unwrap()
+    }
+
+    fn read(bytes: Bytes) -> (usize, Vec<RecordBatch>) {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+        let row_groups = reader.metadata().num_row_groups();
+        let batches = reader
+            .build()
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        (row_groups, batches)
+    }
+
+    fn memory_store() -> ObjectStore {
+        ObjectStore::new(object_store::services::Memory::default()).unwrap()
+    }
+
+    async fn open(
+        store: &ObjectStore,
+        max_pending_reorders: usize,
+    ) -> (RowGroupFile, RowGroupEncoder) {
+        RowGroupFile::open_with_creation(
+            schema(),
+            store.clone(),
+            "file.parquet",
+            Some(limits()),
+            max_pending_reorders,
+            ParquetCreationPolicy::Overwrite,
+        )
+        .await
+        .unwrap()
+    }
+
+    fn open_table(
+        shared: &PackedWriterRef,
+        id: u32,
+        schema: SchemaRef,
+    ) -> (RowGroupFile, RowGroupEncoder) {
+        let table = PackedTableWriter::new(shared.clone(), format!("t{id}"), id, false);
+        RowGroupFile::open_packed(schema, None, 4, table).unwrap()
+    }
+
+    /// Returns the Parquet stream and the object kind of every table.
+    async fn finish_pack(
+        store: &ObjectStore,
+        shared: &PackedWriterRef,
+    ) -> Vec<(ObjectKind, Bytes)> {
+        shared.finish(&CancellationToken::new()).await.unwrap();
+        let index = store.read(PACK_INDEX_FILE).await.unwrap().to_bytes();
+        let index: PackIndex = serde_json::from_slice(&index).unwrap();
+        let mut tables = Vec::new();
+        for table in &index.tables {
+            let object = index
+                .objects
+                .iter()
+                .find(|object| object.path == table.object)
+                .unwrap();
+            let bytes = store.read(&table.object).await.unwrap().to_bytes();
+            let bytes = bytes.slice(table.offset as usize..(table.offset + table.length) as usize);
+            let (_, batches) = read(bytes.clone());
+            let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+            assert_eq!(table.row_count, rows as u64);
+            tables.push((object.kind, bytes));
+        }
+        tables
+    }
+
+    #[tokio::test]
+    async fn out_of_order_row_groups_match_the_sequential_writer() {
+        let store = memory_store();
+        let mut sequential = ParquetFileWriter::open(
+            schema(),
+            store.clone(),
+            "sequential.parquet",
+            1,
+            Some(limits()),
+        )
+        .await
+        .unwrap();
+        for group in 0..3 {
+            sequential.write(batch(group, true), None).await.unwrap();
+        }
+        sequential.finish(None).await.unwrap();
+
+        let (mut file, encoder) = open(&store, 1).await;
+        for ordinal in [2, 0, 1] {
+            // A row group may arrive as several batches.
+            let rows = batch(ordinal, true);
+            let batches = vec![rows.slice(0, 30), rows.slice(30, ROWS - 30)];
+            let group = encoder.encode(ordinal, batches, None).unwrap();
+            file.push_encoded(group, None).await.unwrap();
+        }
+        assert_eq!(file.next_ordinal(), 3);
+        file.finish(None).await.unwrap();
+
+        let bytes = store.read("file.parquet").await.unwrap().to_bytes();
+        let expected = store.read("sequential.parquet").await.unwrap().to_bytes();
+        assert!(bytes == expected, "files differ");
+        let (row_groups, actual) = read(bytes);
+        assert_eq!(row_groups, 3);
+        let expected = [0, 1, 2].map(|group| batch(group, false));
+        assert_eq!(
+            arrow::compute::concat_batches(&schema(), &actual).unwrap(),
+            arrow::compute::concat_batches(&schema(), &expected).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_files_are_readable() {
+        let store = memory_store();
+        let (mut file, _) = open(&store, 0).await;
+        file.finish(None).await.unwrap();
+        let bytes = store.read("file.parquet").await.unwrap().to_bytes();
+        assert_eq!(read(bytes), (0, vec![]));
+
+        let shared = PackedWriter::new(store.clone()).unwrap();
+        let (mut file, _) = open_table(&shared, 0, schema());
+        file.finish(None).await.unwrap();
+        let tables = finish_pack(&store, &shared).await;
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].0, ObjectKind::Pack);
+        assert_eq!(read(tables[0].1.clone()), (0, vec![]));
+    }
+
+    #[tokio::test]
+    async fn packed_files_spill_past_one_part_and_report_retained_bytes() {
+        let observations = Arc::new(Mutex::new(WriterObservations::default()));
+        let factory: MockWriterFactory = Arc::new({
+            let observations = observations.clone();
+            move |_, _, writer| Box::new(ObservedWriter::new(writer, observations.clone()))
+        });
+        let store = memory_store().layer(
+            MockLayerBuilder::default()
+                .writer_factory(factory)
+                .build()
+                .unwrap(),
+        );
+        let uploaded = || {
+            observations
+                .lock()
+                .unwrap()
+                .write_sizes
+                .iter()
+                .sum::<usize>()
+        };
+        let shared = PackedWriter::new(store.clone()).unwrap();
+        let group = random_batch(400_000);
+
+        let (mut small, encoder) = open_table(&shared, 0, group.schema());
+        let encoded = encoder.encode(0, vec![group.clone()], None).unwrap();
+        let small_bytes = encoded.encoded_bytes;
+        assert!(small_bytes < WRITE_BYTES);
+        let retained = small.push_encoded(encoded, None).await.unwrap();
+        assert!((small_bytes..small_bytes + 64).contains(&retained));
+        small.finish(None).await.unwrap();
+
+        let (mut large, encoder) = open_table(&shared, 1, group.schema());
+        // A held row group counts as retained.
+        let encoded = encoder.encode(1, vec![group.clone()], None).unwrap();
+        assert_eq!(
+            large.push_encoded(encoded, None).await.unwrap(),
+            small_bytes
+        );
+        assert_eq!(uploaded(), 0);
+        let mut retained = 0;
+        for ordinal in [0, 2, 3, 4, 5, 6, 7] {
+            let encoded = encoder.encode(ordinal, vec![group.clone()], None).unwrap();
+            retained = large.push_encoded(encoded, None).await.unwrap();
+        }
+        // The upload queues the last part and may hold back the one before it.
+        let uploaded_bytes = uploaded();
+        assert!(uploaded_bytes >= 2 * WRITE_BYTES);
+        assert_eq!(uploaded_bytes % WRITE_BYTES, 0);
+        let held = 8 * small_bytes - uploaded_bytes + WRITE_BYTES;
+        assert!((held..held + 64).contains(&retained), "{retained} {held}");
+        large.finish(None).await.unwrap();
+
+        let tables = finish_pack(&store, &shared).await;
+        assert_eq!(tables[0].0, ObjectKind::Pack);
+        assert_eq!(read(tables[0].1.clone()).0, 1);
+        assert_eq!(tables[1].0, ObjectKind::Parquet);
+        let (row_groups, actual) = read(tables[1].1.clone());
+        assert_eq!(row_groups, 8);
+        let expected = vec![group.clone(); 8];
+        assert!(
+            arrow::compute::concat_batches(&group.schema(), &actual).unwrap()
+                == arrow::compute::concat_batches(&group.schema(), &expected).unwrap()
+        );
+        assert!(
+            observations
+                .lock()
+                .unwrap()
+                .write_sizes
+                .iter()
+                .all(|size| *size <= WRITE_BYTES)
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_ordinals_are_rejected_without_losing_the_file() {
+        let store = memory_store();
+        let (mut file, encoder) = open(&store, 2).await;
+        let encode = |ordinal| encoder.encode(ordinal, vec![batch(0, true)], None).unwrap();
+        for ordinal in [1, 2] {
+            file.push_encoded(encode(ordinal), None).await.unwrap();
+        }
+        // The window holds two row groups.
+        let error = file.push_encoded(encode(3), None).await.unwrap_err();
+        assert!(matches!(error, error::Error::ParquetWriterResource { .. }));
+        let error = file.push_encoded(encode(2), None).await.unwrap_err();
+        assert!(matches!(error, error::Error::InvalidRowGroup { .. }));
+        let error = file.finish(None).await.unwrap_err();
+        assert!(matches!(error, error::Error::InvalidRowGroup { .. }));
+
+        // The missing ordinal is accepted while the window is full.
+        file.push_encoded(encode(0), None).await.unwrap();
+        let error = file.push_encoded(encode(0), None).await.unwrap_err();
+        assert!(matches!(error, error::Error::InvalidRowGroup { .. }));
+        let error = file
+            .push_encoded(encode(limits().max_row_groups), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, error::Error::ParquetWriterResource { .. }));
+        file.finish(None).await.unwrap();
+        let error = file.push_encoded(encode(4), None).await.unwrap_err();
+        assert!(matches!(error, error::Error::WriteParquet { .. }));
+        let bytes = store.read("file.parquet").await.unwrap().to_bytes();
+        assert_eq!(read(bytes).0, 3);
+    }
+
+    #[tokio::test]
+    async fn encoder_rejects_row_groups_the_file_cannot_hold() {
+        let (_file, encoder) = open(&memory_store(), 0).await;
+        let batches = vec![batch(0, true), batch(1, true).slice(0, 1)];
+        assert!(matches!(
+            encoder.encode(0, batches, None),
+            Err(error::Error::ParquetWriterResource { .. })
+        ));
+        let batch = batch(0, true).project(&[0, 1]).unwrap();
+        assert!(matches!(
+            encoder.encode(0, vec![batch], None),
+            Err(error::Error::InvalidRowGroup { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn encoder_rejects_logical_nulls_for_non_nullable_fields() {
+        use arrow::array::{Array, DictionaryArray, StringArray, UInt32Array};
+        use arrow::datatypes::{DataType, Field};
+
+        // Nullable primitive column containing a null is rejected for a required field,
+        // while a nullable column with no nulls is accepted.
+        let required_int_schema =
+            Arc::new(Schema::new(vec![Field::new("ts", DataType::Int64, false)]));
+        let (_file, encoder) = RowGroupFile::open_with_creation(
+            required_int_schema,
+            memory_store(),
+            "req_int.parquet",
+            None,
+            0,
+            ParquetCreationPolicy::Overwrite,
+        )
+        .await
+        .unwrap();
+        let nullable_int_schema =
+            Arc::new(Schema::new(vec![Field::new("ts", DataType::Int64, true)]));
+        let batch_with_null = RecordBatch::try_new(
+            nullable_int_schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![Some(1), None])) as ArrayRef],
+        )
+        .unwrap();
+        assert!(matches!(
+            encoder.encode(0, vec![batch_with_null], None),
+            Err(error::Error::InvalidRowGroup { .. })
+        ));
+        let batch_without_null = RecordBatch::try_new(
+            nullable_int_schema,
+            vec![Arc::new(Int64Array::from(vec![Some(1), Some(2)])) as ArrayRef],
+        )
+        .unwrap();
+        encoder.encode(0, vec![batch_without_null], None).unwrap();
+
+        // Dictionary column with non-null keys referencing a null value (null_count == 0,
+        // logical_null_count == 1) is also rejected for a required field.
+        let required_dict_schema = Arc::new(Schema::new(vec![Field::new(
+            "tag",
+            DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8)),
+            false,
+        )]));
+        let (_file, encoder) = RowGroupFile::open_with_creation(
+            required_dict_schema,
+            memory_store(),
+            "req_dict.parquet",
+            None,
+            0,
+            ParquetCreationPolicy::Overwrite,
+        )
+        .await
+        .unwrap();
+        let dict_with_null_value = DictionaryArray::try_new(
+            UInt32Array::from(vec![0u32, 1u32]),
+            Arc::new(StringArray::from(vec![Some("ok"), None])) as ArrayRef,
+        )
+        .unwrap();
+        assert_eq!(dict_with_null_value.null_count(), 0);
+        assert_eq!(dict_with_null_value.logical_null_count(), 1);
+        let nullable_dict_schema = Arc::new(Schema::new(vec![Field::new(
+            "tag",
+            dict_with_null_value.data_type().clone(),
+            true,
+        )]));
+        let dict_batch = RecordBatch::try_new(
+            nullable_dict_schema,
+            vec![Arc::new(dict_with_null_value) as ArrayRef],
+        )
+        .unwrap();
+        assert!(matches!(
+            encoder.encode(0, vec![dict_batch], None),
+            Err(error::Error::InvalidRowGroup { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancelled_files_abort_without_output() {
+        let directory = common_test_util::temp_dir::create_temp_dir("cancelled-row-groups");
+        let store = object_store::secure_fs::SecureFsRoot::open(directory.path())
+            .unwrap()
+            .build_operator();
+        let token = CancellationToken::new();
+        let (mut file, encoder) = open(&store, 1).await;
+        let group = encoder
+            .encode(0, vec![batch(0, true)], Some(&token))
+            .unwrap();
+        file.push_encoded(group, Some(&token)).await.unwrap();
+        let group = encoder.encode(1, vec![batch(1, true)], None).unwrap();
+
+        token.cancel();
+        assert!(matches!(
+            encoder.encode(2, vec![batch(2, true)], Some(&token)),
+            Err(error::Error::ParquetWriteCancelled {})
+        ));
+        assert!(matches!(
+            file.push_encoded(group, Some(&token)).await,
+            Err(error::Error::ParquetWriteCancelled {})
+        ));
+        assert!(matches!(
+            file.finish(Some(&token)).await,
+            Err(error::Error::ParquetWriteCancelled {})
+        ));
+        file.abort().await.unwrap();
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    struct FailFirstWrite(Option<object_store::Error>, oio::Writer);
+
+    impl oio::Write for FailFirstWrite {
+        async fn write(&mut self, bytes: object_store::Buffer) -> object_store::Result<()> {
+            match self.0.take() {
+                Some(error) => Err(error),
+                None => self.1.write(bytes).await,
+            }
+        }
+
+        async fn close(&mut self) -> object_store::Result<Metadata> {
+            self.1.close().await
+        }
+
+        async fn abort(&mut self) -> object_store::Result<()> {
+            self.1.abort().await
+        }
+    }
+
+    #[tokio::test]
+    async fn file_with_a_failed_write_cannot_be_published() {
+        let directory = common_test_util::temp_dir::create_temp_dir("failed-row-groups");
+        let factory: MockWriterFactory = Arc::new(|_, _, writer| {
+            let error = object_store::Error::new(
+                object_store::ErrorKind::Unexpected,
+                "injected write failure",
+            );
+            Box::new(FailFirstWrite(Some(error), writer))
+        });
+        let store = object_store::secure_fs::SecureFsRoot::open(directory.path())
+            .unwrap()
+            .build_operator()
+            .layer(
+                MockLayerBuilder::default()
+                    .writer_factory(factory)
+                    .build()
+                    .unwrap(),
+            );
+        let group = random_batch(400_000);
+        let (mut file, encoder) = RowGroupFile::open_with_creation(
+            group.schema(),
+            store.clone(),
+            "file.parquet",
+            None,
+            2,
+            ParquetCreationPolicy::Overwrite,
+        )
+        .await
+        .unwrap();
+        let mut result = Ok(0);
+        for ordinal in 0..4 {
+            let group = encoder.encode(ordinal, vec![group.clone()], None).unwrap();
+            result = file.push_encoded(group, None).await;
+            if result.is_err() {
+                break;
+            }
+        }
+        assert!(matches!(result, Err(error::Error::WriteObject { .. })));
+        let later = encoder
+            .encode(file.next_ordinal() + 1, vec![group.clone()], None)
+            .unwrap();
+        assert!(matches!(
+            file.push_encoded(later, None).await,
+            Err(error::Error::WriteParquet { .. })
+        ));
+        assert!(file.finish(None).await.is_err());
+        file.abort().await.unwrap();
+        assert!(!store.exists("file.parquet").await.unwrap());
+    }
+}

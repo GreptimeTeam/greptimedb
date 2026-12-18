@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::io::Write;
+
 use arrow::datatypes::{DataType, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
@@ -28,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::DEFAULT_WRITE_BUFFER_SIZE;
 use crate::error::{self, Result};
-use crate::packed_writer::PackedTableWriter;
+use crate::packed_writer::{PackedTableWriter, upload_retained_bytes};
 
 /// Destination creation policy; conditional failures never authorize path deletion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,17 +55,9 @@ pub struct ParquetWriterLimits {
 /// operation can leave a filesystem worker running after cleanup.
 pub struct ParquetFileWriter {
     encoder: Option<ArrowWriter<Vec<u8>>>,
-    sink: ParquetSink,
+    output: ParquetOutput,
     rows: u64,
-    path: String,
     limits: Option<ParquetWriterLimits>,
-    creation: ParquetCreationPolicy,
-    close_started: bool,
-}
-
-enum ParquetSink {
-    Object { writer: Writer, store: ObjectStore },
-    Packed(Box<PackedTableWriter>),
 }
 
 impl ParquetFileWriter {
@@ -97,24 +91,11 @@ impl ParquetFileWriter {
         creation: ParquetCreationPolicy,
     ) -> Result<Self> {
         let encoder = build_encoder(schema, limits, path)?;
-        let sink = store
-            .writer_with(path)
-            .concurrent(concurrency)
-            .chunk(DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize)
-            .if_not_exists(creation == ParquetCreationPolicy::IfNotExists)
-            .await
-            .context(error::WriteObjectSnafu { path })?;
         Ok(Self {
             encoder: Some(encoder),
-            sink: ParquetSink::Object {
-                writer: sink,
-                store,
-            },
+            output: ParquetOutput::open(store, path, concurrency, creation).await?,
             rows: 0,
-            path: path.to_owned(),
             limits,
-            creation,
-            close_started: false,
         })
     }
 
@@ -124,15 +105,11 @@ impl ParquetFileWriter {
         limits: Option<ParquetWriterLimits>,
         packed: PackedTableWriter,
     ) -> Result<Self> {
-        let path = packed.path().to_owned();
         Ok(Self {
-            encoder: Some(build_encoder(schema, limits, &path)?),
-            sink: ParquetSink::Packed(Box::new(packed)),
+            encoder: Some(build_encoder(schema, limits, packed.path())?),
+            output: ParquetOutput::packed(packed),
             rows: 0,
-            path,
             limits,
-            creation: ParquetCreationPolicy::IfNotExists,
-            close_started: false,
         })
     }
 
@@ -146,15 +123,17 @@ impl ParquetFileWriter {
         while offset < batch.num_rows() {
             check_cancelled(cancellation)?;
             let mut encoder = self.encoder.take().ok_or_else(|| {
-                error::WriteParquetSnafu { path: &self.path }
-                    .into_error(ParquetError::General("Parquet writer is closed".into()))
+                error::WriteParquetSnafu {
+                    path: &self.output.path,
+                }
+                .into_error(ParquetError::General("Parquet writer is closed".into()))
             })?;
             let len = self.limits.map_or(batch.num_rows() - offset, |limits| {
                 (limits.row_group_rows - encoder.in_progress_rows()).min(batch.num_rows() - offset)
             });
             let slice = batch.slice(offset, len);
             let limits = self.limits;
-            let path = self.path.clone();
+            let path = self.output.path.clone();
             let (encoder, bytes) = common_runtime::spawn_blocking_global(move || {
                 if let Some(limits) = limits {
                     ensure!(
@@ -183,26 +162,10 @@ impl ParquetFileWriter {
             .context(error::JoinHandleSnafu)??;
             self.encoder = Some(encoder);
             check_cancelled(cancellation)?;
-            self.write_bytes(bytes).await?;
+            self.output.write(bytes.into()).await?;
             check_cancelled(cancellation)?;
             self.rows += len as u64;
             offset += len;
-        }
-        Ok(())
-    }
-
-    async fn write_bytes(&mut self, bytes: Vec<u8>) -> Result<()> {
-        let bytes = Bytes::from(bytes);
-        let sink = match &mut self.sink {
-            ParquetSink::Packed(packed) => return packed.write(bytes).await,
-            ParquetSink::Object { writer, .. } => writer,
-        };
-        let chunk = DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize;
-        // Slices retain the complete encoded allocation until its last submission.
-        for offset in (0..bytes.len()).step_by(chunk) {
-            sink.write(bytes.slice(offset..(offset + chunk).min(bytes.len())))
-                .await
-                .context(error::WriteObjectSnafu { path: &self.path })?;
         }
         Ok(())
     }
@@ -211,10 +174,12 @@ impl ParquetFileWriter {
     pub async fn finish(&mut self, cancellation: Option<&CancellationToken>) -> Result<()> {
         check_cancelled(cancellation)?;
         let mut encoder = self.encoder.take().ok_or_else(|| {
-            error::WriteParquetSnafu { path: &self.path }
-                .into_error(ParquetError::General("Parquet writer is closed".into()))
+            error::WriteParquetSnafu {
+                path: &self.output.path,
+            }
+            .into_error(ParquetError::General("Parquet writer is closed".into()))
         })?;
-        let path = self.path.clone();
+        let path = self.output.path.clone();
         let bytes = common_runtime::spawn_blocking_global(move || {
             encoder
                 .finish()
@@ -223,23 +188,122 @@ impl ParquetFileWriter {
         })
         .await
         .context(error::JoinHandleSnafu)??;
-        self.write_bytes(bytes).await?;
+        self.output.write(bytes.into()).await?;
         check_cancelled(cancellation)?;
-        let sink = match &mut self.sink {
-            ParquetSink::Packed(packed) => return packed.finish(self.rows, cancellation).await,
-            ParquetSink::Object { writer, .. } => writer,
-        };
-        self.close_started = true;
-        sink.close()
-            .await
-            .context(error::WriteObjectSnafu { path: &self.path })?;
-        check_cancelled(cancellation)?;
-        Ok(())
+        self.output.close(self.rows, cancellation).await
     }
 
     /// Abort after all in-flight operations complete. Preserve ambiguous commits;
     /// conditional callers delegate cleanup exclusively to the backend.
-    pub async fn abort(mut self) -> Result<()> {
+    pub async fn abort(self) -> Result<()> {
+        self.output.abort().await
+    }
+}
+
+enum ParquetSink {
+    Object { writer: Writer, store: ObjectStore },
+    Packed(Box<PackedTableWriter>),
+}
+
+/// Destination of one Parquet stream, with the state its cleanup depends on.
+pub(crate) struct ParquetOutput {
+    sink: ParquetSink,
+    path: String,
+    creation: ParquetCreationPolicy,
+    close_started: bool,
+    written: u64,
+}
+
+impl ParquetOutput {
+    pub(crate) async fn open(
+        store: ObjectStore,
+        path: &str,
+        concurrency: usize,
+        creation: ParquetCreationPolicy,
+    ) -> Result<Self> {
+        let writer = store
+            .writer_with(path)
+            .concurrent(concurrency)
+            .chunk(DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize)
+            .if_not_exists(creation == ParquetCreationPolicy::IfNotExists)
+            .await
+            .context(error::WriteObjectSnafu { path })?;
+        Ok(Self {
+            sink: ParquetSink::Object { writer, store },
+            path: path.to_owned(),
+            creation,
+            close_started: false,
+            written: 0,
+        })
+    }
+
+    pub(crate) fn packed(packed: PackedTableWriter) -> Self {
+        Self {
+            path: packed.path().to_owned(),
+            sink: ParquetSink::Packed(Box::new(packed)),
+            creation: ParquetCreationPolicy::IfNotExists,
+            close_started: false,
+            written: 0,
+        }
+    }
+
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Returns the bytes retained in memory before [`Self::close`], for a
+    /// destination opened with an upload concurrency of one.
+    pub(crate) fn buffered_bytes(&self) -> usize {
+        match &self.sink {
+            ParquetSink::Packed(packed) => packed.buffered_bytes(),
+            ParquetSink::Object { store, .. } => upload_retained_bytes(
+                store,
+                self.creation == ParquetCreationPolicy::IfNotExists,
+                self.written,
+                DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize,
+            ),
+        }
+    }
+
+    pub(crate) async fn write(&mut self, bytes: Bytes) -> Result<()> {
+        let len = bytes.len() as u64;
+        match &mut self.sink {
+            ParquetSink::Packed(packed) => packed.write(bytes).await?,
+            ParquetSink::Object { writer, .. } => {
+                let chunk = DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize;
+                // Slices retain the complete encoded allocation until its last submission.
+                for offset in (0..bytes.len()).step_by(chunk) {
+                    writer
+                        .write(bytes.slice(offset..(offset + chunk).min(bytes.len())))
+                        .await
+                        .context(error::WriteObjectSnafu { path: &self.path })?;
+                }
+            }
+        }
+        self.written += len;
+        Ok(())
+    }
+
+    /// Publishes the stream. Retains the handle for [`Self::abort`] on error.
+    pub(crate) async fn close(
+        &mut self,
+        rows: u64,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<()> {
+        let writer = match &mut self.sink {
+            ParquetSink::Packed(packed) => return packed.finish(rows, cancellation).await,
+            ParquetSink::Object { writer, .. } => writer,
+        };
+        self.close_started = true;
+        writer
+            .close()
+            .await
+            .context(error::WriteObjectSnafu { path: &self.path })?;
+        check_cancelled(cancellation)
+    }
+
+    /// Aborts the stream, preserving ambiguous commits.
+    pub(crate) async fn abort(mut self) -> Result<()> {
         let (result, store) = match &mut self.sink {
             ParquetSink::Packed(packed) => return packed.abort().await,
             ParquetSink::Object { writer, store } => (writer.abort().await, store),
@@ -266,11 +330,12 @@ impl ParquetFileWriter {
     }
 }
 
-fn build_encoder(
+/// Builds the encoder that defines the Parquet encoding of every export file.
+pub(crate) fn build_encoder<W: Write + Send + Default>(
     schema: SchemaRef,
     limits: Option<ParquetWriterLimits>,
     path: &str,
-) -> Result<ArrowWriter<Vec<u8>>> {
+) -> Result<ArrowWriter<W>> {
     let mut props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(ZstdLevel::default()))
         .set_statistics_truncate_length(None)
@@ -294,12 +359,12 @@ fn build_encoder(
                 .set_column_encoding(column, Encoding::DELTA_BINARY_PACKED);
         }
     }
-    let encoder = ArrowWriter::try_new(Vec::new(), schema, Some(props.build()))
+    let encoder = ArrowWriter::try_new(W::default(), schema, Some(props.build()))
         .context(error::WriteParquetSnafu { path })?;
     Ok(encoder)
 }
 
-fn check_cancelled(cancellation: Option<&CancellationToken>) -> Result<()> {
+pub(crate) fn check_cancelled(cancellation: Option<&CancellationToken>) -> Result<()> {
     ensure!(
         cancellation.is_none_or(|token| !token.is_cancelled()),
         error::ParquetWriteCancelledSnafu
@@ -533,7 +598,7 @@ mod tests {
                 .await
                 .unwrap();
         // No storage-layer chunking: observe the application's actual submissions.
-        writer.sink = ParquetSink::Object {
+        writer.output.sink = ParquetSink::Object {
             writer: store.writer("large.parquet").await.unwrap(),
             store: store.clone(),
         };
@@ -740,7 +805,7 @@ mod tests {
                 .await
                 .unwrap();
         // Force footer bytes through the sink before its close operation.
-        writer.sink = ParquetSink::Object {
+        writer.output.sink = ParquetSink::Object {
             writer: store.writer_with("cancel.parquet").chunk(1).await.unwrap(),
             store: store.clone(),
         };
