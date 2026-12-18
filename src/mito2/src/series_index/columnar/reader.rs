@@ -36,7 +36,8 @@ use crate::cache::columnar::{
     self as metadata_cache, MetadataCache, MetadataIdentity, MetadataPart, ObjectReader, PartArea,
 };
 use crate::error::{NewRecordBatchSnafu, OpenDalSnafu, RecordBatchSnafu, Result};
-use crate::metrics::ColumnarReadMetrics;
+use crate::metrics::columnar_timer;
+use crate::read::scan_util::SeriesReadMetrics;
 use crate::series_index::columnar::codec::{self, Dictionary};
 use crate::series_index::columnar::metadata::{self, Block, Column, Page, PageReference, Trailer};
 use crate::series_index::columnar::{
@@ -361,7 +362,8 @@ impl FormatReader for ColumnarReader {
         let request = Arc::new(request);
         let mut pages = self.leaf_pages(request.clone());
         Ok(Box::pin(async_stream::try_stream! {
-            let mut metrics = ColumnarReadMetrics::default();
+            let mut reporter = SeriesReadMetrics::for_scan(request.metrics.as_ref());
+            let metrics = &mut reporter.data;
             while let Some((area, page)) = pages.try_next().await? {
                 for block in page.blocks()? {
                     if !matches_range(block.first_id(), block.last_id(), &request)
@@ -369,15 +371,15 @@ impl FormatReader for ColumnarReader {
                     {
                         continue;
                     }
-                    *metrics.counts.entry("series_blocks_read").or_default() += 1;
-                    *metrics.counts.entry("series_rows_examined").or_default() += u64::from(block.rows);
-                    if let Some(mut output) = read_block(&area, block, &request, time_range, projected.clone(), &mut metrics).await? {
+                    metrics.series_blocks_read += 1;
+                    metrics.series_rows_examined += u64::from(block.rows);
+                    if let Some(mut output) = read_block(&area, block, &request, time_range, projected.clone(), metrics).await? {
                         loop {
                             let started = Instant::now();
                             let batch = output.next_batch()?;
-                            metrics.add_elapsed("columnar_series_materialize", started.elapsed());
+                            metrics.columnar_series_materialize += started.elapsed();
                             let Some(batch) = batch else { break; };
-                            *metrics.counts.entry("series_rows_output").or_default() += batch.num_rows() as u64;
+                            metrics.series_rows_output += batch.num_rows() as u64;
                             yield batch;
                         }
                     }
@@ -521,7 +523,8 @@ impl ColumnarReader {
         let mut pages = self.leaf_pages(Default::default());
         let manifest = self.manifest.clone();
         Box::pin(async_stream::try_stream! {
-            let mut metrics = ColumnarReadMetrics::default();
+            let mut reporter = SeriesReadMetrics::for_scan(None);
+            let metrics = &mut reporter.data;
             // The area arrives with the stream, so the window is created on the first page
             // and replaced when the traversal moves to the next part.
             let mut window: Option<PayloadWindow> = None;
@@ -542,21 +545,21 @@ impl ColumnarReader {
                     for column in &block.columns {
                         match column.name.as_ref() {
                             TSID_COLUMN => {
-                                tsids = Some(window.integers(column, block, &mut metrics).await?)
+                                tsids = Some(window.integers(column, block, metrics).await?)
                             }
                             ROW_COUNT_COLUMN => {
-                                counts = Some(window.integers(column, block, &mut metrics).await?)
+                                counts = Some(window.integers(column, block, metrics).await?)
                             }
                             MIN_TS_COLUMN => {
-                                mins = Some(window.integers(column, block, &mut metrics).await?)
+                                mins = Some(window.integers(column, block, metrics).await?)
                             }
                             MAX_TS_COLUMN => {
-                                maxs = Some(window.integers(column, block, &mut metrics).await?)
+                                maxs = Some(window.integers(column, block, metrics).await?)
                             }
                             _ => {
                                 let Some(ordinal) = column.ordinal else { continue };
                                 let tag = &manifest.tags[ordinal as usize];
-                                let decoded = window.decode(column, block, &mut metrics).await?;
+                                let decoded = window.decode(column, block, metrics).await?;
                                 let Decoded::Strings(dictionary) = decoded else {
                                     Err(invalid("expected a series tag dictionary"))?
                                 };
@@ -601,12 +604,13 @@ impl ColumnarReader {
         let handle = self.handle.clone();
         let prefix = self.prefix.clone();
         Box::pin(async_stream::try_stream! {
-            let mut metrics = ColumnarReadMetrics::default();
+            let mut reporter = SeriesReadMetrics::for_scan(request.metrics.as_ref());
+            let metrics = &mut reporter.data;
             // Resolve this handle's location even when the descriptor was cached from another store.
             for part in &manifest.files {
                 if part.num_series == 0 || !matches_range(part.first, part.last, &request) { continue; }
-                *metrics.counts.entry("series_parts").or_default() += 1;
-                let timer = metrics.timer("columnar_series_metadata_wall");
+                metrics.series_parts += 1;
+                let timer = columnar_timer(&mut metrics.columnar_series_metadata_wall);
                 let path = location::narthex_part_path(&prefix, part.part_id as usize, "series");
                 let size = part.file_size;
                 let object = MetadataPart { samples_location: None, generation: manifest.generation, part_id: part.part_id };
@@ -651,13 +655,13 @@ impl ColumnarReader {
                     let page = if let Some(page) = active.take() { page } else {
                         let Some(child) = child_iter.next() else { break; };
                         if !matches_range(child.first, child.last, &request) { continue; }
-                        let timer = metrics.timer("columnar_series_metadata_wall");
+                        let timer = columnar_timer(&mut metrics.columnar_series_metadata_wall);
                         let page = load_metadata_page(cache.as_ref(), &reader, object.clone(), &child, 1, trailer.payload_end, &manifest).await?;
                         drop(timer);
                         page
                     };
                     for block in page.blocks()? {
-                        *metrics.counts.entry("series_blocks_considered").or_default() += 1;
+                        metrics.series_blocks_considered += 1;
                         observed_rows = observed_rows.checked_add(u64::from(block.rows)).ok_or_else(|| invalid("series part row count overflow"))?;
                         for column in &block.columns {
                             column.payload.validate(previous_payload_end, trailer.payload_end, false)?;
@@ -874,7 +878,7 @@ impl PayloadWindow {
     async fn chunk(
         &mut self,
         column: &Column,
-        metrics: &mut ColumnarReadMetrics,
+        metrics: &mut SeriesReadMetrics,
     ) -> Result<bytes::Bytes> {
         let range = column.payload.offset..column.payload.end()?;
         if range.start >= self.buffered.start && range.end <= self.buffered.end {
@@ -896,7 +900,7 @@ impl PayloadWindow {
         // that a chunk larger than the window is covered whole.
         let length = (range.end - from).max(MERGE_READ_WINDOW);
         let window = from..(from + length).min(self.end);
-        let timer = metrics.timer("columnar_series_fetch_wall");
+        let timer = columnar_timer(&mut metrics.columnar_series_fetch_wall);
         let fetched = self
             .area
             .reader
@@ -908,8 +912,8 @@ impl PayloadWindow {
             fetched.len() as u64 == window.end - window.start,
             "series payload window length mismatch",
         )?;
-        *metrics.counts.entry("series_payload_reads").or_default() += 1;
-        *metrics.bytes.entry("series_payload_fetched").or_default() += fetched.len() as u64;
+        metrics.series_payload_reads += 1;
+        metrics.series_payload_fetched_bytes += fetched.len() as u64;
         // A fetch that ends with the chunk cannot serve the next one. Hand its bytes to
         // the decoder without keeping them: the format allows a chunk far larger than the
         // window, and the next chunk starts where this one ends.
@@ -939,11 +943,11 @@ impl PayloadWindow {
         &mut self,
         column: &Column,
         block: &Block,
-        metrics: &mut ColumnarReadMetrics,
+        metrics: &mut SeriesReadMetrics,
     ) -> Result<Decoded> {
         let bytes = self.chunk(column, metrics).await?;
-        *metrics.counts.entry("series_columns_served").or_default() += 1;
-        let timer = metrics.timer("columnar_series_decode");
+        metrics.series_columns_served += 1;
+        let timer = columnar_timer(&mut metrics.columnar_series_decode);
         let decoded =
             decode_column_bytes(column, block.rows as usize, block.first, block.last, &bytes);
         drop(timer);
@@ -954,7 +958,7 @@ impl PayloadWindow {
         &mut self,
         column: &Column,
         block: &Block,
-        metrics: &mut ColumnarReadMetrics,
+        metrics: &mut SeriesReadMetrics,
     ) -> Result<Vec<u64>> {
         match self.decode(column, block, metrics).await? {
             Decoded::Integers(values) => Ok(values),
@@ -974,7 +978,7 @@ async fn load_column_chunk(
     area: &PartArea,
     column: &Column,
     block: &Block,
-    metrics: &mut ColumnarReadMetrics,
+    metrics: &mut SeriesReadMetrics,
 ) -> Result<Decoded> {
     decode_column_chunk(
         area,
@@ -993,9 +997,9 @@ async fn decode_column_chunk(
     rows: usize,
     first: u64,
     last: u64,
-    metrics: &mut ColumnarReadMetrics,
+    metrics: &mut SeriesReadMetrics,
 ) -> Result<Decoded> {
-    let timer = metrics.timer("columnar_series_fetch_wall");
+    let timer = columnar_timer(&mut metrics.columnar_series_fetch_wall);
     let range = column.payload.offset..column.payload.end()?;
     let (bytes, reads, fetched) = if let Some((mut bytes, stats)) = area
         .cached_ranges(std::slice::from_ref(&range), None)
@@ -1012,9 +1016,9 @@ async fn decode_column_chunk(
         (bytes, 1, fetched)
     };
     drop(timer);
-    *metrics.counts.entry("series_column_reads").or_default() += reads;
-    *metrics.bytes.entry("series_payload_fetched").or_default() += fetched;
-    let timer = metrics.timer("columnar_series_decode");
+    metrics.series_column_reads += reads;
+    metrics.series_payload_fetched_bytes += fetched;
+    let timer = columnar_timer(&mut metrics.columnar_series_decode);
     let decoded = decode_column_bytes(column, rows, first, last, &bytes);
     drop(timer);
     decoded
@@ -1086,7 +1090,7 @@ async fn get_column(
     area: &PartArea,
     block: &Block,
     name: &str,
-    metrics: &mut ColumnarReadMetrics,
+    metrics: &mut SeriesReadMetrics,
 ) -> Result<Decoded> {
     if name == TABLE_ID_COLUMN {
         return Ok(Decoded::Table(block.table_id, block.rows as usize));
@@ -1103,7 +1107,7 @@ async fn get_query_column(
     area: &PartArea,
     block: &Block,
     name: &str,
-    metrics: &mut ColumnarReadMetrics,
+    metrics: &mut SeriesReadMetrics,
 ) -> Result<Arc<Decoded>> {
     if let Some(column) = block
         .columns
@@ -1132,7 +1136,7 @@ async fn prefetch_projection(
     block: &Block,
     projection: &[&str],
     decoded: &mut DecodedProjection,
-    metrics: &mut ColumnarReadMetrics,
+    metrics: &mut SeriesReadMetrics,
 ) -> Result<()> {
     let mut columns = Vec::new();
     let mut ranges = Vec::new();
@@ -1155,7 +1159,7 @@ async fn prefetch_projection(
     if columns.len() <= 1 {
         return Ok(());
     }
-    let timer = metrics.timer("columnar_series_fetch_wall");
+    let timer = columnar_timer(&mut metrics.columnar_series_fetch_wall);
     let (payloads, read_count, fetched) = match area.cached_ranges(&ranges, None).await? {
         Some((payloads, stats)) => (
             payloads,
@@ -1173,13 +1177,10 @@ async fn prefetch_projection(
         payloads.len() == columns.len(),
         "series projection range count mismatch",
     )?;
-    *metrics.counts.entry("series_column_reads").or_default() += read_count;
-    *metrics.bytes.entry("series_payload_fetched").or_default() += fetched;
-    *metrics
-        .counts
-        .entry("series_projection_columns")
-        .or_default() += columns.len() as u64;
-    let timer = metrics.timer("columnar_series_decode");
+    metrics.series_column_reads += read_count;
+    metrics.series_payload_fetched_bytes += fetched;
+    metrics.series_projection_columns += columns.len() as u64;
+    let timer = columnar_timer(&mut metrics.columnar_series_decode);
     for (column, payload) in columns.into_iter().zip(payloads) {
         let decoded_column = decode_column_bytes(
             column,
@@ -1201,7 +1202,7 @@ async fn cached_block_projection(
     block: &Block,
     projection: &[String],
     decoded: &mut DecodedProjection,
-    metrics: &mut ColumnarReadMetrics,
+    metrics: &mut SeriesReadMetrics,
 ) -> Result<bool> {
     // Discovery projects the TSID and all tags, leaving row counts to their
     // own cache entry. This fixed set is independent of the caller's filters.
@@ -1276,7 +1277,7 @@ async fn read_block(
     request: &SeriesReadRequest,
     time_range: Option<(TimeBounds, Option<i64>, Option<i64>)>,
     schema: SchemaRef,
-    metrics: &mut ColumnarReadMetrics,
+    metrics: &mut SeriesReadMetrics,
 ) -> Result<Option<ProjectedBlock>> {
     let mut decoded = HashMap::new();
     let mut selected: Vec<_> = (0..block.rows as usize).collect();
@@ -1316,7 +1317,7 @@ async fn read_block(
             }
             let name = filter.column_name();
             if !decoded.contains_key(name) {
-                *metrics.counts.entry("series_filter_columns").or_default() += 1;
+                metrics.series_filter_columns += 1;
                 decoded.insert(
                     block.column_name(name),
                     get_query_column(area, block, name, metrics).await?,
@@ -1327,7 +1328,7 @@ async fn read_block(
                 .get(name)
                 .ok_or_else(|| invalid("missing decoded filter column"))?
                 .filter(filter, &mut selected)?;
-            metrics.add_elapsed("columnar_series_filter", started.elapsed());
+            metrics.columnar_series_filter += started.elapsed();
         }
         if let Some((cache, key)) = prefilter {
             let mut mask = datatypes::arrow::array::BooleanBufferBuilder::new(block.rows as usize);
@@ -1353,23 +1354,19 @@ async fn read_block(
             start.is_none_or(|s| bounds.value(max[i] as i64) >= s)
                 && end.is_none_or(|e| bounds.value(min[i] as i64) < e)
         });
-        *metrics.counts.entry("series_time_pruned").or_default() +=
-            (before - selected.len()) as u64;
+        metrics.series_time_pruned += (before - selected.len()) as u64;
     }
     if selected.is_empty() {
         return Ok(None);
     }
     let used =
         cached_block_projection(area, block, &request.projection, &mut decoded, metrics).await?;
-    *metrics.counts.entry("series_block_projection").or_default() += u64::from(used);
+    metrics.series_block_projection += u64::from(used);
     let mut columns = Vec::with_capacity(request.projection.len());
     for name in &request.projection {
         let name = name.as_str();
         if !decoded.contains_key(name) {
-            *metrics
-                .counts
-                .entry("series_projection_columns")
-                .or_default() += 1;
+            metrics.series_projection_columns += 1;
             decoded.insert(
                 block.column_name(name),
                 get_query_column(area, block, name, metrics).await?,

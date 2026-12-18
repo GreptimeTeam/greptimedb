@@ -666,7 +666,7 @@ mod tests {
             part_id: 0,
             offset: 32,
         };
-        let mut metrics = crate::metrics::ColumnarReadMetrics::default();
+        let mut metrics = crate::read::scan_util::SeriesReadMetrics::default();
         for (key, rows) in [
             (key, 3),
             (
@@ -682,14 +682,14 @@ mod tests {
         ] {
             let value = cache
                 .load_series_column(key, async {
-                    *metrics.counts.entry("series_column_reads").or_default() += 1;
+                    metrics.series_column_reads += 1;
                     Ok(Decoded::Null(rows))
                 })
                 .await
                 .unwrap();
             assert!(matches!(*value, Decoded::Null(n) if n == rows));
         }
-        assert_eq!(metrics.counts["series_column_reads"], 4);
+        assert_eq!(metrics.series_column_reads, 4);
         let block = cache
             .load_series_block(key, async {
                 Ok(DecodedProjection::from([(

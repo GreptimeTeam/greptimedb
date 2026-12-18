@@ -209,6 +209,15 @@ async fn write_primary_key(
         .unwrap();
 }
 
+fn verbose_metrics(scanner: &dyn RegionScanner) -> Vec<serde_json::Value> {
+    let display = std::fmt::from_fn(|f| {
+        scanner.fmt_as(datafusion::physical_plan::DisplayFormatType::Verbose, f)
+    });
+    let text = display.to_string();
+    let (_, metrics) = text.split_once("\"metrics_per_partition\": ").unwrap();
+    serde_json::from_str(metrics.strip_suffix('}').unwrap()).unwrap()
+}
+
 fn scanner(region: &MitoRegionRef) -> SeriesScan {
     SeriesScan::new(scan_input(
         region,
@@ -461,24 +470,23 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
         .await
         .unwrap();
     let scan = make_scan(true);
+    let metrics = ExecutionPlanMetricsSet::new();
     scan.prepare_series(&ctx, &metrics, &labels(scan.metadata()))
         .await
         .unwrap()
         .unwrap();
+    // Discovery belongs to the preparing partition even before any ordinal read.
+    let recorded = metrics.clone_inner();
+    let discovery = recorded.sum_by_name("build_parts_cost").unwrap().as_usize();
+    assert!(discovery > 0);
+    assert_eq!(
+        discovery,
+        recorded.sum_by_name("scan_cost").unwrap().as_usize()
+    );
+    assert_eq!(Some(discovery), recorded.elapsed_compute());
     let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
     let requests = Arc::new(Mutex::new(Vec::new()));
-    let source = ColumnarPreparedSource {
-        dedup_append_raw: false,
-        sample_partition: None,
-        scan_pool: source.scan_pool.clone(),
-        merge_field_start: 0,
-        context: source.context.clone(),
-        labels: source.labels.clone(),
-        raw: source.raw.clone(),
-        sample_schema: source.sample_schema.clone(),
-        candidates: source.candidates.clone(),
-        metrics: source.metrics.clone(),
-        reservation: source.reservation.clone(),
+    let data = PreparedData {
         samples: Arc::new(
             source
                 .samples
@@ -488,14 +496,34 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
                         inner: source.reader.clone(),
                         requests: requests.clone(),
                     }),
-                    clips_time_range: source.clips_time_range,
+                    file_id: source.file_id,
                 })
                 .collect(),
+        ),
+        ..source.as_ref().clone()
+    };
+    assert!(!data.direct_raw_output());
+    let metrics = ExecutionPlanMetricsSet::new();
+    let source = ColumnarPreparedSource {
+        data: Arc::new(data),
+        metrics: crate::read::series_scan::new_partition_metrics(
+            &scan.stream_ctx,
+            ctx.explain_verbose,
+            &metrics,
+            0,
+            &scan.metrics_list,
         ),
     };
     let stream = source.read_series(0..source.num_series()).unwrap();
     assert!(requests.lock().unwrap().is_empty());
     let result = stream.try_collect::<Vec<_>>().await.unwrap();
+    let recorded = metrics.clone_inner();
+    let nanos = |name| recorded.sum_by_name(name).unwrap().as_usize();
+    assert!(nanos("convert_cost") > 0);
+    assert_eq!(
+        recorded.elapsed_compute().unwrap(),
+        nanos("scan_cost") + nanos("yield_cost")
+    );
     // SST time-range pruning is inexact; apply the exact residual bounds to the oracle.
     let expected = rows(&oracle)
         .into_iter()
@@ -508,9 +536,10 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
     );
     {
         let requests = requests.lock().unwrap();
-        assert_eq!(source.samples.len(), requests.len());
+        assert_eq!(source.data.samples.len(), requests.len());
         // All sample readers share the exact selection and its derived coarse keys.
         let keys = source
+            .data
             .candidates
             .iter()
             .map(|c| c.key.bytes().to_vec())
@@ -545,13 +574,24 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
     );
     assert!(requests.lock().unwrap().is_empty());
     assert!(source.read_series(0..source.num_series() + 1).is_err());
-    let chunks = source
-        .read_series(1..3)
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
+    let snapshot = || verbose_metrics(&scan)[0]["metrics"].clone();
+    let empty = snapshot();
+    assert_eq!(empty["stream_eof"], true);
+    let stream = source.read_series(1..3).unwrap();
+    assert_eq!(snapshot()["stream_eof"], false);
+    let chunks = stream.try_collect::<Vec<_>>().await.unwrap();
+    let drained = snapshot();
+    assert_eq!(drained["stream_eof"], true);
+    assert_ne!(empty["total_cost"], drained["total_cost"]);
     assert_eq!(rows(&result), rows(&chunks));
+
+    let mut first = source.read_series(1..3).unwrap();
+    let second = source.read_series(1..3).unwrap();
+    assert!(first.try_next().await.unwrap().is_some());
+    second.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(snapshot()["stream_eof"], false);
+    first.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(snapshot()["stream_eof"], true);
     assert!(
         requests
             .lock()
@@ -1205,22 +1245,23 @@ async fn overlapping_indexes_retain_only_new_label_rows() {
     build(&engine, &region).await;
     assert!(region.version().ssts.series_indexes().len() >= 2);
     let scan = scanner(&region);
-    scan.prepare_series(
-        &QueryScanContext::default(),
-        &ExecutionPlanMetricsSet::new(),
-        &labels(scan.metadata()),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let source = scan
+        .prepare_series(
+            &QueryScanContext::default(),
+            &ExecutionPlanMetricsSet::new(),
+            &labels(scan.metadata()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
     let prepared = scan.prepared.source.get().unwrap().as_ref().unwrap();
     assert_eq!(34, prepared.candidates.len());
     // Duplicate rows from an overlapping index are dropped before labels are retained, so no
     // series keeps the same timestamp twice. Asserted on this preparation's own rows instead of
     // on the process-global counters: concurrent preparations in the same process move those
     // counters too, which made a delta comparison fail under parallel test runs.
-    let chunks = prepared
-        .read_series(0..prepared.num_series())
+    let chunks = source
+        .read_series(0..source.num_series())
         .unwrap()
         .try_collect::<Vec<_>>()
         .await
@@ -1287,14 +1328,16 @@ async fn overlapping_indexes_keep_colliding_physical_tags(#[case] mixed: bool) {
         // The conflict is in an unbound physical tag, which must still be checked.
         *logical_tags = logical_tags[..1].to_vec().into();
     }
-    scan.prepare_series(
-        &QueryScanContext::default(),
-        &ExecutionPlanMetricsSet::new(),
-        &binding,
-    )
-    .await
-    .expect("one tsid with two label sets prepares as two series");
-    let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
+    let source = scan
+        .prepare_series(
+            &QueryScanContext::default(),
+            &ExecutionPlanMetricsSet::new(),
+            &binding,
+        )
+        .await
+        .expect("one tsid with two label sets prepares as two series")
+        .unwrap();
+    let data = scan.prepared.source.get().unwrap().as_ref().unwrap();
     // Same `(table_id, tsid)`, different physical tags: two series, never one merged row.
     assert_eq!(2, source.num_series());
     let keys: HashSet<Vec<u8>> = (0..source.num_series())
@@ -1309,7 +1352,7 @@ async fn overlapping_indexes_keep_colliding_physical_tags(#[case] mixed: bool) {
         .unwrap();
     // The differing physical tag is unbound here, so only the exact key separates the
     // two candidates; the previous code compared labels and failed preparation.
-    let identities: HashSet<Vec<u8>> = source
+    let identities: HashSet<Vec<u8>> = data
         .candidates
         .iter()
         .map(|candidate| candidate.key.bytes().to_vec())
@@ -1392,11 +1435,11 @@ async fn colliding_tsids_isolate_samples_and_labels_per_candidate() {
     let ctx = QueryScanContext::default();
     let metrics = ExecutionPlanMetricsSet::new();
     let binding = labels(scan.metadata());
-    scan.prepare_series(&ctx, &metrics, &binding)
+    let source = scan
+        .prepare_series(&ctx, &metrics, &binding)
         .await
         .unwrap()
         .unwrap();
-    let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
     assert_eq!(3, source.num_series(), "both colliding series must survive");
     let mut value_sets = Vec::new();
     for ordinal in 0..source.num_series() {
@@ -1433,11 +1476,11 @@ async fn colliding_tsids_isolate_samples_and_labels_per_candidate() {
         ),
     );
     let binding = labels(scan.metadata());
-    scan.prepare_series(&ctx, &metrics, &binding)
+    let source = scan
+        .prepare_series(&ctx, &metrics, &binding)
         .await
         .unwrap()
         .unwrap();
-    let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
     assert_eq!(1, source.num_series());
     let chunks = source
         .read_series(0..source.num_series())
@@ -1483,11 +1526,11 @@ async fn long_keys_prepare_and_read() {
     let ctx = QueryScanContext::default();
     let metrics = ExecutionPlanMetricsSet::new();
     let binding = labels(scan.metadata());
-    scan.prepare_series(&ctx, &metrics, &binding)
+    let source = scan
+        .prepare_series(&ctx, &metrics, &binding)
         .await
         .unwrap()
         .unwrap();
-    let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
     // The fixture's own series prepare beside this one; the long key must survive preparation
     // byte for byte and own its samples. The identity is the stored key itself, not a
     // region-qualified form, so fragments of a series in other regions report the same one.
@@ -1642,9 +1685,12 @@ async fn preflight_runs_once_for_every_partition_of_one_execution() {
         partitions > 1,
         "several partitions are what makes repeated preflights observable"
     );
-    let ctx = QueryScanContext::default();
+    let ctx = QueryScanContext {
+        explain_verbose: true,
+        ..Default::default()
+    };
     let metrics = ExecutionPlanMetricsSet::new();
-
+    let mut streams = Vec::new();
     for partition in 0..partitions {
         assert!(scanner.raw_series_schema(&binding).unwrap().is_some());
         assert!(scanner.raw_series_has_explicit_labels(&binding).unwrap());
@@ -1652,13 +1698,83 @@ async fn preflight_runs_once_for_every_partition_of_one_execution() {
             .scan_series_partition(&ctx, &metrics, partition, &binding)
             .unwrap()
             .expect("the fixture prepares its columnar sources");
-        stream.try_collect::<Vec<_>>().await.unwrap();
+        streams.push(stream.try_collect::<Vec<_>>());
         assert_eq!(
             1,
             scanner.preflight_runs(),
             "partition {partition} re-ran a preflight the execution already answered"
         );
     }
+    let output = futures::future::try_join_all(streams).await.unwrap();
+    let reported = verbose_metrics(&scanner);
+    assert_eq!(partitions, reported.len());
+    let mut preparations = 0;
+    for (partition, chunks) in output.iter().enumerate() {
+        let metrics = &reported[partition]["metrics"];
+        let rows: usize = chunks.iter().map(|chunk| chunk.time.len()).sum();
+        assert_eq!(metrics["num_rows"], rows);
+        assert_eq!(metrics["num_batches"], chunks.len());
+        assert_eq!(metrics["stream_eof"], true);
+        let counts = &metrics["narthex_metrics"]["counts"];
+        preparations += counts["prepare_executions"].as_u64().unwrap_or_default();
+        if rows > 0 {
+            assert!(metrics["num_sst_rows"].as_u64().unwrap() >= rows as u64);
+            assert!(metrics["top_file_metrics"].is_object());
+        }
+    }
+    assert_eq!(1, preparations);
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn batch_scan_excludes_shared_discovery_wait() {
+    let (_env, engine, region) = fixture().await;
+    write(&engine, &region, 0, 1000, Some(1.0)).await;
+    flush_region(&engine, region.region_id, None).await;
+    build(&engine, &region).await;
+
+    let mut scan = scanner(&region);
+    let ranges = scan.properties().partitions[0].clone();
+    scan.prepare(PrepareRequest::default().with_ranges(vec![ranges, vec![]]))
+        .unwrap();
+    let ctx = QueryScanContext::default();
+    let owner = ExecutionPlanMetricsSet::new();
+    let waiter = ExecutionPlanMetricsSet::new();
+    let mut first = scan.scan_partition(&ctx, &owner, 0).unwrap();
+    let mut second = scan.scan_partition(&ctx, &waiter, 1).unwrap();
+
+    // Hold the initializer across both first polls, then drive only the owner.
+    let mut hold = Box::pin(scan.prepared.source.get_or_init(std::future::pending));
+    assert!(futures::poll!(&mut hold).is_pending());
+    assert!(futures::poll!(first.next()).is_pending());
+    assert!(futures::poll!(second.next()).is_pending());
+    drop(hold);
+    let wait_start = Instant::now();
+    while let Some(batch) = first.next().await {
+        batch.unwrap();
+    }
+    let wait = wait_start.elapsed();
+    let resumed = Instant::now();
+    while let Some(batch) = second.next().await {
+        batch.unwrap();
+    }
+    let output = resumed.elapsed();
+    let owner = owner.clone_inner();
+    let waiter = waiter.clone_inner();
+    let discovery = owner.sum_by_name("build_parts_cost").unwrap().as_usize();
+    assert!(discovery > 0);
+    assert!(owner.sum_by_name("scan_cost").unwrap().as_usize() >= discovery);
+    // DataFusion rounds zero up to one nanosecond when aggregating timers.
+    let build = waiter
+        .iter()
+        .find(|m| m.value().name() == "build_parts_cost")
+        .unwrap();
+    assert_eq!(0, build.value().as_usize());
+    let scan_cost = waiter.sum_by_name("scan_cost").unwrap().as_usize();
+    assert!(
+        scan_cost <= output.as_nanos() as usize,
+        "{scan_cost} includes {wait:?} of waiting"
+    );
     engine.stop().await.unwrap();
 }
 
@@ -1855,8 +1971,8 @@ async fn authoritative_narthex_preparation_without_sidecars(
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     let pool = Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
     let ctx = QueryScanContext {
+        explain_verbose: true,
         memory_pool: pool.clone(),
-        ..Default::default()
     };
     let metrics = ExecutionPlanMetricsSet::new();
     for stage in 0..3 {
@@ -1903,6 +2019,10 @@ async fn authoritative_narthex_preparation_without_sidecars(
         let mut cancelled = prepared.read_series(0..prepared.num_series()).unwrap();
         assert!(cancelled.try_next().await.unwrap().is_some());
         drop(cancelled);
+        let partial = &verbose_metrics(scan.as_ref())[0]["metrics"];
+        assert_eq!(partial["stream_eof"], false);
+        assert_ne!(partial["total_cost"], "0ns");
+        assert_eq!(partial["num_batches"], 1);
         let chunks = prepared
             .read_series(0..prepared.num_series())
             .unwrap()
@@ -1937,6 +2057,16 @@ async fn authoritative_narthex_preparation_without_sidecars(
             rows,
             "batch stage {stage}"
         );
+        let reported = verbose_metrics(scan.as_ref());
+        let sum = |key: &str| {
+            reported
+                .iter()
+                .map(|p| p["metrics"][key].as_u64().unwrap_or_default())
+                .sum::<u64>()
+        };
+        assert_eq!(rows as u64, sum("num_rows"));
+        assert_eq!(stage != 1, sum("num_mem_ranges") > 0);
+        assert_eq!(stage != 0, sum("num_sst_rows") > 0);
     }
     assert_eq!(pool.reserved(), 0);
     engine.stop().await.unwrap();
@@ -2051,9 +2181,16 @@ async fn narthex_index_open_error_falls_back_to_samples(#[case] stream_failure: 
         std::sync::atomic::Ordering::Relaxed,
     );
     *failed_path.lock().unwrap() = path;
-    let stream = engine
-        .scan_to_stream(id, ScanRequest::default())
+    let scanner = engine
+        .handle_query(id, ScanRequest::default())
         .await
+        .unwrap();
+    let ctx = QueryScanContext {
+        explain_verbose: true,
+        ..Default::default()
+    };
+    let stream = scanner
+        .scan_partition(&ctx, &ExecutionPlanMetricsSet::new(), 0)
         .unwrap();
     let rows = common_recordbatch::RecordBatches::try_collect(stream)
         .await
@@ -2062,6 +2199,10 @@ async fn narthex_index_open_error_falls_back_to_samples(#[case] stream_failure: 
     let formatted = rows.pretty_print().unwrap();
     assert!(formatted.contains("east") && formatted.contains("west"));
     assert!(failures.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    let reported = verbose_metrics(scanner.as_ref());
+    let counts = &reported[0]["metrics"]["narthex_metrics"]["counts"];
+    assert_eq!(counts["prepare_fallback_readers"], 2);
+    assert_eq!(counts["prepare_unique_series"], 2);
     engine.stop().await.unwrap();
 }
 

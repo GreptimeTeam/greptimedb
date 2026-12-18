@@ -1410,7 +1410,7 @@ async fn key_only_discovery_matches_the_unprojected_scan(#[case] ipc_pages: bool
             .await
             .unwrap();
         let mut direct = reader
-            .read_series_keys(table_id, None)
+            .read_series_keys(table_id, None, None)
             .unwrap()
             .try_collect::<Vec<_>>()
             .await
