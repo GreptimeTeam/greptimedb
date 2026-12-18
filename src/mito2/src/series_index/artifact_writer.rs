@@ -14,8 +14,7 @@
 
 //! Owned outputs shared by immutable columnar artifacts.
 
-use bytes::Bytes;
-use object_store::{ObjectStore, Writer};
+use object_store::{Buffer, ObjectStore, Writer};
 use snafu::{IntoError, ResultExt};
 
 use crate::cache::file_cache::FileType;
@@ -84,12 +83,12 @@ impl Outputs {
         );
         Ok(())
     }
-    pub(super) async fn write(&mut self, bytes: Vec<u8>) -> Result<()> {
+    pub(super) async fn write(&mut self, bytes: impl Into<Buffer>) -> Result<()> {
         self.active
             .as_mut()
             .and_then(|f| f.writer.as_mut())
             .ok_or_else(|| invalid("artifact output is not open"))?
-            .write(Bytes::from(bytes))
+            .write(bytes)
             .await
             .context(OpenDalSnafu)?;
         Ok(())
