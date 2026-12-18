@@ -18,8 +18,6 @@ use std::collections::{HashMap, HashSet};
 
 use common_telemetry::warn;
 use futures::TryStreamExt;
-#[cfg(test)]
-use store_api::storage::FileId;
 
 use crate::cache::CacheStrategy;
 use crate::compaction::compactor::CompactionRegion;
@@ -76,14 +74,12 @@ async fn has_coverage(
     file: &FileHandle,
     checked: &mut HashMap<RegionFileId, bool>,
 ) -> Result<bool> {
-    let mut indexes = region
-        .current_version
-        .ssts
-        .series_indexes()
+    let indexes = region.current_version.ssts.series_indexes();
+    let range = file.time_range();
+    if !indexes
         .values()
-        .filter(|index| overlaps(&index.time_range(), &file.time_range()))
-        .peekable();
-    if indexes.peek().is_none() {
+        .any(|index| overlaps(&index.time_range(), &range))
+    {
         return Ok(false);
     }
     let layer = &region.access_layer;
@@ -99,7 +95,10 @@ async fn has_coverage(
     if samples.id_layout() {
         return Ok(true);
     }
-    for index in indexes {
+    for index in indexes.values() {
+        if !overlaps(&index.time_range(), &range) {
+            continue;
+        }
         let readable = match checked.entry(index.file_id()) {
             std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -135,6 +134,8 @@ async fn check_index(region: &CompactionRegion, index: &FileHandle) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    use store_api::storage::FileId;
+
     use super::*;
     use crate::compaction::CompactionOutput;
     use crate::compaction::compactor::new_test_compaction_region;
