@@ -529,7 +529,8 @@ pub fn canonical_boundary_stages(
         metric.clone(),
         output_schema,
         producer,
-    )?;
+    )
+    .ok()?;
     Some((plan, output_tags))
 }
 
@@ -547,7 +548,7 @@ fn rows_consumer(
     metric_name: Option<Arc<str>>,
     output_schema: DFSchemaRef,
     producer: LogicalPlan,
-) -> Option<LogicalPlan> {
+) -> datafusion::common::Result<LogicalPlan> {
     let evaluated = NativeType::Samples(Arc::clone(schema));
     let tree = NativeTree::try_new(NativeNode {
         expr: NativeExpr::Input(BoundInput {
@@ -557,8 +558,7 @@ fn rows_consumer(
             time_unit: Default::default(),
         }),
         output: evaluated,
-    })
-    .ok()?;
+    })?;
     // A frame names each series' own metric, so the binding names one only when a tag column does.
     let metric_name = if tags.iter().any(|tag| tag == METRIC_NAME) {
         metric_name
@@ -577,9 +577,8 @@ fn rows_consumer(
         vec![producer],
         output_schema,
         FusedOutputFormat::PlainRows,
-    )
-    .ok()?;
-    Some(LogicalPlan::Extension(Extension {
+    )?;
+    Ok(LogicalPlan::Extension(Extension {
         node: Arc::new(consumer),
     }))
 }
@@ -590,7 +589,8 @@ fn rows_consumer(
 /// A region plans the producer over a `SeriesScanExec`, whose whole-series contract hands each
 /// series to one scan partition; the binding must name the one metric that scan reads.
 /// `output_schema` is the rows layout the caller publishes for [`FusedOutputFormat::PlainRows`],
-/// and `frame_tags` are the labels the producer's root reports.
+/// and `frame_tags` are the labels the producer's root reports. `Ok(None)` when `tree` has no
+/// evaluated samples root; construction failures are errors.
 pub fn evaluated_frame_stages(
     promql: Arc<str>,
     tree: NativeTree,
@@ -599,14 +599,16 @@ pub fn evaluated_frame_stages(
     format: FusedOutputFormat,
     output_schema: DFSchemaRef,
     frame_tags: &[String],
-) -> Option<LogicalPlan> {
+) -> datafusion::common::Result<Option<LogicalPlan>> {
     let NativeType::Samples(schema) = &tree.root().output else {
-        return None;
+        return Ok(None);
     };
-    schema.eval_grid.as_ref()?;
+    if schema.eval_grid.is_none() {
+        return Ok(None);
+    }
     let schema = Arc::clone(schema);
-    let frame = FusedSeries::series_frame_schema(&tree).ok()?;
-    let frame = DFSchema::try_from(frame.as_ref().clone()).ok()?;
+    let frame = FusedSeries::series_frame_schema(&tree)?;
+    let frame = DFSchema::try_from(frame.as_ref().clone())?;
     let producer = FusedSeries::try_new_with_format(
         Arc::clone(&promql),
         tree,
@@ -614,13 +616,12 @@ pub fn evaluated_frame_stages(
         vec![child],
         Arc::new(frame),
         FusedOutputFormat::SeriesFrame,
-    )
-    .ok()?;
+    )?;
     let producer = LogicalPlan::Extension(Extension {
         node: Arc::new(producer),
     });
     if format == FusedOutputFormat::SeriesFrame {
-        return Some(producer);
+        return Ok(Some(producer));
     }
     rows_consumer(
         promql,
@@ -632,6 +633,7 @@ pub fn evaluated_frame_stages(
         output_schema,
         producer,
     )
+    .map(Some)
 }
 
 fn is_raw_series_source(plan: &LogicalPlan) -> bool {
