@@ -217,6 +217,32 @@ fn encoded_bulk_preserves_sparse_label_order_for_raw_consumers() {
 }
 
 #[test]
+fn encoded_bulk_retains_only_table_local_tag_columns() {
+    let metadata = metadata();
+    let codec = mito_codec::row_converter::SparsePrimaryKeyCodec::schemaless();
+    let mut keys = Vec::new();
+    // Disjoint tag sets on two logical tables sharing a physical schema.
+    for table in 1..=2 {
+        for tsid in 0..256 {
+            let mut key = Vec::new();
+            let label = format!("instance-{tsid:04}.example.internal");
+            codec
+                .encode_raw(table, tsid, [(table - 1, label.as_bytes())], &mut key)
+                .unwrap();
+            keys.push(key);
+        }
+    }
+    let batch = keyed_batch(&metadata, &keys, &vec![1; keys.len()], true);
+    let mut writer = writer::SamplesWriter::memory(metadata, Default::default()).unwrap();
+    writer.push_memory(&batch).unwrap();
+    let part = writer.finish_memory().unwrap();
+    let retained = part.series().size_bytes();
+    let raw = keys.iter().map(Vec::len).sum::<usize>();
+    eprintln!("encoded series retain {retained} bytes for {raw} bytes of sparse keys");
+    assert!(retained < raw);
+}
+
+#[test]
 fn memory_block_keeps_one_large_label_and_materializes_a_raw_dictionary_on_demand() {
     use datatypes::arrow::array::{DictionaryArray, UInt32Array};
     use datatypes::arrow::compute::take_record_batch;

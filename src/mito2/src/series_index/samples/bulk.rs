@@ -24,9 +24,7 @@ use store_api::storage::{FileId, RegionId};
 use crate::access_layer::OperationType;
 use crate::cache::file_cache::{FileType, IndexKey};
 use crate::cache::write_cache::{UploadOptions, WriteCache};
-
 use crate::error::{OpenDalSnafu, Result};
-
 use crate::series_index::samples::metadata::{Block, Column};
 use crate::series_index::samples::{MemoryArtifact, MemorySamplePart, ValueColumn};
 use crate::sst::file::FileMeta;

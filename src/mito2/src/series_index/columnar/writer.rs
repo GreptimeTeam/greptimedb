@@ -502,8 +502,8 @@ pub(crate) fn timestamp_values(
 }
 
 impl SeriesBlock {
-    /// Only a new exact key can split a block. The two input paths use the same
-    /// encoded length so a merge and a flush make identical packing decisions.
+    /// Only a new series can split a block. Use the full sparse key length
+    /// (reconstructed from the tag lengths during merge) for the size budget.
     fn prepare_row(
         &mut self,
         tags: &[(u32, std::sync::Arc<str>)],
