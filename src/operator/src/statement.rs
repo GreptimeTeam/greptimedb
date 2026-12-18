@@ -155,7 +155,6 @@ pub struct StatementExecutor {
     pub(crate) local_file_access: LocalFileAccess,
     pub(crate) remote_storage_access: RemoteStorageAccess,
     /// Memory and encode workers shared by all exports of this process.
-    #[expect(dead_code, reason = "consumed by the unordered logical table export")]
     export_memory: Arc<ExportMemory>,
     #[cfg(feature = "enterprise")]
     create_database_handler: Option<CreateDatabaseHandlerRef>,
