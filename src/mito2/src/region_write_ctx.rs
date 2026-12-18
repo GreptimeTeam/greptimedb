@@ -402,16 +402,14 @@ impl RegionWriteCtx {
         writes.sort_by_key(|(sequence, ..)| *sequence);
 
         // Wait for all tasks before a panic spreads, so none outlives this write.
-        let (waiters, tasks): (Vec<_>, Vec<_>) = writes
+        let prepared = writes
             .into_iter()
-            .map(|(_, notify, num_rows, task)| ((notify, num_rows), task))
-            .unzip();
-        let prepared = join_all(tasks).await;
+            .map(|(_, notify, num_rows, task)| async move { (notify, num_rows, task.await) });
 
         let mut waiting = Vec::new();
         // The parts of each memtable with the indices of their writes in `waiting`.
         let mut parts_by_memtable: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        for ((notify, num_rows), result) in waiters.into_iter().zip(prepared) {
+        for (notify, num_rows, result) in join_all(prepared).await {
             match result.unwrap() {
                 Ok(parts) => {
                     for (memtable, part) in parts {
@@ -1472,7 +1470,12 @@ mod tests {
             let metadata = metadata_for_test();
             let region_id = metadata.region_id;
             let probe = Arc::new(probe);
-            let mutable = TimePartitions::new(metadata.clone(), Arc::new(probe.clone()), 0, None);
+            let mutable = TimePartitions::new(
+                metadata.clone(),
+                Arc::new(probe.clone()),
+                0,
+                Some(Duration::from_millis(DAY as u64)),
+            );
             let version = VersionBuilder::new(metadata, mutable).build();
             let ctx = RegionWriteCtx::new(
                 region_id,
@@ -1545,6 +1548,7 @@ mod tests {
                     .unwrap();
                 let batch = iter.next().unwrap().unwrap();
                 assert_eq!(1, batch.num_rows());
+                assert!(iter.next().is_none());
                 let column = |name| batch.column_by_name(name).unwrap();
                 let ts = column("ts").as_primitive::<TimestampMillisecondType>();
                 let v1 = column("v1").as_primitive::<Float64Type>();
