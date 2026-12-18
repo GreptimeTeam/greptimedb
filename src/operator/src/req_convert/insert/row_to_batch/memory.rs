@@ -297,7 +297,7 @@ fn estimate_column_arrow_bytes(
     let path_bytes = count
         .checked_add(1)?
         .checked_mul(48)?
-        .checked_add(3 * ARRAY_OVERHEAD + VIEW_BLOCK_BYTES)?;
+        .checked_add(3 * ARRAY_OVERHEAD)?;
     bytes = bytes.checked_add(paths.checked_mul(path_bytes)?)?;
     // Builders can double capacity; payload and JSON scratch can coexist with
     // the final arrays. Fixed per-array slack covers alignment and empty buffers.

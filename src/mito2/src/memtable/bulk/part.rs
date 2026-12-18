@@ -37,7 +37,7 @@ use datatypes::arrow::array::{
 };
 use datatypes::arrow::compute::{SortColumn, SortOptions, concat_batches};
 use datatypes::arrow::datatypes::{
-    DataType as ArrowDataType, Field, Schema, SchemaRef, TimeUnit, UInt32Type,
+    DataType as ArrowDataType, Field, FieldRef, Schema, SchemaRef, TimeUnit, UInt32Type,
 };
 use datatypes::data_type::DataType;
 use datatypes::extension::json::align_schema_with_json_array;
@@ -1244,7 +1244,15 @@ pub fn convert_bulk_part(
             .context(ColumnNotFoundSnafu {
                 column: &col_meta.column_schema.name,
             })?;
-        output_columns.push(part.batch.column(*col_idx).clone());
+        let column = part.batch.column(*col_idx);
+        let column = if col_meta.column_schema.data_type.is_json2()
+            && let Some(target) = json2_storage_type(column.data_type())
+        {
+            arrow::compute::cast(column, &target).context(ComputeArrowSnafu)?
+        } else {
+            column.clone()
+        };
+        output_columns.push(column);
     }
 
     // Adds timestamp column
@@ -1280,7 +1288,8 @@ pub fn convert_bulk_part(
         let fields = schema
             .fields()
             .iter()
-            .map(|field| {
+            .zip(&output_columns)
+            .map(|(field, column)| {
                 if !datatypes::extension::json::is_json2_extension_type(field) {
                     return field.clone();
                 }
@@ -1302,7 +1311,7 @@ pub fn convert_bulk_part(
                     field
                         .as_ref()
                         .clone()
-                        .with_data_type(source.data_type().clone())
+                        .with_data_type(column.data_type().clone())
                         .with_metadata(metadata),
                 )
             })
@@ -1325,6 +1334,37 @@ pub fn convert_bulk_part(
         timestamp_index: new_timestamp_index,
         raw_data: None,
     }))
+}
+
+// Older Arrow batches and bulk WAL entries can bypass the JSON2 builder with unaccounted views.
+fn json2_storage_type(data_type: &ArrowDataType) -> Option<ArrowDataType> {
+    fn storage_field(field: &FieldRef) -> Option<FieldRef> {
+        let target = json2_storage_type(field.data_type())?;
+        Some(Arc::new(field.as_ref().clone().with_data_type(target)))
+    }
+
+    match data_type {
+        ArrowDataType::Utf8View => Some(ArrowDataType::Utf8),
+        ArrowDataType::Struct(fields) => {
+            let mut updated = None;
+            for (i, field) in fields.iter().enumerate() {
+                if let Some(field) = storage_field(field) {
+                    updated.get_or_insert_with(|| fields.to_vec())[i] = field;
+                }
+            }
+            updated.map(|fields| ArrowDataType::Struct(fields.into()))
+        }
+        ArrowDataType::List(field) => storage_field(field).map(ArrowDataType::List),
+        ArrowDataType::LargeList(field) => storage_field(field).map(ArrowDataType::LargeList),
+        ArrowDataType::ListView(field) => storage_field(field).map(ArrowDataType::ListView),
+        ArrowDataType::LargeListView(field) => {
+            storage_field(field).map(ArrowDataType::LargeListView)
+        }
+        ArrowDataType::FixedSizeList(field, n) => {
+            Some(ArrowDataType::FixedSizeList(storage_field(field)?, *n))
+        }
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone)]

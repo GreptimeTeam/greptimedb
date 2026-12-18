@@ -1970,12 +1970,15 @@ impl MemtableBuilder for BulkMemtableBuilder {
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
+
     use api::helper::encode_json_value;
     use api::v1::value::ValueData;
-    use api::v1::{Mutation, Row, Rows, SemanticType};
+    use api::v1::{BulkWalEntry, Mutation, Row, Rows, SemanticType};
     use common_error::ext::WhateverResult;
     use datatypes::arrow::array::AsArray;
-    use datatypes::arrow::datatypes::{DataType as ArrowDataType, UInt64Type};
+    use datatypes::arrow::compute::cast;
+    use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field, Schema, UInt64Type};
     use datatypes::data_type::ConcreteDataType;
     use datatypes::extension::json::{
         JSON2_REMAINDER_FIELD_NAME, Json2ExtensionType, Json2PhysicalLayout, JsonMetadata,
@@ -1991,7 +1994,7 @@ mod tests {
     use store_api::storage::consts::{OP_TYPE_COLUMN_NAME, SEQUENCE_COLUMN_NAME};
 
     use super::*;
-    use crate::memtable::bulk::part::BulkPartConverter;
+    use crate::memtable::bulk::part::{BulkPartConverter, convert_bulk_part};
     use crate::read::scan_region::PredicateGroup;
     use crate::sst::parquet::flat_format::sequence_column_index;
     use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
@@ -2583,6 +2586,92 @@ mod tests {
         let restored = datatypes::vectors::json::array::JsonArray::from(&restored);
         assert_eq!(json!({"": 1}), restored.try_get_value(0)?);
         assert_eq!(json!({"": 0}), restored.try_get_value(1)?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_bulk_memtable_counts_long_json2_strings() -> Result<()> {
+        let metadata = mock_metadata_with_json2(JsonSettings::default());
+        let estimated_bytes = |len: usize| -> Result<usize> {
+            let memtable = BulkMemtable::new(
+                42,
+                BulkMemtableConfig::default(),
+                metadata.clone(),
+                None,
+                None,
+                true,
+                MergeMode::LastRow,
+            );
+            memtable.write_bulk(mock_bulk_part_with_json2_values(
+                &metadata,
+                vec![1000],
+                vec![json!({"payload": {"message": "x".repeat(len)}})],
+                100,
+            )?)?;
+            Ok(memtable.stats().estimated_bytes)
+        };
+
+        // Both strings exceed the 12-byte inline limit of Utf8View.
+        let short = 13;
+        let long = 64 * 1024;
+        assert_eq!(
+            estimated_bytes(long)?,
+            estimated_bytes(short)? + (long - short)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_bulk_wal_json2_string_views() -> Result<(), Box<dyn Error>> {
+        let metadata = mock_metadata_with_json2(JsonSettings::default());
+        let text = "x".repeat(64 * 1024);
+        let mut part = mock_bulk_part_with_json2_values(
+            &metadata,
+            vec![1000],
+            vec![json!({"messages": [text, null]})],
+            100,
+        )?;
+        let schema = part.batch.schema();
+
+        // Older frontends sent expanded strings as views in Arrow IPC.
+        let root = part.batch.column(0).as_struct();
+        let view_type = ArrowDataType::Struct(
+            vec![
+                root.fields()[0].clone(),
+                Arc::new(Field::new_list(
+                    "messages",
+                    Field::new_list_field(ArrowDataType::Utf8View, true),
+                    true,
+                )),
+            ]
+            .into(),
+        );
+        let input = Schema::new(vec![
+            schema.field(0).clone().with_data_type(view_type.clone()),
+            schema.field(1).clone(),
+        ]);
+        part.batch = RecordBatch::try_new(
+            Arc::new(input),
+            vec![cast(root, &view_type)?, part.timestamps().clone()],
+        )?;
+
+        let replayed = BulkPart::try_from(BulkWalEntry::try_from(&part)?)?;
+        let converted = convert_bulk_part(
+            replayed,
+            &metadata,
+            build_primary_key_codec(&metadata),
+            schema.clone(),
+            true,
+        )?
+        .ok_or("missing converted part")?;
+        assert!(converted.estimated_size() >= text.len());
+        assert_eq!(converted.batch.schema(), schema);
+        let messages = converted.batch.column(0).as_struct()["messages"].as_list::<i32>();
+        let strings = messages.values().as_string::<i32>();
+        assert_eq!(
+            strings.iter().collect::<Vec<_>>(),
+            [Some(text.as_str()), None]
+        );
         Ok(())
     }
 
