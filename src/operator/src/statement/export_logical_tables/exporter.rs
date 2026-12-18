@@ -30,7 +30,9 @@
 //! Full buffers of a `Streaming` table become row groups right away, and all encode
 //! workers may work on the same table. Full buffers of a `Spilled` table go to a
 //! temporary file. Once the scan has ended, a table whose rows fit in one row group is
-//! written by a single task, and other `Spilled` tables stream their files back.
+//! written by a single task. The rows of other `Spilled` tables are split into row
+//! groups by their sizes alone, and the encode workers read them back, for all such
+//! tables at once.
 //!
 //! The export waits for others to release batch memory only after it has encoded or
 //! spilled all of its own buffers. See [`ExportMemory`] for the other pools.
@@ -41,6 +43,7 @@ use std::task::Poll;
 use std::vec;
 
 use arrow::array::RecordBatch;
+use arrow::datatypes::Schema;
 use common_datasource::parquet_row_group::{RowGroupEncoder, RowGroupFile};
 use common_datasource::parquet_writer::ParquetWriterLimits;
 use common_recordbatch::SendableRecordBatchStream;
@@ -59,12 +62,10 @@ use tokio_util::sync::CancellationToken;
 use crate::error::{self, Result};
 use crate::statement::export_logical_tables::demux::{PartitionDemuxer, RowGroupSize, TableRows};
 use crate::statement::export_logical_tables::memory::{
-    ChargedBatch, CompletedRowGroup, EncodeJob, EncodeReservation, ExportMemory,
-    OutputBufferCharge, RowGroupEncoderPool, SharedBatchPermit, batch_memory_size,
+    ChargedBatch, CompletedRowGroup, EncodeEstimate, EncodeInput, EncodeJob, EncodeReservation,
+    ExportMemory, OutputBufferCharge, RowGroupEncoderPool, SharedBatchPermit, batch_memory_size,
 };
-use crate::statement::export_logical_tables::spill::{
-    SpillBucket, SpillBuckets, SpillExtent, SpillReader,
-};
+use crate::statement::export_logical_tables::spill::{SpillBucket, SpillBuckets, SpillExtent};
 use crate::statement::export_logical_tables::writers::retain_error;
 use crate::statement::export_logical_tables::{
     LogicalExportDestination, LogicalTableExportLimits, LogicalTableExportSummary,
@@ -169,6 +170,10 @@ pub(crate) struct TableExporter {
     memory: Arc<ExportMemory>,
     demuxer: Arc<PartitionDemuxer>,
     spill: SpillBuckets,
+    /// Buckets whose tables are all submitted, until no job reads them anymore.
+    retiring_buckets: Vec<Arc<SpillBucket>>,
+    /// Deletions of retired buckets.
+    deletions: FuturesUnordered<JoinHandle<()>>,
     /// Tables that have rows and whose file is not being closed yet.
     progress: HashMap<TableId, TableProgress>,
     encoders: RowGroupEncoderPool,
@@ -202,8 +207,7 @@ impl TableExporter {
         let row_group = RowGroupSize {
             rows: limits.writer.row_group_rows,
             memory_bytes: limits
-                .writer
-                .flush_threshold_bytes
+                .row_group_memory_bytes
                 .min(memory.batch_capacity() / 8),
             value_bytes: limits.conversion_bytes.min(memory.encode_capacity() / 4),
         };
@@ -220,6 +224,8 @@ impl TableExporter {
             writer_limits: limits.writer,
             row_group,
             spill: SpillBuckets::new(disk, compression, memory.clone(), spill_fds),
+            retiring_buckets: Vec::new(),
+            deletions: FuturesUnordered::new(),
             progress: HashMap::new(),
             encoders: RowGroupEncoderPool::new(memory.clone(), memory.encode_workers(), &token),
             writes: FuturesUnordered::new(),
@@ -263,7 +269,8 @@ impl TableExporter {
         // Tables in memory go first, which frees the pool for reading spilled tables.
         self.close_buffered_tables().await?;
         for table_id in empty {
-            self.write_small_table(table_id, RowBuffer::default(), None)
+            let input = EncodeInput::Memory(Vec::new());
+            self.write_small_table(table_id, input, RowGroupSize::default())
                 .await?;
         }
         self.close_spilled_tables().await?;
@@ -409,20 +416,33 @@ impl TableExporter {
 
     /// Hands the buffer of a `Streaming` table to an encoder.
     async fn submit(&mut self, table_id: TableId) -> Result<()> {
+        let table = self.progress.entry(table_id).or_default();
+        let buffer = std::mem::take(&mut table.buffer);
+        let input = EncodeInput::Memory(buffer.rows);
+        self.submit_row_group(table_id, input, buffer.size).await
+    }
+
+    /// Hands the next row group of a `Streaming` table to an encoder.
+    async fn submit_row_group(
+        &mut self,
+        table_id: TableId,
+        input: EncodeInput,
+        size: RowGroupSize,
+    ) -> Result<()> {
         let schema = self.table(table_id)?.schema.clone();
         while self.streaming(table_id)?.unwritten() >= self.max_unwritten_row_groups() {
             self.finish_one().await?;
         }
-        let table = self.progress.entry(table_id).or_default();
-        let buffer = std::mem::take(&mut table.buffer);
-        let memory = self.reserve_encode(&buffer.size, table_id).await?;
+        let memory = self
+            .reserve_encode(encode_estimate(&input, &size, &schema))
+            .await?;
         let table = self.streaming(table_id)?;
         let job = EncodeJob {
             table_id,
             encoder: table.encoder.clone(),
             schema,
             ordinal: table.submitted,
-            batches: buffer.rows,
+            input,
             memory,
         };
         table.submitted += 1;
@@ -432,12 +452,7 @@ impl TableExporter {
         Ok(())
     }
 
-    async fn reserve_encode(
-        &mut self,
-        size: &RowGroupSize,
-        table_id: TableId,
-    ) -> Result<EncodeReservation> {
-        let estimate = size.encode_estimate(&self.table(table_id)?.schema);
+    async fn reserve_encode(&mut self, estimate: EncodeEstimate) -> Result<EncodeReservation> {
         let (memory, token) = (self.memory.clone(), self.token.clone());
         self.finish_while(async move { memory.reserve_encode(estimate, &token).await })
             .await
@@ -615,13 +630,16 @@ impl TableExporter {
         }
         for table_id in accumulating {
             if let Some(table) = self.progress.remove(&table_id) {
-                self.write_small_table(table_id, table.buffer, None).await?;
+                let input = EncodeInput::Memory(table.buffer.rows);
+                self.write_small_table(table_id, input, table.buffer.size)
+                    .await?;
             }
         }
         Ok(())
     }
 
-    /// Writes the spilled tables bucket by bucket, and deletes each bucket after it.
+    /// Writes the spilled tables bucket by bucket. A bucket is deleted once no job reads
+    /// it anymore, while the tables of the next ones are written.
     async fn close_spilled_tables(&mut self) -> Result<()> {
         let mut buckets = BTreeMap::<usize, Vec<TableId>>::new();
         for (&table_id, table) in &self.progress {
@@ -633,95 +651,59 @@ impl TableExporter {
             for table_id in tables {
                 self.close_spilled_table(table_id).await?;
             }
-            let bucket = self.spill.remove(bucket);
-            self.run_blocking(move || {
-                drop(bucket);
-                Ok(())
-            })
-            .await?;
+            self.retiring_buckets.extend(self.spill.remove(bucket));
+            self.retire_finished_buckets();
         }
         Ok(())
     }
 
+    /// Writes a spilled table. Its row groups are planned from the sizes of its rows,
+    /// and the jobs that encode them read the spilled rows back.
     async fn close_spilled_table(&mut self, table_id: TableId) -> Result<()> {
-        let small = loop {
-            let (buffered, spilled) = self.spilled_size(table_id);
-            if (buffered + spilled).exceeds(&self.row_group) {
-                break None;
+        let table = self.progress.remove(&table_id).unwrap_or_default();
+        let TableState::Spilled(SpilledTable { bucket, extents }) = table.state else {
+            return error::UnexpectedSnafu {
+                violated: "logical table has no spilled rows",
             }
-            // The pool has room for several row groups, so this never asks for too much.
-            let permit = self.admit(spilled.memory_bytes).await?;
-            // The wait may have spilled the buffer of this table too, and its rows may
-            // need more memory once they are read back.
-            if self.spilled_size(table_id).1.rows == spilled.rows {
-                break Some((permit, spilled));
-            }
+            .fail();
         };
-        if let Some((permit, size)) = small {
-            let reader = self.take_spilled(table_id)?;
-            let spilled = SpilledRows {
-                reader,
-                permit,
-                size,
+        let bucket = self.spill.bucket(bucket)?;
+        let mut row_groups = plan_row_groups(extents, table.buffer, &self.row_group);
+        if row_groups.len() <= 1 {
+            let row_group = row_groups.pop().unwrap_or_default();
+            let input = EncodeInput::Spilled {
+                bucket,
+                extents: row_group.extents,
+                tail: row_group.tail,
             };
-            let table = self.progress.remove(&table_id).unwrap_or_default();
             return self
-                .write_small_table(table_id, table.buffer, Some(spilled))
+                .write_small_table(table_id, input, row_group.size)
                 .await;
         }
-
         let output = self.reserve_output(self.file_bytes).await?;
-        let SpillReader { bucket, extents } = self.take_spilled(table_id)?;
         self.start_streaming(table_id, output).await?;
-        for extent in extents {
-            // Rows that need more than the whole pool are read back alone.
-            let bytes = extent.size.memory_bytes.min(self.memory.batch_capacity());
-            let permit = self.admit(bytes).await?;
-            let reader = SpillReader {
+        for row_group in row_groups {
+            let input = EncodeInput::Spilled {
                 bucket: bucket.clone(),
-                extents: vec![extent],
+                extents: row_group.extents,
+                tail: row_group.tail,
             };
-            let batches = self.run_blocking(move || reader.read()).await?;
-            for batch in batches {
-                self.append(TableRows {
-                    table_id,
-                    size: extent.size,
-                    rows: ChargedBatch::new(batch, permit.clone()),
-                })
+            self.submit_row_group(table_id, input, row_group.size)
                 .await?;
-            }
         }
         self.complete(table_id).await
     }
 
-    /// Takes the spilled rows out of the state of a table.
-    fn take_spilled(&mut self, table_id: TableId) -> Result<SpillReader> {
-        let table = self.progress.entry(table_id).or_default();
-        match std::mem::take(&mut table.state) {
-            TableState::Spilled(SpilledTable { bucket, extents }) => Ok(SpillReader {
-                bucket: self.spill.bucket(bucket)?,
-                extents,
-            }),
-            _ => error::UnexpectedSnafu {
-                violated: "logical table has no spilled rows",
-            }
-            .fail(),
+    /// Deletes the retiring buckets that no job reads anymore, on the blocking runtime.
+    fn retire_finished_buckets(&mut self) {
+        let (finished, reading): (Vec<_>, Vec<_>) = std::mem::take(&mut self.retiring_buckets)
+            .into_iter()
+            .partition(|bucket| Arc::strong_count(bucket) == 1);
+        self.retiring_buckets = reading;
+        if !finished.is_empty() {
+            let deletion = common_runtime::spawn_blocking_global(move || drop(finished));
+            self.deletions.push(deletion);
         }
-    }
-
-    /// Returns the sizes of the buffered and of the spilled rows of a table.
-    fn spilled_size(&self, table_id: TableId) -> (RowGroupSize, RowGroupSize) {
-        let Some(table) = self.progress.get(&table_id) else {
-            return Default::default();
-        };
-        let spilled = match &table.state {
-            TableState::Spilled(table) => table
-                .extents
-                .iter()
-                .fold(RowGroupSize::default(), |sum, extent| sum + extent.size),
-            _ => RowGroupSize::default(),
-        };
-        (table.buffer.size, spilled)
     }
 
     /// Submits the last rows of a `Streaming` table. Its file is closed once all row
@@ -759,19 +741,18 @@ impl TableExporter {
     async fn write_small_table(
         &mut self,
         table_id: TableId,
-        buffer: RowBuffer,
-        spilled: Option<SpilledRows>,
+        input: EncodeInput,
+        size: RowGroupSize,
     ) -> Result<()> {
         while self.closes.len() >= self.memory.encode_workers() {
             self.finish_one().await?;
         }
-        let size = buffer.size + spilled.as_ref().map(|s| s.size).unwrap_or_default();
-        let estimate = size.encode_estimate(&self.table(table_id)?.schema);
+        let estimate = encode_estimate(&input, &size, &self.table(table_id)?.schema);
         let output = self
             .reserve_output(estimate.output_bytes.min(self.file_bytes))
             .await?;
         let encode = if size.rows > 0 {
-            Some(self.reserve_encode(&size, table_id).await?)
+            Some(self.reserve_encode(estimate).await?)
         } else {
             None
         };
@@ -781,8 +762,7 @@ impl TableExporter {
             destination: self.destination.clone(),
             writer_limits: self.writer_limits,
             memory: self.memory.clone(),
-            rows: buffer.rows,
-            spilled,
+            input,
             encode,
             output,
         };
@@ -813,12 +793,17 @@ impl TableExporter {
 
     /// Returns whether any background task is running.
     fn is_busy(&self) -> bool {
-        !(self.encoders.is_empty() && self.writes.is_empty() && self.closes.is_empty())
+        !(self.encoders.is_empty()
+            && self.writes.is_empty()
+            && self.closes.is_empty()
+            && self.deletions.is_empty())
     }
 
     /// Waits for one background task and handles its result. Returns `false` if none
     /// is running. This is cancel safe.
     async fn finish_one(&mut self) -> Result<bool> {
+        // Jobs release their buckets when they end, before their results are handled.
+        self.retire_finished_buckets();
         tokio::select! {
             Some(written) = self.writes.next() => {
                 let (table_id, next_ordinal) = written.context(error::JoinTaskSnafu)??;
@@ -839,6 +824,7 @@ impl TableExporter {
                     self.write(row_group)?;
                 }
             }
+            Some(deleted) = self.deletions.next() => deleted.context(error::JoinTaskSnafu)?,
             else => return Ok(false),
         }
         Ok(true)
@@ -876,7 +862,8 @@ impl TableExporter {
     }
 
     /// Cancels and awaits all tasks, then aborts the open files and deletes the spill
-    /// files. Returns the first error that is not a cancellation.
+    /// files, which no task reads anymore. Returns the first error that is not a
+    /// cancellation.
     async fn abort(mut self, error: error::Error) -> error::Error {
         self.token.cancel();
         let mut first_error = Some(error);
@@ -898,10 +885,15 @@ impl TableExporter {
                 file.abort().await;
             }
         }
-        let spill = self.spill;
-        let removed = common_runtime::spawn_blocking_global(move || drop(spill));
+        let buckets = (self.spill, self.retiring_buckets);
+        let removed = common_runtime::spawn_blocking_global(move || drop(buckets));
         if let Err(error) = removed.await.context(error::JoinTaskSnafu) {
             retain_error(&mut first_error, error);
+        }
+        while let Some(result) = self.deletions.next().await {
+            if let Err(error) = result.context(error::JoinTaskSnafu) {
+                retain_error(&mut first_error, error);
+            }
         }
         first_error.unwrap_or_else(|| error::LogicalTableExportCancelledSnafu.build())
     }
@@ -941,6 +933,60 @@ fn spill_queue(
         .collect()
 }
 
+/// Rows of a spilled table that go to one row group.
+#[derive(Default)]
+struct PlannedRowGroup {
+    extents: Vec<SpillExtent>,
+    tail: Vec<ChargedBatch>,
+    size: RowGroupSize,
+}
+
+/// Splits the spilled rows of a table and its buffer into row groups, in order. Each
+/// row group is read back one extent at a time, so only its rows and values bound it.
+fn plan_row_groups(
+    extents: Vec<SpillExtent>,
+    buffer: RowBuffer,
+    limits: &RowGroupSize,
+) -> Vec<PlannedRowGroup> {
+    let mut row_groups = Vec::new();
+    for extent in extents {
+        next_row_group(&mut row_groups, extent.size, limits)
+            .extents
+            .push(extent);
+    }
+    if !buffer.rows.is_empty() {
+        next_row_group(&mut row_groups, buffer.size, limits).tail = buffer.rows;
+    }
+    row_groups
+}
+
+/// Adds rows of `size` to the last row group if they fit, and to a new one otherwise.
+fn next_row_group<'a>(
+    row_groups: &'a mut Vec<PlannedRowGroup>,
+    size: RowGroupSize,
+    limits: &RowGroupSize,
+) -> &'a mut PlannedRowGroup {
+    let fits = row_groups.last().is_some_and(|row_group| {
+        let total = row_group.size + size;
+        total.rows <= limits.rows && total.value_bytes <= limits.value_bytes
+    });
+    if !fits {
+        row_groups.push(PlannedRowGroup::default());
+    }
+    let last = row_groups.len() - 1;
+    let row_group = &mut row_groups[last];
+    row_group.size = row_group.size + size;
+    row_group
+}
+
+/// Estimates the memory to encode `input`, whose rows have `size`, with a logical
+/// `schema`. Spilled rows are read back one extent at a time.
+fn encode_estimate(input: &EncodeInput, size: &RowGroupSize, schema: &Schema) -> EncodeEstimate {
+    let mut estimate = size.encode_estimate(schema);
+    estimate.scratch_bytes = estimate.scratch_bytes.saturating_add(input.read_bytes());
+    estimate
+}
+
 impl StreamingTable {
     /// Returns how many row groups are submitted but not in the file yet.
     fn unwritten(&self) -> usize {
@@ -966,13 +1012,6 @@ async fn open_file(
     Ok((OpenFile { file, output, path }, encoder))
 }
 
-/// Spilled rows of a small table, with the charge for reading them back.
-struct SpilledRows {
-    reader: SpillReader,
-    permit: SharedBatchPermit,
-    size: RowGroupSize,
-}
-
 /// A table of at most one row group.
 struct SmallTable {
     table_id: TableId,
@@ -980,8 +1019,7 @@ struct SmallTable {
     destination: LogicalExportDestination,
     writer_limits: ParquetWriterLimits,
     memory: Arc<ExportMemory>,
-    rows: Vec<ChargedBatch>,
-    spilled: Option<SpilledRows>,
+    input: EncodeInput,
     /// Set unless the table is empty.
     encode: Option<EncodeReservation>,
     output: OutputBufferCharge,
@@ -989,18 +1027,6 @@ struct SmallTable {
 
 impl SmallTable {
     async fn write(self, token: CancellationToken) -> Result<OutputBufferCharge> {
-        let mut batches = self.rows;
-        // Nothing may fail before the reader is on the blocking runtime, since dropping
-        // it may delete the spill file.
-        if let Some(SpilledRows { reader, permit, .. }) = self.spilled {
-            let spilled = common_runtime::spawn_blocking_global(move || reader.read())
-                .await
-                .context(error::JoinTaskSnafu)??;
-            let spilled = spilled
-                .into_iter()
-                .map(|batch| ChargedBatch::new(batch, permit.clone()));
-            batches.splice(0..0, spilled);
-        }
         check_cancelled(&token)?;
         let (mut file, encoder) = open_file(
             &self.destination,
@@ -1020,7 +1046,7 @@ impl SmallTable {
                 encoder,
                 schema: self.tables[&self.table_id].schema.clone(),
                 ordinal: 0,
-                batches,
+                input: self.input,
                 memory,
             };
             job.run(self.memory, token.clone())
@@ -1059,6 +1085,7 @@ mod tests {
     use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
     use datafusion::execution::{SpillFile, SpillWriter, TempFileFactory};
     use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use datafusion::parquet::basic::Encoding;
     use futures::Stream;
     use object_store::ObjectStore;
     use object_store::layers::mock::{Metadata, MockLayerBuilder, MockWriterFactory, oio};
@@ -1437,6 +1464,8 @@ mod tests {
         writers: Arc<OpenWriters>,
         /// Deletions on threads that must not block.
         async_deletions: Arc<AtomicUsize>,
+        /// Called whenever a reader opens a file.
+        on_read: Option<Arc<dyn Fn() + Send + Sync>>,
     }
 
     struct TrackedSpillFiles<F> {
@@ -1499,6 +1528,9 @@ mod tests {
 
     impl SpillFile for TrackedSpillFile {
         fn path(&self) -> Option<&Path> {
+            if let Some(on_read) = &self.counts.on_read {
+                on_read();
+            }
             self.file.path()
         }
 
@@ -2140,7 +2172,7 @@ mod tests {
         exporter.scan(stream(vec![spilled.clone()])).await.unwrap();
         exporter.spill_buffers(vec![table_id]).await.unwrap();
         exporter.scan(stream(vec![shared.clone()])).await.unwrap();
-        let (buffered_size, spilled_size) = exporter.spilled_size(table_id);
+        let (buffered_size, spilled_size) = spilled_size(&exporter, table_id);
         assert_eq!((buffered_size.rows, spilled_size.rows), (1, 10));
         assert!(!(buffered_size + spilled_size).exceeds(&exporter.row_group));
         assert!(resources.memory.in_use().0 + spilled_size.memory_bytes > limits.batch_bytes);
@@ -2151,6 +2183,256 @@ mod tests {
         assert_eq!(summary.files, 1);
         resources.assert_idle();
         output.assert_tables(&unit, &[spilled, shared]).await;
+    }
+
+    /// Returns the size of the buffer of a spilled table, and of its spilled rows.
+    fn spilled_size(exporter: &TableExporter, table_id: TableId) -> (RowGroupSize, RowGroupSize) {
+        let table = &exporter.progress[&table_id];
+        let TableState::Spilled(spilled) = &table.state else {
+            panic!("table {table_id} has not spilled");
+        };
+        let extents = spilled.extents.iter();
+        let spilled = extents.fold(RowGroupSize::default(), |size, extent| size + extent.size);
+        (table.buffer.size, spilled)
+    }
+
+    /// Returns the rows of each row group in the file of `table`.
+    async fn row_group_rows(output: &Output, table: &LogicalTableProjection) -> Vec<usize> {
+        let bytes = output.store.read(&table.output.path).await.unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes.to_bytes()).unwrap();
+        let row_groups = reader.metadata().row_groups().iter();
+        row_groups
+            .map(|row_group| row_group.num_rows() as usize)
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn spilled_tables_are_read_back_in_parallel_until_cancelled() {
+        const TABLES: usize = 2;
+        let unit = unit(TABLES as u32);
+        let (first, second) = (PHYSICAL_TABLE + 1, PHYSICAL_TABLE + 2);
+        // Each table has two spilled buffers, and two row groups of up to 1000 rows.
+        let ids = |rows| [vec![first; rows], vec![second; rows]].concat();
+        let mut random = Random(83);
+        let scan = [ids(500), ids(1000)].map(|ids| scan_batch(&mut random, ids));
+        let mut limits = LogicalTableExportLimits::default();
+        limits.writer.row_group_rows = 1000;
+        for cancel in [false, true] {
+            let directory = common_test_util::temp_dir::create_temp_dir("export_read_parallel");
+            let token = CancellationToken::new();
+            // No job gets past opening the spill file of its table until a job of the
+            // other table opens its own.
+            let barrier = Barrier::new(TABLES);
+            let readers = Arc::new(AtomicUsize::new(0));
+            let counts = SpillCounts {
+                on_read: Some(Arc::new({
+                    let (token, readers) = (token.clone(), readers.clone());
+                    move || {
+                        readers.fetch_add(1, Ordering::SeqCst);
+                        if barrier.wait().is_leader() && cancel {
+                            token.cancel();
+                        }
+                    }
+                })),
+                ..Default::default()
+            };
+            let disk = counted_disk(directory.path(), &counts, || {});
+            let resources = TestResources::new(AMPLE, disk);
+            let output = Output::in_memory(false);
+            let mut exporter = resources
+                .exporter(&unit, output.destination(), limits, &token)
+                .await
+                .unwrap();
+            exporter.scan(stream(scan[..1].to_vec())).await.unwrap();
+            exporter.spill_buffers(vec![first, second]).await.unwrap();
+
+            let export = tokio::time::timeout(TIMEOUT, exporter.export(stream(scan[1..].to_vec())));
+            let result = export
+                .await
+                .expect("spilled tables are read back one by one");
+            if cancel {
+                assert!(matches!(
+                    result,
+                    Err(error::Error::LogicalTableExportCancelled { .. })
+                ));
+            } else {
+                assert_eq!(result.unwrap().files, TABLES);
+                output.assert_tables(&unit, &scan).await;
+                for table in unit.logical_tables.values() {
+                    assert_eq!(row_group_rows(&output, table).await, [500, 1000]);
+                }
+            }
+            // All jobs that read a spill file share one descriptor, which takes the place
+            // of its writer.
+            assert_eq!(readers.load(Ordering::SeqCst), TABLES);
+            assert!(counts.fds.peak.load(Ordering::SeqCst) <= 2 * TABLES);
+            resources.assert_idle();
+            assert_eq!(temp_files(directory.path()), 0);
+            assert_eq!(counts.async_deletions.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn spilled_row_groups_are_bounded_by_rows_and_values_alone() {
+        let unit = unit(1);
+        let table_id = PHYSICAL_TABLE + 1;
+        let mut random = Random(89);
+        // The first batch is too small to fill a buffer, so the table spills before it
+        // has a file. Every other batch fills a buffer, which spills as one extent.
+        let scan = std::iter::once(10)
+            .chain([1000; 30])
+            .map(|rows| scan_batch(&mut random, vec![table_id; rows]))
+            .collect::<Vec<_>>();
+        let small_buffers = LogicalTableExportLimits {
+            row_group_memory_bytes: 16 * KIB,
+            ..Default::default()
+        };
+        let mut by_rows = small_buffers;
+        by_rows.writer.row_group_rows = 7000;
+        let by_values = LogicalTableExportLimits {
+            conversion_bytes: 128 * KIB,
+            ..small_buffers
+        };
+        for limits in [by_rows, by_values] {
+            let resources = TestResources::default();
+            let output = Output::in_memory(false);
+            let token = CancellationToken::new();
+            let mut exporter = resources
+                .exporter(&unit, output.destination(), limits, &token)
+                .await
+                .unwrap();
+            exporter.scan(stream(scan[..1].to_vec())).await.unwrap();
+            exporter.spill_buffers(vec![table_id]).await.unwrap();
+            exporter.scan(stream(scan[1..].to_vec())).await.unwrap();
+            let table = &exporter.progress[&table_id];
+            assert!(table.buffer.rows.is_empty());
+            let TableState::Spilled(spilled) = &table.state else {
+                unreachable!()
+            };
+            let extents = spilled.extents.clone();
+            let limit = exporter.row_group;
+            assert_eq!(extents.len(), scan.len());
+
+            let planned = plan_row_groups(extents.clone(), RowBuffer::default(), &limit);
+            assert!(planned.len() < extents.len());
+            // Row groups take the extents in order, until the next one does not fit.
+            let mut next_extents = extents.iter();
+            for (index, row_group) in planned.iter().enumerate() {
+                let rows = next_extents.by_ref().take(row_group.extents.len());
+                assert_eq!(
+                    rows.map(|extent| extent.size.rows).sum::<usize>(),
+                    row_group.size.rows
+                );
+                assert!(row_group.size.rows <= limit.rows);
+                assert!(row_group.size.value_bytes <= limit.value_bytes);
+                assert!(row_group.size.memory_bytes > limit.memory_bytes);
+                if let Some(next) = planned.get(index + 1) {
+                    let full = row_group.size + next.extents[0].size;
+                    assert!(full.rows > limit.rows || full.value_bytes > limit.value_bytes);
+                }
+            }
+
+            let no_rows = lazy_stream(futures::stream::empty(), scan[0].schema());
+            let summary = tokio::time::timeout(TIMEOUT, exporter.export(no_rows));
+            summary.await.expect("export hangs").unwrap();
+            let rows = planned.iter().map(|row_group| row_group.size.rows);
+            let table = &unit.logical_tables[&table_id];
+            assert_eq!(
+                row_group_rows(&output, table).await,
+                rows.collect::<Vec<_>>()
+            );
+            output.assert_tables(&unit, &scan).await;
+            resources.assert_idle();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn netdata_like_table_fills_one_row_group() {
+        const ROWS: usize = 500_000;
+        const BATCH_ROWS: usize = 8192;
+        const SERIES: usize = 20;
+        let table_id = PHYSICAL_TABLE + 1;
+        let ts = Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            false,
+        );
+        let host = Field::new("host", DataType::Utf8, true);
+        let value = Field::new("value", DataType::Float64, true);
+        let id = Field::new(TABLE_ID, DataType::UInt32, false);
+        let physical = vec![id, ts.clone(), host.clone(), value.clone()];
+        let unit = LogicalTableExport::try_new(
+            table(PHYSICAL_TABLE, "physical", physical, true),
+            &[table(table_id, "t", vec![host, value, ts], false)],
+        )
+        .unwrap();
+        // A few series with a sample each second, whose values rarely repeat.
+        let mut random = Random(97);
+        let scan = (0..ROWS)
+            .step_by(BATCH_ROWS)
+            .map(|start| {
+                let rows = start..ROWS.min(start + BATCH_ROWS);
+                let ids = UInt32Array::from(vec![table_id; rows.len()]);
+                let ts = rows.clone().map(|row| (row / SERIES) as i64 * 1000);
+                let hosts = rows
+                    .clone()
+                    .map(|row| Some(format!("node-{}", row % SERIES)));
+                let values = rows.map(|_| random.below(1 << 40) as f64 / 1000.0);
+                RecordBatch::try_from_iter_with_nullable([
+                    (TABLE_ID, Arc::new(ids) as ArrayRef, false),
+                    (
+                        "ts",
+                        Arc::new(TimestampMillisecondArray::from_iter_values(ts)),
+                        false,
+                    ),
+                    ("host", dictionary(hosts.collect()), true),
+                    (
+                        "value",
+                        Arc::new(Float64Array::from_iter_values(values)),
+                        true,
+                    ),
+                ])
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        // The rows either stream to their file, or spill in buffers that are much
+        // smaller than the table.
+        let small_buffers = ExportMemoryLimits {
+            batch_bytes: 16 * 1024 * KIB,
+            ..AMPLE
+        };
+        for (memory, spilled) in [(AMPLE, false), (small_buffers, true)] {
+            let resources = TestResources::new(memory, DiskManagerBuilder::default());
+            let output = Output::in_memory(false);
+            let limits = LogicalTableExportLimits::default();
+            let token = CancellationToken::new();
+            let mut exporter = resources
+                .exporter(&unit, output.destination(), limits, &token)
+                .await
+                .unwrap();
+            if spilled {
+                exporter.scan(stream(scan[..1].to_vec())).await.unwrap();
+                exporter.spill_buffers(vec![table_id]).await.unwrap();
+            }
+            let rest = stream(scan[usize::from(spilled)..].to_vec());
+            let summary = tokio::time::timeout(TIMEOUT, exporter.export(rest));
+            assert_eq!(summary.await.expect("export hangs").unwrap().rows, ROWS);
+            resources.assert_idle();
+            output.assert_tables(&unit, &scan).await;
+
+            let table = &unit.logical_tables[&table_id];
+            let bytes = output.store.read(&table.output.path).await.unwrap();
+            let reader = ParquetRecordBatchReaderBuilder::try_new(bytes.to_bytes()).unwrap();
+            let row_groups = reader.metadata().row_groups();
+            assert!((1..=2).contains(&row_groups.len()), "{}", row_groups.len());
+            // The dictionary of the values outgrows its page, so later pages are plain.
+            let values = table.schema.index_of("value").unwrap();
+            let encodings = row_groups[0].column(values).page_encoding_stats_mask();
+            let encodings = encodings.unwrap();
+            assert!(
+                encodings.is_set(Encoding::RLE_DICTIONARY) && encodings.is_set(Encoding::PLAIN)
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2247,43 +2529,32 @@ mod tests {
         let directory = common_test_util::temp_dir::create_temp_dir("export_small_table");
         let (disk, async_deletions) = tracked_disk(directory.path(), || {});
         let resources = TestResources::new(AMPLE, disk);
-        let destination = Output::in_memory(false).destination();
-        let limits = LogicalTableExportLimits::default();
         let token = CancellationToken::new();
+        // The task of the table fails once its file is open, before it reads its rows
+        // back. The export has given up the bucket by then.
+        let (store, writers) = counted_store({
+            let token = token.clone();
+            move || token.cancel()
+        });
+        let output = Output::new(store, false);
+        let limits = LogicalTableExportLimits::default();
         let mut exporter = resources
-            .exporter(&unit, destination, limits, &token)
+            .exporter(&unit, output.destination(), limits, &token)
             .await
             .unwrap();
-        exporter.scan(stream(vec![batch])).await.unwrap();
+        exporter.scan(stream(vec![batch.clone()])).await.unwrap();
         exporter.spill_buffers(vec![table_id]).await.unwrap();
-
-        // The bucket is removed before the task of its last table has started.
-        let reader = exporter.take_spilled(table_id).unwrap();
-        let size = reader.extents[0].size;
-        let permit = exporter.admit(size.memory_bytes).await.unwrap();
-        drop(exporter.spill.remove(0));
         assert_eq!(temp_files(directory.path()), 1);
-        let task = SmallTable {
-            table_id,
-            tables: exporter.tables.clone(),
-            destination: exporter.destination.clone(),
-            writer_limits: exporter.writer_limits,
-            memory: exporter.memory.clone(),
-            rows: Vec::new(),
-            spilled: Some(SpilledRows {
-                reader,
-                permit,
-                size,
-            }),
-            encode: None,
-            output: exporter.reserve_output(0).await.unwrap(),
-        };
-        token.cancel();
-        let result = common_runtime::spawn_global(task.write(token)).await;
+
+        let no_rows = lazy_stream(futures::stream::empty(), batch.schema());
+        let result = tokio::time::timeout(TIMEOUT, exporter.export(no_rows));
+        let result = result.await.expect("export hangs");
         assert!(matches!(
-            result.unwrap(),
+            result,
             Err(error::Error::LogicalTableExportCancelled { .. })
         ));
+        resources.assert_idle();
+        assert_eq!(writers.open.load(Ordering::SeqCst), 0);
         assert_eq!(temp_files(directory.path()), 0);
         assert_eq!(async_deletions.load(Ordering::SeqCst), 0);
     }

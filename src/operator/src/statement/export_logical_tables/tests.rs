@@ -528,9 +528,10 @@ async fn routes_across_batches_and_writes_empty_files() {
 #[test]
 fn zero_limits_are_rejected() {
     LogicalTableExportLimits::default().validate().unwrap();
-    let clear: [fn(&mut LogicalTableExportLimits); 5] = [
+    let clear: [fn(&mut LogicalTableExportLimits); 6] = [
         |limits| limits.input_batch_bytes = 0,
         |limits| limits.conversion_bytes = 0,
+        |limits| limits.row_group_memory_bytes = 0,
         |limits| limits.writer.row_group_rows = 0,
         |limits| limits.writer.flush_threshold_bytes = 0,
         |limits| limits.writer.max_row_groups = 0,

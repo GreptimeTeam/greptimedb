@@ -45,9 +45,10 @@
 //! group that waits in its file for an earlier one thus never waits for memory, and
 //! the encode pool always drains.
 //!
-//! Rows are encoded by a limited number of workers, for row groups and for spill files.
-//! Tasks wait for a worker last, and whoever has one waits for nothing but file I/O, so
-//! workers always become free again.
+//! Rows are encoded by a limited number of workers, for row groups and for spill files,
+//! and spilled rows are read back by the workers that encode them. Tasks wait for a
+//! worker last, and whoever has one waits for nothing but file I/O, so workers always
+//! become free again.
 //!
 //! An export coordinator must not wait for memory while it holds a
 //! [`CompletedRowGroup`], and must keep consuming
@@ -75,6 +76,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::error::{self, Result};
+use crate::statement::export_logical_tables::spill::{SpillBucket, SpillExtent};
 use crate::statement::export_logical_tables::{check_cancelled, convert_rows, map_writer_error};
 
 /// Capacities of an [`ExportMemory`].
@@ -648,6 +650,33 @@ impl Drop for ByteCharge {
     }
 }
 
+/// Rows of one row group, in order.
+pub(crate) enum EncodeInput {
+    Memory(Vec<ChargedBatch>),
+    /// Rows in a spill file, which are read back one extent at a time, and then rows in
+    /// memory. The export holds the bucket until no job has it, so that it deletes the
+    /// file itself where file I/O may block.
+    Spilled {
+        bucket: Arc<SpillBucket>,
+        extents: Vec<SpillExtent>,
+        tail: Vec<ChargedBatch>,
+    },
+}
+
+impl EncodeInput {
+    /// Returns the most memory that the rows of one extent use once they are read back.
+    pub(crate) fn read_bytes(&self) -> usize {
+        match self {
+            Self::Memory(_) => 0,
+            Self::Spilled { extents, .. } => extents
+                .iter()
+                .map(|extent| extent.size.memory_bytes)
+                .max()
+                .unwrap_or_default(),
+        }
+    }
+}
+
 /// One row group to encode.
 pub(crate) struct EncodeJob {
     pub(crate) table_id: TableId,
@@ -655,37 +684,66 @@ pub(crate) struct EncodeJob {
     /// Logical schema that the batches are converted to.
     pub(crate) schema: SchemaRef,
     pub(crate) ordinal: usize,
-    pub(crate) batches: Vec<ChargedBatch>,
+    pub(crate) input: EncodeInput,
     pub(crate) memory: EncodeReservation,
 }
 
 impl EncodeJob {
     /// Converts and encodes the row group on the blocking runtime once a worker is
-    /// free.
+    /// free. Each batch is released once it is encoded.
     pub(crate) async fn run(
         self,
         memory: Arc<ExportMemory>,
         token: CancellationToken,
     ) -> Result<CompletedRowGroup> {
         let lease = memory.start_encode(self.memory, &token).await?;
+        let Self {
+            table_id,
+            encoder,
+            schema,
+            ordinal,
+            input,
+            ..
+        } = self;
         common_runtime::spawn_blocking_global(move || {
-            let converted = self
-                .batches
-                .iter()
-                .map(|charged| {
-                    check_cancelled(&token)?;
-                    convert_rows(&charged.batch, &self.schema)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let group = self
-                .encoder
-                .encode(self.ordinal, converted, Some(&token))
-                .map_err(|error| map_writer_error(error, self.encoder.path()))?;
-            drop(self.batches);
+            let path = encoder.path();
+            let mut writer = encoder
+                .start(ordinal)
+                .map_err(|error| map_writer_error(error, path))?;
+            let mut write = |batch: &RecordBatch| {
+                check_cancelled(&token)?;
+                let converted = convert_rows(batch, &schema)?;
+                writer
+                    .write_batch(&converted, Some(&token))
+                    .map_err(|error| map_writer_error(error, path))
+            };
+            match input {
+                EncodeInput::Memory(batches) => {
+                    for charged in batches {
+                        write(&charged.batch)?;
+                    }
+                }
+                EncodeInput::Spilled {
+                    bucket,
+                    extents,
+                    tail,
+                } => {
+                    for extent in extents {
+                        check_cancelled(&token)?;
+                        write(&bucket.read_extent(extent)?)?;
+                    }
+                    for charged in tail {
+                        write(&charged.batch)?;
+                    }
+                }
+            }
+            let group = writer
+                .finish(Some(&token))
+                .map_err(|error| map_writer_error(error, path))?;
             let permit = lease.into_encoded_permit(group.encoded_bytes)?;
             Ok(CompletedRowGroup {
-                table_id: self.table_id,
-                path: self.encoder.path().to_string(),
+                table_id,
+                path: path.to_string(),
                 group,
                 permit,
             })
@@ -1203,7 +1261,7 @@ mod tests {
                 encoder: encoder.clone(),
                 schema: batch.schema(),
                 ordinal,
-                batches: vec![ChargedBatch::new(batch, permit)],
+                input: EncodeInput::Memory(vec![ChargedBatch::new(batch, permit)]),
                 memory: memory
                     .reserve_encode(estimate(1 << 16), &token)
                     .await
@@ -1246,7 +1304,7 @@ mod tests {
             encoder,
             schema: batch.schema(),
             ordinal: 0,
-            batches: vec![ChargedBatch::new(batch, permit)],
+            input: EncodeInput::Memory(vec![ChargedBatch::new(batch, permit)]),
             memory: memory.reserve_encode(estimate(100), &token).await.unwrap(),
         };
         assert!(matches!(pool.submit(job).await, Ok(None)));
@@ -1285,7 +1343,7 @@ mod tests {
             encoder,
             schema: batch.schema(),
             ordinal: 0,
-            batches: vec![ChargedBatch::new(batch, permit)],
+            input: EncodeInput::Memory(vec![ChargedBatch::new(batch, permit)]),
             memory: memory.reserve_encode(estimate(50), &token).await.unwrap(),
         };
         pool.submit(job).await.unwrap();

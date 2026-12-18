@@ -22,19 +22,21 @@
 //! many tables share a file.
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
+use std::path::Path;
 use std::sync::Arc;
 
 use arrow::array::{Array, AsArray, RecordBatch};
+use arrow::buffer::{Buffer, MutableBuffer};
 use arrow::compute::concat_batches;
 use arrow::error::ArrowError;
-use arrow_ipc::reader::StreamReader;
+use arrow_ipc::reader::StreamDecoder;
 use arrow_ipc::writer::{IpcWriteOptions, StreamEncoder, StreamWriter};
 use arrow_select::dictionary::garbage_collect_any_dictionary;
 use datafusion::execution::{DiskManager, SpillFile};
 use datafusion_common::config::SpillCompression;
 use parking_lot::Mutex;
-use snafu::{OptionExt, ResultExt};
+use snafu::{OptionExt, ResultExt, ensure};
 use table::metadata::TableId;
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -149,6 +151,8 @@ pub(crate) struct SpillBucket {
 struct BucketFile {
     file: Arc<dyn SpillFile>,
     length: u64,
+    /// Opened on the first read and shared by all readers.
+    reader: Option<Arc<PositionedFile>>,
 }
 
 impl SpillBucket {
@@ -180,9 +184,12 @@ impl SpillBucket {
                     .create_tmp_file("exporting logical tables")
                     .map_err(spill_error)?,
                 length: 0,
+                reader: None,
             }),
         };
-        // The writer is closed again right away, since readers need its descriptor.
+        // The file has one descriptor for a writer or a reader, so the writer is closed
+        // again right away, and a reader is closed before.
+        file.reader = None;
         let mut writer = file.file.open_writer().map_err(spill_error)?;
         writer.write_all(&stream).map_err(spill_error)?;
         let extent = SpillExtent {
@@ -219,64 +226,93 @@ impl SpillBucket {
         };
         Ok(buffers + batch_header_size(batch))
     }
-}
 
-/// Reads spilled rows of one table. This may be the last owner of the file, so it must
-/// be dropped where file I/O may block, like [`Self::read`] does.
-pub(crate) struct SpillReader {
-    pub(crate) bucket: Arc<SpillBucket>,
-    pub(crate) extents: Vec<SpillExtent>,
-}
-
-impl SpillReader {
-    /// Reads one batch for each extent, in order. This blocks on file I/O.
-    pub(crate) fn read(self) -> Result<Vec<RecordBatch>> {
-        let file = self
-            .bucket
-            .file
-            .lock()
-            .as_ref()
-            .map(|file| file.file.clone());
-        let path = file
-            .as_ref()
-            .and_then(|file| file.path())
-            .context(error::UnexpectedSnafu {
-                violated: "export spill file is missing or not local",
-            })?;
-        let file = File::open(path)
+    /// Reads back the rows of one extent. Threads may read the same bucket at once, and
+    /// all of them share one file descriptor. This blocks on file I/O.
+    pub(crate) fn read_extent(&self, extent: SpillExtent) -> Result<RecordBatch> {
+        let damaged = || error::UnexpectedSnafu {
+            violated: format!(
+                "export spill file is damaged, expected one batch of {} rows",
+                extent.size.rows
+            ),
+        };
+        let length = usize::try_from(extent.length)
+            .ok()
+            .filter(|length| *length >= END_OF_STREAM.len())
+            .with_context(damaged)?;
+        // Aligned memory lets the columns share it instead of copying it.
+        let mut stream = MutableBuffer::from_len_zeroed(length);
+        self.reader()?
+            .read_exact_at(stream.as_slice_mut(), extent.offset)
             .map_err(ArrowError::from)
             .context(error::ComputeArrowSnafu)?;
-        let read = |extent: &SpillExtent| {
-            // Arrow may panic on a stream whose end is overwritten.
-            let mut end = END_OF_STREAM;
-            let end_offset = extent.offset + extent.length - end.len() as u64;
-            (&file).seek(SeekFrom::Start(end_offset))?;
-            (&file).read_exact(&mut end)?;
-            if end != END_OF_STREAM {
-                return Ok(None);
-            }
-            (&file).seek(SeekFrom::Start(extent.offset))?;
-            // Read without a buffer, so that the limit tells what the stream consumed.
-            let mut stream = StreamReader::try_new((&file).take(extent.length), None)?;
-            let batch = stream.next().transpose()?;
-            // Arrow reports no error if bytes follow the end of the stream.
-            let is_complete = stream.next().transpose()?.is_none() && stream.get_ref().limit() == 0;
-            Ok::<_, ArrowError>(batch.filter(|_| is_complete))
-        };
-        self.extents
-            .iter()
-            .map(|extent| {
-                read(extent)
-                    .context(error::ComputeArrowSnafu)?
-                    .filter(|batch| batch.num_rows() == extent.size.rows)
-                    .with_context(|| error::UnexpectedSnafu {
-                        violated: format!(
-                            "export spill file is damaged, expected one batch of {} rows",
-                            extent.size.rows
-                        ),
-                    })
-            })
-            .collect()
+        let stream = Buffer::from(stream);
+        let end = length - END_OF_STREAM.len();
+        // Arrow may panic on a stream whose end is overwritten.
+        ensure!(stream[end..] == END_OF_STREAM, damaged());
+        let mut messages = stream.slice_with_length(0, end);
+        let mut decoder = StreamDecoder::new();
+        let batch = decoder
+            .decode(&mut messages)
+            .context(error::ComputeArrowSnafu)?;
+        // Nothing may follow the batch but the end of the stream.
+        let next = decoder
+            .decode(&mut messages)
+            .context(error::ComputeArrowSnafu)?;
+        decoder.finish().context(error::ComputeArrowSnafu)?;
+        batch
+            .filter(|batch| next.is_none() && batch.num_rows() == extent.size.rows)
+            .with_context(damaged)
+    }
+
+    /// Returns the reader of the file, and opens it on first use.
+    fn reader(&self) -> Result<Arc<PositionedFile>> {
+        let mut file = self.file.lock();
+        let file = file.as_mut().context(error::UnexpectedSnafu {
+            violated: "export spill file is missing",
+        })?;
+        if let Some(reader) = &file.reader {
+            return Ok(reader.clone());
+        }
+        let path = file.file.path().context(error::UnexpectedSnafu {
+            violated: "export spill file is not local",
+        })?;
+        let reader = PositionedFile::open(path)
+            .map_err(ArrowError::from)
+            .context(error::ComputeArrowSnafu)?;
+        Ok(file.reader.insert(Arc::new(reader)).clone())
+    }
+}
+
+/// A file that threads read at any offset, without a shared position where the
+/// platform allows it.
+struct PositionedFile {
+    #[cfg(unix)]
+    file: File,
+    #[cfg(not(unix))]
+    file: Mutex<File>,
+}
+
+impl PositionedFile {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        let file = File::open(path)?;
+        #[cfg(not(unix))]
+        let file = Mutex::new(file);
+        Ok(Self { file })
+    }
+
+    fn read_exact_at(&self, buffer: &mut [u8], offset: u64) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::FileExt::read_exact_at(&self.file, buffer, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = self.file.lock();
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(buffer)
+        }
     }
 }
 
@@ -319,6 +355,7 @@ mod tests {
     };
     use arrow::buffer::OffsetBuffer;
     use arrow::datatypes::{Field, UInt32Type};
+    use arrow_ipc::reader::StreamReader;
     use datafusion::execution::disk_manager::DiskManagerBuilder;
     use tokio_util::sync::CancellationToken;
 
@@ -346,14 +383,6 @@ mod tests {
         let token = CancellationToken::new();
         let (_, fds) = memory.reserve_export(0, &token).await.unwrap();
         SpillBuckets::new(disk, compression, memory, fds)
-    }
-
-    fn read(bucket: &Arc<SpillBucket>, extent: SpillExtent) -> Result<Vec<RecordBatch>> {
-        let reader = SpillReader {
-            bucket: bucket.clone(),
-            extents: vec![extent],
-        };
-        reader.read()
     }
 
     async fn charged(resources: &TestResources, batch: &RecordBatch) -> ChargedBatch {
@@ -391,9 +420,9 @@ mod tests {
             let extent = bucket.write(rows().await, size).unwrap();
             let second = bucket.write(rows().await, size).unwrap();
             lengths.push(extent.length);
-            let read = |extent| read(&bucket, extent);
-            assert_eq!(read(extent).unwrap(), std::slice::from_ref(&batch));
-            assert_eq!(read(second).unwrap(), std::slice::from_ref(&batch));
+            let read = |extent| bucket.read_extent(extent);
+            assert_eq!(read(extent).unwrap(), batch);
+            assert_eq!(read(second).unwrap(), batch);
 
             // The bytes after the first stream are the start of the second one.
             for trailing in [1, 4, 8, second.length] {
@@ -473,9 +502,9 @@ mod tests {
                 };
                 let extent = bucket.write(rows, size).unwrap();
                 assert_eq!(resources.memory.in_use().0, 0);
-                let read = read(&bucket, extent).unwrap();
-                assert!(read[0] == batch);
-                let (used, reported) = (batch_memory_size(&read[0]), extent.size.memory_bytes);
+                let read = bucket.read_extent(extent).unwrap();
+                assert!(read == batch);
+                let (used, reported) = (batch_memory_size(&read), extent.size.memory_bytes);
                 assert!(used <= reported, "{compression}: {used} {reported}");
             }
         }
@@ -535,14 +564,56 @@ mod tests {
                     ..Default::default()
                 };
                 let extent = bucket.write(rows, size).unwrap();
-                let read = read(&bucket, extent).unwrap();
-                assert!(read[0] == expected);
-                let (used, reported) = (batch_memory_size(&read[0]), extent.size.memory_bytes);
+                let read = bucket.read_extent(extent).unwrap();
+                assert!(read == expected);
+                let (used, reported) = (batch_memory_size(&read), extent.size.memory_bytes);
                 assert!(used <= reported, "{compression}: {used} {reported}");
                 let limit = batch_memory_size(&batch) / 20;
                 assert!(reported < limit, "{compression}: {reported} {limit}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn threads_read_a_bucket_through_one_descriptor() {
+        const THREADS: usize = 8;
+        let resources = TestResources::default();
+        let batch = message(2000);
+        let size = RowGroupSize {
+            rows: batch.num_rows(),
+            ..Default::default()
+        };
+        let bucket = bucket(&resources, SpillCompression::Lz4Frame).await;
+        let mut extents = Vec::new();
+        for _ in 0..THREADS {
+            let rows = vec![charged(&resources, &batch).await];
+            extents.push(bucket.write(rows, size).unwrap());
+        }
+        let start = std::sync::Barrier::new(THREADS);
+        let readers = std::thread::scope(|scope| {
+            let threads = extents.iter().map(|extent| {
+                scope.spawn(|| {
+                    start.wait();
+                    assert!(bucket.read_extent(*extent).unwrap() == batch);
+                    bucket.reader().unwrap()
+                })
+            });
+            let threads = threads.collect::<Vec<_>>();
+            let readers = threads.into_iter().map(|thread| thread.join().unwrap());
+            readers.collect::<Vec<_>>()
+        });
+        assert!(
+            readers
+                .iter()
+                .all(|reader| Arc::ptr_eq(reader, &readers[0]))
+        );
+
+        // A write closes the reader, since the file has one descriptor for either.
+        drop(readers);
+        let extent = bucket.write(vec![charged(&resources, &batch).await], size);
+        assert!(bucket.file.lock().as_ref().unwrap().reader.is_none());
+        assert!(bucket.read_extent(extent.unwrap()).unwrap() == batch);
+        assert!(bucket.read_extent(extents[0]).unwrap() == batch);
     }
 
     #[tokio::test]

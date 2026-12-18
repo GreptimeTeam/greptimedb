@@ -77,8 +77,11 @@ pub struct LogicalTableExportLimits {
     pub input_batch_bytes: usize,
     /// Maximum estimated expanded logical values in one row group.
     pub conversion_bytes: usize,
-    /// Limits of one Parquet file. A row group is encoded once its buffered scan
-    /// rows reach the flush threshold.
+    /// Scan memory that the buffered rows of a table may hold before they are encoded
+    /// or spilled as one row group. Spilled rows are read back into row groups that
+    /// only the row and value limits bound.
+    pub row_group_memory_bytes: usize,
+    /// Limits of one Parquet file.
     pub writer: ParquetWriterLimits,
 }
 
@@ -87,11 +90,12 @@ impl Default for LogicalTableExportLimits {
         Self {
             input_batch_bytes: 64 * 1024 * 1024,
             conversion_bytes: 64 * 1024 * 1024,
+            row_group_memory_bytes: 32 * 1024 * 1024,
             writer: ParquetWriterLimits {
                 row_group_rows: 1024 * 1024,
                 flush_threshold_bytes: 8 * 1024 * 1024,
-                // Row groups of narrow tables reach the threshold after about 300,000
-                // rows, so this allows files of over 4 billion rows.
+                // Row groups of narrow tables reach a limit after about 300,000 rows or
+                // more, so this allows files of over 4 billion rows.
                 max_row_groups: 16384,
             },
         }
@@ -103,6 +107,7 @@ impl LogicalTableExportLimits {
         ensure!(
             self.input_batch_bytes > 0
                 && self.conversion_bytes > 0
+                && self.row_group_memory_bytes > 0
                 && self.writer.row_group_rows > 0
                 && self.writer.flush_threshold_bytes > 0
                 && self.writer.max_row_groups > 0,
