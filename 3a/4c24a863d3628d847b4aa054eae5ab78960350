@@ -1,0 +1,49 @@
+config/config.md
+  s_65c3d8db9d2f8f::t_c82ca9575303f0 220,690
+config/datanode.example.toml
+  s_65c3d8db9d2f8f::t_fd84fecd1ce926 690
+config/standalone.example.toml
+  s_65c3d8db9d2f8f::t_7e26427c16b7ca 894
+src/mito2/src/config.rs
+  s_65c3d8db9d2f8f::t_fa9e3d69aea2bd 265-266
+tests-integration/tests/http.rs
+  s_65c3d8db9d2f8f::t_58cf887a9719fa 2987
+tests/cases/standalone/common/promql/tsid_binary_join_regression.result
+  s_e34fd7705c5d97::t_3bcbe6366df98f 130,136,170,176,213,219,225,265,271,311,317,350,356,389,395,433,439,445,488,494,500,506,544,552,558,600,606,612
+tests/cases/standalone/common/promql/tsid_histogram_quantile_regression.result
+  s_aec8b90950d6b0::t_ca9bb4bf9b5c20 121
+tests/cases/standalone/tql-explain-analyze/tsid_column.result
+  s_aec8b90950d6b0::t_f3376bddd0e902 57,85,123,136,175,188
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3a4c24a863d3628d847b4aa054eae5ab78960350",
+  "prompts": {},
+  "sessions": {
+    "s_65c3d8db9d2f8f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a62-47be-7b83-b16c-0214dccc49a8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    },
+    "s_aec8b90950d6b0": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1aa71-d888-7410-b19c-49d7f644bd0a",
+        "model": "unknown"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    },
+    "s_e34fd7705c5d97": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1a5c8-659d-7ba3-b164-540806c9f233",
+        "model": "unknown"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
