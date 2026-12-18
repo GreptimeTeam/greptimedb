@@ -134,7 +134,8 @@ impl SampleKeySelection {
     }
 }
 
-/// A single series carries its ID once. A page has a numeric ID column or a legacy key dictionary.
+/// A single series carries its identity once. Flat pages use a binary dictionary
+/// of sparse ID prefixes, or full keys for legacy exact-key reads.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SamplesBatch {
     Metric {

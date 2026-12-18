@@ -23,14 +23,13 @@ use std::time::{Duration, Instant};
 
 use async_stream::try_stream;
 use common_telemetry::debug;
-use datatypes::arrow::array::Decimal128Array;
 use datatypes::arrow::array::{Array, ArrayRef, AsArray, BinaryBuilder, UInt32Array, UInt64Array};
 use datatypes::arrow::compute::interleave;
 use datatypes::arrow::datatypes::{ArrowNativeType, BinaryType, DataType, SchemaRef, Utf8Type};
 use datatypes::arrow::error::ArrowError;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::arrow_array::BinaryArray;
-use datatypes::series::raw::{MetricSeriesId, SeriesIdentity};
+use datatypes::series::raw::MetricSeriesId;
 use datatypes::timestamp::timestamp_array_to_primitive;
 use futures::{Stream, TryStreamExt};
 use snafu::{OptionExt, ResultExt, ensure};
@@ -43,6 +42,7 @@ use crate::memtable::BoxedRecordBatchIterator;
 use crate::metrics::READ_STAGE_ELAPSED;
 use crate::read::BoxedRecordBatchStream;
 use crate::series_index::format::SampleTimestamps;
+use crate::series_index::samples::MetricDictionary;
 use crate::sst::parquet::flat_format::{
     primary_key_column_index, sequence_column_index, time_index_column_index,
 };
@@ -315,13 +315,7 @@ impl BatchBuilder {
         // generic schemas without internal columns.
         let primary_key_column_idx = (schema.fields.len() >= 3)
             .then(|| primary_key_column_index(schema.fields.len()))
-            .filter(|&column_idx| {
-                schema.field(column_idx).name() == PRIMARY_KEY_COLUMN_NAME
-                    && matches!(
-                        schema.field(column_idx).data_type(),
-                        DataType::Dictionary(..)
-                    )
-            });
+            .filter(|&column_idx| schema.field(column_idx).name() == PRIMARY_KEY_COLUMN_NAME);
         Self {
             schema,
             primary_key_column_idx,
@@ -572,37 +566,6 @@ impl<T: NodeCmp> MergeAlgo<T> {
     }
 }
 
-/// Adapts the internal identity slot without changing field offsets.
-pub(crate) fn metric_schema(schema: &SchemaRef) -> SchemaRef {
-    let mut fields = schema.fields().to_vec();
-    let index = schema
-        .index_of(PRIMARY_KEY_COLUMN_NAME)
-        .expect("metric identity column");
-    fields[index] = Arc::new(
-        fields[index]
-            .as_ref()
-            .clone()
-            .with_data_type(<datatypes::arrow::datatypes::Decimal128Type as datatypes::arrow::datatypes::ArrowPrimitiveType>::DATA_TYPE),
-    );
-    Arc::new(datatypes::arrow::datatypes::Schema::new_with_metadata(
-        fields,
-        schema.metadata().clone(),
-    ))
-}
-
-/// The flat reader reserves one slot for identity. A positive 96-bit integer
-/// preserves tuple order and works with Arrow partition and interleave kernels.
-pub(crate) fn metric_number(id: MetricSeriesId) -> i128 {
-    (i128::from(id.table_id) << 64) | i128::from(id.tsid)
-}
-
-pub(crate) fn metric_id(number: i128) -> MetricSeriesId {
-    MetricSeriesId {
-        table_id: (number >> 64) as u32,
-        tsid: number as u64,
-    }
-}
-
 #[derive(Eq, PartialEq, Ord, PartialOrd)]
 enum SortKey<'a> {
     Binary(&'a [u8]),
@@ -610,22 +573,21 @@ enum SortKey<'a> {
 }
 
 enum SortKeys {
-    Metrics(Decimal128Array),
+    /// Only raw output mixes flat IPC pages with typed sample blocks.
+    Metrics(MetricDictionary),
     Dictionary {
         indices: PrimaryKeyArray,
         values: BinaryArray,
     },
-    /// A dense samples block already supplies its exact key separately.
-    Uniform(SeriesIdentity),
+    Uniform(MetricSeriesId),
 }
 
 impl SortKeys {
     fn at(&self, range: Range<usize>) -> SortKey<'_> {
         match self {
             Self::Dictionary { values, .. } => SortKey::Binary(&values.value_data()[range]),
-            Self::Uniform(SeriesIdentity::PrimaryKey(key)) => SortKey::Binary(key.as_slice()),
-            Self::Uniform(SeriesIdentity::Metric(id)) => SortKey::Metric(*id),
-            Self::Metrics(ids) => SortKey::Metric(metric_id(ids.value(range.start))),
+            Self::Uniform(id) => SortKey::Metric(*id),
+            Self::Metrics(ids) => SortKey::Metric(ids.id(range.start)),
         }
     }
 
@@ -638,36 +600,6 @@ impl SortKeys {
             }
             Self::Uniform(_) => 0..1,
             Self::Metrics(_) => row..row + 1,
-        }
-    }
-
-    fn run(&self, row: usize, end: usize) -> (SeriesIdentity, usize) {
-        match self {
-            Self::Dictionary { indices, values } => {
-                let key_index = indices.keys().value(row);
-                let end = row
-                    + indices.keys().values()[row..end]
-                        .iter()
-                        .take_while(|&&index| index == key_index)
-                        .count();
-                let range = self.byte_range(row);
-                (
-                    values
-                        .values()
-                        .slice_with_length(range.start, range.len())
-                        .into(),
-                    end,
-                )
-            }
-            Self::Uniform(key) => (key.clone(), end),
-            Self::Metrics(ids) => {
-                let id = ids.value(row);
-                let count = ids.values()[row..end]
-                    .iter()
-                    .take_while(|&&v| v == id)
-                    .count();
-                (SeriesIdentity::Metric(metric_id(id)), row + count)
-            }
         }
     }
 }
@@ -696,35 +628,17 @@ impl SortColumns {
     /// fundamentally requires these columns, so a batch without them is
     /// rejected with an error instead of a panic.
     fn try_new(batch: &RecordBatch) -> Result<Self> {
-        let num_columns = batch.num_columns();
-        ensure!(
-            num_columns >= FIXED_POS_COLUMN_NUM,
-            InvalidRecordBatchSnafu {
-                reason: format!(
-                    "flat merge batch only has {num_columns} columns, expect at least {FIXED_POS_COLUMN_NUM}"
-                ),
-            }
-        );
-        let column = batch.column(primary_key_column_index(num_columns));
-        let keys = if let Some(ids) = column.as_any().downcast_ref::<Decimal128Array>() {
-            ensure!(
-                ids.null_count() == 0,
-                InvalidRecordBatchSnafu {
-                    reason: "null metric ID"
-                }
-            );
-            SortKeys::Metrics(ids.clone())
-        } else {
+        Self::try_new_with_keys(batch, |column| {
             let primary_key = column
-            .as_any()
-            .downcast_ref::<PrimaryKeyArray>()
-            .with_context(|| InvalidRecordBatchSnafu {
-                reason: format!(
-                    "expected a {PRIMARY_KEY_COLUMN_NAME} column of type Dictionary(UInt32, Binary) at index {}",
-                    primary_key_column_index(num_columns),
-                ),
-            })?
-            .clone();
+                .as_any()
+                .downcast_ref::<PrimaryKeyArray>()
+                .with_context(|| InvalidRecordBatchSnafu {
+                    reason: format!(
+                        "expected a {PRIMARY_KEY_COLUMN_NAME} column of type Dictionary(UInt32, Binary) at index {}",
+                        primary_key_column_index(batch.num_columns()),
+                    ),
+                })?
+                .clone();
             let primary_key_values = primary_key
                 .values()
                 .as_any()
@@ -736,11 +650,27 @@ impl SortColumns {
                     ),
                 })?
                 .clone();
-            SortKeys::Dictionary {
+            Ok(SortKeys::Dictionary {
                 indices: primary_key,
                 values: primary_key_values,
+            })
+        })
+    }
+
+    fn try_new_with_keys(
+        batch: &RecordBatch,
+        make_keys: impl FnOnce(&dyn Array) -> Result<SortKeys>,
+    ) -> Result<Self> {
+        let num_columns = batch.num_columns();
+        ensure!(
+            num_columns >= FIXED_POS_COLUMN_NUM,
+            InvalidRecordBatchSnafu {
+                reason: format!(
+                    "flat merge batch only has {num_columns} columns, expect at least {FIXED_POS_COLUMN_NUM}"
+                ),
             }
-        };
+        );
+        let keys = make_keys(batch.column(primary_key_column_index(num_columns)).as_ref())?;
         let timestamp = batch.column(time_index_column_index(num_columns));
         let (timestamp, _unit) =
             timestamp_array_to_primitive(timestamp).with_context(|| InvalidRecordBatchSnafu {
@@ -814,7 +744,7 @@ struct RowCursor {
     /// Current row offset.
     offset: usize,
     next_run_probe: usize,
-    /// Byte range of the current primary key in the dictionary values.
+    /// Byte range of the current binary key, or row range for typed raw inputs.
     primary_key_range: Range<usize>,
     /// Keys of the batch.
     columns: SortColumns,
@@ -2568,24 +2498,4 @@ mod tests {
         assert_eq!(1, cursor1.columns.primary_key_lookups());
         assert_eq!(1, cursor2.columns.primary_key_lookups());
     }
-}
-
-#[test]
-fn metric_sort_keys_preserve_unsigned_tuple_order_and_runs() {
-    let a = MetricSeriesId {
-        table_id: 1,
-        tsid: u64::MAX,
-    };
-    let b = MetricSeriesId {
-        table_id: 2,
-        tsid: 0,
-    };
-    let keys = SortKeys::Metrics(Decimal128Array::from(vec![
-        metric_number(a),
-        metric_number(a),
-        metric_number(b),
-    ]));
-    assert!(keys.at(keys.byte_range(0)) < keys.at(keys.byte_range(2)));
-    assert_eq!(keys.run(0, 3), (SeriesIdentity::Metric(a), 2));
-    assert_eq!(keys.run(2, 3), (SeriesIdentity::Metric(b), 3));
 }

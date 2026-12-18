@@ -602,7 +602,7 @@ struct BatchLastRow {
     /// It must has at least one row.
     last_batch: RecordBatch,
     /// Primary keys of the last batch.
-    primary_key: ArrayRef,
+    primary_key: PrimaryKeyArray,
     /// Last timestamp value.
     timestamp: i64,
 }
@@ -614,6 +614,9 @@ impl BatchLastRow {
             let num_columns = record_batch.num_columns();
             let primary_key = record_batch
                 .column(primary_key_column_index(num_columns))
+                .as_any()
+                .downcast_ref::<PrimaryKeyArray>()
+                .unwrap()
                 .clone();
             let timestamp_array = record_batch.column(time_index_column_index(num_columns));
             let timestamp = timestamp_value(timestamp_array, timestamp_array.len() - 1);
@@ -643,30 +646,16 @@ impl BatchLastRow {
             return false;
         }
 
-        let current = batch.column(primary_key_column_index(batch.num_columns()));
-        let row = self.last_batch.num_rows() - 1;
-        if let Some(ids) = self
-            .primary_key
+        let last_key = primary_key_at(&self.primary_key, self.last_batch.num_rows() - 1);
+        let primary_key = batch
+            .column(primary_key_column_index(batch.num_columns()))
             .as_any()
-            .downcast_ref::<datatypes::arrow::array::Decimal128Array>()
-        {
-            return current
-                .as_any()
-                .downcast_ref::<datatypes::arrow::array::Decimal128Array>()
-                .is_some_and(|next| ids.value(row) == next.value(0));
-        }
-        let last_key = primary_key_at(
-            self.primary_key
-                .as_any()
-                .downcast_ref::<PrimaryKeyArray>()
-                .unwrap(),
-            row,
-        );
-        last_key
-            == primary_key_at(
-                current.as_any().downcast_ref::<PrimaryKeyArray>().unwrap(),
-                0,
-            )
+            .downcast_ref::<PrimaryKeyArray>()
+            .unwrap();
+        // Primary key of the first row in the batch.
+        let batch_key = primary_key_at(primary_key, 0);
+
+        last_key == batch_key
     }
 }
 

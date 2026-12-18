@@ -30,13 +30,14 @@ use common_recordbatch::filter::SimpleFilterEvaluator;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion_expr::{Expr, utils::split_conjunction};
 use datatypes::arrow::array::{
-    Array, ArrayRef, BooleanArray, DictionaryArray, StringArray, UInt32Array, UInt64Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, StringArray, UInt32Array,
+    UInt64Array,
 };
 
 use datatypes::arrow::compute::{cast, filter_record_batch, max, min, take_record_batch};
 use datatypes::arrow::datatypes::{DataType, Schema, SchemaRef, TimeUnit, UInt32Type};
 use datatypes::arrow::record_batch::RecordBatch;
-use datatypes::series::raw::RawSeriesChunk;
+use datatypes::series::raw::{RawSeriesChunk, SeriesIdentity};
 use datatypes::series::{SeriesLabelBatch, SeriesLabels, SeriesOrdering};
 use datatypes::value::Value;
 use futures::TryStreamExt;
@@ -60,7 +61,6 @@ use crate::error::{
 };
 use crate::read::BoxedRecordBatchStream;
 use crate::read::flat_merge::raw_output::{RawInput, RawInputStream, merge_raw_float};
-use crate::read::flat_merge::{metric_id, metric_number, metric_schema};
 use crate::read::range_cache::implied_time_range_from_exprs;
 use crate::read::scan_region::StreamContext;
 use crate::read::scan_util::PartitionMetrics;
@@ -72,10 +72,9 @@ use crate::series_index::format::{
     self, FormatReader, MergeSamples, SampleKeySelection, SamplesBatch, SamplesFormatReader,
     SamplesReadRequest, SeriesReadRequest,
 };
+use crate::series_index::samples::{MetricDictionary, encode_metric_prefix};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN};
 use crate::sst::file::FileTimeRange;
-use datatypes::arrow::array::Decimal128Array;
-use datatypes::series::raw::SeriesIdentity;
 
 fn invalid(reason: impl Into<String>) -> Error {
     InvalidRecordBatchSnafu {
@@ -913,12 +912,10 @@ impl ColumnarPreparedSource {
             return Err(invalid("series range out of bounds"));
         }
         let context = self.context.clone();
-        let sample_schema = metric_schema(
-            &self
-                .sample_schema
-                .clone()
-                .unwrap_or_else(|| context.input.mapper.input_arrow_schema(false)),
-        );
+        let sample_schema = self
+            .sample_schema
+            .clone()
+            .unwrap_or_else(|| context.input.mapper.input_arrow_schema(false));
         let candidates = self.candidates.clone();
         let samples = self.samples.clone();
         let metrics = self.metrics.clone();
@@ -1043,7 +1040,7 @@ impl ColumnarPreparedSource {
                                     .saturating_add(block.values.inner().capacity())
                                     .saturating_add(sequence_bytes);
                                 reservation.try_grow(bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
-                                yield RawInput::FloatPut { key: SeriesIdentity::Metric(candidates[ordinal].key), block };
+                                yield RawInput::FloatPut { key: candidates[ordinal].key, block };
                                 reservation.shrink(bytes);
                                 continue;
                             }
@@ -1068,7 +1065,7 @@ impl ColumnarPreparedSource {
                                     if batch.num_rows() == 0 { continue; }
                                     let bytes = batch.get_array_memory_size();
                                     reservation.try_grow(bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
-                                    yield RawInput::Dense { batch, key: SeriesIdentity::Metric(candidates[ordinal].key), columns };
+                                    yield RawInput::Dense { batch, key: candidates[ordinal].key, columns };
                                     reservation.shrink(bytes);
                                     continue;
                                 }
@@ -1180,14 +1177,11 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
                         .map_err(|e| BoxedError::new(invalid(e.to_string())))?;
                 }
                 let index = crate::sst::parquet::flat_format::primary_key_column_index(batch.num_columns());
-                let ids = batch.column(index).as_any().downcast_ref::<Decimal128Array>()
-                    .ok_or_else(|| BoxedError::new(invalid("missing metric IDs")))?;
+                let ids = MetricDictionary::try_new(batch.column(index).as_ref()).map_err(BoxedError::new)?;
                 let mut start = 0;
                 while start < batch.num_rows() {
-                    let number = ids.value(start);
-                    let mut end = start + 1;
-                    while end < ids.len() && ids.value(end) == number { end += 1; }
-                    let identity = SeriesIdentity::Metric(metric_id(number));
+                    let (id, end) = ids.run(start, batch.num_rows());
+                    let identity = SeriesIdentity::Metric(id);
                     if let Some(mut previous) = pending.take() {
                         previous.is_last = previous.identity != identity;
                         yield attach(previous)?;
@@ -1327,15 +1321,21 @@ fn sample_to_flat(
     schema: &SchemaRef,
 ) -> Result<RecordBatch> {
     let schema = schema.clone();
-    let key = &candidate.key;
     let metadata = context.input.region_metadata();
     let mut arrays = Vec::<ArrayRef>::new();
     for field in schema.fields() {
         let array: ArrayRef = match field.name().as_str() {
-            "__primary_key" => Arc::new(Decimal128Array::from(vec![
-                metric_number(*key);
-                batch.num_rows()
-            ])),
+            "__primary_key" => {
+                let mut prefix = Vec::new();
+                encode_metric_prefix(candidate.key, &mut prefix)?;
+                Arc::new(
+                    DictionaryArray::<UInt32Type>::try_new(
+                        UInt32Array::from_value(0, batch.num_rows()),
+                        Arc::new(BinaryArray::from_iter_values([prefix])),
+                    )
+                    .context(ComputeArrowSnafu)?,
+                )
+            }
             "__sequence" | "__op_type" => batch
                 .column_by_name(field.name())
                 .ok_or_else(|| invalid("missing sample internal column"))?

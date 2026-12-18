@@ -13,8 +13,6 @@
 // limitations under the License.
 
 #[cfg(test)]
-use datatypes::arrow::buffer::Buffer;
-#[cfg(test)]
 use std::cell::Cell;
 use std::time::Instant;
 
@@ -24,7 +22,7 @@ use datatypes::arrow::array::{
 };
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::arrow::{array::builder::Float64Builder, buffer::ScalarBuffer};
-use datatypes::series::raw::SeriesIdentity;
+use datatypes::series::raw::{MetricSeriesId, SeriesIdentity};
 use datatypes::series::{
     raw::{RawSeriesChunk, RawTimestamps},
     samples::{Samples, SeriesFields},
@@ -39,6 +37,7 @@ use crate::read::flat_merge::{
 };
 use crate::read::scan_util::PartitionMetrics;
 use crate::series_index::format::{FloatPutBlock, PutSequence, SampleTimeView, SampleTimestamps};
+use crate::series_index::samples::MetricDictionary;
 
 fn invalid(reason: impl Into<String>) -> crate::error::Error {
     InvalidRecordBatchSnafu {
@@ -53,12 +52,12 @@ pub(crate) enum RawInput {
     Flat(RecordBatch),
     Dense {
         batch: RecordBatch,
-        key: SeriesIdentity,
+        key: MetricSeriesId,
         /// Sample value, time, sequence and operation slots in the projection.
         columns: [usize; 4],
     },
     FloatPut {
-        key: SeriesIdentity,
+        key: MetricSeriesId,
         block: FloatPutBlock,
     },
 }
@@ -128,7 +127,9 @@ impl RawInput {
 
     fn sort_columns(&self) -> Result<SortColumns> {
         match self {
-            Self::Flat(batch) => SortColumns::try_new(batch),
+            Self::Flat(batch) => SortColumns::try_new_with_keys(batch, |keys| {
+                MetricDictionary::try_new(keys).map(SortKeys::Metrics)
+            }),
             Self::Dense {
                 batch,
                 key,
@@ -153,7 +154,7 @@ impl RawInput {
                     })?
                     .clone();
                 Ok(SortColumns {
-                    keys: SortKeys::Uniform(key.clone()),
+                    keys: SortKeys::Uniform(*key),
                     timestamp: SampleTimestamps::Explicit(timestamp.values().clone()),
                     sequence: SortSequence::Array(sequence),
                     #[cfg(test)]
@@ -161,7 +162,7 @@ impl RawInput {
                 })
             }
             Self::FloatPut { key, block } => Ok(SortColumns {
-                keys: SortKeys::Uniform(key.clone()),
+                keys: SortKeys::Uniform(*key),
                 timestamp: block.time.clone(),
                 sequence: match &block.sequence {
                     PutSequence::Constant(sequence) => SortSequence::Constant(*sequence),
@@ -280,10 +281,12 @@ pub(crate) fn merge_raw_float(
                 current_inputs[source_id].as_ref().ok_or_else(|| invalid("missing raw merge input"))?.float_rows()?;
             let mut row = start;
             while row < start + count {
-                let (key, end) = keys.run(row, start + count);
-                if output.key.as_ref().is_none_or(|current| {
-                    current != &key
-                }) {
+                let (key, end) = match keys {
+                    SortKeys::Uniform(id) => (*id, start + count),
+                    SortKeys::Metrics(ids) => ids.run(row, start + count),
+                    SortKeys::Dictionary { .. } => Err(invalid("expected raw metric IDs"))?,
+                };
+                if output.key != Some(key) {
                     if let Some(chunk) = output.emit(true)? {
                         metrics.pause();
                         yield chunk;
@@ -404,9 +407,9 @@ impl Drop for RawMergeMetrics {
 }
 
 /// Latches LastRow visibility before dropping the operation and sequence columns.
-/// Input is sorted by (exact key, timestamp, descending sequence).
+/// Input is sorted by (metric ID, timestamp, descending sequence).
 struct RawFloatOutput {
-    key: Option<SeriesIdentity>,
+    key: Option<MetricSeriesId>,
     last_timestamp: Option<i64>,
     timestamps: Vec<i64>,
     values: Float64Builder,
@@ -439,10 +442,9 @@ impl RawFloatOutput {
             .map_err(|error| invalid(error.to_string()))?;
         let samples = Samples::from_float(self.values.finish());
         Ok(Some(RawSeriesChunk {
-            identity: self
-                .key
-                .clone()
-                .ok_or_else(|| invalid("missing raw merge key"))?,
+            identity: SeriesIdentity::Metric(
+                self.key.ok_or_else(|| invalid("missing raw merge key"))?,
+            ),
             metric: None,
             time,
             fields: SeriesFields::one(samples),
@@ -467,11 +469,21 @@ mod tests {
 
     use super::*;
     use crate::series_index::format::RegularTimestamps;
+    use crate::series_index::samples::encode_metric_prefix;
+
+    const A: MetricSeriesId = MetricSeriesId {
+        table_id: 1,
+        tsid: u64::MAX,
+    };
+    const B: MetricSeriesId = MetricSeriesId {
+        table_id: 2,
+        tsid: 0,
+    };
 
     #[tokio::test]
     async fn float_put_wins_timestamp_ties_by_sequence() {
         let block = |time: SampleTimestamps, values: Vec<f64>, sequence| RawInput::FloatPut {
-            key: Buffer::from(b"series".to_vec()).into(),
+            key: A,
             block: FloatPutBlock {
                 time,
                 values: values.into(),
@@ -514,7 +526,7 @@ mod tests {
     async fn bulk_put_run_keeps_chunk_boundaries_and_values(#[case] regular: bool) {
         let times: Vec<_> = (0..20_i64).collect();
         let values: Vec<_> = times.iter().map(|&time| time as f64 * 0.5).collect();
-        let key = SeriesIdentity::from(Buffer::from(vec![b'a']));
+        let key = A;
         let block = if regular {
             RawInput::FloatPut {
                 key,
@@ -557,7 +569,7 @@ mod tests {
         assert_eq!(chunks.len(), 3);
         for (index, chunk) in chunks.iter().enumerate() {
             let range = index * 8..((index + 1) * 8).min(times.len());
-            assert_eq!(chunk.identity.primary_key().unwrap().as_slice(), b"a");
+            assert_eq!(chunk.identity, SeriesIdentity::Metric(A));
             assert_eq!(chunk.time.as_buffer().as_ref(), &times[range.clone()]);
             assert_eq!(chunk.is_last, index == 2);
             let Some(DenseSamplesRef::Float(column)) = chunk.fields.as_slice()[0].dense() else {
@@ -592,7 +604,7 @@ mod tests {
                 vec![put, delete, put],
                 vec![Some(1.), None, Some(3.)],
             ),
-            key: Buffer::from(vec![b'a']).into(),
+            key: A,
             columns: [0, 1, 2, 3],
         };
         let page = batch(
@@ -601,12 +613,15 @@ mod tests {
             vec![put; 3],
             vec![Some(20.), Some(2.5), Some(9.)],
         );
+        // Dictionary ordinals are local to the page and need not follow ID order.
+        let prefixes = [B, A].map(|id| {
+            let mut bytes = Vec::new();
+            encode_metric_prefix(id, &mut bytes).unwrap();
+            bytes
+        });
         let keys = DictionaryArray::<UInt32Type>::new(
-            UInt32Array::from(vec![0, 0, 1]),
-            Arc::new(BinaryArray::from_vec(vec![
-                b"a".as_slice(),
-                b"b".as_slice(),
-            ])),
+            UInt32Array::from(vec![1, 1, 0]),
+            Arc::new(BinaryArray::from_iter_values(prefixes)),
         );
         let flat = RawInput::Flat(
             RecordBatch::try_from_iter([
@@ -627,12 +642,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(chunks.len(), 3);
-        assert_eq!(chunks[0].identity.primary_key().unwrap().as_slice(), b"a");
+        assert_eq!(chunks[0].identity, SeriesIdentity::Metric(A));
         assert_eq!(chunks[0].time.as_buffer().as_ref(), &[10, 25]);
         assert!(!chunks[0].is_last);
+        assert_eq!(chunks[1].identity, SeriesIdentity::Metric(A));
         assert_eq!(chunks[1].time.as_buffer().as_ref(), &[30]);
         assert!(chunks[1].is_last);
-        assert_eq!(chunks[2].identity.primary_key().unwrap().as_slice(), b"b");
+        assert_eq!(chunks[2].identity, SeriesIdentity::Metric(B));
         assert_eq!(chunks[2].time.as_buffer().as_ref(), &[1]);
         assert!(chunks[2].is_last);
     }

@@ -20,8 +20,8 @@ use std::time::Instant;
 use bytes::Bytes;
 use datafusion::execution::memory_pool::MemoryReservation;
 use datatypes::arrow::array::{
-    Array, ArrayRef, BinaryArray, BinaryBuilder, DictionaryArray, RecordBatch, RecordBatchOptions,
-    UInt32Array, UInt64Array,
+    Array, ArrayBuilder, ArrayRef, BinaryArray, BinaryBuilder, DictionaryArray, RecordBatch,
+    RecordBatchOptions, UInt32Array, UInt64Array,
 };
 use datatypes::arrow::buffer::Buffer;
 use datatypes::arrow::compute::take;
@@ -31,7 +31,7 @@ use datatypes::arrow::ipc::{
     reader::read_record_batch,
     writer::{DictionaryTracker, EncodedData, IpcDataGenerator, IpcWriteContext, IpcWriteOptions},
 };
-use mito_codec::row_converter::sparse::{MAX_SPARSE_KEY_BYTES, read_prevalidated_series_ids};
+use mito_codec::row_converter::sparse::MAX_SPARSE_KEY_BYTES;
 use snafu::ResultExt;
 use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 
@@ -42,7 +42,9 @@ use crate::series_index::format::{SamplesBatch, SamplesReadRequest};
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::metadata::{self, Bounds, Group, PageReference};
 use crate::series_index::samples::reader::reserve_scan;
-use crate::series_index::samples::{Manifest, MetricSeriesId, codec, invalid, require};
+use crate::series_index::samples::{
+    Manifest, MetricSeriesId, codec, encode_metric_prefix, invalid, require, series_id,
+};
 
 pub(super) const PAGE_ROWS: usize = 1024;
 const KEY_BYTES: usize = 64 * 1024;
@@ -53,12 +55,6 @@ const MAX_KEY_AREA_BYTES: usize = 64 * 1024 * 1024;
 
 fn failure(error: impl std::fmt::Display) -> crate::error::Error {
     invalid(format!("sample IPC: {error}"))
-}
-
-fn series_id(key: &[u8]) -> Result<MetricSeriesId> {
-    let (table_id, tsid) = read_prevalidated_series_ids(key)
-        .ok_or_else(|| invalid("invalid IPC sample series prefix"))?;
-    Ok(MetricSeriesId { table_id, tsid })
 }
 
 pub(super) fn input_columns(
@@ -562,17 +558,19 @@ impl Decoder {
             grouped_payload.as_ref()
         };
         // Arrow Binary offsets are signed. Large keys still work through the series path.
-        let page_batches = if page_schema.is_some() && needs_samples {
+        let page_batches = if page_schema.is_none() || !needs_samples {
+            false
+        } else if by_id {
+            true
+        } else {
             let mut decoded_key_bytes = 0u64;
             for chunk in 0..chunk_count {
                 let at = 4 + run_count * 14 + chunk * 18;
                 decoded_key_bytes += u64::from(u32::from_le_bytes(number(index, at + 14)?));
             }
             decoded_key_bytes <= i32::MAX as u64
-        } else {
-            false
         };
-        let mut keys = (page_batches && !by_id).then(BinaryBuilder::new);
+        let mut keys = page_batches.then(BinaryBuilder::new);
         let mut row_indices = Vec::new();
         let mut key_indices = Vec::new();
         let mut tables = Vec::new();
@@ -712,8 +710,9 @@ impl Decoder {
         } else {
             None
         };
-        let mut metric_ids = Vec::new();
         if by_id {
+            let mut prefix = Vec::new();
+            let mut previous_id = None;
             for (_, start, run) in &selected {
                 let rows = usize::from(run.end - *start);
                 let (low, high) = time.as_ref().map_or((0, rows), |time| {
@@ -731,11 +730,15 @@ impl Decoder {
                 }
                 let count = high - low;
                 let offset = usize::from(*start) + low;
-                if page_batches {
-                    metric_ids.extend(std::iter::repeat_n(
-                        crate::read::flat_merge::metric_number(run.id),
-                        count,
-                    ));
+                if let Some(keys) = &mut keys {
+                    // Legacy pages can have adjacent runs with different tags for the same ID.
+                    if previous_id != Some(run.id) {
+                        encode_metric_prefix(run.id, &mut prefix)?;
+                        keys.append_value(&prefix);
+                        previous_id = Some(run.id);
+                    }
+                    let index = keys.len() as u32 - 1;
+                    key_indices.extend(std::iter::repeat_n(index, count));
                     row_indices.extend(offset as u32..(offset + count) as u32);
                     if want_table {
                         tables.extend(std::iter::repeat_n(run.id.table_id, count));
@@ -859,7 +862,7 @@ impl Decoder {
                         keys.values_slice().len() + key.len() <= i32::MAX as usize,
                         "IPC page key dictionary exceeds Arrow binary limit",
                     )?;
-                    let index = keys.offsets_slice().len() as u32 - 1;
+                    let index = keys.len() as u32;
                     keys.append_value(key);
                     key_indices.extend(std::iter::repeat_n(index, count));
                     row_indices.extend(offset as u32..(offset + count) as u32);
@@ -932,20 +935,13 @@ impl Decoder {
             let schema = page_schema
                 .ok_or_else(|| invalid("missing IPC page schema"))?
                 .clone();
-            let schema = if let Some(mut keys) = keys {
-                let dictionary = DictionaryArray::<UInt32Type>::try_new(
-                    UInt32Array::from(key_indices),
-                    Arc::new(keys.finish()),
-                )
-                .map_err(failure)?;
-                columns.push(Arc::new(dictionary));
-                schema
-            } else {
-                columns.push(Arc::new(datatypes::arrow::array::Decimal128Array::from(
-                    metric_ids,
-                )));
-                crate::read::flat_merge::metric_schema(&schema)
-            };
+            let mut keys = keys.ok_or_else(|| invalid("missing IPC page keys"))?;
+            let dictionary = DictionaryArray::<UInt32Type>::try_new(
+                UInt32Array::from(key_indices),
+                Arc::new(keys.finish()),
+            )
+            .map_err(failure)?;
+            columns.push(Arc::new(dictionary));
             *metrics.counts.entry("ipc_flat_batches").or_default() += 1;
             output.push(SamplesBatch::Page(
                 RecordBatch::try_new(schema, columns).map_err(failure)?,

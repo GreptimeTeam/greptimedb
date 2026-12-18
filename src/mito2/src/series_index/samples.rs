@@ -30,15 +30,18 @@ pub(crate) mod writer;
 
 use bytes::Bytes;
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use common_query::native_histogram::{is_native_histogram_value_type, native_histogram_value_type};
-use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use datatypes::arrow::array::{Array, BinaryArray, DictionaryArray, UInt32Array};
+use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit, UInt32Type};
 use datatypes::data_type::DataType as _;
+use mito_codec::row_converter::SparsePrimaryKeyCodec;
 use serde::{Deserialize, Serialize};
+use snafu::ResultExt;
 use store_api::storage::FileId;
 
-use crate::error::Result;
+use crate::error::{EncodeSnafu, Result};
 use crate::series_index::columnar::{invalid, require, unsupported};
 use crate::series_index::{MetricSeriesId, TABLE_ID_COLUMN, TSID_COLUMN};
 use crate::sst::file::FileMeta;
@@ -412,53 +415,92 @@ fn valid_rows(rows: usize, fields: usize) -> bool {
         && rows * (17 + 8 * fields) + fields * rows.div_ceil(8) <= BLOCK_BYTES
 }
 
-/// Borrow the physical identity column once per batch. Only input from the raw
-/// write path has a sparse key, and only its fixed-size prefix is needed.
-pub(crate) enum SampleIds<'a> {
-    Numeric(&'a datatypes::arrow::array::Decimal128Array),
-    Sparse(
-        &'a datatypes::arrow::array::BinaryArray,
-        Option<&'a datatypes::arrow::array::UInt32Array>,
-    ),
+/// Encodes only the order-preserving sparse prefix for a flat dictionary entry.
+pub(crate) fn encode_metric_prefix(id: MetricSeriesId, bytes: &mut Vec<u8>) -> Result<()> {
+    static CODEC: LazyLock<SparsePrimaryKeyCodec> =
+        LazyLock::new(SparsePrimaryKeyCodec::schemaless);
+    bytes.clear();
+    CODEC
+        .encode_internal(id.table_id, id.tsid, bytes)
+        .context(EncodeSnafu)
+}
+
+fn series_id(key: &[u8]) -> Result<MetricSeriesId> {
+    let (table_id, tsid) = mito_codec::row_converter::sparse::read_prevalidated_series_ids(key)
+        .ok_or_else(|| invalid("truncated sample key prefix"))?;
+    Ok(MetricSeriesId { table_id, tsid })
+}
+
+/// Borrows the sparse keys of a raw write batch or a flat compaction batch.
+pub(crate) struct SampleIds<'a> {
+    values: &'a BinaryArray,
+    indices: Option<&'a UInt32Array>,
 }
 
 impl<'a> SampleIds<'a> {
-    pub(crate) fn new(keys: &'a dyn datatypes::arrow::array::Array) -> Result<Self> {
-        use datatypes::arrow::array::{Decimal128Array, DictionaryArray};
-        use datatypes::arrow::datatypes::UInt32Type;
+    pub(crate) fn new(keys: &'a dyn Array) -> Result<Self> {
         require(keys.null_count() == 0, "null sample primary key")?;
-        if let Some(ids) = keys.as_any().downcast_ref::<Decimal128Array>() {
-            return Ok(Self::Numeric(ids));
-        }
         let dict = keys.as_any().downcast_ref::<DictionaryArray<UInt32Type>>();
-        let binary = dict
+        let values = dict
             .map_or(keys, |d| d.values().as_ref())
             .as_any()
             .downcast_ref()
             .ok_or_else(|| invalid("unsupported sample primary key"))?;
-        Ok(Self::Sparse(binary, dict.map(|d| d.keys())))
+        Ok(Self {
+            values,
+            indices: dict.map(|d| d.keys()),
+        })
     }
 
     fn bytes(&self, row: usize) -> Result<&'a [u8]> {
-        use datatypes::arrow::array::Array;
-        let Self::Sparse(values, dict) = self else {
-            return Err(invalid("expected sparse primary key"));
-        };
-        let index = dict.map_or(row, |keys| keys.value(row) as usize);
+        let index = self.indices.map_or(row, |keys| keys.value(row) as usize);
         require(
-            index < values.len() && values.is_valid(index),
+            index < self.values.len() && self.values.is_valid(index),
             "invalid sample dictionary entry",
         )?;
-        Ok(values.value(index))
+        Ok(self.values.value(index))
     }
 
     pub(crate) fn id(&self, row: usize) -> Result<MetricSeriesId> {
-        if let Self::Numeric(ids) = self {
-            return Ok(crate::read::flat_merge::metric_id(ids.value(row)));
-        }
-        let (table_id, tsid) =
-            mito_codec::row_converter::sparse::read_prevalidated_series_ids(self.bytes(row)?)
-                .ok_or_else(|| invalid("truncated sample key prefix"))?;
-        Ok(MetricSeriesId { table_id, tsid })
+        series_id(self.bytes(row)?)
+    }
+}
+
+/// Decodes each flat dictionary entry once when crossing into a typed raw series stream.
+pub(crate) struct MetricDictionary {
+    indices: UInt32Array,
+    ids: Vec<MetricSeriesId>,
+}
+
+impl MetricDictionary {
+    pub(crate) fn try_new(keys: &dyn Array) -> Result<Self> {
+        let keys = SampleIds::new(keys)?;
+        let indices = keys
+            .indices
+            .ok_or_else(|| invalid("expected a metric dictionary"))?;
+        require(
+            keys.values.null_count() == 0,
+            "null metric dictionary value",
+        )?;
+        let ids = (0..keys.values.len())
+            .map(|i| series_id(keys.values.value(i)))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            indices: indices.clone(),
+            ids,
+        })
+    }
+
+    pub(crate) fn id(&self, row: usize) -> MetricSeriesId {
+        self.ids[self.indices.value(row) as usize]
+    }
+
+    pub(crate) fn run(&self, row: usize, end: usize) -> (MetricSeriesId, usize) {
+        let index = self.indices.value(row);
+        let count = self.indices.values()[row..end]
+            .iter()
+            .take_while(|&&i| i == index)
+            .count();
+        (self.ids[index as usize], row + count)
     }
 }
