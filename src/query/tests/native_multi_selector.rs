@@ -41,8 +41,9 @@ use promql::evaluated::EvaluatedChunk;
 use promql::extension_plan::FieldKind;
 use promql::native::execute::{NativeExecutionState, NativeExecutor};
 use promql::native::plan::NativeExpr;
-use query::promql::native_compile::SelectorRequirement;
-use query::promql::native_compile::{CompiledTree, compile_selectors};
+use query::promql::native_compile::{
+    CompiledInput, CompiledInputOrigin, CompiledTree, SelectorRequirement, compile_selectors,
+};
 
 /// The layout every selector of these queries is fed in: one float field of raw samples.
 fn raw_schema() -> Arc<SeriesSchema> {
@@ -91,6 +92,15 @@ fn compile(query: &str) -> CompiledTree {
         Some(FieldKind::Float),
     )
     .unwrap_or_else(|error| panic!("`{query}` was refused: {error}"))
+}
+
+fn selector_requirement(input: &CompiledInput) -> &SelectorRequirement {
+    match &input.origin {
+        CompiledInputOrigin::Selector { requirement, .. } => requirement,
+        CompiledInputOrigin::TypedEmpty { .. } => {
+            panic!("the compiled input is bound to a selector")
+        }
+    }
 }
 
 /// The metric `name` with `labels`, as a source series of the samples a scan would read.
@@ -177,7 +187,7 @@ fn scan_push(
     rows: &[(i64, f64)],
 ) -> Option<(usize, RawSeriesChunk)> {
     let input_spec = &compiled.inputs[input];
-    let rows = scan_rows(&input_spec.requirement, metric_name, labels, rows);
+    let rows = scan_rows(selector_requirement(input_spec), metric_name, labels, rows);
     (!rows.is_empty()).then(|| {
         (
             input,
@@ -288,24 +298,26 @@ fn two_selectors_are_summed_from_two_inputs() {
         2,
         "`a + b` did not bind one input per selector"
     );
+    let left = selector_requirement(&compiled.inputs[0]);
+    let right = selector_requirement(&compiled.inputs[1]);
     assert_eq!(
-        compiled.inputs[0].requirement.metric.as_deref(),
+        left.metric.as_deref(),
         Some("a"),
         "the first input is not the left selector's"
     );
     assert_eq!(
-        compiled.inputs[1].requirement.metric.as_deref(),
+        right.metric.as_deref(),
         Some("b"),
         "the second input is not the right selector's"
     );
     // The two selectors asked for different series, so each input records its own matcher set.
     assert_eq!(
-        compiled.inputs[0].requirement.matchers.matchers.len(),
+        left.matchers.matchers.len(),
         1,
         "the left input did not record the one matcher its selector wrote"
     );
     assert_eq!(
-        compiled.inputs[1].requirement.matchers.matchers.len(),
+        right.matchers.matchers.len(),
         2,
         "the right input did not record the two matchers its selector wrote"
     );
@@ -707,13 +719,12 @@ fn requirements_drive_scans_for_repeated_metric_nested_windows_and_fields() {
     )
     .unwrap();
     assert_eq!(compiled.inputs.len(), 2);
-    assert_eq!(
-        compiled.inputs[0].requirement.metric,
-        compiled.inputs[1].requirement.metric
-    );
+    let first = selector_requirement(&compiled.inputs[0]);
+    let second = selector_requirement(&compiled.inputs[1]);
+    assert_eq!(first.metric, second.metric);
     assert_ne!(
-        compiled.inputs[0].requirement.raw_scan_bounds().unwrap(),
-        compiled.inputs[1].requirement.raw_scan_bounds().unwrap()
+        first.raw_scan_bounds().unwrap(),
+        second.raw_scan_bounds().unwrap()
     );
     // Each selector binds only its requested field before its selected scan rows reach the executor.
     // The two fields rise at different rates, `2` and `10` per second, so a sample that reached the
@@ -823,7 +834,7 @@ fn compiled_comparisons_preserve_filter_and_bool_semantics() {
             matching.return_bool, expected_bool,
             "comparison mode for `{query}`"
         );
-        let requirement = &compiled.inputs[0].requirement;
+        let requirement = selector_requirement(&compiled.inputs[0]);
         assert_eq!(requirement.metric.as_deref(), Some("a"));
         let (start, end, inclusive) = requirement.raw_scan_bounds().unwrap();
         assert!(start <= 0 && end >= 4_000);
