@@ -521,6 +521,11 @@ impl NodeBuffer {
 
     /// Reserves `bytes` beside what this node already holds.
     pub(super) fn grow(&mut self, bytes: usize) -> Result<()> {
+        // A figure that does not move reserves nothing, so it is not a request the pool can refuse
+        // and not a figure worth recording.
+        if bytes == 0 {
+            return Ok(());
+        }
         self.reservation.try_grow(bytes)?;
         self.record();
         Ok(())
@@ -528,14 +533,22 @@ impl NodeBuffer {
 
     /// Sets the reservation to `bytes` plus the grid timestamps reserved by [`Self::reserve_grid`].
     pub(super) fn resize(&mut self, bytes: usize) -> Result<()> {
-        self.reservation
-            .try_resize(bytes.saturating_add(self.grid.unwrap_or(0)))?;
+        let target = bytes.saturating_add(self.grid.unwrap_or(0));
+        // The node already holds this figure: there is nothing to move and nothing to record.
+        if target == self.reservation.size() {
+            return Ok(());
+        }
+        self.reservation.try_resize(target)?;
         self.record();
         Ok(())
     }
 
     /// Gives `bytes` of what this node holds back to the pool.
     fn shrink(&mut self, bytes: usize) -> Result<()> {
+        // Giving back nothing leaves the figure where it is.
+        if bytes == 0 {
+            return Ok(());
+        }
         self.reservation.try_shrink(bytes)?;
         self.record();
         Ok(())
@@ -5347,6 +5360,10 @@ impl NodeState {
         if !instant.selection.value.reports_samples() {
             self.buffer.reserve_grid(&instant.selection.output_grid)?;
         }
+        // The chunk is held from here on: a selection keeps every chunk of a series until the one
+        // that closes it, so what this node reserves for is the series it has buffered. It is
+        // admitted before the gather is estimated, because estimating walks the buffered samples and
+        // allocates a workspace of its own -- work a chunk the pool cannot take should not pay for.
         self.buffer.grow(raw_bytes(&chunk))?;
         // The closing chunk triggers the gather; reserve its workspace up front.
         let scratch = if closing {
@@ -5354,6 +5371,19 @@ impl NodeState {
         } else {
             0
         };
+        // `gather_bytes` saturates, and the pool adds to what is already reserved without checking:
+        // the sum this site asks for has to be representable before it is asked for.
+        self.buffer
+            .reservation
+            .size()
+            .checked_add(scratch)
+            .ok_or_else(|| {
+                DataFusionError::Execution(
+                    "the buffered series and the gather's workspace do not fit one address \
+                     space: the bytes they would reserve overflow"
+                        .to_string(),
+                )
+            })?;
         self.buffer.grow(scratch)?;
         let metrics = Arc::clone(&self.buffer.metrics);
         let outcome = {
