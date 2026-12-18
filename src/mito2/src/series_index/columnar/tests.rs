@@ -2468,16 +2468,15 @@ async fn series_merge_combines_equal_ids_across_parts() {
         (key(5, &["b", "x"]), 8, minute(1), minute(2)),
     ];
     let inputs = [(old, left), (meta.clone(), right)];
-    // The same TSID occurs under several labels. Only the matching exact keys
-    // contribute, including counts and bounds from both inputs.
+    // Both matching IDs survive the filter. ID 3 combines counts and bounds from both inputs.
     let mut child = meta.clone();
     let rule = partition::expr::col("tag_0").eq(datatypes::value::Value::String("a".into()));
     Arc::make_mut(&mut child).set_partition_expr(Some(rule.as_json_str().unwrap()));
     assert_eq!(
         merged_rows(&child, &format, inputs.clone()).await.unwrap(),
         [
-            (key(&["a", "z"]), 9, minute(-1), minute(4)),
-            (key(&["a", "z", "rack"]), 7, minute(0), minute(1)),
+            (key(3, &["a", "z"]), 9, minute(-1), minute(4)),
+            (key(4, &["a", "z", "rack"]), 7, minute(0), minute(1)),
         ]
     );
     assert_eq!(
