@@ -251,21 +251,11 @@ pub enum Error {
     },
 
     #[snafu(display(
-        "Legacy PromQL uniqueness check requires {actual} labels, exceeding the {limit}-label limit; \
+        "Legacy PromQL {operation} requires {actual} labels, exceeding the {limit}-label limit; \
          use the Native PromQL route or reduce labels"
     ))]
-    UniqueMatchGroupLabelLimit {
-        actual: usize,
-        limit: usize,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display(
-        "Legacy PromQL ranking window requires {actual} labels, exceeding the {limit}-label limit; \
-         use the Native PromQL route or reduce labels"
-    ))]
-    RankingWindowLabelLimit {
+    LegacyWindowLabelLimit {
+        operation: &'static str,
         actual: usize,
         limit: usize,
         #[snafu(implicit)]
@@ -306,8 +296,7 @@ impl ErrorExt for Error {
             | InvalidRegularExpression { .. }
             | InvalidDestinationLabelName { .. }
             | InvalidLabelName { .. }
-            | UniqueMatchGroupLabelLimit { .. }
-            | RankingWindowLabelLimit { .. } => StatusCode::InvalidArguments,
+            | LegacyWindowLabelLimit { .. } => StatusCode::InvalidArguments,
 
             UnknownTable { .. } => StatusCode::Internal,
 

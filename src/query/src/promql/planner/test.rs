@@ -20035,51 +20035,12 @@ async fn legacy_uniqueness_window_limits_labels_to_128() {
         ),
         ("some_metric / ignoring(tag_0) some_metric", 129, 130),
     ] {
-        let provider = build_test_table_provider(
-            &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
-            admitted_tags,
-            1,
-        )
-        .await;
-        let plan = PromPlanner::stmt_to_plan(provider, &build_eval_stmt(query), &state)
+        let plan = legacy_plan(&state, query, admitted_tags)
             .await
             .unwrap_or_else(|error| panic!("`{query}` at 128 labels: {error}"));
-        assert!(
-            plan.display_indent()
-                .to_string()
-                .contains(UniqueMatchGroup::name()),
-            "`{query}` still builds its uniqueness window at the limit"
-        );
-
-        let provider = build_test_table_provider(
-            &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
-            refused_tags,
-            1,
-        )
-        .await;
-        let error = PromPlanner::stmt_to_plan(provider, &build_eval_stmt(query), &state)
-            .await
-            .expect_err("129 window labels must be refused");
-        assert!(
-            matches!(
-                &error,
-                crate::promql::error::Error::UniqueMatchGroupLabelLimit {
-                    actual: 129,
-                    limit: 128,
-                    ..
-                }
-            ),
-            "{error}"
-        );
-        assert_eq!(error.status_code(), StatusCode::InvalidArguments);
-        let message = error.to_string();
-        assert!(
-            message.contains("129")
-                && message.contains("128")
-                && message.contains("Native")
-                && message.contains("reduce labels"),
-            "{message}"
-        );
+        assert!(has_uniqueness_check(&plan), "`{query}`: {plan:?}");
+        let refused = legacy_plan(&state, query, refused_tags).await;
+        assert_label_limit(refused, "uniqueness check");
     }
 }
 
@@ -20091,22 +20052,10 @@ async fn legacy_wide_table_query_and_new_label_are_not_limited() {
         r#"label_replace(some_metric, "added", "$1", "tag_0", "(.*)")"#,
         r#"label_join(some_metric, "added", "-", "tag_0", "tag_1")"#,
     ] {
-        let provider = build_test_table_provider(
-            &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
-            129,
-            1,
-        )
-        .await;
-        let plan = PromPlanner::stmt_to_plan(provider, &build_eval_stmt(query), &state)
+        let plan = legacy_plan(&state, query, 129)
             .await
             .unwrap_or_else(|error| panic!("`{query}` has no uniqueness check to limit: {error}"));
-        assert!(
-            !plan
-                .display_indent()
-                .to_string()
-                .contains(UniqueMatchGroup::name()),
-            "`{query}` must not gain a uniqueness check"
-        );
+        assert!(!has_uniqueness_check(&plan), "`{query}`: {plan:?}");
     }
 }
 
@@ -20143,11 +20092,7 @@ async fn native_alias_layout_ignores_the_legacy_label_limit() {
     );
 }
 
-async fn legacy_ranking_plan(
-    state: &QueryEngineState,
-    query: &str,
-    num_tag: usize,
-) -> Result<LogicalPlan> {
+async fn legacy_plan(state: &QueryEngineState, query: &str, num_tag: usize) -> Result<LogicalPlan> {
     let provider = build_test_table_provider(
         &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
         num_tag,
@@ -20157,17 +20102,45 @@ async fn legacy_ranking_plan(
     PromPlanner::stmt_to_plan(provider, &build_eval_stmt(query), state).await
 }
 
-fn ranking_partition(plan: &LogicalPlan) -> String {
-    let display = plan.display_indent().to_string();
-    let line = display
-        .lines()
-        .find(|line| line.contains("WindowAggr: windowExpr=[[row_number()"))
-        .unwrap_or_else(|| panic!("missing ranking window: {display}"));
-    line.split("PARTITION BY [")
-        .nth(1)
-        .and_then(|rest| rest.split("] ORDER BY").next())
-        .expect("ranking window partition")
+fn has_uniqueness_check(plan: &LogicalPlan) -> bool {
+    plan.display_indent()
         .to_string()
+        .contains(UniqueMatchGroup::name())
+}
+
+fn assert_label_limit(result: Result<LogicalPlan>, operation: &'static str) {
+    let error = result.expect_err("the label limit must refuse the query");
+    let crate::promql::error::Error::LegacyWindowLabelLimit {
+        operation: actual_operation,
+        actual,
+        limit,
+        ..
+    } = &error
+    else {
+        panic!("expected a label limit error: {error}");
+    };
+    assert_eq!(*actual_operation, operation);
+    assert_eq!(*actual, 129);
+    assert_eq!(*limit, 128);
+    assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+}
+
+fn ranking_partition(plan: &LogicalPlan) -> &[DfExpr] {
+    find_ranking_partition(plan).unwrap_or_else(|| panic!("missing ranking window: {plan:?}"))
+}
+
+fn find_ranking_partition(plan: &LogicalPlan) -> Option<&[DfExpr]> {
+    if let LogicalPlan::Window(window) = plan {
+        for mut expr in &window.window_expr {
+            while let DfExpr::Alias(alias) = expr {
+                expr = alias.expr.as_ref();
+            }
+            if let DfExpr::WindowFunction(func) = expr {
+                return Some(&func.params.partition_by);
+            }
+        }
+    }
+    plan.inputs().into_iter().find_map(find_ranking_partition)
 }
 
 #[tokio::test]
@@ -20175,26 +20148,11 @@ async fn legacy_ranking_window_limits_labels_to_128() {
     let state = build_query_engine_state();
     for op in ["topk", "bottomk"] {
         let query = format!("{op} without (tag_0) (1, some_metric)");
-        let plan = legacy_ranking_plan(&state, &query, 129)
+        let plan = legacy_plan(&state, &query, 129)
             .await
             .unwrap_or_else(|error| panic!("`{query}` at 128 partition labels: {error}"));
-        assert!(plan.display_indent().to_string().contains("row_number()"));
-        let error = legacy_ranking_plan(&state, &query, 130)
-            .await
-            .expect_err("129 partition labels must be refused");
-        assert!(
-            matches!(
-                &error,
-                crate::promql::error::Error::RankingWindowLabelLimit {
-                    actual: 129,
-                    limit: 128,
-                    ..
-                }
-            ),
-            "{error}"
-        );
-        assert_eq!(error.status_code(), StatusCode::InvalidArguments);
-        assert!(error.to_string().contains("ranking"), "{error}");
+        assert_eq!(ranking_partition(&plan).len(), 129);
+        assert_label_limit(legacy_plan(&state, &query, 130).await, "ranking window");
     }
 }
 
@@ -20202,14 +20160,14 @@ async fn legacy_ranking_window_limits_labels_to_128() {
 async fn legacy_wide_table_ranking_with_few_keys_is_not_limited() {
     let state = build_query_engine_state();
     for op in ["topk", "bottomk"] {
-        for query in [
-            format!("{op}(1, some_metric)"),
-            format!("{op} by (tag_0) (1, some_metric)"),
+        for (query, partition_keys) in [
+            (format!("{op}(1, some_metric)"), 1),
+            (format!("{op} by (tag_0) (1, some_metric)"), 2),
         ] {
-            let plan = legacy_ranking_plan(&state, &query, 130)
+            let plan = legacy_plan(&state, &query, 130)
                 .await
                 .unwrap_or_else(|error| panic!("`{query}` on a wide table: {error}"));
-            assert!(plan.display_indent().to_string().contains("row_number()"));
+            assert_eq!(ranking_partition(&plan).len(), partition_keys);
         }
     }
 }
@@ -20223,26 +20181,20 @@ async fn legacy_ranking_window_dedups_partition_and_excludes_time() {
     let labels = labels.join(", ");
     for op in ["topk", "bottomk"] {
         let query = format!("{op} by ({labels}) (1, some_metric)");
-        let plan = legacy_ranking_plan(&state, &query, 128)
+        let plan = legacy_plan(&state, &query, 128)
             .await
             .unwrap_or_else(|error| panic!("`{op}` with 128 labels plus timestamp: {error}"));
-        let partition = ranking_partition(&plan);
-        assert_eq!(partition.matches("timestamp").count(), 1, "{partition}");
-        assert_eq!(partition.matches("tag_").count(), 128, "{partition}");
+        let names = ranking_partition(&plan)
+            .iter()
+            .map(|expr| match expr {
+                DfExpr::Column(column) => column.name.clone(),
+                _ => panic!("ranking partition key is not a column: {expr}"),
+            })
+            .collect::<Vec<_>>();
+        let timestamp_keys = names.iter().filter(|n| n.as_str() == "timestamp").count();
+        let tag_keys = names.iter().filter(|n| n.starts_with("tag_")).count();
+        assert_eq!((names.len(), timestamp_keys, tag_keys), (129, 1, 128));
     }
     let query = format!("topk by ({labels}, tag_128) (1, some_metric)");
-    let error = legacy_ranking_plan(&state, &query, 129)
-        .await
-        .expect_err("129 distinct labels plus timestamp must be refused");
-    assert!(
-        matches!(
-            &error,
-            crate::promql::error::Error::RankingWindowLabelLimit {
-                actual: 129,
-                limit: 128,
-                ..
-            }
-        ),
-        "{error}"
-    );
+    assert_label_limit(legacy_plan(&state, &query, 129).await, "ranking window");
 }

@@ -115,11 +115,10 @@ use crate::parser::{
 use crate::promql::error::{
     CatalogSnafu, ColumnNotFoundSnafu, DataFusionPlanningSnafu, ExpectRangeSelectorSnafu,
     FunctionInvalidArgumentSnafu, InvalidDestinationLabelNameSnafu, InvalidLabelNameSnafu,
-    InvalidRegularExpressionSnafu, InvalidTimeRangeSnafu, MultiFieldsNotSupportedSnafu,
-    MultipleMetricMatchersSnafu, MultipleVectorSnafu, NoMetricMatcherSnafu,
-    RangeVectorInRangeQuerySnafu, RankingWindowLabelLimitSnafu, Result,
-    SubqueryTimestampOutOfRangeSnafu, TableNameNotFoundSnafu, TimeIndexNotFoundSnafu,
-    UnexpectedPlanExprSnafu, UnexpectedTokenSnafu, UniqueMatchGroupLabelLimitSnafu,
+    InvalidRegularExpressionSnafu, InvalidTimeRangeSnafu, LegacyWindowLabelLimitSnafu,
+    MultiFieldsNotSupportedSnafu, MultipleMetricMatchersSnafu, MultipleVectorSnafu,
+    NoMetricMatcherSnafu, RangeVectorInRangeQuerySnafu, Result, SubqueryTimestampOutOfRangeSnafu,
+    TableNameNotFoundSnafu, TimeIndexNotFoundSnafu, UnexpectedPlanExprSnafu, UnexpectedTokenSnafu,
     UnknownTableSnafu, UnsupportedExprSnafu, UnsupportedMatcherOpSnafu, ValueNotFoundSnafu,
     ZeroRangeSelectorSnafu, ZeroSubqueryStepSnafu,
 };
@@ -5399,8 +5398,20 @@ impl PromPlanner {
         Ok(expr)
     }
 
-    fn exceeds_legacy_window_label_limit(&self, labels: usize) -> bool {
-        !self.ctx.legacy_layout_only && labels > MAX_LEGACY_WINDOW_LABELS
+    fn check_legacy_window_label_limit(
+        &self,
+        operation: &'static str,
+        actual: usize,
+    ) -> Result<()> {
+        if self.ctx.legacy_layout_only || actual <= MAX_LEGACY_WINDOW_LABELS {
+            return Ok(());
+        }
+        LegacyWindowLabelLimitSnafu {
+            operation,
+            actual,
+            limit: MAX_LEGACY_WINDOW_LABELS,
+        }
+        .fail()
     }
 
     /// Create [DfExpr::WindowFunction] expr for each value column with given window function.
@@ -5423,13 +5434,7 @@ impl PromPlanner {
         // The partition keys are deduplicated before the window is built and always carry the
         // time index once, so the distinct non-time expressions are the partition labels.
         let partition_labels = group_exprs.len().saturating_sub(1);
-        if self.exceeds_legacy_window_label_limit(partition_labels) {
-            return RankingWindowLabelLimitSnafu {
-                actual: partition_labels,
-                limit: MAX_LEGACY_WINDOW_LABELS,
-            }
-            .fail();
-        }
+        self.check_legacy_window_label_limit("ranking window", partition_labels)?;
 
         let asc = matches!(op.id(), token::T_BOTTOMK);
 
@@ -6223,13 +6228,7 @@ impl PromPlanner {
         time_index_expr: DfExpr,
         violation: MatchGroupViolation,
     ) -> Result<LogicalPlan> {
-        if self.exceeds_legacy_window_label_limit(group_labels.len()) {
-            return UniqueMatchGroupLabelLimitSnafu {
-                actual: group_labels.len(),
-                limit: MAX_LEGACY_WINDOW_LABELS,
-            }
-            .fail();
-        }
+        self.check_legacy_window_label_limit("uniqueness check", group_labels.len())?;
         let mut partition_by = group_exprs.clone();
         partition_by.push(time_index_expr);
         // A label may carry the generated name, and the count column has to stay unambiguous
