@@ -28,7 +28,7 @@ use common_query::native_histogram::native_histogram_value_type;
 use common_query::series_frame::raw_series_frame_schema_with_ordering;
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, TimeUnit as ArrowTimeUnit};
 use datafusion::common::{DFSchema, DFSchemaRef};
-use datafusion::logical_expr::{Extension, LogicalPlan};
+use datafusion::logical_expr::{Extension, LogicalPlan, UserDefinedLogicalNodeCore};
 use datatypes::data_type::DataType as _;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::{FrameContent, FrameLabelMode, SeriesFrameDeclaration};
@@ -41,7 +41,8 @@ use crate::extension_plan::{
 };
 use crate::native::plan::native_tree_supported;
 use crate::native::plan::{
-    BoundInput, METRIC_NAME, NativeExpr, NativeNode, NativeTree, NativeType, reads_across_series,
+    BoundInput, METRIC_NAME, MapOp, NativeExpr, NativeNode, NativeTree, NativeType,
+    reads_across_series,
 };
 use crate::vector_match::Cardinality;
 
@@ -62,38 +63,147 @@ pub fn pointwise_operand(node: &NativeNode) -> bool {
         NativeExpr::Instant { input, .. } | NativeExpr::Window { input, .. } => {
             matches!(input.expr, NativeExpr::Input(_))
         }
-        NativeExpr::Map { input, .. } | NativeExpr::Timestamp { input } => pointwise_operand(input),
+        _ => pointwise_input(&node.expr, |_, child| child.is_data_free())
+            .is_some_and(|(_, input)| pointwise_operand(input)),
+    }
+}
+
+/// The operand whose partitioning passes through this operation. A scalar read from a
+/// different series is a dependency, not a broadcast available on every partition.
+fn pointwise_input(
+    expr: &NativeExpr,
+    data_free: impl Fn(usize, &NativeNode) -> bool,
+) -> Option<(usize, &NativeNode)> {
+    match expr {
+        NativeExpr::Map { input, .. } | NativeExpr::Timestamp { input } => Some((0, input)),
         NativeExpr::ParameterizedMap {
             input, parameters, ..
-        } => pointwise_operand(input) && parameters.iter().all(NativeNode::is_data_free),
+        } if parameters
+            .iter()
+            .enumerate()
+            .all(|(index, child)| data_free(index + 1, child)) =>
+        {
+            Some((0, input))
+        }
         NativeExpr::Binary {
             left,
             right,
             matching,
-        } => {
-            let scalar = |side: &NativeNode| matches!(side.output, NativeType::Scalar(_));
-            matching.cardinality == Cardinality::OneToOne
-                && match (scalar(left), scalar(right)) {
-                    (true, false) => left.is_data_free() && pointwise_operand(right),
-                    (false, true) => right.is_data_free() && pointwise_operand(left),
-                    _ => false,
-                }
-        }
-        NativeExpr::Input(_)
-        | NativeExpr::Scalar(_)
-        | NativeExpr::EvalTime { .. }
-        | NativeExpr::VectorOf { .. }
-        | NativeExpr::ScalarOf { .. }
-        | NativeExpr::ParameterizedTopK { .. }
-        | NativeExpr::ParameterizedHistogram { .. }
-        | NativeExpr::ParameterizedAggregate { .. }
-        | NativeExpr::ParameterizedWindow { .. }
-        | NativeExpr::Aggregate { .. }
-        | NativeExpr::Vector { .. }
-        | NativeExpr::Set { .. }
-        | NativeExpr::Merge { .. }
-        | NativeExpr::Info { .. } => false,
+        } if matching.cardinality == Cardinality::OneToOne => match (&left.output, &right.output) {
+            (NativeType::Scalar(_), NativeType::Samples(_)) if data_free(0, left) => {
+                Some((1, right))
+            }
+            (NativeType::Samples(_), NativeType::Scalar(_)) if data_free(1, right) => {
+                Some((0, left))
+            }
+            _ => None,
+        },
+        _ => None,
     }
+}
+
+/// A whole statement uses the direct frame producer. Otherwise each cut replaces the
+/// corresponding selector occurrence in `frontend`, keeping source indices stable.
+pub struct RegionalPlacement {
+    frontend: Option<NativeTree>,
+    cuts: Vec<(usize, NativeNode)>,
+}
+
+/// Places a float tree without canonical merges. `whole_series` is indexed by selector
+/// occurrence. Returns `None` if there is no safe export or the rewritten tree is invalid.
+pub fn regional_placement(tree: &NativeTree, whole_series: &[bool]) -> Option<RegionalPlacement> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Placement {
+        DataFree,
+        Raw(usize),
+        Evaluated(usize),
+        Frontend,
+    }
+
+    fn fold(
+        node: &NativeNode,
+        routes: &[bool],
+        cuts: &mut Vec<(usize, NativeNode)>,
+    ) -> (NativeNode, Placement) {
+        let children = node
+            .expr
+            .children()
+            .into_iter()
+            .map(|child| fold(child, routes, cuts))
+            .collect::<Vec<_>>();
+        let placement = match &node.expr {
+            NativeExpr::Input(input)
+                if routes.get(input.source_index) == Some(&true)
+                    && input
+                        .output
+                        .samples()
+                        .is_some_and(|schema| schema.eval_grid.is_none()) =>
+            {
+                Placement::Raw(input.source_index)
+            }
+            NativeExpr::Scalar(_) | NativeExpr::EvalTime { .. } => Placement::DataFree,
+            NativeExpr::Binary { .. } | NativeExpr::VectorOf { .. }
+                if children
+                    .iter()
+                    .all(|(_, placement)| *placement == Placement::DataFree) =>
+            {
+                Placement::DataFree
+            }
+            NativeExpr::Window { op, .. } if op.input_grid.is_none() => match children[0].1 {
+                Placement::Raw(source) => Placement::Evaluated(source),
+                _ => Placement::Frontend,
+            },
+            NativeExpr::Map { op, .. }
+                if op.ops.iter().any(|op| matches!(op, MapOp::Histogram(_))) =>
+            {
+                Placement::Frontend
+            }
+            expr if exportable(node) => {
+                pointwise_input(expr, |index, _| children[index].1 == Placement::DataFree)
+                    .map_or(Placement::Frontend, |(index, _)| children[index].1)
+            }
+            _ => Placement::Frontend,
+        };
+        let children = children
+            .into_iter()
+            .map(|(child, location)| {
+                // A raw source alone never crosses an evaluated boundary. Only the first
+                // incompatible parent commits a pending region, independently for each input.
+                if placement == Placement::Frontend
+                    && let Placement::Evaluated(source) = location
+                {
+                    let input = frame_input(source, &child.output);
+                    cuts.push((source, child));
+                    input
+                } else {
+                    child
+                }
+            })
+            .collect();
+        (
+            NativeNode {
+                expr: node.expr.with_children(children),
+                output: node.output.clone(),
+            },
+            placement,
+        )
+    }
+
+    let mut cuts = Vec::new();
+    let (root, placement) = fold(tree.root(), whole_series, &mut cuts);
+    if matches!(placement, Placement::Evaluated(_)) {
+        return Some(RegionalPlacement {
+            frontend: None,
+            cuts,
+        });
+    }
+    if cuts.is_empty() {
+        return None;
+    }
+    Some(RegionalPlacement {
+        frontend: Some(NativeTree::try_new(root).ok()?),
+        cuts,
+    })
 }
 
 pub fn independent_scan_pair(root: &NativeNode) -> bool {
@@ -311,6 +421,18 @@ fn rewrite_inner_segment(node: &NativeNode, sources: &[usize]) -> NativeNode {
     }
 }
 
+fn frame_input(source_index: usize, output: &NativeType) -> NativeNode {
+    NativeNode {
+        expr: NativeExpr::Input(BoundInput {
+            source_index,
+            output: output.clone(),
+            ordering: NATIVE_ORDERING,
+            time_unit: Default::default(),
+        }),
+        output: output.clone(),
+    }
+}
+
 /// Rewrites a segment's tree so every leaf names its index in the segment's own space.
 fn rewrite_segment(
     node: &NativeNode,
@@ -337,15 +459,7 @@ fn rewrite_segment(
                     if cut_as_segment(child, canonical_segmentation) {
                         let index = cut_base + *next_cut;
                         *next_cut += 1;
-                        NativeNode {
-                            expr: NativeExpr::Input(BoundInput {
-                                source_index: index,
-                                output: child.output.clone(),
-                                ordering: NATIVE_ORDERING,
-                                time_unit: Default::default(),
-                            }),
-                            output: child.output.clone(),
-                        }
+                        frame_input(index, &child.output)
                     } else {
                         rewrite_segment(child, sources, cut_base, next_cut, canonical_segmentation)
                     }
@@ -756,32 +870,103 @@ fn build_evaluated_segment(
         return Some((plan, tags));
     }
     let output_tags = output_tags_of(tree.root(), &local_tags)?;
+    let binding = FusedSeriesBinding {
+        grid: fused_publish_grid(tree.root(), grid),
+        time_index: time_index.to_string(),
+        tags: output_tags.clone(),
+        metric_name: None,
+    };
+    Some((frame_segment(tree, binding, inputs)?, output_tags))
+}
+
+fn frame_segment(
+    tree: NativeTree,
+    binding: FusedSeriesBinding,
+    inputs: Vec<LogicalPlan>,
+) -> Option<LogicalPlan> {
     if !native_tree_supported(&tree) {
         return None;
     }
     let frame = FusedSeries::series_frame_schema(&tree).ok()?;
     let frame = DFSchema::try_from(frame.as_ref().clone()).ok()?;
-    let publish_grid = fused_publish_grid(tree.root(), grid);
     let plan = FusedSeries::try_new_with_format(
         Arc::from("segment"),
         tree,
-        FusedSeriesBinding {
-            grid: publish_grid,
-            time_index: time_index.to_string(),
-            tags: output_tags.clone(),
-            metric_name: None,
-        },
+        binding,
         inputs,
         Arc::new(frame),
         FusedOutputFormat::SeriesFrame,
     )
     .ok()?;
-    Some((
-        LogicalPlan::Extension(Extension {
-            node: Arc::new(plan),
-        }),
-        output_tags,
-    ))
+    Some(LogicalPlan::Extension(Extension {
+        node: Arc::new(plan),
+    }))
+}
+
+impl RegionalPlacement {
+    /// Whether the complete tree is a single regional producer.
+    pub fn at_root(&self) -> bool {
+        self.frontend.is_none()
+    }
+
+    /// Replaces each cut by a frame in its original source slot. On failure the caller
+    /// keeps the unmodified tree and its unmarked raw inputs.
+    #[allow(clippy::type_complexity)]
+    pub fn into_frontend(
+        self,
+        children: &mut [LogicalPlan],
+        source_tags: &mut [Vec<String>],
+        per_source: &[(Option<Arc<str>>, String, Vec<String>)],
+        grid: &Arc<EvalGrid>,
+        output_tags_of: OutputTags,
+    ) -> Option<NativeTree> {
+        let frontend = self.frontend?;
+        if children.len() != source_tags.len() {
+            return None;
+        }
+        let cuts = self.cuts;
+        let mut producers = Vec::with_capacity(cuts.len());
+        for (index, node) in cuts {
+            let LogicalPlan::Extension(extension) = children.get(index)? else {
+                return None;
+            };
+            let source = extension.node.as_any().downcast_ref::<RawSeriesSource>()?;
+            let inputs = source.inputs();
+            if source.merges_label_sets()
+                || !matches!(inputs.as_slice(), [LogicalPlan::TableScan(_)])
+            {
+                return None;
+            }
+            let marked = source.clone().with_whole_series_routes();
+            let tags = output_tags_of(&node, source_tags)?;
+            let local = NativeTree::try_new(if index == 0 {
+                node
+            } else {
+                rewrite_inner_segment(&node, &[index])
+            })
+            .ok()?;
+            let (metric, time_index, scan_tags) = per_source.get(index)?;
+            let binding = FusedSeriesBinding {
+                grid: fused_publish_grid(local.root(), grid),
+                time_index: time_index.clone(),
+                tags: scan_tags.clone(),
+                metric_name: metric.clone(),
+            };
+            let plan = frame_segment(
+                local,
+                binding,
+                vec![LogicalPlan::Extension(Extension {
+                    node: Arc::new(marked),
+                })],
+            )?;
+            producers.push((index, plan, tags));
+        }
+        for (index, plan, tags) in producers {
+            children[index] = plan;
+            source_tags[index] = tags;
+        }
+        Some(frontend)
+    }
 }
 
 /// Builds one segment's plan from a subtree without cutting again, and returns it with its output
@@ -844,31 +1029,13 @@ fn build_inner_segment(
         let time_index = per_source.get(*sources.first()?)?.1.clone();
         (children, None, time_index, output_tags.clone())
     };
-    if !native_tree_supported(&tree) {
-        return None;
-    }
-    let frame = FusedSeries::series_frame_schema(&tree).ok()?;
-    let frame = DFSchema::try_from(frame.as_ref().clone()).ok()?;
-    let plan = FusedSeries::try_new_with_format(
-        Arc::from("segment"),
-        tree,
-        FusedSeriesBinding {
-            grid: segment_grid,
-            time_index: time_index.clone(),
-            tags: tags.clone(),
-            metric_name: metric.clone(),
-        },
-        inputs,
-        Arc::new(frame),
-        FusedOutputFormat::SeriesFrame,
-    )
-    .ok()?;
-    Some((
-        LogicalPlan::Extension(Extension {
-            node: Arc::new(plan),
-        }),
-        output_tags,
-    ))
+    let binding = FusedSeriesBinding {
+        grid: segment_grid,
+        time_index,
+        tags,
+        metric_name: metric,
+    };
+    Some((frame_segment(tree, binding, inputs)?, output_tags))
 }
 
 /// Plans `tree` as several segments, or `None` when there is nothing to cut or a segment cannot be
@@ -902,7 +1069,18 @@ pub fn segment_tree(
     let mut current_tree = tree.clone();
     let mut current_children = children.to_vec();
     let mut current_tags = source_tags.to_vec();
-    let mut current_source_ids = (0..children.len()).map(Some).collect::<Vec<_>>();
+    // An evaluated input already names a producer, not its underlying scan. Only raw
+    // inputs may contribute their metric and time column to a subsequent binding.
+    let mut current_source_ids = vec![None; children.len()];
+    for input in tree.root().inputs() {
+        if input
+            .output
+            .samples()
+            .is_some_and(|schema| schema.eval_grid.is_none())
+        {
+            *current_source_ids.get_mut(input.source_index)? = Some(input.source_index);
+        }
+    }
     let mut first_iteration = true;
     let mut changed = false;
     loop {
@@ -1084,7 +1262,14 @@ pub fn segment_tree(
         }
         per_source.get(source).map_or_else(
             || (metric.clone(), time_index.to_string()),
-            |(metric, time, _)| (metric.clone(), time.clone()),
+            |(metric, time, _)| {
+                let time = if format == FusedOutputFormat::PlainRows {
+                    time_index.to_string()
+                } else {
+                    time.clone()
+                };
+                (metric.clone(), time)
+            },
         )
     };
     let (segment_metric, segment_time_index) = segment_binding(&current_source_ids);

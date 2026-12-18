@@ -26,6 +26,7 @@
 //! scan.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -59,15 +60,14 @@ use promql::native::plan::{
     uniform_field_kind,
 };
 use promql::native::segment::{
-    self, NATIVE_ORDERING, canonical_boundary_stages, canonical_local_prefix,
+    self, NATIVE_ORDERING, RegionalPlacement, canonical_boundary_stages, canonical_local_prefix,
     contains_canonical_merge, contains_global_consumer, evaluated_frame_stages,
-    region_local_segment, segment_tree, with_row_name_column,
+    region_local_segment, regional_placement, segment_tree, with_row_name_column,
 };
 // Re-exported for the dist planner's commutativity check, `crate::planner` and tests.
 pub(crate) use promql::native::segment::{
     independent_scan_pair, is_empty_discovered_input, pointwise_operand,
 };
-use promql::range_eval::RangeFunction;
 use promql::raw_time::RawTimeUnit;
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher, Matchers};
 use promql_parser::parser::value::ValueType;
@@ -87,8 +87,9 @@ use crate::promql::error::{
     UnsupportedExprSnafu,
 };
 use crate::promql::native_compile::{
-    InfoInput, bind_evaluated_binary, bind_evaluated_broadcast, compile_selectors_with_grid,
-    compile_statement_with_grid, constant_value, info_input, statement_grid, subquery_child_grid,
+    InfoInput, SelectorTiming, bind_evaluated_binary, bind_evaluated_broadcast,
+    compile_selectors_with_grid, compile_statement_with_grid, constant_value, info_input,
+    statement_grid, subquery_child_grid,
 };
 use crate::promql::planner::{
     DB_COLUMN_MATCHER, DEFAULT_FIELD_COLUMN, DEFAULT_TIME_INDEX_COLUMN, FIELD_COLUMN_MATCHER,
@@ -219,27 +220,6 @@ fn native_planned(
         }),
         None => NativePlanned::Rows(plan),
     }
-}
-
-/// Whether `tree` is one direct float `rate` over one raw scan input.
-fn direct_rate_window(tree: &NativeTree) -> bool {
-    let NativeType::Samples(schema) = &tree.root().output else {
-        return false;
-    };
-    if schema.eval_grid.is_none() {
-        return false;
-    }
-    matches!(
-        &tree.root().expr,
-        NativeExpr::Window { input, op }
-            if matches!(op.function, RangeFunction::Rate)
-                && op.input_grid.is_none()
-                && matches!(&input.expr, NativeExpr::Input(_))
-                && input
-                    .output
-                    .samples()
-                    .is_some_and(|schema| schema.eval_grid.is_none())
-    )
 }
 
 thread_local! {
@@ -1935,28 +1915,55 @@ impl PromPlanner {
             && statement_kind != Some(FieldKind::Histogram)
             && required_placement
             && matches!(FusedSeries::split_aggregate(&tree, &time), Ok(Some(_)));
-        // A direct float `rate` over one bare scan evaluates the window on the regions: each
-        // region's `SeriesScan` holds whole series, so the window answers them and the frontend
-        // consumer publishes rows. Split series and an unproved route keep the raw reassembly, and
-        // a subquery root compiles its body on its own grid, so it is not a direct statement.
-        let rate_candidate = single_bare_scan
-            && statement_kind == Some(FieldKind::Float)
-            && !required_placement
+        let partial_on_regions = partial_candidate
+            && self
+                .routes_keep_series_in_one_region(&prepared[0].0, query_engine_state)
+                .await?;
+        // The compiler assigns a distinct source index to each selector occurrence. Fetch
+        // the routing fact once per table, before folding the tree from those occurrences.
+        let placement = if spans_regions
+            && !partial_candidate
+            && !canonical_merge
             && subquery_root.is_none()
-            && prepared[0].2.is_some()
-            && !prepared[0].6
-            && matches!(prepared[0].0, LogicalPlan::TableScan(_))
-            && direct_rate_window(&tree);
-        let routes_keep_whole_series = if partial_candidate || rate_candidate {
-            self.routes_keep_series_in_one_region(&prepared[0].0, query_engine_state)
-                .await?
+            && statement_kind == Some(FieldKind::Float)
+        {
+            let mut routes = vec![false; prepared.len()];
+            let mut tables = HashMap::new();
+            for (input, (scan, _, metric, _, _, _, split, _)) in
+                compiled.inputs.iter().zip(&prepared)
+            {
+                let LogicalPlan::TableScan(table) = scan else {
+                    continue;
+                };
+                if *split
+                    || metric.is_none()
+                    || !matches!(input.requirement.timing, SelectorTiming::Window { .. })
+                {
+                    continue;
+                }
+                routes[input.source_index] = if let Some(proved) = tables.get(&table.table_name) {
+                    *proved
+                } else {
+                    let proved = self
+                        .routes_keep_series_in_one_region(scan, query_engine_state)
+                        .await?;
+                    tables.insert(table.table_name.clone(), proved);
+                    proved
+                };
+            }
+            if routes.contains(&true) {
+                regional_placement(&tree, &routes)
+            } else {
+                None
+            }
         } else {
-            false
+            None
         };
-        let partial_on_regions = partial_candidate && routes_keep_whole_series;
-        let rate_on_regions = rate_candidate && routes_keep_whole_series;
+        let window_on_regions = single_bare_scan
+            && !required_placement
+            && placement.as_ref().is_some_and(RegionalPlacement::at_root);
         let per_source_inputs = cross_table
-            || (spans_regions && !partial_on_regions && !rate_on_regions)
+            || (spans_regions && !partial_on_regions && !window_on_regions)
             || (any_partitioned && canonical_merge)
             || (multi_input
                 && (any_partitioned
@@ -2254,7 +2261,23 @@ impl PromPlanner {
             free_time_index(&time, &value_names, &row_tags)
         };
 
-        if required_placement || matches!(locality, InputLocality::SinglePartition) {
+        let mut children = children;
+        let mut source_tags = source_tags;
+        let frontend = placement.and_then(|placement| {
+            placement.into_frontend(
+                &mut children,
+                &mut source_tags,
+                &per_source,
+                &grid,
+                fused_output_tags,
+            )
+        });
+        let placed_operands = frontend.is_some();
+        let tree = frontend.unwrap_or(tree);
+        if required_placement
+            || matches!(locality, InputLocality::SinglePartition)
+            || placed_operands
+        {
             let segment_metric = if cross_table { None } else { metric.clone() };
             let plan = segment_tree(
                 Arc::from(expression.as_str()),
@@ -2268,11 +2291,11 @@ impl PromPlanner {
                 &tags,
                 &segment_metric,
                 format,
-                contains_canonical_merge(root),
+                canonical_merge,
                 root_kind,
                 // Cuts keep the raw source when a region holds only a fragment of a series, so a
                 // window never evaluates over one region's share.
-                any_split_series || (per_source_inputs && any_partitioned),
+                any_split_series || (per_source_inputs && (spans_regions || any_partitioned)),
                 fused_output_tags,
                 expression_field_names,
                 PromPlanner::segmented_root_schema,
@@ -2309,10 +2332,10 @@ impl PromPlanner {
                 )
             }
         };
-        if rate_on_regions {
+        if window_on_regions {
             let [child] = children.as_slice() else {
                 return Err(DataFusionError::Internal(
-                    "a direct rate over one bare scan reads one child".to_string(),
+                    "a regional window over one bare scan reads one child".to_string(),
                 ))
                 .context(DataFusionPlanningSnafu);
             };
