@@ -284,7 +284,14 @@ impl ParquetOutput {
         match &mut self.sink {
             ParquetSink::Packed(packed) => packed.write(bytes).await?,
             ParquetSink::Object { writer, store } => {
-                for chunk in split_chunks(bytes, self.written, upload_chunk_bytes(store)) {
+                let chunk_bytes = upload_chunk_bytes(store);
+                let retained_bytes = upload_retained_bytes(
+                    store,
+                    self.creation == ParquetCreationPolicy::IfNotExists,
+                    self.written + len,
+                    chunk_bytes,
+                );
+                for chunk in split_chunks(bytes, self.written, chunk_bytes, retained_bytes) {
                     writer
                         .write(chunk)
                         .await

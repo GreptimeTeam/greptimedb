@@ -218,7 +218,7 @@ impl StatementExecutor {
         {
             warn!("{warning}");
         }
-        let budget = ExportWriteBudget::new(parallelism);
+        let budget = ExportWriteBudget::new();
         let pack = if is_packed_export(&req.with) {
             // A request that waits for its pack has not opened its directory yet.
             let file = self.export_memory.reserve_pack(cancellation).await?;
@@ -278,7 +278,7 @@ impl StatementExecutor {
                             timestamp_range: req.time_range,
                             limit: None,
                         };
-                        let _permit = budget.writer(&token).await?;
+                        budget.check_cancelled(&token)?;
                         let destination = packed.map(|shared| {
                             PackedTableWriter::new(shared, info.name.clone(), info.table_id(), true)
                         });
@@ -323,17 +323,17 @@ impl StatementExecutor {
 }
 
 /// The pack that all jobs of a request share.
-pub(super) struct RequestPack {
+pub(crate) struct RequestPack {
     /// Holds the permit for its open file, since tasks that share the writer may outlive
     /// the request.
-    pub(super) writer: PackedWriterRef,
+    pub(crate) writer: PackedWriterRef,
 }
 
 impl RequestPack {
     /// `file` comes from [`ExportMemory::reserve_pack`].
     ///
     /// [`ExportMemory::reserve_pack`]: crate::statement::export_logical_tables::memory::ExportMemory::reserve_pack
-    pub(super) fn try_new(
+    pub(crate) fn try_new(
         store: ObjectStore,
         file: OwnedSemaphorePermit,
         location: &str,
@@ -345,7 +345,7 @@ impl RequestPack {
 
     /// Publishes the pack if all `jobs` have succeeded, and aborts it otherwise. Returns
     /// the jobs, the files of the pack and the time it took to finish it.
-    pub(super) async fn finish<T>(
+    pub(crate) async fn finish<T>(
         self,
         jobs: Result<T>,
         location: &str,

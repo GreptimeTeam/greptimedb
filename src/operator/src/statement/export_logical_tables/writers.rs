@@ -22,34 +22,29 @@ use crate::error::{self, Result};
 
 const PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 
-/// Request-wide downstream payload and writer admission, separate from query memory.
+/// Request-wide downstream payload admission, separate from query memory.
 pub(crate) struct ExportWriteBudget {
-    writers: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
 }
 
 impl ExportWriteBudget {
-    pub(crate) fn new(parallelism: usize) -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            writers: Arc::new(Semaphore::new(parallelism.max(1))),
             bytes: Arc::new(Semaphore::new(PAYLOAD_BYTES)),
         })
     }
 
     #[cfg(test)]
-    pub(crate) fn available(&self) -> (usize, usize) {
-        (
-            self.writers.available_permits(),
-            self.bytes.available_permits(),
-        )
+    pub(crate) fn available(&self) -> usize {
+        self.bytes.available_permits()
     }
 
-    pub(crate) async fn writer(&self, token: &CancellationToken) -> Result<OwnedSemaphorePermit> {
-        tokio::select! {
-            biased;
-            _ = token.cancelled() => error::LogicalTableExportCancelledSnafu.fail(),
-            permit = self.writers.clone().acquire_owned() => permit.map_err(|_| error::UnexpectedSnafu { violated: "writer budget closed" }.build()),
-        }
+    pub(crate) fn check_cancelled(&self, token: &CancellationToken) -> Result<()> {
+        ensure!(
+            !token.is_cancelled(),
+            error::LogicalTableExportCancelledSnafu
+        );
+        Ok(())
     }
 
     pub(crate) async fn reserve(
@@ -111,10 +106,10 @@ mod tests {
 
     #[tokio::test]
     async fn payload_over_the_budget_fails_instead_of_waiting() {
-        let budget = ExportWriteBudget::new(1);
+        let budget = ExportWriteBudget::new();
         let token = CancellationToken::new();
         assert!(budget.reserve(PAYLOAD_BYTES + 1, &token).await.is_err());
         drop(budget.reserve(PAYLOAD_BYTES, &token).await.unwrap());
-        assert_eq!(budget.available(), (1, PAYLOAD_BYTES));
+        assert_eq!(budget.available(), PAYLOAD_BYTES);
     }
 }

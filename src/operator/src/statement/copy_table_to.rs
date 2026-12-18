@@ -563,7 +563,7 @@ mod tests {
         };
         let format = Format::Parquet(Default::default());
         let connection = HashMap::new();
-        let budget = ExportWriteBudget::new(1);
+        let budget = ExportWriteBudget::new();
         let token = CancellationToken::new();
         let result = StatementExecutor::copy_to_file_managed(
             &access,
@@ -664,7 +664,7 @@ mod tests {
             Box::pin(stream),
             store.clone(),
             path,
-            &ExportWriteBudget::new(1),
+            &ExportWriteBudget::new(),
             &CancellationToken::new(),
         )
         .await;
@@ -709,7 +709,7 @@ mod tests {
                 )
                 .unwrap();
                 let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
-                let budget = ExportWriteBudget::new(1);
+                let budget = ExportWriteBudget::new();
                 assert_eq!(
                     stream_to_managed_parquet(
                         batches.as_stream(),
@@ -741,7 +741,7 @@ mod tests {
                     actual_rows += batch.num_rows();
                 }
                 assert_eq!(actual_rows, rows);
-                assert_eq!(budget.available(), (1, 64 * 1024 * 1024));
+                assert_eq!(budget.available(), 64 * 1024 * 1024);
             }
         }
     }
@@ -806,7 +806,7 @@ mod tests {
             )
             .unwrap();
             let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
-            let budget = ExportWriteBudget::new(1);
+            let budget = ExportWriteBudget::new();
             let token = CancellationToken::new();
             let managed = stream_to_managed_parquet(
                 batches.as_stream(),
@@ -852,7 +852,7 @@ mod tests {
                 outputs.push((schema, values));
             }
             assert_eq!(outputs[0], outputs[1]);
-            assert_eq!(budget.available(), (1, 64 * 1024 * 1024));
+            assert_eq!(budget.available(), 64 * 1024 * 1024);
         }
     }
 

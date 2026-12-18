@@ -270,6 +270,8 @@ async fn multi_region_export_returns_current_rows() {
     let cluster = GreptimeDbClusterBuilder::new("multi_region_export")
         .await
         .with_datanodes(3)
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
         .with_local_file_access(
             common_datasource::object_store::LocalFileAccess::sandboxed(
                 common_test_util::find_workspace_path("."),
@@ -343,44 +345,46 @@ async fn multi_region_export_returns_current_rows() {
         request
     };
 
-    // Exports that are cancelled while they run must not keep later ones from running.
-    for (attempt, delay) in [0, 5, 20, 60].into_iter().enumerate() {
-        for packed in [false, true] {
-            let name = format!("cancelled_{attempt}_{packed}");
-            let token = CancellationToken::new();
-            let export = instance.export_database_for_test(
-                request(&name, packed),
-                Some(&names),
-                &token,
-                ctx.clone(),
-            );
-            let cancel = async {
-                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-                token.cancel();
-            };
-            let (result, ()) = tokio::join!(export, cancel);
-            match result {
-                // The export ended first.
-                Ok(summary) => assert_eq!(summary.rows, expected_rows),
+    // Cancel each layout deterministically once a Flight DoGet scan reaches a datanode;
+    // cancelled runs must abort without publishing pack-index.json and leave later runs clean.
+    let rpc_stats = cluster
+        .datanode_rpc_stats
+        .values()
+        .next()
+        .expect("real datanode gRPC records Flight DoGet stats")
+        .clone();
+    for packed in [false, true] {
+        let name = format!("cancelled_{packed}");
+        let token = CancellationToken::new();
+        let (scan_entered, release_scan) = rpc_stats.hold_next_do_get();
+        let export = instance.export_database_for_test(
+            request(&name, packed),
+            Some(&names),
+            &token,
+            ctx.clone(),
+        );
+        tokio::pin!(export);
+        tokio::select! {
+            _ = scan_entered.notified() => {}
+            result = &mut export => {
+                panic!("{name}: export finished before DoGet reached datanode: {result:?}");
+            }
+        }
+        token.cancel();
+        release_scan.notify_one();
+        let result = export.await;
+        assert!(
+            matches!(
+                result,
                 Err(frontend::error::Error::TableOperation {
                     source: operator::error::Error::DatabaseExportCancelled { .. },
                     ..
-                }) => {
-                    let index = common_datasource::packed_snapshot::PACK_INDEX_FILE;
-                    assert!(!destination.path().join(name).join(index).exists());
-                }
-                // All tables were exported, and the index may be published already.
-                Err(frontend::error::Error::TableOperation {
-                    source:
-                        operator::error::Error::WriteStreamToFile {
-                            source: common_datasource::error::Error::ParquetWriteCancelled {},
-                            ..
-                        },
-                    ..
-                }) => assert!(packed),
-                Err(error) => panic!("{name}: {error:?}"),
-            }
-        }
+                })
+            ),
+            "{name}: expected DatabaseExportCancelled, got {result:?}"
+        );
+        let index = common_datasource::packed_snapshot::PACK_INDEX_FILE;
+        assert!(!destination.path().join(name).join(index).exists());
     }
 
     for (schema, layout) in [("files", ""), ("packed", ", metric_data_layout='packed'")] {

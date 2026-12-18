@@ -1089,7 +1089,7 @@ async fn metric_fallback_and_ordinary_preserve_ambiguous_commits() {
         .await
         .is_err()
     );
-    let budget = ExportWriteBudget::new(1);
+    let budget = ExportWriteBudget::new();
     assert!(
         stream_to_managed_parquet(
             rows(),
@@ -1105,7 +1105,7 @@ async fn metric_fallback_and_ordinary_preserve_ambiguous_commits() {
         let (_, batches) = read(&store, path).await;
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     }
-    assert_eq!(budget.available(), (1, 64 * 1024 * 1024));
+    assert_eq!(budget.available(), 64 * 1024 * 1024);
 }
 
 impl object_store::layers::mock::oio::Write for FailedAbortWriter {
@@ -1281,9 +1281,9 @@ async fn groups_and_ordinary_files_bound_open_files_and_drain() {
                     &token,
                 )
             };
-            let budget = ExportWriteBudget::new(1);
+            let budget = ExportWriteBudget::new();
             let ordinary = async {
-                let _permit = budget.writer(&token).await?;
+                budget.check_cancelled(&token)?;
                 stream_to_managed_parquet(
                     rows(),
                     store.clone(),
@@ -1313,7 +1313,7 @@ async fn groups_and_ordinary_files_bound_open_files_and_drain() {
             // A full buffer of each of the two tables with rows may stream to a file.
             assert!(peak.load(Ordering::SeqCst) <= 2 * (encode_workers + 2) + 1);
             resources.assert_idle();
-            assert_eq!(budget.available(), (1, 64 * 1024 * 1024));
+            assert_eq!(budget.available(), 64 * 1024 * 1024);
         }
     }
 }

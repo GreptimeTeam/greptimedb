@@ -124,7 +124,9 @@ impl Upload {
             }
         );
         let length = self.length + bytes.len() as u64;
-        for chunk in split_chunks(bytes, self.length, self.limits.part) {
+        let retained =
+            upload_retained_bytes(&self.store, self.conditional, length, self.limits.part);
+        for chunk in split_chunks(bytes, self.length, self.limits.part, retained) {
             self.writer
                 .write(chunk)
                 .await
@@ -495,16 +497,17 @@ pub(crate) fn upload_chunk_bytes(store: &ObjectStore) -> usize {
     }
 }
 
-/// Splits the `bytes` after the first `written` bytes of an upload at its chunk
+/// Splits `bytes` after the first `written` bytes of an upload at `chunk_bytes`
 /// boundaries.
 ///
-/// Each chunk keeps all of `bytes` in memory. Callers that bound their memory pass at
-/// most [`WRITE_BYTES`] at once, so this only matters if the chunks are smaller. The last
-/// two, which the upload may hold back, are then copied.
+/// Any proper slice that lies within the final `retained_bytes` tail that the store
+/// writer may hold back in memory after this write is copied into its own buffer so a
+/// retained chunk never pins a larger parent allocation.
 pub(crate) fn split_chunks(
     bytes: Bytes,
     written: u64,
     chunk_bytes: usize,
+    retained_bytes: usize,
 ) -> impl Iterator<Item = Bytes> {
     let mut start = 0;
     std::iter::from_fn(move || {
@@ -515,8 +518,8 @@ pub(crate) fn split_chunks(
         let end = bytes.len().min(start + chunk_bytes - filled);
         let chunk = bytes.slice(start..end);
         start = end;
-        let is_held_back = end + 2 * chunk_bytes > bytes.len();
-        if chunk_bytes < WRITE_BYTES && chunk.len() < bytes.len() && is_held_back {
+        let is_held_back = bytes.len() - end < retained_bytes;
+        if chunk.len() < bytes.len() && is_held_back {
             Some(Bytes::copy_from_slice(&chunk))
         } else {
             Some(chunk)
@@ -857,25 +860,60 @@ mod tests {
             }
         }
 
-        // Local files do not keep a larger allocation than the chunks they hold back.
-        for (name, store) in [("fs", &fs), ("secure fs", &secure_fs)] {
+        // Unaligned table-sized writes must detach held-back chunks on both local
+        // stores and S3/GCS multipart stores so large parent allocations are freed.
+        for (name, store, writes) in [
+            ("fs", &fs, vec![100, WRITE_BYTES, WRITE_BYTES - 100, 1]),
+            (
+                "secure fs",
+                &secure_fs,
+                vec![100, WRITE_BYTES, WRITE_BYTES - 100, 1],
+            ),
+            (
+                "conditional s3",
+                &s3,
+                vec![100, WRITE_BYTES + 100, 2 * WRITE_BYTES + 100],
+            ),
+            (
+                "conditional gcs",
+                &gcs,
+                vec![100, WRITE_BYTES + 100, 3 * WRITE_BYTES + 100],
+            ),
+        ] {
             let live = Arc::new(AtomicU64::new(0));
             let creation = ParquetCreationPolicy::IfNotExists;
             let mut output = ParquetOutput::open(store.clone(), "large", 1, creation)
                 .await
                 .unwrap();
-            for bytes in [100, WRITE_BYTES, WRITE_BYTES - 100, 1] {
+            let mut total = 0u64;
+            for bytes in writes {
+                total += bytes as u64;
                 output
                     .write(LiveBytes::allocate(bytes, &live))
                     .await
                     .unwrap();
-                assert!(output.buffered_bytes() <= 2 * FS_WRITE_BYTES, "{name}");
-                let live = live.load(Ordering::SeqCst);
-                assert!(live <= 100, "{name} retains {live} of {bytes}");
+                assert!(
+                    output.buffered_bytes() <= max_retained_bytes(store),
+                    "{name}"
+                );
+                // Held-back chunks from any split write were copied out of their parent
+                // LiveBytes allocation, so at most the small unsplit 100-byte write can
+                // stay live after the HTTP client drops sent bodies.
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while live.load(Ordering::SeqCst) > 100 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("{name} retains {} of {bytes}", live.load(Ordering::SeqCst))
+                });
             }
-            output.close(0, None).await.unwrap();
-            let written = store.stat("large").await.unwrap().content_length();
-            assert_eq!(written, 2 * WRITE_BYTES as u64 + 1);
+            if name.ends_with("fs") {
+                output.close(0, None).await.unwrap();
+                let written = store.stat("large").await.unwrap().content_length();
+                assert_eq!(written, total);
+            }
         }
 
         for (store, object, packed) in [
@@ -898,12 +936,12 @@ mod tests {
             (40, vec![24, 32, 32, 12]),
             (28, vec![4, 32, 32, 32]),
         ] {
-            let chunks = split_chunks(bytes.clone(), written, 32).collect::<Vec<_>>();
+            let chunks = split_chunks(bytes.clone(), written, 32, 64).collect::<Vec<_>>();
             let lengths = chunks.iter().map(Bytes::len).collect::<Vec<_>>();
             assert_eq!(lengths, expected);
             assert_eq!(chunks.concat(), bytes);
         }
-        assert_eq!(split_chunks(Bytes::new(), 7, 32).count(), 0);
+        assert_eq!(split_chunks(Bytes::new(), 7, 32, 64).count(), 0);
     }
 
     #[tokio::test]

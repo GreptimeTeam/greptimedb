@@ -595,18 +595,41 @@ impl TableExporter {
         // buffers first keeps the spilled streams long.
         others.sort_unstable_by(|a, b| b.cmp(a));
         let total = others.iter().map(|(size, _)| size).sum::<usize>();
-        let target = bytes.max(total / 2);
+        let spill_enabled = self.spill.is_enabled();
+        let target = if spill_enabled {
+            bytes.max(total / 2)
+        } else {
+            bytes
+        };
         let mut released = 0;
+        let mut streamed = 0;
         let mut spilled = Vec::new();
         for (size, table_id) in others {
             if released >= target {
                 break;
             }
-            released += size;
-            if size >= self.row_group.memory_bytes / 8 && self.try_stream(table_id).await? {
+            if (size >= self.row_group.memory_bytes / 8 || !spill_enabled)
+                && self.try_stream(table_id).await?
+            {
                 self.submit(table_id).await?;
-            } else {
+                released += size;
+                streamed += 1;
+            } else if spill_enabled {
+                released += size;
                 spilled.push(table_id);
+            } else if spilled.is_empty() {
+                spilled.push(table_id);
+            }
+        }
+        if !spill_enabled {
+            if streamed > 0 {
+                return Ok(true);
+            }
+            if !streaming.is_empty() {
+                for (_, table_id) in &streaming {
+                    self.submit(*table_id).await?;
+                }
+                return Ok(true);
             }
         }
         if !spilled.is_empty() {
@@ -1808,6 +1831,58 @@ mod tests {
             export(&resources, &unit, &output, stream(scan.clone()), &token)
                 .await
                 .unwrap();
+            resources.assert_idle();
+            output.assert_tables(&unit, &scan).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn disabled_spill_streams_small_buffers_when_output_fits() {
+        let unit = unit(16);
+        let scan = interleaved(23, 24, 320, 16);
+        let disabled = || DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled);
+        let batch_bytes = 2 * batch_memory_size(&scan[0]);
+        assert!(scan.iter().map(batch_memory_size).sum::<usize>() > batch_bytes);
+        // Keep row_group_memory_bytes much larger than every per-table buffer so
+        // every table is below row_group.memory_bytes / 8 when batch_bytes fills.
+        let limits = LogicalTableExportLimits {
+            row_group_memory_bytes: 32 * 1024 * 1024,
+            ..Default::default()
+        };
+        assert!(batch_bytes < limits.row_group_memory_bytes / 8);
+        let memory = ExportMemoryLimits {
+            batch_bytes,
+            output_bytes: 16 * MAX_RETAINED_BYTES,
+            ..AMPLE
+        };
+        for packed in [false, true] {
+            let token = CancellationToken::new();
+            let resources = TestResources::new(memory, disabled());
+            let output = Output::in_memory(packed);
+            let summary = resources
+                .export(
+                    &unit,
+                    stream(scan.clone()),
+                    output.destination(),
+                    limits,
+                    &token,
+                )
+                .await
+                .unwrap();
+            if let Some(pack) = &output.pack {
+                pack.finish(&token).await.unwrap();
+            }
+            let expected_rows = unit
+                .logical_tables
+                .iter()
+                .map(|(&id, table)| {
+                    rows_of(&scan, id, table)
+                        .iter()
+                        .map(RecordBatch::num_rows)
+                        .sum::<usize>()
+                })
+                .sum::<usize>();
+            assert_eq!(summary.rows, expected_rows);
             resources.assert_idle();
             output.assert_tables(&unit, &scan).await;
         }
