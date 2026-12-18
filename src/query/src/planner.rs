@@ -2235,137 +2235,81 @@ mod tests {
                 .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
                 .build(),
         );
-        let query =
-            "sum by (tag_0) (rate(some_metric[5m])) / sum by (tag_0) (rate(other_metric[5m]))";
-        let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
-        let display = plan.display_indent().to_string();
-        let root = fused_series_nodes(&plan)
-            .first()
-            .copied()
-            .unwrap_or_else(|| panic!("{query}: {display}"));
-        let NativeExpr::Binary { left, right, .. } = &root.tree().root().expr else {
-            panic!("{query}: the root matches the two frames: {display}");
-        };
-        assert!(
-            matches!(left.expr, NativeExpr::Input(_)) && matches!(right.expr, NativeExpr::Input(_)),
-            "{query}: {display}"
-        );
-        let [left_plan, right_plan] = root.children() else {
-            panic!("{query}: the root reads the two frames: {display}");
-        };
-        for (side, child, metric) in [
-            ("left", left_plan, "some_metric"),
-            ("right", right_plan, "other_metric"),
+        for query in [
+            "sum by (tag_0) (rate(some_metric[5m])) / sum by (tag_0) (rate(other_metric[5m]))",
+            "sum by (tag_0) (rate(some_metric[5m])) / \
+             sum by (tag_0) (rate(other_metric[5m])) * 100",
         ] {
-            let (final_node, partial) = side_state_split(child, query, side, &display);
-            assert!(
-                final_node.reads_aggregate_state()
-                    && fused_stage(final_node, AggregateStage::Final),
-                "{query}: {side} answers the `Final` stage: {display}"
-            );
-            assert!(
-                fused_stage(partial, AggregateStage::Partial),
-                "{query}: {side} answers the `Partial` stage: {display}"
-            );
-            assert_eq!(
-                Some(metric),
-                partial.binding().metric_name.as_deref(),
-                "{query}: {side} folds its own metric: {display}"
-            );
-            let [scan] = partial.children() else {
-                panic!("{query}: {side} `Partial` reads one input: {display}");
+            let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+            let display = plan.display_indent().to_string();
+            let root = fused_series_nodes(&plan)
+                .first()
+                .copied()
+                .unwrap_or_else(|| panic!("{query}: {display}"));
+            let root = if let NativeExpr::Binary { left, right, .. } = &root.tree().root().expr {
+                if matches!(left.expr, NativeExpr::Scalar(_))
+                    || matches!(right.expr, NativeExpr::Scalar(_))
+                {
+                    let [frame] = root.children() else {
+                        panic!("{query}: the broadcast reads one frame: {display}");
+                    };
+                    fused_node(frame).unwrap_or_else(|| {
+                        panic!("{query}: the frame is one fused node: {display}")
+                    })
+                } else {
+                    root
+                }
+            } else {
+                panic!("{query}: the root matches the two frames: {display}");
             };
-            // The routes keep each series in one region, so the region folds the prefix itself.
-            assert!(
-                matches!(scan, LogicalPlan::TableScan(_)),
-                "{query}: {side} `Partial` reads the bare scan: {display}"
-            );
-        }
-        let expression = promql_parser::parser::parse(query).unwrap().to_string();
-        assert_eq!(
-            vec!["timestamp", expression.as_str(), "tag_0", "__name__"],
-            plan.schema()
-                .fields()
-                .iter()
-                .map(|field| field.name().as_str())
-                .collect::<Vec<_>>(),
-            "{query}: {display}"
-        );
-    }
-
-    /// A scalar wrapper above the two folds broadcasts over the composed ratio and keeps each
-    /// side's `Partial` and `Final` placement.
-    #[tokio::test]
-    async fn test_native_subtree_aggregates_push_each_side_under_a_scalar_wrapper() {
-        use promql::native::plan::{AggregateStage, NativeExpr};
-
-        let (engine, _backend, _routes) =
-            create_routed_promql_test_engine(crate::options::QueryOptions {
-                experimental_native_promql: true,
-                ..Default::default()
-            })
-            .await;
-        let query_ctx = Arc::new(
-            QueryContextBuilder::default()
-                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
-                .build(),
-        );
-        let query = "sum by (tag_0) (rate(some_metric[5m])) / \
-                     sum by (tag_0) (rate(other_metric[5m])) * 100";
-        let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
-        let display = plan.display_indent().to_string();
-        let root = fused_series_nodes(&plan)
-            .first()
-            .copied()
-            .unwrap_or_else(|| panic!("{query}: {display}"));
-        let NativeExpr::Binary { left, right, .. } = &root.tree().root().expr else {
-            panic!("{query}: the root broadcasts the scalar over the ratio: {display}");
-        };
-        assert!(
-            matches!(left.expr, NativeExpr::Input(_))
-                && matches!(right.expr, NativeExpr::Scalar(_)),
-            "{query}: the ratio is the frame and the multiplier the scalar: {display}"
-        );
-        let [ratio_plan] = root.children() else {
-            panic!("{query}: the broadcast reads the ratio frame: {display}");
-        };
-        let ratio = fused_node(ratio_plan)
-            .unwrap_or_else(|| panic!("{query}: the ratio is one frame: {display}"));
-        let NativeExpr::Binary { left, right, .. } = &ratio.tree().root().expr else {
-            panic!("{query}: the ratio matches its two folds: {display}");
-        };
-        assert!(
-            matches!(left.expr, NativeExpr::Input(_)) && matches!(right.expr, NativeExpr::Input(_)),
-            "{query}: the ratio matches the two frames: {display}"
-        );
-        let [left_plan, right_plan] = ratio.children() else {
-            panic!("{query}: the ratio reads the two folds: {display}");
-        };
-        for (side, child, metric) in [
-            ("left", left_plan, "some_metric"),
-            ("right", right_plan, "other_metric"),
-        ] {
-            let (final_node, partial) = side_state_split(child, query, side, &display);
-            assert!(
-                final_node.reads_aggregate_state()
-                    && fused_stage(final_node, AggregateStage::Final),
-                "{query}: {side} answers the `Final` stage: {display}"
-            );
-            assert!(
-                fused_stage(partial, AggregateStage::Partial),
-                "{query}: {side} answers the `Partial` stage: {display}"
-            );
-            assert_eq!(
-                Some(metric),
-                partial.binding().metric_name.as_deref(),
-                "{query}: {side} folds its own metric: {display}"
-            );
-            let [scan] = partial.children() else {
-                panic!("{query}: {side} `Partial` reads one input: {display}");
+            let NativeExpr::Binary { left, right, .. } = &root.tree().root().expr else {
+                panic!("{query}: the root matches the two frames: {display}");
             };
             assert!(
-                matches!(scan, LogicalPlan::TableScan(_)),
-                "{query}: {side} `Partial` reads the bare scan: {display}"
+                matches!(left.expr, NativeExpr::Input(_))
+                    && matches!(right.expr, NativeExpr::Input(_)),
+                "{query}: {display}"
+            );
+            let [left_plan, right_plan] = root.children() else {
+                panic!("{query}: the root reads the two frames: {display}");
+            };
+            for (side, child, metric) in [
+                ("left", left_plan, "some_metric"),
+                ("right", right_plan, "other_metric"),
+            ] {
+                let (final_node, partial) = side_state_split(child, query, side, &display);
+                assert!(
+                    final_node.reads_aggregate_state()
+                        && fused_stage(final_node, AggregateStage::Final),
+                    "{query}: {side} answers the `Final` stage: {display}"
+                );
+                assert!(
+                    fused_stage(partial, AggregateStage::Partial),
+                    "{query}: {side} answers the `Partial` stage: {display}"
+                );
+                assert_eq!(
+                    Some(metric),
+                    partial.binding().metric_name.as_deref(),
+                    "{query}: {side} folds its own metric: {display}"
+                );
+                let [scan] = partial.children() else {
+                    panic!("{query}: {side} `Partial` reads one input: {display}");
+                };
+                // The routes keep each series in one region, so the region folds the prefix itself.
+                assert!(
+                    matches!(scan, LogicalPlan::TableScan(_)),
+                    "{query}: {side} `Partial` reads the bare scan: {display}"
+                );
+            }
+            let expression = promql_parser::parser::parse(query).unwrap().to_string();
+            assert_eq!(
+                vec!["timestamp", expression.as_str(), "tag_0", "__name__"],
+                plan.schema()
+                    .fields()
+                    .iter()
+                    .map(|field| field.name().as_str())
+                    .collect::<Vec<_>>(),
+                "{query}: {display}"
             );
         }
     }

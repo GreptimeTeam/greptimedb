@@ -2356,7 +2356,9 @@ fn subtree_aggregate_operands(prom_expr: &PromExpr) -> bool {
             (true, false) => inner = &binary.rhs,
             (false, true) => inner = &binary.lhs,
             (false, false) => {
-                return [&binary.lhs, &binary.rhs].into_iter().all(folds_a_subtree);
+                return [&binary.lhs, &binary.rhs]
+                    .into_iter()
+                    .all(|operand| folds_a_subtree(operand));
             }
         }
     }
