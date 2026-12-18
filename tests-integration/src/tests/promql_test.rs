@@ -21120,6 +21120,7 @@ async fn narthex_native_histograms_match_parquet() {
 /// the step is odd, so a window that rounded its bounds to a wall-clock bucket would move every
 /// timestamp instead of agreeing by luck.
 const DIFFERENTIAL_TABLE: &str = "window_diff";
+const DIFFERENTIAL_OTHER_TABLE: &str = "window_diff_other";
 const DIFFERENTIAL_START_MS: i64 = 1_700_000_000_000;
 const DIFFERENTIAL_STEP_MS: i64 = 7_000;
 /// Grid indices `0..DIFFERENTIAL_POINTS`, so the statement spans `40 * 7s = 280s`.
@@ -21131,7 +21132,8 @@ const DIFFERENTIAL_RANGE: &str = "60s";
 const DIFFERENTIAL_RANGE_MS: i64 = 60_000;
 
 const DIFFERENTIAL_CREATE: &str = "CREATE TABLE window_diff_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table' = 'true'); \
-     CREATE TABLE window_diff (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)) ENGINE=metric WITH ('on_physical_table' = 'window_diff_phy')";
+     CREATE TABLE window_diff (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)) ENGINE=metric WITH ('on_physical_table' = 'window_diff_phy'); \
+     CREATE TABLE window_diff_other (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)) ENGINE=mito";
 
 fn differential_timestamp(index: usize) -> i64 {
     DIFFERENTIAL_START_MS + index as i64 * DIFFERENTIAL_STEP_MS
@@ -21178,13 +21180,27 @@ fn differential_samples() -> Vec<(&'static str, i64, f64)> {
     samples
 }
 
-fn differential_insert() -> String {
-    let rows = differential_samples()
+/// The samples of [`DIFFERENTIAL_OTHER_TABLE`]: one complete series over the same grid, one sample
+/// per grid point, so a binary across the two tables has a source with no holes of its own.
+fn differential_other_samples() -> Vec<(&'static str, i64, f64)> {
+    (0..DIFFERENTIAL_POINTS)
+        .map(|index| {
+            (
+                "d",
+                differential_timestamp(index),
+                10.0 + 5.0 * index as f64,
+            )
+        })
+        .collect()
+}
+
+fn differential_insert(table: &str, samples: Vec<(&'static str, i64, f64)>) -> String {
+    let rows = samples
         .into_iter()
         .map(|(host, timestamp, value)| format!("('{host}', {timestamp}, {value})"))
         .collect::<Vec<_>>()
         .join(", ");
-    format!("INSERT INTO {DIFFERENTIAL_TABLE} (host, ts, val) VALUES {rows}")
+    format!("INSERT INTO {table} (host, ts, val) VALUES {rows}")
 }
 
 /// The statement `query` builds over the whole differential grid, as a query builds it.
@@ -21222,30 +21238,49 @@ fn differential_window(query: &str, first: usize, last: usize) -> QueryStatement
     QueryStatement::Promql(window, None)
 }
 
-/// A shape the window allowlist admits, and what a row of its answer is named by.
+/// A shape the windowed split has to preserve, and what a row of its answer is named by.
 #[derive(Clone, Copy, Debug)]
 enum DifferentialShape {
     /// The bare selector `window_diff`.
     Selector,
     /// `rate(window_diff[60s])`.
     Rate,
+    /// `increase(window_diff[60s])`, a second range function.
+    Increase,
+    /// `avg_over_time(window_diff[60s])`, an over-time function.
+    AvgOverTime,
     /// `sum(rate(window_diff[60s]))`, the aggregate over the range function.
     SumRate,
     /// `sum(window_diff)`, the aggregate over a bare selector.
     SumSelector,
+    /// `avg(rate(window_diff[60s]))`, a second aggregate over the range function.
+    AvgRate,
+    /// `sum(rate(window_diff[60s]))*60`, a scalar composed over the aggregate.
+    ScaledSumRate,
+    /// `abs(rate(window_diff[60s]))`, a pointwise function over the range function.
+    AbsRate,
+    /// `sum(rate(window_diff[60s])) + sum(rate(window_diff_other[60s]))`, a binary over two tables.
+    MultiSourceBinary,
 }
 
 impl DifferentialShape {
     /// What names a row of this shape's answer, in the sense of [`native_rows`].
     ///
-    /// The first two shapes keep their hosts, so a row is its `host`. The aggregate without a
-    /// grouping clause folds every host away, so there is no `host` label to read and a row is
-    /// whatever label columns the route leaves - all of them, `None` says - and not a name this
-    /// test gets to assume.
+    /// The selector, the range and over-time functions, and the pointwise function keep their
+    /// hosts, so a row is its `host`. The aggregates without a grouping clause fold every host
+    /// away, and the scalar and binary compositions carry the aggregate's label set, so there is
+    /// no `host` label to read and a row is whatever label columns the route leaves - all of them,
+    /// `None` says - and not a name this test gets to assume.
     fn row_label(self) -> Option<&'static str> {
         match self {
-            Self::Selector | Self::Rate => Some("host"),
-            Self::SumSelector | Self::SumRate => None,
+            Self::Selector | Self::Rate | Self::Increase | Self::AvgOverTime | Self::AbsRate => {
+                Some("host")
+            }
+            Self::SumSelector
+            | Self::SumRate
+            | Self::AvgRate
+            | Self::ScaledSumRate
+            | Self::MultiSourceBinary => None,
         }
     }
 }
@@ -21347,25 +21382,42 @@ async fn windowed_promql_evaluation_matches_full_range_evaluation() {
     let instance = standalone.fe_instance().clone();
     execute_all(
         &instance,
-        &format!("{DIFFERENTIAL_CREATE}; {}", differential_insert()),
+        &format!(
+            "{DIFFERENTIAL_CREATE}; {}; {}",
+            differential_insert(DIFFERENTIAL_TABLE, differential_samples()),
+            differential_insert(DIFFERENTIAL_OTHER_TABLE, differential_other_samples())
+        ),
         QueryContext::arc(),
     )
     .await;
 
-    // A bare selector, a range function, and the `sum` of each: the four shapes the v1 allowlist
-    // admits. Each runs on both routes, and each route is checked against itself only - the
-    // comparison is full range versus the windows of the same route, never one route against the
-    // other.
+    // A bare selector, range and over-time functions, aggregates, a scalar composition, a
+    // pointwise function and a binary across two tables. Each runs on both routes, and each route
+    // is checked against itself only - the comparison is full range versus the windows of the
+    // same route, never one route against the other.
     let range_function = format!("rate({DIFFERENTIAL_TABLE}[{DIFFERENTIAL_RANGE}])");
     let sum_of_range_function = format!("sum({range_function})");
+    let increase = format!("increase({DIFFERENTIAL_TABLE}[{DIFFERENTIAL_RANGE}])");
+    let avg_over_time = format!("avg_over_time({DIFFERENTIAL_TABLE}[{DIFFERENTIAL_RANGE}])");
+    let abs_of_range_function = format!("abs({range_function})");
+    let avg_of_range_function = format!("avg({range_function})");
+    let scalar_of_range_function = format!("{sum_of_range_function}*60");
+    let other_range_function = format!("rate({DIFFERENTIAL_OTHER_TABLE}[{DIFFERENTIAL_RANGE}])");
+    let multi_source_binary = format!("{sum_of_range_function} + sum({other_range_function})");
     for (query, shape) in [
         (DIFFERENTIAL_TABLE.to_string(), DifferentialShape::Selector),
         (range_function.clone(), DifferentialShape::Rate),
+        (increase, DifferentialShape::Increase),
+        (avg_over_time, DifferentialShape::AvgOverTime),
         (sum_of_range_function, DifferentialShape::SumRate),
         (
             format!("sum({DIFFERENTIAL_TABLE})"),
             DifferentialShape::SumSelector,
         ),
+        (avg_of_range_function, DifferentialShape::AvgRate),
+        (scalar_of_range_function, DifferentialShape::ScaledSumRate),
+        (abs_of_range_function, DifferentialShape::AbsRate),
+        (multi_source_binary, DifferentialShape::MultiSourceBinary),
     ] {
         for native in [false, true] {
             let route = if native { "native" } else { "legacy" };
@@ -21498,7 +21550,29 @@ async fn windowed_promql_evaluation_matches_full_range_evaluation() {
                 }
                 // Compared by `full == merged` above: the split does not split a point's vector,
                 // and an aggregate folds to at most one row per point either way.
-                DifferentialShape::SumRate | DifferentialShape::SumSelector => {}
+                DifferentialShape::SumRate
+                | DifferentialShape::SumSelector
+                | DifferentialShape::AvgRate
+                | DifferentialShape::ScaledSumRate
+                | DifferentialShape::MultiSourceBinary => {}
+                DifferentialShape::Increase
+                | DifferentialShape::AvgOverTime
+                | DifferentialShape::AbsRate => {
+                    assert!(
+                        full.iter().any(|(timestamp, host, _)| host == "a"
+                            && differential_index(*timestamp) == DIFFERENTIAL_SPLIT as i64),
+                        "{}",
+                        what("the range fold did not answer at the split index")
+                    );
+                    for index in [24, 25] {
+                        assert!(
+                            full.iter().any(|(timestamp, host, _)| host == "a"
+                                && differential_index(*timestamp) == index),
+                            "{}",
+                            what(&format!("the range fold at index {index}"))
+                        );
+                    }
+                }
             }
         }
     }
