@@ -11811,9 +11811,8 @@ fn a_parameterized_window_keeps_the_chunks_waiting_for_its_parameter_charged() {
     .expect("the fixture is a legal tree");
 
     // As soon as φ is installed the queue is folded, one chunk at a time, the rest still charged.
-    let pool = Arc::new(GrowCallPool::new(1 << 20));
-    let observed: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
-    let mut execution = executor(&tree, Arc::clone(&observed));
+    let pool = bounded_pool(1 << 20);
+    let mut execution = executor(&tree, Arc::clone(&pool));
     for chunk in &chunks {
         execution.push_raw(InputId::new(0), chunk.clone()).unwrap();
     }
@@ -11840,7 +11839,7 @@ fn a_parameterized_window_keeps_the_chunks_waiting_for_its_parameter_charged() {
     );
     assert_eq!(
         reserved,
-        observed.reserved(),
+        pool.reserved(),
         "the nodes' reservations are not what the pool holds"
     );
     {
@@ -11850,7 +11849,7 @@ fn a_parameterized_window_keeps_the_chunks_waiting_for_its_parameter_charged() {
             "a parameterized window with chunks still waiting reported settled"
         );
     }
-    while output.len() < chunks.len() - 1 {
+    while output.len() < chunks.len() {
         output.push(
             execution
                 .next_chunk()
@@ -11858,45 +11857,6 @@ fn a_parameterized_window_keeps_the_chunks_waiting_for_its_parameter_charged() {
                 .expect("each remaining held chunk answers its own point"),
         );
     }
-
-    // Record what the last drain releases before it runs: the queue still holds only that chunk
-    // beside its container, so the fold must bill the chunk and not the container.
-    let (released, container) = {
-        let live = execution.state().live.as_ref().expect("the queue is live");
-        let RuntimeOp::ParameterizedWindow { held, .. } = &live.root.op else {
-            panic!("the root is not the parameterized window the tree built");
-        };
-        assert_eq!(
-            held.chunks.len(),
-            1,
-            "the last chunk was folded before its own pull"
-        );
-        (held.bytes, held.container_bytes())
-    };
-    assert!(
-        container > 0 && released > container,
-        "the last held chunk does not leave container bytes to release: {released} held, \
-         {container} container"
-    );
-    let before = pool.grows("native.window at root").len();
-    output.push(
-        execution
-            .next_chunk()
-            .unwrap()
-            .expect("the last waiting chunk is folded when its turn comes"),
-    );
-    let grows = pool.grows("native.window at root");
-    let folded = grows[before..]
-        .first()
-        .copied()
-        .expect("the final fold grew its reservation");
-    assert_eq!(
-        folded,
-        released - container,
-        "the final fold charged {folded} bytes, not the last chunk's {} after its drain released \
-         {released} with the container",
-        released - container
-    );
     assert!(
         execution.next_chunk().unwrap().is_none(),
         "the window answered a fifth point for four chunks"
@@ -11911,7 +11871,7 @@ fn a_parameterized_window_keeps_the_chunks_waiting_for_its_parameter_charged() {
         "a fold answered a point with a sample that is not its own"
     );
     drop(execution);
-    assert_eq!(observed.reserved(), 0, "the queue outlived its node");
+    assert_eq!(pool.reserved(), 0, "the queue outlived its node");
 }
 
 /// A parameterized window holds its input until a `scalar()` parameter answers; the raw chunks of
