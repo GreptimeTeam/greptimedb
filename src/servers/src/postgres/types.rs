@@ -544,7 +544,10 @@ fn to_decimal_scalar_value(data: Option<Decimal>, ctype: &Decimal128Type) -> Sca
 fn numeric_out_of_range_error(value: impl std::fmt::Display) -> PgWireError {
     invalid_parameter_error(
         "numeric_value_out_of_range",
-        Some(format!("value {} is out of range for target type", value)),
+        Some(format!(
+            "value {} cannot be represented by the target type",
+            value
+        )),
     )
 }
 
@@ -645,6 +648,15 @@ where
         .transpose()
 }
 
+/// Converts a decimal to an integer, rejecting a fractional value like an SQL number literal
+/// does.
+fn decimal_to_integer<U>(
+    data: Option<Decimal>,
+    convert: fn(&Decimal) -> Option<U>,
+) -> PgWireResult<Option<U>> {
+    checked_cast(data, |n| if n.is_integer() { convert(n) } else { None })
+}
+
 /// Converts a numeric parameter to an integer server type, or returns `None` for other types.
 fn to_integer_scalar<T>(
     data: Option<T>,
@@ -727,7 +739,7 @@ fn list_parameter<T: Into<ScalarValue>>(
 fn uint64_list_parameter(data: Vec<Option<Decimal>>) -> PgWireResult<ScalarValue> {
     let values = data
         .into_iter()
-        .map(|n| Ok(ScalarValue::UInt64(checked_cast(n, Decimal::to_u64)?)))
+        .map(|n| Ok(ScalarValue::UInt64(decimal_to_integer(n, Decimal::to_u64)?)))
         .collect::<PgWireResult<Vec<_>>>()?;
     Ok(ScalarValue::List(ScalarValue::new_list(
         &values,
@@ -811,11 +823,13 @@ pub(super) fn parameters_to_scalar_values(
                 let data = portal.parameter::<Decimal>(idx, &client_type)?;
                 match server_type {
                     Some(ConcreteDataType::Decimal128(dt)) => to_decimal_scalar_value(data, dt),
-                    Some(st @ ConcreteDataType::Timestamp(unit)) => {
-                        to_timestamp_scalar_value(data.and_then(|n| n.to_i64()), unit, st)?
-                    }
+                    Some(st @ ConcreteDataType::Timestamp(unit)) => to_timestamp_scalar_value(
+                        decimal_to_integer(data, Decimal::to_i64)?,
+                        unit,
+                        st,
+                    )?,
                     Some(ConcreteDataType::UInt64(_)) | None => {
-                        ScalarValue::UInt64(checked_cast(data, Decimal::to_u64)?)
+                        ScalarValue::UInt64(decimal_to_integer(data, Decimal::to_u64)?)
                     }
                     Some(server_type) => return Err(mismatch(server_type)),
                 }
@@ -2145,6 +2159,11 @@ mod test {
             (T::NUMERIC, Some(D::UInt64), "18446744073709551615", Ok(V::UInt64(Some(u64::MAX)))),
             (T::NUMERIC, Some(D::UInt64), "18446744073709551616", Err(OUT_OF_RANGE)),
             (T::NUMERIC, Some(D::UInt64), "-1", Err(OUT_OF_RANGE)),
+            (T::NUMERIC, Some(D::UInt64), "1.5", Err(OUT_OF_RANGE)),
+            (T::NUMERIC, ts(TimeUnit::Millisecond), "-1000", Ok(V::TimestampMillisecond(Some(-1000), None))),
+            (T::NUMERIC, ts(TimeUnit::Millisecond), "1000.5", Err(OUT_OF_RANGE)),
+            (T::NUMERIC, ts(TimeUnit::Millisecond), "9223372036854775808", Err(OUT_OF_RANGE)),
+            (T::NUMERIC_ARRAY, Some(list(D::UInt64)), "{1.5}", Err(OUT_OF_RANGE)),
             (T::NUMERIC_ARRAY, Some(list(D::UInt64)), "{42,NULL,-1}", Err(OUT_OF_RANGE)),
             (T::NUMERIC_ARRAY, Some(list(D::UInt64)), "{18446744073709551616}", Err(OUT_OF_RANGE)),
             (T::NUMERIC_ARRAY, None, "{-1}", Err(OUT_OF_RANGE)),
