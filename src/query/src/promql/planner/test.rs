@@ -2621,6 +2621,30 @@ async fn native_metric_discovery_shares_one_scan_for_physical_metrics() {
     );
 }
 
+#[tokio::test]
+async fn native_metric_discovery_refuses_incompatible_selected_field_layouts() {
+    let (mut specs, tags) = metric_discovery_specs(&["alpha_total", "beta_total"]);
+    specs[1].2 = 2;
+    let provider = build_test_table_provider_with_tsid_tag_names(&specs, &tags, None).await;
+    let result = PromPlanner::stmt_to_plan_with_annotations(
+        provider,
+        &build_eval_stmt(r#"{tag_0="x"}"#),
+        &build_query_engine_state(),
+        None,
+        true,
+    )
+    .await;
+    assert!(
+        matches!(&result, Err(err) if {
+            let debug = format!("{err:?}");
+            err.status_code() == StatusCode::PlanQuery
+                && debug.contains("beta_total")
+                && debug.contains("unsupported field layout")
+        }),
+        "{result:?}"
+    );
+}
+
 /// A non-nullable physical tag keeps a metric that misses it on its own scan: a shared scan would
 /// translate the matcher over a schema that denies the missing tag's NULL, while the metric's own
 /// projection reads the missing tag as the empty string.
