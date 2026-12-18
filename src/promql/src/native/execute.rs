@@ -1104,6 +1104,9 @@ struct HeldInput {
     chunks: VecDeque<HeldChunk>,
     /// Per sample allocation and histogram table: its bytes and how many held chunks reference it.
     allocations: HashMap<usize, (usize, usize)>,
+    /// Removing keys can reduce HashMap's reported capacity due to tombstones
+    /// without freeing any storage. Keep the charged capacity until the queue drains.
+    charged_capacity: usize,
     /// The deque's slots and the allocation map's capacity, plus what each held chunk and each
     /// referenced allocation is billed.
     bytes: usize,
@@ -1125,8 +1128,7 @@ impl HeldInput {
             .capacity()
             .saturating_mul(std::mem::size_of::<HeldChunk>())
             .saturating_add(
-                self.allocations
-                    .capacity()
+                self.charged_capacity
                     .saturating_mul(std::mem::size_of::<(usize, (usize, usize))>()),
             )
     }
@@ -1169,6 +1171,7 @@ impl HeldInput {
         self.allocations.try_reserve(fresh_count).map_err(|error| {
             DataFusionError::Execution(format!("cannot hold a pending input chunk: {error}"))
         })?;
+        self.charged_capacity = self.charged_capacity.max(self.allocations.capacity());
         self.chunks.try_reserve(1).map_err(|error| {
             DataFusionError::Execution(format!("cannot hold a pending input chunk: {error}"))
         })?;
