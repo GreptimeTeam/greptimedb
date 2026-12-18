@@ -14,6 +14,7 @@
 
 //! Shared execution and validation for remotely merged Narthex series indexes.
 
+use std::borrow::Borrow;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
@@ -385,12 +386,15 @@ pub(crate) fn validate_remote_removed(
 }
 
 /// Validates one merged series index against the manifest snapshot and its inputs.
-pub(crate) fn validate_merged_series_index(
+pub(crate) fn validate_merged_series_index<I>(
     manifest: &RegionManifest,
     new_index: &FileMeta,
     expected_file_id: Option<FileId>,
-    inputs: &[FileMeta],
-) -> Result<()> {
+    inputs: &[I],
+) -> Result<()>
+where
+    I: Borrow<FileMeta>,
+{
     let target_region_id = manifest.metadata.region_id;
     ensure!(
         new_index.region_id == target_region_id
@@ -413,7 +417,7 @@ pub(crate) fn validate_merged_series_index(
     );
     let expected_range = inputs
         .iter()
-        .map(|input| input.time_range)
+        .map(|input| input.borrow().time_range)
         .reduce(|left, right| (left.0.min(right.0), left.1.max(right.1)));
     ensure!(
         expected_range == Some(new_index.time_range),
@@ -451,6 +455,7 @@ pub(crate) fn validate_merged_series_index(
                 );
                 advertised.insert(kind);
                 let supported_by_inputs = inputs.iter().all(|input| {
+                    let input = input.borrow();
                     input.indexes.iter().any(|candidate| {
                         candidate.column_id == index.column_id
                             && candidate.json_path == index.json_path

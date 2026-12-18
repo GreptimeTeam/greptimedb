@@ -2555,10 +2555,8 @@ impl ManifestContext {
                 );
             }
             if !edit.series_indexes_to_add.is_empty() {
-                let input_metas: Vec<_> = inputs
-                    .iter()
-                    .map(|input| input.meta_ref().clone())
-                    .collect();
+                let input_metas = enforce_output_validation
+                    .then(|| inputs.iter().map(FileHandle::meta_ref).collect::<Vec<_>>());
                 let mut added_ids = HashSet::new();
                 for file in &edit.series_indexes_to_add {
                     ensure!(
@@ -2570,12 +2568,12 @@ impl ManifestContext {
                             reason: "Series-index merge output file id conflicts with the manifest",
                         }
                     );
-                    if enforce_output_validation {
+                    if let Some(input_metas) = &input_metas {
                         crate::series_index::validate_merged_series_index(
                             &manifest,
                             file,
                             None,
-                            &input_metas,
+                            input_metas,
                         )?;
                     }
                 }
