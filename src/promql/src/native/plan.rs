@@ -181,7 +181,7 @@ pub fn fused_output_tags(node: &NativeNode, source_tags: &[Vec<String>]) -> Opti
             right,
             matching,
         } => {
-            let keeps_name = keeps_metric_name(matching);
+            let keeps_name = !matching.drops_metric_name();
             let scalar_side = matches!(&left.output, NativeType::Scalar(_))
                 || matches!(&right.output, NativeType::Scalar(_));
             let tags = match (&left.output, &right.output) {
@@ -347,11 +347,6 @@ fn grouped_output_tags(
             })
             .collect(),
     })
-}
-
-/// Whether a binary operation keeps the metric name: only a filtering comparison does.
-fn keeps_metric_name(matching: &BinaryMatching) -> bool {
-    matching.op.is_comparison() && !matching.return_bool
 }
 
 /// Mirrors `map::drop_metric_name`, which removes `__type__` and `__unit__` along with the name.
@@ -1302,8 +1297,7 @@ pub fn duplicates_canonical_labels(
                 // keeps them.
                 (true, false) | (false, true) => {
                     let carried = if vector(left) { left } else { right };
-                    let drops_metadata = !matching.op.is_comparison() || matching.return_bool;
-                    (drops_metadata
+                    (matching.drops_metric_name()
                         && !metadata_labels_keep_series_apart(carried, source_tags, source_metrics))
                         || duplicates_canonical_labels(carried, source_tags, source_metrics)
                 }
@@ -1462,10 +1456,8 @@ fn drops_metadata_labels_over_one_metric(
                 (false, true) => Some(right.as_ref()),
                 _ => None,
             };
-            carried.is_some_and(|carried| {
-                (!matching.op.is_comparison() || matching.return_bool)
-                    && decided_by_the_keys(carried)
-            })
+            carried
+                .is_some_and(|carried| matching.drops_metric_name() && decided_by_the_keys(carried))
         }
         _ => false,
     };
@@ -2344,12 +2336,6 @@ impl NativeNode {
     }
 }
 
-/// Whether a scalar broadcast drops the metric name; mirrors `BroadcastRuntime::drops_labels` in
-/// [`execute`](crate::native::execute).
-fn broadcast_drops_labels(matching: &BinaryMatching) -> bool {
-    !matching.op.is_comparison() || matching.return_bool
-}
-
 /// Whether `node` hands over one series per canonical label set.
 ///
 /// - `Some(true)`: one series per label set; a consumer collects nothing.
@@ -2422,7 +2408,7 @@ pub fn unifies_its_own_contributions(
             if evaluated_vector(&left.output).is_some() && evaluated_vector(&right.output).is_some()
             {
                 Some(true)
-            } else if broadcast_drops_labels(matching) {
+            } else if matching.drops_metric_name() {
                 Some(false)
             } else {
                 // A filtering comparison answers for the side that carries series, picked as

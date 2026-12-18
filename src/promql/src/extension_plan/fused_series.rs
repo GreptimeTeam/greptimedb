@@ -118,9 +118,7 @@ use crate::native::plan::{
 use crate::native::state::{StateChunk, state_row_from_frame_row};
 use crate::raw_time::RawTimeUnit;
 use crate::source::materialize_raw_labels;
-use crate::vector_match::{
-    BinaryMatching, BinaryOp, DuplicateCandidate, DuplicateEvidence, MatchingLabels,
-};
+use crate::vector_match::{BinaryMatching, DuplicateCandidate, DuplicateEvidence, MatchingLabels};
 
 #[cfg(test)]
 mod tests;
@@ -1355,8 +1353,7 @@ fn preserves_matching_key(node: &NativeNode, matching: &MatchingLabels) -> bool 
             right,
             matching: binary,
         } if matches!(left.output, NativeType::Scalar(_)) => {
-            let drops_labels = binary.return_bool || !binary.op.is_comparison();
-            (!drops_labels || !labels_removed(&COMPUTED_LABELS))
+            (!binary.drops_metric_name() || !labels_removed(&COMPUTED_LABELS))
                 && preserves_matching_key(right, matching)
         }
         NativeExpr::Binary {
@@ -1364,8 +1361,7 @@ fn preserves_matching_key(node: &NativeNode, matching: &MatchingLabels) -> bool 
             right,
             matching: binary,
         } if matches!(right.output, NativeType::Scalar(_)) => {
-            let drops_labels = binary.return_bool || !binary.op.is_comparison();
-            (!drops_labels || !labels_removed(&COMPUTED_LABELS))
+            (!binary.drops_metric_name() || !labels_removed(&COMPUTED_LABELS))
                 && preserves_matching_key(left, matching)
         }
         // These operations can change labels or select/merge series; absent a node-specific
@@ -2348,12 +2344,8 @@ fn broadcast_preserves_partition_identity(
     if !matches!(scalar.output, NativeType::Scalar(_)) || !scalar.is_data_free() {
         return false;
     }
-    let keeps_labels = !matching.return_bool
-        && matches!(
-            matching.op,
-            BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Gt | BinaryOp::Lt | BinaryOp::Ge | BinaryOp::Le
-        );
-    (keeps_labels || labels.is_some_and(|labels| labels.keys_survive_metadata_drop))
+    (!matching.drops_metric_name()
+        || labels.is_some_and(|labels| labels.keys_survive_metadata_drop))
         && preserves_partition_identity(vector, labels)
 }
 

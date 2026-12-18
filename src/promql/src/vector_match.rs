@@ -153,6 +153,13 @@ pub struct BinaryMatching {
     pub fill: FillValues,
 }
 
+impl BinaryMatching {
+    /// Whether the result drops the metric name: every operation but a filtering comparison does.
+    pub fn drops_metric_name(&self) -> bool {
+        !self.op.is_comparison() || self.return_bool
+    }
+}
+
 /// The values of `fill`, `fill_left` and `fill_right`, which stand in for a sample that has no
 /// match on the other side: `lhs` for a missing left-hand sample and `rhs` for a missing
 /// right-hand one, as the query writes them, `group_right` included (prometheus/prometheus#19939).
@@ -749,7 +756,7 @@ fn binary_field(
         }
     }
 
-    let drop_name = !matching.op.is_comparison() || matching.return_bool;
+    let drop_name = matching.drops_metric_name();
     let mut results = Results::default();
     let mut pairs = Pairs {
         matching,
