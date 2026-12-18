@@ -16,6 +16,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -245,6 +247,8 @@ struct SeriesTaskResources {
     plugins: Plugins,
     unknown_file_lingering_time: Duration,
     local_semaphore: Arc<Semaphore>,
+    #[cfg(test)]
+    periodic_maintenance_runs: AtomicUsize,
 }
 
 /// Starts Narthex series maintenance on the compaction runtime.
@@ -273,6 +277,8 @@ pub(crate) fn spawn_series_index_tasks(
         plugins,
         unknown_file_lingering_time,
         local_semaphore: Arc::new(Semaphore::new(1)),
+        #[cfg(test)]
+        periodic_maintenance_runs: AtomicUsize::new(0),
     });
     common_runtime::spawn_compact(async move {
         SeriesIndexTask {
@@ -594,6 +600,10 @@ impl SeriesIndexTask {
         let interval = self.time_provider.wait_duration(self.interval);
         let mut fallback = Instant::now() + interval;
         while self.resources.state.is_running() {
+            if Instant::now() >= fallback {
+                self.maintain_all().await;
+                fallback = Instant::now() + interval;
+            }
             self.drain_completed();
             self.collect_pending();
             self.try_schedule_ready(None);
@@ -1055,6 +1065,10 @@ impl SeriesIndexTask {
     }
 
     async fn maintain_all(&mut self) {
+        #[cfg(test)]
+        self.resources
+            .periodic_maintenance_runs
+            .fetch_add(1, Ordering::Relaxed);
         self.failed_merge
             .retain(|id, _| self.resources.regions.get_region(*id).is_some());
         self.suppressed.clear();
@@ -1908,6 +1922,7 @@ mod tests {
             plugins: Plugins::new(),
             unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
             local_semaphore: Arc::new(Semaphore::new(1)),
+            periodic_maintenance_runs: AtomicUsize::new(0),
         });
         let mut task = SeriesIndexTask {
             resources,
@@ -1949,6 +1964,68 @@ mod tests {
         assert!(task.failed_merge.contains_key(&region_id));
 
         engine.stop().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_periodic_maintenance_runs_with_backlogged_commands() {
+        let (schema_metadata_manager, _kv) = crate::test_util::mock_schema_metadata_manager();
+        let (state, receiver) = SeriesIndexTaskState::new(0, 32_768);
+        let sender = state.sender.clone();
+        for _ in 0..32_768 {
+            sender.try_send(SeriesIndexCommand::Wake).unwrap();
+        }
+        let state = Arc::new(state);
+        let resources = Arc::new(SeriesTaskResources {
+            worker_id: 0,
+            write_cache: None,
+            regions: Arc::new(RegionMap::default()),
+            schema_metadata_manager,
+            state: state.clone(),
+            registry: Arc::new(IndexRegistry::from_config(&MitoConfig::default(), None).unwrap()),
+            plugins: Plugins::new(),
+            unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
+            local_semaphore: Arc::new(Semaphore::new(1)),
+            periodic_maintenance_runs: AtomicUsize::new(0),
+        });
+        let task = SeriesIndexTask {
+            resources: resources.clone(),
+            failed_merge: HashMap::new(),
+            suppressed: HashSet::new(),
+            ready: VecDeque::new(),
+            ready_triggers: HashMap::new(),
+            attempts: HashMap::new(),
+            active_by_region: HashMap::new(),
+            drivers: FuturesUnordered::new(),
+            dispatch_semaphore: Arc::new(Semaphore::new(1)),
+            next_attempt_id: 1,
+            receiver,
+            interval: Duration::from_secs(30),
+            time_provider: Arc::new(StdTimeProvider),
+        };
+        let handle = tokio::spawn(task.run());
+        for _ in 0..200 {
+            if sender.capacity() > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(sender.capacity() > 0, "series-index task did not start");
+        tokio::time::advance(Duration::from_secs(30)).await;
+        for _ in 0..200 {
+            if resources.periodic_maintenance_runs.load(Ordering::Relaxed) > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            resources.periodic_maintenance_runs.load(Ordering::Relaxed) > 0,
+            "backlogged commands starved periodic maintenance"
+        );
+        state.stop();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
