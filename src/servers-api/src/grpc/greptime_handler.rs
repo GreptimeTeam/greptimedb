@@ -42,7 +42,6 @@ use session::context::{Channel, QueryContextBuilder, QueryContextRef};
 use session::hints::{INSERT_SKIP_WAL_HINT, READ_PREFERENCE_HINT, is_reserved_extension_key};
 use snafu::{OptionExt, ResultExt};
 use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::TrySendError;
 use tokio_util::task::AbortOnDropHandle;
 use tonic::Status;
 
@@ -248,8 +247,13 @@ impl GreptimeRequestHandler {
                     }
                 }
 
-                if let Err(e) = result_sender.try_send(result.map_err(Status::from))
-                    && let TrySendError::Closed(_) = e
+                // Waiting on a full channel stops reading requests until the client
+                // reads responses. Dropping instead hides the outcome, an error
+                // included, and the stream would then end with OK.
+                if result_sender
+                    .send(result.map_err(Status::from))
+                    .await
+                    .is_err()
                 {
                     warn!(r#""DoPut" client maybe unreachable, abort handling its message"#);
                     break;
@@ -732,6 +736,81 @@ mod tests {
             timer_sample_count(&db, req_type, StatusCode::Unexpected),
             before_unexpected
         );
+    }
+
+    struct PutResponsesHandler {
+        ok_responses: i64,
+        exhausted: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl GrpcQueryHandler for PutResponsesHandler {
+        async fn do_query(&self, _: QueryRequest, _: QueryContextRef) -> Result<Output> {
+            unreachable!()
+        }
+
+        fn handle_put_record_batch_stream(
+            &self,
+            _: PutRecordBatchRequestStream,
+            _: QueryContextRef,
+        ) -> BoxStream<'static, Result<DoPutResponse>> {
+            let exhausted = self.exhausted.clone();
+            let responses = (1..=self.ok_responses).map(|id| Ok(DoPutResponse::new(id, 1, 0.0)));
+            let error = InvalidParameterSnafu {
+                reason: "bad batch",
+            }
+            .fail();
+            Box::pin(
+                stream::iter(responses)
+                    .chain(stream::once(async { error }))
+                    .chain(stream::poll_fn(move |_| {
+                        exhausted.notify_one();
+                        std::task::Poll::Ready(None)
+                    })),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn test_put_record_batches_keeps_responses_when_client_reads_late() {
+        // More responses than the channel holds, ending with an error the client must see.
+        let ok_responses = 40;
+        let exhausted = Arc::new(Notify::new());
+        let handler = GreptimeRequestHandler::new(
+            Arc::new(PutResponsesHandler {
+                ok_responses,
+                exhausted: exhausted.clone(),
+            }),
+            None,
+            None,
+            FlightCompression::default(),
+        );
+        let requests = PutRecordBatchRequestStream::new(
+            stream::empty::<TonicResult<arrow_flight::FlightData>>(),
+            DEFAULT_CATALOG_NAME.to_string(),
+            DEFAULT_SCHEMA_NAME.to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+        let (tx, mut rx) = mpsc::channel(32);
+        handler
+            .put_record_batches(requests, tx, QueryContext::arc())
+            .await;
+
+        // Give the producer time to run past the channel capacity before the client reads.
+        let _ = timeout(Duration::from_millis(200), exhausted.notified()).await;
+
+        let mut ok_ids = Vec::new();
+        let mut errors = Vec::new();
+        while let Some(response) = timeout(Duration::from_secs(5), rx.recv()).await.unwrap() {
+            match response {
+                Ok(response) => ok_ids.push(response.request_id()),
+                Err(status) => errors.push(status.code()),
+            }
+        }
+        assert_eq!(ok_ids, (1..=ok_responses).collect::<Vec<_>>());
+        assert_eq!(errors, vec![Code::InvalidArgument]);
     }
 
     #[test]
