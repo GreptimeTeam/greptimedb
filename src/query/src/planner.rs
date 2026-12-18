@@ -1499,11 +1499,31 @@ mod tests {
                 table: EmptyTable::from_table_info(&split_info),
             })
             .unwrap();
-        // Unpartitioned; a test changes its routes between logical and physical planning.
+        // Unpartitioned Int64 field; a test changes its routes between logical and physical
+        // planning, and the field fails the region-local optimization's float table shape.
         let mut rerouted_info = split_info.clone();
         rerouted_info.ident.table_id = 1029;
         rerouted_info.name = "rerouted_metric".to_string();
         rerouted_info.meta.partition_key_indices = vec![];
+        rerouted_info.meta.schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new(
+                tags[0].to_string(),
+                ConcreteDataType::string_datatype(),
+                false,
+            ),
+            ColumnSchema::new(
+                tags[1].to_string(),
+                ConcreteDataType::string_datatype(),
+                false,
+            ),
+            ColumnSchema::new(
+                "timestamp",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            )
+            .with_time_index(true),
+            ColumnSchema::new("field_0", ConcreteDataType::int64_datatype(), true),
+        ]));
         catalog_manager
             .register_table_sync(RegisterTableRequest {
                 catalog: DEFAULT_CATALOG_NAME.to_string(),
@@ -1609,39 +1629,6 @@ mod tests {
                 table: EmptyTable::from_table_info(&nullable_pair_info),
             })
             .unwrap();
-        let mut int_pair_info = pair_info.clone();
-        int_pair_info.ident.table_id = 1032;
-        int_pair_info.name = "int_pair_metric".to_string();
-        int_pair_info.meta.partition_key_indices = vec![];
-        int_pair_info.meta.schema = Arc::new(Schema::new(vec![
-            ColumnSchema::new(
-                tags[0].to_string(),
-                ConcreteDataType::string_datatype(),
-                false,
-            ),
-            ColumnSchema::new(
-                tags[1].to_string(),
-                ConcreteDataType::string_datatype(),
-                false,
-            ),
-            ColumnSchema::new(
-                "timestamp",
-                ConcreteDataType::timestamp_millisecond_datatype(),
-                false,
-            )
-            .with_time_index(true),
-            ColumnSchema::new("field_0", ConcreteDataType::int64_datatype(), true),
-        ]));
-        catalog_manager
-            .register_table_sync(RegisterTableRequest {
-                catalog: DEFAULT_CATALOG_NAME.to_string(),
-                schema: DEFAULT_SCHEMA_NAME.to_string(),
-                table_name: int_pair_info.name.clone(),
-                table_id: int_pair_info.ident.table_id,
-                table: EmptyTable::from_table_info(&int_pair_info),
-            })
-            .unwrap();
-
         let region_query_handler = partition_rule_manager.as_ref().map(|_| {
             Arc::new(crate::region_query::tests::PlanningOnlyRegionQueryHandler)
                 as crate::region_query::RegionQueryHandlerRef
@@ -1751,10 +1738,6 @@ mod tests {
                     route(1031, 1, Some(col("tag_0").lt(Value::String("m".into())))),
                     route(1031, 2, Some(col("tag_0").gt_eq(Value::String("m".into())))),
                 ]),
-            ),
-            (
-                "int_pair_metric",
-                TableRouteValue::physical(vec![route(1032, 1, None)]),
             ),
         ] {
             let table = engine
@@ -2914,9 +2897,11 @@ mod tests {
 
     /// A same-table pair whose route has no retained-key proof requires the complete physical
     /// route to have one region: both a bare pair and a pair a flow node admits by shape before
-    /// the route is known. A flow node plans without a distributed planner, so the frontend
-    /// places the encoded pair; a two-region route must reject it even when the route still
-    /// matches the captured layout, rather than falling back locally.
+    /// the route is known, over a table whose Int64 field fails the region-local optimization's
+    /// float shape. A flow node plans without a distributed planner, so the frontend places the
+    /// encoded pair; a single-region route owns every row and skips the table-shape proof, while
+    /// a two-region route must reject it even when the route still matches the captured layout,
+    /// rather than falling back locally.
     #[tokio::test]
     async fn test_native_non_admitted_bare_pair_requires_single_region_route() {
         use common_error::ext::{ErrorExt, RetryHint};
@@ -2966,7 +2951,8 @@ mod tests {
         }
 
         // Both legacy bounds still match the unpartitioned captured layout; the bare pairs then
-        // fail the single-region requirement and the shape-admitted pair lacks the retained key.
+        // fail the single-region requirement and the shape-admitted pair fails the table-shape
+        // and retained-key proof.
         let mut first = test_region_route(1029, 1, None);
         first.region.partition_expr = r#"{"Value":{"UInt32":10}}"#.to_string();
         let mut second = test_region_route(1029, 2, None);
@@ -2991,74 +2977,6 @@ mod tests {
             assert_eq!(error.status_code(), StatusCode::RequestOutdated, "{error}");
             assert_eq!(error.retry_hint(), RetryHint::Retryable, "{error}");
         }
-    }
-
-    /// A complete single-region route owns every row, so a flow pair over a table that fails the
-    /// region-local optimization's shape, such as an Int64 field the raw scan converts to native
-    /// float, still plans. Several regions keep the table-shape and retained-key proof.
-    #[tokio::test]
-    async fn test_native_regional_binary_pair_single_region_skips_optimization_table_shape() {
-        use common_error::ext::{ErrorExt, RetryHint};
-        use common_error::status_code::StatusCode;
-        use common_meta::instruction::CacheIdent;
-        use common_meta::key::table_route::{TableRouteKey, TableRouteValue};
-        use common_meta::key::{MetadataKey, MetadataValue};
-        use common_meta::kv_backend::KvBackend;
-        use common_meta::rpc::store::PutRequest;
-        use datatypes::value::Value;
-        use partition::expr::col;
-
-        let query_options = crate::options::QueryOptions {
-            experimental_native_promql: true,
-            ..Default::default()
-        };
-        let (engine, backend, routes) =
-            create_routed_promql_test_engine(query_options.clone()).await;
-        let query_ctx = Arc::new(
-            QueryContextBuilder::default()
-                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
-                .build(),
-        );
-        let flow_engine = create_promql_test_engine_with(query_options, false);
-        let plan = plan_remote_native_promql(
-            &flow_engine,
-            &query_ctx,
-            r#"int_pair_metric{tag_1="a"} + ignoring(tag_1) int_pair_metric{tag_1="b"}"#,
-        )
-        .await;
-        let fused = fused_series_nodes(&plan);
-        assert_eq!(1, fused.len(), "{}", plan.display_indent());
-        assert!(
-            fused[0]
-                .children()
-                .iter()
-                .all(|child| matches!(child, LogicalPlan::TableScan(_))),
-            "{}",
-            plan.display_indent()
-        );
-
-        let state = engine.engine_state().session_state();
-        state.create_physical_plan(&plan).await.unwrap();
-
-        let two_regions = TableRouteValue::physical(vec![
-            test_region_route(1032, 1, Some(col("tag_0").lt(Value::String("m".into())))),
-            test_region_route(1032, 2, Some(col("tag_0").gt_eq(Value::String("m".into())))),
-        ]);
-        backend
-            .put(
-                PutRequest::new()
-                    .with_key(TableRouteKey::new(1032).to_bytes())
-                    .with_value(two_regions.try_as_raw_value().unwrap()),
-            )
-            .await
-            .unwrap();
-        routes
-            .invalidate(&[CacheIdent::TableId(1032)])
-            .await
-            .unwrap();
-        let error = crate::error::Error::from(state.create_physical_plan(&plan).await.unwrap_err());
-        assert_eq!(error.status_code(), StatusCode::RequestOutdated, "{error}");
-        assert_eq!(error.retry_hint(), RetryHint::Retryable, "{error}");
     }
 
     /// A query context that asks for the native route and states what a nameless selector may
