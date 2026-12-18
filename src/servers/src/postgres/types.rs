@@ -875,10 +875,18 @@ pub(super) fn parameters_to_scalar_values(
                 let data = portal.parameter::<PgInterval>(idx, &client_type)?;
                 match server_type {
                     None | Some(ConcreteDataType::Interval(IntervalType::MonthDayNano(_))) => {
-                        ScalarValue::IntervalMonthDayNano(data.map(|i| {
-                            IntervalMonthDayNano::new(i.months, i.days, i.microseconds * 1_000i64)
-                                .into()
-                        }))
+                        ScalarValue::IntervalMonthDayNano(
+                            data.map(|i| {
+                                let nanos = i
+                                    .microseconds
+                                    .checked_mul(1_000)
+                                    .ok_or_else(|| numeric_out_of_range_error(i.to_postgres()))?;
+                                PgWireResult::Ok(
+                                    IntervalMonthDayNano::new(i.months, i.days, nanos).into(),
+                                )
+                            })
+                            .transpose()?,
+                        )
                     }
                     Some(st @ ConcreteDataType::Interval(IntervalType::YearMonth(_))) => {
                         ScalarValue::IntervalYearMonth(
@@ -2200,6 +2208,8 @@ mod test {
             (T::JSONB, Some(D::Binary), r#"{"a":1}"#, Ok(V::Binary(Some(br#"{"a":1}"#.to_vec())))),
             (T::JSONB, Some(D::Utf8), r#"{"a":1}"#, Err(MISMATCH)),
             (T::INTERVAL, None, "1 mon 2 days 00:00:00.003", Ok(V::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(1, 2, 3_000_000).into())))),
+            (T::INTERVAL, None, "3000000:00:00", Err(OUT_OF_RANGE)),
+            (T::INTERVAL, interval(IntervalUnit::MonthDayNano), "-3000000:00:00", Err(OUT_OF_RANGE)),
             (T::INTERVAL, interval(IntervalUnit::YearMonth), "1 year 2 mons", Ok(V::IntervalYearMonth(Some(14)))),
             (T::INTERVAL, interval(IntervalUnit::YearMonth), "1 mon 1 day", Err(MISMATCH)),
             (T::INTERVAL, interval(IntervalUnit::DayTime), "2 days 00:00:00.003", Ok(V::IntervalDayTime(Some(IntervalDayTime::new(2, 3).into())))),
