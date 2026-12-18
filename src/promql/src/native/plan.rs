@@ -1560,34 +1560,24 @@ fn single_metric_name(node: &NativeNode, source_metrics: &[Option<Arc<str>>]) ->
     }
 }
 
-/// Whether `node` is an ungrouped `topk` with a fixed positive integer `k` over one bare instant
-/// selection of a raw source.
+/// Whether `node` is a `topk` or `bottomk` with a fixed finite `k` below the int64 overflow ceiling
+/// over one bare instant selection of a raw source.
 ///
 /// A per-partition ranking of disjoint whole series composes with a global ranking of the
-/// candidates: `topk(k, A ∪ B)` is `topk(k, topk(k, A) ∪ topk(k, B))`. This recognizes the
+/// candidates: `topk(k, A ∪ B)` is `topk(k, topk(k, A) ∪ topk(k, B))`, and the same composition
+/// holds for `bottomk`, any grouping, a fractional `k` and a `k` below 1. This recognizes the
 /// candidate's expression shape only; commuting it needs the paired global ranking proved by
 /// [`paired_candidate_ranking`] as well. The shape carries no field kind, so the planner also
 /// checks the source and the statement's kind before placing it.
 pub fn isolated_candidate_ranking(node: &NativeNode) -> bool {
     let NativeExpr::Vector {
         input,
-        op:
-            BoundVectorOp::TopK {
-                k,
-                top,
-                group: Grouping::By(labels),
-            },
+        op: BoundVectorOp::TopK { k, .. },
     } = &node.expr
     else {
         return false;
     };
-    if !*top
-        || !labels.is_empty()
-        || !k.is_finite()
-        || *k < 1.0
-        || k.fract().to_bits() != 0
-        || *k >= 9_223_372_036_854_774_784.0
-    {
+    if !k.is_finite() || *k >= 9_223_372_036_854_774_784.0 {
         return false;
     }
     let NativeExpr::Instant { input: raw, op } = &input.expr else {
@@ -1614,10 +1604,10 @@ pub fn isolated_candidate_ranking(node: &NativeNode) -> bool {
 
 /// Whether `final_node` is the global ranking of the isolated candidate `candidate`.
 ///
-/// The final ranking must be the same fixed ungrouped `topk` over the evaluated vector the
+/// The final ranking must be the same fixed `topk` or `bottomk` over the evaluated vector the
 /// candidate answers, consuming that vector through its only direct source input, so ranking the
-/// candidates gives `topk(k, topk(k, x))` and keeps the query's ranking. Expression shape or output
-/// format alone does not establish this pairing.
+/// candidates gives `topk(k, topk(k, x))` or `bottomk(k, bottomk(k, x))` and keeps the query's
+/// ranking. Expression shape or output format alone does not establish this pairing.
 pub fn paired_candidate_ranking(candidate: &NativeNode, final_node: &NativeNode) -> bool {
     if !isolated_candidate_ranking(candidate) {
         return false;
