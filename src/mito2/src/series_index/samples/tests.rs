@@ -35,7 +35,7 @@ use super::metadata::{Bounds, Group, HEADER_SIZE, Page, PayloadReference, TAIL_T
 use super::*;
 use crate::series_index::columnar::codec as columnar_codec;
 use crate::series_index::format::{
-    FormatWriter, MergeSamples, SampleKeySelection, SamplesBatch, SamplesFormatReader,
+    FormatWriter, MergeSamples, SampleSelection, SamplesBatch, SamplesFormatReader,
     SamplesReadRequest,
 };
 use crate::series_index::identity::ExactSeriesKey;
@@ -1265,12 +1265,7 @@ async fn equal_timestamps_cross_leaves_and_parts() {
     let reader = format.reader(store, handle).await.unwrap();
     for (start, end) in [(99, 100), (100, 101), (101, 102), (50, 101)] {
         let mut req = full_request();
-        req.keys = Some(Arc::new(SampleKeySelection::from_iter([exact(
-            &m,
-            &["a", "b"],
-            7,
-            42,
-        )])));
+        req.selection = select_ids(7, [42]);
         req.start = Some(start);
         req.end = Some(end);
         let out = reader
@@ -1308,17 +1303,11 @@ fn exact(meta: &RegionMetadataRef, tags: &[&str; 2], table_id: u32, tsid: u64) -
     .unwrap()
 }
 
-/// Reads the samples selected by one exact series key.
-async fn read_key(reader: &dyn SamplesFormatReader, key: ExactSeriesKey) -> Vec<Sample> {
-    let mut req = full_request();
-    req.keys = Some(Arc::new(SampleKeySelection::from_iter([key])));
-    let out = reader
-        .read(req)
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    collect_rows(&out)
+fn select_ids(table_id: u32, ids: impl IntoIterator<Item = u64>) -> SampleSelection {
+    SampleSelection::from_sorted_ids(
+        ids.into_iter()
+            .map(|tsid| MetricSeriesId { table_id, tsid }),
+    )
 }
 
 /// A key whose label is long enough to push the encoded key past 8 KiB round-trips like any
@@ -1347,7 +1336,14 @@ async fn long_keys_round_trip() {
     let selection = exact(&meta, &[label.as_str(), "z"], 1, 7);
     assert_eq!(selection.bytes(), key.as_slice());
     assert_eq!(
-        read_key(reader.as_ref(), selection).await,
+        collect_rows(
+            &reader
+                .read(full_request())
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+        ),
         vec![(1, 7, 100, 1, 0, Some(0)), (1, 7, 200, 1, 0, Some(0)),]
     );
     // The key area keeps the key byte for byte, so a read returns the same bytes the writer
@@ -1367,14 +1363,12 @@ async fn long_keys_round_trip() {
     );
 }
 
-/// The captured pair in the samples artifact: two distinct series with one
-/// `table_id`/`tsid` whose timestamps restart. Every block records which exact key
-/// owns it, so each series keeps its own samples and never sees the partner's.
+/// ID selection returns both legacy keys even when timestamps restart.
 #[rstest::rstest]
 #[case::grouped(false)]
 #[case::ipc(true)]
 #[tokio::test]
-async fn colliding_tsids_are_retained_and_owned_exactly(#[case] ipc_pages: bool) {
+async fn id_selection_reads_all_legacy_runs_with_the_same_id(#[case] ipc_pages: bool) {
     let store = store();
     let meta = metadata();
     let format = ColumnarSamplesFormat {
@@ -1405,39 +1399,18 @@ async fn colliding_tsids_are_retained_and_owned_exactly(#[case] ipc_pages: bool)
         )
         .await;
         let reader = format.reader(store.clone(), handle).await.unwrap();
-        let first_key = exact(&meta, &["host-020078", "z"], 1, 7);
-        let partner_key = exact(&meta, &["host-029838", "z"], 1, 7);
-        assert_eq!(
-            read_key(reader.as_ref(), first_key.clone()).await,
-            vec![(1, 7, 100, 1, 0, Some(0)), (1, 7, 200, 1, 0, Some(0)),]
-        );
-        assert_eq!(
-            read_key(reader.as_ref(), partner_key.clone()).await,
-            vec![(1, 7, 100, 1, 0, Some(0)), (1, 7, 200, 1, 0, Some(0)),]
-        );
-        // Selecting both owners reads both, even though they share one identifier.
         let mut req = full_request();
-        req.keys = Some(Arc::new(SampleKeySelection::from_iter([
-            first_key.clone(),
-            partner_key.clone(),
-        ])));
+        req.selection = select_ids(1, [7]);
         let out = reader
             .read(req)
             .unwrap()
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
-        assert_eq!(collect_rows(&out).len(), 4);
-        // Selecting one owner never reads the partner's block.
-        let mut req = full_request();
-        req.keys = Some(Arc::new(SampleKeySelection::from_iter([partner_key])));
-        let out = reader
-            .read(req)
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-        assert_eq!(collect_rows(&out).len(), 2);
+        assert_eq!(
+            collect_rows(&out),
+            [(1, 7, 100, 1, 0, Some(0)), (1, 7, 200, 1, 0, Some(0))].repeat(2)
+        );
     }
 }
 
@@ -1519,15 +1492,17 @@ async fn colliding_tsids_with_increasing_timestamps_are_retained() {
         )
         .await;
         let reader = format.reader(store.clone(), handle).await.unwrap();
-        let first_key = exact(&meta, &["host-020078", "z"], 1, 7);
-        let partner_key = exact(&meta, &["host-029838", "z"], 1, 7);
+        let out = reader
+            .read(full_request())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(out[0].key().bytes(), first);
+        assert_eq!(out[1].key().bytes(), partner);
         assert_eq!(
-            read_key(reader.as_ref(), first_key).await,
-            vec![(1, 7, 100, 1, 0, Some(0)), (1, 7, 200, 1, 0, Some(0)),]
-        );
-        assert_eq!(
-            read_key(reader.as_ref(), partner_key).await,
-            vec![(1, 7, 300, 1, 0, Some(0)), (1, 7, 400, 1, 0, Some(0)),]
+            collect_rows(&out),
+            [100, 200, 300, 400].map(|ts| (1, 7, ts, 1, 0, Some(0)))
         );
     }
 }
@@ -1561,16 +1536,9 @@ async fn many_distinct_keys_under_one_tsid_are_retained() {
             .await
             .unwrap();
         assert_eq!(collect_rows(&all).len(), keys.len());
-        // Each owner sees exactly one row, at its own timestamp.
-        for index in 0..8 {
-            let label = format!("host-{index:06}");
-            let key = exact(&meta, &[label.as_str(), "z"], 1, 5);
-            let rows = read_key(reader.as_ref(), key).await;
-            assert_eq!(rows, vec![(1, 5, 100 + index as i64, 1, 0, Some(0))]);
+        for (batch, key) in all.iter().zip(&keys) {
+            assert_eq!(batch.key().bytes(), key);
         }
-        // An absent owner selects nothing, even though its identifier is present.
-        let absent = exact(&meta, &["host-999999", "z"], 1, 5);
-        assert!(read_key(reader.as_ref(), absent).await.is_empty());
     }
 }
 
@@ -1656,9 +1624,7 @@ async fn empty_selection_and_validation() {
     req.end = Some(1);
     assert!(reader.read(req).is_err());
     let mut req = request(&[]);
-    req.keys = Some(Arc::new(SampleKeySelection::from_sorted_ids(
-        std::iter::empty::<MetricSeriesId>(),
-    )));
+    req.selection = SampleSelection::from_sorted_ids([]);
     assert!(
         reader
             .read(req)
@@ -1779,8 +1745,8 @@ async fn overlaps_selected_sample_reads(#[case] ipc_pages: bool) {
     };
     let rows = [
         (1, 7, 10, 1, 0, Some(7)),
-        (1, 8, 20, 1, 0, Some(8)),
-        (1, 9, 30, 1, 0, Some(9)),
+        (2, 8, 20, 1, 0, Some(8)),
+        (2, 9, 30, 1, 0, Some(9)),
     ];
     let handle = build(&format, &store, meta.clone(), &[batch(&meta, &rows, true)]).await;
     let path = sample_part_path(&handle, 0);
@@ -1788,20 +1754,21 @@ async fn overlaps_selected_sample_reads(#[case] ipc_pages: bool) {
     let mut request = full_request();
     let (offsets, expected) = if ipc_pages {
         assert_eq!(groups.len(), 1);
-        request.start = Some(10);
-        request.keys = Some(Arc::new(SampleKeySelection::from_iter([exact(
-            &meta,
-            &["a", "b"],
-            1,
-            7,
-        )])));
+        // Select a subset of runs so the reader fetches samples and keys separately.
+        request.table_id = Some(1);
         ([groups[0].start, groups[0].payload_end], vec![rows[0]])
     } else {
         assert_eq!(groups.len(), 3);
-        request.keys = Some(Arc::new(SampleKeySelection::from_iter([
-            exact(&meta, &["a", "b"], 1, 7),
-            exact(&meta, &["a", "b"], 1, 9),
-        ])));
+        request.selection = SampleSelection::from_sorted_ids([
+            MetricSeriesId {
+                table_id: 1,
+                tsid: 7,
+            },
+            MetricSeriesId {
+                table_id: 2,
+                tsid: 9,
+            },
+        ]);
         (
             [groups[0].root.payload.offset, groups[2].root.payload.offset],
             vec![rows[0], rows[2]],
@@ -1887,7 +1854,7 @@ async fn legacy_group_pruning_preserves_colliding_keys_and_skips_unselected_rang
         .await
         .unwrap();
     let mut req = full_request();
-    req.keys = Some(Arc::new(SampleKeySelection::from_iter([selected.clone()])));
+    req.selection = select_ids(1, [7]);
     req.start = Some(50);
     let batches = reader
         .read(req)
@@ -1895,13 +1862,10 @@ async fn legacy_group_pruning_preserves_colliding_keys_and_skips_unselected_rang
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
-    assert_eq!(batches.len(), 1);
-    assert_eq!(batches[0].key(), &selected);
     let rows = collect_rows(&batches);
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].2, 50);
-    // Group 0 misses on time and group 3 misses on ID. Group 2 shares both
-    // coarse bounds with the match, so only its exact key can disqualify it.
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.2 == 50));
+    // Group 0 misses on time and group 3 misses on ID. Both matching groups survive.
     {
         let reads = reads.lock().unwrap();
         let touched: Vec<_> = groups
@@ -3095,12 +3059,7 @@ async fn series_read_windows_are_bounded_and_gap_rows_are_not_returned() {
     };
     reads.lock().unwrap().clear();
     let mut request = full_request();
-    request.keys = Some(Arc::new(
-        [0, 259]
-            .into_iter()
-            .map(|tsid| exact(&m, &["a", "b"], 1, tsid))
-            .collect(),
-    ));
+    request.selection = select_ids(1, [0, 259]);
     let selected = reader
         .read(request)
         .unwrap()
@@ -3120,12 +3079,7 @@ async fn series_read_windows_are_bounded_and_gap_rows_are_not_returned() {
 
     reads.lock().unwrap().clear();
     let mut request = full_request();
-    request.keys = Some(Arc::new(
-        [0, 2]
-            .into_iter()
-            .map(|tsid| exact(&m, &["a", "b"], 1, tsid))
-            .collect(),
-    ));
+    request.selection = select_ids(1, [0, 2]);
     let selected = reader
         .read(request)
         .unwrap()
@@ -3135,7 +3089,7 @@ async fn series_read_windows_are_bounded_and_gap_rows_are_not_returned() {
     assert_eq!(vec![input[0], input[2]], collect_rows(&selected));
     // The intervening series is read as a gap, but never decoded or returned: only the
     // leaf that owns both selected blocks and one payload window are fetched.
-    assert_eq!(4, reads.lock().unwrap().len());
+    assert_eq!(2, reads.lock().unwrap().len());
 
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     // The first pool rejects read-ahead outright. The second admits the first 128-block,
@@ -3329,12 +3283,6 @@ async fn exact_key_is_emitted_once_per_batch() {
     .await;
     let reader = format.reader(store, handle).await.unwrap();
     let mut request = request(&[TABLE_ID_COLUMN, TSID_COLUMN, "ts"]);
-    request.keys = Some(Arc::new(SampleKeySelection::from_iter([exact(
-        &m,
-        &[label.as_str(), "z"],
-        1,
-        7,
-    )])));
     // A pooled read that only has to hold one key per batch succeeds; a per-row key column of
     // 8 MiB would not fit here.
     let pool = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
@@ -3391,12 +3339,6 @@ async fn exact_key_output_reservation_covers_the_retained_array() {
     );
     let pool = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
     let mut request = request(&[TABLE_ID_COLUMN, TSID_COLUMN, "ts"]);
-    request.keys = Some(Arc::new(SampleKeySelection::from_iter([exact(
-        &m,
-        &[label.as_str(), "z"],
-        1,
-        7,
-    )])));
     request.memory_pool = Some(pool.clone());
     let mut stream = reader.read(request).unwrap();
     let batch = stream.try_next().await.unwrap().expect("one batch");
@@ -3427,9 +3369,6 @@ async fn exact_key_output_reservation_covers_the_retained_array() {
 #[rstest::rstest]
 #[case(1024 * 1024)]
 #[case(128 * 1024)]
-// Retained exact keys are charged to the scan pool: 128 selected series cost
-// 128 * (key bytes + ExactSeriesKey + allocator rounding) ~= 14.3 KB, so a 16 KiB pool can no
-// longer hold both the keys and one block's payload reservation.
 #[case(64 * 1024)]
 #[tokio::test]
 async fn sparse_cached_reads_fit_the_scan_pool(#[case] capacity: usize) {
@@ -3469,12 +3408,7 @@ async fn sparse_cached_reads_fit_the_scan_pool(#[case] capacity: usize) {
     let pool = Arc::new(GreedyMemoryPool::new(capacity));
     let mut request = full_request();
     request.memory_pool = Some(pool.clone());
-    request.keys = Some(Arc::new(
-        (0..256)
-            .step_by(2)
-            .map(|tsid| exact(&m, &["a", "b"], 1, tsid))
-            .collect(),
-    ));
+    request.selection = select_ids(1, (0..256).step_by(2));
     let rows = reader
         .read(request.clone())
         .unwrap()
@@ -3540,12 +3474,7 @@ async fn aligned_payload_cache_reuses_gap_bytes_across_readers() {
         .await
         .unwrap();
         let mut request = full_request();
-        request.keys = Some(Arc::new(SampleKeySelection::from_iter([exact(
-            &m,
-            &["a", "b"],
-            1,
-            id,
-        )])));
+        request.selection = select_ids(1, [id]);
         request.start = Some(1);
         request.end = Some(3);
         let rows = reader
@@ -4148,9 +4077,7 @@ async fn ipc_pages_round_trip_with_series_spanning_parts() {
         .unwrap();
     assert_eq!(collect_rows(&batches), rows);
     let request = SamplesReadRequest {
-        keys: Some(Arc::new(SampleKeySelection::from_iter([batches[0]
-            .key()
-            .clone()]))),
+        selection: SampleSelection::from_sorted_ids([batches[0].key().id()]),
         start: Some(1023),
         end: Some(1025),
         ..full_request()
@@ -4209,7 +4136,7 @@ async fn ipc_id_selection_interns_one_prefix_per_series() {
         .await
         .unwrap()
         .read(SamplesReadRequest {
-            keys: Some(Arc::new(SampleKeySelection::from_sorted_ids(ids))),
+            selection: SampleSelection::from_sorted_ids(ids),
             page_batches: true,
             start: Some(1),
             ..full_request()
@@ -4396,7 +4323,7 @@ async fn narthex_id_layout_and_legacy_selection(#[values(false, true)] ipc_pages
         // Compaction has no candidate list, even for legacy files with unreadable key frames.
         let all = reader
             .read(SamplesReadRequest {
-                ids_only: true,
+                selection: SampleSelection::AllIds,
                 ..full_request()
             })
             .unwrap()
@@ -4406,7 +4333,7 @@ async fn narthex_id_layout_and_legacy_selection(#[values(false, true)] ipc_pages
         assert_eq!(collect_rows(&all), rows);
         assert!(matches!(&all[..], [SamplesBatch::Metric { id: actual, .. }] if *actual == id));
         let mut req = full_request();
-        req.keys = Some(Arc::new(SampleKeySelection::from_sorted_ids([id])));
+        req.selection = SampleSelection::from_sorted_ids([id]);
         let batches = reader
             .read(req)
             .unwrap()

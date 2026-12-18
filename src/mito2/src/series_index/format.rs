@@ -76,65 +76,46 @@ pub(crate) struct SamplesReadRequest {
     pub(crate) table_id: Option<u32>,
     /// Allow the reader to return multiple series with an Arrow identity column.
     pub(crate) page_batches: bool,
-    /// Read numeric identities even on an unfiltered scan of legacy samples.
-    pub(crate) ids_only: bool,
-    /// Shared, sorted selection for this scan.
-    pub(crate) keys: Option<Arc<SampleKeySelection>>,
+    pub(crate) selection: SampleSelection,
     pub(crate) start: Option<i64>,
     pub(crate) end: Option<i64>,
 }
 
 impl SamplesReadRequest {
-    pub(crate) fn by_id(&self) -> bool {
-        self.ids_only || self.keys.as_ref().is_some_and(|keys| keys.by_id())
+    pub(crate) fn includes(&self, id: MetricSeriesId) -> bool {
+        self.table_id.is_none_or(|table| id.table_id == table)
+            && self
+                .selection
+                .ids()
+                .is_none_or(|ids| ids.binary_search(&id).is_ok())
     }
 }
 
-/// A shared ID selection. Legacy readers may also request byte-exact matches.
-#[derive(Debug)]
-pub(crate) struct SampleKeySelection {
-    keys: BTreeSet<ExactSeriesKey>,
-    /// Sorted, distinct series IDs for probing the bounds of sample files and pages.
-    ids: Box<[MetricSeriesId]>,
+#[derive(Debug, Clone, Default)]
+pub(crate) enum SampleSelection {
+    /// Return full keys where available for legacy discovery and index repair.
+    #[default]
+    LegacyKeys,
+    AllIds,
+    SelectedIds(Arc<[MetricSeriesId]>),
 }
 
-impl FromIterator<ExactSeriesKey> for SampleKeySelection {
-    fn from_iter<T: IntoIterator<Item = ExactSeriesKey>>(keys: T) -> Self {
-        let keys: BTreeSet<_> = keys.into_iter().collect();
-        let mut ids: Vec<_> = keys.iter().map(ExactSeriesKey::id).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        Self {
-            keys,
-            ids: ids.into_boxed_slice(),
-        }
-    }
-}
-
-impl SampleKeySelection {
-    /// IDs must be strictly increasing in (table ID, TSID) order.
+impl SampleSelection {
     pub(crate) fn from_sorted_ids(ids: impl IntoIterator<Item = MetricSeriesId>) -> Self {
-        let ids: Box<[_]> = ids.into_iter().collect();
+        let ids: Arc<[_]> = ids.into_iter().collect();
         debug_assert!(ids.windows(2).all(|w| w[0] < w[1]));
-        Self {
-            keys: BTreeSet::new(),
-            ids,
+        Self::SelectedIds(ids)
+    }
+
+    pub(crate) fn ids(&self) -> Option<&[MetricSeriesId]> {
+        match self {
+            Self::SelectedIds(ids) => Some(ids),
+            _ => None,
         }
     }
 
     pub(crate) fn by_id(&self) -> bool {
-        self.keys.is_empty()
-    }
-    pub(crate) fn contains(&self, id: MetricSeriesId) -> bool {
-        self.ids.binary_search(&id).is_ok()
-    }
-
-    pub(crate) fn keys(&self) -> &BTreeSet<ExactSeriesKey> {
-        &self.keys
-    }
-
-    pub(crate) fn ids(&self) -> &[MetricSeriesId] {
-        &self.ids
+        !matches!(self, Self::LegacyKeys)
     }
 }
 

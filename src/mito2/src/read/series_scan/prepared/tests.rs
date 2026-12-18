@@ -525,18 +525,11 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
             .map(|c| c.key)
             .collect::<BTreeSet<_>>();
         for request in requests.iter() {
-            let requested = request
-                .keys
-                .as_ref()
-                .unwrap()
-                .ids()
-                .iter()
-                .copied()
-                .collect::<BTreeSet<_>>();
-            assert_eq!(keys, requested);
-            assert!(Arc::ptr_eq(
-                request.keys.as_ref().unwrap(),
-                requests[0].keys.as_ref().unwrap(),
+            let requested = request.selection.ids().unwrap();
+            assert_eq!(keys, requested.iter().copied().collect());
+            assert!(std::ptr::eq(
+                requested,
+                requests[0].selection.ids().unwrap()
             ));
             assert_eq!(Some(1001), request.start);
             assert_eq!(Some(1601), request.end);
@@ -566,7 +559,7 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
             .lock()
             .unwrap()
             .iter()
-            .all(|r| r.keys.as_ref().unwrap().ids().len() == 2)
+            .all(|r| r.selection.ids().unwrap().len() == 2)
     );
     engine.stop().await.unwrap();
 }

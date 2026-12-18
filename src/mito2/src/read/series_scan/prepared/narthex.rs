@@ -342,6 +342,13 @@ impl NarthexSeriesReader {
     }
 }
 
+fn projection_indices(schema: &Schema, names: &[String]) -> Result<Vec<usize>> {
+    names
+        .iter()
+        .map(|name| schema.index_of(name).map_err(|e| invalid(e.to_string())))
+        .collect()
+}
+
 impl FormatReader for NarthexSeriesReader {
     fn schema(&self) -> SchemaRef {
         self.schema.clone()
@@ -352,8 +359,8 @@ impl FormatReader for NarthexSeriesReader {
         if let Some(part) = &self.encoded {
             let part = part.clone();
             return Ok(Box::pin(async_stream::try_stream! {
-                let projection=request.projection.iter().map(|name|schema.index_of(name).map_err(|e|invalid(e.to_string()))).collect::<Result<Vec<_>>>()?;
-                let schema=Arc::new(schema.project(&projection).context(ComputeArrowSnafu)?);
+                let projection = projection_indices(&schema, &request.projection)?;
+                let schema = Arc::new(schema.project(&projection).context(ComputeArrowSnafu)?);
                 for batch in part.series().read_memory(&schema,&request) {
                     let batch=batch?;
                     if batch.num_rows()>0 {yield batch;}
@@ -494,15 +501,7 @@ fn project_series(mut batch: RecordBatch, request: &SeriesReadRequest) -> Result
         )
         .context(ComputeArrowSnafu)?;
     }
-    let projection = request
-        .projection
-        .iter()
-        .map(|name| {
-            schema
-                .index_of(name)
-                .map_err(|error| invalid(error.to_string()))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let projection = projection_indices(&schema, &request.projection)?;
     batch.project(&projection).context(ComputeArrowSnafu)
 }
 
@@ -525,15 +524,7 @@ impl SamplesFormatReader for NarthexMemtableReader {
         request: SamplesReadRequest,
     ) -> Result<BoxStream<'static, Result<SamplesBatch>>> {
         if let Some(part) = &self.encoded {
-            let projection = request
-                .projection
-                .iter()
-                .map(|name| {
-                    self.schema
-                        .index_of(name)
-                        .map_err(|e| invalid(e.to_string()))
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let projection = projection_indices(&self.schema, &request.projection)?;
             let schema = Arc::new(
                 self.schema
                     .project(&projection)
@@ -552,8 +543,7 @@ impl SamplesFormatReader for NarthexMemtableReader {
                     let (table_id, tsid) = mito_codec::row_converter::sparse::read_prevalidated_series_ids(&bytes)
                         .ok_or_else(|| invalid("truncated raw series ID"))?;
                     let key = ExactSeriesKey::from_encoded(crate::series_index::MetricSeriesId { table_id, tsid }, bytes);
-                    if request.table_id.is_none_or(|table| key.id().table_id == table)
-                        && request.keys.as_ref().is_none_or(|keys| keys.contains(key.id())) {
+                    if request.includes(key.id()) {
                         let batch = RecordBatch::try_new_with_options(schema.clone(), vec![],
                             &datatypes::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)))
                             .context(NewRecordBatchSnafu)?;
@@ -569,13 +559,12 @@ impl SamplesFormatReader for NarthexMemtableReader {
                 let keys = batch.column_by_name(store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME)
                     .ok_or_else(|| invalid("narthex memtable requires a primary key"))?;
                 let ids = crate::series_index::samples::SampleIds::new(keys.as_ref())?;
-                let projection = request.projection.iter().map(|name| batch.schema().index_of(name).map_err(|error| invalid(error.to_string()))).collect::<Result<Vec<_>>>()?;
+                let projection = projection_indices(batch.schema_ref(), &request.projection)?;
                 let projected = batch.project(&projection).context(ComputeArrowSnafu)?;
                 let mut start = 0;
                 while start < batch.num_rows() {
                     let (id, end) = ids.run(start, batch.num_rows())?;
-                    if request.table_id.is_none_or(|table| id.table_id == table)
-                        && request.keys.as_ref().is_none_or(|keys| keys.contains(id)) {
+                    if request.includes(id) {
                         yield SamplesBatch::Metric { batch: projected.slice(start, end-start), id };
                     }
                     start = end;

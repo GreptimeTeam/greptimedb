@@ -69,7 +69,7 @@ use crate::read::series_scan::{RawScanPreparation, raw};
 use crate::read::stream::ScanBatch;
 use crate::region::options::MergeMode;
 use crate::series_index::format::{
-    self, FormatReader, MergeSamples, SampleKeySelection, SamplesBatch, SamplesFormatReader,
+    self, FormatReader, MergeSamples, SampleSelection, SamplesBatch, SamplesFormatReader,
     SamplesReadRequest, SeriesReadRequest,
 };
 use crate::series_index::samples::{SampleIds, encode_metric_prefix};
@@ -372,28 +372,17 @@ impl ColumnarPreparedSource {
         let batch_output = matches!(labels, RawLabelSource::Explicit);
         let dedup_append_raw = input.append_mode && !batch_output;
         let sample_schema = if batch_output {
-            Some(input.mapper.input_arrow_schema(input.compaction))
+            Some(input.mapper.input_arrow_schema(false))
         } else {
             sample_merge_schema(&context, &mut raw)?
         };
-        // Sparse compaction omits tag columns, unlike the mapper's query batch.
-        // Derive the offset from the schema that actually reaches the dedup reader.
-        let merge_field_start = sample_schema.as_ref().map_or_else(
-            || input.mapper.field_column_start(),
-            |schema| {
-                schema
-                    .fields()
-                    .iter()
-                    .position(|field| {
-                        metadata
-                            .column_by_name(field.name())
-                            .is_some_and(|column| column.semantic_type == SemanticType::Field)
-                    })
-                    .unwrap_or(0)
-            },
-        );
+        // Raw sample projection strips all tags before merging.
+        let merge_field_start = if !batch_output && sample_schema.is_some() {
+            0
+        } else {
+            input.mapper.field_column_start()
+        };
         preparation_metrics.add_elapsed("columnar_prepare_schema", started.elapsed());
-        preparation_metrics.bytes.insert("prepare_encoded_keys", 0);
         preparation_metrics.counts.insert("prepare_batch_series", 0);
         let direct_labels = !batch_output;
         let conjuncts = predicate_conjuncts(input.predicate_group().predicate());
@@ -411,7 +400,7 @@ impl ColumnarPreparedSource {
         };
         // Only retain columns used for output, residual predicates, or partition routing.
         // Pushed predicates may still read other columns inside the series reader.
-        let output = input.mapper.input_arrow_schema(input.compaction);
+        let output = input.mapper.input_arrow_schema(false);
         if batch_output || sample_schema.is_none() {
             required.extend(output.fields().iter().map(|field| field.name().clone()));
         }
@@ -714,7 +703,7 @@ impl ColumnarPreparedSource {
                 let mut batch_series = 0_u64;
                 for (retained_row, (id, row)) in fresh.into_iter().enumerate() {
                     let mut values = HashMap::new();
-                    if sample_schema.is_none() || (batch_output && !input.compaction) {
+                    if sample_schema.is_none() || batch_output {
                         values.reserve(tag_arrays.len());
                         for (column_id, strings) in &tag_arrays {
                             values.insert(
@@ -872,7 +861,7 @@ impl ColumnarPreparedSource {
         let mut filters = Vec::new();
         let mut time_conjuncts = Vec::new();
         let mut time_filters = Vec::new();
-        if !matches!(self.labels, RawLabelSource::Explicit) || context.input.compaction {
+        if !matches!(self.labels, RawLabelSource::Explicit) {
             return Ok((time_filters, filters));
         }
         // Batch output keeps this schema before and after the merge.
@@ -936,12 +925,12 @@ impl ColumnarPreparedSource {
             let _reservation = reservation;
             if range.is_empty() { return; }
             // Slicing the result of CandidateRuns::into_sorted preserves strict ID order.
-            let selection = MemoryConsumer::new("ColumnarSamplesSelection").register(&scan_pool);
+            let reservation = MemoryConsumer::new("ColumnarSamplesSelection").register(&scan_pool);
             let sample_candidates = if samples.is_empty() { &[] } else { &candidates[range.clone()] };
             let selection_bytes = sample_candidates.len()
                 * std::mem::size_of::<MetricSeriesId>();
-            selection.try_grow(selection_bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
-            let keys = Arc::new(SampleKeySelection::from_sorted_ids(sample_candidates.iter().map(|candidate| candidate.key)));
+            reservation.try_grow(selection_bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
+            let selection = SampleSelection::from_sorted_ids(sample_candidates.iter().map(|candidate| candidate.key));
             let mut sources = Vec::<RawInputStream>::new();
             for source in samples.iter() {
                 let candidates = candidates.clone();
@@ -953,7 +942,7 @@ impl ColumnarPreparedSource {
                 let scan_pool = scan_pool.clone();
                 let sample_partition = sample_partition.clone();
                 let time_filters = time_filters.clone();
-                let keys = keys.clone();
+                let selection = selection.clone();
                 sources.push(Box::pin(async_stream::try_stream! {
                     let reservation = MemoryConsumer::new("ColumnarSamplesRead").register(&scan_pool);
                     let mut stage_metrics = crate::metrics::ColumnarReadMetrics::default();
@@ -993,7 +982,7 @@ impl ColumnarPreparedSource {
                         projection,
                         page_batches,
                         memory_pool: Some(scan_pool.clone()),
-                        keys: Some(keys),
+                        selection,
                         start,
                         end,
                         ..Default::default()
@@ -1309,7 +1298,7 @@ pub(crate) async fn compact_samples(
         let mut batches = reader.read(SamplesReadRequest {
             projection: sample_projection(&input, context),
             page_batches: reader.supports_page_batches() && partition.is_none(),
-            ids_only: true,
+            selection: SampleSelection::AllIds,
             memory_pool: Some(pool.clone()),
             start,
             end,

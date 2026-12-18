@@ -412,7 +412,7 @@ impl Decoder {
         } else {
             group.payload_end
         };
-        let by_id = group.payload_end == group.key_end || request.by_id();
+        let by_id = group.payload_end == group.key_end || request.selection.by_id();
         let full_scan = ids.is_none() && request.table_id.is_none();
         // Cap extra key bytes independently of the full-scan window. Coalesce a small
         // group if several selected IDs would use its chunks.
@@ -709,64 +709,87 @@ impl Decoder {
         } else {
             None
         };
-        if by_id {
-            let mut previous_id = None;
-            for (_, start, run) in &selected {
-                let rows = usize::from(run.end - *start);
-                let (low, high) = time.as_ref().map_or((0, rows), |time| {
-                    let values = &time.values()[usize::from(*start)..usize::from(run.end)];
-                    let low = request
-                        .start
-                        .map_or(0, |start| values.partition_point(|&v| v < start));
-                    let high = request
-                        .end
-                        .map_or(rows, |end| values.partition_point(|&v| v < end));
-                    (low, high)
-                });
-                if low >= high {
-                    continue;
-                }
-                let count = high - low;
-                let offset = usize::from(*start) + low;
-                if let Some(keys) = &mut keys {
+        let mut previous_id = None;
+        let mut emit_run = |start: u16,
+                            run: &Run,
+                            legacy: Option<(&[u8], Option<&Bytes>)>|
+         -> Result<()> {
+            let rows = usize::from(run.end - start);
+            let (low, high) = time.as_ref().map_or((0, rows), |time| {
+                let values = &time.values()[usize::from(start)..usize::from(run.end)];
+                let low = request
+                    .start
+                    .map_or(0, |start| values.partition_point(|&v| v < start));
+                let high = request
+                    .end
+                    .map_or(rows, |end| values.partition_point(|&v| v < end));
+                (low, high)
+            });
+            if low >= high {
+                return Ok(());
+            }
+            let count = high - low;
+            let offset = usize::from(start) + low;
+            if let Some(keys) = &mut keys {
+                if let Some((key, _)) = legacy {
+                    require(
+                        keys.values_slice().len() + key.len() <= i32::MAX as usize,
+                        "IPC page key dictionary exceeds Arrow binary limit",
+                    )?;
+                    keys.append_value(key);
+                } else if previous_id != Some(run.id) {
                     // Legacy pages can have adjacent runs with different tags for the same ID.
-                    if previous_id != Some(run.id) {
-                        keys.append_value(encode_metric_prefix(run.id));
-                        previous_id = Some(run.id);
-                    }
-                    let index = keys.len() as u32 - 1;
-                    key_indices.extend(std::iter::repeat_n(index, count));
-                    row_indices.extend(offset as u32..(offset + count) as u32);
-                    if want_table {
-                        tables.extend(std::iter::repeat_n(run.id.table_id, count));
-                    }
-                    if want_tsid {
-                        tsids.extend(std::iter::repeat_n(run.id.tsid, count));
-                    }
-                    continue;
+                    keys.append_value(encode_metric_prefix(run.id));
+                    previous_id = Some(run.id);
                 }
-                let arrays = projection
-                    .iter()
-                    .map(|&index| match index {
-                        0 => Arc::new(UInt32Array::from(vec![run.id.table_id; count])) as _,
-                        1 => Arc::new(UInt64Array::from(vec![run.id.tsid; count])) as _,
-                        index => batch
-                            .as_ref()
-                            .unwrap()
-                            .column(index - 2)
-                            .slice(offset, count),
-                    })
-                    .collect();
-                let output_batch = RecordBatch::try_new_with_options(
-                    schema.clone(),
-                    arrays,
-                    &RecordBatchOptions::new().with_row_count(Some(count)),
-                )
-                .map_err(failure)?;
-                output.push(SamplesBatch::Metric {
+                let index = keys.len() as u32 - 1;
+                key_indices.extend(std::iter::repeat_n(index, count));
+                row_indices.extend(offset as u32..(offset + count) as u32);
+                if want_table {
+                    tables.extend(std::iter::repeat_n(run.id.table_id, count));
+                }
+                if want_tsid {
+                    tsids.extend(std::iter::repeat_n(run.id.tsid, count));
+                }
+                return Ok(());
+            }
+            let arrays = projection
+                .iter()
+                .map(|&index| match index {
+                    0 => Arc::new(UInt32Array::from(vec![run.id.table_id; count])) as _,
+                    1 => Arc::new(UInt64Array::from(vec![run.id.tsid; count])) as _,
+                    index => batch
+                        .as_ref()
+                        .unwrap()
+                        .column(index - 2)
+                        .slice(offset, count),
+                })
+                .collect();
+            let output_batch = RecordBatch::try_new_with_options(
+                schema.clone(),
+                arrays,
+                &RecordBatchOptions::new().with_row_count(Some(count)),
+            )
+            .map_err(failure)?;
+            output.push(match legacy {
+                Some((key, shared)) => {
+                    let key = shared
+                        .map_or_else(|| Bytes::copy_from_slice(key), |bytes| bytes.slice_ref(key));
+                    SamplesBatch::Series {
+                        batch: output_batch,
+                        key: ExactSeriesKey::from_encoded(run.id, key),
+                    }
+                }
+                None => SamplesBatch::Metric {
                     batch: output_batch,
                     id: run.id,
-                });
+                },
+            });
+            Ok(())
+        };
+        if by_id {
+            for (_, start, run) in &selected {
+                emit_run(*start, run, None)?;
             }
         }
         for (index, chunk) in chunks.iter().enumerate() {
@@ -831,75 +854,7 @@ impl Decoder {
                 let key = raw
                     .get(cursor + 4..cursor + 4 + len)
                     .ok_or_else(|| invalid("truncated IPC key"))?;
-                if request
-                    .keys
-                    .as_ref()
-                    .is_some_and(|keys| !keys.keys().contains(key))
-                {
-                    continue;
-                }
-                let rows = usize::from(run.end - *start);
-                let (low, high) = time.as_ref().map_or((0, rows), |time| {
-                    let values = &time.values()[usize::from(*start)..usize::from(run.end)];
-                    let low = request
-                        .start
-                        .map_or(0, |start| values.partition_point(|&v| v < start));
-                    let high = request
-                        .end
-                        .map_or(rows, |end| values.partition_point(|&v| v < end));
-                    (low, high)
-                });
-                if low >= high {
-                    continue;
-                }
-                let count = high - low;
-                let offset = usize::from(*start) + low;
-                if let Some(keys) = &mut keys {
-                    require(
-                        keys.values_slice().len() + key.len() <= i32::MAX as usize,
-                        "IPC page key dictionary exceeds Arrow binary limit",
-                    )?;
-                    let index = keys.len() as u32;
-                    keys.append_value(key);
-                    key_indices.extend(std::iter::repeat_n(index, count));
-                    row_indices.extend(offset as u32..(offset + count) as u32);
-                    if want_table {
-                        tables.extend(std::iter::repeat_n(run.id.table_id, count));
-                    }
-                    if want_tsid {
-                        tsids.extend(std::iter::repeat_n(run.id.tsid, count));
-                    }
-                    continue;
-                }
-                // The writer derives the directory ID from this exact key. The normal read
-                // path trusts that mapping and uses the full bytes for collision-safe lookup.
-                let key = match &shared {
-                    Some(chunk) => chunk.slice(cursor + 4..cursor + 4 + len),
-                    None => Bytes::copy_from_slice(key),
-                };
-                let key = ExactSeriesKey::from_encoded(run.id, key);
-                let arrays = projection
-                    .iter()
-                    .map(|&index| match index {
-                        0 => Arc::new(UInt32Array::from(vec![run.id.table_id; count])) as _,
-                        1 => Arc::new(UInt64Array::from(vec![run.id.tsid; count])) as _,
-                        index => batch
-                            .as_ref()
-                            .unwrap()
-                            .column(index - 2)
-                            .slice(offset, count),
-                    })
-                    .collect();
-                let output_batch = RecordBatch::try_new_with_options(
-                    schema.clone(),
-                    arrays,
-                    &RecordBatchOptions::new().with_row_count(Some(count)),
-                )
-                .map_err(failure)?;
-                output.push(SamplesBatch::Series {
-                    batch: output_batch,
-                    key,
-                });
+                emit_run(*start, run, Some((key, shared.as_ref())))?;
             }
             metrics.add_elapsed("columnar_ipc_key_and_batch", output_started.elapsed());
         }
