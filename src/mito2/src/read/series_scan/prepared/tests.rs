@@ -916,7 +916,7 @@ fn series_pushdown_preserves_predicate_semantics() {
     let (request, accepted) = series_read_request(&schema, &conjuncts);
     assert_eq!(vec![false], accepted);
     assert!(request.filters.is_empty());
-    assert_eq!(None, request.table_id);
+    assert!(request.table_ids.is_unrestricted());
     // A conjunct the reader cannot apply exactly is kept for the residual filters.
     let unsupported = Expr::Not(Box::new(col("tag").eq(lit("alpha"))));
     let predicate = Predicate::new(vec![unsupported]);
@@ -953,7 +953,8 @@ fn series_pushdown_preserves_predicate_semantics() {
     let predicate = Predicate::new(vec![lit(20u32).eq(table)]);
     let conjuncts = predicate_conjuncts(Some(&predicate));
     let request = series_read_request(&schema, &conjuncts).0;
-    assert_eq!(Some(20), request.table_id);
+    assert!(!request.table_ids.contains(10));
+    assert!(request.table_ids.contains(20));
 }
 
 #[tokio::test]

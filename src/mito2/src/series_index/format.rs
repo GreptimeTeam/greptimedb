@@ -45,11 +45,71 @@ pub(crate) trait FormatWriter: Send {
     async fn abort(self: Box<Self>) -> Result<()>;
 }
 
+/// Exact table IDs admitted by a `__table_id` restriction (`=`, positive `IN`, or an
+/// equality disjunction).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum TableIdSelection {
+    #[default]
+    Unrestricted,
+    /// Admits no table ID.
+    Empty,
+    /// A single admitted table ID.
+    Singleton(u32),
+    /// Sorted, distinct IDs; at least two.
+    Multiple(Box<[u32]>),
+}
+
+impl TableIdSelection {
+    pub(crate) fn only(ids: impl IntoIterator<Item = u32>) -> Self {
+        let mut ids: Vec<_> = ids.into_iter().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        match ids.len() {
+            0 => Self::Empty,
+            1 => Self::Singleton(ids[0]),
+            _ => Self::Multiple(ids.into_boxed_slice()),
+        }
+    }
+
+    pub(crate) fn is_unrestricted(&self) -> bool {
+        matches!(self, Self::Unrestricted)
+    }
+
+    pub(crate) fn as_singleton(&self) -> Option<u32> {
+        match self {
+            Self::Singleton(table_id) => Some(*table_id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn contains(&self, table_id: u32) -> bool {
+        match self {
+            Self::Unrestricted => true,
+            Self::Empty => false,
+            Self::Singleton(id) => *id == table_id,
+            Self::Multiple(ids) => ids.binary_search(&table_id).is_ok(),
+        }
+    }
+
+    /// Whether the inclusive table-ID span covers at least one admitted ID.
+    pub(crate) fn intersects(&self, first: u32, last: u32) -> bool {
+        match self {
+            Self::Unrestricted => true,
+            Self::Empty => false,
+            Self::Singleton(id) => first <= *id && *id <= last,
+            Self::Multiple(ids) => {
+                let index = ids.partition_point(|&id| id < first);
+                ids.get(index).is_some_and(|&id| id <= last)
+            }
+        }
+    }
+}
+
 /// A read has independent traversal state and pins its immutable artifact.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SeriesReadRequest {
     pub(crate) projection: Vec<String>,
-    pub(crate) table_id: Option<u32>,
+    pub(crate) table_ids: TableIdSelection,
     pub(crate) ids: Option<BTreeSet<MetricSeriesId>>,
     /// Already selected keys in exact key order. Sample fallback can skip their label decoding.
     pub(crate) discovered_keys: Option<Arc<[ExactSeriesKey]>>,
@@ -73,7 +133,7 @@ pub(crate) struct SamplesReadRequest {
     /// Native scans account transient read buffers against their query pool.
     pub(crate) memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
     pub(crate) projection: Vec<String>,
-    pub(crate) table_id: Option<u32>,
+    pub(crate) table_ids: TableIdSelection,
     /// Allow the reader to return multiple series with an Arrow key dictionary.
     pub(crate) page_batches: bool,
     /// Exact selection. A block whose key is absent here is never read, even when its
@@ -325,11 +385,11 @@ pub(crate) trait SamplesFormatReader: Send + Sync {
     /// Reads candidate series keys without applying sample row visibility.
     fn read_series_keys(
         &self,
-        table_id: Option<u32>,
+        table_ids: TableIdSelection,
         memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
     ) -> Result<BoxStream<'static, Result<ExactSeriesKey>>> {
         let stream = self.read(SamplesReadRequest {
-            table_id,
+            table_ids,
             memory_pool,
             ..Default::default()
         })?;
