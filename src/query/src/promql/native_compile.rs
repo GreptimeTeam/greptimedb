@@ -1482,7 +1482,7 @@ fn window_call(
     // Whether the fold reads its number at every output point, as
     // `quantile_over_time(scalar(a), m[5m])` does. Decided before anything is bound: the compiler
     // records one input per selector in binding order, and the matrix comes before the φ.
-    let per_point = signature.reads_a_parameter(name, args)?;
+    let per_point = signature.reads_a_parameter(args);
     let function = match per_point {
         // Unused: the fold reads φ from its parameter, as a per-point `topk` carries an unused `k`.
         true => RangeFunction::QuantileOverTime(0.0),
@@ -1514,6 +1514,16 @@ fn parameterized_window(node: NativeNode, parameter: NativeNode) -> Result<Nativ
             "a range function's argument did not compile to a window".to_string(),
         ));
     };
+    let NativeType::Scalar(grid) = &parameter.output else {
+        return Err(not_implemented(&format!(
+            "a range function whose parameter `{parameter:?}` does not evaluate to a scalar"
+        )));
+    };
+    if grid.spec() != op.output_grid.spec() {
+        return Err(not_implemented(
+            "a range function whose parameter is evaluated on a grid other than its own",
+        ));
+    }
     let output = node.output;
     Ok(NativeNode {
         expr: NativeExpr::ParameterizedWindow {
@@ -2183,30 +2193,9 @@ impl RangeSignature {
     /// Whether this signature reads its number at every output grid point rather than binding it as
     /// a constant, as `quantile_over_time(scalar(a), m[5m])` does. Prometheus reads a function's
     /// arguments at every step, so such a fold takes the φ of the point it answers.
-    ///
-    /// Errors on an argument no fold can read: a vector where a scalar is written, or a modifier on
-    /// a scalar operand, which the constant fold refuses too.
-    fn reads_a_parameter(self, name: &str, args: &[Box<PromExpr>]) -> Result<bool> {
-        if !matches!(self, Self::ConstantBeforeSelector(_)) {
-            return Ok(false);
-        }
-        let argument = unparen(&args[0]);
-        if constant_value(argument).is_some() {
-            return Ok(false);
-        }
-        if argument.value_type() != ValueType::Scalar {
-            return Err(not_implemented(&format!(
-                "`{name}`, whose first argument is `{argument}`, which is a {}, where the function \
-                 takes a scalar",
-                argument.value_type()
-            )));
-        }
-        // A modifier on a scalar operand has no meaning; the fold refuses it and names the position.
-        if matches!(argument, PromExpr::Binary(binary) if refuses_modifier(binary.modifier.as_ref()))
-        {
-            return Err(constant_argument_error(name, argument, 0));
-        }
-        Ok(true)
+    fn reads_a_parameter(self, args: &[Box<PromExpr>]) -> bool {
+        matches!(self, Self::ConstantBeforeSelector(_))
+            && constant_value(unparen(&args[0])).is_none()
     }
 
     /// Binds the function from arguments that already passed the arity check.
@@ -2440,16 +2429,13 @@ fn arity_error(name: &str, signature: MathSignature, given: usize) -> DataFusion
 ///
 /// A quantile outside `[0, 1]` is not refused: Prometheus answers it with `-Inf` or `+Inf`.
 fn constant_argument(name: &str, argument: &PromExpr, position: usize) -> Result<f64> {
-    constant_value(argument).ok_or_else(|| constant_argument_error(name, argument, position))
-}
-
-/// The refusal of an argument a function can only take as the number it folds to.
-fn constant_argument_error(name: &str, argument: &PromExpr, position: usize) -> DataFusionError {
-    not_implemented(&format!(
-        "`{name}`, whose {} is `{argument}`, where it has to be a constant expression this \
-         compiler folds to a number literal",
-        argument_position(position)
-    ))
+    constant_value(argument).ok_or_else(|| {
+        not_implemented(&format!(
+            "`{name}`, whose {} is `{argument}`, where it has to be a constant expression this \
+             compiler folds to a number literal",
+            argument_position(position)
+        ))
+    })
 }
 
 /// Callers pass a literal position below three.

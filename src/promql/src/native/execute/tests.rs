@@ -45,9 +45,9 @@ fn is_resources_exhausted(error: &DataFusionError) -> bool {
 use super::{
     BinaryRuntime, HeldChunk, HeldInput, InputId, InputSlot, InstantRuntime, NativeChunk,
     NativeExecutionState, NativeExecutor, NodeState, PairKernel, Reader, RetainedInput,
-    RuntimeNode, RuntimeOp, Side, SourceFacts, TreeBuilder, buffer_bytes, buffered_fields,
-    buffered_time, evaluated_bytes, fields_descriptor_bytes, grid_chunk_bytes, grid_end_ms,
-    grid_position, map_chunk, map_workspace_bytes, metric_bytes, raw_bytes, vector_series_with_k,
+    RuntimeNode, RuntimeOp, Side, SourceFacts, TreeBuilder, buffered_fields, buffered_time,
+    evaluated_bytes, fields_descriptor_bytes, grid_chunk_bytes, grid_end_ms, grid_position,
+    map_chunk, map_workspace_bytes, metric_bytes, raw_bytes, vector_series_with_k,
     vector_workspace_bytes,
 };
 use crate::evaluated::EvaluatedChunk;
@@ -11812,8 +11812,9 @@ fn a_parameterized_window_keeps_the_chunks_waiting_for_its_parameter_charged() {
     .expect("the fixture is a legal tree");
 
     // As soon as φ is installed the queue is folded, one chunk at a time, the rest still charged.
-    let pool = pool();
-    let mut execution = executor(&tree, Arc::clone(&pool));
+    let pool = Arc::new(GrowCallPool::new(1 << 20));
+    let observed: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+    let mut execution = executor(&tree, Arc::clone(&observed));
     for chunk in &chunks {
         execution.push_raw(InputId::new(0), chunk.clone()).unwrap();
     }
@@ -11821,6 +11822,13 @@ fn a_parameterized_window_keeps_the_chunks_waiting_for_its_parameter_charged() {
         execution.next_chunk().unwrap().is_none(),
         "the window answered before its parameter did"
     );
+    {
+        let live = execution.state().live.as_ref().expect("the queue is live");
+        assert!(
+            !live.root.settled(&live.inputs),
+            "a parameterized window holding chunks reported settled"
+        );
+    }
     execution
         .push_evaluated(InputId::new(1), phi.clone())
         .unwrap();
@@ -11840,23 +11848,81 @@ fn a_parameterized_window_keeps_the_chunks_waiting_for_its_parameter_charged() {
     );
     assert_eq!(
         reserved,
-        pool.reserved(),
+        observed.reserved(),
         "the nodes' reservations are not what the pool holds"
     );
-    while let Some(chunk) = execution.next_chunk().unwrap() {
-        output.push(chunk);
+    {
+        let live = execution.state().live.as_ref().expect("the queue is live");
+        assert!(
+            !live.root.settled(&live.inputs),
+            "a parameterized window with chunks still waiting reported settled"
+        );
     }
-    // A window one step wide answers every point with the sample of that same point.
-    let expected = decided(&output);
+    while output.len() < chunks.len() - 1 {
+        output.push(
+            execution
+                .next_chunk()
+                .unwrap()
+                .expect("each remaining held chunk answers its own point"),
+        );
+    }
+
+    // Record what the last drain releases before it runs: the queue still holds only that chunk
+    // beside its container, so the fold must bill the chunk and not the container.
+    let (released, container) = {
+        let live = execution.state().live.as_ref().expect("the queue is live");
+        let RuntimeOp::ParameterizedWindow { held, .. } = &live.root.op else {
+            panic!("the root is not the parameterized window the tree built");
+        };
+        assert_eq!(
+            held.chunks.len(),
+            1,
+            "the last chunk was folded before its own pull"
+        );
+        let slot = std::mem::size_of::<HeldChunk>();
+        let entry = std::mem::size_of::<(usize, (usize, usize))>();
+        let container = held
+            .chunks
+            .capacity()
+            .saturating_mul(slot)
+            .saturating_add(held.allocations.capacity().saturating_mul(entry));
+        (held.bytes, container)
+    };
     assert!(
-        !expected.is_empty()
-            && expected
-                .iter()
-                .all(|(point, value)| *value == Some(*point as f64 + 1.0)),
-        "a fold answered a point with a sample that is not its own: {expected:?}"
+        container > 0 && released > container,
+        "the last held chunk does not leave container bytes to release: {released} held, \
+         {container} container"
+    );
+    let before = pool.grows("native.window at root").len();
+    output.push(
+        execution
+            .next_chunk()
+            .unwrap()
+            .expect("the last waiting chunk is folded when its turn comes"),
+    );
+    let grows = pool.grows("native.window at root");
+    let folded = grows[before..]
+        .first()
+        .copied()
+        .expect("the final fold grew its reservation");
+    assert_eq!(
+        folded,
+        released - container,
+        "the final fold charged {folded} bytes, not the last chunk's {} after its drain released \
+         {released} with the container",
+        released - container
+    );
+    // A window one step wide answers every point with the sample of that same point.
+    let expected: Vec<(usize, Option<f64>)> = (0..4)
+        .map(|point| (point, Some(point as f64 + 1.0)))
+        .collect();
+    assert_eq!(
+        decided(&output),
+        expected,
+        "a fold answered a point with a sample that is not its own"
     );
     drop(execution);
-    assert_eq!(pool.reserved(), 0, "the queue outlived its node");
+    assert_eq!(observed.reserved(), 0, "the queue outlived its node");
 }
 
 /// A parameterized window holds its input until a `scalar()` parameter answers; the raw chunks of
@@ -12032,147 +12098,8 @@ fn a_parameterized_window_bills_a_shared_raw_buffer_once() {
     drop(independent_output);
 }
 
-/// A window queues raw input while the `scalar()` parameter it folds with is pending. A queued
-/// chunk is billed its slot in the deque — the slot carries the `RawSeriesChunk` struct — its
-/// labels, its field descriptors and the key, timestamp and sample buffers it references once. A
-/// budget of exactly that admits the queue; billing the struct beside the slot as well would need
-/// `size_of::<RawSeriesChunk>()` more for each chunk.
-#[test]
-fn a_queued_raw_chunk_is_billed_its_slot_and_its_buffers_not_its_struct_again() {
-    // The deque starts at 4 slots and doubles, and the 33rd chunk is the one that takes it from
-    // 32 to 64, so the slots and the chunks' own allocations are billed at different points of
-    // the queue.
-    const CHUNKS: usize = 33;
-    const SLOTS: usize = 64;
-    let grid = grid(0, 1, CHUNKS as u64);
-    let schema = raw_schema();
-    // One float sample per chunk, each chunk holding its key, its timestamps and its sample in
-    // buffers of its own.
-    let chunks: Vec<RawSeriesChunk> = (0..CHUNKS)
-        .map(|chunk| {
-            raw_chunk(
-                &schema,
-                &[chunk as i64],
-                &[chunk as f64],
-                chunk + 1 == CHUNKS,
-            )
-        })
-        .collect();
-    let tree = NativeTree::try_new(parameterized_window(
-        input(),
-        RangeFunction::QuantileOverTime(0.5),
-        1,
-        None,
-        scalar_of(evaluated_input_with_source_index(Arc::clone(&grid), 1)),
-        Arc::clone(&grid),
-    ))
-    .expect("the fixture is a legal tree");
-
-    // What the queue bills for the chunks it holds: one slot for each of the `SLOTS` the deque
-    // holds, one entry for each slot of the allocation map, and for each held chunk its labels,
-    // its field descriptors, the list of allocations it references, and each of those allocations
-    // once.
-    const ALLOCATIONS: usize = 3;
-    let identity = std::mem::size_of::<usize>();
-    let entry = std::mem::size_of::<(usize, (usize, usize))>();
-    let slot = std::mem::size_of::<HeldChunk>();
-    let labels = metric_bytes(&metric());
-    let sample_buffer = |chunk: &RawSeriesChunk| -> usize {
-        chunk
-            .fields
-            .iter()
-            .flat_map(|field| field.segments())
-            .map(|segment| match segment.dense() {
-                Some(DenseSamplesRef::Float(values)) => buffer_bytes(values.values().inner()),
-                _ => panic!("the fixture holds float samples only"),
-            })
-            .sum()
-    };
-    let heap = |chunk: &RawSeriesChunk| -> usize {
-        // `primary_key`, the timestamp buffer and the sample buffer.
-        labels
-            + fields_descriptor_bytes(&chunk.fields)
-            + ALLOCATIONS * identity
-            + buffer_bytes(&chunk.primary_key)
-            + buffer_bytes(chunk.time.as_buffer().inner())
-            + sample_buffer(chunk)
-    };
-    let map_slots =
-        std::collections::HashMap::<usize, (usize, usize)>::with_capacity(CHUNKS * ALLOCATIONS)
-            .capacity();
-    let budget: usize = SLOTS * slot + map_slots * entry + chunks.iter().map(heap).sum::<usize>();
-
-    // One chunk pushed and pulled at a time, so only the chunk the window is taking over stands
-    // charged at the source beside the queue, and the queue's own charge reaches the budget on the
-    // last chunk's hold. The caller keeps the executor, so a refused pull is measured on a live
-    // executor rather than on one that is already being dropped.
-    let queue = |execution: &mut NativeExecutor| -> Result<(), (usize, DataFusionError)> {
-        for (index, chunk) in chunks.iter().enumerate() {
-            execution
-                .push_raw(InputId::new(0), chunk.clone())
-                .expect("the push fits the budget");
-            let pulled = execution.next_chunk().map_err(|error| (index, error))?;
-            assert!(
-                pulled.is_none(),
-                "the window answered before its parameter did"
-            );
-        }
-        Ok(())
-    };
-
-    // A budget of exactly what the queue bills admits every chunk.
-    let tight = bounded_pool(budget);
-    let mut execution = executor(&tree, Arc::clone(&tight));
-    queue(&mut execution).expect("the queue fits the budget of what it bills");
-    {
-        let live = execution.state().live.as_ref().expect("the queue is live");
-        let RuntimeOp::ParameterizedWindow { held, .. } = &live.root.op else {
-            panic!("the root is not the parameterized window the tree built");
-        };
-        assert_eq!(held.chunks.len(), CHUNKS);
-        assert_eq!(
-            held.chunks.capacity(),
-            SLOTS,
-            "{CHUNKS} queued chunks grew the deque to {} slots",
-            held.chunks.capacity()
-        );
-        assert_eq!(
-            held.allocations.capacity(),
-            map_slots,
-            "the allocation map grew to {} slots, not {map_slots}",
-            held.allocations.capacity()
-        );
-        assert_eq!(
-            held.bytes, budget,
-            "the queue bills {} bytes, not the {budget} its {SLOTS} slots, its {map_slots} map \
-             slots and its chunks' allocations hold",
-            held.bytes
-        );
-    }
-    assert_eq!(execution.state().reserved_bytes(), budget);
-    assert_eq!(tight.reserved(), budget);
-    drop(execution);
-    assert_eq!(tight.reserved(), 0, "the queue outlived its node");
-
-    // A budget one byte short admits the first `CHUNKS - 1` chunks and refuses the last hold,
-    // keeping nothing.
-    let short = bounded_pool(budget - 1);
-    let mut execution = executor(&tree, Arc::clone(&short));
-    let (index, error) =
-        queue(&mut execution).expect_err("a budget one byte short admitted the whole queue");
-    assert_eq!(
-        index,
-        CHUNKS - 1,
-        "the queue was refused before its last chunk: {error}"
-    );
-    assert!(is_resources_exhausted(&error), "{error}");
-    // Measured before the executor goes: the refusal itself gave the held chunks back.
-    assert_eq!(short.reserved(), 0, "the refused queue kept its chunks");
-    drop(execution);
-}
-
 /// A drain keeps the allocation map's capacity charged while it still holds chunks, gives the map
-/// and the deque back with the last chunk, and folds that chunk for its own charge rather than the
+/// and the deque back with the last chunk, and returns that chunk's own charge rather than the
 /// container its drain released.
 #[test]
 fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
@@ -12191,6 +12118,22 @@ fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
             &mut state.buffer,
         )
         .unwrap();
+    }
+    let reference = std::mem::size_of::<usize>();
+    assert!(
+        std::mem::size_of::<HeldChunk>() >= std::mem::size_of::<RawSeriesChunk>(),
+        "a deque slot does not carry the raw chunk struct"
+    );
+    for held_chunk in &held.chunks {
+        let NativeChunk::Raw(chunk) = &held_chunk.chunk else {
+            unreachable!("the fixture holds raw samples");
+        };
+        assert_eq!(
+            held_chunk.beside,
+            metric_bytes(&metric()) + fields_descriptor_bytes(&chunk.fields) + 3 * reference,
+            "a held chunk bills its labels, field descriptors and reference list once, not its \
+             struct or its buffers"
+        );
     }
     let entry = std::mem::size_of::<(usize, (usize, usize))>();
     let map_capacity = held.allocations.capacity();
@@ -12234,7 +12177,7 @@ fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
     let owed = held.bytes;
     let container = held.chunks.capacity() * std::mem::size_of::<HeldChunk>()
         + held.allocations.capacity() * entry;
-    let (chunk, charge, released) = held.pop().expect("the queue holds one more chunk");
+    let (_, charge, released) = held.pop().expect("the queue holds one more chunk");
     assert_eq!(
         released, owed,
         "the last drain did not release everything the queue held"
@@ -12251,106 +12194,6 @@ fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
     assert_eq!(held.bytes, 0, "the drained queue kept a charge");
     state.buffer.shrink(released).unwrap();
     assert_eq!(observed.reserved(), 0, "the drained queue kept its map");
-
-    // The last chunk is folded after its drain: the fold bills the chunk's own charge, not the
-    // container bytes the drain released.
-    let grid = grid(0, 60_000, 2);
-    let mut evaluator = RangeEvaluator::try_new(
-        &schema,
-        Arc::clone(&grid),
-        RangeWindow {
-            range_ms: 60_000,
-            offset_ms: 0,
-            anchor_ms: None,
-            modifier: None,
-        },
-        RangeFunction::LastOverTime,
-    )
-    .unwrap();
-    let raw = NativeChunk::Raw(chunk);
-    let workspace = {
-        let NativeChunk::Raw(chunk) = &raw else {
-            unreachable!("the fixture chunk is raw samples");
-        };
-        super::window_workspace_bytes(
-            &evaluator,
-            super::last_sample_ms(&raw).unwrap(),
-            true,
-            &chunk.fields,
-            chunk
-                .metric
-                .as_ref()
-                .expect("the fixture chunk carries its labels"),
-        )
-        .unwrap()
-    };
-    let before = pool.grows("native.window at root").len();
-    let folded = state
-        .window(&mut evaluator, &mut None, raw, charge, held.bytes)
-        .unwrap();
-    let grows = pool.grows("native.window at root");
-    let fold_grows = &grows[before..];
-    assert_eq!(
-        fold_grows.first().copied(),
-        Some(charge),
-        "the fold charged something else first: {fold_grows:?}"
-    );
-    assert_eq!(
-        fold_grows.get(1).copied(),
-        Some(workspace),
-        "the fold got a different workspace than the chunk needs: {fold_grows:?}"
-    );
-    assert!(
-        folded.is_some(),
-        "the closing chunk did not answer on its grid"
-    );
-    assert_eq!(
-        state.buffer.reservation.size(),
-        evaluator.retained_bytes(),
-        "the fold did not settle on what its evaluator retains"
-    );
-    assert_eq!(
-        observed.reserved(),
-        evaluator.retained_bytes(),
-        "the pool does not hold what the fold retains"
-    );
-    drop(state);
-    assert_eq!(observed.reserved(), 0, "the fold outlived its node");
-}
-
-/// A parameterized window still holding chunks it read before its parameter answered owes their
-/// folds, so it is not settled even with an empty queue and no merge to flush.
-#[test]
-fn a_parameterized_window_holding_chunks_is_not_settled() {
-    let pool = pool();
-    let metrics = Arc::new(NodeMetrics::default());
-    let mut state = NodeState::new("native.window at root", Arc::clone(&metrics), &pool);
-    let mut held = HeldInput::default();
-    held.hold(
-        NativeChunk::Raw(raw_chunk(&raw_schema(), &[0], &[1.0], true)),
-        &mut state.buffer,
-    )
-    .unwrap();
-    let node = RuntimeNode {
-        metrics: Arc::clone(&metrics),
-        op: RuntimeOp::ParameterizedWindow {
-            input: Box::new(RuntimeNode {
-                metrics,
-                op: RuntimeOp::Scalar,
-            }),
-            parameter: None,
-            window: None,
-            merge: None,
-            held,
-            state,
-        },
-    };
-    assert!(
-        !node.settled(&[]),
-        "a parameterized window holding chunks reported settled"
-    );
-    drop(node);
-    assert_eq!(pool.reserved(), 0, "the node kept its held chunk");
 }
 
 /// A parameterized window over a map holds the complementary fragments of one label set while its

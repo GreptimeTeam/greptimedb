@@ -1155,17 +1155,9 @@ impl HeldInput {
         self.allocations.try_reserve(fresh_count).map_err(|error| {
             DataFusionError::Execution(format!("cannot hold a pending input chunk: {error}"))
         })?;
-        let capacity = self.chunks.capacity();
-        let target = if self.chunks.len() == capacity {
-            capacity.saturating_mul(2).max(4)
-        } else {
-            capacity
-        };
-        self.chunks
-            .try_reserve_exact(target.saturating_sub(self.chunks.len()))
-            .map_err(|error| {
-                DataFusionError::Execution(format!("cannot hold a pending input chunk: {error}"))
-            })?;
+        self.chunks.try_reserve(1).map_err(|error| {
+            DataFusionError::Execution(format!("cannot hold a pending input chunk: {error}"))
+        })?;
         let bytes = beside
             .saturating_add(fresh)
             .saturating_add(self.container_bytes().saturating_sub(container));

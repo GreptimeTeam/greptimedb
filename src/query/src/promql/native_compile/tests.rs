@@ -2130,7 +2130,7 @@ fn a_modifier_inside_a_folded_call_argument_is_refused() {
     let cases = [
         (
             "quantile_over_time(0.5 + fill(0) 0.1, x[5m])",
-            "first argument",
+            "constant operand",
         ),
         ("predict_linear(x[5m], 1 + fill(0) 2)", "second argument"),
         (
@@ -2138,7 +2138,7 @@ fn a_modifier_inside_a_folded_call_argument_is_refused() {
             "third argument",
         ),
     ];
-    for (query, position) in cases {
+    for (query, expected) in cases {
         let error = compile(&eval_stmt(query), raw_schema(), SeriesOrdering::KeyThenTime)
             .expect_err(&format!("`{query}` compiled, and it should not have"));
         assert!(
@@ -2147,8 +2147,8 @@ fn a_modifier_inside_a_folded_call_argument_is_refused() {
         );
         let message = error.to_string();
         assert!(
-            message.contains(position),
-            "`{query}` blamed the wrong argument: {message}"
+            message.contains(expected),
+            "`{query}` did not say what it refused: {message}"
         );
         assert!(
             message.contains("fill"),
