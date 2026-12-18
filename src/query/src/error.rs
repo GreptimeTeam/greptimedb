@@ -311,7 +311,7 @@ pub enum Error {
     },
 
     #[snafu(display(
-        "The routes of table {} changed during planning and may split a series across regions",
+        "The routes of table {} changed during planning and no longer match the planned partition layout, which may split a series across regions",
         table
     ))]
     RoutesChangedDuringPlanning {

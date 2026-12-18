@@ -583,7 +583,10 @@ async fn test_narthex_flush_and_rebuild_record_series_time_bounds() {
     engine.stop().await.unwrap();
 }
 
-async fn set_write_buffer_size_to_current_usage(engine: &MitoEngine, region_id: RegionId) {
+pub(crate) async fn set_write_buffer_size_to_current_usage(
+    engine: &MitoEngine,
+    region_id: RegionId,
+) {
     let version = engine.get_region(region_id).unwrap().version();
     let memory_usage = version.memtables.mutable_usage() + version.memtables.immutables_usage();
     assert!(memory_usage > 0);
@@ -940,7 +943,7 @@ async fn test_ingested_parquet_bytes() {
             .edit_region(
                 region_id,
                 crate::manifest::action::RegionEdit {
-                    files_to_add: vec![file.as_ref().clone()],
+                    files_to_add: vec![file],
                     files_to_remove: vec![],
                     timestamp_ms: None,
                     compaction_time_window: None,

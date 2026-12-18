@@ -71,7 +71,7 @@ fn test_decoded_row_group_size_is_optional_in_manifests() {
         panic!("expected edit")
     };
     // Files written before the field read as unknown, and stay byte-identical when re-encoded.
-    let legacy = &edit.files_to_add[0];
+    let legacy = edit.files_to_add[0].as_ref();
     assert_eq!(0, legacy.max_row_group_decoded_size);
     let encoded = serde_json::to_value(legacy).unwrap();
     assert!(encoded.get("max_row_group_decoded_size").is_none());
@@ -91,7 +91,7 @@ fn test_file_meta_dedup_marker_trust_is_optional() {
     let RegionMetaAction::Edit(edit) = &actions.actions[0] else {
         panic!("expected edit");
     };
-    let legacy = &edit.files_to_add[0];
+    let legacy = edit.files_to_add[0].as_ref();
     assert!(!legacy.dedup_marker_trusted);
     assert!(
         serde_json::to_value(legacy)
@@ -121,7 +121,7 @@ fn test_file_meta_row_sequence_provenance_is_optional() {
     };
     // A manifest that predates the statement still decodes, and re-encoding
     // does not invent the field.
-    let legacy = &edit.files_to_add[0];
+    let legacy = edit.files_to_add[0].as_ref();
     assert!(legacy.row_sequence_provenance.is_none());
     assert!(!legacy.has_original_row_sequences());
     assert!(

@@ -507,7 +507,7 @@ mod tests {
         std::fs::create_dir(&storage_dir).unwrap();
         let object_store = ObjectStore::new(Fs::default().root(storage_dir.to_str().unwrap()))
             .unwrap()
-            .layer(HdfsCompatibilityLayer::new_for_test());
+            .layer(HdfsCompatibilityLayer);
         let access_layer = Arc::new(AccessLayer::new(
             "table_dir",
             PathType::Bare,

@@ -49,6 +49,7 @@ use query::sql::{
     SHOW_CREATE_FLOW_OUTPUT_SCHEMA, SHOW_CREATE_TABLE_OUTPUT_SCHEMA,
     SHOW_CREATE_VIEW_OUTPUT_SCHEMA, show_variable_column_name,
 };
+use servers_api::error::{DataFusionSnafu, InferParameterTypesSnafu, Result};
 use session::Session;
 use session::context::QueryContextRef;
 use snafu::ResultExt;
@@ -57,7 +58,6 @@ use sql::parser::{ParseOptions, ParserContext};
 use sql::statements::statement::Statement;
 
 use crate::SqlPlan;
-use crate::error::{DataFusionSnafu, InferParameterTypesSnafu, Result};
 use crate::postgres::types::*;
 use crate::postgres::utils::convert_err;
 use crate::postgres::{PostgresServerHandlerInner, copy_in, fixtures};
@@ -471,7 +471,7 @@ impl QueryParser for DefaultQueryParser {
             }
             let first_stmt = statements.remove(0);
             let format = check_copy_to_stdout(&first_stmt);
-            (first_stmt.to_string(), format)
+            (statement_to_query(&first_stmt), format)
         } else {
             // bypass the error: it can run into error because of different
             // versions of sqlparser

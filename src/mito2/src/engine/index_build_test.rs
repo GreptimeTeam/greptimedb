@@ -919,7 +919,7 @@ async fn test_index_build_uses_physical_file_region_and_logical_manifest_region(
         .edit_region(
             target_region_id,
             RegionEdit {
-                files_to_add: source_files.clone(),
+                files_to_add: source_files.iter().cloned().map(Into::into).collect(),
                 files_to_remove: Vec::new(),
                 timestamp_ms: None,
                 compaction_time_window: None,
@@ -4006,7 +4006,7 @@ async fn test_rebuild_column_only_index_advances_zero_generation() {
         .edit_region(
             region_id,
             RegionEdit {
-                files_to_add: vec![before.clone()],
+                files_to_add: vec![before.clone().into()],
                 ..Default::default()
             },
         )
@@ -4087,7 +4087,7 @@ async fn test_compaction_without_provider_drops_historical_sketch_indexes() {
         .edit_region(
             region_id,
             RegionEdit {
-                files_to_add: inputs,
+                files_to_add: inputs.into_iter().map(Into::into).collect(),
                 ..Default::default()
             },
         )
@@ -4209,7 +4209,7 @@ async fn test_async_flush_without_sketch_provider_builds_builtin_indexes() {
         .edit_region(
             region_id,
             RegionEdit {
-                files_to_add: vec![historical.clone()],
+                files_to_add: vec![historical.clone().into()],
                 ..Default::default()
             },
         )
@@ -4365,7 +4365,7 @@ async fn test_targeted_rebuild_drops_unconfigured_sketch_metadata() {
         .edit_region(
             region_id,
             RegionEdit {
-                files_to_add: vec![historical.clone()],
+                files_to_add: vec![historical.clone().into()],
                 ..Default::default()
             },
         )
@@ -4385,7 +4385,7 @@ async fn test_targeted_rebuild_drops_unconfigured_sketch_metadata() {
                         crate::request::BuildIndexRequest {
                             region_id,
                             build_type: IndexBuildType::SchemaChange,
-                            file_metas: vec![file.clone()],
+                            file_metas: vec![file.clone().into()],
                             result_senders: vec![result_tx],
                         },
                     ),

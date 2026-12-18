@@ -479,7 +479,7 @@ impl SeriesIndexTask {
                     FileHandle::new(file, region.file_purger.clone()).mark_deleted();
                     return Err(error);
                 }
-                additions.push(file);
+                additions.push(file.into());
             }
             Ok(None) => indexer.abort().await,
             Err(error) => {
@@ -549,9 +549,10 @@ impl SeriesIndexTask {
         region: &MitoRegionRef,
         truncated: Option<crate::wal::EntryId>,
         metadata: &RegionMetadataRef,
-        edit: RegionEdit,
+        mut edit: RegionEdit,
         inputs: &[FileHandle],
     ) -> Result<()> {
+        region.manifest_ctx.intern_edit_partition_exprs(&mut edit);
         let handles: Vec<_> = edit
             .series_indexes_to_add
             .iter()
@@ -809,15 +810,18 @@ mod tests {
 
         let edit = RegionEdit {
             series_indexes_to_add: (0..MERGE_FAN_IN)
-                .map(|_| FileMeta {
-                    region_id,
-                    file_id: FileId::random(),
-                    file_size: 1024,
-                    time_range: (
-                        common_time::Timestamp::new_second(0),
-                        common_time::Timestamp::new_second(0),
-                    ),
-                    ..Default::default()
+                .map(|_| {
+                    FileMeta {
+                        region_id,
+                        file_id: FileId::random(),
+                        file_size: 1024,
+                        time_range: (
+                            common_time::Timestamp::new_second(0),
+                            common_time::Timestamp::new_second(0),
+                        ),
+                        ..Default::default()
+                    }
+                    .into()
                 })
                 .collect(),
             ..Default::default()

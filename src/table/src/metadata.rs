@@ -21,7 +21,7 @@ use common_catalog::consts::{
 };
 use common_macro::ToMetaBuilder;
 use common_query::AddColumnLocation;
-use datafusion_expr::TableProviderFilterPushDown;
+use datafusion_expr::{TableProviderFilterPushDown, TableType as DfTableType};
 use datatypes::error::time_index_not_widening_error;
 pub use datatypes::error::{Error as ConvertError, Result as ConvertResult};
 use datatypes::extension::json::json2_metadata_with_updated_settings;
@@ -112,12 +112,12 @@ impl std::fmt::Display for TableType {
     }
 }
 
-impl From<TableType> for datafusion::datasource::TableType {
-    fn from(t: TableType) -> datafusion::datasource::TableType {
+impl From<TableType> for DfTableType {
+    fn from(t: TableType) -> DfTableType {
         match t {
-            TableType::Base => datafusion::datasource::TableType::Base,
-            TableType::View => datafusion::datasource::TableType::View,
-            TableType::Temporary => datafusion::datasource::TableType::Temporary,
+            TableType::Base => DfTableType::Base,
+            TableType::View => DfTableType::View,
+            TableType::Temporary => DfTableType::Temporary,
         }
     }
 }
