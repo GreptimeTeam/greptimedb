@@ -19,6 +19,7 @@
 //! exclusively by the export attempt. Completion and cleanup of closed files
 //! belong to the caller's chunk protocol, not individual file completion.
 
+pub(crate) mod memory;
 pub(crate) mod writers;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -48,6 +49,7 @@ use datafusion_expr::{LogicalPlan, LogicalPlanBuilder, col, lit};
 use futures::StreamExt;
 use object_store::ObjectStore;
 use object_store::layers::WrittenBytesLayer;
+use query::options::with_bulk_once_scans;
 use session::context::QueryContextRef;
 use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::{
@@ -365,7 +367,7 @@ impl StatementExecutor {
             result = async {
                 unit.validate_table_routes(self.table_metadata_manager.table_route_manager()).await?;
                 let destination = LogicalExportDestination::new(directory, connection, &self.local_file_access, &self.remote_storage_access, packed, timer.written_bytes()).await?;
-                let output = timer.scan(self.query_engine.execute(unit.build_plan(time_range)?, query_ctx))
+                let output = timer.scan(self.query_engine.execute(unit.build_plan(time_range)?, with_bulk_once_scans(&query_ctx)))
                     .await.context(error::ExecLogicalPlanSnafu)?;
                 let stream = match output.data {
                     OutputData::Stream(stream) => stream,

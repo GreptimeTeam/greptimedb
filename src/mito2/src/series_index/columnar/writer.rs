@@ -16,8 +16,6 @@
 
 mod merge;
 
-use std::collections::HashMap;
-
 pub(crate) use merge::MergeCursor;
 
 use async_trait::async_trait;
@@ -28,7 +26,7 @@ use datatypes::arrow::array::{Array, BinaryArray, DictionaryArray};
 use datatypes::arrow::datatypes::UInt32Type;
 use datatypes::arrow::record_batch::RecordBatch;
 use mito_codec::row_converter::SparseOffsetsCache;
-use mito_codec::row_converter::sparse::SparsePrimaryKeyView;
+use mito_codec::row_converter::sparse::{COLUMN_ID_ENCODE_SIZE, SparsePrimaryKeyView};
 use object_store::{Buffer, ObjectStore};
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
@@ -45,7 +43,7 @@ use crate::series_index::columnar::{
     ColumnarSeriesFormat, Part, TimeBounds, catalog, invalid, require,
 };
 use crate::series_index::format::FormatWriter;
-use crate::series_index::identity::visit_series_labels;
+use crate::series_index::identity::{TagOrdinals, visit_series_labels};
 use crate::series_index::writer::{tag_columns, validate_metadata};
 use crate::series_index::{
     MAX_TS_COLUMN, MIN_TS_COLUMN, MetricSeriesId, ROW_COUNT_COLUMN, TSID_COLUMN,
@@ -85,8 +83,12 @@ struct SeriesBlock {
     mins: Vec<u64>,
     maxs: Vec<u64>,
     // A wide region can contain many tags that are absent from this table.
-    columns: Vec<Option<Box<DictionaryBuilder>>>,
-    decoded_bytes: usize,
+    // Map schema ordinals to a compact working set for this block.
+    slots: Vec<usize>,
+    active: Vec<usize>,
+    builders: Vec<DictionaryBuilder>,
+    // Decoded values and per-row statistics, excluding codes and null entries.
+    value_bytes: usize,
 }
 
 /// Final file statistics and layout for a columnar series index.
@@ -107,7 +109,7 @@ pub(crate) struct ColumnarWriter {
     tags: Vec<(u32, std::sync::Arc<str>)>,
     offsets: SparseOffsetsCache,
     buffer: Vec<u8>,
-    ordinals: HashMap<u32, usize>,
+    ordinals: TagOrdinals,
     last_key: Vec<u8>,
     block: SeriesBlock,
     leaves: Vec<Vec<Block>>,
@@ -157,13 +159,9 @@ impl ColumnarWriter {
                 committed: false,
                 upload: None,
             },
-            ordinals: tags
-                .iter()
-                .enumerate()
-                .map(|(i, (id, _))| (*id, i))
-                .collect(),
+            ordinals: TagOrdinals::new(tags.iter().map(|(id, _)| *id)),
             block: SeriesBlock {
-                columns: (0..tags.len()).map(|_| None).collect(),
+                slots: vec![usize::MAX; tags.len()],
                 ..Default::default()
             },
             tags,
@@ -211,9 +209,7 @@ impl ColumnarWriter {
             &self.ordinals,
             &mut self.buffer,
             |ordinal, value| {
-                block.columns[ordinal]
-                    .get_or_insert_with(Default::default)
-                    .append(row, value);
+                block.column(ordinal).append(row, value);
             },
         )?;
         block.push(view.tsid(), stats);
@@ -498,6 +494,33 @@ pub(crate) fn timestamp_values(
 }
 
 impl SeriesBlock {
+    fn column(&mut self, ordinal: usize) -> &mut DictionaryBuilder {
+        let slot = &mut self.slots[ordinal];
+        if *slot == usize::MAX {
+            *slot = self.active.len();
+            self.active.push(ordinal);
+            if *slot == self.builders.len() {
+                self.builders.push(DictionaryBuilder::default());
+            }
+        }
+        &mut self.builders[*slot]
+    }
+
+    // Each label adds at most one dictionary entry. Its column ID gives
+    // an upper bound on the label count without another scan of the key.
+    fn row_bytes(&self, key_len: usize) -> (usize, usize) {
+        let labels = self.slots.len().min(key_len / COLUMN_ID_ENCODE_SIZE);
+        let values = key_len + size_of::<[u64; 4]>() + labels * size_of::<Option<String>>();
+        // A tag first seen in this row needs codes for all preceding rows too.
+        let columns = self.slots.len().min(self.active.len() + labels);
+        let per_column = size_of::<Option<String>>() + (self.counts.len() + 1) * size_of::<u32>();
+        let projected = self
+            .value_bytes
+            .saturating_add(values)
+            .saturating_add(columns.saturating_mul(per_column));
+        (values, projected)
+    }
+
     /// Only a new exact key can split a block. The two input paths use the same
     /// encoded length so a merge and a flush make identical packing decisions.
     fn prepare_row(
@@ -507,18 +530,18 @@ impl SeriesBlock {
         table_id: u32,
         key_len: usize,
     ) -> Result<Option<EncodedBlock>> {
-        let bytes = key_len + size_of::<[u64; 4]>() + tags.len() * size_of::<Option<String>>();
+        let (values, projected) = self.row_bytes(key_len);
         let pending = if !self.counts.is_empty()
             && (self.table_id != table_id
                 || self.counts.len() >= options.block_rows
-                || self.decoded_bytes.saturating_add(bytes) > BLOCK_BYTE_BUDGET)
+                || projected > BLOCK_BYTE_BUDGET)
         {
             Some(self.encode(tags, options)?)
         } else {
             None
         };
         self.table_id = table_id;
-        self.decoded_bytes += bytes;
+        self.value_bytes = self.value_bytes.saturating_add(values);
         Ok(pending)
     }
 
@@ -582,10 +605,11 @@ impl SeriesBlock {
         }
         let mut tag_bounds = Vec::new();
         let mut scratch = Vec::new();
-        for (index, (_, name)) in tags.iter().enumerate() {
-            let Some(column) = &self.columns[index] else {
-                continue;
-            };
+        // Column descriptors must remain in schema order.
+        self.active.sort_unstable();
+        for &index in &self.active {
+            let name = &tags[index].1;
+            let column = &self.builders[self.slots[index]];
             let Some((min, max)) = column.bounds()? else {
                 continue;
             };
@@ -625,20 +649,87 @@ impl SeriesBlock {
         self.counts.clear();
         self.mins.clear();
         self.maxs.clear();
-        self.decoded_bytes = 0;
-        // Avoid retaining the sum of unrelated high-cardinality tables' peaks.
-        let mut retained = 0;
-        for slot in &mut self.columns {
-            if let Some(column) = slot {
-                let capacity = column.capacity_bytes();
-                if retained + capacity > BLOCK_BYTE_BUDGET {
-                    *slot = None;
-                } else {
-                    retained += capacity;
-                    column.clear();
-                }
-            }
+        self.value_bytes = 0;
+        self.builders.truncate(self.active.len());
+        for index in self.active.drain(..) {
+            self.slots[index] = usize::MAX;
         }
+        // Retained builders are limited to the last block's working set and byte budget.
+        let mut retained = 0;
+        self.builders.retain_mut(|builder| {
+            let capacity = builder.capacity_bytes();
+            if capacity > BLOCK_BYTE_BUDGET - retained {
+                return false;
+            }
+            retained += capacity;
+            builder.clear();
+            true
+        });
         Ok((block, chunks))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_block_charges_late_columns_for_prior_rows() {
+        let mut block = SeriesBlock {
+            slots: vec![usize::MAX; 10_000],
+            counts: vec![1; 128],
+            value_bytes: BLOCK_BYTE_BUDGET - 256 * 1024,
+            ..Default::default()
+        };
+        block.column(42).append(0, "a");
+        block.column(42).append(1, "b");
+        assert_eq!(block.active.len(), 1);
+
+        // The same sparse key fits early in a block. Later, the codes for
+        // preceding rows in the new columns exhaust the remaining budget.
+        let key_len = 128;
+        assert!(block.row_bytes(key_len).1 < BLOCK_BYTE_BUDGET);
+        block.counts.resize(4096, 1);
+        assert!(block.row_bytes(0).1 < BLOCK_BYTE_BUDGET);
+        assert!(block.row_bytes(key_len).1 > BLOCK_BYTE_BUDGET);
+    }
+
+    #[test]
+    fn active_columns_are_ordered_and_reset_between_blocks() {
+        let tags = [(1, "a".into()), (2, "b".into()), (3, "c".into())];
+        let options = ColumnarSeriesFormat::default();
+        let mut block = SeriesBlock {
+            slots: vec![usize::MAX; tags.len()],
+            ..Default::default()
+        };
+        for id in 0..2 {
+            block.tsids.push(id);
+            block.counts.push(1);
+            block.mins.push(0);
+            block.maxs.push(0);
+        }
+        block.column(2).append(0, "first");
+        block.column(0).append(1, "late");
+        let (encoded, _) = block.encode(&tags, &options).unwrap();
+        assert_eq!(encoded.columns.len(), 6);
+        assert_eq!(encoded.columns[4].ordinal, Some(0));
+        assert_eq!(encoded.columns[4].null_count, 1);
+        assert_eq!(encoded.columns[5].ordinal, Some(2));
+        assert!(block.active.is_empty());
+        assert!(block.slots.iter().all(|&slot| slot == usize::MAX));
+
+        block.tsids.push(3);
+        block.counts.push(1);
+        block.mins.push(0);
+        block.maxs.push(0);
+        block.column(1).append(0, "new");
+        let (encoded, _) = block.encode(&tags, &options).unwrap();
+        assert_eq!(encoded.columns.len(), 5);
+        assert_eq!(encoded.columns[4].ordinal, Some(1));
+        assert_eq!(encoded.columns[4].null_count, 0);
+        assert_eq!(
+            encoded.columns[4].bounds,
+            Some(("new".into(), "new".into()))
+        );
     }
 }
