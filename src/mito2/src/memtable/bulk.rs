@@ -69,7 +69,6 @@ use crate::memtable::{
 };
 use crate::read::flat_dedup::{FlatDedupIterator, FlatLastNonNull, FlatLastRow};
 use crate::read::flat_merge::FlatMergeIterator;
-use crate::read::scan_region::PredicateGroup;
 use crate::region::options::MergeMode;
 use crate::sst::parquet::flat_format::field_column_start;
 use crate::sst::parquet::{DEFAULT_ROW_GROUP_SIZE, row_group_size_for};
@@ -3535,7 +3534,7 @@ mod tests {
         memtable.set_unordered_part_threshold(10);
         memtable.set_unordered_part_compact_threshold(usize::MAX);
 
-        let encode_key = |k0: &str, k1: u32| -> Result<bytes::Bytes> {
+        let encode_key = |k0: &str, k1: u32| -> WhateverResult<bytes::Bytes> {
             let mut encoded = Vec::new();
             codec.encode_values(
                 &[(0, Value::from(k0)), (1, Value::UInt32(k1))],
