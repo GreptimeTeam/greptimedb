@@ -276,14 +276,13 @@ fn hec_event_to_map(
 
 /// Retags `Field` columns to `Tag` per table (identity makes everything a Field) so the
 /// insert path adds them to the primary key. Tags are scoped by table name so a batch
-/// targeting multiple tables can't cross-promote a same-named field. Identity-only:
-/// rebuilds under the default opt.
+/// targeting multiple tables can't cross-promote a same-named field. Identity-only.
+/// Requests stay under their own ContextOpt so per-event hints (ttl, skip_wal, ...) survive.
 fn apply_tag_columns(
-    ctx_req: ContextReq,
+    mut ctx_req: ContextReq,
     tag_columns: &HashMap<String, HashSet<String>>,
 ) -> ContextReq {
-    let mut reqs = ctx_req.all_req().collect::<Vec<_>>();
-    for req in &mut reqs {
+    for req in ctx_req.all_req_mut() {
         let Some(rows) = req.rows.as_mut() else {
             continue;
         };
@@ -296,7 +295,7 @@ fn apply_tag_columns(
             }
         }
     }
-    ContextReq::default_opt_with_reqs(reqs)
+    ctx_req
 }
 
 /// Coerces a Splunk `index` into a valid table name (`NAME_PATTERN`); `None` if empty.
@@ -1110,6 +1109,49 @@ mod tests {
             Some(VrlValue::Timestamp(dt)) if dt.timestamp() == 1781714234
         ));
         assert!(matches!(m.get("event"), Some(VrlValue::Bytes(_)))); // event is a string
+    }
+
+    #[test]
+    fn tag_promotion_keeps_per_request_hints() {
+        use api::v1::{ColumnDataType, ColumnSchema, RowInsertRequest, Rows};
+        use pipeline::ContextOpt;
+        use table::requests::TTL_KEY;
+
+        // Identity turns a `greptime_ttl` event key into a non-default ContextOpt.
+        let mut hints = VrlValue::Object(BTreeMap::from([(
+            KeyString::from("greptime_ttl"),
+            VrlValue::Bytes("7d".into()),
+        )]));
+        let opt = ContextOpt::from_pipeline_map_to_opt(&mut hints).unwrap();
+        let mut ctx_req = ContextReq::default();
+        ctx_req.add_row(
+            &opt,
+            RowInsertRequest {
+                table_name: "a".to_string(),
+                rows: Some(Rows {
+                    schema: vec![ColumnSchema {
+                        column_name: "host".to_string(),
+                        datatype: ColumnDataType::String as i32,
+                        semantic_type: SemanticType::Field as i32,
+                        datatype_extension: None,
+                        options: None,
+                    }],
+                    rows: vec![],
+                }),
+            },
+        );
+        let tags = HashMap::from([("a".to_string(), HashSet::from(["host".to_string()]))]);
+
+        let out = apply_tag_columns(ctx_req, &tags);
+
+        let batches = out
+            .as_req_iter(Arc::new(QueryContext::with("greptime", "public")))
+            .collect::<Vec<_>>();
+        assert_eq!(batches.len(), 1);
+        let (ctx, reqs) = &batches[0];
+        assert_eq!(ctx.extension(TTL_KEY), Some("7d"));
+        let host = &reqs.inserts[0].rows.as_ref().unwrap().schema[0];
+        assert_eq!(host.semantic_type, SemanticType::Tag as i32);
     }
 
     #[test]
