@@ -88,7 +88,7 @@ fn invalid(reason: impl Into<String>) -> Error {
 /// Errors are shared too: a failed execution must not restart discovery in another partition.
 #[derive(Default)]
 pub(crate) struct Preparation {
-    source: OnceCell<std::result::Result<Arc<ColumnarPreparedSource>, Arc<Error>>>,
+    source: OnceCell<std::result::Result<Arc<PreparedData>, Arc<Error>>>,
 }
 
 impl Preparation {
@@ -99,11 +99,8 @@ impl Preparation {
         metrics: PartitionMetrics,
         scan_pool: Arc<dyn MemoryPool>,
     ) -> Result<Arc<ColumnarPreparedSource>> {
-        let mut acquire = PreparationMetrics::for_scan(Some(&metrics));
-        let timer = columnar_timer(&mut acquire.data.columnar_prepare_acquire_wall);
-        let result = self
-            .source
-            .get_or_init(|| async {
+        let source = self
+            .acquire(metrics, |metrics| {
                 let raw = RawScanPreparation {
                     schema: Arc::new(datatypes::series::samples::SeriesSchema {
                         fields: Vec::new().into(),
@@ -112,31 +109,20 @@ impl Preparation {
                     fields: Vec::new(),
                     predicates: Vec::new(),
                 };
-                ColumnarPreparedSource::prepare(
+                PreparedData::prepare(
                     context,
                     ranges,
                     RawLabelSource::Explicit,
                     raw,
-                    metrics.clone(),
+                    metrics,
                     scan_pool,
                 )
-                .await
-                .map(Arc::new)
-                .map_err(Arc::new)
             })
-            .await;
-        drop(timer);
-        let source = result
-            .as_ref()
-            .map_err(|error| crate::error::ScanSeriesSnafu.into_error(error.clone()))?;
-        if !matches!(source.labels, RawLabelSource::Explicit) {
+            .await?;
+        if !matches!(source.data.labels, RawLabelSource::Explicit) {
             return Err(invalid("cannot change prepared output representation"));
         }
-        // The OnceCell shares candidates and readers, but each caller owns its metrics.
-        Ok(Arc::new(ColumnarPreparedSource {
-            metrics,
-            ..source.as_ref().clone()
-        }))
+        Ok(source)
     }
 
     pub(crate) async fn prepare(
@@ -148,41 +134,47 @@ impl Preparation {
         metrics: PartitionMetrics,
         scan_pool: Arc<dyn MemoryPool>,
     ) -> std::result::Result<Arc<dyn PreparedSeriesSource>, BoxedError> {
-        // Per caller, including time awaiting another partition's shared preparation.
-        // This overlaps prepare_wall and must not be added to its component timings.
         metrics.on_first_poll();
         let expected = labels.clone();
-        let mut acquire = PreparationMetrics::for_scan(Some(&metrics));
-        let timer = columnar_timer(&mut acquire.data.columnar_prepare_acquire_wall);
-        let result = self
-            .source
-            .get_or_init(|| async {
-                ColumnarPreparedSource::prepare(
-                    context,
-                    ranges,
-                    labels,
-                    raw,
-                    metrics.clone(),
-                    scan_pool,
-                )
-                .await
-                .map(Arc::new)
-                .map_err(Arc::new)
+        let source = self
+            .acquire(metrics, |metrics| {
+                PreparedData::prepare(context, ranges, labels, raw, metrics, scan_pool)
             })
-            .await;
-        drop(timer);
-        let source = result.as_ref().map_err(|error| {
-            BoxedError::new(crate::error::ScanSeriesSnafu.into_error(error.clone()))
-        })?;
-        if !same_labels(&source.labels, &expected) {
+            .await
+            .map_err(BoxedError::new)?;
+        if !same_labels(&source.data.labels, &expected) {
             return Err(BoxedError::new(invalid(
                 "label binding changed after series preparation",
             )));
         }
-        // The OnceCell shares candidates and readers, but each caller owns its metrics.
+        Ok(source)
+    }
+
+    async fn acquire<F>(
+        &self,
+        metrics: PartitionMetrics,
+        prepare: impl FnOnce(PartitionMetrics) -> F,
+    ) -> Result<Arc<ColumnarPreparedSource>>
+    where
+        F: Future<Output = Result<PreparedData>>,
+    {
+        // Acquisition includes waiting for another partition's discovery.
+        let mut acquire = PreparationMetrics::for_scan(Some(&metrics));
+        let _timer = columnar_timer(&mut acquire.data.columnar_prepare_acquire_wall);
+        let data = self
+            .source
+            .get_or_init(|| async {
+                prepare(metrics.clone())
+                    .await
+                    .map(Arc::new)
+                    .map_err(Arc::new)
+            })
+            .await
+            .as_ref()
+            .map_err(|error| crate::error::ScanSeriesSnafu.into_error(error.clone()))?;
         Ok(Arc::new(ColumnarPreparedSource {
+            data: data.clone(),
             metrics,
-            ..source.as_ref().clone()
         }))
     }
 }
@@ -317,8 +309,14 @@ impl Candidate {
     }
 }
 
-#[derive(Clone)]
 pub(crate) struct ColumnarPreparedSource {
+    data: Arc<PreparedData>,
+    metrics: PartitionMetrics,
+}
+
+/// Discovery results shared by all partitions of one execution.
+#[derive(Clone)]
+struct PreparedData {
     context: Arc<StreamContext>,
     labels: RawLabelSource,
     raw: Arc<RawScanPreparation>,
@@ -329,7 +327,6 @@ pub(crate) struct ColumnarPreparedSource {
     sample_partition: Option<Arc<SamplePartitionFilter>>,
     candidates: Arc<Vec<Candidate>>,
     samples: Arc<Vec<PreparedSamplesSource>>,
-    metrics: PartitionMetrics,
     scan_pool: Arc<dyn MemoryPool>,
     // Readers retain this reservation with the candidate set.
     reservation: Arc<MemoryReservation>,
@@ -349,7 +346,7 @@ pub(crate) struct SeriesDiscovery {
     covered_samples: Vec<(FileTimeRange, usize)>,
 }
 
-impl ColumnarPreparedSource {
+impl PreparedData {
     async fn prepare(
         context: Arc<StreamContext>,
         ranges: Vec<PartitionRange>,
@@ -808,7 +805,6 @@ impl ColumnarPreparedSource {
             sample_partition: sample_partition.map(Arc::new),
             candidates: Arc::new(candidates),
             samples: Arc::new(samples),
-            metrics,
             scan_pool,
             reservation: Arc::new(reservation),
         })
@@ -838,16 +834,20 @@ enum PreparedOutput {
 
 impl ColumnarPreparedSource {
     pub(crate) fn read_batches(&self, range: Range<usize>) -> Result<BoxedRecordBatchStream> {
-        Ok(Box::pin(self.read_output(range, false)?.and_then(
-            |output| async move {
-                match output {
-                    PreparedOutput::Flat(batch) => Ok(batch),
-                    PreparedOutput::Raw(_) => Err(invalid("expected prepared flat output")),
-                }
-            },
-        )))
+        Ok(Box::pin(
+            self.data
+                .read_output(range, false, self.metrics.clone())?
+                .and_then(|output| async move {
+                    match output {
+                        PreparedOutput::Flat(batch) => Ok(batch),
+                        PreparedOutput::Raw(_) => Err(invalid("expected prepared flat output")),
+                    }
+                }),
+        ))
     }
+}
 
+impl PreparedData {
     fn direct_raw_output(&self) -> bool {
         let input = &self.context.input;
         !matches!(self.labels, RawLabelSource::Explicit)
@@ -931,6 +931,7 @@ impl ColumnarPreparedSource {
         &self,
         range: Range<usize>,
         direct_raw: bool,
+        metrics: PartitionMetrics,
     ) -> Result<BoxStream<'static, Result<PreparedOutput>>> {
         if range.start > range.end || range.end > self.candidates.len() {
             return Err(invalid("series range out of bounds"));
@@ -939,7 +940,6 @@ impl ColumnarPreparedSource {
         let sample_schema = self.sample_schema.clone();
         let candidates = self.candidates.clone();
         let samples = self.samples.clone();
-        let metrics = self.metrics.clone();
         let reservation = self.reservation.clone();
         let scan_pool = self.scan_pool.clone();
         let field_column_start = self.merge_field_start;
@@ -1190,13 +1190,14 @@ impl ColumnarPreparedSource {
 
 impl PreparedSeriesSource for ColumnarPreparedSource {
     fn num_series(&self) -> usize {
-        self.candidates.len()
+        self.data.candidates.len()
     }
     fn label_source(&self) -> &RawLabelSource {
-        &self.labels
+        &self.data.labels
     }
     fn series_info(&self, ordinal: usize) -> std::result::Result<SeriesInfo, BoxedError> {
         let candidate = self
+            .data
             .candidates
             .get(ordinal)
             .ok_or_else(|| BoxedError::new(invalid("series ordinal out of bounds")))?;
@@ -1209,8 +1210,11 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
         &self,
         range: Range<usize>,
     ) -> std::result::Result<SendableRawSeriesStream, BoxedError> {
-        let direct = self.direct_raw_output();
-        let mut output = self.read_output(range, direct).map_err(BoxedError::new)?;
+        let direct = self.data.direct_raw_output();
+        let mut output = self
+            .data
+            .read_output(range, direct, self.metrics.clone())
+            .map_err(BoxedError::new)?;
         let stream = if direct {
             let chunks = output.map(|item| match item.map_err(BoxedError::new)? {
                 PreparedOutput::Raw(chunk) => Ok(chunk),
@@ -1219,8 +1223,8 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
                 }
             });
             raw::from_stream(
-                self.raw.schema.clone(),
-                self.labels.clone(),
+                self.data.raw.schema.clone(),
+                self.data.labels.clone(),
                 SeriesOrdering::KeyThenTime,
                 false,
                 Box::pin(chunks),
@@ -1237,31 +1241,31 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
             let convert_cost = self.metrics.convert_cost();
             raw::make_stream(
                 Box::pin(stream),
-                self.raw.schema.clone(),
-                self.labels.clone(),
-                self.raw.fields.clone(),
+                self.data.raw.schema.clone(),
+                self.data.labels.clone(),
+                self.data.raw.fields.clone(),
                 move |cost| convert_cost.add_duration(cost),
-                self.raw.predicates.clone(),
+                self.data.raw.predicates.clone(),
                 SeriesOrdering::KeyThenTime,
-                self.context.input.append_mode,
+                self.data.context.input.append_mode,
             )
         };
         let stream = raw::from_stream(
-            self.raw.schema.clone(),
-            self.labels.clone(),
+            self.data.raw.schema.clone(),
+            self.data.labels.clone(),
             SeriesOrdering::KeyThenTime,
-            self.sample_schema.is_some(),
+            self.data.sample_schema.is_some(),
             measure_output(
                 std::future::ready(Ok(stream)),
                 self.metrics.clone(),
                 |chunk| chunk.time.len(),
             ),
         );
-        if self.sample_schema.is_none() {
+        if self.data.sample_schema.is_none() {
             return Ok(stream);
         }
-        let candidates = self.candidates.clone();
-        let reservation = self.reservation.clone();
+        let candidates = self.data.candidates.clone();
+        let reservation = self.data.reservation.clone();
         Ok(raw::with_series_labels(stream, move |key| {
             // The resolver can outlive the exhausted sample stream.
             let _reservation = &reservation;
@@ -1822,7 +1826,7 @@ pub(crate) fn scan_batches(
         let source = preparation
             .prepare_batches(context, ranges, metrics, scan_pool)
             .await?;
-        let n = source.candidates.len() as u128;
+        let n = source.num_series() as u128;
         let start = (n * partition as u128 / partitions as u128) as usize;
         let end = (n * (partition + 1) as u128 / partitions as u128) as usize;
         source.read_batches(start..end)

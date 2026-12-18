@@ -486,18 +486,7 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
     assert_eq!(Some(discovery), recorded.elapsed_compute());
     let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
     let requests = Arc::new(Mutex::new(Vec::new()));
-    let source = ColumnarPreparedSource {
-        dedup_append_raw: false,
-        sample_partition: None,
-        scan_pool: source.scan_pool.clone(),
-        merge_field_start: 0,
-        context: source.context.clone(),
-        labels: source.labels.clone(),
-        raw: source.raw.clone(),
-        sample_schema: source.sample_schema.clone(),
-        candidates: source.candidates.clone(),
-        metrics: source.metrics.clone(),
-        reservation: source.reservation.clone(),
+    let data = PreparedData {
         samples: Arc::new(
             source
                 .samples
@@ -511,8 +500,20 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
                 })
                 .collect(),
         ),
+        ..source.as_ref().clone()
     };
-    assert!(!source.direct_raw_output());
+    assert!(!data.direct_raw_output());
+    let metrics = ExecutionPlanMetricsSet::new();
+    let source = ColumnarPreparedSource {
+        data: Arc::new(data),
+        metrics: crate::read::series_scan::new_partition_metrics(
+            &scan.stream_ctx,
+            ctx.explain_verbose,
+            &metrics,
+            0,
+            &scan.metrics_list,
+        ),
+    };
     let stream = source.read_series(0..source.num_series()).unwrap();
     assert!(requests.lock().unwrap().is_empty());
     let result = stream.try_collect::<Vec<_>>().await.unwrap();
@@ -535,9 +536,10 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
     );
     {
         let requests = requests.lock().unwrap();
-        assert_eq!(source.samples.len(), requests.len());
+        assert_eq!(source.data.samples.len(), requests.len());
         // All sample readers share the exact selection and its derived coarse keys.
         let keys = source
+            .data
             .candidates
             .iter()
             .map(|c| c.key.bytes().to_vec())
@@ -1243,22 +1245,23 @@ async fn overlapping_indexes_retain_only_new_label_rows() {
     build(&engine, &region).await;
     assert!(region.version().ssts.series_indexes().len() >= 2);
     let scan = scanner(&region);
-    scan.prepare_series(
-        &QueryScanContext::default(),
-        &ExecutionPlanMetricsSet::new(),
-        &labels(scan.metadata()),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let source = scan
+        .prepare_series(
+            &QueryScanContext::default(),
+            &ExecutionPlanMetricsSet::new(),
+            &labels(scan.metadata()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
     let prepared = scan.prepared.source.get().unwrap().as_ref().unwrap();
     assert_eq!(34, prepared.candidates.len());
     // Duplicate rows from an overlapping index are dropped before labels are retained, so no
     // series keeps the same timestamp twice. Asserted on this preparation's own rows instead of
     // on the process-global counters: concurrent preparations in the same process move those
     // counters too, which made a delta comparison fail under parallel test runs.
-    let chunks = prepared
-        .read_series(0..prepared.num_series())
+    let chunks = source
+        .read_series(0..source.num_series())
         .unwrap()
         .try_collect::<Vec<_>>()
         .await
@@ -1325,14 +1328,16 @@ async fn overlapping_indexes_keep_colliding_physical_tags(#[case] mixed: bool) {
         // The conflict is in an unbound physical tag, which must still be checked.
         *logical_tags = logical_tags[..1].to_vec().into();
     }
-    scan.prepare_series(
-        &QueryScanContext::default(),
-        &ExecutionPlanMetricsSet::new(),
-        &binding,
-    )
-    .await
-    .expect("one tsid with two label sets prepares as two series");
-    let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
+    let source = scan
+        .prepare_series(
+            &QueryScanContext::default(),
+            &ExecutionPlanMetricsSet::new(),
+            &binding,
+        )
+        .await
+        .expect("one tsid with two label sets prepares as two series")
+        .unwrap();
+    let data = scan.prepared.source.get().unwrap().as_ref().unwrap();
     // Same `(table_id, tsid)`, different physical tags: two series, never one merged row.
     assert_eq!(2, source.num_series());
     let keys: HashSet<Vec<u8>> = (0..source.num_series())
@@ -1347,7 +1352,7 @@ async fn overlapping_indexes_keep_colliding_physical_tags(#[case] mixed: bool) {
         .unwrap();
     // The differing physical tag is unbound here, so only the exact key separates the
     // two candidates; the previous code compared labels and failed preparation.
-    let identities: HashSet<Vec<u8>> = source
+    let identities: HashSet<Vec<u8>> = data
         .candidates
         .iter()
         .map(|candidate| candidate.key.bytes().to_vec())
@@ -1430,11 +1435,11 @@ async fn colliding_tsids_isolate_samples_and_labels_per_candidate() {
     let ctx = QueryScanContext::default();
     let metrics = ExecutionPlanMetricsSet::new();
     let binding = labels(scan.metadata());
-    scan.prepare_series(&ctx, &metrics, &binding)
+    let source = scan
+        .prepare_series(&ctx, &metrics, &binding)
         .await
         .unwrap()
         .unwrap();
-    let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
     assert_eq!(3, source.num_series(), "both colliding series must survive");
     let mut value_sets = Vec::new();
     for ordinal in 0..source.num_series() {
@@ -1471,11 +1476,11 @@ async fn colliding_tsids_isolate_samples_and_labels_per_candidate() {
         ),
     );
     let binding = labels(scan.metadata());
-    scan.prepare_series(&ctx, &metrics, &binding)
+    let source = scan
+        .prepare_series(&ctx, &metrics, &binding)
         .await
         .unwrap()
         .unwrap();
-    let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
     assert_eq!(1, source.num_series());
     let chunks = source
         .read_series(0..source.num_series())
@@ -1521,11 +1526,11 @@ async fn long_keys_prepare_and_read() {
     let ctx = QueryScanContext::default();
     let metrics = ExecutionPlanMetricsSet::new();
     let binding = labels(scan.metadata());
-    scan.prepare_series(&ctx, &metrics, &binding)
+    let source = scan
+        .prepare_series(&ctx, &metrics, &binding)
         .await
         .unwrap()
         .unwrap();
-    let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
     // The fixture's own series prepare beside this one; the long key must survive preparation
     // byte for byte and own its samples. The identity is the stored key itself, not a
     // region-qualified form, so fragments of a series in other regions report the same one.
@@ -1759,10 +1764,12 @@ async fn batch_scan_excludes_shared_discovery_wait() {
     let discovery = owner.sum_by_name("build_parts_cost").unwrap().as_usize();
     assert!(discovery > 0);
     assert!(owner.sum_by_name("scan_cost").unwrap().as_usize() >= discovery);
-    assert_eq!(
-        0,
-        waiter.sum_by_name("build_parts_cost").unwrap().as_usize()
-    );
+    // DataFusion rounds zero up to one nanosecond when aggregating timers.
+    let build = waiter
+        .iter()
+        .find(|m| m.value().name() == "build_parts_cost")
+        .unwrap();
+    assert_eq!(0, build.value().as_usize());
     let scan_cost = waiter.sum_by_name("scan_cost").unwrap().as_usize();
     assert!(
         scan_cost <= output.as_nanos() as usize,
