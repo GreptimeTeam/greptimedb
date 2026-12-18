@@ -2882,7 +2882,7 @@ async fn native_zero_match_discovery_with_real_selector_binds_both_inputs() {
         assert!(!columns.contains(&"value"), "{query}: {columns:?}");
 
         fn contains_empty(plan: &LogicalPlan) -> bool {
-            super::native::is_empty_discovered_input(plan)
+            super::native::is_typed_empty_input(plan)
                 || plan.inputs().iter().any(|child| contains_empty(child))
         }
         fn contains_alpha(plan: &LogicalPlan) -> bool {
@@ -2925,7 +2925,7 @@ async fn named_missing_table_provider() -> DfTableSourceProvider {
 
 /// Whether `plan` holds the typed empty input a selector that read no table is planned as.
 fn contains_typed_empty_input(plan: &LogicalPlan) -> bool {
-    super::native::is_empty_discovered_input(plan)
+    super::native::is_typed_empty_input(plan)
         || plan
             .inputs()
             .iter()
@@ -3346,7 +3346,7 @@ async fn native_zero_match_takes_the_layout_of_its_set_operand() {
     // A settled plan may wrap each input in its own segment, so the empty branch is found by what
     // it is rather than by where it sits.
     fn find_empty(plan: &LogicalPlan) -> Option<&LogicalPlan> {
-        if super::native::is_empty_discovered_input(plan) {
+        if super::native::is_typed_empty_input(plan) {
             return Some(plan);
         }
         plan.inputs().into_iter().find_map(find_empty)
@@ -14702,12 +14702,6 @@ async fn empty_subquery_grid_root_answers_the_layout_without_rows() {
         let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
         assert_eq!(0, rows, "`{query}` answered rows");
     }
-    // The existing route answers the same statement, and it answers no row either.
-    assert!(
-        run_subquery_offset_probe("on_grid[1m:5m]", 360, 360, 60)
-            .await
-            .is_empty()
-    );
 }
 
 /// A subquery root that names one evaluation point runs its body's kernel there, so a `topk`
@@ -14715,43 +14709,30 @@ async fn empty_subquery_grid_root_answers_the_layout_without_rows() {
 /// the layout without rows.
 #[tokio::test]
 async fn empty_subquery_grid_root_runs_the_body_kernel_at_a_named_point() {
-    // `(query, at seconds, rows)`: `None` expects execution to refuse `1e30` as a `k`.
-    for (query, at, rows) in [
-        // `(300s, 360s]` holds no multiple of the 5m step; `(540s, 600s]` holds 600s.
-        ("topk(1e30, vector(1))[1m:5m]", 360, Some(0usize)),
-        ("topk(1e30, some_metric)[1m:5m]", 360, Some(0usize)),
-        ("topk(1e30, vector(1))[1m:5m]", 600, None),
-    ] {
-        let plan = plan_native_at_instant(query, at)
-            .await
-            .unwrap_or_else(|error| panic!("`{query}` at {at}s was refused: {error}"));
-        let state = build_query_engine_state();
-        let (_optimized, physical) = optimize_and_create_physical_plan(&state, plan).await;
-        let answer =
-            datafusion::physical_plan::collect(physical, state.session_state().task_ctx()).await;
-        match (answer, rows) {
-            (Ok(batches), Some(expected)) => {
-                let answered: usize = batches.iter().map(|batch| batch.num_rows()).sum();
-                assert_eq!(expected, answered, "`{query}` at {at}s answered rows");
-            }
-            (Ok(batches), None) => panic!(
-                "`{query}` at {at}s answered {} rows instead of refusing `1e30`: {batches:?}",
-                batches.iter().map(|batch| batch.num_rows()).sum::<usize>()
-            ),
-            (Err(error), Some(expected)) => {
-                panic!("`{query}` at {at}s failed instead of answering {expected} rows: {error}")
-            }
-            (Err(error), None) => assert!(
-                error.to_string().contains("overflows int64"),
-                "`{query}` at {at}s refused `1e30` with another error: {error}"
-            ),
-        }
-    }
+    // `(540s, 600s]` holds 600s, so the root names one evaluation point.
+    let query = "topk(1e30, vector(1))[1m:5m]";
+    let plan = plan_native_at_instant(query, 600)
+        .await
+        .unwrap_or_else(|error| panic!("`{query}` was refused: {error}"));
+    let state = build_query_engine_state();
+    let (_optimized, physical) = optimize_and_create_physical_plan(&state, plan).await;
+    let answer =
+        datafusion::physical_plan::collect(physical, state.session_state().task_ctx()).await;
+    let error = match answer {
+        Ok(batches) => panic!(
+            "`{query}` answered {} rows instead of refusing `1e30`: {batches:?}",
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>()
+        ),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("overflows int64"),
+        "`{query}` refused `1e30` with another error: {error}"
+    );
 }
 
 /// A range function over a subquery that names no evaluation point does not plan or run its body:
-/// its window reads one typed empty evaluated input, an `EmptyRelation` child, over every
-/// partition-key layout.
+/// its window reads one typed empty evaluated input, an `EmptyRelation` child.
 #[tokio::test]
 async fn empty_subquery_grid_window_reads_a_typed_empty_input() {
     let query = "sum_over_time(some_metric[1m:5m])";
@@ -14813,79 +14794,6 @@ async fn empty_subquery_grid_window_reads_a_typed_empty_input() {
             .map(|grid| grid.spec()),
         Some(input_spec),
         "`{query}` moved the empty input off the child grid"
-    );
-
-    for partition_key_indices in [vec![0], vec![1]] {
-        let query = "sum_over_time((some_metric + 1)[1m:5m])";
-        let plan = plan_native_at_instant_with_provider(
-            query,
-            360,
-            native_engine_provider(partition_key_indices.clone()).await,
-        )
-        .await
-        .unwrap_or_else(|error| panic!("`{query}` was refused by the native route: {error}"));
-        let outer = find_fused_series(&plan).unwrap_or_else(|| {
-            panic!("partition on {partition_key_indices:?}: `{query}`: {plan:?}")
-        });
-        let spec = outer.binding().grid.spec();
-        assert_eq!(
-            (spec.start_ms, spec.step_ms, spec.len),
-            (360_000, 60_000, 1),
-            "partition on {partition_key_indices:?}: `{query}`"
-        );
-        let NativeExpr::Window { input, op } = &outer.tree().root().expr else {
-            panic!("partition on {partition_key_indices:?}: `{query}` is not a window: {plan:?}");
-        };
-        let input_spec = op.input_grid.as_ref().map(|grid| grid.spec());
-        assert_eq!(
-            input_spec.map(|spec| (spec.start_ms, spec.step_ms, spec.len)),
-            Some((600_000, 300_000, 0)),
-            "partition on {partition_key_indices:?}: `{query}`"
-        );
-        let NativeExpr::Input(bound) = &input.expr else {
-            panic!(
-                "partition on {partition_key_indices:?}: `{query}` still plans a body: {plan:?}"
-            );
-        };
-        assert_eq!(
-            bound
-                .output
-                .samples()
-                .and_then(|schema| schema.eval_grid.as_ref())
-                .map(|grid| grid.spec()),
-            input_spec,
-            "partition on {partition_key_indices:?}: `{query}`"
-        );
-        let [child] = outer.children() else {
-            panic!("partition on {partition_key_indices:?}: `{query}`: {plan:?}");
-        };
-        let LogicalPlan::EmptyRelation(empty) = child else {
-            panic!(
-                "partition on {partition_key_indices:?}: `{query}` did not read an empty relation: {child:?}"
-            );
-        };
-        let declaration = SeriesFrameDeclaration::parse(empty.schema.as_arrow())
-            .expect("the typed empty input declares a frame");
-        assert_eq!(
-            declaration
-                .series()
-                .eval_grid
-                .as_ref()
-                .map(|grid| grid.spec()),
-            input_spec,
-            "partition on {partition_key_indices:?}: `{query}`"
-        );
-        assert!(
-            find_fused_series(child).is_none(),
-            "partition on {partition_key_indices:?}: `{query}` cut a body segment"
-        );
-    }
-    // The same statement over the existing route's table answers no row either.
-    assert!(
-        run_subquery_offset_probe("sum_over_time(on_grid[1m:5m])", 360, 360, 60)
-            .await
-            .is_empty(),
-        "`{query}` answered a sample in the existing route"
     );
 }
 

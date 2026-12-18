@@ -1414,7 +1414,10 @@ impl RangeEvaluator {
             )
         });
         let spec = self.grid.spec();
-        let ends = self.points_read() as i128;
+        let ends = match self.replay {
+            Replay::PerPoint => i128::from(spec.len),
+            Replay::Once | Replay::EveryPoint => 1,
+        };
         let (start, step) = (i128::from(spec.start_ms), i128::from(spec.step_ms));
         let lowest = i128::from(timestamp) - after;
         let highest = i128::from(timestamp) + i128::from(self.window.range_ms) + before;
@@ -1661,8 +1664,8 @@ impl RangeEvaluator {
         Ok(())
     }
 
-    /// The number of leading grid points whose windows are read; an anchored selector reads only
-    /// the first.
+    /// The number of leading grid points whose windows are read; an anchored selector reads
+    /// only the first.
     fn points_read(&self) -> usize {
         match self.replay {
             Replay::PerPoint => self.grid.spec().len as usize,
