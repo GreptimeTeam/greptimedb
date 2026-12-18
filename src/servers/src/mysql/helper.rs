@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::ops::ControlFlow;
-use std::time::Duration;
 
 use chrono::{NaiveDate, NaiveDateTime};
 use common_query::prelude::ScalarValue;
@@ -213,11 +212,60 @@ pub fn convert_value(
             }
             .fail(),
         },
-        ValueInner::Time(_) => Ok(ScalarValue::Time64Nanosecond(Some(narrow_int(
-            Duration::from(param.value).as_nanos(),
-            t,
-        )?))),
+        ValueInner::Time(b) => time_to_scalar_value(b, t),
     }
+}
+
+fn time_to_scalar_value(bytes: &[u8], t: &ConcreteDataType) -> Result<ScalarValue> {
+    let micros = time_param_micros(bytes)?;
+    let nanos = (micros >= 0)
+        .then(|| micros.checked_mul(1_000))
+        .flatten()
+        .ok_or_else(|| {
+            error::InvalidParameterSnafu {
+                reason: format!(
+                    "TIME parameter of {micros} microseconds is out of range for {}",
+                    t.name()
+                ),
+            }
+            .build()
+        })?;
+    Ok(ScalarValue::Time64Nanosecond(Some(nanos)))
+}
+
+/// Decodes a binary-protocol TIME parameter into signed microseconds.
+///
+/// opensrv's `Duration::from(Value)` is not used: it panics on negative values and on
+/// malformed lengths.
+pub(crate) fn time_param_micros(bytes: &[u8]) -> Result<i64> {
+    let (negative, days, hms, micros) = match *bytes {
+        [] => return Ok(0),
+        [neg, d0, d1, d2, d3, h, m, s] => (neg != 0, [d0, d1, d2, d3], [h, m, s], 0),
+        [neg, d0, d1, d2, d3, h, m, s, u0, u1, u2, u3] => (
+            neg != 0,
+            [d0, d1, d2, d3],
+            [h, m, s],
+            u32::from_le_bytes([u0, u1, u2, u3]),
+        ),
+        _ => {
+            return error::MysqlValueConversionSnafu {
+                err_msg: format!("invalid TIME parameter length {}", bytes.len()),
+            }
+            .fail();
+        }
+    };
+    let [h, m, s] = hms.map(i64::from);
+    let seconds = i64::from(u32::from_le_bytes(days)) * 86_400 + h * 3_600 + m * 60 + s;
+    let micros = seconds
+        .checked_mul(1_000_000)
+        .and_then(|v| v.checked_add(i64::from(micros)))
+        .ok_or_else(|| {
+            error::MysqlValueConversionSnafu {
+                err_msg: format!("TIME parameter {bytes:?} is out of range"),
+            }
+            .build()
+        })?;
+    Ok(if negative { -micros } else { micros })
 }
 
 fn narrow_int<S, T>(value: S, t: &ConcreteDataType) -> Result<T>
@@ -433,6 +481,21 @@ mod tests {
                 "{f} -> {t:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_time_param_to_time64() {
+        let t = ConcreteDataType::time_nanosecond_datatype();
+        // 1 day 02:03:04.500000, then the same value negated.
+        let positive = [0, 1, 0, 0, 0, 2, 3, 4, 0x20, 0xa1, 0x07, 0];
+        let negative = [1, 1, 0, 0, 0, 2, 3, 4, 0x20, 0xa1, 0x07, 0];
+        let micros = (26 * 3600 + 3 * 60 + 4) * 1_000_000 + 500_000;
+        assert_eq!(
+            ScalarValue::Time64Nanosecond(Some(micros * 1000)),
+            time_to_scalar_value(&positive, &t).unwrap()
+        );
+        assert!(time_to_scalar_value(&negative, &t).is_err());
+        assert!(time_to_scalar_value(&[0; 5], &t).is_err());
     }
 
     #[test]
