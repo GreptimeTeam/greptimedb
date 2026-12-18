@@ -48,7 +48,7 @@ use store_api::region_request::{
     RegionCompactRequest, RegionCreateRequest, RegionFlushRequest, RegionRequest,
     RegionTruncateRequest, SetIndexOption,
 };
-use store_api::storage::{RegionId, ScanRequest};
+use store_api::storage::{FileId, RegionId, ScanReadPolicy, ScanRequest};
 use tokio::sync::{Notify, Semaphore};
 
 use crate::cache::file_cache::{FileType, IndexKey};
@@ -4345,4 +4345,154 @@ async fn test_worker_serves_regions_while_downgrade_waits_for_checkpoint() {
         .unwrap()
         .unwrap();
     assert!(matches!(response, SetRegionRoleStateResponse::Success(_)));
+}
+
+/// A bulk-once scan reads the indexes the write cache holds, and an index it
+/// reads from the remote store is not downloaded into the write cache, as it is
+/// for a default scan.
+#[tokio::test]
+async fn test_bulk_once_scan_reads_cached_indexes_without_downloading() {
+    let mut env = TestEnv::with_prefix("test_bulk_once_scan_indexes_").await;
+    let config = MitoConfig::default().enable_write_cache(
+        env.data_home().join("write_cache").display().to_string(),
+        ReadableSize::mb(32),
+        None,
+    );
+    let engine = env.create_engine(config).await;
+    let region_id = RegionId::new(1, 1);
+    env.get_schema_metadata_manager()
+        .register_region_table_info(
+            region_id.table_id(),
+            "test_table",
+            "test_catalog",
+            "test_schema",
+            None,
+            env.get_kv_backend(),
+        )
+        .await;
+
+    // `tag_0` has inverted and bloom filter indexes, `field_0` a fulltext index.
+    // Append mode lets the scan apply the field index.
+    let mut request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .build_with_index();
+    let tag = &mut request.column_metadatas[0].column_schema;
+    *tag = tag
+        .clone()
+        .with_skipping_options(SkippingIndexOptions::new_unchecked(
+            1024,
+            0.01,
+            SkippingIndexType::BloomFilter,
+        ))
+        .unwrap();
+    let field = &mut request.column_metadatas[1].column_schema;
+    *field = ColumnSchema::new("field_0", ConcreteDataType::string_datatype(), true);
+    field
+        .set_fulltext_options(&FulltextOptions {
+            enable: true,
+            backend: FulltextBackend::Bloom,
+            granularity: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    let column_schemas = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let mut rows = build_rows(0, 8);
+    for (i, row) in rows.iter_mut().enumerate() {
+        let text = if i % 2 == 0 { "alpha" } else { "beta" };
+        row.values[1] = api::v1::Value {
+            value_data: Some(api::v1::value::ValueData::StringValue(text.into())),
+        };
+    }
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: column_schemas,
+            rows,
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+
+    let [file] = current_file_metas(&engine, region_id)
+        .await
+        .try_into()
+        .unwrap();
+    assert!(file.inverted_index_available());
+    assert!(file.bloom_filter_index_available());
+    assert!(file.fulltext_index_available());
+    let index_id = file.index_id();
+    let index = IndexKey::new(region_id, file.file_id, FileType::Puffin(index_id.version));
+    let access_layer = engine.get_region(region_id).unwrap().access_layer.clone();
+    let store = access_layer.object_store().clone();
+    let remote_path =
+        location::index_file_path(access_layer.table_dir(), index_id, access_layer.path_type());
+    let cache = CacheStrategy::EnableAll(engine.cache_manager());
+    let files = cache.write_cache().unwrap().file_cache();
+    let wait_until_cached = async |key| {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !files.contains_key(&key) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+
+    let matches_term = Arc::new(
+        ScalarFunctionFactory::from(Arc::new(MatchesTermFunction::default()) as FunctionRef)
+            .provide(Default::default()),
+    );
+    let filters = vec![
+        col("tag_0").eq(lit("2")),
+        Expr::ScalarFunction(datafusion_expr::expr::ScalarFunction {
+            args: vec![col("field_0"), lit("alpha")],
+            func: matches_term,
+        }),
+    ];
+    let scan = async |read_policy| {
+        let request = ScanRequest {
+            filters: filters.clone(),
+            read_policy,
+            ..Default::default()
+        };
+        let stream = engine.scan_to_stream(region_id, request).await.unwrap();
+        let batches = RecordBatches::try_collect(stream).await.unwrap();
+        assert_eq!(
+            "\
++-------+---------+---------------------+
+| tag_0 | field_0 | ts                  |
++-------+---------+---------------------+
+| 2     | alpha   | 1970-01-01T00:00:02 |
++-------+---------+---------------------+",
+            batches.pretty_print().unwrap()
+        );
+    };
+
+    // The flush left the index in the write cache. Without its remote copy, the
+    // scan still applies every index: a failed index read panics in tests.
+    assert!(files.contains_key(&index));
+    let index_bytes = store.read(&remote_path).await.unwrap();
+    store.delete(&remote_path).await.unwrap();
+    scan(ScanReadPolicy::BulkOnce).await;
+    store.write(&remote_path, index_bytes).await.unwrap();
+
+    // A cold index is read remotely and not queued for download. The worker
+    // downloads in queue order, so once a later download lands, an earlier one
+    // would have landed too.
+    files.remove(index).await;
+    scan(ScanReadPolicy::BulkOnce).await;
+    let barrier = IndexKey::new(region_id, FileId::random(), FileType::Parquet);
+    let barrier_path = file.file_path(access_layer.table_dir(), access_layer.path_type());
+    cache.maybe_download_background(barrier, barrier_path, store.clone(), file.file_size);
+    wait_until_cached(barrier).await;
+    assert!(!files.contains_key(&index));
+
+    // A default scan downloads it.
+    scan(ScanReadPolicy::Default).await;
+    wait_until_cached(index).await;
 }

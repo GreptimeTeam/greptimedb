@@ -624,6 +624,10 @@ impl ScanRegion {
             self.version.options.append_mode,
         );
 
+        // The index appliers read the cache strategy before the input builder applies the policy.
+        self.cache_strategy = self
+            .cache_strategy
+            .with_read_policy(self.request.read_policy);
         let (non_field_filters, field_filters) = self.partition_by_field_filters();
         let inverted_index_appliers = [
             self.build_invereted_index_applier(&non_field_filters),
@@ -930,7 +934,7 @@ impl ScanRegion {
             ),
             self.access_layer.puffin_manager_factory().clone(),
         )
-        .with_file_cache(file_cache)
+        .with_file_cache(file_cache, self.cache_strategy.download_on_miss())
         .with_inverted_index_cache(inverted_index_cache)
         .with_puffin_metadata_cache(puffin_metadata_cache)
         .build(filters)
@@ -957,7 +961,7 @@ impl ScanRegion {
             self.version.metadata.as_ref(),
             self.access_layer.puffin_manager_factory().clone(),
         )
-        .with_file_cache(file_cache)
+        .with_file_cache(file_cache, self.cache_strategy.download_on_miss())
         .with_bloom_filter_index_cache(bloom_filter_index_cache)
         .with_puffin_metadata_cache(puffin_metadata_cache)
         .build(filters)
@@ -983,7 +987,7 @@ impl ScanRegion {
             self.access_layer.puffin_manager_factory().clone(),
             self.version.metadata.as_ref(),
         )
-        .with_file_cache(file_cache)
+        .with_file_cache(file_cache, self.cache_strategy.download_on_miss())
         .with_puffin_metadata_cache(puffin_metadata_cache)
         .with_bloom_filter_cache(bloom_filter_index_cache)
         .build(filters)

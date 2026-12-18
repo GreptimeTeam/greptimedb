@@ -757,6 +757,11 @@ impl CacheStrategy {
         }
     }
 
+    /// Returns whether a read that misses the write cache may queue a download into it.
+    pub(crate) fn download_on_miss(&self) -> bool {
+        matches!(self, Self::EnableAll(_))
+    }
+
     /// Returns the runtime for CPU-bound SST metadata work for this request.
     pub(crate) fn sst_meta_runtime(&self) -> Runtime {
         match self {
