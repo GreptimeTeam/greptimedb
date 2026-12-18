@@ -2535,8 +2535,8 @@ async fn local_narthex_pair_uses_admission_sequence_for_reads_and_compaction(#[c
             .edit_region(
                 id,
                 RegionEdit {
-                    files_to_add: vec![samples],
-                    series_indexes_to_add: vec![index],
+                    files_to_add: vec![samples.into()],
+                    series_indexes_to_add: vec![index.into()],
                     ..Default::default()
                 },
             )

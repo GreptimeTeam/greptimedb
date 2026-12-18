@@ -3166,6 +3166,7 @@ async fn merged_index_range_keeps_sample_only_series_visible() {
         None,
     )
     .await
+    .unwrap()
     .unwrap();
     assert_eq!(merged_meta.time_range.0.value(), 1);
     assert_eq!(merged_meta.time_range.1.value(), 5);
@@ -3186,7 +3187,7 @@ async fn merged_index_range_keeps_sample_only_series_visible() {
         .edit_region(
             id,
             crate::manifest::action::RegionEdit {
-                series_indexes_to_add: vec![merged_meta],
+                series_indexes_to_add: vec![merged_meta.into()],
                 series_indexes_to_remove: remove_ids,
                 ..Default::default()
             },

@@ -22,7 +22,7 @@ use common_base::Plugins;
 use common_telemetry::warn;
 use common_time::util::current_time_millis;
 use serde::{Deserialize, Serialize};
-use snafu::ensure;
+use snafu::{ResultExt, ensure};
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_request::PathType;
 use store_api::storage::{FileId, RegionId};
@@ -30,12 +30,14 @@ use store_api::storage::{FileId, RegionId};
 use crate::access_layer::AccessLayer;
 use crate::cache::write_cache::WriteCacheRef;
 use crate::config::MitoConfig;
-use crate::error::{InvalidRequestSnafu, Result, SeriesIndexMergeExpiredSnafu};
+use crate::error::{
+    BuildIndexAsyncSnafu, InvalidRequestSnafu, Result, SeriesIndexMergeExpiredSnafu,
+};
 use crate::manifest::action::RegionManifest;
 use crate::region::options::{IndexOptions, RegionOptions};
 use crate::region::{ManifestContextRef, parse_partition_expr};
 use crate::sst::FormatType;
-use crate::sst::file::{FileFormat, FileHandle, FileMeta, RegionFileId};
+use crate::sst::file::{FileFormat, FileHandle, FileMeta, PartitionExprRef, RegionFileId};
 use crate::sst::file_purger::NoopFilePurger;
 use crate::sst::index::IndexBuildType;
 use crate::sst::index::handler::IndexKindProviderRef;
@@ -167,7 +169,14 @@ pub async fn merge_series_indexes_for_compaction(
         input.output_file_id,
         Some((region_id, input.expires_at_millis)),
     )
-    .await?;
+    .await?
+    .ok_or_else(|| {
+        InvalidRequestSnafu {
+            region_id,
+            reason: "Remote series-index merge produced no rows for the target partition",
+        }
+        .build()
+    })?;
     ensure_not_expired(region_id, input.expires_at_millis)?;
     validate_merged_series_index(
         &manifest,
@@ -191,37 +200,80 @@ pub(crate) async fn write_merged_series_index(
     inputs: &[FileHandle],
     output_file_id: FileId,
     expires: Option<(RegionId, i64)>,
-) -> Result<FileMeta> {
+) -> Result<Option<FileMeta>> {
     if let Some((region_id, expires_at_millis)) = expires {
         ensure_not_expired(region_id, expires_at_millis)?;
     }
+    let region_id = metadata.region_id;
     registry.warn_missing_compaction_handlers(&metadata, inputs.iter().map(FileHandle::meta_ref));
-    let mut new_index =
-        narthex::write_series_with_id(layer, cache, metadata.clone(), inputs, output_file_id)
-            .await?;
-    if let Some((region_id, expires_at_millis)) = expires {
-        ensure_not_expired(region_id, expires_at_millis)?;
-    }
+    let scope: Option<PartitionExprRef> =
+        parse_partition_expr(metadata.partition_expr.as_deref())?.map(Into::into);
+    let output_id = RegionFileId::new(region_id, output_file_id);
     let plan = registry.plan_series_indexes(&metadata, &index_options, IndexBuildType::Compact);
     if let Err(error) = plan.check_success() {
         warn!(
-            "Skipping merged series-index sidecar for region {}, file_id {}: {error}",
-            metadata.region_id, output_file_id
+            "Skipping merged series-index sidecar for region {region_id}, file_id {output_file_id}: {error}"
         );
-        return Ok(new_index);
-    }
-    if !plan.is_empty() {
-        narthex::merge_series_sidecars(
+        let mut indexer = crate::sst::index::Indexer::default();
+        let Some(mut new_index) = narthex::merge_series(
             layer,
+            cache,
             metadata,
-            index_options,
-            plan,
             inputs,
-            &mut new_index,
+            output_file_id,
+            scope.as_ref(),
+            &mut indexer,
         )
-        .await?;
+        .await?
+        else {
+            indexer.abort().await;
+            return Ok(None);
+        };
+        if let Some((region_id, expires_at_millis)) = expires {
+            ensure_not_expired(region_id, expires_at_millis)?;
+        }
+        new_index.partition_expr = scope;
+        return Ok(Some(new_index));
     }
-    Ok(new_index)
+    let can_merge = inputs.iter().all(|file| {
+        let meta = file.meta_ref();
+        meta.partition_expr == scope && meta.exists_index()
+    });
+    let mut indexer = narthex::series_indexer(
+        layer,
+        metadata.clone(),
+        index_options,
+        plan,
+        if can_merge { inputs } else { &[] },
+        output_id,
+    )
+    .await;
+    let Some(mut new_index) = narthex::merge_series(
+        layer,
+        cache,
+        metadata,
+        inputs,
+        output_file_id,
+        scope.as_ref(),
+        &mut indexer,
+    )
+    .await?
+    else {
+        indexer.abort().await;
+        return Ok(None);
+    };
+    if let Some((region_id, expires_at_millis)) = expires {
+        ensure_not_expired(region_id, expires_at_millis)?;
+    }
+    new_index.partition_expr = scope;
+    let output = narthex::finalize_series_index(layer, output_id, &mut indexer).await;
+    indexer
+        .check_success()
+        .context(BuildIndexAsyncSnafu { region_id })?;
+    if !output.entries.is_empty() {
+        output.apply_to(&mut new_index)?;
+    }
+    Ok(Some(new_index))
 }
 
 /// Validates the complete target snapshot and inputs before an executor writes output.

@@ -584,7 +584,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Asynchronous built-in indexing must preserve sidecars produced by the writer.
         if self.config.index.build_mode == IndexBuildMode::Async {
             let mut files = std::mem::take(&mut request.edit.files_to_add);
-            files.retain(crate::worker::handle_rebuild_index::needs_background_indexes);
+            files
+                .retain(|file| crate::worker::handle_rebuild_index::needs_background_indexes(file));
             if !files.is_empty() {
                 self.handle_rebuild_index(
                     BuildIndexRequest {

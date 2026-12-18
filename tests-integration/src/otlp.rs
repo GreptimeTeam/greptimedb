@@ -1120,8 +1120,8 @@ WITH(
         use common_base::Plugins;
         use datatypes::arrow::array::AsArray;
         use datatypes::arrow::datatypes::{TimestampMicrosecondType, TimestampNanosecondType};
-        use frontend::server::Services;
         use frontend::service_config::pending_rows_batcher::BatcherOptions;
+        use frontend_server::FrontendServerBuilder;
         use prost::Message;
         use servers::batcher::BatchingProtocol;
         use servers::http::test_helpers::TestClient;
@@ -1138,7 +1138,8 @@ WITH(
                 .await;
         let instance = standalone.fe_instance();
         let options = standalone.opts.clone();
-        let services = Services::new(options.clone(), instance.clone(), Plugins::default());
+        let services =
+            FrontendServerBuilder::new(options.clone(), instance.clone(), Plugins::default());
         let server = services
             .http_server_builder(
                 &options.frontend_options(),
@@ -1246,8 +1247,8 @@ WITH(
         use common_base::Plugins;
         use datatypes::arrow::array::AsArray;
         use datatypes::arrow::datatypes::TimestampMicrosecondType;
-        use frontend::server::Services;
         use frontend::service_config::pending_rows_batcher::BatcherOptions;
+        use frontend_server::FrontendServerBuilder;
         use prost::Message;
         use servers::batcher::BatchingProtocol;
         use servers::http::test_helpers::TestClient;
@@ -1269,7 +1270,8 @@ WITH(
             .await;
         let instance = standalone.fe_instance();
         let options = standalone.opts.clone();
-        let services = Services::new(options.clone(), instance.clone(), Plugins::default());
+        let services =
+            FrontendServerBuilder::new(options.clone(), instance.clone(), Plugins::default());
         let server = services
             .http_server_builder(
                 &options.frontend_options(),
@@ -1354,8 +1356,8 @@ WITH(
         use std::time::Duration;
 
         use common_base::Plugins;
-        use frontend::server::Services;
         use frontend::service_config::pending_rows_batcher::BatcherOptions;
+        use frontend_server::FrontendServerBuilder;
         use otel_arrow_rust::proto::opentelemetry::metrics::v1::{
             ExponentialHistogram, ExponentialHistogramDataPoint, exponential_histogram_data_point,
         };
@@ -1382,7 +1384,8 @@ WITH(
                 .await;
             let instance = standalone.fe_instance();
             let options = standalone.opts.clone();
-            let services = Services::new(options.clone(), instance.clone(), Plugins::default());
+            let services =
+                FrontendServerBuilder::new(options.clone(), instance.clone(), Plugins::default());
             let server = services
                 .http_server_builder(
                     &options.frontend_options(),
@@ -3398,7 +3401,7 @@ WITH(
             release: release_rx,
         });
         let options = standalone.opts.clone();
-        let services = frontend::server::Services::new(
+        let services = frontend_server::FrontendServerBuilder::new(
             options.clone(),
             instance.clone(),
             common_base::Plugins::default(),

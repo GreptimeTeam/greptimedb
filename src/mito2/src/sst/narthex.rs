@@ -179,43 +179,26 @@ pub(crate) async fn build_part_indexes(
     Ok(indexer.finish().await)
 }
 
-/// Imports persisted extension sketches from the complete set of series merge inputs.
-pub(crate) async fn merge_series_sidecars(
+/// Only pass series inputs when the entire output can reuse their sketches.
+pub(crate) async fn series_indexer(
     layer: &AccessLayer,
-    metadata: store_api::metadata::RegionMetadataRef,
+    metadata: RegionMetadataRef,
     index_options: crate::region::options::IndexOptions,
-    plan: crate::sst::index::registry::IndexBuildPlan,
+    mut plan: crate::sst::index::registry::IndexBuildPlan,
     sources: &[FileHandle],
-    output: &mut FileMeta,
-) -> Result<()> {
-    let region_id = metadata.region_id;
-    let target_file_id = output.file_id();
-    let scope =
-        crate::region::parse_partition_expr(metadata.partition_expr.as_deref())?.map(Into::into);
-    // A sketch covering only some inputs cannot describe the merged series index.
-    let scope_mismatch = sources
-        .iter()
-        .filter(|source| source.meta_ref().partition_expr != scope)
-        .count();
-    let missing = sources
-        .iter()
-        .filter(|source| !source.meta_ref().exists_index())
-        .count();
-    if scope_mismatch > 0 || missing > 0 {
-        warn!(
-            "Skipping merged series-index sidecar for region {}, inputs: {}, missing sketch: {}, partition scope mismatch: {}",
-            metadata.region_id,
-            sources.len(),
-            missing,
-            scope_mismatch,
-        );
-        return Ok(());
+    output: RegionFileId,
+) -> Indexer {
+    if sources.is_empty() {
+        plan.retain_series_updates();
+    }
+    if plan.is_empty() {
+        return Indexer::default();
     }
     let inputs = IndexBuildInputs {
         plan: Arc::new(plan),
         inputs: Arc::from(sources),
         input_puffin_manager: layer.build_puffin_manager(),
-        can_merge_inputs: true,
+        can_merge_inputs: !sources.is_empty(),
         memory_limit: None,
         output_rows: None,
     };
@@ -226,34 +209,7 @@ pub(crate) async fn merge_series_sidecars(
         fulltext_index_config: Default::default(),
         bloom_filter_index_config: Default::default(),
     };
-    let mut indexer = build_sample_indexer(
-        layer,
-        params,
-        inputs,
-        target_file_id,
-        IndexBuildType::Compact,
-    )
-    .await;
-    let index_output = indexer.finish().await;
-    if index_output.entries.is_empty() {
-        // Incompatible algorithms or window metadata can produce a completed Puffin
-        // with no index entries. Do not publish descriptors for an empty file, and
-        // remove the empty object when one was finalized.
-        if index_output.file_size > 0 {
-            let index_id = RegionIndexId::new(target_file_id, index_output.version);
-            if let Err(error) = layer.delete_index(index_id).await {
-                warn!(
-                    error;
-                    "Failed to delete empty merged series-index sidecar for region {region_id}, file_id {}",
-                    target_file_id.file_id()
-                );
-            }
-        }
-        return Ok(());
-    }
-    index_output.apply_to(output)?;
-    output.partition_expr = scope;
-    Ok(())
+    build_sample_indexer(layer, params, inputs, output, IndexBuildType::Compact).await
 }
 
 #[derive(Clone, Copy)]
@@ -697,7 +653,7 @@ fn batch_time_bounds(batch: &RecordBatch) -> Result<(Timestamp, Timestamp)> {
     Ok((Timestamp::new(min, unit), Timestamp::new(max, unit)))
 }
 
-/// Merges sorted sample keys or index rows into one series index with a new file id.
+/// Merges sorted sample keys or index rows into one series index.
 #[cfg(test)]
 pub(crate) async fn write_series(
     layer: &AccessLayer,
@@ -705,17 +661,30 @@ pub(crate) async fn write_series(
     metadata: store_api::metadata::RegionMetadataRef,
     sources: &[FileHandle],
 ) -> Result<FileMeta> {
-    write_series_with_id(layer, cache, metadata, sources, FileId::random()).await
+    let scope =
+        crate::region::parse_partition_expr(metadata.partition_expr.as_deref())?.map(Into::into);
+    merge_series(
+        layer,
+        cache,
+        metadata,
+        sources,
+        FileId::random(),
+        scope.as_ref(),
+        &mut Indexer::default(),
+    )
+    .await?
+    .ok_or_else(|| invalid("empty series output"))
 }
 
-/// Merges sorted sample keys or index rows into one series index under `output_file_id`.
-pub(crate) async fn write_series_with_id(
+pub(crate) async fn merge_series(
     layer: &AccessLayer,
     cache: Option<&WriteCacheRef>,
     metadata: store_api::metadata::RegionMetadataRef,
     sources: &[FileHandle],
-    output_file_id: FileId,
-) -> Result<FileMeta> {
+    id: FileId,
+    scope: Option<&crate::sst::file::PartitionExprRef>,
+    indexer: &mut Indexer,
+) -> Result<Option<FileMeta>> {
     require(!sources.is_empty(), "narthex series index requires inputs")?;
     let operation = if matches!(
         sources[0].meta_ref().format,
@@ -736,7 +705,7 @@ pub(crate) async fn write_series_with_id(
             region_dir: &layer.build_region_dir(metadata.region_id),
             cache,
         },
-        output_file_id,
+        id,
         metadata.clone(),
         time_range,
         OperationType::Compact,
@@ -748,11 +717,20 @@ pub(crate) async fn write_series_with_id(
             .with_label_values(&[operation, stage])
             .observe(started.elapsed().as_secs_f64());
     };
+    let filter = scope.filter(|rule| {
+        sources
+            .iter()
+            .any(|file| file.meta_ref().partition_expr.as_ref() != Some(*rule))
+    });
+    let scan = indexer.requires_series_scan();
+    let mut retained: Option<FileTimeRange> = None;
     let write_result: Result<()> = async {
         let open_sources = Instant::now();
-        if sources
-            .iter()
-            .all(|source| matches!(source.meta_ref().format, FileFormat::NarthexSeriesIndex(_)))
+        if filter.is_none()
+            && !scan
+            && sources
+                .iter()
+                .all(|source| matches!(source.meta_ref().format, FileFormat::NarthexSeriesIndex(_)))
         {
             let schema = &metadata;
             let cursors = futures::future::try_join_all(sources.iter().map(|source| async move {
@@ -770,16 +748,21 @@ pub(crate) async fn write_series_with_id(
             return Ok(());
         }
 
-        // Sample rebuilds and mixed inputs already have encoded keys. Only index-only
-        // merges can compare and write labels directly from the decoded dictionaries.
+        // Filtering and weighted sketch updates use the same ordered key stream
+        // as initial construction. Maintenance supplies series files exclusively.
         let opened = futures::future::try_join_all(sources.iter().map(|source| {
             let metadata = metadata.clone();
             async move {
                 let mut stream = match &source.meta_ref().format {
                     FileFormat::NarthexSeriesIndex(_) => {
-                        open_series(layer, cache, source, &metadata)
-                            .await?
-                            .read_full_keys(source.time_range())
+                        let reader = open_series(layer, cache, source, &metadata).await?;
+                        if let Some(rule) = filter
+                            .filter(|rule| source.meta_ref().partition_expr.as_ref() != Some(*rule))
+                        {
+                            reader.read_partition_keys(source.time_range(), Some(rule.clone()))
+                        } else {
+                            reader.read_full_keys(source.time_range())
+                        }
                     }
                     FileFormat::NarthexSamples(_) => SamplesReader::open_cached(
                         layer.object_store().clone(),
@@ -823,6 +806,19 @@ pub(crate) async fn write_series_with_id(
         let merge_and_write = Instant::now();
         while let Some(Reverse((key, source_index, rows, min, max))) = heads.pop() {
             index.writer.append_key(key.bytes(), rows, min, max).await?;
+            if scan {
+                indexer.update_series(key.bytes(), rows).await?;
+            }
+            if filter.is_some() {
+                // Series bounds are rounded out to minutes. The original file
+                // range is a tighter bound at the edges.
+                let range = sources[source_index].time_range();
+                let lo = min.max(range.0);
+                let hi = max.min(range.1);
+                let bounds = retained.get_or_insert((lo, hi));
+                bounds.0 = bounds.0.min(lo);
+                bounds.1 = bounds.1.max(hi);
+            }
             if let Some((key, rows, min, max)) = streams[source_index].try_next().await? {
                 heads.push(Reverse((key, source_index, rows, min, max)));
             }
@@ -835,9 +831,38 @@ pub(crate) async fn write_series_with_id(
         return Err(abort_narthex_write(index.writer, error).await);
     }
     let finish = Instant::now();
-    let file = index.finish(time_range).await?;
+    if filter.is_some() && retained.is_none() {
+        index.writer.abort().await?;
+        return Ok(None);
+    }
+    let file = index.finish(retained.unwrap_or(time_range)).await?;
     record("finish", finish);
-    Ok(file)
+    Ok(Some(file))
+}
+
+/// Finalizes a series-index sidecar and removes a degraded empty Puffin artifact.
+///
+/// A legal sketch degradation can finish with no entries while still writing a
+/// Puffin footer. Callers must not publish descriptors for an empty output; the
+/// returned entries are empty so callers skip applying the output.
+pub(crate) async fn finalize_series_index(
+    layer: &AccessLayer,
+    target_file_id: RegionFileId,
+    indexer: &mut Indexer,
+) -> IndexOutput {
+    let output = indexer.finish().await;
+    if output.entries.is_empty() && output.file_size > 0 {
+        let region_id = target_file_id.region_id();
+        let index_id = RegionIndexId::new(target_file_id, output.version);
+        if let Err(error) = layer.delete_index(index_id).await {
+            warn!(
+                error;
+                "Failed to delete empty merged series-index sidecar for region {region_id}, file_id {}",
+                target_file_id.file_id()
+            );
+        }
+    }
+    output
 }
 
 /// Complete cleanup before reporting a failed write. Drop cleanup remains a fallback
@@ -1059,28 +1084,21 @@ mod sidecar_tests {
             })
             .collect();
         let output_file_id = store_api::storage::FileId::random();
-        let mut output = FileMeta {
-            region_id: metadata.region_id,
-            file_id: output_file_id,
-            ..Default::default()
-        };
-        merge_series_sidecars(
+        let output_id = RegionFileId::new(metadata.region_id, output_file_id);
+        let mut indexer = series_indexer(
             &layer,
             metadata,
             crate::region::options::IndexOptions::default(),
             plan,
             &sources,
-            &mut output,
+            output_id,
         )
-        .await
-        .unwrap();
-        assert!(!output.exists_index());
-        assert_eq!(output.index_file_size, 0);
-        assert!(output.partition_expr.is_none());
-        let output_id = RegionFileId::new(output.region_id, output.file_id);
+        .await;
+        let output = finalize_series_index(&layer, output_id, &mut indexer).await;
+        assert!(output.entries.is_empty());
         let object_path = location::index_file_path(
             layer.table_dir(),
-            RegionIndexId::new(output_id, 0),
+            RegionIndexId::new(output_id, output.version),
             layer.path_type(),
         );
         assert!(!layer.object_store().exists(&object_path).await.unwrap());

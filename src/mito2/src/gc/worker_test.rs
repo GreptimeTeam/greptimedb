@@ -44,7 +44,7 @@ use crate::error::UnexpectedSnafu;
 use crate::gc::{DeletableFiles, GcConfig, LocalGcWorker, should_delete_file};
 use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList, RemovedFile};
 use crate::manifest::storage::{delta_file, gen_path};
-use crate::metrics::GC_SKIPPED_UNPARSABLE_FILES;
+use crate::metrics::{GC_ERRORS_TOTAL, GC_SKIPPED_UNPARSABLE_FILES};
 use crate::region::{MitoRegionRef, RegionLeaderState};
 use crate::sst::file::{ColumnIndexMetadata, FileHandle, FileMeta, IndexType, RegionIndexId};
 use crate::sst::location;
@@ -321,7 +321,7 @@ async fn test_gc_reclaims_obsolete_index_after_readers_and_linger_release(
             .update_manifest(
                 RegionLeaderState::Writable,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
-                    files_to_add: vec![meta],
+                    files_to_add: vec![meta.into()],
                     files_to_remove: vec![],
                     timestamp_ms: Some(removed_at),
                     compaction_time_window: None,
@@ -663,6 +663,7 @@ impl oio::List for BlockingLister {
 #[case::pending_tails("pending_tails")]
 #[case::newer_manifest("newer_manifest")]
 #[case::manifest_list_failure("manifest_list_failure")]
+#[case::manifest_mismatch("manifest_mismatch")]
 #[tokio::test]
 async fn test_full_listing_gc_skips_region(#[case] cause: &str) {
     let fail_manifest_lists = Arc::new(AtomicBool::new(false));
@@ -698,17 +699,30 @@ async fn test_full_listing_gc_skips_region(#[case] cause: &str) {
         .await
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
-    let run_gc = async || {
-        let file_ref_manifest = FileRefsManifest {
+    let run_gc = async |full_file_listing, mismatch| {
+        let mut file_ref_manifest = FileRefsManifest {
             file_refs: Default::default(),
             manifest_version: [(region_id, region.manifest_ctx.manifest_version().await)].into(),
             cross_region_refs: HashMap::new(),
         };
+        if mismatch {
+            let version = region.manifest_ctx.manifest_version().await;
+            file_ref_manifest
+                .manifest_version
+                .insert(region_id, version + 1);
+        }
         let regions = BTreeMap::from([(region_id, Some(region.clone()))]);
-        let gc_worker = create_gc_worker(&engine, regions, &file_ref_manifest, true).await;
-        gc_worker.run().await.unwrap();
+        let gc_worker =
+            create_gc_worker(&engine, regions, &file_ref_manifest, full_file_listing).await;
+        gc_worker.run().await.unwrap()
     };
-    run_gc().await;
+    let report = run_gc(true, false).await;
+    assert!(report.processed_regions.contains(&region_id));
+    let fast_report = run_gc(false, false).await;
+    assert!(
+        fast_report.processed_regions.contains(&region_id),
+        "a successful fast GC must still acknowledge the region as processed"
+    );
     assert_eq!(1, hook.gc_calls.load(Ordering::Relaxed));
 
     match cause {
@@ -724,11 +738,33 @@ async fn test_full_listing_gc_skips_region(#[case] cause: &str) {
             let object_store = region.access_layer.object_store();
             object_store.write(&path, b"".as_slice()).await.unwrap();
         }
-        _ => fail_manifest_lists.store(true, Ordering::Relaxed),
+        "manifest_list_failure" => fail_manifest_lists.store(true, Ordering::Relaxed),
+        "manifest_mismatch" => {}
+        _ => unreachable!(),
     }
-    run_gc().await;
+    let error_label = match cause {
+        "pending_tails" => "pending_tails",
+        "newer_manifest" => "newer_manifest",
+        "manifest_list_failure" => "list_failed",
+        "manifest_mismatch" => "manifest_mismatch",
+        _ => unreachable!(),
+    };
+    let errors = GC_ERRORS_TOTAL.with_label_values(&[error_label]).get();
+    let report = run_gc(true, cause == "manifest_mismatch").await;
 
     assert_eq!(1, hook.gc_calls.load(Ordering::Relaxed));
+    assert!(
+        !report.processed_regions.contains(&region_id),
+        "an incomplete GC must not acknowledge the region as processed"
+    );
+    assert!(
+        !report.need_retry_regions.contains(&region_id),
+        "only a missing manifest version sends a region through repartition retry"
+    );
+    assert!(
+        GC_ERRORS_TOTAL.with_label_values(&[error_label]).get() > errors,
+        "the matching error counter must increment"
+    );
 }
 
 /// A manifest edit committed while GC is listing objects (for example an
@@ -807,7 +843,7 @@ async fn test_gc_defers_deletion_when_manifest_changes_during_listing() {
         .edit_region(
             region_id,
             RegionEdit {
-                files_to_add: vec![file.clone()],
+                files_to_add: vec![file.clone().into()],
                 ..Default::default()
             },
         )
@@ -843,7 +879,7 @@ async fn test_gc_defers_deletion_when_manifest_changes_during_listing() {
                 .edit_region(
                     region_id,
                     RegionEdit {
-                        files_to_add: vec![file],
+                        files_to_add: vec![file.into()],
                         ..Default::default()
                     },
                 )
@@ -1433,7 +1469,7 @@ async fn test_narthex_shared_samples_and_pinned_index_gc_after_owner_drop() {
         .edit_region(
             destination,
             RegionEdit {
-                files_to_add: sample_metas.clone(),
+                files_to_add: sample_metas.iter().cloned().map(Into::into).collect(),
                 ..Default::default()
             },
         )

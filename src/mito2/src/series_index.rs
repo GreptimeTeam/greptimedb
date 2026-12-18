@@ -38,12 +38,14 @@ use store_api::metric_engine_consts::{
 };
 use store_api::storage::consts::ReservedColumnId;
 
+#[cfg(test)]
+pub(crate) use crate::series_index::remote::write_merged_series_index;
 pub use crate::series_index::remote::{
     SeriesIndexMergeInput, SeriesIndexMergeJob, SeriesIndexMergeOutput, SeriesIndexMergeRegion,
     merge_series_indexes_for_compaction,
 };
 pub(crate) use crate::series_index::remote::{
-    validate_merged_series_index, validate_remote_removed, write_merged_series_index,
+    validate_merged_series_index, validate_remote_removed,
 };
 pub(crate) use crate::series_index::task::{SeriesIndexTaskState, spawn_series_index_tasks};
 

@@ -39,16 +39,16 @@ use pipeline::{
 };
 use prost::Message;
 use quoted_string::test_utils::TestSpec;
+use servers_api::error::{
+    DecodeLokiRequestSnafu, DecompressSnappyLokiRequestSnafu, InvalidLokiLabelsSnafu,
+    InvalidLokiPayloadSnafu, ParseJsonSnafu, PipelineSnafu, Result, UnsupportedContentTypeSnafu,
+};
 use session::context::{Channel, QueryContext, QueryContextRef};
 use snafu::{OptionExt, ResultExt, ensure};
 use snap::raw::Decoder;
 use table::requests::{SEMANTIC_SIGNAL_TYPE, SEMANTIC_SOURCE, SIGNAL_TYPE_LOG, SOURCE_LOKI};
 use vrl::value::{KeyString, Value as VrlValue};
 
-use crate::error::{
-    DecodeLokiRequestSnafu, DecompressSnappyLokiRequestSnafu, InvalidLokiLabelsSnafu,
-    InvalidLokiPayloadSnafu, ParseJsonSnafu, PipelineSnafu, Result, UnsupportedContentTypeSnafu,
-};
 use crate::http::HttpResponse;
 use crate::http::event::{
     JSON_CONTENT_TYPE, LogState, PB_CONTENT_TYPE, PipelineIngestRequest, execute_log_context_req,

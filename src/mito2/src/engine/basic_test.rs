@@ -2309,6 +2309,7 @@ async fn add_manifest_scan_region(
                 file_size: 1024 + index as u64,
                 ..Default::default()
             })
+            .map(Into::into)
             .collect(),
         files_to_remove: vec![],
         timestamp_ms: None,
