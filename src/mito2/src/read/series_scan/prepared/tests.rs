@@ -475,6 +475,15 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
         .await
         .unwrap()
         .unwrap();
+    // Discovery belongs to the preparing partition even before any ordinal read.
+    let recorded = metrics.clone_inner();
+    let discovery = recorded.sum_by_name("build_parts_cost").unwrap().as_usize();
+    assert!(discovery > 0);
+    assert_eq!(
+        discovery,
+        recorded.sum_by_name("scan_cost").unwrap().as_usize()
+    );
+    assert_eq!(Some(discovery), recorded.elapsed_compute());
     let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let source = ColumnarPreparedSource {
@@ -1709,6 +1718,56 @@ async fn preflight_runs_once_for_every_partition_of_one_execution() {
         }
     }
     assert_eq!(1, preparations);
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn batch_scan_excludes_shared_discovery_wait() {
+    let (_env, engine, region) = fixture().await;
+    write(&engine, &region, 0, 1000, Some(1.0)).await;
+    flush_region(&engine, region.region_id, None).await;
+    build(&engine, &region).await;
+
+    let mut scan = scanner(&region);
+    let ranges = scan.properties().partitions[0].clone();
+    scan.prepare(PrepareRequest::default().with_ranges(vec![ranges, vec![]]))
+        .unwrap();
+    let ctx = QueryScanContext::default();
+    let owner = ExecutionPlanMetricsSet::new();
+    let waiter = ExecutionPlanMetricsSet::new();
+    let mut first = scan.scan_partition(&ctx, &owner, 0).unwrap();
+    let mut second = scan.scan_partition(&ctx, &waiter, 1).unwrap();
+
+    // Hold the initializer across both first polls, then drive only the owner.
+    let mut hold = Box::pin(scan.prepared.source.get_or_init(std::future::pending));
+    assert!(futures::poll!(&mut hold).is_pending());
+    assert!(futures::poll!(first.next()).is_pending());
+    assert!(futures::poll!(second.next()).is_pending());
+    drop(hold);
+    let wait_start = Instant::now();
+    while let Some(batch) = first.next().await {
+        batch.unwrap();
+    }
+    let wait = wait_start.elapsed();
+    let resumed = Instant::now();
+    while let Some(batch) = second.next().await {
+        batch.unwrap();
+    }
+    let output = resumed.elapsed();
+    let owner = owner.clone_inner();
+    let waiter = waiter.clone_inner();
+    let discovery = owner.sum_by_name("build_parts_cost").unwrap().as_usize();
+    assert!(discovery > 0);
+    assert!(owner.sum_by_name("scan_cost").unwrap().as_usize() >= discovery);
+    assert_eq!(
+        0,
+        waiter.sum_by_name("build_parts_cost").unwrap().as_usize()
+    );
+    let scan_cost = waiter.sum_by_name("scan_cost").unwrap().as_usize();
+    assert!(
+        scan_cost <= output.as_nanos() as usize,
+        "{scan_cost} includes {wait:?} of waiting"
+    );
     engine.stop().await.unwrap();
 }
 

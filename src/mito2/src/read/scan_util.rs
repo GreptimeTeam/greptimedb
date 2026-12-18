@@ -1109,9 +1109,13 @@ impl PartitionMetrics {
         }
     }
 
-    pub(crate) fn inc_build_parts_cost(&self, cost: Duration) {
+    pub(crate) fn record_prepared_discovery(&self, cost: Duration) {
         self.0.build_parts_cost.add_duration(cost);
-        self.0.metrics.lock().unwrap().build_parts_cost += cost;
+        self.0.scan_cost.add_duration(cost);
+        self.record_elapsed_compute(cost);
+        let mut metrics = self.0.metrics.lock().unwrap();
+        metrics.build_parts_cost += cost;
+        metrics.scan_cost += cost;
     }
 
     /// Reports memtable scan metrics.

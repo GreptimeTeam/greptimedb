@@ -795,7 +795,7 @@ impl ColumnarPreparedSource {
             .count();
         preparation_metrics.prepare_fallback_readers =
             (files - series.covered_samples.len()) as u64;
-        metrics.inc_build_parts_cost(preparation_start.elapsed());
+        metrics.record_prepared_discovery(preparation_start.elapsed());
         Ok(Self {
             context,
             labels,
@@ -1249,9 +1249,11 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
             self.labels.clone(),
             SeriesOrdering::KeyThenTime,
             self.sample_schema.is_some(),
-            measure_output(Box::pin(stream), self.metrics.clone(), |chunk| {
-                chunk.time.len()
-            }),
+            measure_output(
+                std::future::ready(Ok(stream)),
+                self.metrics.clone(),
+                |chunk| chunk.time.len(),
+            ),
         );
         if self.sample_schema.is_none() {
             return Ok(stream);
@@ -1750,11 +1752,14 @@ impl Drop for OutputMetrics {
     }
 }
 
-fn measure_output<T: Send + 'static, E: Send + 'static>(
-    mut stream: BoxStream<'static, std::result::Result<T, E>>,
+fn measure_output<T: Send + 'static, E: Send + 'static, S>(
+    open: impl Future<Output = std::result::Result<S, E>> + Send + 'static,
     partition: PartitionMetrics,
     rows: fn(&T) -> usize,
-) -> BoxStream<'static, std::result::Result<T, E>> {
+) -> BoxStream<'static, std::result::Result<T, E>>
+where
+    S: futures::Stream<Item = std::result::Result<T, E>> + Send + Unpin + 'static,
+{
     partition.start_prepared_output();
     let metrics = OutputMetrics {
         partition,
@@ -1764,6 +1769,16 @@ fn measure_output<T: Send + 'static, E: Send + 'static>(
     Box::pin(async_stream::stream! {
         let mut metrics = metrics;
         metrics.partition.on_first_poll();
+        // Opening a batch reader can wait for another partition's discovery.
+        // The initializer records that work once for both batch and raw scans.
+        let mut stream = match open.await {
+            Ok(stream) => stream,
+            Err(error) => {
+                drop(metrics);
+                yield Err(error);
+                return;
+            }
+        };
         loop {
             let start = Instant::now();
             let item = stream.next().await;
@@ -1801,18 +1816,16 @@ pub(crate) fn scan_batches(
     scan_pool: Arc<dyn MemoryPool>,
 ) -> crate::read::stream::ScanBatchStream {
     let partition_metrics = metrics.clone();
-    let stream = async_stream::try_stream! {
-        let source = preparation.prepare_batches(context, ranges, metrics, scan_pool).await?;
+    let open = async move {
+        let source = preparation
+            .prepare_batches(context, ranges, metrics, scan_pool)
+            .await?;
         let n = source.candidates.len() as u128;
         let start = (n * partition as u128 / partitions as u128) as usize;
         let end = (n * (partition + 1) as u128 / partitions as u128) as usize;
-        let mut stream = source.read_batches(start..end)?;
-        while let Some(batch) = stream.try_next().await? {
-            yield ScanBatch::RecordBatch(batch);
-        }
+        source.read_batches(start..end)
     };
-    measure_output(Box::pin(stream), partition_metrics, |batch| match batch {
-        ScanBatch::RecordBatch(batch) => batch.num_rows(),
-        ScanBatch::Series(series) => series.num_rows(),
-    })
+    measure_output(open, partition_metrics, RecordBatch::num_rows)
+        .map_ok(ScanBatch::RecordBatch)
+        .boxed()
 }
