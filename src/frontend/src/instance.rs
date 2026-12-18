@@ -5925,6 +5925,7 @@ mod tests {
                 "SELECT id FROM PG_CLASS",
                 r#"SELECT id FROM "pg_class""#,
                 "WITH pg_class AS (SELECT id AS alias_id FROM pg_class) SELECT alias_id FROM pg_class",
+                "INSERT INTO target SELECT * FROM pg_class",
             ] {
                 execute_sql_maybe_prepared(&instance, sql, ctx.clone(), prepared).await?;
             }
@@ -5999,9 +6000,25 @@ mod tests {
             ),
             ("COPY (SELECT * FROM pg_catalog.pg_class) TO STDOUT", 1),
             ("INSERT INTO pg_class VALUES (1)", 0),
+            (
+                "INSERT INTO pg_class SELECT * FROM pg_catalog.pg_class, pg_tables",
+                2,
+            ),
+            (
+                "WITH pg_class AS (SELECT 1) INSERT INTO pg_roles SELECT * FROM pg_class, pg_catalog.pg_roles",
+                1,
+            ),
             ("DELETE FROM pg_class", 0),
             (
+                "DELETE FROM pg_class WHERE id IN (SELECT oid FROM pg_catalog.pg_class)",
+                1,
+            ),
+            (
                 "WITH src AS (SELECT * FROM pg_catalog.pg_class) DELETE FROM pg_class",
+                1,
+            ),
+            (
+                "EXPLAIN INSERT INTO pg_class SELECT * FROM pg_catalog.pg_class",
                 1,
             ),
             ("COPY pg_class FROM 'data.csv'", 0),

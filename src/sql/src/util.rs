@@ -715,10 +715,29 @@ impl CteScope {
     fn for_statement(stmt: &Statement) -> Self {
         match stmt {
             Statement::Query(query) => Self::for_query(query),
+            Statement::DeclareCursor(cursor) => Self::for_query(&cursor.query),
             Statement::Explain(explain) => Self::for_statement(&explain.statement),
             Statement::Copy(Copy::CopyQueryTo(copy)) => Self::for_statement(&copy.query),
             Statement::CreateView(view) => Self::for_statement(&view.query),
+            Statement::CreateFlow(flow) => Self::for_sql_or_tql(&flow.query),
+            #[cfg(feature = "enterprise")]
+            Statement::CreateTrigger(trigger) => Self::for_sql_or_tql(&trigger.trigger_on.query),
+            #[cfg(feature = "enterprise")]
+            Statement::AlterTrigger(alter) => alter
+                .operation
+                .trigger_on
+                .as_ref()
+                .map_or_else(Self::default, |trigger_on| {
+                    Self::for_sql_or_tql(&trigger_on.query)
+                }),
             _ => Self::default(),
+        }
+    }
+
+    fn for_sql_or_tql(query: &SqlOrTql) -> Self {
+        match query {
+            SqlOrTql::Sql(query, _) => Self::for_query(query),
+            SqlOrTql::Tql(_, _) => Self::default(),
         }
     }
 
@@ -875,6 +894,23 @@ pub fn visit_query_table_names_mut(query: &mut Query, mut visit: impl FnMut(&mut
         },
     };
     let _ = AstVisitMut::visit(&mut query.inner, &mut visitor);
+}
+
+/// Visits read tables in a statement and its subqueries, excluding write targets,
+/// CTE references, and table function names.
+pub fn visit_statement_read_table_names_mut(
+    stmt: &mut Statement,
+    mut visit: impl FnMut(&mut ObjectName),
+) {
+    let mut visitor = TableNameVisitor {
+        scope: CteScope::for_statement(stmt),
+        reads_only: true,
+        visit: |name: &mut ObjectName| {
+            visit(name);
+            ControlFlow::<()>::Continue(())
+        },
+    };
+    let _ = AstVisitMut::visit(stmt, &mut visitor);
 }
 
 /// Visits sqlparser relations in a statement, including write targets but excluding
@@ -1434,6 +1470,144 @@ SELECT * FROM (
             stmt.to_string(),
             "INSERT INTO db.dst SELECT * FROM series(1, (SELECT count(*) FROM db.series))"
         );
+    }
+
+    #[test]
+    fn test_visit_statement_read_table_names_mut() {
+        for expected in [
+            "INSERT INTO dst VALUES (1)",
+            "INSERT INTO dst SELECT * FROM db.src",
+            "INSERT INTO dst SELECT * FROM series(1, (SELECT count(*) FROM db.series))",
+            "WITH cte AS (SELECT * FROM db.src) INSERT INTO dst SELECT * FROM cte, db.other",
+            "DELETE FROM dst",
+            "DELETE FROM dst WHERE id IN (SELECT id FROM db.src)",
+            "WITH cte AS (SELECT * FROM db.src) DELETE FROM dst",
+        ] {
+            let sql = expected.replace("db.", "");
+            let mut stmt = ParserContext::create_with_dialect(
+                &sql,
+                &GreptimeDbDialect {},
+                ParseOptions::default(),
+            )
+            .unwrap()
+            .remove(0);
+            visit_statement_read_table_names_mut(&mut stmt, |name| {
+                name.0
+                    .insert(0, ObjectNamePart::Identifier(Ident::new("db")));
+            });
+            assert_eq!(stmt.to_string(), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_visit_statement_relations_mut_skips_hybrid_ctes() {
+        let visit_and_prefix = |mut stmt: Statement| {
+            let mut visited = Vec::new();
+            let _ = visit_statement_relations_mut(&mut stmt, |name| {
+                visited.push(format_raw_object_name(name));
+                name.0
+                    .insert(0, ObjectNamePart::Identifier(Ident::new("db")));
+                ControlFlow::<()>::Continue(())
+            });
+            (stmt, visited)
+        };
+
+        let parse_one = |sql: &str| {
+            ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
+                .unwrap()
+                .remove(0)
+        };
+
+        let (stmt, visited) = visit_and_prefix(parse_one(
+            "CREATE FLOW calc_cte SINK TO metric_cte_sink EVAL INTERVAL '1m' AS WITH tql(ts, the_value) AS (TQL EVAL (now() - '1m'::interval, now(), '5s') metric_cte) SELECT * FROM tql",
+        ));
+        assert!(visited.is_empty(), "{visited:?}");
+        let Statement::CreateFlow(flow) = stmt else {
+            unreachable!()
+        };
+        let SqlOrTql::Sql(query, _) = flow.query.as_ref() else {
+            unreachable!()
+        };
+        assert!(query.to_string().ends_with("SELECT * FROM tql"), "{query}");
+
+        let (stmt, visited) = visit_and_prefix(parse_one(
+            "CREATE FLOW calc_sql SINK TO metric_cte_sink EVAL INTERVAL '1m' AS SELECT * FROM real_tbl",
+        ));
+        assert_eq!(visited, vec!["real_tbl"]);
+        let Statement::CreateFlow(flow) = stmt else {
+            unreachable!()
+        };
+        let SqlOrTql::Sql(query, _) = flow.query.as_ref() else {
+            unreachable!()
+        };
+        assert_eq!(query.to_string(), "SELECT * FROM db.real_tbl");
+
+        let Statement::Query(hybrid_query) = parse_one(
+            "WITH tql AS (TQL EVAL (0, 60, '5s') metric_cte) SELECT * FROM tql JOIN real_tbl ON true",
+        ) else {
+            unreachable!()
+        };
+
+        let cursor_stmt = Statement::DeclareCursor(crate::statements::cursor::DeclareCursor {
+            cursor_name: ObjectName::from(vec![Ident::new("c")]),
+            query: hybrid_query.clone(),
+        });
+        let (stmt, visited) = visit_and_prefix(cursor_stmt);
+        assert_eq!(visited, vec!["real_tbl"]);
+        assert_eq!(
+            stmt.to_string(),
+            "DECLARE c CURSOR FOR WITH tql AS (TQL EVAL (0, 60, '5s') metric_cte) SELECT * FROM tql JOIN db.real_tbl ON true"
+        );
+
+        #[cfg(feature = "enterprise")]
+        {
+            let Statement::CreateTrigger(mut create_trigger) = parse_one(
+                "CREATE TRIGGER tr ON (SELECT 1) EVERY '1m'::INTERVAL NOTIFY (WEBHOOK am URL 'http://127.0.0.1:9093')",
+            ) else {
+                unreachable!()
+            };
+            create_trigger.trigger_on.query =
+                SqlOrTql::Sql((*hybrid_query).clone(), hybrid_query.to_string());
+            let (stmt, visited) = visit_and_prefix(Statement::CreateTrigger(create_trigger));
+            assert_eq!(visited, vec!["real_tbl"]);
+            let Statement::CreateTrigger(trigger) = stmt else {
+                unreachable!()
+            };
+            let SqlOrTql::Sql(query, _) = &trigger.trigger_on.query else {
+                unreachable!()
+            };
+            assert!(
+                query
+                    .to_string()
+                    .ends_with("SELECT * FROM tql JOIN db.real_tbl ON true"),
+                "{query}"
+            );
+
+            let Statement::AlterTrigger(mut alter_trigger) =
+                parse_one("ALTER TRIGGER tr ON (SELECT 1) EVERY '1m'::INTERVAL")
+            else {
+                unreachable!()
+            };
+            alter_trigger.operation.trigger_on.as_mut().unwrap().query =
+                SqlOrTql::Sql((*hybrid_query).clone(), hybrid_query.to_string());
+            let (stmt, visited) = visit_and_prefix(Statement::AlterTrigger(alter_trigger));
+            assert_eq!(visited, vec!["real_tbl"]);
+            let Statement::AlterTrigger(alter) = stmt else {
+                unreachable!()
+            };
+            let Some(trigger_on) = &alter.operation.trigger_on else {
+                unreachable!()
+            };
+            let SqlOrTql::Sql(query, _) = &trigger_on.query else {
+                unreachable!()
+            };
+            assert!(
+                query
+                    .to_string()
+                    .ends_with("SELECT * FROM tql JOIN db.real_tbl ON true"),
+                "{query}"
+            );
+        }
     }
 
     #[test]
