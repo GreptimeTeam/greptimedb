@@ -293,7 +293,8 @@ impl DropTableProcedure {
     /// Returns the current region routes of the physical table of a logical table, or the stored
     /// ones with current addresses if the physical table has no route.
     ///
-    /// Returns a retryable error if a region has no leader or its leader is downgrading.
+    /// Returns a retryable error if the physical table has a route in which a region has no leader
+    /// or its leader is downgrading.
     async fn current_region_routes(&self, physical_table_id: TableId) -> Result<Vec<RegionRoute>> {
         let storage = self
             .context
@@ -306,8 +307,8 @@ impl DropTableProcedure {
             storage.remap_region_routes(&mut region_routes).await?;
             return Ok(region_routes);
         };
-        let region_routes = table_route.region_routes()?;
-        if let Some(route) = region_routes
+        if let Some(route) = table_route
+            .region_routes()?
             .iter()
             .find(|route| route.leader_peer.is_none() || route.is_leader_downgrading())
         {
@@ -316,7 +317,7 @@ impl DropTableProcedure {
                 error::UnexpectedSnafu { err_msg }.build(),
             ));
         }
-        Ok(region_routes.clone())
+        Ok(table_route.into_physical_table_route().region_routes)
     }
 
     pub async fn on_datanode_drop_regions(

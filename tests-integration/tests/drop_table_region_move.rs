@@ -235,6 +235,12 @@ async fn wait_until(what: &str, mut condition: impl AsyncFnMut() -> bool) {
     .unwrap_or_else(|_| panic!("{what} did not happen in time"));
 }
 
+async fn wait_at(what: &str, barrier: &Barrier) {
+    tokio::time::timeout(WAIT_TIMEOUT, barrier.wait())
+        .await
+        .unwrap_or_else(|_| panic!("{what} did not happen in time"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_drop_logical_table_during_migration() {
     common_telemetry::init_default_ut_logging();
@@ -247,7 +253,7 @@ async fn test_drop_logical_table_during_migration() {
     }));
     let procedure_manager = test.cluster.metasrv.procedure_manager();
     procedure_manager.submit(hold_topic).await.unwrap();
-    barrier.wait().await;
+    wait_at("the lock of the topic", &barrier).await;
 
     let mut datanodes = test.cluster.datanode_instances.keys();
     let target = *datanodes.find(|id| **id != test.source).unwrap();
@@ -273,7 +279,7 @@ async fn test_drop_logical_table_during_migration() {
     let drop_task = test.spawn_drop();
     test.wait_for_failed_drop().await;
     assert_eq!((test.source, true), test.leader().await);
-    barrier.wait().await;
+    wait_at("the release of the topic", &barrier).await;
     test.check_dropped(drop_task).await;
 }
 
