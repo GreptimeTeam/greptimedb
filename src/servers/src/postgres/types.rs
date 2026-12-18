@@ -699,8 +699,8 @@ where
     }
 }
 
-/// Converts a float parameter to an integer or float server type. Without a server type, the
-/// value keeps the client's width.
+/// Converts a float parameter to an integer or float server type, rejecting a fractional value
+/// for an integer type. Without a server type, the value keeps the client's width.
 fn float_parameter<T>(
     data: Option<T>,
     server_type: Option<&ConcreteDataType>,
@@ -708,7 +708,7 @@ fn float_parameter<T>(
     unconverted: fn(Option<T>) -> ScalarValue,
 ) -> PgWireResult<ScalarValue>
 where
-    T: ToPrimitive + std::fmt::Display,
+    T: ToPrimitive + std::fmt::Display + Copy,
 {
     match server_type {
         None => Ok(unconverted(data)),
@@ -718,8 +718,16 @@ where
         Some(ConcreteDataType::Float64(_)) => {
             Ok(ScalarValue::Float64(checked_cast(data, T::to_f64)?))
         }
-        Some(server_type) => to_integer_scalar(data, server_type)?
-            .ok_or_else(|| parameter_type_mismatch(server_type, client_type)),
+        Some(server_type) => {
+            let value = to_integer_scalar(data, server_type)?
+                .ok_or_else(|| parameter_type_mismatch(server_type, client_type))?;
+            match data {
+                Some(n) if n.to_f64().is_some_and(|f| f.fract() != 0.0) => {
+                    Err(numeric_out_of_range_error(n))
+                }
+                _ => Ok(value),
+            }
+        }
     }
 }
 
@@ -2142,13 +2150,14 @@ mod test {
             (T::INT2, ts(TimeUnit::Second), "7", Ok(V::TimestampSecond(Some(7), None))),
             (T::INT4, Some(D::Float64), "7", Err(MISMATCH)),
             (T::INT4, Some(D::Utf8), "7", Err(MISMATCH)),
-            // Floats convert to both float types and to integers that hold the truncated value.
+            // Floats convert to both float types and to integers that hold the value exactly.
             (T::FLOAT4, None, "1.5", Ok(V::Float32(Some(1.5)))),
             (T::FLOAT8, None, "1.5", Ok(V::Float64(Some(1.5)))),
             (T::FLOAT4, Some(D::Float64), "2.5", Ok(V::Float64(Some(2.5)))),
             (T::FLOAT8, Some(D::Float32), "1.5", Ok(V::Float32(Some(1.5)))),
             (T::FLOAT4, Some(D::Int8), "100", Ok(V::Int8(Some(100)))),
-            (T::FLOAT8, Some(D::Int32), "2.7", Ok(V::Int32(Some(2)))),
+            (T::FLOAT8, Some(D::Int32), "2.7", Err(OUT_OF_RANGE)),
+            (T::FLOAT4, Some(D::UInt8), "-0.5", Err(OUT_OF_RANGE)),
             (T::FLOAT8, Some(D::UInt64), "200", Ok(V::UInt64(Some(200)))),
             (T::FLOAT4, Some(D::Int8), "200", Err(OUT_OF_RANGE)),
             (T::FLOAT8, Some(D::UInt64), "-1", Err(OUT_OF_RANGE)),
