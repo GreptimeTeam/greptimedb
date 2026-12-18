@@ -208,13 +208,6 @@ impl BulkPart {
         }
     }
 
-    /// Returns the primary-key-only sources of this part.
-    pub(crate) fn metadata_key_sources(&self) -> Option<Vec<BulkMetadataKeySource>> {
-        Some(vec![BulkMetadataKeySource::Batch(
-            BulkPrimaryKeySource::new(&self.batch)?,
-        )])
-    }
-
     /// Extracts inclusive bounds of the leading dense primary key column using `converter`.
     pub(crate) fn first_dense_pk_bounds_with_codec(
         &self,
@@ -576,35 +569,9 @@ impl UnorderedPart {
         }))
     }
 
-    /// Creates MemtableStats without sorting or concatenating the buffered parts.
-    pub(crate) fn to_memtable_stats(&self, region_metadata: &RegionMetadataRef) -> MemtableStats {
-        let ts_type = region_metadata.time_index_type();
-        MemtableStats {
-            estimated_bytes: self.total_bytes,
-            decoded_bytes: None,
-            time_range: Some((
-                ts_type.create_timestamp(self.min_timestamp),
-                ts_type.create_timestamp(self.max_timestamp),
-            )),
-            num_rows: self.total_rows,
-            num_ranges: 1,
-            max_sequence: self.max_sequence,
-            min_sequence: self.min_sequence,
-            series_count: self
-                .parts
-                .iter()
-                .map(BulkPart::estimated_series_count)
-                .sum(),
-        }
-    }
-
-    /// Returns the primary-key-only sources of the buffered parts in push order.
-    pub(crate) fn metadata_key_sources(&self) -> Option<Vec<BulkMetadataKeySource>> {
-        self.parts
-            .iter()
-            .map(BulkPart::metadata_key_sources)
-            .collect::<Option<Vec<_>>>()
-            .map(|sources| sources.into_iter().flatten().collect())
+    /// Returns the buffered parts in push order.
+    pub(crate) fn parts(&self) -> &[BulkPart] {
+        &self.parts
     }
 
     /// Clears all parts from this collection.
@@ -2165,14 +2132,6 @@ impl MultiBulkPart {
         self.total_rows
     }
 
-    /// Returns the primary-key-only sources of the batches.
-    pub(crate) fn metadata_key_sources(&self) -> Option<Vec<BulkMetadataKeySource>> {
-        self.batches
-            .iter()
-            .map(|batch| BulkPrimaryKeySource::new(batch).map(BulkMetadataKeySource::Batch))
-            .collect()
-    }
-
     /// Extracts inclusive bounds of the leading dense primary key column across all batches.
     pub(crate) fn first_dense_pk_bounds_with_codec(
         &self,
@@ -2330,94 +2289,58 @@ impl MultiBulkPart {
     }
 }
 
-/// Primary-key-only source of an already materialized bulk batch.
-///
-/// It clones only the primary-key column arrays, never sample columns or rows.
-#[derive(Clone)]
-pub(crate) struct BulkPrimaryKeySource {
-    values: BinaryArray,
-    keys: Option<UInt32Array>,
-    rows: usize,
-}
-
-impl BulkPrimaryKeySource {
-    pub(crate) fn new(batch: &RecordBatch) -> Option<Self> {
-        let column = batch.column_by_name(store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME)?;
-        let (values, keys) =
-            if let Some(dictionary) = column.as_any().downcast_ref::<PrimaryKeyArray>() {
-                (
-                    dictionary
-                        .values()
-                        .as_any()
-                        .downcast_ref::<BinaryArray>()?
-                        .clone(),
-                    Some(dictionary.keys().clone()),
-                )
-            } else {
-                (column.as_any().downcast_ref::<BinaryArray>()?.clone(), None)
-            };
-        Some(Self {
-            values,
-            keys,
-            rows: batch.num_rows(),
-        })
-    }
-
-    pub(crate) fn primary_keys(&self) -> crate::memtable::BoxedPrimaryKeyIterator {
-        let values = self.values.clone();
-        let keys = self.keys.clone();
-        let rows = self.rows;
-        let buffer = datatypes::arrow::buffer::ScalarBuffer::<u8>::from(values.values().clone());
-        let data = bytes::Bytes::from_owner(buffer);
-        let mut row = 0;
-        Box::new(std::iter::from_fn(move || {
-            if row == rows {
-                return None;
-            }
-            let index = |row| keys.as_ref().map_or(row, |keys| keys.value(row) as usize);
-            let first = index(row);
-            let id =
-                mito_codec::row_converter::sparse::read_prevalidated_series_ids(values.value(first));
-            row += 1;
-            while row < rows {
-                let next = index(row);
-                if next != first
-                    && (id.is_none()
-                        || mito_codec::row_converter::sparse::read_prevalidated_series_ids(
-                            values.value(next),
-                        ) != id)
-                {
-                    break;
-                }
-                row += 1;
-            }
-            let offsets = values.value_offsets();
-            Some(data.slice(offsets[first] as usize..offsets[first + 1] as usize))
-        }))
-    }
-}
-
-/// Primary-key-only source for a metadata bulk range.
-#[derive(Clone)]
-pub(crate) enum BulkMetadataKeySource {
-    Batch(BulkPrimaryKeySource),
-    Encoded(EncodedBulkPart),
-}
-
-impl BulkMetadataKeySource {
-    pub(crate) fn primary_keys(&self) -> Option<crate::memtable::BoxedPrimaryKeyIterator> {
-        match self {
-            Self::Batch(source) => Some(source.primary_keys()),
-            Self::Encoded(part) => part.primary_keys(),
-        }
-    }
-}
-
 /// Reads only the primary-key array of an already materialized bulk batch.
 pub(crate) fn bulk_primary_keys(
     batch: &RecordBatch,
 ) -> Option<crate::memtable::BoxedPrimaryKeyIterator> {
-    Some(BulkPrimaryKeySource::new(batch)?.primary_keys())
+    let column = batch.column_by_name(store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME)?;
+    let (values, indices) =
+        if let Some(dictionary) = column.as_any().downcast_ref::<PrimaryKeyArray>() {
+            (
+                dictionary
+                    .values()
+                    .as_any()
+                    .downcast_ref::<BinaryArray>()?
+                    .clone(),
+                Some(dictionary.keys().clone()),
+            )
+        } else {
+            (column.as_any().downcast_ref::<BinaryArray>()?.clone(), None)
+        };
+    // Narthex discovery can borrow the original buffers. Only read the fixed
+    // prefix to skip repetitions, even when the dictionary repeats a value.
+    let buffer = datatypes::arrow::buffer::ScalarBuffer::<u8>::from(values.values().clone());
+    let data = bytes::Bytes::from_owner(buffer);
+    let rows = batch.num_rows();
+    let mut row = 0;
+    Some(Box::new(std::iter::from_fn(move || {
+        if row == rows {
+            return None;
+        }
+        let index = |row| {
+            indices
+                .as_ref()
+                .map_or(row, |keys| keys.value(row) as usize)
+        };
+        let first = index(row);
+        let id =
+            mito_codec::row_converter::sparse::read_prevalidated_series_ids(values.value(first));
+        row += 1;
+        while row < rows {
+            let next = index(row);
+            if next != first
+                && (id.is_none()
+                    || mito_codec::row_converter::sparse::read_prevalidated_series_ids(
+                        values.value(next),
+                    ) != id)
+            {
+                break;
+            }
+            row += 1;
+        }
+        let offsets = values.value_offsets();
+        Some(data.slice(offsets[first] as usize..offsets[first + 1] as usize))
+    })))
 }
 
 #[cfg(test)]

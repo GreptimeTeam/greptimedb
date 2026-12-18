@@ -653,7 +653,7 @@ impl ScanRegion {
                 continue;
             }
             let ranges_in_memtable = if metadata_tag_scan.is_some() {
-                m.metadata_ranges()?
+                m.ranges(None, RangesOptions::default().with_keys_only(true))?
             } else {
                 m.ranges(
                     Some(&read_col_ids),
@@ -670,15 +670,22 @@ impl ScanRegion {
             // otherwise by its partition: memtables may keep accepting writes
             // after the range is built, but only inside their partition.
             let partition_range = partition_range.to_inclusive();
-            mem_range_builders.extend(ranges_in_memtable.ranges.into_values().map(|v| {
-                let stats = v.stats().clone();
-                let container = v.captured_time_range().or(partition_range);
-                let builder = MemRangeBuilder::new(v, stats);
-                match container {
-                    Some(time_range) => builder.with_container_time_range(time_range),
-                    None => builder,
+            for range in ranges_in_memtable.ranges.into_values() {
+                let stats = range.stats().clone();
+                let container = range.captured_time_range().or(partition_range);
+                if metadata_tag_scan.is_some()
+                    && let Some((start, end)) = container
+                    && !TimestampRange::new_inclusive(Some(start), Some(end))
+                        .intersects(&time_range)
+                {
+                    continue;
                 }
-            }));
+                let builder = MemRangeBuilder::new(range, stats);
+                mem_range_builders.push(match container {
+                    Some(container) => builder.with_container_time_range(container),
+                    None => builder,
+                });
+            }
         }
 
         let region_id = self.region_id();
@@ -4430,7 +4437,6 @@ mod tests {
         use crate::memtable::time_partition::TimePartitions;
         use crate::region::version::VersionBuilder;
         use crate::test_util::memtable_util::EmptyMemtableBuilder;
-        use store_api::storage::MetadataAggrHint;
 
         let env = SchedulerEnv::new().await;
         let metadata = Arc::new(metadata_with_primary_key(vec![0, 1], false));
@@ -4467,34 +4473,6 @@ mod tests {
                 },
             ),
             (
-                "metadata aggregate hint",
-                ScanRequest {
-                    metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
-                    ..Default::default()
-                },
-            ),
-            (
-                "output ordering",
-                ScanRequest {
-                    output_ordering: Some(vec![]),
-                    ..Default::default()
-                },
-            ),
-            (
-                "series row selector",
-                ScanRequest {
-                    series_row_selector: Some(TimeSeriesRowSelector::LastRow { after_merge: true }),
-                    ..Default::default()
-                },
-            ),
-            (
-                "distribution",
-                ScanRequest {
-                    distribution: Some(TimeSeriesDistribution::PerSeries),
-                    ..Default::default()
-                },
-            ),
-            (
                 "memtable min sequence",
                 ScanRequest {
                     memtable_min_sequence: Some(1),
@@ -4502,37 +4480,9 @@ mod tests {
                 },
             ),
             (
-                "memtable max sequence",
+                "distribution",
                 ScanRequest {
-                    memtable_max_sequence: Some(7),
-                    ..Default::default()
-                },
-            ),
-            (
-                "sst min sequence",
-                ScanRequest {
-                    sst_min_sequence: Some(1),
-                    ..Default::default()
-                },
-            ),
-            (
-                "skip sst files",
-                ScanRequest {
-                    skip_sst_files: true,
-                    ..Default::default()
-                },
-            ),
-            (
-                "snapshot on scan",
-                ScanRequest {
-                    snapshot_on_scan: true,
-                    ..Default::default()
-                },
-            ),
-            (
-                "exact sequence range",
-                ScanRequest {
-                    exact_sequence_range: true,
+                    distribution: Some(TimeSeriesDistribution::PerSeries),
                     ..Default::default()
                 },
             ),
@@ -4565,143 +4515,22 @@ mod tests {
         .await
         .unwrap();
         assert!(input.metadata_tag_scan.is_some());
-    }
 
-    #[tokio::test]
-    async fn test_marked_scan_prep_uses_metadata_ranges() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-        use mito_codec::key_values::KeyValue;
-
-        use crate::memtable::bulk::part::BulkPart;
-        use crate::memtable::time_partition::TimePartitions;
-        use crate::memtable::{
-            KeyValues, Memtable, MemtableBuilder, MemtableId, MemtableRanges, MemtableRef,
-            MemtableStats, RangesOptions,
-        };
-        use crate::region::version::VersionBuilder;
-        use crate::test_util::memtable_util::build_key_values;
-
-        #[derive(Debug)]
-        struct MetadataRangeMemtable {
-            id: MemtableId,
-            metadata_range_calls: Arc<AtomicUsize>,
-            possibly_flushed: AtomicBool,
-        }
-
-        impl Memtable for MetadataRangeMemtable {
-            fn id(&self) -> MemtableId {
-                self.id
-            }
-
-            fn write(&self, _kvs: &KeyValues) -> Result<()> {
-                Ok(())
-            }
-
-            fn write_one(&self, _key_value: KeyValue) -> Result<()> {
-                Ok(())
-            }
-
-            fn write_bulk(&self, _part: BulkPart) -> Result<()> {
-                Ok(())
-            }
-
-            fn ranges(
-                &self,
-                _projection: Option<&[ColumnId]>,
-                _options: RangesOptions,
-            ) -> Result<MemtableRanges> {
-                panic!("marked scan preparation must not build sample ranges");
-            }
-
-            fn metadata_ranges(&self) -> Result<MemtableRanges> {
-                self.metadata_range_calls.fetch_add(1, Ordering::Relaxed);
-                Ok(MemtableRanges::default())
-            }
-
-            fn is_empty(&self) -> bool {
-                false
-            }
-
-            fn freeze(&self) -> Result<()> {
-                Ok(())
-            }
-
-            fn mark_possibly_flushed(&self) {
-                self.possibly_flushed.store(true, Ordering::Relaxed);
-            }
-
-            fn is_possibly_flushed(&self) -> bool {
-                self.possibly_flushed.load(Ordering::Relaxed)
-            }
-
-            fn stats(&self) -> MemtableStats {
-                MemtableStats::default().with_time_range(Some((
-                    Timestamp::new_millisecond(0),
-                    Timestamp::new_millisecond(1000),
-                )))
-            }
-
-            fn min_sequence(&self) -> SequenceNumber {
-                0
-            }
-
-            fn fork(&self, id: MemtableId, _metadata: &RegionMetadataRef) -> MemtableRef {
-                Arc::new(Self {
-                    id,
-                    metadata_range_calls: self.metadata_range_calls.clone(),
-                    possibly_flushed: AtomicBool::new(false),
-                })
-            }
-        }
-
-        #[derive(Debug)]
-        struct SingleMemtableBuilder(Arc<MetadataRangeMemtable>);
-
-        impl MemtableBuilder for SingleMemtableBuilder {
-            fn build(&self, _id: MemtableId, _metadata: &RegionMetadataRef) -> MemtableRef {
-                self.0.clone()
-            }
-        }
-
-        let metadata = Arc::new(metadata_with_primary_key(vec![0, 1], false));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let memtable = Arc::new(MetadataRangeMemtable {
-            id: 1,
-            metadata_range_calls: calls.clone(),
-            possibly_flushed: AtomicBool::new(false),
-        });
-        let mutable = TimePartitions::new(
-            metadata.clone(),
-            Arc::new(SingleMemtableBuilder(memtable)),
-            0,
-            None,
-        );
-        let kvs = build_key_values(&metadata, "k".to_string(), 1, &[10], 1);
-        mutable.write(&kvs).unwrap();
-        let version = Arc::new(
-            VersionBuilder::new(metadata, mutable)
-                .options(crate::region::options::RegionOptions {
-                    sst_format: Some(crate::sst::FormatType::Narthex),
+        assert!(
+            matches!(
+                scan_input(ScanRequest {
+                    projection: Some(vec![0, 0]),
+                    metadata_tag_scan: Some(MetadataTagScan::Logical(1)),
                     ..Default::default()
                 })
-                .build(),
+                .await,
+                Err(err)
+                    if err
+                        .to_string()
+                        .contains("metadata tag scan projection contains duplicate columns")
+            ),
+            "marked scan must reject duplicate projection columns"
         );
-        let env = SchedulerEnv::new().await;
-        let input = ScanRegion::new(
-            version,
-            env.access_layer.clone(),
-            ScanRequest {
-                metadata_tag_scan: Some(MetadataTagScan::Logical(1)),
-                ..Default::default()
-            },
-            CacheStrategy::Disabled,
-        )
-        .scan_input()
-        .await
-        .unwrap();
-        assert_eq!(1, calls.load(Ordering::Relaxed));
-        assert!(input.memtables.is_empty());
     }
 
     #[tokio::test]

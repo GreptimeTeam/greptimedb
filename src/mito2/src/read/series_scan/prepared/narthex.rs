@@ -114,6 +114,12 @@ pub(crate) struct MetadataTagPlan {
     partition_filter: Option<Arc<dyn datafusion::physical_plan::PhysicalExpr>>,
 }
 
+fn partition_on_time_index_only(rule: &partition::expr::PartitionExpr, time_index: &str) -> bool {
+    let mut columns = HashSet::new();
+    rule.collect_column_names(&mut columns);
+    columns.len() == 1 && columns.contains(time_index)
+}
+
 fn source_slice(len: usize, partition: usize, num_partitions: usize) -> std::ops::Range<usize> {
     let num_partitions = num_partitions.max(1) as u128;
     let start = (len as u128 * partition as u128 / num_partitions) as usize;
@@ -149,12 +155,18 @@ impl MetadataTagPlan {
         }
 
         let metadata = input.region_metadata();
+        let time_index_name = metadata.time_index_column().column_schema.name.clone();
         let rule = super::narthex_partition_filter(metadata.partition_expr.as_deref(), None)?;
         let series_partition = match rule {
             Some(rule) if super::partition_on_tags_only(&rule, metadata) => Some(rule),
+            // A pure time-index rule constrains samples, not series keys, and shared
+            // files can hold keys whose samples lie outside this time partition. Only
+            // this key-level partition filter is omitted; that temporal superset of
+            // keys is accepted.
+            Some(rule) if partition_on_time_index_only(&rule, &time_index_name) => None,
             Some(_) => {
                 return Err(invalid(
-                    "metadata tag scans require a tag-only region partition expression",
+                    "metadata tag scans require a tag-only or pure time-index region partition expression",
                 ));
             }
             None => None,
@@ -284,7 +296,6 @@ impl MetadataTagPlan {
 
         let conjuncts =
             super::predicate_conjuncts(input.predicate_group().predicate_without_region());
-        let time_index_name = metadata.time_index_column().column_schema.name.clone();
         let (mut request, accepted) = super::series_read_request(&meta_schema, &conjuncts);
         let expected_table_id = match hint {
             MetadataTagScan::Logical(table_id) => Some(*table_id),
@@ -2091,7 +2102,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn metadata_only_tags_filter_tag_only_region_partition_and_reject_sample_rules() {
+    async fn metadata_only_tags_filter_tag_only_region_partition_and_reject_sample_rules()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
         use datafusion_expr::{col, lit};
         use store_api::region_engine::QueryScanContext;
@@ -2107,129 +2119,139 @@ mod tests {
                     inner
                 }
             }))
-            .build()
-            .unwrap();
+            .build()?;
         let mut env = TestEnv::new().await.with_mock_layer(layer);
         let engine = env.create_engine(MitoConfig::default()).await;
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
 
-        let region_id = RegionId::new(10838, 0);
-        let mut create = sparse_metric_create_request("narthex");
-        create.partition_expr_json = Some(
-            partition::expr::col(TABLE_ID_COLUMN)
-                .lt(Value::UInt32(11))
-                .and(partition::expr::col("tag_0").lt(Value::from("m")))
-                .as_json_str()
-                .unwrap(),
-        );
-        engine
-            .handle_request(region_id, RegionRequest::Create(create))
-            .await
-            .unwrap();
-        let region = engine.get_region(region_id).unwrap();
-        let metadata = region.version().metadata.clone();
-        for (table, tsid, tag, ts) in [
-            (10u32, 1u64, "a", 1000i64),
-            (10, 2, "z", 1000),
-            (11, 3, "a", 1000),
+        for (region_num, partition_expr, expected_ids) in [
+            (
+                10838u32,
+                partition::expr::col(TABLE_ID_COLUMN)
+                    .lt(Value::UInt32(11))
+                    .and(partition::expr::col("tag_0").lt(Value::from("m"))),
+                vec![10u32],
+            ),
+            (
+                10840,
+                partition::expr::col("ts").lt(Value::Timestamp(
+                    common_time::Timestamp::new_millisecond(2000),
+                )),
+                vec![10u32, 10, 11],
+            ),
         ] {
-            let key = new_sparse_primary_key(&[tag], &metadata, table, tsid);
-            let RegionRequest::Put(put) = sparse_metric_put(key, ts, Some(1.0)) else {
-                unreachable!();
-            };
+            let region_id = RegionId::new(region_num, 0);
+            let mut create = sparse_metric_create_request("narthex");
+            create.partition_expr_json = Some(partition_expr.as_json_str()?);
             engine
-                .handle_request(region_id, RegionRequest::Put(put))
-                .await
-                .unwrap();
-        }
-        let table_index = metadata.column_index_by_name(TABLE_ID_COLUMN).unwrap();
-        let scan_table_ids = async || -> Vec<u32> {
+                .handle_request(region_id, RegionRequest::Create(create))
+                .await?;
+            let region = engine
+                .get_region(region_id)
+                .ok_or_else(|| invalid("test region must exist"))?;
+            let metadata = region.version().metadata.clone();
+            for (table, tsid, tag, ts) in [
+                (10u32, 1u64, "a", 1000i64),
+                (10, 2, "z", 3000),
+                (11, 3, "a", 3000),
+            ] {
+                let key = new_sparse_primary_key(&[tag], &metadata, table, tsid);
+                engine
+                    .handle_request(region_id, sparse_metric_put(key, ts, Some(1.0)))
+                    .await?;
+            }
+            let table_index = metadata
+                .column_index_by_name(TABLE_ID_COLUMN)
+                .ok_or_else(|| invalid("test region must have a table id column"))?;
+            let scan_table_ids =
+                async || -> std::result::Result<Vec<u32>, Box<dyn std::error::Error>> {
+                    let scanner = engine
+                        .handle_query(
+                            region_id,
+                            ScanRequest {
+                                projection: Some(vec![table_index]),
+                                filters: vec![
+                                    col(TABLE_ID_COLUMN)
+                                        .in_list(vec![lit(10u32), lit(11u32)], false),
+                                ],
+                                metadata_tag_scan: Some(MetadataTagScan::Physical),
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                    let batches = scan_metadata_partitions(scanner.as_ref(), pool.clone()).await;
+                    let mut ids: Vec<u32> = batches
+                        .iter()
+                        .flat_map(|batch| {
+                            batch
+                                .column(0)
+                                .as_any()
+                                .downcast_ref::<UInt32Array>()
+                                .into_iter()
+                                .flat_map(|array| array.iter().flatten())
+                        })
+                        .collect();
+                    ids.sort_unstable();
+                    Ok(ids)
+                };
+            deny_samples.store(true, Ordering::SeqCst);
+            assert_eq!(expected_ids, scan_table_ids().await?);
+            assert_eq!(0, pool.reserved());
+            deny_samples.store(false, Ordering::SeqCst);
+
             let scanner = engine
                 .handle_query(
                     region_id,
                     ScanRequest {
                         projection: Some(vec![table_index]),
-                        filters: vec![
-                            col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11u32)], false),
-                        ],
                         metadata_tag_scan: Some(MetadataTagScan::Physical),
                         ..Default::default()
                     },
                 )
-                .await
-                .unwrap();
-            let batches = scan_metadata_partitions(scanner.as_ref(), pool.clone()).await;
-            batches
-                .iter()
-                .flat_map(|batch| {
-                    batch
-                        .column(0)
-                        .as_any()
-                        .downcast_ref::<UInt32Array>()
-                        .unwrap()
-                        .iter()
-                        .flatten()
-                        .collect::<Vec<u32>>()
-                })
-                .collect()
-        };
-        assert_eq!(vec![10], scan_table_ids().await);
-        assert_eq!(0, pool.reserved());
+                .await?;
+            let metrics_set =
+                datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::default();
+            let ctx = QueryScanContext::default();
+            let error = scanner
+                .scan_partition(&ctx, &metrics_set, 0)
+                .err()
+                .ok_or_else(|| invalid("partition rule must not replace the table id filter"))?;
+            assert!(
+                error
+                    .to_string()
+                    .contains("physical metadata tag scan requires an exact table id restriction"),
+                "{error}"
+            );
+            assert_eq!(0, pool.reserved());
 
-        let scanner = engine
-            .handle_query(
-                region_id,
-                ScanRequest {
-                    projection: Some(vec![table_index]),
-                    metadata_tag_scan: Some(MetadataTagScan::Physical),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        let metrics_set = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::default();
-        let ctx = QueryScanContext::default();
-        let error = scanner
-            .scan_partition(&ctx, &metrics_set, 0)
-            .err()
-            .expect("a tag-only partition rule must not replace the table id filter");
-        assert!(
-            error
-                .to_string()
-                .contains("physical metadata tag scan requires an exact table id restriction"),
-            "{error}"
-        );
-        assert_eq!(0, pool.reserved());
-
-        flush_region(&engine, region_id, None).await;
-        deny_samples.store(true, Ordering::SeqCst);
-        assert_eq!(vec![10], scan_table_ids().await);
-        assert_eq!(0, pool.reserved());
-        deny_samples.store(false, Ordering::SeqCst);
+            flush_region(&engine, region_id, None).await;
+            deny_samples.store(true, Ordering::SeqCst);
+            assert_eq!(expected_ids, scan_table_ids().await?);
+            assert_eq!(0, pool.reserved());
+            deny_samples.store(false, Ordering::SeqCst);
+        }
 
         let region_id = RegionId::new(10839, 0);
         let mut create = sparse_metric_create_request("narthex");
         create.partition_expr_json = Some(
             partition::expr::col("field_0")
                 .gt_eq(Value::from(0.0f64))
-                .as_json_str()
-                .unwrap(),
+                .as_json_str()?,
         );
         engine
             .handle_request(region_id, RegionRequest::Create(create))
-            .await
-            .unwrap();
-        let region = engine.get_region(region_id).unwrap();
+            .await?;
+        let region = engine
+            .get_region(region_id)
+            .ok_or_else(|| invalid("test region must exist"))?;
         let metadata = region.version().metadata.clone();
         let key = new_sparse_primary_key(&["a"], &metadata, 10, 3);
-        let RegionRequest::Put(put) = sparse_metric_put(key, 2000, Some(1.0)) else {
-            unreachable!();
-        };
         engine
-            .handle_request(region_id, RegionRequest::Put(put))
-            .await
-            .unwrap();
-        let tag_index = metadata.column_index_by_name("tag_0").unwrap();
+            .handle_request(region_id, sparse_metric_put(key, 2000, Some(1.0)))
+            .await?;
+        let tag_index = metadata
+            .column_index_by_name("tag_0")
+            .ok_or_else(|| invalid("test region must have a tag column"))?;
         let mut scanner = engine
             .handle_query(
                 region_id,
@@ -2240,22 +2262,22 @@ mod tests {
                     ..Default::default()
                 },
             )
-            .await
-            .unwrap();
+            .await?;
         scanner.set_logical_region(true);
         let metrics_set = ExecutionPlanMetricsSet::default();
         let ctx = QueryScanContext::default();
         let error = scanner
             .scan_partition(&ctx, &metrics_set, 0)
             .err()
-            .expect("a non-tag partition rule must be rejected instead of reading samples");
+            .ok_or_else(|| invalid("a non-tag partition rule must be rejected"))?;
         assert!(
-            error
-                .to_string()
-                .contains("metadata tag scans require a tag-only region partition expression"),
+            error.to_string().contains(
+                "metadata tag scans require a tag-only or pure time-index region partition expression"
+            ),
             "{error}"
         );
-        engine.stop().await.unwrap();
+        engine.stop().await?;
+        Ok(())
     }
 
     struct DeniedRead;
