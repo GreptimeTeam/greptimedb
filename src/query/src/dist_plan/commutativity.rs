@@ -75,6 +75,18 @@ pub fn step_aggr_to_upper_aggr(
     })
 }
 
+/// The `RawSeriesSource` directly over one table scan that `plan` is, if any.
+pub(crate) fn raw_series_scan(plan: &LogicalPlan) -> Option<&RawSeriesSource> {
+    let LogicalPlan::Extension(extension) = plan else {
+        return None;
+    };
+    extension
+        .node
+        .as_any()
+        .downcast_ref::<RawSeriesSource>()
+        .filter(|source| matches!(source.inputs().as_slice(), [LogicalPlan::TableScan(_)]))
+}
+
 pub enum Commutativity {
     Commutative,
     PartialCommutative,
@@ -260,7 +272,11 @@ impl Categorizer {
                 // one-to-one case. This classification is for region-local execution only.
                 let children = fused.children();
                 if children.len() == 1 {
-                    if !matches!(children[0], LogicalPlan::TableScan(_)) {
+                    let proven = matches!(&children[0], LogicalPlan::TableScan(_))
+                        || raw_series_scan(&children[0]).is_some_and(|source| {
+                            source.whole_series_routes() && !source.merges_label_sets()
+                        });
+                    if !proven {
                         return Commutativity::NonCommutative;
                     }
                 } else if !(same_table_scans(children)
@@ -454,7 +470,7 @@ pub(crate) fn paired_isolated_candidate(candidate: &LogicalPlan, parent: &Logica
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::time::{Duration, UNIX_EPOCH};
 
@@ -543,7 +559,7 @@ mod tests {
     ///
     /// The tree is the simplest shape the compiler accepts, because what these tests change is
     /// where the node may be placed, not what it computes.
-    fn fused_series_plan(input: LogicalPlan) -> LogicalPlan {
+    pub(crate) fn fused_series_plan(input: LogicalPlan) -> LogicalPlan {
         fused_series_plan_named(input, Some("some_metric"))
     }
 
@@ -696,7 +712,7 @@ mod tests {
     }
 
     /// The region's own view of the metric's table: a scan whose provider is the region provider.
-    fn table_scan_plan() -> LogicalPlan {
+    pub(crate) fn table_scan_plan() -> LogicalPlan {
         let provider = mock_table_provider(RegionId::new(1, 1));
         LogicalPlanBuilder::scan(
             "some_metric",
@@ -715,6 +731,31 @@ mod tests {
         scan.filters
             .push(datafusion_expr::col("k0").eq(datafusion_expr::lit(value)));
         LogicalPlan::TableScan(scan)
+    }
+
+    /// A `RawSeriesSource` adapter over `input`, with the native planner's route proof and the
+    /// label-set merge chosen by the caller.
+    pub(crate) fn raw_source_plan(
+        input: LogicalPlan,
+        whole_series_routes: bool,
+        merges_label_sets: bool,
+    ) -> LogicalPlan {
+        let mut source = RawSeriesSource::try_new(
+            Arc::from("some_metric"),
+            vec!["host".to_string()],
+            vec!["v0".to_string()],
+            input,
+        )
+        .unwrap();
+        if whole_series_routes {
+            source = source.with_whole_series_routes();
+        }
+        if merges_label_sets {
+            source = source.with_label_set_merge();
+        }
+        LogicalPlan::Extension(Extension {
+            node: Arc::new(source),
+        })
     }
 
     fn holds_fused_series(plan: &LogicalPlan) -> bool {
@@ -925,6 +966,71 @@ mod tests {
             }),
             "the unpaired ranking must stay above the regions: {analyzed}"
         );
+    }
+
+    /// A single adapter over one table scan is as eligible as the bare scan only when the native
+    /// planner proved its routes keep whole series in one region and the source does not merge
+    /// label sets.
+    #[test]
+    fn fused_series_over_raw_source_is_placed_only_by_route_proof() {
+        for (whole_series_routes, merges_label_sets, in_region) in [
+            (true, false, true),
+            (false, false, false),
+            (true, true, false),
+        ] {
+            let plan = fused_series_plan(raw_source_plan(
+                table_scan_plan(),
+                whole_series_routes,
+                merges_label_sets,
+            ));
+
+            let commutativity = Categorizer::check_plan(&plan, None).unwrap();
+            assert_eq!(
+                matches!(commutativity, Commutativity::Commutative),
+                in_region,
+                "whole_series_routes={whole_series_routes}, merges_label_sets={merges_label_sets}"
+            );
+            let analyzed_plan = analyze(DistPlannerAnalyzer::default(), plan);
+            assert_eq!(
+                any_remote_input_holds(&analyzed_plan, holds_fused_series),
+                in_region,
+                "whole_series_routes={whole_series_routes}, merges_label_sets={merges_label_sets}: \
+                 {analyzed_plan}"
+            );
+        }
+    }
+
+    /// The route proof admits only an adapter over one table scan, and only the same tree shapes
+    /// the bare scan admits.
+    #[test]
+    fn fused_series_over_proven_raw_source_keeps_the_bare_scan_limits() {
+        let filtered = LogicalPlanBuilder::from(table_scan_plan())
+            .filter(datafusion_expr::col("k0").eq(datafusion_expr::lit("a")))
+            .unwrap()
+            .build()
+            .unwrap();
+        let canonical = raw_source_plan(table_scan_plan(), true, false);
+        for plan in [
+            fused_series_plan(raw_source_plan(filtered, true, false)),
+            canonical_producer_plan(canonical),
+        ] {
+            assert!(matches!(
+                Categorizer::check_plan(&plan, None).unwrap(),
+                Commutativity::NonCommutative
+            ));
+        }
+
+        let pair = fused_pair_plan(
+            raw_source_plan(table_scan_plan(), true, false),
+            raw_source_plan(table_scan_plan(), true, false),
+        );
+        let LogicalPlan::Extension(extension) = pair else {
+            unreachable!();
+        };
+        assert!(matches!(
+            Categorizer::check_extension_plan(extension.node.as_ref(), &AliasMapping::default()),
+            Commutativity::NonCommutative
+        ));
     }
 
     /// The region builds the node from the scan's own raw-series entrypoint, so an input that is

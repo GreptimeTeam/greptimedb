@@ -74,6 +74,7 @@ use tokio::time::Instant;
 use tracing::{Instrument, Span};
 
 use crate::dist_plan::analyzer::utils::patch_batch_timezone;
+use crate::dist_plan::commutativity::raw_series_scan;
 use crate::dist_plan::dyn_filter_bridge::{
     CapturedDynFilter, capture_remote_dyn_filters_for_pushdown,
     query_context_with_refreshed_initial_dyn_filter_regs,
@@ -108,12 +109,20 @@ pub(crate) fn requires_whole_series_routes(plan: &LogicalPlan) -> Result<bool> {
             .as_any()
             .downcast_ref::<FusedSeries>()
             .is_some_and(|fused| {
-                !fused.is_canonical_producer()
-                    && !fused.children().is_empty()
-                    && fused
-                        .children()
+                if fused.is_canonical_producer() {
+                    return false;
+                }
+                let children = fused.children();
+                match children {
+                    [] => false,
+                    [child] => {
+                        matches!(child, LogicalPlan::TableScan(_))
+                            || raw_series_scan(child).is_some()
+                    }
+                    children => children
                         .iter()
-                        .all(|child| matches!(child, LogicalPlan::TableScan(_)))
+                        .all(|child| matches!(child, LogicalPlan::TableScan(_))),
+                }
             })))
     })
 }
@@ -5241,6 +5250,40 @@ mod tests {
                 ("metric", Some(10)) | ("collision", Some(20))
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn stale_route_rejects_adapted_whole_series_fused_plan() {
+        use crate::dist_plan::commutativity::tests::{
+            fused_series_plan, raw_source_plan, table_scan_plan,
+        };
+
+        let plan = fused_series_plan(raw_source_plan(table_scan_plan(), false, false));
+        assert!(
+            requires_whole_series_routes(&plan).unwrap(),
+            "physical planning recognizes the adapted scan without a frontend flag"
+        );
+
+        let session_state = SessionStateBuilder::new().build();
+        let schema = plan.schema().as_arrow().clone();
+        let exec = MergeScanExec::new(
+            &session_state,
+            TableName::new("catalog", "schema", "some_metric"),
+            vec![RegionId::new(1024, 1), RegionId::new(1024, 2)],
+            plan,
+            &schema,
+            Arc::new(TestRegionQueryHandler::default()),
+            QueryContext::arc(),
+            2,
+            None,
+            false,
+        )
+        .unwrap();
+        let error = exec
+            .with_raw_series_disjoint(false)
+            .expect_err("a split route must not run the adapted whole-series plan");
+        let error = crate::error::Error::from(error);
+        assert_eq!(error.status_code(), StatusCode::RequestOutdated);
     }
 
     #[tokio::test]

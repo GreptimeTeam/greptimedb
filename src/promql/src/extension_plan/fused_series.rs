@@ -1742,6 +1742,7 @@ fn validate_physical_tree(
         if source_kinds.len() <= input.source_index {
             source_kinds.resize(input.source_index + 1, kind);
         }
+        source_kinds[input.source_index] = kind;
     }
     let root_kind = match &tree.root().output {
         NativeType::Scalar(_) => FusedInputKind::Evaluated,

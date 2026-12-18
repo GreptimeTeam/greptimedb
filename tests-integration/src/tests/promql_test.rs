@@ -21229,6 +21229,144 @@ async fn setup_narthex_ratio_database(instance: &Arc<Instance>, db: &str) {
     }
 }
 
+/// Independent float window subtrees divided on the frontend: each region evaluates its whole
+/// series for `abs(clamp_min(rate(http_errors_total[5m]), 3))` and
+/// `rate(http_requests_total[5m])` and ships evaluated frames, leaving only the division on the
+/// frontend. The threshold raises the 1/s and 2/s error slopes to 3/s, so the ratio is not a no-op.
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_native_promql_narthex_ratio_window_subtrees_divide_on_frontend() {
+    common_telemetry::init_default_ut_logging();
+    let cluster = GreptimeDbClusterBuilder::new("distributed_native_promql_narthex_ratio_window")
+        .await
+        .with_datanodes(2)
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .build(false)
+        .await;
+    let instance = cluster.fe_instance().clone();
+    let db = "narthex_ratio_window";
+    setup_narthex_ratio_database(&instance, db).await;
+
+    let expression =
+        "abs(clamp_min(rate(http_errors_total[5m]), 3)) / rate(http_requests_total[5m])";
+    let query = PromQuery {
+        query: expression.to_string(),
+        start: "300".to_string(),
+        end: "600".to_string(),
+        step: "60s".to_string(),
+        ..PromQuery::default()
+    };
+    let mut ctx = QueryContext::with_db_name(Some(db));
+    ctx.set_extension(QUERY_PARALLELISM_HINT, "4".to_string());
+    ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true".to_string());
+    let output = instance
+        .do_promql_query(&query, Arc::new(ctx))
+        .await
+        .remove(0)
+        .unwrap_or_else(|error| panic!("{expression}: {error:?}"));
+    let frontend_plan = output.meta.plan.clone().expect("frontend physical plan");
+    let plan_text = datafusion::physical_plan::displayable(frontend_plan.as_ref())
+        .indent(true)
+        .to_string();
+
+    let (_, rows) = native_labelled_rows(output).await;
+    let mut expected = Vec::new();
+    for t in [300_000i64, 360_000, 420_000, 480_000, 540_000, 600_000] {
+        for (job, instance, errors, requests) in [
+            ("api", "10.0.0.1", 3.0, 40.0),
+            ("api", "10.0.0.2", 4.0, 60.0),
+            ("web", "10.0.0.1", 3.0, 300.0),
+            ("web", "10.0.0.2", 8.0, 700.0),
+        ] {
+            expected.push((
+                t,
+                BTreeMap::from([
+                    ("job".to_string(), job.to_string()),
+                    ("instance".to_string(), instance.to_string()),
+                ]),
+                errors / requests,
+            ));
+        }
+    }
+    expected.sort_by(|left, right| (&left.1, left.0).cmp(&(&right.1, right.0)));
+    assert_eq!(expected.len(), rows.len(), "{expression}: rows: {rows:#?}");
+    for (actual, expected) in rows.iter().zip(&expected) {
+        assert_eq!(
+            (actual.0, &actual.1),
+            (expected.0, &expected.1),
+            "{expression}: rows: {rows:#?}"
+        );
+        assert!(
+            (actual.2 - expected.2).abs() < 1e-9,
+            "{expression}: {actual:?} != {expected:?}"
+        );
+    }
+
+    assert_native_disjoint_shape(&frontend_plan, 2, 2);
+    let mut errors_remote = None;
+    let mut requests_remote = None;
+    for scan in native_plan_nodes(&frontend_plan)
+        .into_iter()
+        .filter(|node| node.is::<MergeScanExec>())
+    {
+        let declaration = SeriesFrameDeclaration::parse(scan.schema().as_ref())
+            .unwrap_or_else(|error| panic!("{expression}: wire schema: {error}\n{plan_text}"));
+        assert_eq!(
+            (declaration.content(), declaration.labels()),
+            (FrameContent::Evaluated, FrameLabelMode::Explicit),
+            "{expression}: evaluated explicit regional frames\n{plan_text}"
+        );
+        let remote = format!("{scan:?}");
+        assert!(
+            remote.contains("FusedSeries")
+                && remote.contains("function: Rate")
+                && remote.contains("RawSeriesSource")
+                && !remote.contains("Binary {"),
+            "{expression}: evaluated regional rate window:\n{remote}\n{plan_text}"
+        );
+        if remote.contains("http_errors_total") {
+            errors_remote = Some(remote);
+        } else if remote.contains("http_requests_total") {
+            requests_remote = Some(remote);
+        } else {
+            panic!("{expression}: unexpected scan:\n{remote}\n{plan_text}");
+        }
+    }
+    let errors_remote =
+        errors_remote.unwrap_or_else(|| panic!("{expression}: no errors scan\n{plan_text}"));
+    let requests_remote =
+        requests_remote.unwrap_or_else(|| panic!("{expression}: no requests scan\n{plan_text}"));
+    assert!(
+        errors_remote.contains("Math(Abs)") && errors_remote.contains("ClampMin { min: 3.0 }"),
+        "{expression}: errors region evaluates both maps:\n{errors_remote}\n{plan_text}"
+    );
+    assert!(
+        !requests_remote.contains("Math(Abs)") && !requests_remote.contains("ClampMin"),
+        "{expression}: requests region evaluates only its rate window:\n\
+         {requests_remote}\n{plan_text}"
+    );
+
+    let divisions = fused_nodes_in_root(&frontend_plan)
+        .iter()
+        .map(fused_node_tree)
+        .filter(|tree| tree.contains("Binary: /"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        divisions.len(),
+        1,
+        "{expression}: one frontend division\n{plan_text}"
+    );
+    assert!(
+        [0usize, 1].into_iter().all(|source| {
+            divisions[0].contains(&format!("Input: evaluated samples source={source}"))
+        }),
+        "{expression}: frontend divides evaluated answers:\n{}\n{plan_text}",
+        divisions[0]
+    );
+}
+
 /// The two grouped `rate`s of the classic error ratio must sum their series per region and match
 /// the division only above the frontend finals: `api` answers `.05` and `web` answers `.01`.
 ///

@@ -1262,9 +1262,11 @@ mod tests {
     use common_recordbatch::RecordBatch;
     use common_recordbatch::util::collect_batches;
     use common_time::Timezone;
+    use datafusion::physical_plan::ExecutionPlan;
     use datatypes::arrow::array::{Array, Float64Array, StringArray};
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, Schema};
+    use datatypes::series::frame::{FrameContent, SeriesFrameDeclaration};
     use session::context::{
         MetricDiscoveryScope, QueryContext, QueryContextBuilder, QueryContextRef,
     };
@@ -1499,6 +1501,26 @@ mod tests {
                 table: EmptyTable::from_table_info(&split_info),
             })
             .unwrap();
+        // The same split table, with its time index renamed.
+        let mut split_ts_info = split_info.clone();
+        split_ts_info.ident.table_id = 1030;
+        split_ts_info.name = "split_ts_metric".to_string();
+        let mut split_ts_columns = split_info.meta.schema.column_schemas().to_vec();
+        split_ts_columns
+            .iter_mut()
+            .find(|column| column.name == "timestamp")
+            .expect("split_metric has a timestamp time index")
+            .name = "ts".to_string();
+        split_ts_info.meta.schema = Arc::new(Schema::new(split_ts_columns));
+        catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: split_ts_info.name.clone(),
+                table_id: split_ts_info.ident.table_id,
+                table: EmptyTable::from_table_info(&split_ts_info),
+            })
+            .unwrap();
         // Unpartitioned; a test changes its routes between logical and physical planning.
         let mut rerouted_info = split_info.clone();
         rerouted_info.ident.table_id = 1029;
@@ -1645,6 +1667,10 @@ mod tests {
             (
                 "split_metric",
                 TableRouteValue::physical(vec![route(1026, 1, None)]),
+            ),
+            (
+                "split_ts_metric",
+                TableRouteValue::physical(vec![route(1030, 1, None)]),
             ),
             (
                 "hist_metric",
@@ -2266,14 +2292,6 @@ mod tests {
             .plan(&sql_stmt, query_ctx.clone())
             .await
             .unwrap();
-        assert!(
-            !topk_plan
-                .display_indent()
-                .to_string()
-                .contains("RawSeriesSource"),
-            "{}",
-            topk_plan.display_indent()
-        );
         let state = engine.engine_state().session_state();
         for (query, plan) in &plans {
             state
@@ -2281,9 +2299,21 @@ mod tests {
                 .await
                 .unwrap_or_else(|error| panic!("{query}: {error}"));
         }
-        for plan in [&topk_plan, &sql_plan] {
-            state.create_physical_plan(plan).await.unwrap();
-        }
+        let topk = state.create_physical_plan(&topk_plan).await.unwrap();
+        let mut wires = Vec::new();
+        topk.apply(|node| {
+            if node
+                .downcast_ref::<crate::dist_plan::MergeScanExec>()
+                .is_some()
+            {
+                let frame = SeriesFrameDeclaration::parse(node.schema().as_ref()).unwrap();
+                wires.push(frame.content());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        assert_eq!(wires, [FrameContent::Evaluated]);
+        state.create_physical_plan(&sql_plan).await.unwrap();
 
         let split_by_time = TableRouteValue::physical(vec![
             test_region_route(1029, 1, Some(col("timestamp").lt(Value::Int64(150_000)))),
@@ -2537,6 +2567,210 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A whole-series sibling ships evaluated frames while a split sibling ships raw frames and
+    /// evaluates its window on the frontend; the statement names the first operand's time column.
+    #[tokio::test]
+    async fn test_native_operand_windows_place_by_table_routes() {
+        let (engine, _backend, _routes) =
+            create_routed_promql_test_engine(crate::options::QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            })
+            .await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+        for (query, expected_time, expected_wires, mixed_frontend_root) in [
+            (
+                "abs(clamp_min(rate(some_metric[5m]), 0)) / rate(split_ts_metric[5m])",
+                "timestamp",
+                vec![(999, FrameContent::Evaluated), (1030, FrameContent::Raw)],
+                false,
+            ),
+            (
+                "rate(split_ts_metric[5m]) / abs(clamp_min(rate(some_metric[5m]), 0))",
+                "ts",
+                vec![(999, FrameContent::Evaluated), (1030, FrameContent::Raw)],
+                false,
+            ),
+            (
+                "abs(rate(some_metric[5m]) / on(tag_0, tag_1) rate(other_metric[5m]))",
+                "timestamp",
+                vec![(999, FrameContent::Evaluated); 2],
+                false,
+            ),
+            (
+                "rate(some_metric[5m]) / quantile_over_time(time() / 120, split_metric[5m])",
+                "timestamp",
+                vec![(999, FrameContent::Evaluated), (1026, FrameContent::Raw)],
+                true,
+            ),
+            (
+                "quantile_over_time(time() / 120, split_metric[5m]) / rate(some_metric[5m])",
+                "timestamp",
+                vec![(999, FrameContent::Evaluated), (1026, FrameContent::Raw)],
+                true,
+            ),
+            (
+                "rate(some_metric[5m]) / quantile_over_time(time() / 120, split_ts_metric[5m])",
+                "timestamp",
+                vec![(999, FrameContent::Evaluated), (1030, FrameContent::Raw)],
+                true,
+            ),
+            (
+                "quantile_over_time(time() / 120, split_ts_metric[5m]) / rate(some_metric[5m])",
+                "ts",
+                vec![(999, FrameContent::Evaluated), (1030, FrameContent::Raw)],
+                true,
+            ),
+        ] {
+            let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+            let physical = engine
+                .engine_state()
+                .session_state()
+                .create_physical_plan(&plan)
+                .await
+                .unwrap_or_else(|error| panic!("{query}: physical planning failed: {error}"));
+            let mut wires = Vec::new();
+            let mut frontend_roots = Vec::new();
+            physical
+                .apply(|node| {
+                    if let Some(fused) =
+                        node.downcast_ref::<promql::extension_plan::FusedSeriesExec>()
+                        && !fused.hands_over_series()
+                        && fused.children().len() == 2
+                    {
+                        let contents = fused
+                            .children()
+                            .iter()
+                            .map(|child| {
+                                SeriesFrameDeclaration::parse(child.schema().as_ref())
+                                    .unwrap_or_else(|error| {
+                                        panic!("{query}: frontend root frame declaration: {error}")
+                                    })
+                                    .content()
+                            })
+                            .collect::<Vec<_>>();
+                        frontend_roots.push(contents);
+                    }
+                    if let Some(merge) = node.downcast_ref::<crate::dist_plan::MergeScanExec>() {
+                        assert_eq!(1, merge.regions().len(), "{query}: one fixture region");
+                        let declaration = SeriesFrameDeclaration::parse(node.schema().as_ref())
+                            .unwrap_or_else(|error| {
+                                panic!("{query}: merge scan frame declaration: {error}")
+                            });
+                        wires.push((merge.regions()[0].table_id(), declaration.content()));
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+                .unwrap();
+            wires.sort_by_key(|(table, _)| *table);
+            assert_eq!(
+                expected_wires, wires,
+                "{query}: merge scan wire content by table"
+            );
+            let root_contents = frontend_roots.first().unwrap_or_else(|| {
+                panic!("{query}: the division runs on the frontend: {physical:?}")
+            });
+            assert_eq!(
+                2,
+                root_contents.len(),
+                "{query}: the frontend root has two operands: {root_contents:?}"
+            );
+            if mixed_frontend_root {
+                assert!(
+                    root_contents.contains(&FrameContent::Raw)
+                        && root_contents.contains(&FrameContent::Evaluated),
+                    "{query}: the frontend root mixes raw and evaluated frames: {root_contents:?}"
+                );
+            }
+            assert_eq!(
+                expected_time,
+                plan.schema().field(0).name().as_str(),
+                "{query}: statement time column"
+            );
+        }
+    }
+
+    /// A nested three-window match keeps both frontend matching policies while every window ships
+    /// evaluated from its region.
+    #[tokio::test]
+    async fn test_native_nested_match_keeps_frontend_policies_and_evaluated_windows() {
+        use promql::extension_plan::{InputLocality, input_locality};
+        use promql::native::plan::NativeExpr;
+        use promql::vector_match::{BinaryOp, MatchingLabels};
+
+        let (engine, _backend, _routes) =
+            create_routed_promql_test_engine(crate::options::QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            })
+            .await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+        let query = "(rate(some_metric[5m]) + on(tag_0) rate(other_metric[5m])) / \
+                     on(tag_1) rate(some_metric[5m])";
+        let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+        let policies = fused_series_nodes(&plan)
+            .into_iter()
+            .filter_map(|fused| {
+                let root = fused.tree().root();
+                match (&root.expr, input_locality(root)) {
+                    (NativeExpr::Binary { matching, .. }, InputLocality::MatchingLocal(policy)) => {
+                        Some((matching.op, policy))
+                    }
+                    _ => None,
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            policies,
+            [
+                (BinaryOp::Div, MatchingLabels::On(vec![Arc::from("tag_1")])),
+                (BinaryOp::Add, MatchingLabels::On(vec![Arc::from("tag_0")])),
+            ],
+            "{query}: {}",
+            plan.display_indent()
+        );
+
+        let physical = engine
+            .engine_state()
+            .session_state()
+            .create_physical_plan(&plan)
+            .await
+            .unwrap_or_else(|error| panic!("{query}: physical planning failed: {error}"));
+        let mut wires = Vec::new();
+        let mut frontend_matches = 0;
+        physical
+            .apply(|node| {
+                if let Some(fused) = node.downcast_ref::<promql::extension_plan::FusedSeriesExec>()
+                {
+                    frontend_matches += usize::from(fused.children().len() == 2);
+                }
+                if let Some(merge) = node.downcast_ref::<crate::dist_plan::MergeScanExec>() {
+                    assert_eq!(1, merge.regions().len(), "{query}: one fixture region");
+                    let declaration = SeriesFrameDeclaration::parse(node.schema().as_ref())
+                        .unwrap_or_else(|error| {
+                            panic!("{query}: merge scan frame declaration: {error}")
+                        });
+                    wires.push((merge.regions()[0].table_id(), declaration.content()));
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+        assert_eq!(
+            vec![(999, FrameContent::Evaluated); 3],
+            wires,
+            "{query}: three evaluated frames from the regions"
+        );
+        assert_eq!(2, frontend_matches, "{query}: {physical:?}");
     }
 
     /// A side whose fold may not run on the regions keeps its own shape above them, while the
