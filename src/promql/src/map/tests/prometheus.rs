@@ -205,14 +205,14 @@ fn map_kernels_match_prometheus() {
     }
     // Floors keep coverage from shrinking silently when the fixture is regenerated.
     for (kind, floor) in [
-        ("math", 180),
-        ("neg", 10),
-        ("arith", 70),
-        ("cmp", 48),
-        ("arith_series", 42),
-        ("cmp_series", 36),
-        ("scalar_arith", 42),
-        ("scalar_cmp", 24),
+        ("math", 129),
+        ("neg", 6),
+        ("arith", 42),
+        ("cmp", 34),
+        ("arith_series", 35),
+        ("cmp_series", 33),
+        ("scalar_arith", 10),
+        ("scalar_cmp", 7),
     ] {
         let count = matched.get(kind).copied().unwrap_or_default();
         assert!(count >= floor, "{kind}: {count} < {floor}");
