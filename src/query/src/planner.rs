@@ -2075,9 +2075,8 @@ mod tests {
             };
             let plan = engine.planner().plan(&stmt, query_ctx).await.unwrap();
             let display = plan.display_indent().to_string();
-            let fused = fused_series_nodes(&plan);
             assert!(
-                !fused.is_empty(),
+                !fused_series_nodes(&plan).is_empty(),
                 "with_dist_planner={with_dist_planner}, query={query}, alias={alias:?}, \
                  wrapper={wrapper:?}: {display}"
             );
@@ -2094,29 +2093,6 @@ mod tests {
                 "with_dist_planner={with_dist_planner}, query={query}, alias={alias:?}, \
                  wrapper={wrapper:?}: {display}"
             );
-            if matches!(
-                query,
-                "rate(split_metric[5m])" | "rate(ts_routed_metric[5m])"
-            ) {
-                assert_eq!(1, fused.len(), "{query}: {display}");
-                assert_eq!(
-                    promql::extension_plan::FusedOutputFormat::PlainRows,
-                    fused[0].format(),
-                    "{query}: {display}"
-                );
-                let children = fused[0].children();
-                assert_eq!(1, children.len(), "{query}: {display}");
-                let LogicalPlan::Extension(extension) = &children[0] else {
-                    panic!("{query}: the window reads a raw source: {display}");
-                };
-                assert!(
-                    extension
-                        .node
-                        .as_any()
-                        .is::<promql::extension_plan::RawSeriesSource>(),
-                    "{query}: the window reads a raw source: {display}"
-                );
-            }
         }
     }
 
@@ -2246,6 +2222,63 @@ mod tests {
                 "{query}: the frontend consumer preserves the statement's rows layout"
             );
         }
+        // A root instant subquery unwraps to its inner expression and a window over a subquery
+        // reads its child grid; neither is a direct window, so both keep the raw source.
+        for (query, folds_input_grid) in [
+            ("rate(some_metric[5m])[10m:1m]", false),
+            ("rate(some_metric[5m:1m])", true),
+        ] {
+            let stmt = QueryLanguageParser::parse_promql(
+                &PromQuery {
+                    query: query.to_string(),
+                    start: "300".to_string(),
+                    end: "300".to_string(),
+                    step: "5s".to_string(),
+                    lookback: "300s".to_string(),
+                    alias: None,
+                },
+                &query_ctx,
+            )
+            .unwrap();
+            let plan = engine
+                .planner()
+                .plan(&stmt, query_ctx.clone())
+                .await
+                .unwrap();
+            let display = plan.display_indent().to_string();
+            let fused = fused_series_nodes(&plan);
+            assert_eq!(1, fused.len(), "{query}: {display}");
+            assert_eq!(
+                promql::extension_plan::FusedOutputFormat::PlainRows,
+                fused[0].format(),
+                "{query}: {display}"
+            );
+            let children = fused[0].children();
+            assert_eq!(1, children.len(), "{query}: {display}");
+            let LogicalPlan::Extension(extension) = &children[0] else {
+                panic!("{query}: the window reads a raw source: {display}");
+            };
+            assert!(
+                extension
+                    .node
+                    .as_any()
+                    .is::<promql::extension_plan::RawSeriesSource>(),
+                "{query}: the window reads a raw source: {display}"
+            );
+            assert!(
+                matches!(
+                    &fused[0].tree().root().expr,
+                    promql::native::plan::NativeExpr::Window { input, op }
+                        if op.input_grid.is_some() == folds_input_grid
+                            && (folds_input_grid
+                                || matches!(
+                                    &input.expr,
+                                    promql::native::plan::NativeExpr::Input(_)
+                                ))
+                ),
+                "{query}: the window's input grid is {folds_input_grid}: {display}"
+            );
+        }
     }
 
     /// A direct float window whose table splits series across regions, or whose routes do not
@@ -2265,23 +2298,7 @@ mod tests {
         );
         for target in ["split_metric", "ts_routed_metric"] {
             for (query, _) in direct_float_window_queries(target) {
-                let stmt = QueryLanguageParser::parse_promql(
-                    &PromQuery {
-                        query: query.clone(),
-                        start: "0".to_string(),
-                        end: "10".to_string(),
-                        step: "5s".to_string(),
-                        lookback: "300s".to_string(),
-                        alias: None,
-                    },
-                    &query_ctx,
-                )
-                .unwrap();
-                let plan = engine
-                    .planner()
-                    .plan(&stmt, query_ctx.clone())
-                    .await
-                    .unwrap();
+                let plan = plan_remote_native_promql(&engine, &query_ctx, &query).await;
                 let display = plan.display_indent().to_string();
                 let fused = fused_series_nodes(&plan);
                 assert_eq!(1, fused.len(), "{query}: {display}");
@@ -2306,129 +2323,7 @@ mod tests {
         }
     }
 
-    /// Plans `query` as an instant statement on `engine`, whose single evaluation point admits a
-    /// matrix root.
-    async fn plan_instant_promql(
-        engine: &QueryEngineRef,
-        query_ctx: &QueryContextRef,
-        query: &str,
-    ) -> LogicalPlan {
-        let stmt = QueryLanguageParser::parse_promql(
-            &PromQuery {
-                query: query.to_string(),
-                start: "300".to_string(),
-                end: "300".to_string(),
-                step: "5s".to_string(),
-                lookback: "300s".to_string(),
-                alias: None,
-            },
-            query_ctx,
-        )
-        .unwrap();
-        engine
-            .planner()
-            .plan(&stmt, query_ctx.clone())
-            .await
-            .unwrap()
-    }
-
-    /// A root instant subquery unwraps to its inner expression before compiling, so its tree is a
-    /// window over the raw scan and looks like a direct float window. The window still keeps the
-    /// raw source reassembly instead of becoming the direct-window frame producer.
-    #[tokio::test]
-    async fn test_direct_float_window_excludes_a_root_instant_subquery() {
-        let options = crate::options::QueryOptions {
-            experimental_native_promql: true,
-            ..Default::default()
-        };
-        let (engine, _, _) = create_routed_promql_test_engine(options).await;
-        let query_ctx = Arc::new(
-            QueryContextBuilder::default()
-                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
-                .build(),
-        );
-        let query = "rate(some_metric[5m])[10m:1m]";
-        let plan = plan_instant_promql(&engine, &query_ctx, query).await;
-        let display = plan.display_indent().to_string();
-        let fused = fused_series_nodes(&plan);
-        assert_eq!(1, fused.len(), "{query}: {display}");
-        assert_eq!(
-            promql::extension_plan::FusedOutputFormat::PlainRows,
-            fused[0].format(),
-            "{query}: {display}"
-        );
-        let children = fused[0].children();
-        assert_eq!(1, children.len(), "{query}: {display}");
-        let LogicalPlan::Extension(extension) = &children[0] else {
-            panic!("{query}: the subquery's window reads a raw source: {display}");
-        };
-        assert!(
-            extension
-                .node
-                .as_any()
-                .is::<promql::extension_plan::RawSeriesSource>(),
-            "{query}: the subquery's window reads a raw source: {display}"
-        );
-        assert!(
-            matches!(
-                &fused[0].tree().root().expr,
-                promql::native::plan::NativeExpr::Window { input, op }
-                    if op.input_grid.is_none()
-                        && matches!(
-                            &input.expr,
-                            promql::native::plan::NativeExpr::Input(_)
-                        )
-            ),
-            "{query}: the unwrapped inner expression is a raw window: {display}"
-        );
-    }
-
-    /// A window whose input is a subquery reads an evaluated child grid, not raw samples, so it is
-    /// not a direct float window and keeps the raw source reassembly.
-    #[tokio::test]
-    async fn test_direct_float_window_excludes_an_input_subquery() {
-        let options = crate::options::QueryOptions {
-            experimental_native_promql: true,
-            ..Default::default()
-        };
-        let (engine, _, _) = create_routed_promql_test_engine(options).await;
-        let query_ctx = Arc::new(
-            QueryContextBuilder::default()
-                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
-                .build(),
-        );
-        let query = "rate(some_metric[5m:1m])";
-        let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
-        let display = plan.display_indent().to_string();
-        let fused = fused_series_nodes(&plan);
-        assert_eq!(1, fused.len(), "{query}: {display}");
-        assert_eq!(
-            promql::extension_plan::FusedOutputFormat::PlainRows,
-            fused[0].format(),
-            "{query}: {display}"
-        );
-        let children = fused[0].children();
-        assert_eq!(1, children.len(), "{query}: {display}");
-        let LogicalPlan::Extension(extension) = &children[0] else {
-            panic!("{query}: the subquery window reads a raw source: {display}");
-        };
-        assert!(
-            extension
-                .node
-                .as_any()
-                .is::<promql::extension_plan::RawSeriesSource>(),
-            "{query}: the subquery window reads a raw source: {display}"
-        );
-        assert!(
-            matches!(
-                &fused[0].tree().root().expr,
-                promql::native::plan::NativeExpr::Window { op, .. } if op.input_grid.is_some()
-            ),
-            "{query}: the window folds the subquery's evaluated grid: {display}"
-        );
-    }
-
-    /// Plans `query` over the `[0, 10]` range grid on `engine` with the native route requested.
+    /// Plans `query` on `engine` as a range statement with the native route requested.
     async fn plan_remote_native_promql(
         engine: &QueryEngineRef,
         query_ctx: &QueryContextRef,
