@@ -283,14 +283,11 @@ impl InformationSchemaColumnsBuilder {
 
             while let Some(table) = stream.try_next().await? {
                 let info = table.table_info();
-                if !visibility.is_visible(MetadataObject::Table {
-                    catalog: &catalog_name,
-                    schema: &schema_name,
-                    table: &info.name,
-                    is_physical_metric_table: info.is_physical_table(),
-                    is_system_object: common_catalog::consts::system_schema_name(&schema_name)
-                        .is_some(),
-                })? {
+                if !visibility.is_visible(MetadataObject::table(
+                    &catalog_name,
+                    &schema_name,
+                    &info,
+                ))? {
                     continue;
                 }
                 let keys = &info.meta.primary_key_indices;

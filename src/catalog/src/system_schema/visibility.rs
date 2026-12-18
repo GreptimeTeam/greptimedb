@@ -34,7 +34,7 @@ use session::context::{QueryContext, QueryContextRef};
 use snafu::{OptionExt, ResultExt};
 use store_api::data_source::DataSource;
 use store_api::storage::ScanRequest;
-use table::metadata::FilterPushDownType;
+use table::metadata::{FilterPushDownType, TableInfo};
 use table::table::adapter::DfTableProviderAdapter;
 use table::{Table, TableRef};
 
@@ -68,6 +68,18 @@ pub enum MetadataObject<'a> {
         kind: MetadataResource,
         name: &'a str,
     },
+}
+
+impl<'a> MetadataObject<'a> {
+    pub(crate) fn table(catalog: &'a str, schema: &'a str, info: &'a TableInfo) -> Self {
+        Self::Table {
+            catalog,
+            schema,
+            table: &info.name,
+            is_physical_metric_table: info.is_physical_table(),
+            is_system_object: common_catalog::consts::system_schema_name(schema).is_some(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
