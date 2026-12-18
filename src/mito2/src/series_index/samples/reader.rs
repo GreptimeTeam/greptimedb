@@ -922,7 +922,7 @@ impl SamplesReader {
                                         let key = group_keys.get(&key_id).ok_or_else(|| invalid("missing sample key"))?.as_ref().clone();
                                         (batch.num_rows(), MergeSamples::Batch(SamplesBatch::Series { batch, key }))
                                     },
-                                    DecodedBlock::FloatPut(block) => (block.time.len(), MergeSamples::FloatPut { key: order.id(), block }),
+                                    DecodedBlock::FloatPut(block) => (block.time.len(), MergeSamples::FloatPut { id: order.id(), block }),
                                 };
                                 *metrics.counts.entry("output_rows").or_default() += rows as u64;
                                 yield output;
@@ -1453,9 +1453,7 @@ async fn read_block(
             .sum();
         payload_reservation_bytes(merged, stored, decoded, columns.len())
     };
-    // The block's exact key is returned with the batch, once per block rather than once per
-    // row, so it costs one key regardless of how many rows the block holds. Time pruning
-    // cannot add output rows, so no per-row term is needed for identity at all.
+    // Each batch carries one ID or one legacy key, regardless of its row count.
     let key_bytes = if block.key.length == 0 || request.selection.by_id() {
         std::mem::size_of::<MetricSeriesId>()
     } else {

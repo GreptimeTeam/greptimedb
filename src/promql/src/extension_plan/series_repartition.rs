@@ -2583,6 +2583,8 @@ impl OwnerKey {
     }
 }
 
+/// Unless routing by label set, send all fragments of a physical series to the same
+/// owner so it can detect disagreements between their labels.
 fn raw_identity(chunk: &RawSeriesChunk, by_label_set: bool) -> DataFusionResult<OwnerKey> {
     if by_label_set {
         let labels = chunk.metric.as_ref().ok_or_else(|| {
@@ -2600,10 +2602,6 @@ fn raw_identity(chunk: &RawSeriesChunk, by_label_set: bool) -> DataFusionResult<
 }
 
 /// Charges one chunk for its visible slice. Inline IDs are included in the chunk size.
-///
-/// Labels are deliberately not part of the key. Two pieces of one physical key must always meet in
-/// the same owner so a label disagreement can be rejected there, instead of being split across
-/// owners that would each look consistent on its own.
 fn raw_chunk_slice_bytes(chunk: &RawSeriesChunk) -> DataFusionResult<usize> {
     use datafusion::arrow::array::Array;
 

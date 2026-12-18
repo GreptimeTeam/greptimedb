@@ -1486,7 +1486,7 @@ impl super::writer::EncodedSeries {
                         let key = id(tsids[i]);
                         request.ids.as_ref().is_none_or(|ids| ids.contains(&key))
                             && request
-                                .discovered_keys
+                                .discovered_ids
                                 .as_ref()
                                 .is_none_or(|ids| ids.binary_search(&key).is_err())
                     })

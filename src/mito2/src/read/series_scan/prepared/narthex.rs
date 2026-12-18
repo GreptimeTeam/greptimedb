@@ -160,9 +160,12 @@ pub(crate) async fn open_sources(
         let failed = failed_ranges.iter().any(|index| overlaps(index, &range));
         // A child can retain shared samples after index maintenance drops all
         // series in this range. An unreadable index cannot establish that.
+        // Locally compacted files may also have a weaker rule than the region.
+        // They still require an index even when their rules differ.
         if !covered
             && !failed
             && reader.reader.id_layout()
+            && file.region_id() != context.input.region_metadata().region_id
             && let Some(rule) = context.input.predicate_group().region_partition_expr()
             && file.meta_ref().partition_expr.as_deref() != Some(rule)
         {
@@ -408,7 +411,7 @@ impl FormatReader for NarthexSeriesReader {
                 if previous == Some(key.id()) { continue; }
                 previous = Some(key.id());
                 if request.ids.as_ref().is_some_and(|ids| !ids.contains(&key.id())) { continue; }
-                if request.discovered_keys.as_ref().is_some_and(|keys| keys.binary_search(&key.id()).is_ok()) {
+                if request.discovered_ids.as_ref().is_some_and(|keys| keys.binary_search(&key.id()).is_ok()) {
                     duplicates += 1;
                     continue;
                 }

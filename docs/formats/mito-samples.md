@@ -73,7 +73,7 @@ The part's inclusive series bounds are checked against the
 directory endpoints. Inclusive timestamp bounds permit pruning without scanning
 the directory. The directory carries row and block or run counts.
 
-Both layouts also support an optional top-level JSON boolean `use_file_sequence`.
+All four layouts support an optional top-level JSON boolean `use_file_sequence`.
 The producer chooses once per file whether the destination's admission sequence
 applies to every row. The writer repeats this choice in every part, independent
 of physical `__sequence` values. The default is `false`, encoded by omitting the

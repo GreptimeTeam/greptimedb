@@ -52,7 +52,7 @@ pub(crate) struct SeriesReadRequest {
     pub(crate) table_id: Option<u32>,
     pub(crate) ids: Option<BTreeSet<MetricSeriesId>>,
     /// Already selected IDs in numeric order. Sample fallback can skip their label decoding.
-    pub(crate) discovered_keys: Option<Arc<[MetricSeriesId]>>,
+    pub(crate) discovered_ids: Option<Arc<[MetricSeriesId]>>,
     /// Predicates the reader applies to select rows, including when mask caching is disabled.
     pub(crate) filters: Vec<SimpleFilterEvaluator>,
     /// Original expressions in filter order, used for structural mask-cache identity.
@@ -319,7 +319,7 @@ pub(crate) enum MergeSamples {
     Key(ExactSeriesKey),
     Batch(SamplesBatch),
     FloatPut {
-        key: MetricSeriesId,
+        id: MetricSeriesId,
         block: FloatPutBlock,
     },
 }

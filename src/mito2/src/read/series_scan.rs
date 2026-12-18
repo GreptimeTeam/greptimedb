@@ -812,7 +812,6 @@ impl RegionScanner for SeriesScan {
                     .build(),
                 ));
             }
-            let explicit_labels = true;
             let schema = preparation.schema.clone();
             let preparation = self
                 .check_scan_limit()
@@ -832,7 +831,6 @@ impl RegionScanner for SeriesScan {
                 schema,
                 labels,
                 SeriesOrdering::KeyThenTime,
-                explicit_labels,
                 Box::pin(stream),
             )));
         }

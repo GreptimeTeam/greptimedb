@@ -157,8 +157,7 @@ impl MergeCursor {
                 self.head = next;
                 order
             } else {
-                // An input holds one decoded block at a time: copy out the row the next
-                // block is ordered against, then release this block before reading it.
+                // Keep the last ID for the ordering check and release the decoded block.
                 let tail = self.head.id;
                 self.block = MergeBlock::default();
                 self.columns.clear();

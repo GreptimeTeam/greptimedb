@@ -415,7 +415,7 @@ impl ColumnarPreparedSource {
         let mut candidates = candidates::CandidateRuns::default();
         let prepare_reader = |reader: &dyn FormatReader,
                               index_range: Option<FileTimeRange>,
-                              discovered_keys: Option<Arc<[MetricSeriesId]>>|
+                              discovered_ids: Option<Arc<[MetricSeriesId]>>|
          -> Result<_> {
             let started = Instant::now();
             let schema = reader.schema();
@@ -433,7 +433,7 @@ impl ColumnarPreparedSource {
                     DATA_SCHEMA_TABLE_ID_COLUMN_NAME | DATA_SCHEMA_TSID_COLUMN_NAME
                 ) || projected.contains(name)
             });
-            request.discovered_keys = discovered_keys;
+            request.discovered_ids = discovered_ids;
             // Every row of an index lies inside its time range, so an index the scan range
             // covers cannot prune anything and its bounds are not read.
             request.time_range = index_range.and_then(|(first, last)| {
@@ -497,8 +497,8 @@ impl ColumnarPreparedSource {
             Ok((tags, filters, reader.read(request)?, elapsed))
         };
         let mut prefetched = None;
-        let discovered_key_reservation = reservation.new_empty();
-        let mut discovered_keys: Option<Arc<[MetricSeriesId]>> = None;
+        let discovered_id_reservation = reservation.new_empty();
+        let mut discovered_ids: Option<Arc<[MetricSeriesId]>> = None;
         let mut first_sample_reader = true;
         while let Some((reader, index_range)) = series.readers.pop_front() {
             let started = Instant::now();
@@ -515,11 +515,11 @@ impl ColumnarPreparedSource {
                 let bytes = candidates
                     .len()
                     .saturating_mul(2 * std::mem::size_of::<MetricSeriesId>());
-                if discovered_key_reservation
+                if discovered_id_reservation
                     .try_grow(bytes.saturating_add(64))
                     .is_ok()
                 {
-                    discovered_keys = Some(candidates.keys());
+                    discovered_ids = Some(candidates.keys());
                 }
             }
             let (prepared, mut head) = match prefetched.take() {
@@ -528,7 +528,7 @@ impl ColumnarPreparedSource {
                     prepare_reader(
                         reader.as_ref(),
                         index_range,
-                        discovered_keys
+                        discovered_ids
                             .as_ref()
                             .filter(|_| index_range.is_none())
                             .cloned(),
@@ -764,8 +764,8 @@ impl ColumnarPreparedSource {
             }
         }
         // Every reader is done, so release the snapshot before the last merges are charged.
-        drop(discovered_keys);
-        drop(discovered_key_reservation);
+        drop(discovered_ids);
+        drop(discovered_id_reservation);
         let started = Instant::now();
         candidates.finish_run(&reservation)?;
         preparation_metrics
@@ -993,9 +993,9 @@ impl ColumnarPreparedSource {
                         let samples = match samples {
                             MergeSamples::Batch(batch) => batch,
                             MergeSamples::Key(_) => Err(invalid("unexpected discovery key"))?,
-                            MergeSamples::FloatPut { key, block } => {
+                            MergeSamples::FloatPut { id, block } => {
                                 let ordinal = candidates[range.clone()]
-                                    .binary_search_by(|candidate| candidate.key.cmp(&key))
+                                    .binary_search_by(|candidate| candidate.key.cmp(&id))
                                     .map_err(|_| invalid("sample contains an unselected series"))?
                                     + range.start;
                                 let sequence_bytes = match &block.sequence {
@@ -1173,7 +1173,6 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
             self.raw.schema.clone(),
             self.labels.clone(),
             SeriesOrdering::KeyThenTime,
-            true,
             Box::pin(chunks),
         ))
     }

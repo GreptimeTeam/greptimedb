@@ -1257,25 +1257,66 @@ async fn overlapping_indexes_retain_only_new_label_rows() {
 #[tokio::test]
 async fn overlapping_indexes_deduplicate_by_id() {
     let (_env, engine, region) = authoritative_fixture("last_row").await;
-    for timestamp in [1000, 2000] {
-        write(&engine, &region, 7, timestamp, Some(1.0)).await;
+    for value in [1.0, 2.0] {
+        write(&engine, &region, 7, 1000, Some(value)).await;
         flush_region(&engine, region.region_id, None).await;
     }
+    assert_eq!(region.version().ssts.series_indexes().len(), 2);
+    build(&engine, &region).await;
     let chunks = prepared_raw_chunks(&engine, region.region_id).await;
-    let rows = chunks
-        .iter()
-        .filter(|chunk| {
-            matches!(
-                chunk.identity,
-                SeriesIdentity::Metric(MetricSeriesId {
-                    table_id: 10,
-                    tsid: 7
-                })
+    assert_eq!(samples(&chunks), vec![(1000, 2.0)]);
+    engine.stop().await.unwrap();
+}
+
+/// A weaker file rule also occurs on locally compacted samples. Only a child
+/// reading a shared file may infer an empty partition from absent coverage.
+#[tokio::test]
+async fn uncovered_id_only_samples_require_an_index_in_their_own_region() {
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    write(&engine, &region, 7, 1000, Some(1.0)).await;
+    flush_region(&engine, region.region_id, None).await;
+    for shared in [false, true] {
+        let mut metadata = region.metadata().as_ref().clone();
+        if shared {
+            metadata.region_id = store_api::storage::RegionId::new(43, 1);
+        }
+        let rule = partition::expr::col("tag_0").eq(Value::from("other"));
+        metadata.partition_expr = Some(rule.as_json_str().unwrap());
+        let metadata = Arc::new(metadata);
+        let mapper =
+            FlatProjectionMapper::new(&metadata, 0..metadata.column_metadatas.len()).unwrap();
+        let input = ScanInput::builder(region.access_layer.clone(), mapper)
+            .with_files(
+                region
+                    .version()
+                    .ssts
+                    .levels()
+                    .iter()
+                    .flat_map(|level| level.files())
+                    .cloned()
+                    .collect(),
             )
-        })
-        .map(|chunk| chunk.time.len())
-        .sum::<usize>();
-    assert_eq!(rows, 2);
+            .with_narthex_format(true)
+            .with_predicate(PredicateGroup::new(&metadata, &[]).unwrap())
+            .build();
+        let scan = SeriesScan::new(input);
+        let result = scan
+            .prepare_series(
+                &QueryScanContext::default(),
+                &ExecutionPlanMetricsSet::new(),
+                &labels(scan.metadata()),
+            )
+            .await;
+        if shared {
+            assert_eq!(result.unwrap().unwrap().num_series(), 0);
+        } else {
+            let err = result.err().expect("uncovered local samples must fail");
+            assert!(
+                format!("{err:?}").contains("series index unavailable"),
+                "{err:?}"
+            );
+        }
+    }
     engine.stop().await.unwrap();
 }
 

@@ -567,17 +567,12 @@ pub(crate) fn from_stream(
     schema: Arc<SeriesSchema>,
     label_source: RawLabelSource,
     ordering: SeriesOrdering,
-    explicit_labels: bool,
     inner: BoxStream<'static, Result<RawSeriesChunk, BoxedError>>,
 ) -> SendableRawSeriesStream {
     Box::pin(RawStream {
         schema,
         identity: datatypes::series::frame::SeriesIdentityEncoding::MetricId,
-        label_decode_spec: if explicit_labels {
-            None
-        } else {
-            label_decode_spec(&label_source)
-        },
+        label_decode_spec: None,
         label_source,
         ordering,
         inner,
