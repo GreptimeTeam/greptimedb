@@ -37,7 +37,7 @@ use crate::read::flat_merge::{
 };
 use crate::read::scan_util::PartitionMetrics;
 use crate::series_index::format::{FloatPutBlock, PutSequence, SampleTimeView, SampleTimestamps};
-use crate::series_index::samples::MetricDictionary;
+use crate::series_index::samples::{encode_metric_prefix, series_id};
 
 fn invalid(reason: impl Into<String>) -> crate::error::Error {
     InvalidRecordBatchSnafu {
@@ -127,9 +127,7 @@ impl RawInput {
 
     fn sort_columns(&self) -> Result<SortColumns> {
         match self {
-            Self::Flat(batch) => SortColumns::try_new_with_keys(batch, |keys| {
-                MetricDictionary::try_new(keys).map(SortKeys::Metrics)
-            }),
+            Self::Flat(batch) => SortColumns::try_new(batch),
             Self::Dense {
                 batch,
                 key,
@@ -154,7 +152,7 @@ impl RawInput {
                     })?
                     .clone();
                 Ok(SortColumns {
-                    keys: SortKeys::Uniform(*key),
+                    keys: SortKeys::Uniform(encode_metric_prefix(*key)),
                     timestamp: SampleTimestamps::Explicit(timestamp.values().clone()),
                     sequence: SortSequence::Array(sequence),
                     #[cfg(test)]
@@ -162,7 +160,7 @@ impl RawInput {
                 })
             }
             Self::FloatPut { key, block } => Ok(SortColumns {
-                keys: SortKeys::Uniform(*key),
+                keys: SortKeys::Uniform(encode_metric_prefix(*key)),
                 timestamp: block.time.clone(),
                 sequence: match &block.sequence {
                     PutSequence::Constant(sequence) => SortSequence::Constant(*sequence),
@@ -281,11 +279,8 @@ pub(crate) fn merge_raw_float(
                 current_inputs[source_id].as_ref().ok_or_else(|| invalid("missing raw merge input"))?.float_rows()?;
             let mut row = start;
             while row < start + count {
-                let (key, end) = match keys {
-                    SortKeys::Uniform(id) => (*id, start + count),
-                    SortKeys::Metrics(ids) => ids.run(row, start + count),
-                    SortKeys::Dictionary { .. } => Err(invalid("expected raw metric IDs"))?,
-                };
+                let (prefix, end) = keys.run(row, start + count);
+                let key = series_id(prefix)?;
                 if output.key != Some(key) {
                     if let Some(chunk) = output.emit(true)? {
                         metrics.pause();
@@ -469,7 +464,7 @@ mod tests {
 
     use super::*;
     use crate::series_index::format::RegularTimestamps;
-    use crate::series_index::samples::encode_metric_prefix;
+    
 
     const A: MetricSeriesId = MetricSeriesId {
         table_id: 1,
@@ -614,11 +609,7 @@ mod tests {
             vec![Some(20.), Some(2.5), Some(9.)],
         );
         // Dictionary ordinals are local to the page and need not follow ID order.
-        let prefixes = [B, A].map(|id| {
-            let mut bytes = Vec::new();
-            encode_metric_prefix(id, &mut bytes).unwrap();
-            bytes
-        });
+        let prefixes = [B, A].map(encode_metric_prefix);
         let keys = DictionaryArray::<UInt32Type>::new(
             UInt32Array::from(vec![1, 1, 0]),
             Arc::new(BinaryArray::from_iter_values(prefixes)),

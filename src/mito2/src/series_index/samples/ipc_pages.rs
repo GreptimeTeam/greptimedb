@@ -711,7 +711,7 @@ impl Decoder {
             None
         };
         if by_id {
-            let mut prefix = Vec::new();
+
             let mut previous_id = None;
             for (_, start, run) in &selected {
                 let rows = usize::from(run.end - *start);
@@ -733,8 +733,7 @@ impl Decoder {
                 if let Some(keys) = &mut keys {
                     // Legacy pages can have adjacent runs with different tags for the same ID.
                     if previous_id != Some(run.id) {
-                        encode_metric_prefix(run.id, &mut prefix)?;
-                        keys.append_value(&prefix);
+                        keys.append_value(encode_metric_prefix(run.id));
                         previous_id = Some(run.id);
                     }
                     let index = keys.len() as u32 - 1;

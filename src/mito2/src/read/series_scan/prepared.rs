@@ -1326,8 +1326,7 @@ fn sample_to_flat(
     for field in schema.fields() {
         let array: ArrayRef = match field.name().as_str() {
             "__primary_key" => {
-                let mut prefix = Vec::new();
-                encode_metric_prefix(candidate.key, &mut prefix)?;
+                let prefix = encode_metric_prefix(candidate.key);
                 Arc::new(
                     DictionaryArray::<UInt32Type>::try_new(
                         UInt32Array::from_value(0, batch.num_rows()),

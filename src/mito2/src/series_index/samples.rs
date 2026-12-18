@@ -30,18 +30,18 @@ pub(crate) mod writer;
 
 use bytes::Bytes;
 use std::collections::HashSet;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 
 use common_query::native_histogram::{is_native_histogram_value_type, native_histogram_value_type};
 use datatypes::arrow::array::{Array, BinaryArray, DictionaryArray, UInt32Array};
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit, UInt32Type};
 use datatypes::data_type::DataType as _;
-use mito_codec::row_converter::SparsePrimaryKeyCodec;
+
 use serde::{Deserialize, Serialize};
-use snafu::ResultExt;
+
 use store_api::storage::FileId;
 
-use crate::error::{EncodeSnafu, Result};
+use crate::error::Result;
 use crate::series_index::columnar::{invalid, require, unsupported};
 use crate::series_index::{MetricSeriesId, TABLE_ID_COLUMN, TSID_COLUMN};
 use crate::sst::file::FileMeta;
@@ -416,16 +416,11 @@ fn valid_rows(rows: usize, fields: usize) -> bool {
 }
 
 /// Encodes only the order-preserving sparse prefix for a flat dictionary entry.
-pub(crate) fn encode_metric_prefix(id: MetricSeriesId, bytes: &mut Vec<u8>) -> Result<()> {
-    static CODEC: LazyLock<SparsePrimaryKeyCodec> =
-        LazyLock::new(SparsePrimaryKeyCodec::schemaless);
-    bytes.clear();
-    CODEC
-        .encode_internal(id.table_id, id.tsid, bytes)
-        .context(EncodeSnafu)
+pub(crate) fn encode_metric_prefix(id: MetricSeriesId) -> [u8; 22] {
+    mito_codec::row_converter::sparse::encode_series_prefix(id.table_id, id.tsid)
 }
 
-fn series_id(key: &[u8]) -> Result<MetricSeriesId> {
+pub(crate) fn series_id(key: &[u8]) -> Result<MetricSeriesId> {
     let (table_id, tsid) = mito_codec::row_converter::sparse::read_prevalidated_series_ids(key)
         .ok_or_else(|| invalid("truncated sample key prefix"))?;
     Ok(MetricSeriesId { table_id, tsid })
@@ -489,10 +484,6 @@ impl MetricDictionary {
             indices: indices.clone(),
             ids,
         })
-    }
-
-    pub(crate) fn id(&self, row: usize) -> MetricSeriesId {
-        self.ids[self.indices.value(row) as usize]
     }
 
     pub(crate) fn run(&self, row: usize, end: usize) -> (MetricSeriesId, usize) {
