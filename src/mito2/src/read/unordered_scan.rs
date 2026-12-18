@@ -230,7 +230,6 @@ impl UnorderedScan {
         metrics_set: &ExecutionPlanMetricsSet,
         partition: usize,
     ) -> Result<SendableRecordBatchStream> {
-        self.stream_ctx.input.reject_metadata_tag_scan()?;
         if ctx.explain_verbose {
             common_telemetry::info!(
                 "UnorderedScan partition {}, region_id: {}",

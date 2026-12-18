@@ -132,20 +132,14 @@ impl MetadataTagPlan {
         logical_region: bool,
     ) -> Result<Self> {
         let input = &context.input;
-        if !input.narthex_format || input.compaction {
+        if input.compaction {
             return Err(invalid(
                 "metadata tag scans require a non-compaction Narthex region",
             ));
         }
-        if input.has_extension_ranges()
-            || !input.filter_deleted
-            || input
-                .predicate_group()
-                .predicate()
-                .is_some_and(|predicate| !predicate.dyn_filters().is_empty())
-        {
+        if input.has_extension_ranges() || !input.filter_deleted {
             return Err(invalid(
-                "metadata tag scans cannot carry extension, deletion, or dynamic filter semantics",
+                "metadata tag scans cannot carry extension or deletion semantics",
             ));
         }
         if ranges_narrowed {
@@ -622,11 +616,6 @@ fn convert_batch(
                 "metadata tag scan batch column type does not match the output schema",
             ));
         };
-        if array.data_type() != field.data_type() {
-            return Err(invalid(
-                "metadata tag scan batch column type does not match the output schema",
-            ));
-        }
         columns.push(array);
     }
     let df_batch = RecordBatch::try_new_with_options(
