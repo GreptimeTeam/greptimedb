@@ -29,8 +29,8 @@ use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
 use object_store::ObjectStore;
 use parquet::arrow::arrow_writer::{
-    ArrowColumnChunk, ArrowRowGroupWriterFactory, InMemoryPageStore, PageKey, PageStore,
-    PageStoreArgs, PageStoreFactory, compute_leaves,
+    ArrowColumnChunk, ArrowColumnWriter, ArrowRowGroupWriterFactory, InMemoryPageStore, PageKey,
+    PageStore, PageStoreArgs, PageStoreFactory, compute_leaves,
 };
 use parquet::errors::ParquetError;
 use parquet::file::writer::SerializedFileWriter;
@@ -69,6 +69,22 @@ impl RowGroupEncoder {
         &self.path
     }
 
+    /// Starts the row group at `ordinal`, whose rows are then written batch by batch.
+    pub fn start(&self, ordinal: usize) -> Result<RowGroupBatchWriter> {
+        let writers = self
+            .factory
+            .create_column_writers(ordinal)
+            .context(error::WriteParquetSnafu { path: &*self.path })?;
+        Ok(RowGroupBatchWriter {
+            writers,
+            ordinal,
+            rows: 0,
+            schema: self.schema.clone(),
+            path: self.path.clone(),
+            limits: self.limits,
+        })
+    }
+
     /// Encodes `batches` as the row group at `ordinal`. This is CPU-bound, so
     /// async callers run it on a blocking runtime.
     pub fn encode(
@@ -77,7 +93,46 @@ impl RowGroupEncoder {
         batches: Vec<RecordBatch>,
         cancellation: Option<&CancellationToken>,
     ) -> Result<EncodedRowGroup> {
-        let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+        let mut writer = self.start(ordinal)?;
+        for batch in batches {
+            writer.write_batch(&batch, cancellation)?;
+        }
+        writer.finish(cancellation)
+    }
+}
+
+/// One row group that is encoded while its batches arrive, so that a caller needs
+/// to hold only one batch at a time. This is CPU-bound, so async callers run it on
+/// a blocking runtime. After an error the row group can only be dropped.
+pub struct RowGroupBatchWriter {
+    /// Column writers in leaf order.
+    writers: Vec<ArrowColumnWriter>,
+    ordinal: usize,
+    rows: usize,
+    schema: SchemaRef,
+    path: Arc<str>,
+    limits: Option<ParquetWriterLimits>,
+}
+
+impl RowGroupBatchWriter {
+    /// Encodes the rows of `batch`.
+    pub fn write_batch(
+        &mut self,
+        batch: &RecordBatch,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<()> {
+        ensure!(
+            batch.num_columns() == self.schema.fields().len(),
+            error::InvalidRowGroupSnafu {
+                path: &*self.path,
+                reason: format!(
+                    "expected {} columns, got {}",
+                    self.schema.fields().len(),
+                    batch.num_columns()
+                ),
+            }
+        );
+        let rows = self.rows + batch.num_rows();
         ensure!(
             self.limits
                 .is_none_or(|limits| rows <= limits.row_group_rows),
@@ -85,44 +140,33 @@ impl RowGroupEncoder {
                 reason: "Parquet row group exceeds its row limit"
             }
         );
-        let mut writers = self
-            .factory
-            .create_column_writers(ordinal)
-            .context(error::WriteParquetSnafu { path: &*self.path })?;
-        for batch in batches {
+        let mut writers = self.writers.iter_mut();
+        for (field, column) in self.schema.fields().iter().zip(batch.columns()) {
             ensure!(
-                batch.num_columns() == self.schema.fields().len(),
+                field.is_nullable() || column.logical_null_count() == 0,
                 error::InvalidRowGroupSnafu {
                     path: &*self.path,
-                    reason: format!(
-                        "expected {} columns, got {}",
-                        self.schema.fields().len(),
-                        batch.num_columns()
-                    ),
+                    reason: format!("column '{}' is not nullable", field.name()),
                 }
             );
-            let mut writers = writers.iter_mut();
-            for (field, column) in self.schema.fields().iter().zip(batch.columns()) {
-                ensure!(
-                    field.is_nullable() || column.logical_null_count() == 0,
-                    error::InvalidRowGroupSnafu {
-                        path: &*self.path,
-                        reason: format!("column '{}' is not nullable", field.name()),
-                    }
-                );
-                let leaves = compute_leaves(field, column)
+            let leaves = compute_leaves(field, column)
+                .context(error::WriteParquetSnafu { path: &*self.path })?;
+            for (leaf, writer) in leaves.iter().zip(&mut writers) {
+                check_cancelled(cancellation)?;
+                writer
+                    .write(leaf)
                     .context(error::WriteParquetSnafu { path: &*self.path })?;
-                for (leaf, writer) in leaves.iter().zip(&mut writers) {
-                    check_cancelled(cancellation)?;
-                    writer
-                        .write(leaf)
-                        .context(error::WriteParquetSnafu { path: &*self.path })?;
-                }
             }
         }
-        let mut chunks = Vec::with_capacity(writers.len());
+        self.rows = rows;
+        Ok(())
+    }
+
+    /// Closes the column writers and returns the encoded row group.
+    pub fn finish(self, cancellation: Option<&CancellationToken>) -> Result<EncodedRowGroup> {
+        let mut chunks = Vec::with_capacity(self.writers.len());
         let mut encoded_bytes = 0;
-        for writer in writers {
+        for writer in self.writers {
             check_cancelled(cancellation)?;
             let chunk = writer
                 .close()
@@ -131,8 +175,8 @@ impl RowGroupEncoder {
             chunks.push(chunk);
         }
         Ok(EncodedRowGroup {
-            ordinal,
-            rows: rows as u64,
+            ordinal: self.ordinal,
+            rows: self.rows as u64,
             chunks,
             encoded_bytes,
         })
@@ -610,8 +654,11 @@ mod tests {
         for ordinal in [2, 0, 1] {
             // A row group may arrive as several batches.
             let rows = batch(ordinal, true);
-            let batches = vec![rows.slice(0, 30), rows.slice(30, ROWS - 30)];
-            let group = encoder.encode(ordinal, batches, None).unwrap();
+            let mut writer = encoder.start(ordinal).unwrap();
+            for (offset, len) in [(0, 30), (30, 1), (31, ROWS - 31)] {
+                writer.write_batch(&rows.slice(offset, len), None).unwrap();
+            }
+            let group = writer.finish(None).unwrap();
             file.push_encoded(group, None).await.unwrap();
         }
         assert_eq!(file.next_ordinal(), 3);
@@ -755,9 +802,11 @@ mod tests {
     #[tokio::test]
     async fn encoder_rejects_row_groups_the_file_cannot_hold() {
         let (_file, encoder) = open(&memory_store(), 0).await;
-        let batches = vec![batch(0, true), batch(1, true).slice(0, 1)];
+        let mut writer = encoder.start(0).unwrap();
+        writer.write_batch(&batch(0, true), None).unwrap();
+        // The batch that crosses the limit is rejected, whatever came before it.
         assert!(matches!(
-            encoder.encode(0, batches, None),
+            writer.write_batch(&batch(1, true).slice(0, 1), None),
             Err(error::Error::ParquetWriterResource { .. })
         ));
         let batch = batch(0, true).project(&[0, 1]).unwrap();
@@ -857,8 +906,23 @@ mod tests {
             .unwrap();
         file.push_encoded(group, Some(&token)).await.unwrap();
         let group = encoder.encode(1, vec![batch(1, true)], None).unwrap();
+        let mut writing = encoder.start(2).unwrap();
+        let rows = batch(2, true);
+        writing
+            .write_batch(&rows.slice(0, 50), Some(&token))
+            .unwrap();
+        let mut closing = encoder.start(3).unwrap();
+        closing.write_batch(&batch(3, true), Some(&token)).unwrap();
 
         token.cancel();
+        assert!(matches!(
+            writing.write_batch(&rows.slice(50, 50), Some(&token)),
+            Err(error::Error::ParquetWriteCancelled {})
+        ));
+        assert!(matches!(
+            closing.finish(Some(&token)),
+            Err(error::Error::ParquetWriteCancelled {})
+        ));
         assert!(matches!(
             encoder.encode(2, vec![batch(2, true)], Some(&token)),
             Err(error::Error::ParquetWriteCancelled {})
