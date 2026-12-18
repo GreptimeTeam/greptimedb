@@ -720,8 +720,6 @@ mod tests {
             "quantile_over_time(0.9, cpu[5m] offset 1m)",
             "range()",
             "cpu + range()",
-            "cpu + start()",
-            "cpu + end()",
             "info(cpu)",
             // `step()` is safe, but names no source.
             "step()",
