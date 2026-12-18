@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Materialized broadcast join rewrite for `INNER`, `LEFT` and `RIGHT` joins of two distributed
-//! scans.
+//! Materialized broadcast join rewrite for `INNER`, `LEFT`, `RIGHT` and ordinary `SEMI`/`ANTI`
+//! joins of two distributed scans.
 //!
 //! The rewrite itself lives in
 //! [`DatafusionQueryEngine::create_physical_plan`](crate::datafusion::DatafusionQueryEngine),
@@ -32,10 +32,7 @@ use common_meta::datanode::RegionStat;
 use common_meta::rpc::router::RegionRoute;
 use datafusion::datasource::DefaultTableSource;
 use datafusion_expr::utils::{can_hash, find_valid_equijoin_key_pair, split_conjunction};
-use datafusion_expr::{
-    Expr, ExprSchemable, Join, JoinConstraint, JoinType, LogicalPlan, Operator, Projection,
-    TableScan,
-};
+use datafusion_expr::{Expr, ExprSchemable, Join, LogicalPlan, Operator, Projection, TableScan};
 use store_api::region_engine::RegionRole;
 use store_api::storage::RegionId;
 use table::metadata::{TableId, TableType};
@@ -114,11 +111,13 @@ pub(crate) struct CandidateJoin {
 }
 
 /// Returns the candidate joins of the analyzed `plan`, i.e. of its `EXPLAIN`/`EXPLAIN ANALYZE`
-/// input: the `INNER`, `LEFT` and `RIGHT` joins whose condition compares two sides that each
-/// resolve to a single physical base table, with two different tables on the two sides.
+/// input: the `INNER`, `LEFT`, `RIGHT`, `LEFT`/`RIGHT` `SEMI` and `LEFT`/`RIGHT` `ANTI` joins
+/// whose condition compares two sides that each resolve to a single physical base table, with
+/// two different tables on the two sides.
 ///
 /// A join of one table with itself, e.g. under two aliases, can never satisfy `N * B < B`, so it
-/// is left out and its statistics are never fetched.
+/// is left out and its statistics are never fetched. A null-aware join loses its flag on the way
+/// through the Substrait payload, so it is left out as well.
 ///
 /// The plan is the one the analyzer leaves: `EXISTS`/`IN` subqueries are decorrelated into the
 /// tree, so the joins they carry are part of the traversal, and the condition of a comma join or
@@ -129,11 +128,7 @@ pub(crate) struct CandidateJoin {
 pub(crate) fn candidate_joins(plan: &LogicalPlan) -> Vec<CandidateJoin> {
     fn collect(plan: &LogicalPlan, candidates: &mut Vec<CandidateJoin>) {
         if let LogicalPlan::Join(join) = plan
-            && matches!(
-                join.join_type,
-                JoinType::Inner | JoinType::Left | JoinType::Right
-            )
-            && join.join_constraint != JoinConstraint::Using
+            && crate::datafusion::is_broadcast_join_eligible(join)
             && has_join_equality(join)
             && let (Some(left), Some(right)) = (
                 side_base_table_id(&join.left),
@@ -337,7 +332,7 @@ mod tests {
     use datafusion::datasource::DefaultTableSource;
     use datafusion_common::{Column, DFSchemaRef, NullEquality, TableReference};
     use datafusion_expr::JoinConstraint;
-    use datafusion_expr::{Expr, LogicalPlanBuilder, build_join_schema, col, lit};
+    use datafusion_expr::{Expr, JoinType, LogicalPlanBuilder, build_join_schema, col, lit};
     use datatypes::data_type::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, SchemaBuilder, SchemaRef};
     use pretty_assertions::assert_eq;
@@ -768,9 +763,17 @@ mod tests {
             .unwrap();
         assert!(candidate_joins(&cross).is_empty());
 
-        // `LEFT` and `RIGHT` joins are candidates too: the rewrite materializes the side
-        // opposite to the one the join keeps, so both tables of the pair are priced.
-        for join_type in [JoinType::Left, JoinType::Right] {
+        // `LEFT`, `RIGHT`, `SEMI` and `ANTI` joins are candidates too: the rewrite materializes
+        // the side opposite to the one the join outputs or keeps, so both tables of the pair are
+        // priced.
+        for join_type in [
+            JoinType::Left,
+            JoinType::Right,
+            JoinType::LeftSemi,
+            JoinType::RightSemi,
+            JoinType::LeftAnti,
+            JoinType::RightAnti,
+        ] {
             let outer = LogicalPlanBuilder::from(table_scan("t1", 1, "t1"))
                 .join_on(
                     table_scan("t2", 2, "t2"),
@@ -788,13 +791,7 @@ mod tests {
         }
 
         // The joins a broadcast cannot serve are no candidates either.
-        for join_type in [
-            JoinType::Full,
-            JoinType::LeftSemi,
-            JoinType::LeftAnti,
-            JoinType::RightSemi,
-            JoinType::RightAnti,
-        ] {
+        for join_type in [JoinType::Full, JoinType::LeftMark, JoinType::RightMark] {
             let unsupported = LogicalPlanBuilder::from(table_scan("t1", 1, "t1"))
                 .join_on(
                     table_scan("t2", 2, "t2"),
@@ -809,6 +806,14 @@ mod tests {
                 "case: {join_type:?}"
             );
         }
+
+        // A null-aware anti join loses its flag on the Substrait round trip.
+        let null_aware = join_plan(JoinType::LeftAnti);
+        let LogicalPlan::Join(mut join) = null_aware else {
+            panic!("expected a join");
+        };
+        join.null_aware = true;
+        assert!(candidate_joins(&LogicalPlan::Join(join)).is_empty());
 
         // The join of two joins is no candidate itself (its sides are not base tables), while the
         // candidates of its inputs are collected: the rewrite applies at every join node.
