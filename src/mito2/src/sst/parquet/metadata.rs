@@ -24,6 +24,7 @@ use datatypes::arrow::datatypes::DataType;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use object_store::ObjectStore;
+use object_store::util::is_object_storage;
 use parquet::arrow::async_reader::MetadataFetch;
 use parquet::arrow::parquet_to_arrow_schema;
 use parquet::basic::{ConvertedType, LogicalType, TimeUnit as ParquetTimeUnit, Type};
@@ -56,6 +57,7 @@ pub fn has_deduped_sst_marker(metadata: &ParquetMetaData) -> bool {
 
 /// The estimated size of the footer and metadata need to read from the end of parquet file.
 const DEFAULT_PREFETCH_SIZE: u64 = 64 * 1024;
+/// Maximum read-ahead beyond the bytes saved by reusing the cached suffix.
 const MAX_EXTRA_PREFETCH_SIZE: u64 = 96 * 1024;
 
 /// Byte ranges including read-ahead retained between Skip and Optional for a single SST scan.
@@ -346,6 +348,8 @@ impl MetadataFetch for ObjectStoreFetch<'_> {
             let mut suffix = Bytes::new();
             let retained = self.replay.as_ref().or(self.capture.as_deref());
             if let Some(footer) = retained {
+                // A later capture can extend the initial tail further back. Check it
+                // first so replay can reuse the full metadata instead of just its suffix.
                 for (cached, bytes) in footer.ranges.iter().rev() {
                     if range.end > cached.end || range.end <= cached.start {
                         continue;
@@ -354,11 +358,11 @@ impl MetadataFetch for ObjectStoreFetch<'_> {
                     if range.start >= cached.start {
                         return Ok(bytes.slice((range.start - cached.start) as usize..end));
                     }
-                    if self.object_store.info().scheme() == object_store::services::FS_SCHEME {
+                    if !is_object_storage(self.object_store) {
                         continue;
                     }
-                    // parquet-rs asks for the whole metadata or offset index even when
-                    // the previous tail already contains its suffix.
+                    // The prefix must end exactly where the suffix starts so the
+                    // final slice is relative to request.start, even with read-ahead.
                     request.end = cached.start;
                     suffix = bytes.slice(..end);
                     break;
@@ -442,13 +446,14 @@ mod tests {
         let end = file.len() as u64;
         let tail = end - DEFAULT_PREFETCH_SIZE;
         fetch.fetch(tail..end).await.unwrap();
-        // Half the metadata exceeds the saved overlap plus 96 KiB, far from byte zero.
+        // Neither the half-metadata limit nor the start of the file clips this read.
         let metadata = end / 2..end - 8;
         let len = metadata.end - metadata.start;
         assert_eq!(fetch.fetch(metadata).await.unwrap().len() as u64, len);
         assert_eq!(reads.load(Ordering::Relaxed), 2);
         assert_eq!(
             bytes.load(Ordering::Relaxed),
+            // Pin the 96 KiB budget independently of the production constant.
             DEFAULT_PREFETCH_SIZE + len + 96 * 1024
         );
     }
