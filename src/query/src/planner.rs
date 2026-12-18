@@ -1730,20 +1730,7 @@ mod tests {
     async fn parse_promql_to_plan(query: &str) -> LogicalPlan {
         let engine = create_promql_test_engine();
         let query_ctx = QueryContext::arc();
-        let stmt = QueryLanguageParser::parse_promql(
-            &PromQuery {
-                query: query.to_string(),
-                start: "0".to_string(),
-                end: "10".to_string(),
-                step: "5s".to_string(),
-                lookback: "300s".to_string(),
-                alias: None,
-            },
-            &query_ctx,
-        )
-        .unwrap();
-
-        engine.planner().plan(&stmt, query_ctx).await.unwrap()
+        plan_remote_native_promql(&engine, &query_ctx, query).await
     }
 
     /// Plans `rate(some_metric[5m])`, which the in-process fixture plans natively, stating the
@@ -2281,12 +2268,11 @@ mod tests {
         }
     }
 
-    /// A single constant `clamp_min` over a direct float `rate` on whole-series routes evaluates
-    /// the window and the clamp where the series are read, and the frontend reads the evaluated
-    /// frames. Other wrappers, label maps, per-point bounds and the other direct windows keep the
-    /// raw reassembly.
+    /// One math operation over a direct float window on whole-series routes evaluates the window
+    /// and the math where the series are read, and the frontend reads the evaluated frames. Nested
+    /// math, dynamic bounds, label maps and the other wrapper shapes keep the raw reassembly.
     #[tokio::test]
-    async fn test_constant_clamp_min_over_direct_rate_pushes_the_evaluated_frame() {
+    async fn test_single_math_over_direct_float_window_pushes_the_evaluated_frame() {
         let options = crate::options::QueryOptions {
             experimental_native_promql: true,
             ..Default::default()
@@ -2297,155 +2283,145 @@ mod tests {
                 .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
                 .build(),
         );
-        let query = "clamp_min(rate(some_metric[5m]), 0.08)";
-        let stmt = QueryLanguageParser::parse_promql(
-            &PromQuery {
-                query: query.to_string(),
-                start: "0".to_string(),
-                end: "10".to_string(),
-                step: "5s".to_string(),
-                lookback: "300s".to_string(),
-                alias: None,
-            },
-            &query_ctx,
-        )
-        .unwrap();
-        let plan = engine
-            .planner()
-            .plan(&stmt, query_ctx.clone())
-            .await
-            .unwrap();
-        let display = plan.display_indent().to_string();
-        assert!(!display.contains("RawSeriesSource"), "{display}");
-        let fused = fused_series_nodes(&plan);
-        assert_eq!(2, fused.len(), "{display}");
-        let consumer = fused
-            .iter()
-            .find(|node| {
-                matches!(
-                    node.tree().root().expr,
-                    promql::native::plan::NativeExpr::Input(_)
-                )
-            })
-            .expect("the rows consumer reads its producer's evaluated frame");
-        let children = consumer.children();
-        assert_eq!(1, children.len(), "{display}");
-        let LogicalPlan::Extension(extension) = &children[0] else {
-            panic!("the producer is a FusedSeries node: {display}");
-        };
-        let producer = extension
-            .node
-            .as_any()
-            .downcast_ref::<promql::extension_plan::FusedSeries>()
-            .expect("the consumer's child is the producer");
-        assert_eq!(
-            promql::extension_plan::FusedOutputFormat::SeriesFrame,
-            producer.format(),
-            "{display}"
-        );
-        assert_eq!(
-            Some("some_metric"),
-            producer.binding().metric_name.as_deref(),
-            "{display}"
-        );
-        let promql::native::plan::NativeExpr::Map { input, op } = &producer.tree().root().expr
-        else {
-            panic!("the producer runs the clamp map over its input: {display}");
-        };
-        let [promql::native::plan::MapOp::Math(only)] = &op.ops[..] else {
-            panic!("the producer runs one math operation: {display}");
-        };
-        assert_eq!(
-            promql::map::MathOp::ClampMin { min: 0.08 },
-            *only,
-            "the producer runs the one constant clamp_min: {display}"
-        );
-        assert!(
-            matches!(
-                &input.expr,
-                promql::native::plan::NativeExpr::Window { input, op }
-                    if matches!(op.function, promql::range_eval::RangeFunction::Rate)
-                        && matches!(&input.expr, promql::native::plan::NativeExpr::Input(_))
-            ),
-            "the producer runs the rate window over its raw input: {display}"
-        );
-        let producer_children = producer.children();
-        assert!(
-            matches!(producer_children, [LogicalPlan::TableScan(_)]),
-            "the producer reads the bare scan: {display}"
-        );
-        let expression = promql_parser::parser::parse(query).unwrap().to_string();
-        assert_eq!(
-            vec![
-                "timestamp",
-                expression.as_str(),
-                "tag_0",
-                "tag_1",
-                "__name__"
-            ],
-            plan.schema()
-                .fields()
-                .iter()
-                .map(|field| field.name().as_str())
-                .collect::<Vec<_>>(),
-            "{display}"
-        );
-
         // The rows layout is the one the in-process engine publishes for the same statement.
         let standalone = create_promql_test_engine_with(options, false);
-        let standalone_stmt = QueryLanguageParser::parse_promql(
-            &PromQuery {
-                query: query.to_string(),
-                start: "0".to_string(),
-                end: "10".to_string(),
-                step: "5s".to_string(),
-                lookback: "300s".to_string(),
-                alias: None,
-            },
-            &query_ctx,
-        )
-        .unwrap();
-        let standalone_plan = standalone
-            .planner()
-            .plan(&standalone_stmt, query_ctx.clone())
-            .await
-            .unwrap();
-        assert_eq!(
-            standalone_plan.schema().as_arrow(),
-            plan.schema().as_arrow(),
-            "the frontend consumer preserves the statement's rows layout"
-        );
+        for (query, function, math) in [
+            (
+                "abs(rate(some_metric[5m]))",
+                promql::range_eval::RangeFunction::Rate,
+                promql::map::MathOp::Abs,
+            ),
+            (
+                "clamp_min(rate(some_metric[5m]), 0.08)",
+                promql::range_eval::RangeFunction::Rate,
+                promql::map::MathOp::ClampMin { min: 0.08 },
+            ),
+            (
+                "clamp_max(rate(some_metric[5m]), 0.08)",
+                promql::range_eval::RangeFunction::Rate,
+                promql::map::MathOp::ClampMax { max: 0.08 },
+            ),
+            (
+                "clamp_min(increase(some_metric[5m]), 0.08)",
+                promql::range_eval::RangeFunction::Increase,
+                promql::map::MathOp::ClampMin { min: 0.08 },
+            ),
+            (
+                "abs(irate(some_metric[5m]))",
+                promql::range_eval::RangeFunction::Irate,
+                promql::map::MathOp::Abs,
+            ),
+            (
+                "clamp_max(delta(some_metric[5m]), 0.08)",
+                promql::range_eval::RangeFunction::Delta,
+                promql::map::MathOp::ClampMax { max: 0.08 },
+            ),
+            (
+                "abs(avg_over_time(some_metric[5m]))",
+                promql::range_eval::RangeFunction::AvgOverTime,
+                promql::map::MathOp::Abs,
+            ),
+            (
+                "clamp_min(max_over_time(some_metric[5m]), 0.08)",
+                promql::range_eval::RangeFunction::MaxOverTime,
+                promql::map::MathOp::ClampMin { min: 0.08 },
+            ),
+        ] {
+            let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+            let display = plan.display_indent().to_string();
+            assert!(!display.contains("RawSeriesSource"), "{query}: {display}");
+            let fused = fused_series_nodes(&plan);
+            assert_eq!(2, fused.len(), "{query}: {display}");
+            let consumer = fused
+                .iter()
+                .find(|node| {
+                    matches!(
+                        node.tree().root().expr,
+                        promql::native::plan::NativeExpr::Input(_)
+                    )
+                })
+                .expect("the rows consumer reads its producer's evaluated frame");
+            let children = consumer.children();
+            assert_eq!(1, children.len(), "{query}: {display}");
+            let LogicalPlan::Extension(extension) = &children[0] else {
+                panic!("{query}: the producer is a FusedSeries node: {display}");
+            };
+            let producer = extension
+                .node
+                .as_any()
+                .downcast_ref::<promql::extension_plan::FusedSeries>()
+                .expect("the consumer's child is the producer");
+            assert_eq!(
+                promql::extension_plan::FusedOutputFormat::SeriesFrame,
+                producer.format(),
+                "{query}: {display}"
+            );
+            assert_eq!(
+                Some("some_metric"),
+                producer.binding().metric_name.as_deref(),
+                "{query}: {display}"
+            );
+            let promql::native::plan::NativeExpr::Map { input, op } = &producer.tree().root().expr
+            else {
+                panic!("{query}: the producer runs the math map over its input: {display}");
+            };
+            let [promql::native::plan::MapOp::Math(only)] = &op.ops[..] else {
+                panic!("{query}: the producer runs one math operation: {display}");
+            };
+            assert_eq!(math, *only, "{query}: {display}");
+            assert!(
+                matches!(
+                    &input.expr,
+                    promql::native::plan::NativeExpr::Window { input, op }
+                        if std::mem::discriminant(&op.function)
+                            == std::mem::discriminant(&function)
+                            && matches!(
+                                &input.expr,
+                                promql::native::plan::NativeExpr::Input(_)
+                            )
+                ),
+                "{query}: the producer runs the window over its raw input: {display}"
+            );
+            let producer_children = producer.children();
+            assert!(
+                matches!(producer_children, [LogicalPlan::TableScan(_)]),
+                "{query}: the producer reads the bare scan: {display}"
+            );
+            let expression = promql_parser::parser::parse(query).unwrap().to_string();
+            assert_eq!(
+                vec![
+                    "timestamp",
+                    expression.as_str(),
+                    "tag_0",
+                    "tag_1",
+                    "__name__"
+                ],
+                plan.schema()
+                    .fields()
+                    .iter()
+                    .map(|field| field.name().as_str())
+                    .collect::<Vec<_>>(),
+                "{query}: {display}"
+            );
+            let standalone_plan = plan_remote_native_promql(&standalone, &query_ctx, query).await;
+            assert_eq!(
+                standalone_plan.schema().as_arrow(),
+                plan.schema().as_arrow(),
+                "{query}: the frontend consumer preserves the statement's rows layout"
+            );
+        }
 
         for query in [
-            "clamp_max(rate(some_metric[5m]), 0.08)",
-            "abs(rate(some_metric[5m]))",
             "clamp_min(abs(rate(some_metric[5m])), 0.08)",
-            "clamp_min(increase(some_metric[5m]), 0.08)",
             "clamp_min(rate(some_metric[5m]), time())",
             "clamp_min(label_join(rate(some_metric[5m]), \"l\", \"-\", \"tag_0\"), 0.08)",
         ] {
-            let stmt = QueryLanguageParser::parse_promql(
-                &PromQuery {
-                    query: query.to_string(),
-                    start: "0".to_string(),
-                    end: "10".to_string(),
-                    step: "5s".to_string(),
-                    lookback: "300s".to_string(),
-                    alias: None,
-                },
-                &query_ctx,
-            )
-            .unwrap();
-            let plan = engine
-                .planner()
-                .plan(&stmt, query_ctx.clone())
-                .await
-                .unwrap();
+            let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
             let display = plan.display_indent().to_string();
             assert!(
                 display.contains("RawSeriesSource"),
-                "{query}: only a single constant clamp_min wrapper pushes the evaluated frame: \
-                 {display}"
+                "{query}: only one math operation over a direct float window pushes the evaluated \
+                 frame: {display}"
             );
             let fused = fused_series_nodes(&plan);
             assert_eq!(1, fused.len(), "{query}: {display}");
@@ -2478,6 +2454,9 @@ mod tests {
                 .map(|(query, _)| query)
                 .collect::<Vec<_>>();
             queries.push(format!("clamp_min(rate({target}[5m]), 0.08)"));
+            queries.push(format!("abs(rate({target}[5m]))"));
+            queries.push(format!("clamp_max(rate({target}[5m]), 0.08)"));
+            queries.push(format!("clamp_min(increase({target}[5m]), 0.08)"));
             for query in queries {
                 let plan = plan_remote_native_promql(&engine, &query_ctx, &query).await;
                 let display = plan.display_indent().to_string();
@@ -2504,7 +2483,8 @@ mod tests {
         }
     }
 
-    /// Plans `query` on `engine` as a range statement with the native route requested.
+    /// Parses `query` over `[0, 10]` at a 5 s step with a 300 s lookback and plans it on `engine`
+    /// with the native route requested.
     async fn plan_remote_native_promql(
         engine: &QueryEngineRef,
         query_ctx: &QueryContextRef,
@@ -2563,6 +2543,9 @@ mod tests {
             "topk(1, rerouted_metric)",
             "rate(rerouted_metric[5m])",
             "clamp_min(rate(rerouted_metric[5m]), 0.08)",
+            "abs(rate(rerouted_metric[5m]))",
+            "clamp_max(rate(rerouted_metric[5m]), 0.08)",
+            "clamp_min(increase(rerouted_metric[5m]), 0.08)",
             "increase(rerouted_metric[5m])",
         ] {
             let stmt = QueryLanguageParser::parse_promql(
