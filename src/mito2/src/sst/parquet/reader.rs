@@ -1069,7 +1069,9 @@ impl ParquetReaderBuilder {
             }
 
             // Slow path: apply the index from the file.
-            metrics.inverted_index_cache_miss += 1;
+            if self.cache_strategy.index_result_cache().is_some() {
+                metrics.inverted_index_cache_miss += 1;
+            }
             let file_size_hint = self.file_handle.meta_ref().index_file_size();
             let apply_res = index_applier
                 .apply(
@@ -1158,7 +1160,9 @@ impl ParquetReaderBuilder {
             }
 
             // Slow path: apply the index from the file.
-            metrics.bloom_filter_cache_miss += 1;
+            if self.cache_strategy.index_result_cache().is_some() {
+                metrics.bloom_filter_cache_miss += 1;
+            }
             let file_size_hint = self.file_handle.meta_ref().index_file_size();
             let rgs = parquet_meta.row_groups().iter().enumerate().map(|(i, rg)| {
                 (
@@ -1245,7 +1249,9 @@ impl ParquetReaderBuilder {
             }
 
             // Slow path: apply the index from the file.
-            metrics.fulltext_index_cache_miss += 1;
+            if self.cache_strategy.index_result_cache().is_some() {
+                metrics.fulltext_index_cache_miss += 1;
+            }
             let file_size_hint = self.file_handle.meta_ref().index_file_size();
             let rgs = parquet_meta.row_groups().iter().enumerate().map(|(i, rg)| {
                 (
@@ -2682,7 +2688,8 @@ mod tests {
     #[case(true, true, 0, 1)]
     #[case(false, true, 0, 1)]
     #[case(true, false, 0, 1)]
-    #[case(true, true, 65536, 3)]
+    #[case(true, true, 65536, 2)]
+    #[case(true, false, 131072, 2)]
     #[tokio::test]
     async fn test_deferred_offset_index_reuses_footer(
         #[case] cache_enabled: bool,
@@ -2723,6 +2730,10 @@ mod tests {
             CacheStrategy::Disabled,
         )
         .await;
+        let path = fixture
+            .file_handle
+            .file_path("prefilter_test", PathType::Bare);
+        let file_size = store.stat(&path).await.unwrap().content_length();
         let reads = Arc::new(AtomicUsize::new(0));
         let layer = MockLayerBuilder::default()
             .reader_factory(Arc::new({
@@ -2770,7 +2781,9 @@ mod tests {
             has_index,
             reader.parquet_metadata().offset_index().is_some()
         );
-        // Small files fit in the tail. Large footers need the tail, metadata and offset index.
+        // The padded fixtures have a small data section. The second request
+        // reaches byte zero and must not fetch the initial tail again.
+        assert_eq!(file_size, metrics.metadata_cache_metrics.bytes_read);
         let actual_reads = reads.load(Ordering::Relaxed);
         assert_eq!(expected_reads, actual_reads);
         assert_eq!(actual_reads, metrics.metadata_cache_metrics.num_reads);

@@ -45,7 +45,7 @@ use store_api::region_engine::{
     StatisticsSplit, SyncRegionFromRequest, SyncRegionFromResponse,
 };
 use store_api::region_request::RegionRequest;
-use store_api::storage::{ConcreteDataType, RegionId, ScanRequest, SequenceNumber};
+use store_api::storage::{ConcreteDataType, RegionId, ScanReadPolicy, ScanRequest, SequenceNumber};
 use table::table::scan::RegionScanExec;
 
 use crate::dummy_catalog::DummyTableProvider;
@@ -330,7 +330,10 @@ pub(crate) fn sort_by(input: Arc<dyn ExecutionPlan>, key: Column, descending: bo
 
 /// A region scan over the same table as [`log_region_scan`] whose ranges are not yet
 /// assigned to partitions, as `ParallelizeScan` sees it.
-pub(crate) fn unassigned_log_region_scan(ranges: Vec<PartitionRange>) -> Arc<dyn ExecutionPlan> {
+pub(crate) fn unassigned_log_region_scan(
+    ranges: Vec<PartitionRange>,
+    read_policy: ScanReadPolicy,
+) -> Arc<dyn ExecutionPlan> {
     let metadata = log_region_metadata();
     let scanner = Box::new(RangesScanner {
         schema: metadata.schema.clone(),
@@ -339,7 +342,11 @@ pub(crate) fn unassigned_log_region_scan(ranges: Vec<PartitionRange>) -> Arc<dyn
         batches: HashMap::new(),
         statistics_split: None,
     });
-    Arc::new(RegionScanExec::new(scanner, ScanRequest::default(), None).unwrap())
+    let request = ScanRequest {
+        read_policy,
+        ..Default::default()
+    };
+    Arc::new(RegionScanExec::new(scanner, request, None).unwrap())
 }
 
 /// Builds a scanner with an unknown original row count and an exact residual count.
