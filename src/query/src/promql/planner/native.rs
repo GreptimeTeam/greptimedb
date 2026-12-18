@@ -733,20 +733,14 @@ impl PromPlanner {
         NATIVE_ATTEMPTS.with(|attempts| attempts.set(attempts.get() + 1));
         Box::pin(GrownStack::new(async move {
             let saved = self.ctx.clone();
-            // A fold reads every contribution to its groups, so either side of a binary is a
-            // subtree an execution of its own can answer: it proves the routes of its own scan,
-            // pushes its own `Partial` state from the regions and publishes the `Final` frame the
-            // match reads. One machine keeps the whole tree, whose one execution already reads
-            // every partition.
+            // Either side of a binary that folds a subtree is an execution of its own; one
+            // machine keeps the whole tree.
             //
-            // The composition is offered once either way: it plans the operands below it itself,
-            // so a second offer below the whole-expression attempt would plan every level's
-            // subtree twice.
+            // The composition is offered once either way: it plans the operands below it itself.
             let composes_first = self.native_fused
                 && query_engine_state.with_dist_planner()
                 && subtree_aggregate_operands(prom_expr);
             let mut composed_decline = None;
-            let mut composed_error = None;
             if composes_first {
                 let composed = self
                     .try_plan_native_composed_binary(prom_expr, query_engine_state, format)
@@ -754,10 +748,8 @@ impl PromPlanner {
                 self.ctx = saved.clone();
                 match composed {
                     Ok(Some(planned)) => return Ok(Some(planned)),
-                    // The whole-expression attempt below records a cause of its own.
                     Ok(None) => composed_decline = take_native_decline(),
-                    // A refused composition is no reason to lose a tree one machine can plan.
-                    Err(error) => composed_error = Some(error),
+                    Err(error) => return Err(error),
                 }
             }
             let whole = Box::pin(self.try_plan_native_fused_with_context(
@@ -773,11 +765,6 @@ impl PromPlanner {
                 Err(error) => return Err(error),
             }
             if composes_first {
-                self.ctx = saved;
-                if let Some(error) = composed_error {
-                    return Err(error);
-                }
-                // Both attempts refused: the composition's cause is the one this offer reports.
                 if let Some(reason) = composed_decline {
                     record_native_decline(reason);
                 }

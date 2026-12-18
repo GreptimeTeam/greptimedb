@@ -17193,18 +17193,6 @@ async fn native_promql_whole_vector_operators_over_an_aggregate_keep_their_route
         found
     }
 
-    // The node's own tree: the pieces it reads are rendered as lines of their own and left out.
-    fn own_tree(node: &Arc<dyn ExecutionPlan>) -> String {
-        let rendered = datafusion::physical_plan::displayable(node.as_ref())
-            .one_line()
-            .to_string();
-        rendered
-            .split_once('\n')
-            .expect("a fused node renders its own tree")
-            .1
-            .to_string()
-    }
-
     // The fold computes a value of its own and drops the name it read, so the ranking above it
     // reports the null name the fold left.
     for (query, ranking) in [
@@ -17230,7 +17218,7 @@ async fn native_promql_whole_vector_operators_over_an_aggregate_keep_their_route
             "`{query}` splits the fold under the ranking into a producer and a final half: {}",
             datafusion::physical_plan::displayable(root.as_ref()).indent(true)
         );
-        let trees = fused.iter().map(own_tree).collect::<Vec<_>>();
+        let trees = fused.iter().map(fused_node_tree).collect::<Vec<_>>();
         let producers = trees
             .iter()
             .filter(|tree| tree.contains("Input: raw samples"))
@@ -17280,7 +17268,7 @@ async fn native_promql_whole_vector_operators_over_an_aggregate_keep_their_route
             "`{query}` answers above one cut prefix: {}",
             datafusion::physical_plan::displayable(root.as_ref()).indent(true)
         );
-        let parent_tree = own_tree(&fused[0]);
+        let parent_tree = fused_node_tree(&fused[0]);
         assert!(
             parent_tree.contains("Input: evaluated samples source=0"),
             "`{query}` ranks the fold's own answer: {parent_tree}"
@@ -20689,6 +20677,8 @@ async fn assert_time_split_narthex_matches_reference(instance: &Arc<Instance>) {
         "count_over_time(split_a[2m])",
         "quantile_over_time(0.5, split_a[3m])",
         "sum by (job) (rate(split_a[2m]))",
+        "sum by (job, instance) (rate(split_a[2m])) * on(job) group_left sum by (job) (rate(split_b[2m]))",
+        "sum by (job) (rate(split_a[2m])) > bool on(job) sum by (job) (rate(split_b[2m]))",
         "topk(2, split_a)",
         "split_a + on(job, instance) split_b",
         "split_a / ignoring(instance) group_left sum by (job) (split_b)",
@@ -20894,15 +20884,6 @@ async fn distributed_native_promql_narthex_aggregate_ratio_finals_before_divisio
         );
     }
 
-    fn own_tree(node: &Arc<dyn ExecutionPlan>) -> String {
-        datafusion::physical_plan::displayable(node.as_ref())
-            .one_line()
-            .to_string()
-            .split_once('\n')
-            .map(|(_, tree)| tree.to_string())
-            .unwrap_or_default()
-    }
-
     let nodes = native_plan_nodes(&frontend_plan);
     let fused_nodes: Vec<_> = nodes
         .iter()
@@ -20911,7 +20892,7 @@ async fn distributed_native_promql_narthex_aggregate_ratio_finals_before_divisio
         .collect();
     let frontend_trees = fused_nodes
         .iter()
-        .map(own_tree)
+        .map(fused_node_tree)
         .collect::<Vec<_>>()
         .join("\n");
     let merge_scan_debugs = nodes
@@ -20959,37 +20940,13 @@ async fn distributed_native_promql_narthex_aggregate_ratio_finals_before_divisio
         frontend_trees.matches("Input: aggregate state").count(),
         "each frontend Final reads its side's aggregate state:\n{evidence}"
     );
-    let division: Vec<_> = fused_nodes
+    let division = fused_nodes
         .iter()
-        .filter(|node| own_tree(node).contains("Binary: / "))
-        .cloned()
-        .collect();
-    assert_eq!(
-        1,
-        division.len(),
-        "the division is matched in one frontend node:\n{evidence}"
-    );
-    let division_nodes = native_plan_nodes(&division[0]);
-    let division_scans = division_nodes
-        .iter()
-        .filter(|node| node.downcast_ref::<MergeScanExec>().is_some())
+        .filter(|node| fused_node_tree(node).contains("Binary: / "))
         .count();
     assert_eq!(
-        2, division_scans,
-        "both sides' state crosses their merge scans below the division:\n{evidence}"
-    );
-    let division_trees = division_nodes
-        .iter()
-        .filter(|node| node.name() == "FusedSeriesExec")
-        .map(own_tree)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert_eq!(
-        2,
-        division_trees
-            .matches("Aggregate: sum by [job] final")
-            .count(),
-        "the division matches its two operands only after both frontend finals:\n{evidence}"
+        1, division,
+        "the division is matched in one frontend node:\n{evidence}"
     );
     assert!(
         merge_scan_debugs

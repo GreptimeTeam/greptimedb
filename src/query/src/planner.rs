@@ -2176,7 +2176,6 @@ mod tests {
         );
     }
 
-    /// The `FusedSeries` node `plan` is, when it is one.
     fn fused_node(plan: &LogicalPlan) -> Option<&promql::extension_plan::FusedSeries> {
         match plan {
             LogicalPlan::Extension(extension) => extension
@@ -2188,7 +2187,6 @@ mod tests {
         }
     }
 
-    /// Whether the root of `fused`'s tree is the aggregate of `stage`.
     fn fused_stage(
         fused: &promql::extension_plan::FusedSeries,
         stage: promql::native::plan::AggregateStage,
