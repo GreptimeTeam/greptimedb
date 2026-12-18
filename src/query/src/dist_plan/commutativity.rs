@@ -28,13 +28,13 @@ use promql::extension_plan::{
     SeriesNormalize,
 };
 use promql::native::plan::{AggregateStage, NativeExpr, reads_across_series};
-use promql::native::segment::region_local_segment;
+use promql::native::segment::{independent_scan_pair, region_local_segment};
 use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
 
 use crate::dist_plan::MergeScanLogicalPlan;
 use crate::dist_plan::analyzer::AliasMapping;
 use crate::dist_plan::merge_sort::{MergeSortLogicalPlan, merge_sort_transformer};
-use crate::promql::planner::native::{independent_scan_pair, same_table_scans};
+use crate::promql::planner::native::same_table_scans;
 
 /// generate the upper aggregation plan that will execute on the frontend.
 /// Basically a logical plan resembling the following:
@@ -254,23 +254,21 @@ impl Categorizer {
                     // describe what a node computes, not where the pieces of a label set are.
                     return Commutativity::NonCommutative;
                 }
-                // The raw-series reader supports one scan, or the narrow same-table multi-scan
-                // one-to-one case. This classification is for region-local execution only.
+                // The raw-series reader supports one scan or an independent pair of scans over
+                // one table. This classification is for region-local execution only.
+                let root = fused.tree().root();
                 let children = fused.children();
                 if children.len() == 1 {
                     if !matches!(children[0], LogicalPlan::TableScan(_)) {
                         return Commutativity::NonCommutative;
                     }
-                } else if !(same_table_scans(children)
-                    && independent_scan_pair(fused.tree().root()))
-                {
+                } else if !same_table_scans(children) || !independent_scan_pair(root) {
                     return Commutativity::NonCommutative;
                 }
                 let binding = fused.binding();
                 if binding.metric_name.is_none() {
                     return Commutativity::NonCommutative;
                 }
-                let root = fused.tree().root();
                 // A `Partial` root is safe below the region boundary only when its prefix itself
                 // reads per-series work. Do not rely on split admission here: hand-built trees can
                 // put a whole-vector operation below the aggregate. The `Final` half above the
@@ -405,30 +403,16 @@ impl Categorizer {
     }
 }
 
-/// Whether `plan` holds a bare multi-scan `FusedSeries` over one table that the analyzer places
-/// in a region.
+/// Whether `fused` is a bare multi-scan node over one table that the analyzer places in a region.
 ///
 /// Such a node matches its scans independently, so it is correct only when one region owns every
 /// row.
-pub(crate) fn requires_single_region_route(plan: &LogicalPlan) -> DfResult<bool> {
-    plan.exists(|node| {
-        Ok(matches!(
-            node,
-            LogicalPlan::Extension(extension)
-                if extension
-                    .node
-                    .as_any()
-                    .downcast_ref::<FusedSeries>()
-                    .is_some_and(|fused| fused.children().len() > 1)
-                    && matches!(
-                        Categorizer::check_extension_plan(
-                            extension.node.as_ref(),
-                            &AliasMapping::default(),
-                        ),
-                        Commutativity::Commutative
-                    )
-        ))
-    })
+pub(crate) fn requires_single_region_route(fused: &FusedSeries) -> bool {
+    fused.children().len() > 1
+        && matches!(
+            Categorizer::check_extension_plan(fused, &AliasMapping::default()),
+            Commutativity::Commutative
+        )
 }
 
 #[cfg(test)]
@@ -528,7 +512,7 @@ mod tests {
     fn fused_pair_plan(left: LogicalPlan, right: LogicalPlan) -> LogicalPlan {
         let mut stmt = native_statement();
         stmt.expr =
-            parser::parse("some_metric{host=\"left\"} + on(host) some_metric{host=\"right\"}")
+            parser::parse("some_metric{k0=\"left\"} + ignoring(k0) some_metric{k0=\"right\"}")
                 .unwrap();
         let series_schema = Arc::new(SeriesSchema {
             fields: Arc::from([FieldSpec { name: "v0".into() }]),
@@ -545,7 +529,7 @@ mod tests {
         let binding = FusedSeriesBinding {
             grid: statement_grid(&stmt).unwrap(),
             time_index: "ts".to_string(),
-            tags: vec!["host".to_string()],
+            tags: vec!["keep".to_string(), "k0".to_string()],
             metric_name: Some(Arc::from("some_metric")),
         };
         let output_schema: DFSchemaRef = Arc::new(
@@ -561,7 +545,7 @@ mod tests {
         LogicalPlan::Extension(Extension {
             node: Arc::new(
                 FusedSeries::try_new(
-                    Arc::from("some_metric{host=\"left\"} + on(host) some_metric{host=\"right\"}"),
+                    Arc::from("some_metric{k0=\"left\"} + ignoring(k0) some_metric{k0=\"right\"}"),
                     tree,
                     binding,
                     vec![left, right],
@@ -940,7 +924,10 @@ mod tests {
 
     #[test]
     fn same_table_two_scan_fused_pair_is_region_local_commutative() {
-        let pair = fused_pair_plan(table_scan_plan(), table_scan_plan());
+        let pair = fused_pair_plan(
+            table_scan_plan_with_filter("left"),
+            table_scan_plan_with_filter("right"),
+        );
         let LogicalPlan::Extension(extension) = pair else {
             unreachable!();
         };
@@ -959,7 +946,7 @@ mod tests {
         .unwrap()
         .build()
         .unwrap();
-        let pair = fused_pair_plan(table_scan_plan(), other_table);
+        let pair = fused_pair_plan(table_scan_plan_with_filter("left"), other_table);
         let LogicalPlan::Extension(extension) = pair else {
             unreachable!();
         };
@@ -967,6 +954,29 @@ mod tests {
             Categorizer::check_extension_plan(extension.node.as_ref(), &AliasMapping::default()),
             Commutativity::NonCommutative
         ));
+    }
+
+    #[test]
+    fn multiple_regional_pairs_are_rejected() {
+        let pair = fused_pair_plan(
+            table_scan_plan_with_filter("left"),
+            table_scan_plan_with_filter("right"),
+        );
+        let plan = LogicalPlan::Union(
+            datafusion_expr::logical_plan::Union::try_new(vec![
+                Arc::new(pair.clone()),
+                Arc::new(pair),
+            ])
+            .unwrap(),
+        );
+        let error =
+            crate::promql::planner::native::regional_binary_pair_on_plan(&plan).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("more than one regional PromQL pair"),
+            "{error}"
+        );
     }
 
     /// Two tables are two regions: the pair stays above them and each table's raw source rides
