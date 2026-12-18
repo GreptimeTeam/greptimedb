@@ -522,7 +522,10 @@ impl AltFulltextCreator {
                     Err(err) if skips_target(&err) => {
                         warn!(err; "Skip the native fulltext index of {:?} for this file", target);
                         let mut builder = slot.take().unwrap();
-                        builder.cleanup().await
+                        if let Err(err) = builder.cleanup().await {
+                            warn!(err; "Failed to clean up the native fulltext index builder, target: {:?}", target);
+                        }
+                        Ok(())
                     }
                     Err(err) => Err(err).context(FulltextPushTextSnafu),
                 }
@@ -564,10 +567,10 @@ impl AltFulltextCreator {
                     None => Ok(0),
                 };
                 let mut builder = slot.take().unwrap();
-                let cleanup = builder.cleanup().await;
-                let written = written?;
-                cleanup?;
-                Ok(written)
+                if let Err(err) = builder.cleanup().await {
+                    warn!(err; "Failed to clean up the native fulltext index builder, target: {:?}", target);
+                }
+                written
             }
             Self::Bloom(creator) => {
                 let blob_key = format!("{INDEX_BLOB_TYPE_BLOOM}-{target_key}");
@@ -1407,6 +1410,38 @@ mod tests {
             .await;
             assert_eq!(row_ids, Some(rows([0, 3])));
         }
+    }
+
+    #[tokio::test]
+    async fn test_native_drops_original_case_terms_after_irregular_lowercase() {
+        let mask = || Some(BitVec::from_slice(&[0b11]));
+        // `\u{212A}error` holds the word `error`, but lowercases to the single
+        // word `kerror`, which is all the lowercased index stores.
+        let apply = build_fulltext_applier_factory(
+            FulltextBackend::Tantivy,
+            "test_native_irregular_lowercase_",
+            &[
+                (None, Some("\u{212A}error"), None),
+                (None, Some("ok"), None),
+            ],
+        )
+        .await;
+        assert_eq!(apply(vec![(2, vec![(false, "error")])], mask()).await, None);
+        assert_eq!(
+            apply(vec![(2, vec![(true, "kerror")])], mask()).await,
+            Some(rows([0]))
+        );
+
+        let apply = build_fulltext_applier_factory(
+            FulltextBackend::Tantivy,
+            "test_native_regular_lowercase_",
+            &[(None, Some("Error"), None), (None, Some("ok"), None)],
+        )
+        .await;
+        assert_eq!(
+            apply(vec![(2, vec![(false, "error")])], mask()).await,
+            Some(rows([0]))
+        );
     }
 
     #[tokio::test]

@@ -890,6 +890,7 @@ mod tests {
     use datatypes::json::{JsonSettings, JsonTypeHint};
     use datatypes::schema::{ColumnSchema, FulltextAnalyzer};
     use index::fulltext_index::Analyzer;
+    use index::fulltext_index::native::{MAX_TERM_BUDGET, NativeIndexWriter};
     use index::fulltext_index::tokenizer::{self, ScriptTokenizer};
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
@@ -901,6 +902,50 @@ mod tests {
     use crate::sst::index::fulltext_index::applier::builder::{
         FulltextLike, FulltextRegex, FulltextTerm, OrBranch,
     };
+
+    #[tokio::test]
+    async fn test_native_drops_or_groups_with_unusable_leaves() {
+        let mut writer = NativeIndexWriter::new(false, MAX_TERM_BUDGET);
+        // `\u{212A}error` holds the word `error` but is stored as `kerror`.
+        for text in ["\u{212A}error", "ok", "warn"] {
+            writer.push(text).unwrap();
+        }
+        let blob = writer.finish().unwrap();
+        let term = |col_lowered, term: &str| FulltextTerm {
+            col_lowered,
+            term: term.to_string(),
+        };
+        let group = vec![
+            OrBranch {
+                leaves: vec![OrBranchLeaf::Term(term(false, "error"))],
+            },
+            OrBranch {
+                leaves: vec![OrBranchLeaf::Term(term(true, "warn"))],
+            },
+        ];
+
+        let request = FulltextRequest {
+            or_groups: vec![group.clone()],
+            ..Default::default()
+        };
+        assert_eq!(
+            FulltextIndexApplier::native_rows(&blob, 3, &request)
+                .await
+                .unwrap(),
+            None
+        );
+
+        let request = FulltextRequest {
+            terms: vec![term(true, "kerror")],
+            or_groups: vec![group],
+            ..Default::default()
+        };
+        let rows = FulltextIndexApplier::native_rows(&blob, 3, &request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows.iter().collect::<Vec<_>>(), vec![0]);
+    }
 
     #[test]
     fn test_json_fulltext_sst_compatibility() {
