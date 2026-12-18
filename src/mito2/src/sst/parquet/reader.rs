@@ -2032,7 +2032,7 @@ impl RowGroupReaderBuilder {
             self.cache_strategy.clone(),
             None,
         )
-        .with_file_size(self.file_handle.meta_ref().file_size);
+        .with_file_handle(&self.file_handle);
         Some(PrefetchedRanges::new(fetcher, ranges, charge, reservation))
     }
 
@@ -2052,7 +2052,7 @@ impl RowGroupReaderBuilder {
             self.cache_strategy.clone(),
             fetch_metrics.cloned(),
         )
-        .with_file_size(self.file_handle.meta_ref().file_size)
+        .with_file_handle(&self.file_handle)
         .with_memory_tracker(self.memory_tracker.clone())
         .with_prefetched(prefetched);
 

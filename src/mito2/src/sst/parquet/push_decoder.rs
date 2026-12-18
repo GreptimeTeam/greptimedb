@@ -43,7 +43,7 @@ use crate::error::{
     Error, LoadParquetPageSnafu, OpenDalSnafu, ReadParquetSnafu, Result, UnexpectedSnafu,
 };
 use crate::metrics::{READ_AHEAD_BYTES, READ_STAGE_ELAPSED, READ_STAGE_FETCH_PAGES};
-use crate::sst::file::RegionFileId;
+use crate::sst::file::{FileHandle, RegionFileId};
 use crate::sst::parquet::helper::fetch_byte_ranges;
 use crate::sst::parquet::row_group::{ParquetFetchMetrics, compute_total_range_size};
 
@@ -64,6 +64,7 @@ pub struct SstParquetRangeFetcher {
     /// Immutable SST size, resolved once when no manifest hint is available.
     file_size: OnceCell<u64>,
     file_size_hint: u64,
+    refill_pin: Option<FileHandle>,
     /// Optional metrics for tracking fetch operations.
     fetch_metrics: Option<ParquetFetchMetrics>,
     /// Shared quota for decoding this fetcher's row group.
@@ -88,6 +89,7 @@ impl SstParquetRangeFetcher {
             cache_strategy,
             file_size: OnceCell::new(),
             file_size_hint: 0,
+            refill_pin: None,
             fetch_metrics,
             memory_tracker: None,
             prefetched: None,
@@ -104,6 +106,13 @@ impl SstParquetRangeFetcher {
     pub(crate) fn with_memory_tracker(mut self, tracker: Option<QueryMemoryTracker>) -> Self {
         self.memory_tracker = tracker;
         self
+    }
+
+    pub(crate) fn with_file_handle(mut self, file: &FileHandle) -> Self {
+        if matches!(self.cache_strategy, CacheStrategy::EnableAll(_)) {
+            self.refill_pin = Some(file.clone());
+        }
+        self.with_file_size(file.meta_ref().file_size)
     }
 
     /// Supplies the immutable SST size from its manifest entry.
@@ -437,6 +446,11 @@ impl ParquetRangeReader<'_> {
             .context(OpenDalSnafu)?;
         if let (Some(metrics), Some(start)) = (&self.remote, start) {
             metrics.lock().unwrap().record(ranges.len(), bytes, start);
+        }
+        if let Some(file) = &fetcher.refill_pin
+            && let Some(cache) = fetcher.cache_strategy.write_cache()
+        {
+            cache.file_cache().refill_ranges(file, ranges, &data);
         }
         Ok(data)
     }
