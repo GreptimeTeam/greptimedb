@@ -21,10 +21,13 @@ mod tests {
 
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use cache::{build_fundamental_cache_registry, with_default_composite_cache_registry};
+    use common_catalog::consts::DEFAULT_PRIVATE_SCHEMA_NAME;
     use common_error::ext::{BoxedError, ErrorExt};
     use common_error::status_code::StatusCode;
     use common_meta::cache::{CacheRegistryBuilder, LayeredCacheRegistryBuilder};
+    use common_meta::ddl::test_util::create_table::test_create_table_task;
     use common_meta::key::TableMetadataManager;
+    use common_meta::key::table_route::TableRouteValue;
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use common_query::error::Result as QueryResult;
     use common_query::logical_plan::SubstraitPlanDecoder;
@@ -42,6 +45,7 @@ mod tests {
     use crate::information_schema::NoopInformationExtension;
     use crate::kvbackend::KvBackendCatalogManagerBuilder;
     use crate::memory::MemoryCatalogManager;
+    use crate::process_manager::ProcessManager;
     use crate::system_schema::visibility::{MetadataObject, MetadataVisibilityProvider};
 
     #[test]
@@ -102,6 +106,7 @@ mod tests {
     }
 
     struct MockDecoder {
+        schema: &'static str,
         dependency: &'static str,
     }
 
@@ -116,32 +121,41 @@ mod tests {
             let schema = catalog_list
                 .catalog("greptime")
                 .unwrap()
-                .schema("pg_catalog")
+                .schema(self.schema)
                 .unwrap();
             assert!(schema.table(self.dependency).await?.is_some());
             Ok(mock_plan())
         }
     }
 
-    struct PgClassVisibility;
+    struct ViewVisibility;
 
-    impl MetadataVisibilityProvider for PgClassVisibility {
+    impl MetadataVisibilityProvider for ViewVisibility {
         fn is_visible(
             &self,
             ctx: &QueryContext,
             object: MetadataObject<'_>,
         ) -> std::result::Result<bool, BoxedError> {
             assert_eq!(ctx.extension("test_user"), Some("alice"));
-            Ok(matches!(
-                object,
-                MetadataObject::Table {
-                    catalog: "greptime",
-                    schema: "pg_catalog",
-                    table: "pg_class",
-                    is_system_object: true,
-                    ..
+            let MetadataObject::Table {
+                catalog: "greptime",
+                schema,
+                table,
+                ..
+            } = object
+            else {
+                panic!("expected a table in greptime");
+            };
+            Ok(match (schema, table) {
+                (_, "pg_class" | "tables" | "dashboard") => {
+                    panic!("unexpected open-time check for {schema}.{table}")
                 }
-            ))
+                ("pg_catalog", "pg_type") | ("information_schema", "build_info") => true,
+                ("pg_catalog", "pg_roles")
+                | ("information_schema", "process_list")
+                | (DEFAULT_PRIVATE_SCHEMA_NAME, "alert_events") => false,
+                _ => panic!("unexpected dependency {schema}.{table}"),
+            })
         }
     }
 
@@ -186,6 +200,7 @@ mod tests {
             backend.clone(),
             layered_cache_registry,
         )
+        .with_process_manager(Arc::new(ProcessManager::new(String::new(), None)))
         .build();
 
         let table_metadata_manager = TableMetadataManager::new(backend);
@@ -205,16 +220,30 @@ mod tests {
             .await
             .unwrap();
 
-        let provider = |dependency| {
+        for (id, name) in [(1025, "dashboard"), (1026, "alert_events")] {
+            let mut info = test_create_table_task(name, id).table_info;
+            info.schema_name = DEFAULT_PRIVATE_SCHEMA_NAME.into();
+            if name == "dashboard" {
+                let mut columns = info.meta.schema.column_schemas().to_vec();
+                columns[1].name = "name".into();
+                info.meta.schema = Arc::new(datatypes::schema::Schema::new(columns));
+            }
+            table_metadata_manager
+                .create_table_metadata(info, TableRouteValue::physical(vec![]), Default::default())
+                .await
+                .unwrap();
+        }
+
+        let provider = |schema, dependency| {
             DfTableSourceProvider::new(
                 catalog_manager.clone(),
                 true,
                 query_ctx.clone(),
-                Arc::new(MockDecoder { dependency }),
+                Arc::new(MockDecoder { schema, dependency }),
                 true,
             )
         };
-        let mut table_provider = provider("pg_class");
+        let mut table_provider = provider("pg_catalog", "pg_class");
 
         // View not found
         let table_ref = TableReference::bare("not_exists_view");
@@ -233,14 +262,31 @@ Projection: person.id AS a, person.name AS b
             format!("\n{}", source.get_logical_plan().unwrap())
         );
 
-        catalog_manager.set_metadata_visibility_provider(Arc::new(PgClassVisibility));
-        provider("pg_class")
-            .resolve_table(table_ref.clone())
-            .await
-            .unwrap();
-        let Err(error) = provider("pg_roles").resolve_table(table_ref).await else {
-            panic!("pg_roles should be denied through the view");
-        };
-        assert_eq!(error.status_code(), StatusCode::AccessDenied, "{error:?}");
+        catalog_manager.set_metadata_visibility_provider(Arc::new(ViewVisibility));
+        for (schema, table) in [
+            ("pg_catalog", "pg_class"),
+            ("pg_catalog", "pg_type"),
+            ("information_schema", "tables"),
+            ("information_schema", "build_info"),
+            (DEFAULT_PRIVATE_SCHEMA_NAME, "dashboard"),
+        ] {
+            provider(schema, table)
+                .resolve_table(table_ref.clone())
+                .await
+                .unwrap();
+        }
+        for (schema, table) in [
+            ("pg_catalog", "pg_roles"),
+            ("information_schema", "process_list"),
+            (DEFAULT_PRIVATE_SCHEMA_NAME, "alert_events"),
+        ] {
+            let Err(error) = provider(schema, table)
+                .resolve_table(table_ref.clone())
+                .await
+            else {
+                panic!("{schema}.{table} should be denied through the view");
+            };
+            assert_eq!(error.status_code(), StatusCode::AccessDenied, "{error:?}");
+        }
     }
 }

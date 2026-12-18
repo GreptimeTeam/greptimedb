@@ -18,7 +18,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use common_catalog::consts::PG_CATALOG_NAME;
+use common_catalog::consts::system_schema_name;
 use common_catalog::format_full_table_name;
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider};
 use datafusion::datasource::TableProvider;
@@ -142,8 +142,8 @@ impl SchemaProvider for DummySchemaProvider {
                 table: format_full_table_name(catalog, schema, name),
             })?;
 
-        // A view grant alone does not authorize its underlying PostgreSQL relations.
-        if schema.eq_ignore_ascii_case(PG_CATALOG_NAME) {
+        // A view grant alone does not authorize its underlying unfiltered system relations.
+        if system_schema_name(schema).is_some() && !table.requires_frontend_scan() {
             let info = table.table_info();
             self.catalog_manager.authorize_system_table(
                 catalog,
