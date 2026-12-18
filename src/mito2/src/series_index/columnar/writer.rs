@@ -108,7 +108,8 @@ pub(crate) struct ColumnarWriter {
     offsets: SparseOffsetsCache,
     buffer: Vec<u8>,
     ordinals: HashMap<u32, usize>,
-    layout: Vec<(u32, usize)>,
+    /// Cached ID and ordinal pairs shared across series for this writer's fixed schema.
+    previous_ordinals: Vec<(u32, usize)>,
     last_key: Vec<u8>,
     block: SeriesBlock,
     leaves: Vec<Vec<Block>>,
@@ -158,12 +159,12 @@ impl ColumnarWriter {
                 committed: false,
                 upload: None,
             },
-            layout: Vec::new(),
             ordinals: tags
                 .iter()
                 .enumerate()
                 .map(|(i, (id, _))| (*id, i))
                 .collect(),
+            previous_ordinals: Vec::new(),
             block: SeriesBlock {
                 columns: (0..tags.len()).map(|_| None).collect(),
                 ..Default::default()
@@ -211,7 +212,7 @@ impl ColumnarWriter {
         visit_series_labels(
             &mut view,
             &self.ordinals,
-            &mut self.layout,
+            &mut self.previous_ordinals,
             &mut self.buffer,
             |ordinal, value| {
                 block.columns[ordinal]

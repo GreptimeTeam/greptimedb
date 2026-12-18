@@ -206,26 +206,29 @@ impl fmt::Debug for Hex<'_> {
     }
 }
 
-/// Visit projected labels without allocating a string per occurrence.
+/// Visits projected labels without allocating a string per occurrence.
+///
+/// An initially empty `previous_ordinals` can be reused across calls only with
+/// the same `ordinals` mapping. A shorter matching prefix keeps the unused
+/// suffix for later series. Each ID is checked before its ordinal is reused.
 pub(crate) fn visit_series_labels(
     view: &mut SparsePrimaryKeyView<'_, '_>,
     ordinals: &HashMap<ColumnId, usize>,
-    layout: &mut Vec<(ColumnId, usize)>,
+    previous_ordinals: &mut Vec<(ColumnId, usize)>,
     buf: &mut Vec<u8>,
     mut visit: impl FnMut(usize, &str),
 ) -> Result<()> {
-    // Adjacent series often use the same set of labels. Reuse only the
-    // matching prefix and resolve every changed column through the schema.
+    // A changed ID invalidates the cached suffix. Unknown IDs consume no slot.
     let mut position = 0;
     view.visit_labels(|id, label| {
-        let ordinal = match layout.get(position) {
+        let ordinal = match previous_ordinals.get(position) {
             Some(&(previous, ordinal)) if previous == id => ordinal,
             _ => {
                 let Some(&ordinal) = ordinals.get(&id) else {
                     return Ok(());
                 };
-                layout.truncate(position);
-                layout.push((id, ordinal));
+                previous_ordinals.truncate(position);
+                previous_ordinals.push((id, ordinal));
                 ordinal
             }
         };
@@ -353,22 +356,23 @@ mod tests {
     }
 
     #[test]
-    fn label_layout_handles_gaps_reordering_and_unknown_columns() {
+    fn previous_ordinals_handle_gaps_reordering_and_unknown_columns() {
         use mito_codec::row_converter::SparsePrimaryKeyCodec;
 
         let ordinals = HashMap::from([(7, 0), (9, 1), (11, 2)]);
         let codec = SparsePrimaryKeyCodec::schemaless();
-        let mut layout = Vec::new();
+        let mut previous_ordinals = Vec::new();
         let mut offsets = SparseOffsetsCache::new();
         let mut buf = Vec::new();
-        for ids in [
-            vec![7, 9, 11],
-            vec![7, 9, 11],
-            vec![7, 11],
-            vec![9, 7, 11],
-            vec![9, 99, 11],
-            vec![],
-            vec![11],
+        for (ids, expected) in [
+            (vec![7, 9, 11], vec![(7, 0), (9, 1), (11, 2)]),
+            (vec![7, 9, 11], vec![(7, 0), (9, 1), (11, 2)]),
+            (vec![7, 11], vec![(7, 0), (11, 2)]),
+            (vec![9, 7, 11], vec![(9, 1), (7, 0), (11, 2)]),
+            (vec![9, 99, 11], vec![(9, 1), (11, 2)]),
+            (vec![9], vec![(9, 1), (11, 2)]),
+            (vec![], vec![(9, 1), (11, 2)]),
+            (vec![11], vec![(11, 2)]),
         ] {
             let mut key = Vec::new();
             codec
@@ -379,7 +383,7 @@ mod tests {
             visit_series_labels(
                 &mut view,
                 &ordinals,
-                &mut layout,
+                &mut previous_ordinals,
                 &mut buf,
                 |ordinal, value| {
                     assert_eq!("x", value);
@@ -393,7 +397,7 @@ mod tests {
                     .filter_map(|id| ordinals.get(id).copied())
                     .collect::<Vec<_>>()
             );
-            assert!(layout.len() <= ordinals.len());
+            assert_eq!(previous_ordinals, expected);
         }
     }
 
