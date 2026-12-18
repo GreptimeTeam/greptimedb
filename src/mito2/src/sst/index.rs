@@ -4538,8 +4538,10 @@ mod tests {
             created_indexes: smallvec![IndexType::FulltextIndex],
             ..Default::default()
         };
-        let mut indexer = Indexer::default();
-        indexer.skipped = vec![(IndexKind::Fulltext, column.clone())];
+        let mut indexer = Indexer {
+            skipped: vec![(IndexKind::Fulltext, column.clone())],
+            ..Default::default()
+        };
         for (indexes, available, preserved) in [
             // A target the previous generation did not index has nothing to lose.
             (vec![], false, false),
