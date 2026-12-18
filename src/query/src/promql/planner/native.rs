@@ -55,7 +55,7 @@ use promql::extension_plan::{
     matching_operands_drop_key,
 };
 use promql::native::plan::{
-    BoundInput, InstantValue, NativeExpr, NativeNode, NativeTree, NativeType,
+    BoundInput, InstantValue, MapOp, NativeExpr, NativeNode, NativeTree, NativeType,
     binary_output_field_kind, fused_output_tags, isolated_candidate_ranking, native_tree_supported,
     uniform_field_kind,
 };
@@ -220,6 +220,31 @@ fn native_planned(
         }),
         None => NativePlanned::Rows(plan),
     }
+}
+
+/// Whether `tree` is one direct native histogram map operation over one raw scan input.
+fn direct_histogram_map(tree: &NativeTree) -> bool {
+    let NativeType::Samples(schema) = &tree.root().output else {
+        return false;
+    };
+    if schema.eval_grid.is_none() {
+        return false;
+    }
+    matches!(
+        &tree.root().expr,
+        NativeExpr::Map { input, op }
+            if matches!(op.ops.as_ref(), [MapOp::Histogram(_)])
+                && matches!(
+                    &input.expr,
+                    NativeExpr::Instant { input, op }
+                        if op.value == InstantValue::Sample
+                            && matches!(&input.expr, NativeExpr::Input(_))
+                            && input
+                                .output
+                                .samples()
+                                .is_some_and(|schema| schema.eval_grid.is_none())
+                )
+    )
 }
 
 thread_local! {
@@ -1962,8 +1987,22 @@ impl PromPlanner {
         let window_on_regions = single_bare_scan
             && !required_placement
             && placement.as_ref().is_some_and(RegionalPlacement::at_root);
+        let histogram_on_regions = single_bare_scan
+            && !required_placement
+            && subquery_root.is_none()
+            && format == FusedOutputFormat::PlainRows
+            && statement_kind == Some(FieldKind::Histogram)
+            && prepared.len() == 1
+            && prepared[0].2.is_some()
+            && !prepared[0].6
+            && matches!(prepared[0].0, LogicalPlan::TableScan(_))
+            && direct_histogram_map(&tree)
+            && self
+                .routes_keep_series_in_one_region(&prepared[0].0, query_engine_state)
+                .await?;
+        let evaluated_on_regions = window_on_regions || histogram_on_regions;
         let per_source_inputs = cross_table
-            || (spans_regions && !partial_on_regions && !window_on_regions)
+            || (spans_regions && !partial_on_regions && !evaluated_on_regions)
             || (any_partitioned && canonical_merge)
             || (multi_input
                 && (any_partitioned
@@ -2332,10 +2371,10 @@ impl PromPlanner {
                 )
             }
         };
-        if window_on_regions {
+        if evaluated_on_regions {
             let [child] = children.as_slice() else {
                 return Err(DataFusionError::Internal(
-                    "a regional window over one bare scan reads one child".to_string(),
+                    "a direct evaluated frame over one bare scan reads one child".to_string(),
                 ))
                 .context(DataFusionPlanningSnafu);
             };
