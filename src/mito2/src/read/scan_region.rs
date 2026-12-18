@@ -837,6 +837,13 @@ impl ScanRegion {
                 })?
                 .column_id;
             let inserted = seen.insert(col_id);
+            if !inserted && self.request.metadata_tag_scan.is_some() {
+                return InvalidRequestSnafu {
+                    region_id: metadata.region_id,
+                    reason: "metadata tag scan projection contains duplicate columns".to_string(),
+                }
+                .fail();
+            }
             // DataFusion's logical `OptimizeProjections` rule deduplicates pushed-down
             // projection indices via `RequiredIndices::compact()`.
             debug_assert!(

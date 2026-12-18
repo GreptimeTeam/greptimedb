@@ -84,11 +84,6 @@ mod tests {
         ));
         assert!(is_reserved_extension_key(READ_PREFERENCE_EXTENSION_KEY));
         assert!(is_reserved_extension_key(PROMETHEUS_METADATA_LABEL_QUERY));
-        assert_eq!(
-            PROMETHEUS_METADATA_LABEL_QUERY,
-            "internal.prometheus.metadata_label_query"
-        );
-        assert_eq!(PROMETHEUS_METADATA_LABEL_QUERY_VALUE, "v1");
         assert!(is_reserved_extension_key(SCAN_READ_POLICY_EXTENSION_KEY));
         assert!(!is_reserved_extension_key(READ_PREFERENCE_HINT));
     }

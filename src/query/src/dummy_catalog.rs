@@ -15,7 +15,7 @@
 //! Dummy catalog for region server.
 
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -35,7 +35,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion_common::DataFusionError;
 use datafusion_expr::{Expr, TableProviderFilterPushDown, TableType};
-use datatypes::arrow::datatypes::{DataType as ArrowDataType, SchemaRef};
+use datatypes::arrow::datatypes::SchemaRef;
 use datatypes::data_type::DataType;
 use datatypes::types::json_type::JsonNativeType;
 use futures::stream::BoxStream;
@@ -43,14 +43,10 @@ use session::context::{QueryContext, QueryContextRef};
 use session::hints::{PROMETHEUS_METADATA_LABEL_QUERY, PROMETHEUS_METADATA_LABEL_QUERY_VALUE};
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
-use store_api::metric_engine_consts::{
-    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, is_metric_engine,
-    is_metric_engine_internal_column,
-};
+use store_api::metric_engine_consts::is_metric_engine;
 use store_api::region_engine::RegionEngineRef;
-use store_api::storage::consts::{ReservedColumnId, is_internal_column};
 use store_api::storage::{
-    ColumnId, MetadataAggrHint, MetadataTagScan, RegionId, ScanRequest, TimeSeriesDistribution,
+    MetadataAggrHint, MetadataTagScan, RegionId, ScanRequest, TimeSeriesDistribution,
     TimeSeriesRowSelector,
 };
 use table::TableRef;
@@ -201,102 +197,13 @@ impl DummyTableProvider {
         })
     }
 
-    /// Whether this provider backs a logical metric region, which has no
-    /// engine-reserved internal tag columns.
-    fn is_logical_metric_provider(&self) -> bool {
-        is_metric_engine(self.engine.name())
-            && self
-                .metadata
-                .column_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
-                .is_none()
-            && self
-                .metadata
-                .column_by_name(DATA_SCHEMA_TSID_COLUMN_NAME)
-                .is_none()
-    }
-
-    /// Whether this provider backs a physical metric region carrying the
-    /// engine-reserved `__table_id` tag column.
-    fn is_physical_metric_provider(&self) -> bool {
-        is_metric_engine(self.engine.name())
-            && self.has_reserved_metric_tag_column(
-                DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
-                ReservedColumnId::table_id(),
-                ArrowDataType::UInt32,
-            )
-    }
-
-    fn has_reserved_metric_tag_column(
-        &self,
-        name: &str,
-        column_id: ColumnId,
-        data_type: ArrowDataType,
-    ) -> bool {
-        self.metadata.column_by_name(name).is_some_and(|column| {
-            column.column_id == column_id
-                && column.semantic_type == SemanticType::Tag
-                && column.column_schema.data_type.as_arrow_type() == data_type
-                && !column.column_schema.is_nullable()
-        })
-    }
-
-    fn is_metadata_tag_projection(&self, projection: &[usize], physical: bool) -> bool {
-        let mut seen = HashSet::with_capacity(projection.len());
-        let mut table_id_columns = 0;
-        for &index in projection {
-            if !seen.insert(index) {
-                return false;
-            }
-            let Some(column) = self.metadata.column_metadatas.get(index) else {
-                return false;
-            };
-            if column.column_id == ReservedColumnId::table_id() {
-                if !physical
-                    || column.column_schema.name != DATA_SCHEMA_TABLE_ID_COLUMN_NAME
-                    || column.semantic_type != SemanticType::Tag
-                    || column.column_schema.data_type.as_arrow_type() != ArrowDataType::UInt32
-                    || column.column_schema.is_nullable()
-                {
-                    return false;
-                }
-                table_id_columns += 1;
-            } else if column.semantic_type != SemanticType::Tag
-                || ReservedColumnId::is_reserved(column.column_id)
-                || is_internal_column(&column.column_schema.name)
-                || is_metric_engine_internal_column(&column.column_schema.name)
-            {
-                return false;
-            }
-        }
-        table_id_columns == if physical { 1 } else { 0 }
-    }
-
-    fn prometheus_metadata_tag_scan(
-        &self,
-        projection: Option<&Vec<usize>>,
-    ) -> datafusion::error::Result<Option<MetadataTagScan>> {
+    fn prometheus_metadata_tag_scan(&self) -> datafusion::error::Result<Option<MetadataTagScan>> {
         if !self.has_prometheus_metadata_label_query_marker() {
             return Ok(None);
         }
-        let Some(projection) = projection else {
-            return Err(prometheus_metadata_refusal("the scan has no projection"));
-        };
-        if self.is_logical_metric_provider() {
-            if !self.is_metadata_tag_projection(projection, false) {
-                return Err(prometheus_metadata_refusal(
-                    "the logical projection is not a plain tag projection",
-                ));
-            }
-            return Ok(Some(MetadataTagScan::Logical(self.region_id.table_id())));
-        }
-        if !self.is_physical_metric_provider() {
+        if !is_metric_engine(self.engine.name()) {
             return Err(prometheus_metadata_refusal(
                 "the region engine does not expose metric metadata",
-            ));
-        }
-        if !self.is_metadata_tag_projection(projection, true) {
-            return Err(prometheus_metadata_refusal(
-                "the physical projection is not __table_id plus plain tags",
             ));
         }
         Ok(Some(MetadataTagScan::Physical))
@@ -340,7 +247,7 @@ impl TableProvider for DummyTableProvider {
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             apply_cached_snapshot_to_request(query_ctx, self.region_id, is_sink_scan, &mut request);
         }
-        if let Some(metadata_tag_scan) = self.prometheus_metadata_tag_scan(projection)? {
+        if let Some(metadata_tag_scan) = self.prometheus_metadata_tag_scan()? {
             request.metadata_tag_scan = Some(metadata_tag_scan);
         }
 
@@ -1052,128 +959,6 @@ mod tests {
         provider_with_marker(DummyTableProvider::new(region_id, engine, metadata), marker)
     }
 
-    fn physical_region_metadata(region_id: RegionId) -> RegionMetadataRef {
-        use datatypes::prelude::ConcreteDataType;
-        use datatypes::schema::ColumnSchema;
-        use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
-
-        let mut builder = RegionMetadataBuilder::new(region_id);
-        builder
-            .push_column_metadata(ColumnMetadata {
-                column_schema: ColumnSchema::new(
-                    DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
-                    ConcreteDataType::uint32_datatype(),
-                    false,
-                ),
-                semantic_type: SemanticType::Tag,
-                column_id: ReservedColumnId::table_id(),
-            })
-            .push_column_metadata(ColumnMetadata {
-                column_schema: ColumnSchema::new(
-                    DATA_SCHEMA_TSID_COLUMN_NAME,
-                    ConcreteDataType::uint64_datatype(),
-                    false,
-                ),
-                semantic_type: SemanticType::Tag,
-                column_id: ReservedColumnId::tsid(),
-            })
-            .push_column_metadata(ColumnMetadata {
-                column_schema: ColumnSchema::new("pod", ConcreteDataType::string_datatype(), true),
-                semantic_type: SemanticType::Tag,
-                column_id: 1,
-            })
-            .push_column_metadata(ColumnMetadata {
-                column_schema: ColumnSchema::new("job", ConcreteDataType::string_datatype(), true),
-                semantic_type: SemanticType::Tag,
-                column_id: 2,
-            })
-            .push_column_metadata(ColumnMetadata {
-                column_schema: ColumnSchema::new(
-                    "ts",
-                    ConcreteDataType::timestamp_millisecond_datatype(),
-                    false,
-                ),
-                semantic_type: SemanticType::Timestamp,
-                column_id: 3,
-            })
-            .push_column_metadata(ColumnMetadata {
-                column_schema: ColumnSchema::new("v0", ConcreteDataType::float64_datatype(), false),
-                semantic_type: SemanticType::Field,
-                column_id: 4,
-            })
-            .primary_key(vec![
-                ReservedColumnId::table_id(),
-                ReservedColumnId::tsid(),
-                1,
-                2,
-            ]);
-        Arc::new(builder.build().unwrap())
-    }
-
-    fn physical_metric_provider(
-        region_id: RegionId,
-        metadata: RegionMetadataRef,
-        engine: &'static str,
-    ) -> DummyTableProvider {
-        let engine = Arc::new(
-            crate::optimizer::test_util::MetaRegionEngine::with_metadata(metadata.clone())
-                .with_engine_name(engine),
-        );
-        DummyTableProvider::new(region_id, engine, metadata)
-    }
-
-    #[test]
-    fn test_physical_metric_provider_requires_reserved_table_id_column() {
-        let region_id = test_region_id();
-        let metadata = physical_region_metadata(region_id);
-        assert!(
-            physical_metric_provider(region_id, metadata.clone(), "metric")
-                .is_physical_metric_provider()
-        );
-        assert!(
-            !physical_metric_provider(region_id, metadata, "mito").is_physical_metric_provider()
-        );
-        let logical = crate::optimizer::test_util::mock_table_provider(region_id).region_metadata();
-        assert!(
-            !physical_metric_provider(region_id, logical, "metric").is_physical_metric_provider()
-        );
-    }
-
-    #[test]
-    fn test_metadata_tag_projection_gate() {
-        let region_id = test_region_id();
-        let provider =
-            physical_metric_provider(region_id, physical_region_metadata(region_id), "metric");
-        let table_index = provider
-            .metadata
-            .column_index_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
-            .unwrap();
-        let pod_index = provider.metadata.column_index_by_name("pod").unwrap();
-        let ts_index = provider.metadata.column_index_by_name("ts").unwrap();
-        let tsid_index = provider
-            .metadata
-            .column_index_by_name(DATA_SCHEMA_TSID_COLUMN_NAME)
-            .unwrap();
-        assert!(provider.is_metadata_tag_projection(&[table_index], true));
-        assert!(provider.is_metadata_tag_projection(&[pod_index], false));
-        assert!(!provider.is_metadata_tag_projection(&[table_index, table_index], true));
-        assert!(!provider.is_metadata_tag_projection(&[table_index, tsid_index], true));
-        assert!(!provider.is_metadata_tag_projection(&[table_index, ts_index], true));
-
-        let marked = provider_with_marker(provider, Some(PROMETHEUS_METADATA_LABEL_QUERY_VALUE));
-        let target = marked
-            .prometheus_metadata_tag_scan(Some(&vec![table_index, pod_index]))
-            .unwrap()
-            .expect("marked physical projection is a metadata-only scan");
-        assert_eq!(target, MetadataTagScan::Physical);
-        assert!(
-            marked
-                .prometheus_metadata_tag_scan(Some(&vec![pod_index]))
-                .is_err(),
-            "physical metadata scans require the __table_id projection"
-        );
-    }
-
     fn provider_with_marker(
         provider: DummyTableProvider,
         marker: Option<&str>,
@@ -1297,16 +1082,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_marked_metadata_tag_scan_gates_and_skips_metadata_aggr_hint() {
+    #[test]
+    fn test_marked_metadata_tag_scan_gates_and_skips_metadata_aggr_hint() {
         let region_id = test_region_id();
-        let state = datafusion::prelude::SessionContext::new().state();
-        let tag_projection = vec![0];
         let unmarked = marked_logical_metric_provider(region_id, None);
         assert_eq!(
-            unmarked
-                .prometheus_metadata_tag_scan(Some(&tag_projection))
-                .unwrap(),
+            unmarked.prometheus_metadata_tag_scan().unwrap(),
             None,
             "an unmarked scan keeps the ordinary scan path"
         );
@@ -1315,35 +1096,18 @@ mod tests {
         let provider =
             marked_logical_metric_provider(region_id, Some(PROMETHEUS_METADATA_LABEL_QUERY_VALUE));
         assert_eq!(
-            provider
-                .prometheus_metadata_tag_scan(Some(&tag_projection))
-                .unwrap(),
-            Some(MetadataTagScan::Logical(region_id.table_id()))
-        );
-        assert_eq!(
-            provider
-                .prometheus_metadata_tag_scan(Some(&vec![]))
-                .unwrap(),
-            Some(MetadataTagScan::Logical(region_id.table_id()))
+            provider.prometheus_metadata_tag_scan().unwrap(),
+            Some(MetadataTagScan::Physical)
         );
         assert!(!provider.needs_metadata_aggr_hint());
         provider.with_metadata_aggr_hint(MetadataAggrHint::row_count());
         assert!(provider.scan_request().metadata_aggr_hint.is_none());
 
-        let field_projection = vec![2];
-        assert!(
-            provider
-                .prometheus_metadata_tag_scan(Some(&field_projection))
-                .is_err()
+        let non_metric = provider_with_marker(
+            crate::optimizer::test_util::mock_table_provider(region_id),
+            Some(PROMETHEUS_METADATA_LABEL_QUERY_VALUE),
         );
-        let err = provider
-            .scan(&state, Some(&field_projection), &[], None)
-            .await
-            .expect_err("an unsupported marked scan must fail before reaching the engine");
-        assert!(
-            matches!(&err, DataFusionError::Plan(message) if message.contains("without a metadata-only answer")),
-            "{err}"
-        );
+        assert!(non_metric.prometheus_metadata_tag_scan().is_err());
     }
 
     #[tokio::test]
@@ -1357,7 +1121,7 @@ mod tests {
             (None, None),
             (
                 Some(PROMETHEUS_METADATA_LABEL_QUERY_VALUE),
-                Some(MetadataTagScan::Logical(region_id.table_id())),
+                Some(MetadataTagScan::Physical),
             ),
         ] {
             let engine = Arc::new(RecordingEngine {
@@ -1426,15 +1190,12 @@ mod tests {
             .expect("a marked metadata scan is not sliced");
         assert_eq!(
             scan.request().metadata_tag_scan,
-            Some(MetadataTagScan::Logical(region_id.table_id()))
+            Some(MetadataTagScan::Physical)
         );
         assert_eq!(scan.request().projection, Some(projection.clone()));
         let recorded = marked_engine.request.lock().unwrap().clone().unwrap();
         assert_eq!(recorded.projection, Some(projection.clone()));
-        assert_eq!(
-            recorded.metadata_tag_scan,
-            Some(MetadataTagScan::Logical(region_id.table_id()))
-        );
+        assert_eq!(recorded.metadata_tag_scan, Some(MetadataTagScan::Physical));
 
         let unmarked_engine = Arc::new(RecordingEngine {
             metadata: metadata.clone(),
