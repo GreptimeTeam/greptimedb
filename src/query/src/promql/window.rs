@@ -81,8 +81,9 @@ pub fn windowed_eval_stmt(
 ///   or with a `__name__`, `__schema__`, or `__database__` matcher: none of them pins
 ///   down the table the selector reads;
 /// - a subquery, whose own step a window would have to keep;
-/// - a call to one of [`UNSAFE_FUNCTIONS`], which reads the query's parameters or series
-///   the expression does not select;
+/// - a call to a function outside [`WINDOWABLE_FUNCTIONS`], which admits every function
+///   the parser defines except those reading the query's parameters or series the
+///   expression does not select, and refuses a name it does not define;
 /// - an expression naming no source at all.
 ///
 /// An admitted expression reads at least one table, every one of which has to be tracked
@@ -92,12 +93,100 @@ pub fn windowed_source_tables(expr: &PromExpr) -> Result<Vec<&str>, WindowError>
     Ok(WindowInputs::of(expr)?.sources.into_iter().collect())
 }
 
-/// The functions a window cannot evaluate, sorted.
+/// The functions a window can evaluate, sorted: every function promql-parser defines
+/// except `end`, `info`, `range` and `start`.
 ///
 /// `start`, `end` and `range` read the query's own parameters, which a window changes;
 /// `info` joins an info metric that none of the expression's selectors names. `step`
-/// reads the interval, which a window keeps, so it is safe.
-const UNSAFE_FUNCTIONS: &[&str] = &["end", "info", "range", "start"];
+/// reads the interval, which a window keeps, so it is admitted. A call to a name this
+/// list does not hold is refused, whether the parser defines it or not.
+const WINDOWABLE_FUNCTIONS: &[&str] = &[
+    "abs",
+    "absent",
+    "absent_over_time",
+    "acos",
+    "acosh",
+    "asin",
+    "asinh",
+    "atan",
+    "atanh",
+    "avg_over_time",
+    "ceil",
+    "changes",
+    "clamp",
+    "clamp_max",
+    "clamp_min",
+    "cos",
+    "cosh",
+    "count_over_time",
+    "day_of_month",
+    "day_of_week",
+    "day_of_year",
+    "days_in_month",
+    "deg",
+    "delta",
+    "deriv",
+    "double_exponential_smoothing",
+    "exp",
+    "first_over_time",
+    "floor",
+    "histogram_avg",
+    "histogram_count",
+    "histogram_fraction",
+    "histogram_quantile",
+    "histogram_quantiles",
+    "histogram_stddev",
+    "histogram_stdvar",
+    "histogram_sum",
+    "hour",
+    "idelta",
+    "increase",
+    "irate",
+    "label_join",
+    "label_replace",
+    "last_over_time",
+    "ln",
+    "log10",
+    "log2",
+    "mad_over_time",
+    "max_of",
+    "max_over_time",
+    "min_of",
+    "min_over_time",
+    "minute",
+    "month",
+    "pi",
+    "predict_linear",
+    "present_over_time",
+    "quantile_over_time",
+    "rad",
+    "rate",
+    "resets",
+    "round",
+    "scalar",
+    "sgn",
+    "sin",
+    "sinh",
+    "sort",
+    "sort_by_label",
+    "sort_by_label_desc",
+    "sort_desc",
+    "sqrt",
+    "stddev_over_time",
+    "stdvar_over_time",
+    "step",
+    "sum_over_time",
+    "tan",
+    "tanh",
+    "time",
+    "timestamp",
+    "ts_of_first_over_time",
+    "ts_of_last_over_time",
+    "ts_of_max_over_time",
+    "ts_of_min_over_time",
+    "vector",
+    "year",
+];
 
 /// What a windowed expression reads: every source it names.
 struct WindowInputs<'a> {
@@ -136,7 +225,7 @@ impl<'a> WindowInputs<'a> {
                 self.visit(rhs)
             }
             PromExpr::Call(Call { func, args }) => {
-                if UNSAFE_FUNCTIONS.contains(&func.name) {
+                if WINDOWABLE_FUNCTIONS.binary_search(&func.name).is_err() {
                     return Err(WindowError::NotEligible);
                 }
                 args.args.iter().try_for_each(|arg| self.visit(arg))
@@ -631,6 +720,8 @@ mod tests {
             "quantile_over_time(0.9, cpu[5m] offset 1m)",
             "range()",
             "cpu + range()",
+            "cpu + start()",
+            "cpu + end()",
             "info(cpu)",
             // `step()` is safe, but names no source.
             "step()",
@@ -651,6 +742,51 @@ mod tests {
         assert_eq!(
             windowed_eval_stmt(&stmt("sum(rate(x[5m] offset 1m))"), 0, 1).unwrap_err(),
             WindowError::NotEligible
+        );
+    }
+
+    /// The allowlist is strictly increasing, so sorted and free of duplicates, and holds
+    /// `step` while leaving out the four functions a window cannot evaluate.
+    #[test]
+    fn windowable_functions_are_sorted_and_unique() {
+        assert!(
+            WINDOWABLE_FUNCTIONS
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
+        );
+        for name in ["end", "info", "range", "start"] {
+            assert!(!WINDOWABLE_FUNCTIONS.contains(&name), "{name}");
+        }
+        assert!(WINDOWABLE_FUNCTIONS.contains(&"step"));
+    }
+
+    /// A call the allowlist does not name is refused at any depth, even though the parser
+    /// produced it.
+    #[test]
+    fn rejects_a_call_outside_the_allowlist() {
+        let mut statement = stmt("rate(x[5m])");
+        assert_eq!(windowed_source_tables(&statement.expr), Ok(vec!["x"]));
+
+        let PromExpr::Call(call) = &mut statement.expr else {
+            panic!("the expression is a call")
+        };
+        call.func.name = "not_a_promql_function";
+        assert_eq!(
+            windowed_source_tables(&statement.expr),
+            Err(WindowError::NotEligible)
+        );
+
+        let mut nested = stmt("sum(rate(x[5m]))");
+        let PromExpr::Aggregate(aggregate) = &mut nested.expr else {
+            panic!("the expression is an aggregate")
+        };
+        let PromExpr::Call(call) = &mut *aggregate.expr else {
+            panic!("the aggregate folds a call")
+        };
+        call.func.name = "not_a_promql_function";
+        assert_eq!(
+            windowed_source_tables(&nested.expr),
+            Err(WindowError::NotEligible)
         );
     }
 }
