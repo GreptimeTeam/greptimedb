@@ -2019,22 +2019,13 @@ impl PromPlanner {
             )));
         }
         if isolated_candidate_scan
-            && let Some((candidate_tree, final_tree)) = isolated_candidate_trees(&tree)
+            && let Some((candidate_tree, final_tree)) =
+                isolated_candidate_trees(&tree).context(DataFusionPlanningSnafu)?
+            && let NativeType::Samples(schema) = &tree.root().output
+            && let Some(publish_grid) = schema.eval_grid.clone()
+            && let [(candidate_metric, candidate_time, candidate_tags)] = per_source.as_slice()
+            && let [candidate_scan] = bare_scans.as_slice()
         {
-            let NativeType::Samples(schema) = &tree.root().output else {
-                return Ok(declined("candidate_ranking_is_not_samples"));
-            };
-            let Some(publish_grid) = schema.eval_grid.clone() else {
-                return Ok(declined("candidate_ranking_has_no_grid"));
-            };
-            let Some((candidate_metric, candidate_time, candidate_tags)) =
-                per_source.first().cloned()
-            else {
-                return Ok(declined("candidate_ranking_has_no_input"));
-            };
-            let Some(candidate_scan) = bare_scans.first().cloned() else {
-                return Ok(declined("candidate_ranking_has_no_input"));
-            };
             let candidate_frame = FusedSeries::series_frame_schema(&candidate_tree)
                 .context(DataFusionPlanningSnafu)?;
             let candidate_schema = Arc::new(
@@ -2046,11 +2037,11 @@ impl PromPlanner {
                 candidate_tree,
                 FusedSeriesBinding {
                     grid: Arc::clone(&publish_grid),
-                    time_index: candidate_time,
-                    tags: candidate_tags,
-                    metric_name: candidate_metric,
+                    time_index: candidate_time.clone(),
+                    tags: candidate_tags.clone(),
+                    metric_name: candidate_metric.clone(),
                 },
-                vec![candidate_scan],
+                vec![candidate_scan.clone()],
                 candidate_schema,
                 FusedOutputFormat::SeriesFrame,
             )
@@ -2718,9 +2709,11 @@ fn fused_output_schema(
 
 /// The two trees an isolated candidate ranking runs in: the candidate `topk` that ranks whole
 /// series on one source partition, and the same ranking over the evaluated candidate union.
-fn isolated_candidate_trees(tree: &NativeTree) -> Option<(NativeTree, NativeTree)> {
+fn isolated_candidate_trees(
+    tree: &NativeTree,
+) -> std::result::Result<Option<(NativeTree, NativeTree)>, DataFusionError> {
     let NativeExpr::Vector { op, .. } = &tree.root().expr else {
-        return None;
+        return Ok(None);
     };
     let output = tree.root().output.clone();
     let final_tree = NativeTree::try_new(NativeNode {
@@ -2737,9 +2730,8 @@ fn isolated_candidate_trees(tree: &NativeTree) -> Option<(NativeTree, NativeTree
             op: op.clone(),
         },
         output,
-    })
-    .ok()?;
-    Some((tree.clone(), final_tree))
+    })?;
+    Ok(Some((tree.clone(), final_tree)))
 }
 
 /// Builds the two nodes a split native aggregate runs in.

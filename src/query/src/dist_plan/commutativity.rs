@@ -28,8 +28,7 @@ use promql::extension_plan::{
     RawSeriesSource, SeriesDivide, SeriesNormalize,
 };
 use promql::native::plan::{
-    AggregateStage, NativeExpr, isolated_candidate_ranking, paired_candidate_ranking,
-    reads_across_series,
+    AggregateStage, NativeExpr, paired_candidate_ranking, reads_across_series,
 };
 use promql::native::segment::region_local_segment;
 use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
@@ -432,7 +431,6 @@ pub(crate) fn paired_isolated_candidate(candidate: &LogicalPlan, parent: &Logica
         || parent_fused.is_canonical_producer()
         || candidate_fused.format() != FusedOutputFormat::SeriesFrame
         || candidate_fused.binding().metric_name.is_none()
-        || !isolated_candidate_ranking(candidate_fused.tree().root())
     {
         return false;
     }

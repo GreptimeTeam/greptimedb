@@ -8252,25 +8252,6 @@ async fn distributed_native_promql_regional_topk_ranks_across_two_owners() {
         "{sql}: complete timestamps, label sets and values, with no duplicate or extra rows after \
          draining"
     );
-    let mut rows_per_timestamp: BTreeMap<i64, usize> = BTreeMap::new();
-    for (ts, _, _) in &rows {
-        *rows_per_timestamp.entry(*ts).or_insert(0) += 1;
-    }
-    assert_eq!(
-        rows_per_timestamp,
-        BTreeMap::from([(0, 2), (60_000, 2), (120_000, 2), (180_000, 2)]),
-        "{sql}: every evaluation timestamp answers exactly two rows"
-    );
-    let at_180: Vec<_> = rows
-        .iter()
-        .filter(|(ts, _, _)| *ts == 180_000)
-        .map(|(_, labels, value)| (labels["host"].as_str(), *value))
-        .collect();
-    assert_eq!(
-        at_180,
-        vec![("a", 50.0), ("x", 90.0)],
-        "{sql}: the 180s tie goes to a by label order and the NaN ranks last, leaving b and y out"
-    );
     assert_eq!(
         cluster.network_do_get_active(),
         0,
