@@ -745,13 +745,8 @@ fn rebuild_labels_reuses_clean_labels() {
     }
 }
 
-/// Time-varying scalars pair by absolute position; a point either one lacks has no result.
-///
-/// `max_of(a, b)` and `min_of(a, b)` are functions of two scalars, so the compiler binds the call's
-/// first operand as the map's input and the second as its one parameter: this is that kernel, with
-/// two scalars that overlap in three positions, against the values it has to answer there. The
-/// fixture is not reachable from a compiled tree -- every scalar a tree produces covers its whole
-/// grid -- so what is pinned here is the kernel's own pairing rather than a query's shape.
+/// Time-varying scalars pair by absolute position; a point either one lacks has no result. Not
+/// reachable from a compiled tree, whose scalars cover the whole grid.
 #[test]
 fn scalar_functions_pair_scalars_by_position() {
     let schema = Arc::new(schema(&["scalar"]));

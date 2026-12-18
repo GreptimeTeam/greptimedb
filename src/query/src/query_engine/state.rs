@@ -2291,21 +2291,11 @@ mod tests {
         }
     }
 
-    /// Serialises the tests in this module that move the process-wide usage gauge, so a test that
-    /// grows a pool cannot move the figure under another one's assertion.
-    ///
-    /// `cargo nextest` runs every test in its own process, where nothing is shared; the guard is
-    /// here for `cargo test`, which runs them as threads of one process. It is a tokio mutex
-    /// because one of these tests is async and has to hold it across an await: a `std` guard there
-    /// is `clippy::await_holding_lock`, and releasing it early reopens the race it prevents.
-    fn gauge_guard() -> &'static tokio::sync::Mutex<()> {
-        static GAUGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        &GAUGE
-    }
+    // These tests read and move the process-wide pool gauges, as do tests outside this module,
+    // so they rely on `cargo nextest` running each test in its own process.
 
     #[test]
     fn test_metrics_memory_pool_does_not_refuse_or_record_zero_bytes() {
-        let _gauge = gauge_guard().blocking_lock();
         let baseline = QUERY_MEMORY_POOL_USAGE_BYTES.get();
         let metrics_pool = Arc::new(MetricsMemoryPool::new(100, QueryMemoryPoolPolicy::Greedy));
         let pool: Arc<dyn MemoryPool> = metrics_pool.clone();
@@ -2361,7 +2351,6 @@ mod tests {
 
     #[test]
     fn test_metrics_memory_pool_moves_the_gauge_by_the_granted_delta() {
-        let _gauge = gauge_guard().blocking_lock();
         let baseline = QUERY_MEMORY_POOL_USAGE_BYTES.get();
         let metrics_pool = Arc::new(MetricsMemoryPool::new(1000, QueryMemoryPoolPolicy::Greedy));
         let pool: Arc<dyn MemoryPool> = metrics_pool.clone();
@@ -2386,7 +2375,6 @@ mod tests {
 
     #[test]
     fn test_metrics_memory_pool_gauge_survives_concurrent_reservations() {
-        let _gauge = gauge_guard().blocking_lock();
         let baseline = QUERY_MEMORY_POOL_USAGE_BYTES.get();
         let pool: Arc<dyn MemoryPool> = Arc::new(MetricsMemoryPool::new(
             1 << 20,
@@ -2418,7 +2406,6 @@ mod tests {
 
     #[test]
     fn test_metrics_memory_pool_policy_differs_with_multiple_spillable_consumers() {
-        let _gauge = gauge_guard().blocking_lock();
         for (policy, greedy) in [
             (QueryMemoryPoolPolicy::Greedy, true),
             (QueryMemoryPoolPolicy::Fair, false),
@@ -2451,7 +2438,6 @@ mod tests {
     ///   `spilled_bytes` on `SortExec` nodes.  All three must be > 0.
     #[tokio::test]
     async fn test_sort_spill_smoke_with_custom_runtime() {
-        let _gauge = gauge_guard().lock().await;
         use arrow::array::Int32Array;
         use arrow::datatypes::{DataType, Field, Schema};
         use arrow::record_batch::RecordBatch;

@@ -3123,7 +3123,6 @@ fn a_fanout_enqueue_failure_releases_every_recipient() {
     );
 }
 
-/// The collector refuses the malformed streams a streaming window refuses.
 /// A node is charged for what it holds, so a call that does not move that figure is no request.
 ///
 /// Growing by nothing, giving nothing back and restoring the figure the node already holds all skip
@@ -3146,8 +3145,8 @@ fn node_buffer_skips_requests_that_do_not_move_its_figure() {
     // The node already holds this figure.
     buffer.resize(60).unwrap();
     assert_eq!(pool.reserved(), 60);
-    // A chunk and its workspace are held at once, so they are one request.
-    buffer.grow_held(20, 20).unwrap();
+    buffer.grow(20).unwrap();
+    buffer.grow(20).unwrap();
     assert_eq!(pool.reserved(), 100);
     assert_eq!(buffer.reservation.size(), 100);
 
@@ -3157,8 +3156,8 @@ fn node_buffer_skips_requests_that_do_not_move_its_figure() {
         .expect_err("a request past the limit is refused");
     assert!(is_resources_exhausted(&error), "{error}");
     let error = buffer
-        .grow_held(60, 41)
-        .expect_err("a held pair past the limit is refused");
+        .grow(60)
+        .expect_err("a larger request past the limit is refused");
     assert!(is_resources_exhausted(&error), "{error}");
     assert_eq!(pool.reserved(), 100);
 
@@ -3196,7 +3195,7 @@ fn node_buffer_does_not_ask_a_full_pool_for_nothing() {
     assert_eq!(pool.reserved(), 80);
 }
 
-/// A chunk the pool cannot admit fails the execution and gives back everything it already held.
+/// The collector refuses the malformed streams a streaming window refuses.
 ///
 /// [`crate::grid_series::merge_same_labelset`] sorts rows by position and groups them by label set,
 /// so a run that goes backwards or an identity that changes inside one series would come out as a
