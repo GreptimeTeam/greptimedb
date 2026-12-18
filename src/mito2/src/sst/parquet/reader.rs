@@ -895,7 +895,11 @@ impl ParquetReaderBuilder {
             MetadataLoader::new(self.object_store.clone(), file_path, file_size);
         metadata_loader.with_page_index_policy(page_index_policy);
         let metadata = metadata_loader
-            .load_with_footer(cache_metrics, footer)
+            .load_with_footer(
+                cache_metrics,
+                footer,
+                self.file_handle.meta_ref().num_row_groups,
+            )
             .await?;
 
         let decoded = if self.cache_strategy.sst_meta_cache_enabled() {
@@ -2773,12 +2777,14 @@ mod tests {
     };
 
     #[rstest::rstest]
-    #[case(true, true, 0, 1)]
-    #[case(false, true, 0, 1)]
-    #[case(true, false, 0, 1)]
-    #[case(true, true, 65536, 3)]
+    #[case(2, true, true, 0, 1)]
+    #[case(2, false, true, 0, 1)]
+    #[case(2, true, false, 0, 1)]
+    #[case(2, true, true, 65536, 3)]
+    #[case(16, true, true, 65536, 1)]
     #[tokio::test]
     async fn test_deferred_offset_index_reuses_footer(
+        #[case] groups: i64,
         #[case] cache_enabled: bool,
         #[case] has_index: bool,
         #[case] padding: usize,
@@ -2810,7 +2816,7 @@ mod tests {
         let (fixture, metadata) = prefilter_test_builder_with(
             store.clone(),
             3,
-            2,
+            groups,
             PageIndexPolicy::Skip,
             Some(props),
             predicate.clone(),
@@ -2840,10 +2846,12 @@ mod tests {
         } else {
             CacheStrategy::Disabled
         };
+        let mut file = fixture.file_handle.meta_ref().clone();
+        file.num_row_groups = groups as u64;
         let builder = ParquetReaderBuilder::new(
             "prefilter_test".into(),
             PathType::Bare,
-            fixture.file_handle.clone(),
+            FileHandle::new(file, crate::test_util::new_noop_file_purger()),
             store.layer(layer),
         )
         .expected_metadata(Some(metadata))
@@ -2864,7 +2872,6 @@ mod tests {
             has_index,
             reader.parquet_metadata().offset_index().is_some()
         );
-        // Small files fit in the tail. Large footers need the tail, metadata and offset index.
         let actual_reads = reads.load(Ordering::Relaxed);
         assert_eq!(expected_reads, actual_reads);
         assert_eq!(actual_reads, metrics.metadata_cache_metrics.num_reads);

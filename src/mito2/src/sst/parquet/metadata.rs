@@ -57,6 +57,17 @@ pub fn has_deduped_sst_marker(metadata: &ParquetMetaData) -> bool {
 /// The estimated size of the footer and metadata need to read from the end of parquet file.
 const DEFAULT_PREFETCH_SIZE: u64 = 64 * 1024;
 
+// Estimate the footer and offset index together. Bound overreads on narrow schemas
+// and keep the original tail size for files without a row group count.
+fn prefetch_size(row_groups: u64) -> usize {
+    const BYTES_PER_GROUP: u64 = 6 * 1024;
+    const MAX_PREFETCH_SIZE: u64 = 2 * 1024 * 1024;
+    row_groups
+        .saturating_mul(BYTES_PER_GROUP)
+        .clamp(DEFAULT_PREFETCH_SIZE, MAX_PREFETCH_SIZE)
+        .next_multiple_of(DEFAULT_PREFETCH_SIZE) as usize
+}
+
 /// Original byte ranges retained between Skip and Optional for a single SST scan.
 /// The tail may also contain the offset index, which the Parquet reader can reuse.
 #[derive(Default)]
@@ -109,13 +120,14 @@ impl<'a> MetadataLoader<'a> {
     }
 
     pub async fn load(&self, cache_metrics: &mut MetadataCacheMetrics) -> Result<ParquetMetaData> {
-        self.load_with_footer(cache_metrics, None).await
+        self.load_with_footer(cache_metrics, None, 0).await
     }
 
     pub(crate) async fn load_with_footer(
         &self,
         cache_metrics: &mut MetadataCacheMetrics,
         mut footer: Option<&mut FooterReads>,
+        row_groups: u64,
     ) -> Result<ParquetMetaData> {
         let path = self.file_path;
         let file_size = match &mut footer {
@@ -125,8 +137,13 @@ impl<'a> MetadataLoader<'a> {
             },
             None => self.get_file_size().await?,
         };
+        let hint = if self.object_store.info().scheme() == object_store::services::FS_SCHEME {
+            DEFAULT_PREFETCH_SIZE as usize
+        } else {
+            prefetch_size(row_groups)
+        };
         let reader = ParquetMetaDataReader::new()
-            .with_prefetch_hint(Some(DEFAULT_PREFETCH_SIZE as usize))
+            .with_prefetch_hint(Some(hint))
             // Mito uses offset indexes to translate row selections into byte ranges. It does not
             // consume Parquet column indexes, so decoding them only bloats the metadata cache.
             .with_column_index_policy(PageIndexPolicy::Skip)
@@ -383,6 +400,14 @@ mod tests {
     use super::*;
     use crate::sst::parquet::PARQUET_METADATA_KEY;
     use crate::test_util::sst_util::sst_region_metadata;
+
+    #[test]
+    fn test_bounded_footer_prefetch() {
+        assert_eq!(64 * 1024, super::prefetch_size(0));
+        assert_eq!(64 * 1024, super::prefetch_size(10));
+        assert_eq!(128 * 1024, super::prefetch_size(11));
+        assert_eq!(2 * 1024 * 1024, super::prefetch_size(u64::MAX));
+    }
 
     fn build_test_parquet_bytes(
         include_primary_key: bool,
