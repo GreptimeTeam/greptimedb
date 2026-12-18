@@ -21,7 +21,9 @@ use arrow::record_batch::RecordBatch;
 use arrow_schema::SchemaRef;
 use async_stream::try_stream;
 use async_trait::async_trait;
-use common_catalog::consts::{DEFAULT_CATALOG_NAME, PG_CATALOG_NAME, PG_CATALOG_TABLE_ID_START};
+use common_catalog::consts::{
+    DEFAULT_CATALOG_NAME, PG_CATALOG_NAME, PG_CATALOG_TABLE_ID_START, system_schema_name,
+};
 use common_error::ext::BoxedError;
 use common_recordbatch::SendableRecordBatchStream;
 use common_recordbatch::adapter::RecordBatchStreamAdapter;
@@ -324,7 +326,7 @@ async fn visible_catalogs(
     Ok(visible)
 }
 
-async fn visible_schemas(
+async fn visible_namespaces(
     manager: &dyn CatalogManager,
     catalog: &str,
     visibility: &RowVisibility,
@@ -335,11 +337,52 @@ async fn visible_schemas(
         if visibility.is_visible(MetadataObject::Schema {
             catalog,
             schema: &schema,
-        })? {
+        })? || (system_schema_name(&schema).is_some()
+            && has_visible_table(manager, catalog, &schema, visibility).await?)
+        {
             visible.push(schema);
         }
     }
     Ok(visible)
+}
+
+async fn candidate_table_schemas(
+    manager: &dyn CatalogManager,
+    catalog: &str,
+    visibility: &RowVisibility,
+) -> Result<Vec<String>> {
+    let mut schemas = Vec::new();
+    for schema in manager.schema_names(catalog, None).await? {
+        // System tables can have independent grants. Skip denied user schemas before loading tables.
+        if system_schema_name(&schema).is_some()
+            || visibility.is_visible(MetadataObject::Schema {
+                catalog,
+                schema: &schema,
+            })?
+        {
+            schemas.push(schema);
+        }
+    }
+    Ok(schemas)
+}
+
+async fn has_visible_table(
+    manager: &dyn CatalogManager,
+    catalog: &str,
+    schema: &str,
+    visibility: &RowVisibility,
+) -> Result<bool> {
+    let mut tables = manager.tables(catalog, schema, None);
+    let mut seen = HashSet::new();
+    while let Some(table) = tables.try_next().await? {
+        let info = table.table_info();
+        if seen.insert(info.name.clone())
+            && visibility.is_visible(MetadataObject::table(catalog, schema, &info))?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 async fn visible_table_names(
@@ -597,11 +640,11 @@ fn scan_caller_filtered_table(
 
         let mut names = VisibleTableNamesSnapshot::new();
         for catalog in catalogs {
-            let schemas = visible_schemas(manager, &catalog, &visibility).await?;
-            if schemas.is_empty() {
-                continue;
-            }
             if name == PG_NAMESPACE {
+                let schemas = visible_namespaces(manager, &catalog, &visibility).await?;
+                if schemas.is_empty() {
+                    continue;
+                }
                 let provider = local_provider(CatalogSnapshot::CatalogSchemas {
                     catalog: catalog.clone(),
                     schemas,
@@ -614,6 +657,7 @@ fn scan_caller_filtered_table(
                 continue;
             }
 
+            let schemas = candidate_table_schemas(manager, &catalog, &visibility).await?;
             for schema in schemas {
                 if name == PG_TABLES {
                     let tables = visible_table_names(manager, &catalog, &schema, &visibility).await?;
@@ -832,6 +876,7 @@ mod tests {
                                         | PG_CATALOG_NAME
                                 ),
                                 "other" => schema == "public",
+                                // The resource-only caller has no schema grants.
                                 _ => false,
                             })
                 }
@@ -852,6 +897,11 @@ mod tests {
                     );
                     if user == "admin" {
                         true
+                    } else if user == "resource" {
+                        catalog == ctx.current_catalog()
+                            && is_system_object
+                            && schema == DEFAULT_PRIVATE_SCHEMA_NAME
+                            && table == "private_table"
                     } else if catalog != ctx.current_catalog() || is_physical_metric_table {
                         false
                     } else if is_system_object {
@@ -1048,8 +1098,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_catalog_and_row_visibility() {
+        use crate::information_schema::{SCHEMATA, TABLES};
+
         let manager = restricted_manager().await;
-        for user in ["a", "none"] {
+        for user in ["a", "none", "resource"] {
             assert_eq!(
                 strings(&scan(&manager, user, PG_DATABASE).await, "datname"),
                 [DEFAULT_CATALOG_NAME, "postgres"]
@@ -1063,6 +1115,27 @@ mod tests {
             strings(&scan(&manager, "a", PG_ATTRIBUTE).await, "attname"),
             ["host", "host", "logical_m_value", "ta_value", "ts", "ts"]
         );
+        assert_eq!(
+            strings(&scan(&manager, "resource", PG_NAMESPACE).await, "nspname"),
+            [DEFAULT_PRIVATE_SCHEMA_NAME]
+        );
+        assert_eq!(
+            strings(&scan(&manager, "resource", PG_ATTRIBUTE).await, "attname"),
+            ["host", "private_table_value", "ts"]
+        );
+
+        let resource_listing = async |name: &str| {
+            let table = manager
+                .information_schema_provider()
+                .table_for_query(name, Some(Arc::new(caller("resource"))))
+                .unwrap();
+            read(&table, None).await
+        };
+        assert_eq!(
+            strings(&resource_listing(TABLES).await, "table_name"),
+            ["private_table"]
+        );
+        assert_eq!(resource_listing(SCHEMATA).await.num_rows(), 0);
 
         for (name, field) in [(PG_CLASS, "relname"), (PG_TABLES, "tablename")] {
             assert_eq!(
@@ -1073,6 +1146,10 @@ mod tests {
             assert_eq!(
                 strings(&scan(&manager, "system", name).await, field),
                 ["private_table", "semantic_entities", "tables"]
+            );
+            assert_eq!(
+                strings(&scan(&manager, "resource", name).await, field),
+                ["private_table"]
             );
             let admin = scan(&manager, "admin", name).await;
             let tables = strings(&admin, field);
@@ -1342,7 +1419,11 @@ mod tests {
         for db in [DEFAULT_CATALOG_NAME, "postgres"] {
             observed.insert(db, db_oids[named_row(&databases, "datname", db)]);
         }
-        for (owner, schema, table) in [("a", "db_a", "ta"), ("b", "db_b", "tb")] {
+        for (owner, schema, table) in [
+            ("a", "db_a", "ta"),
+            ("b", "db_b", "tb"),
+            ("resource", DEFAULT_PRIVATE_SCHEMA_NAME, "private_table"),
+        ] {
             if user != owner && user != "admin" {
                 continue;
             }
@@ -1362,13 +1443,14 @@ mod tests {
         let manager = restricted_manager().await;
         let baseline = check_oids(&manager, "admin").await;
         for _ in 0..3 {
-            let (a, b, admin) = tokio::join!(
+            let (a, b, resource, admin) = tokio::join!(
                 check_oids(&manager, "a"),
                 check_oids(&manager, "b"),
+                check_oids(&manager, "resource"),
                 check_oids(&manager, "admin"),
             );
             assert_eq!(admin, baseline);
-            for (key, oid) in a.into_iter().chain(b) {
+            for (key, oid) in a.into_iter().chain(b).chain(resource) {
                 assert_eq!(oid, baseline[key], "{key}");
             }
         }
@@ -1400,7 +1482,7 @@ mod tests {
             let table = lookup(&manager, "admin", name).await;
             tables.push((name, Arc::new(DfTableProviderAdapter::new(table))));
         }
-        for user in ["admin", "a", "b", "none", "other"] {
+        for user in ["admin", "a", "b", "resource", "none", "other"] {
             let mut config = SessionConfig::new()
                 .with_default_catalog_and_schema(DEFAULT_CATALOG_NAME, PG_CATALOG_NAME);
             config.set_extension(Arc::new(caller(user)));
@@ -1448,6 +1530,18 @@ mod tests {
                         ("db_b", "tb", "host"),
                         ("db_b", "tb", "tb_value"),
                         ("db_b", "tb", "ts"),
+                    ]
+                ),
+                "resource" => assert_eq!(
+                    rows,
+                    [
+                        (DEFAULT_PRIVATE_SCHEMA_NAME, "private_table", "host"),
+                        (
+                            DEFAULT_PRIVATE_SCHEMA_NAME,
+                            "private_table",
+                            "private_table_value"
+                        ),
+                        (DEFAULT_PRIVATE_SCHEMA_NAME, "private_table", "ts"),
                     ]
                 ),
                 "admin" => {
