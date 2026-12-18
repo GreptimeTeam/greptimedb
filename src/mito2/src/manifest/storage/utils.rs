@@ -147,14 +147,14 @@ pub(crate) async fn write_and_put_cache(
     object_store: &ObjectStore,
     cache: Option<&ManifestCache>,
     path: &str,
-    data: Vec<u8>,
+    data: impl Into<Buffer>,
 ) -> Result<()> {
+    let data = data.into();
     let cache_data = cache.map(|cache| (cache, data.clone()));
-    write_manifest_object(object_store, path, data.into(), false)
+    write_manifest_object(object_store, path, data, false)
         .await
         .context(OpenDalSnafu)?;
 
-    // Put to cache if we cloned the data
     if let Some((cache, data)) = cache_data {
         cache.put_file(path.to_string(), data).await;
     }

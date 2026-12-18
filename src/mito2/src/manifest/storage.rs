@@ -23,6 +23,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
+use bytes::Buf;
 use common_datasource::compression::CompressionType;
 use common_error::ext::ErrorExt;
 use common_telemetry::{debug, warn};
@@ -455,10 +456,21 @@ impl ManifestObjectStore {
         Ok(deleted)
     }
 
-    /// Save the delta manifest file.
+    /// Saves a borrowed delta manifest.
     pub async fn save(&mut self, version: ManifestVersion, bytes: &[u8]) -> Result<()> {
+        self.save_delta(version, bytes).await
+    }
+
+    /// Accepts both borrowed slices and owned `Bytes` from the manifest encoder.
+    pub(crate) async fn save_delta(
+        &mut self,
+        version: ManifestVersion,
+        bytes: impl Buf + AsRef<[u8]>,
+    ) -> Result<()> {
         if self.conditional_publication {
-            self.delta_storage.save_conditional(version, bytes).await
+            self.delta_storage
+                .save_conditional(version, bytes.as_ref())
+                .await
         } else {
             self.delta_storage.save(version, bytes).await
         }

@@ -625,6 +625,41 @@ async fn test_staged_edit_shares_decoded_file_metadata() {
 }
 
 #[tokio::test]
+async fn test_uncompressed_staged_retry_preserves_landed_delta() {
+    let (_dir, store) = temp_store();
+    let faults = DeltaFaults::default();
+    let store = store.layer(faults.layer());
+    let mut manager =
+        create_manager(options(&store, CompressionType::Uncompressed, 0, false)).await;
+    let imported = FileId::random();
+    let actions = import(imported);
+    let expected = actions.encode().unwrap();
+    manager.update(actions, true).await.unwrap();
+
+    faults.lose_next_response();
+    let error = manager.commit_staged(|| false).await.unwrap_err();
+    assert!(error.may_have_persisted_manifest_update());
+    let landed = store.read(&delta_file(1)).await.unwrap().to_vec();
+    assert_eq!(expected, landed);
+
+    // A refused retry cannot rule out the earlier write. The staged content stays sealed.
+    faults.reject_next_write();
+    let error = manager.commit_staged(|| false).await.unwrap_err();
+    assert!(!error.may_have_persisted_manifest_update());
+    assert!(matches!(
+        manager.update(import(FileId::random()), true).await,
+        Err(Error::EndStagingPending { .. })
+    ));
+
+    let (version, _) = manager.commit_staged(|| false).await.unwrap();
+    assert_eq!(
+        landed,
+        store.read(&delta_file(version)).await.unwrap().to_vec()
+    );
+    assert!(manager.manifest().files.contains_key(&imported));
+}
+
+#[tokio::test]
 async fn test_staged_commit_retry_writes_same_content() {
     let (_dir, store) = temp_store();
     let faults = DeltaFaults::default();

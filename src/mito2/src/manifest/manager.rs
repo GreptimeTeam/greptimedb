@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use bytes::Bytes;
 use common_datasource::compression::CompressionType;
 use common_telemetry::{debug, info, warn};
 use object_store::ObjectStore;
@@ -192,7 +193,7 @@ struct StagedActions {
     view: Option<Arc<RegionManifest>>,
     /// Encoded bytes of an end commit that may have been written. A retry commits the same bytes,
     /// and no other action is appended while they are kept.
-    attempted: Option<Vec<u8>>,
+    attempted: Option<Bytes>,
 }
 
 impl StagedActions {
@@ -290,7 +291,9 @@ impl RegionManifestManager {
         // Persist region change.
         let action_list = RegionMetaActionList::new(actions);
 
-        store.save(version, &action_list.encode()?).await?;
+        store
+            .save_delta(version, Bytes::from(action_list.encode()?))
+            .await?;
 
         let checkpointer = Checkpointer::new(region_id, options, store.clone(), MIN_VERSION);
         manifest_version.store(version, Ordering::Relaxed);
@@ -741,8 +744,8 @@ impl RegionManifestManager {
             return Ok(self.last_version());
         }
 
-        let bytes = action_list.encode()?;
-        self.commit(action_list.actions, &bytes, allow_checkpoint, must_verify)
+        let bytes = Bytes::from(action_list.encode()?);
+        self.commit(action_list.actions, bytes, allow_checkpoint, must_verify)
             .await
     }
 
@@ -750,7 +753,7 @@ impl RegionManifestManager {
     async fn commit(
         &mut self,
         actions: Vec<RegionMetaAction>,
-        bytes: &[u8],
+        bytes: Bytes,
         mut allow_checkpoint: bool,
         must_verify: impl FnOnce() -> bool,
     ) -> Result<ManifestVersion> {
@@ -763,7 +766,7 @@ impl RegionManifestManager {
         // Set this before awaiting storage: dropping the future can also lose a response.
         let previous_uncertainty =
             std::mem::replace(&mut self.may_have_unapplied_manifest_update, true);
-        self.store.save(version, bytes).await?;
+        self.store.save_delta(version, bytes).await?;
         if conditional {
             if must_verify() {
                 self.store.ensure_version_not_checkpointed(version).await?;
@@ -818,11 +821,11 @@ impl RegionManifestManager {
 
         let bytes = match &self.staged.attempted {
             Some(bytes) => bytes.clone(),
-            None => self.staged.actions.encode()?,
+            None => Bytes::from(self.staged.actions.encode()?),
         };
         // A copy builds the new manifest; the staged list itself goes back for the region version.
         let actions = self.staged.actions.actions.clone();
-        let result = self.commit(actions, &bytes, true, must_verify).await;
+        let result = self.commit(actions, bytes.clone(), true, must_verify).await;
         if let Err(e) = &result
             && e.may_have_persisted_manifest_update()
         {
