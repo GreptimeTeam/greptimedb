@@ -4948,50 +4948,76 @@ mod tests {
         );
     }
 
+    fn raw_metric_source() -> RawSeriesSource {
+        RawSeriesSource::try_new(
+            Arc::from("metric"),
+            vec![],
+            vec!["value".into(), "other".into()],
+            LogicalPlanBuilder::empty(false).build().unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn metric_fragment(
+        schema: &Arc<ArrowSchema>,
+        identity: impl Into<datatypes::series::raw::SeriesIdentity>,
+        time: i64,
+    ) -> DfRecordBatch {
+        use datatypes::series::SeriesLabels;
+        let raw = raw_test_series_schema();
+        let chunk = RawSeriesChunk::try_new(
+            &raw,
+            identity,
+            Some(SeriesLabels::try_new(Some(Arc::from("metric")), vec![]).unwrap()),
+            RawTimestamps::try_new(ScalarBuffer::from(vec![time])).unwrap(),
+            SeriesFields::try_from_vec(vec![
+                Samples::from_float(Float64Array::from(vec![1.0])),
+                Samples::from_float(Float64Array::from(vec![1.0])),
+            ])
+            .unwrap(),
+            true,
+        )
+        .unwrap();
+        let packed = frame::pack_raw_series_chunk(&raw, FrameLabelMode::Explicit, None, &chunk)
+            .unwrap()
+            .remove(0);
+        DfRecordBatch::try_new(schema.clone(), packed.columns().to_vec()).unwrap()
+    }
+
+    fn assert_single_chain(batches: &[DfRecordBatch]) {
+        let raw = raw_test_series_schema();
+        let chunks = batches
+            .iter()
+            .flat_map(|batch| {
+                frame::unpack_raw_series_frame(&raw, FrameLabelMode::Explicit, None, batch).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let times = chunks
+            .iter()
+            .flat_map(|chunk| (0..chunk.time.len()).map(|i| chunk.time.timestamp(i).unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(times, vec![10, 20]);
+        assert_eq!(chunks.iter().filter(|chunk| chunk.is_last).count(), 1);
+    }
+
     #[tokio::test]
     async fn raw_region_root_series_frame_output_preserves_chains() {
         use crate::optimizer::series_frame_output::SeriesFrameOutput;
         use datafusion::datasource::memory::MemorySourceConfig;
         use datafusion::datasource::source::DataSourceExec;
         use datafusion::physical_optimizer::PhysicalOptimizerRule;
-        use datatypes::series::SeriesLabels;
         use promql::extension_plan::{IdentityCompletion, SeriesRepartitionExec};
 
-        let logical = RawSeriesSource::try_new(
-            Arc::from("metric"),
-            vec![],
-            vec!["value".into(), "other".into()],
-            LogicalPlanBuilder::empty(false).build().unwrap(),
-        )
-        .unwrap();
+        let logical = raw_metric_source();
         let remote_schema = Arc::new(
             UserDefinedLogicalNodeCore::schema(&logical)
                 .as_arrow()
                 .clone(),
         );
-        let raw = raw_test_series_schema();
-        let batch = |time, value| {
-            let chunk = RawSeriesChunk::try_new(
-                &raw,
-                Buffer::from(vec![1u8]),
-                Some(SeriesLabels::try_new(Some(Arc::from("metric")), vec![]).unwrap()),
-                RawTimestamps::try_new(ScalarBuffer::from(vec![time])).unwrap(),
-                SeriesFields::try_from_vec(vec![
-                    Samples::from_float(Float64Array::from(vec![value])),
-                    Samples::from_float(Float64Array::from(vec![value])),
-                ])
-                .unwrap(),
-                true,
-            )
-            .unwrap();
-            let packed = frame::pack_raw_series_chunk(&raw, FrameLabelMode::Explicit, None, &chunk)
-                .unwrap()
-                .remove(0);
-            DfRecordBatch::try_new(remote_schema.clone(), packed.columns().to_vec()).unwrap()
-        };
+        let batch = |time| metric_fragment(&remote_schema, Buffer::from(vec![1u8]), time);
         let input = Arc::new(DataSourceExec::new(Arc::new(
             MemorySourceConfig::try_new(
-                &[vec![batch(10, 1.0)], vec![batch(20, 2.0)]],
+                &[vec![batch(10)], vec![batch(20)]],
                 remote_schema.clone(),
                 None,
             )
@@ -5010,18 +5036,7 @@ mod tests {
         let batches = datafusion::physical_plan::collect(output, Arc::new(TaskContext::default()))
             .await
             .unwrap();
-        let chunks = batches
-            .iter()
-            .flat_map(|batch| {
-                frame::unpack_raw_series_frame(&raw, FrameLabelMode::Explicit, None, batch).unwrap()
-            })
-            .collect::<Vec<_>>();
-        let times = chunks
-            .iter()
-            .flat_map(|chunk| (0..chunk.time.len()).map(|i| chunk.time.timestamp(i).unwrap()))
-            .collect::<Vec<_>>();
-        assert_eq!(times, vec![10, 20]);
-        assert_eq!(chunks.iter().filter(|chunk| chunk.is_last).count(), 1);
+        assert_single_chain(&batches);
     }
 
     #[tokio::test]
@@ -5029,47 +5044,19 @@ mod tests {
         use arrow::ipc::reader::StreamReader;
         use arrow::ipc::writer::StreamWriter;
         use datafusion_expr::Extension;
-        use datatypes::series::SeriesLabels;
         use datatypes::series::raw::{MetricSeriesId, SeriesIdentity};
         use promql::extension_plan::SeriesRepartitionExec;
 
         let source = LogicalPlan::Extension(Extension {
-            node: Arc::new(
-                RawSeriesSource::try_new(
-                    Arc::from("metric"),
-                    vec![],
-                    vec!["value".into(), "other".into()],
-                    LogicalPlanBuilder::empty(false).build().unwrap(),
-                )
-                .unwrap(),
-            ),
+            node: Arc::new(raw_metric_source()),
         });
         let planned = Arc::new(source.schema().as_arrow().clone());
         let advertised = SeriesIdentityEncoding::MetricId.declare(planned.clone());
-        let raw = raw_test_series_schema();
         let id = MetricSeriesId {
             table_id: 42,
             tsid: 7,
         };
-        let fragment = |time| {
-            let chunk = RawSeriesChunk::try_new(
-                &raw,
-                SeriesIdentity::Metric(id),
-                Some(SeriesLabels::try_new(Some(Arc::from("metric")), vec![]).unwrap()),
-                RawTimestamps::try_new(ScalarBuffer::from(vec![time])).unwrap(),
-                SeriesFields::try_from_vec(vec![
-                    Samples::from_float(Float64Array::from(vec![1.0])),
-                    Samples::from_float(Float64Array::from(vec![2.0])),
-                ])
-                .unwrap(),
-                true,
-            )
-            .unwrap();
-            let frame = frame::pack_raw_series_chunk(&raw, FrameLabelMode::Explicit, None, &chunk)
-                .unwrap()
-                .remove(0);
-            DfRecordBatch::try_new(advertised.clone(), frame.columns().to_vec()).unwrap()
-        };
+        let fragment = |time| metric_fragment(&advertised, SeriesIdentity::Metric(id), time);
         // Keep one region in memory and cross the Arrow IPC boundary for the other.
         let local = fragment(10);
         let mut bytes = Vec::new();
@@ -5113,18 +5100,7 @@ mod tests {
             datafusion::physical_plan::collect(Arc::new(router), Arc::new(TaskContext::default()))
                 .await
                 .unwrap();
-        let chunks = batches
-            .iter()
-            .flat_map(|batch| {
-                frame::unpack_raw_series_frame(&raw, FrameLabelMode::Explicit, None, batch).unwrap()
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(chunks.iter().filter(|chunk| chunk.is_last).count(), 1);
-        let times = chunks
-            .iter()
-            .flat_map(|chunk| (0..chunk.time.len()).map(|i| chunk.time.timestamp(i).unwrap()))
-            .collect::<Vec<_>>();
-        assert_eq!(times, vec![10, 20]);
+        assert_single_chain(&batches);
     }
 
     #[tokio::test]
@@ -5134,15 +5110,7 @@ mod tests {
         use datatypes::series::SeriesLabels;
 
         let source = LogicalPlan::Extension(Extension {
-            node: Arc::new(
-                RawSeriesSource::try_new(
-                    Arc::from("metric"),
-                    vec![],
-                    vec!["value".into(), "other".into()],
-                    LogicalPlanBuilder::empty(false).build().unwrap(),
-                )
-                .unwrap(),
-            ),
+            node: Arc::new(raw_metric_source()),
         });
         let mut metadata = source.schema().as_arrow().metadata().clone();
         metadata.insert("test.frame.producer".into(), "preserve-me".into());
