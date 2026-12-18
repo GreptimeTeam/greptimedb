@@ -265,6 +265,36 @@ ON b.b_key = p.p_key AND p.p_val + b.b_val > 105
 WHERE p.p_id < 200
 ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
 
+-- A bounded sort above the broadcast join keeps an independent local TopK in every probe
+-- region: each region returns its first `offset + limit` rows and the frontend sort, limit and
+-- offset merge them. The NULLS FIRST order puts the unmatched probe rows first, and the offset
+-- window spans the probe region of `p_id = 101` and the region of `p_id < 100`.
+-- This EXPLAIN uses a wider bound than the result query below: a fetch of 12 exceeds the ten
+-- joined rows, so both streams drain and their terminal metrics are reported.
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (SeqScan:.*) SeqScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT p.p_id, p.p_key, p.p_val, b.b_id, b.b_key, b.b_val
+FROM dist_join_probe p LEFT JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200
+ORDER BY b.b_id ASC NULLS FIRST, p.p_val ASC, p.p_id ASC
+LIMIT 10 OFFSET 2;
+
+-- The merged local TopKs return the global rows of the offset window: the unmatched probe row
+-- `p_id = 3`, followed by the `b_id = 1` rows of the probe rows `p_id` 2, 101 and 6.
+-- SQLNESS PROTOCOL MYSQL
+SELECT p.p_id, p.p_key, p.p_val, b.b_id, b.b_key, b.b_val
+FROM dist_join_probe p LEFT JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200
+ORDER BY b.b_id ASC NULLS FIRST, p.p_val ASC, p.p_id ASC
+LIMIT 4 OFFSET 2;
+
 DROP TABLE dist_join_probe;
 
 DROP TABLE dist_join_build;
