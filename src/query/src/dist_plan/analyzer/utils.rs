@@ -263,7 +263,8 @@ fn get_alias_layer_from_node(node: &LogicalPlan) -> DfResult<AliasLayer> {
                     .iter()
                     .all(|c| output_schema.is_column_from_schema(c));
                 if all_input_is_in_output {
-                    // all input is in output, so it's just adding some columns, we can do identity mapping for input columns
+                    // all input is in output, so it's just adding some columns, we can do identity
+                    // mapping for input columns
                     let mut layer = AliasLayer::default();
                     for col in input_columns {
                         layer.insert_alias(col.clone(), [col.clone()].into());

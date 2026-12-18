@@ -4040,11 +4040,21 @@ mod tests {
     }
 
     #[test]
-    fn sparse_range_average_across_schema_changes() {
+    fn sparse_range_average_copies_linearly_across_schema_changes() {
+        use crate::histogram_eval::float_histogram::copies::take_cloned_buckets;
+
         let check = |window: Vec<NativeHistogram>, expected| {
+            let len = window.len();
             let input = histogram_range_input(window.into_iter().map(Some).collect());
+            take_cloned_buckets();
             let avg = mixed_histogram_result(NativeHistogramAvgOverTime::scalar_udf(), input);
+            let copied = take_cloned_buckets();
             assert_eq!(avg.map(|h| h.positive_buckets), expected);
+            // A downscale can copy the whole prefix once. Repeating that copy would be quadratic.
+            assert!(
+                copied <= 8 * len,
+                "{copied} buckets copied for {len} samples"
+            );
         };
         let mut custom = NativeHistogram {
             schema: CUSTOM_BUCKETS_SCHEMA,

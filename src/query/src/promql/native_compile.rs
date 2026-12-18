@@ -19,7 +19,7 @@
 //! functions to `Map` or `Vector`, operators to `Binary` or `Set`, aggregators to `Aggregate` or
 //! `Vector`.
 //! Constant arguments are folded by [`constant_value`]. Any other shape is a
-//! [`DataFusionError::NotImplemented`] that quotes the accepted shapes.
+//! [`DataFusionError::NotImplemented`] that names the unsupported expression.
 //!
 //! Aggregates are bound as [`AggregateStage::Complete`]: the caller must feed every contribution to
 //! a group into one execution, or split the aggregation into `Partial` and `Final`.

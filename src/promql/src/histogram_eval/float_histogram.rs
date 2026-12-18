@@ -225,6 +225,7 @@ pub(crate) mod copies {
     thread_local! {
         /// Owned histograms [`super::FloatHistogram::try_from_view`] built on this thread.
         static MATERIALIZED: Cell<usize> = const { Cell::new(0) };
+        static CLONED_BUCKETS: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn record_materialized() {
@@ -235,10 +236,18 @@ pub(crate) mod copies {
     pub(crate) fn take_materialized() -> usize {
         MATERIALIZED.with(|built| built.replace(0))
     }
+
+    pub(super) fn record_cloned_buckets(count: usize) {
+        CLONED_BUCKETS.with(|total| total.set(total.get() + count));
+    }
+
+    pub(crate) fn take_cloned_buckets() -> usize {
+        CLONED_BUCKETS.replace(0)
+    }
 }
 
 /// A native histogram with absolute bucket counts.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct FloatHistogram {
     pub(crate) reset_hint: CounterResetHint,
     /// The start timestamp of the sample this histogram was read from, in milliseconds.
@@ -271,6 +280,26 @@ pub(crate) struct AddOutcome {
     pub(crate) counter_reset_collision: bool,
     /// Custom bounds differed and the result uses their intersection.
     pub(crate) custom_bounds_reconciled: bool,
+}
+
+impl Clone for FloatHistogram {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        copies::record_cloned_buckets(self.positive.len() + self.negative.len());
+        Self {
+            reset_hint: self.reset_hint,
+            start_timestamp: self.start_timestamp,
+            schema: self.schema,
+            zero_threshold: self.zero_threshold,
+            zero_count: self.zero_count,
+            count: self.count,
+            sum: self.sum,
+            positive: self.positive.clone(),
+            negative: self.negative.clone(),
+            custom_values: self.custom_values.clone(),
+            layout: self.layout.clone(),
+        }
+    }
 }
 
 impl FloatHistogram {

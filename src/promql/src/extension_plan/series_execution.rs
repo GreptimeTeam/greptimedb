@@ -270,8 +270,9 @@ pub trait SeriesExecutionPlan: ExecutionPlan {
 /// object can never be its target and the call would not compile anywhere. The check therefore
 /// names the concrete implementors it accepts, one `downcast_ref` per operator, which is why the
 /// question below starts from `dyn Any` rather than from `dyn ExecutionPlan`: this DataFusion's
-/// [`ExecutionPlan`] declares no `as_any`, but it is [`Any`], so the view is one upcast away. The decision stays in this one function: a
-/// new implementor is added here, and until it is, a consumer reads that plan as frames.
+/// [`ExecutionPlan`] declares no `as_any`, but it is [`Any`], so the view is one upcast away.
+/// The decision stays in this one function: a new implementor is added here, and until it is, a
+/// consumer reads that plan as frames.
 pub fn series_execution_plan(plan: &dyn ExecutionPlan) -> Option<&dyn SeriesExecutionPlan> {
     let plan: &dyn Any = plan;
     if let Some(source) = plan.downcast_ref::<RawSeriesSourceExec>() {
