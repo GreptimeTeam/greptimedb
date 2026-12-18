@@ -743,12 +743,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_enter_staging_regions_all_successful() {
-        check_remapped_manifest_support(true).await;
-        check_remapped_manifest_support(false).await;
+    async fn test_negotiate_remapped_manifest_support() {
+        assert_remapped_manifest_support(true).await;
+        assert_remapped_manifest_support(false).await;
     }
 
-    async fn check_remapped_manifest_support(all_supported: bool) {
+    async fn assert_remapped_manifest_support(all_supported: bool) {
         let mut env = TestingEnv::new();
         let table_id = 1024;
         let targets = test_targets();

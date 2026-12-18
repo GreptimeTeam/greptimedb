@@ -230,7 +230,7 @@ mod tests {
     }
 
     #[test]
-    fn test_staging_blob_bytes() {
+    fn test_into_contiguous_bytes() {
         let bytes = Bytes::from_static(b"manifest");
         let buffer = Buffer::from(bytes.clone());
         assert_eq!(into_contiguous_bytes(buffer).as_ptr(), bytes.as_ptr());

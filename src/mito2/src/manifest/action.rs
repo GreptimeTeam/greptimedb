@@ -331,7 +331,8 @@ impl RegionManifest {
 /// File expressions retain their original ranges, independently of the target ranges.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct RemappedManifest {
-    pub(crate) partitions: HashMap<RegionId, String>,
+    #[serde(rename = "partitions")]
+    pub(crate) partition_exprs: HashMap<RegionId, String>,
     #[serde(with = "codec::file_list")]
     pub(crate) files: Vec<FileMetaRef>,
     #[serde(with = "codec::file_list")]
@@ -339,13 +340,13 @@ pub(crate) struct RemappedManifest {
 }
 
 impl RemappedManifest {
-    const PREFIX: &'static str = "remapped_v1_";
+    const BLOB_KEY_PREFIX: &'static str = "remapped_v1_";
 
-    pub(crate) fn key(region_id: RegionId) -> String {
-        format!("{}{}", Self::PREFIX, region_id.as_u64())
+    pub(crate) fn blob_key(region_id: RegionId) -> String {
+        format!("{}{}", Self::BLOB_KEY_PREFIX, region_id.as_u64())
     }
 
-    fn partition(manifest: &RegionManifest) -> Result<(RegionId, String)> {
+    fn target_partition_expr(manifest: &RegionManifest) -> Result<(RegionId, String)> {
         let region_id = manifest.metadata.region_id;
         let expr = manifest
             .metadata
@@ -357,7 +358,7 @@ impl RemappedManifest {
 
     pub(crate) fn from_target(target: RegionManifest) -> Result<Self> {
         Ok(Self {
-            partitions: HashMap::from([Self::partition(&target)?]),
+            partition_exprs: HashMap::from([Self::target_partition_expr(&target)?]),
             files: target.files.into_values().collect(),
             series_indexes: target.series_indexes.into_values().collect(),
         })
@@ -368,9 +369,9 @@ impl RemappedManifest {
         targets: &HashMap<RegionId, RegionManifest>,
     ) -> Result<Self> {
         Ok(Self {
-            partitions: targets
+            partition_exprs: targets
                 .values()
-                .map(Self::partition)
+                .map(Self::target_partition_expr)
                 .collect::<Result<_>>()?,
             files: source.files.values().cloned().collect(),
             series_indexes: source.series_indexes.values().cloned().collect(),
@@ -378,7 +379,7 @@ impl RemappedManifest {
     }
 
     pub(crate) fn decode(path: &str, bytes: &[u8]) -> Result<Self> {
-        if !path.starts_with(Self::PREFIX) {
+        if !path.starts_with(Self::BLOB_KEY_PREFIX) {
             // Older remap workers stage a full manifest for each target.
             return Self::from_target(RegionManifest::decode(bytes)?);
         }
@@ -390,7 +391,7 @@ impl RemappedManifest {
         region_id: RegionId,
         partition_expr: &str,
     ) -> Result<RegionEdit> {
-        let manifest_expr = self.partitions.remove(&region_id);
+        let manifest_expr = self.partition_exprs.remove(&region_id);
         if manifest_expr.as_deref() != Some(partition_expr) {
             return StagingPartitionExprMismatchSnafu {
                 manifest_expr,

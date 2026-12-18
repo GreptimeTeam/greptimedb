@@ -1271,7 +1271,7 @@ async fn test_apply_staging_manifest_preserves_unflushed_memtable_with_format(fl
 #[case::standalone(false)]
 #[case::shared(true)]
 #[tokio::test]
-async fn test_split_repartition_causes_duplicate_data(#[case] use_remapped_manifest: bool) {
+async fn test_split_preserves_partition_filtering(#[case] use_remapped_manifest: bool) {
     common_telemetry::init_default_ut_logging();
     let mut env = TestEnv::with_prefix("split-duplicate").await;
     let engine = env.create_engine(MitoConfig::default()).await;
@@ -1439,7 +1439,7 @@ async fn test_split_repartition_causes_duplicate_data(#[case] use_remapped_manif
         assert!(std::ptr::eq(meta.as_ref(), handle.meta_ref()));
     }
 
-    // Verify duplication via Scan.
+    // Each target must return only the rows in its partition.
     let scan_request = ScanRequest::default();
     let stream = engine
         .scan_to_stream(target_region_id_1, scan_request)
@@ -1647,7 +1647,7 @@ async fn test_merge_repartition_data_integrity() {
     let target_manifest =
         serde_json::from_slice::<RemappedManifest>(&target_manifest_bytes).unwrap();
     assert_eq!(
-        target_manifest.partitions,
+        target_manifest.partition_exprs,
         [(
             target_region_id,
             target_partition_expr.as_json_str().unwrap()

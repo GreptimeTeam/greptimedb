@@ -868,7 +868,7 @@ mod tests {
             assert!(target.files.is_empty());
             assert!(target.series_indexes.is_empty());
         }
-        let key = RemappedManifest::key(source.metadata.region_id);
+        let key = RemappedManifest::blob_key(source.metadata.region_id);
         let shared = RemappedManifest::from_split(&source, &targets).unwrap();
         let bytes = crate::manifest::codec::encode(&shared).unwrap();
         let shared = RemappedManifest::decode(&key, &bytes).unwrap();
@@ -882,12 +882,12 @@ mod tests {
         }
         for (id, target) in &expected {
             assert_eq!(
-                Some(&shared.partitions[id]),
+                Some(&shared.partition_exprs[id]),
                 target.metadata.partition_expr.as_ref()
             );
         }
         let wrong_target = RegionId::new(23, 35);
-        let expr = shared.partitions[&child].clone();
+        let expr = shared.partition_exprs[&child].clone();
         for id in [wrong_target, source.metadata.region_id] {
             let other = RemappedManifest::decode(&key, &bytes).unwrap();
             assert!(matches!(

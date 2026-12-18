@@ -248,19 +248,19 @@ async fn stage_manifests(
         StagingManifests::PerTarget(targets) => {
             let uploads = targets.into_iter().map(|(id, target)| async move {
                 if use_remapped_manifest {
-                    stage_manifest(storage, id, RemappedManifest::key(id), move || {
+                    stage_manifest(storage, id, RemappedManifest::blob_key(id), move || {
                         RemappedManifest::from_target(target)
                     })
                     .await
                 } else {
-                    stage_manifest(storage, id, remap_manifest_key(&id), move || Ok(target)).await
+                    stage_manifest(storage, id, legacy_manifest_key(&id), move || Ok(target)).await
                 }
             });
             run_remap_targets(uploads).await
         }
         StagingManifests::Shared { source, targets } if use_remapped_manifest => {
             let id = source.metadata.region_id;
-            let key = RemappedManifest::key(id);
+            let key = RemappedManifest::blob_key(id);
             let paths = targets.keys().map(|id| (*id, key.clone())).collect();
             stage_manifest(storage, id, key, move || {
                 RemappedManifest::from_split(&source, &targets)
@@ -275,7 +275,7 @@ async fn stage_manifests(
                     .await
                     .context(error::JoinSnafu)??;
             let uploads = blobs.into_iter().map(|(region_id, blob)| async move {
-                let key = remap_manifest_key(&region_id);
+                let key = legacy_manifest_key(&region_id);
                 let mut writer = storage.writer(&key).await?;
                 let result = async {
                     writer.write(blob).await.context(error::OpenDalSnafu)?;
@@ -413,7 +413,7 @@ impl<const SIZE: usize> Write for ManifestChunkWriter<SIZE> {
     }
 }
 
-fn remap_manifest_key(region_id: &RegionId) -> String {
+fn legacy_manifest_key(region_id: &RegionId) -> String {
     format!("remap_manifest_{}", region_id.as_u64())
 }
 

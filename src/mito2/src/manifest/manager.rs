@@ -193,7 +193,7 @@ struct StagedActions {
     view: Option<Arc<RegionManifest>>,
     /// Encoded bytes of an end commit that may have been written. A retry commits the same bytes,
     /// and no other action is appended while they are kept.
-    attempted: Option<Bytes>,
+    attempted_bytes: Option<Bytes>,
 }
 
 impl StagedActions {
@@ -292,7 +292,7 @@ impl RegionManifestManager {
         let action_list = RegionMetaActionList::new(actions);
 
         store
-            .save_delta(version, Bytes::from(action_list.encode()?))
+            .save(version, Bytes::from(action_list.encode()?))
             .await?;
 
         let checkpointer = Checkpointer::new(region_id, options, store.clone(), MIN_VERSION);
@@ -766,7 +766,7 @@ impl RegionManifestManager {
         // Set this before awaiting storage: dropping the future can also lose a response.
         let previous_uncertainty =
             std::mem::replace(&mut self.may_have_unapplied_manifest_update, true);
-        self.store.save_delta(version, bytes).await?;
+        self.store.save(version, bytes).await?;
         if conditional {
             if must_verify() {
                 self.store.ensure_version_not_checkpointed(version).await?;
@@ -819,7 +819,7 @@ impl RegionManifestManager {
             }
         );
 
-        let bytes = match &self.staged.attempted {
+        let bytes = match &self.staged.attempted_bytes {
             Some(bytes) => bytes.clone(),
             None => Bytes::from(self.staged.actions.encode()?),
         };
@@ -829,7 +829,7 @@ impl RegionManifestManager {
         if let Err(e) = &result
             && e.may_have_persisted_manifest_update()
         {
-            self.staged.attempted = Some(bytes);
+            self.staged.attempted_bytes = Some(bytes);
         }
         let version = result?;
         let committed = std::mem::take(&mut self.staged).actions;
@@ -843,7 +843,7 @@ impl RegionManifestManager {
 
     /// Stages `action_list` in memory.
     fn stage(&mut self, action_list: RegionMetaActionList) -> Result<()> {
-        if self.staged.attempted.is_some() {
+        if self.staged.attempted_bytes.is_some() {
             // A kept end commit must be retried with the same content: a retried import of
             // files that are already staged changes nothing, and nothing else is staged.
             ensure!(

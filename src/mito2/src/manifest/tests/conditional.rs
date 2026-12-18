@@ -239,17 +239,17 @@ async fn test_compression_settings_share_one_name() {
     let mut compressed = conditional_store(&store, CompressionType::Gzip);
     let data = vec![b'a'; 1024];
 
-    stored.save(1, &data).await.unwrap();
+    stored.save(1, data.as_slice()).await.unwrap();
     let stored_object = store.read(&delta_key(1)).await.unwrap().to_vec();
     assert!(stored_object.len() > data.len());
 
     // A retry by a writer with the other setting succeeds and leaves the object alone.
-    compressed.save(1, &data).await.unwrap();
+    compressed.save(1, data.as_slice()).await.unwrap();
     let retried_object = store.read(&delta_key(1)).await.unwrap().to_vec();
     assert_eq!(stored_object, retried_object);
     assert_eq!(stored_object.len() as u64, compressed.total_manifest_size());
 
-    compressed.save(2, &data).await.unwrap();
+    compressed.save(2, data.as_slice()).await.unwrap();
     assert!(store.read(&delta_key(2)).await.unwrap().len() < data.len());
     assert_eq!(
         vec![(1, data.clone()), (2, data)],
@@ -280,7 +280,7 @@ async fn test_existing_delta_conflicts(#[case] undecodable: bool, #[case] unread
     };
 
     let error = conditional_store(&writer_store, CompressionType::Gzip)
-        .save(1, b"mine")
+        .save(1, b"mine".as_slice())
         .await
         .unwrap_err();
 
@@ -625,7 +625,7 @@ async fn test_staged_edit_shares_decoded_file_metadata() {
 }
 
 #[tokio::test]
-async fn test_uncompressed_staged_retry_preserves_landed_delta() {
+async fn test_uncompressed_staged_retry_preserves_delta_bytes() {
     let (_dir, store) = temp_store();
     let faults = DeltaFaults::default();
     let store = store.layer(faults.layer());

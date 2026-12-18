@@ -296,7 +296,7 @@ mod tests {
         let size = existing.len() as u64;
         let server = multipart_server(&[409], Some(existing)).await;
         let mut store = conditional_store(&server);
-        let result = store.save(1, &data).await;
+        let result = store.save(1, data.as_slice()).await;
         if same {
             result.unwrap();
             assert_eq!(size, store.total_manifest_size());
@@ -328,7 +328,7 @@ mod tests {
     async fn test_conditional_multipart_without_winner(#[case] completions: &'static [u16]) {
         let server = multipart_server(completions, None).await;
         let mut store = conditional_store(&server);
-        let result = store.save(1, &vec![0; CHUNK_SIZE]).await;
+        let result = store.save(1, vec![0; CHUNK_SIZE].as_slice()).await;
         match completions {
             [409, 200] => {
                 result.unwrap();

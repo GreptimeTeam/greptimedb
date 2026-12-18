@@ -1606,7 +1606,7 @@ mod tests {
     }
 
     #[test]
-    fn test_remapped_manifest_wire_legacy_peers() {
+    fn test_remapped_manifest_wire_compatibility() {
         let legacy = concat!(
             r#"{"type":"enter_staging_regions","replies":["#,
             r#"{"region_id":4398046511105,"ready":true,"exists":true,"error":null}]}"#,
