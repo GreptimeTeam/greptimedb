@@ -3127,9 +3127,9 @@ async fn native_metric_discovery_selects_the_named_field_within_the_scope() {
     );
 }
 
-/// Only one `=` matcher names the one column a candidate reads. A selection stating more is a
-/// condition over the table's own columns, so a candidate that does not carry a column it names
-/// states the refusal one table alone states instead of being dropped from the selector.
+/// Only a single positive `__field__` matcher (`=` or `=~`) narrows candidates by the fields they
+/// carry. Any other field selection is a condition over each table's own columns, so a candidate
+/// that cannot resolve it states the refusal one table alone states instead of being dropped.
 #[tokio::test]
 async fn native_metric_discovery_refuses_a_field_selection_one_table_cannot_resolve() {
     for query in [
@@ -3153,9 +3153,8 @@ async fn native_metric_discovery_refuses_a_field_selection_one_table_cannot_reso
     }
 }
 
-/// A selection every candidate can resolve reads the same field from each of them, while a positive
-/// `=~` field selection drops a candidate carrying no matching field before any frame is
-/// re-declared.
+/// A selection every candidate can resolve reads the same field from each; a positive `=~` matcher
+/// drops candidates carrying no matching field before any re-declaration.
 #[tokio::test]
 async fn native_metric_discovery_resolves_a_field_selection_per_table() {
     let query =
@@ -3204,6 +3203,25 @@ async fn native_metric_discovery_resolves_a_field_selection_per_table() {
     assert!(
         discovered_union(&plan).is_none(),
         "`{query}`: one metric is left, so there is nothing to union or re-declare: {display}"
+    );
+}
+
+/// A positive `=~` `__field__` matcher that matches no candidate field reads no field and refuses
+/// instead of falling back to every candidate's fields.
+#[tokio::test]
+async fn native_metric_discovery_refuses_a_field_regex_no_metric_matches() {
+    assert_eq!(
+        "selector_reads_no_field",
+        native_decline_reason(
+            r#"{__name__=~"sensor_a|sensor_b", __field__=~"pressure|humidity"}"#,
+            distinctly_named_value_fields_provider(&[
+                ("sensor_a", &["temperature"]),
+                ("sensor_b", &["temperature"]),
+            ])
+            .await,
+        )
+        .await,
+        "no candidate carries a field matching the regex"
     );
 }
 
