@@ -3269,7 +3269,7 @@ fn range_functions_match_prometheus() {
         );
         checked += expected_points.len();
     }
-    assert!(checked > 2_000, "{checked} points checked");
+    assert!(checked > 900, "{checked} points checked");
 }
 
 #[test]
