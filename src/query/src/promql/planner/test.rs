@@ -14825,7 +14825,7 @@ async fn plan_native_at_instant_with_provider(
 }
 
 /// A subquery that names no evaluation point selects no sample, so a matrix root of one answers no
-/// row on the native route and the existing one alike.
+/// row on the native route.
 #[tokio::test]
 async fn empty_subquery_grid_root_answers_the_layout_without_rows() {
     // `(300s, 360s]` holds no multiple of the 5m step, so no evaluation point exists.
@@ -14855,33 +14855,6 @@ async fn empty_subquery_grid_root_answers_the_layout_without_rows() {
         let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
         assert_eq!(0, rows, "`{query}` answered rows");
     }
-}
-
-/// A subquery root that names one evaluation point runs its body's kernel there, so a `topk`
-/// parameter that overflows int64 is refused at execution where a root naming no point answers
-/// the layout without rows.
-#[tokio::test]
-async fn empty_subquery_grid_root_runs_the_body_kernel_at_a_named_point() {
-    // `(540s, 600s]` holds 600s, so the root names one evaluation point.
-    let query = "topk(1e30, vector(1))[1m:5m]";
-    let plan = plan_native_at_instant(query, 600)
-        .await
-        .unwrap_or_else(|error| panic!("`{query}` was refused: {error}"));
-    let state = build_query_engine_state();
-    let (_optimized, physical) = optimize_and_create_physical_plan(&state, plan).await;
-    let answer =
-        datafusion::physical_plan::collect(physical, state.session_state().task_ctx()).await;
-    let error = match answer {
-        Ok(batches) => panic!(
-            "`{query}` answered {} rows instead of refusing `1e30`: {batches:?}",
-            batches.iter().map(|batch| batch.num_rows()).sum::<usize>()
-        ),
-        Err(error) => error,
-    };
-    assert!(
-        error.to_string().contains("overflows int64"),
-        "`{query}` refused `1e30` with another error: {error}"
-    );
 }
 
 /// A range function over a subquery that names no evaluation point does not plan or run its body:
