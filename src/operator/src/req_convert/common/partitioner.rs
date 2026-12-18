@@ -3454,6 +3454,80 @@ mod tests {
         assert_eq!(region_three.written(), 1);
     }
 
+    #[tokio::test]
+    async fn test_rebuild_attributed_bulk_insert_preserves_mixed_ownership() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let (_, versions) = manager
+            .find_table_partition_rule(&table_info)
+            .await
+            .unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let owner_a = Arc::new(WriteProgress::default());
+        let owner_b = Arc::new(WriteProgress::default());
+        let owner_c = Arc::new(WriteProgress::default());
+        // The payload order alternates tracked and untracked rows so every
+        // target region receives one of each after the route refresh.
+        let mut attribution = WriteAttribution::new(1, Some(Arc::clone(&owner_a)));
+        attribution.extend(WriteAttribution::new(1, None));
+        attribution.extend(WriteAttribution::new(1, Some(Arc::clone(&owner_b))));
+        attribution.extend(WriteAttribution::new(1, None));
+        attribution.extend(WriteAttribution::new(1, Some(Arc::clone(&owner_c))));
+        attribution.extend(WriteAttribution::new(1, None));
+        let request = build_bulk_request(99, Some(0), vec![70, 1, 20, 80, 2, 30]);
+        let header = request.header.clone();
+
+        let mut rebuilt = partitioner
+            .rebuild_attributed_write_with_notification(request, &table_info, attribution, None)
+            .unwrap();
+        rebuilt.sort_by_key(|(request, _, _)| match &request.body {
+            Some(Body::BulkInsert(bulk)) => RegionId::from_u64(bulk.region_id).region_number(),
+            _ => u32::MAX,
+        });
+        assert_eq!(rebuilt.len(), 3);
+
+        let expected = [
+            (vec![70, 80], [1, 0, 0]),
+            (vec![20, 30], [0, 1, 0]),
+            (vec![1, 2], [0, 0, 1]),
+        ];
+        for (index, (request, attribution, _)) in rebuilt.iter().enumerate() {
+            let region = index as u32 + 1;
+            assert_eq!(request.header, header);
+            let Some(Body::BulkInsert(bulk)) = request.body.as_ref() else {
+                panic!("expected bulk insert")
+            };
+            assert_eq!(bulk.region_id, RegionId::new(1, region).as_u64());
+            assert_eq!(
+                bulk.partition_expr_version.map(|v| v.value),
+                versions[&region]
+            );
+            assert!(bulk.skip_wal);
+            assert_eq!(bulk.aligned_schema_version, None);
+            let payload = bulk_payload_values(bulk);
+            assert_eq!(payload, expected[index].0);
+            assert_eq!(attribution.row_count(), payload.len());
+            assert!(attribution.is_tracked());
+
+            let before = [owner_a.written(), owner_b.written(), owner_c.written()];
+            attribution.record(payload.len()).unwrap();
+            let after = [owner_a.written(), owner_b.written(), owner_c.written()];
+            assert_eq!(
+                [
+                    after[0] - before[0],
+                    after[1] - before[1],
+                    after[2] - before[2],
+                ],
+                expected[index].1
+            );
+        }
+        assert_eq!(owner_a.written(), 1);
+        assert_eq!(owner_b.written(), 1);
+        assert_eq!(owner_c.written(), 1);
+    }
+
     /// Rebuilds a stale three-row insert or delete through the real
     /// partitioner and checks that every rebuilt request keeps exactly its own
     /// rows under the original single owner.
