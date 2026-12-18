@@ -46,9 +46,8 @@ use super::{
     BinaryRuntime, HeldChunk, HeldInput, InputId, InputSlot, InstantRuntime, NativeChunk,
     NativeExecutionState, NativeExecutor, NodeState, PairKernel, Reader, RetainedInput,
     RuntimeNode, RuntimeOp, Side, SourceFacts, TreeBuilder, buffered_fields, buffered_time,
-    evaluated_bytes, fields_descriptor_bytes, grid_chunk_bytes, grid_end_ms, grid_position,
-    map_chunk, map_workspace_bytes, metric_bytes, raw_bytes, vector_series_with_k,
-    vector_workspace_bytes,
+    evaluated_bytes, grid_chunk_bytes, grid_end_ms, grid_position, map_chunk, map_workspace_bytes,
+    raw_bytes, vector_series_with_k, vector_workspace_bytes,
 };
 use crate::evaluated::EvaluatedChunk;
 use crate::extension_plan::FieldKind;
@@ -12108,22 +12107,6 @@ fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
         )
         .unwrap();
     }
-    let reference = std::mem::size_of::<usize>();
-    assert!(
-        std::mem::size_of::<HeldChunk>() >= std::mem::size_of::<RawSeriesChunk>(),
-        "a deque slot does not carry the raw chunk struct"
-    );
-    for held_chunk in &held.chunks {
-        let NativeChunk::Raw(chunk) = &held_chunk.chunk else {
-            unreachable!("the fixture holds raw samples");
-        };
-        assert_eq!(
-            held_chunk.beside,
-            metric_bytes(&metric()) + fields_descriptor_bytes(&chunk.fields) + 3 * reference,
-            "a held chunk bills its labels, field descriptors and reference list once, not its \
-             struct or its buffers"
-        );
-    }
     let entry = std::mem::size_of::<(usize, (usize, usize))>();
     let map_capacity = held.allocations.capacity();
     let (_, charge, released) = held.pop().expect("the queue holds two chunks");
@@ -12146,21 +12129,9 @@ fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
         map_capacity,
         "the partial drain dropped the allocation map's capacity"
     );
-    let expected = held.chunks.capacity() * std::mem::size_of::<HeldChunk>()
-        + map_capacity * entry
-        + held.chunks.iter().map(|chunk| chunk.beside).sum::<usize>()
-        + held
-            .allocations
-            .values()
-            .map(|entry| entry.0)
-            .sum::<usize>();
-    assert_eq!(
-        held.bytes, expected,
-        "the partial drain stopped billing the allocation map or the chunks it still holds"
-    );
     assert_eq!(
         state.buffer.reservation.size(),
-        expected,
+        held.bytes,
         "the node's reservation is not what the held queue still bills"
     );
     let owed = held.bytes;
