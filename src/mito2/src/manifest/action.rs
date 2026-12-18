@@ -327,7 +327,7 @@ impl RegionManifest {
 }
 
 #[derive(Serialize)]
-struct SplitFiles<'a> {
+struct SharedManifestFiles<'a> {
     #[serde(serialize_with = "codec::file_map::serialize")]
     files: &'a HashMap<FileId, FileMetaRef>,
     #[serde(
@@ -338,19 +338,19 @@ struct SplitFiles<'a> {
 }
 
 impl RegionManifest {
-    /// Encodes standalone JSON blobs sharing only the unchanged split inventory in memory.
+    /// Encodes each target manifest with the same serialized files and series indexes.
     pub(crate) fn encode_split(
         &self,
         targets: HashMap<RegionId, Self>,
     ) -> Result<Vec<(RegionId, Buffer)>> {
-        let files = SplitFiles {
+        let files = SharedManifestFiles {
             files: &self.files,
             series_indexes: &self.series_indexes,
         };
         let mut bytes = codec::encode(&files).context(SerializeManifestSnafu {
             region_id: self.metadata.region_id,
         })?;
-        // Join the inventory and target objects at their outer braces.
+        // Join the shared files and target metadata at their outer braces.
         bytes.pop();
         bytes.push(b',');
         let prefix = Bytes::from(bytes);
@@ -360,15 +360,15 @@ impl RegionManifest {
                 debug_assert!(target.files.is_empty() && target.series_indexes.is_empty());
                 let bytes =
                     serde_json::to_vec(&target).context(SerializeManifestSnafu { region_id })?;
-                let blob = Self::with_split_files(&prefix, &bytes)
+                let blob = Self::encode_with_shared_files(&prefix, &bytes)
                     .context(SerializeManifestSnafu { region_id })?;
                 Ok((region_id, blob))
             })
             .collect()
     }
 
-    fn with_split_files(prefix: &Bytes, target: &[u8]) -> serde_json::Result<Buffer> {
-        // Parse only the small target shell. Raw values preserve every metadata field,
+    fn encode_with_shared_files(prefix: &Bytes, target: &[u8]) -> serde_json::Result<Buffer> {
+        // Parse only the target metadata. Raw values preserve every metadata field,
         // including decimal defaults outside the integer range of serde_json::Value.
         let mut fields: BTreeMap<&str, &RawValue> = serde_json::from_slice(target)?;
         fields.remove("files");
@@ -1701,7 +1701,7 @@ mod tests {
     fn test_large_manifest_json_round_trip() {
         let mut manifest = manifest_builder().try_build().unwrap();
         let mut edit = RegionEdit::default();
-        for i in 0..=codec::BATCH_SIZE as u128 {
+        for i in 0..=codec::FILE_BATCH_SIZE as u128 {
             let file = FileMeta {
                 file_id: FileId::from_bytes(i.to_be_bytes()),
                 file_size: i as u64,
@@ -1712,8 +1712,10 @@ mod tests {
             edit.files_to_add.push(file);
         }
         let id = manifest.metadata.region_id;
-        let shell = manifest_builder().try_build().unwrap();
-        let blobs = manifest.encode_split([(id, shell)].into()).unwrap();
+        let target_manifest = manifest_builder().try_build().unwrap();
+        let blobs = manifest
+            .encode_split([(id, target_manifest)].into())
+            .unwrap();
         let staging = blobs[0].1.to_vec();
         assert_eq!(manifest, RegionManifest::decode(&staging).unwrap());
         assert_eq!(manifest, serde_json::from_slice(&staging).unwrap());
@@ -1753,7 +1755,7 @@ mod tests {
 
     #[test]
     fn test_duplicate_file_across_json_batches() {
-        let shell = manifest_builder().try_build().unwrap();
+        let manifest = manifest_builder().try_build().unwrap();
         let id = FileId::from_bytes([1; 16]);
         let mut file = FileMeta {
             file_id: id,
@@ -1765,10 +1767,10 @@ mod tests {
         file.file_size = 2;
         let files = format!(
             "\"files\":{{{}{key}:{}}}",
-            entry.repeat(codec::BATCH_SIZE),
+            entry.repeat(codec::FILE_BATCH_SIZE),
             serde_json::to_string(&file).unwrap()
         );
-        let json = serde_json::to_string(&shell)
+        let json = serde_json::to_string(&manifest)
             .unwrap()
             .replace("\"files\":{}", &files);
         let decoded = RegionManifest::decode(json.as_bytes()).unwrap();

@@ -24,13 +24,13 @@ pub use crate::error::{Error, Result};
 use crate::manifest::action::{RegionManifest, RemovedFilesRecord};
 use crate::sst::file::FileFormat;
 
-/// Keep the split inventory unencoded until the worker owns the staging lock.
+/// Defer encoding shared files until the worker holds the staging lock.
 pub(crate) enum StagingManifests {
-    Shared {
-        source: Arc<RegionManifest>,
-        targets: HashMap<RegionId, RegionManifest>,
+    SharedFiles {
+        source_manifest: Arc<RegionManifest>,
+        target_manifests: HashMap<RegionId, RegionManifest>,
     },
-    PerTarget(HashMap<RegionId, RegionManifest>),
+    PerTargetFiles(HashMap<RegionId, RegionManifest>),
 }
 
 /// Remaps file references from old region manifests to new region manifests.
@@ -88,10 +88,10 @@ impl RemapManifest {
         })
     }
 
-    /// Keeps the inventory separate when all staging targets will receive it unchanged.
+    /// Shares files when every target receives the same files and series indexes.
     pub(crate) fn into_staging_manifests(mut self) -> Result<StagingManifests> {
-        let Some(source_id) = self.split_source() else {
-            return Ok(StagingManifests::PerTarget(
+        let Some(source_id) = self.shared_files_source() else {
+            return Ok(StagingManifests::PerTargetFiles(
                 self.remap_manifests()?.new_manifests,
             ));
         };
@@ -100,26 +100,26 @@ impl RemapManifest {
         // inputs to reconcile, and the source's historical file expressions must survive.
         self.initialize_new_manifests()?;
         self.finalize_manifests()?;
-        let source =
+        let source_manifest =
             self.old_manifests
                 .remove(&source_id)
                 .context(error::MissingOldManifestSnafu {
                     region_id: source_id,
                 })?;
-        // The sole inventory is shared intact, so there is no union to check for lost files.
-        if source.files.is_empty() {
+        // Every target keeps all source files, so there is no union to validate.
+        if source_manifest.files.is_empty() {
             self.warn_empty_regions(&self.new_manifests.keys().copied().collect::<Vec<_>>());
         }
 
-        Ok(StagingManifests::Shared {
-            source,
-            targets: self.new_manifests,
+        Ok(StagingManifests::SharedFiles {
+            source_manifest,
+            target_manifests: self.new_manifests,
         })
     }
 
     /// Unlike [`Self::is_split`], sharing requires one input and exactly its mapped
-    /// targets. An unmapped target, for example, must receive an empty inventory.
-    fn split_source(&self) -> Option<RegionId> {
+    /// targets. An unmapped target, for example, must receive no files.
+    fn shared_files_source(&self) -> Option<RegionId> {
         if self.old_manifests.len() != 1 || self.region_mapping.len() != 1 {
             return None;
         }
@@ -856,17 +856,20 @@ mod tests {
             HashMap::from([(source, vec![source, child])]),
         );
         let expected = mapper.remap_manifests().unwrap().new_manifests;
-        let inventory = mapper.old_manifests[&source].clone();
-        let StagingManifests::Shared { source, targets } = mapper.into_staging_manifests().unwrap()
+        let original_manifest = mapper.old_manifests[&source].clone();
+        let StagingManifests::SharedFiles {
+            source_manifest,
+            target_manifests,
+        } = mapper.into_staging_manifests().unwrap()
         else {
-            panic!("expected shared split inventory")
+            panic!("expected shared files")
         };
-        assert!(Arc::ptr_eq(&source, &inventory));
-        for target in targets.values() {
+        assert!(Arc::ptr_eq(&source_manifest, &original_manifest));
+        for target in target_manifests.values() {
             assert!(target.files.is_empty());
             assert!(target.series_indexes.is_empty());
         }
-        let blobs = source.encode_split(targets).unwrap();
+        let blobs = source_manifest.encode_split(target_manifests).unwrap();
         assert_eq!(blobs.len(), expected.len());
         for (id, blob) in blobs {
             let actual = RegionManifest::decode(&blob.to_vec()).unwrap();
@@ -899,7 +902,7 @@ mod tests {
             HashMap::from([(left, vec![left, child]), (right, vec![right])]),
         );
 
-        let StagingManifests::PerTarget(manifests) = mapper.into_staging_manifests().unwrap()
+        let StagingManifests::PerTargetFiles(manifests) = mapper.into_staging_manifests().unwrap()
         else {
             panic!("disjoint splits cannot share files")
         };
@@ -1509,7 +1512,8 @@ mod tests {
             .get_mut(&old_region_id)
             .unwrap()
             .push(new_region_id_1);
-        let StagingManifests::PerTarget(manifests) = remapper.into_staging_manifests().unwrap()
+        let StagingManifests::PerTargetFiles(manifests) =
+            remapper.into_staging_manifests().unwrap()
         else {
             panic!("an unmapped target cannot share files")
         };
