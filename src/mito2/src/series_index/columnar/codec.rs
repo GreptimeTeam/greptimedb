@@ -14,7 +14,10 @@
 
 //! Bounded, explicit wire codecs. Encoding and compression have independent IDs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::hash::BuildHasher;
+
+use hashbrown::{DefaultHashBuilder, HashTable};
 
 use crate::error::Result;
 use crate::series_index::columnar::{invalid, require, unsupported};
@@ -301,11 +304,25 @@ pub(crate) struct Dictionary {
     pub(crate) codes: Vec<u32>,
 }
 
+// Offsets into the encoded dictionary keep each string in one place.
+struct DictionaryEntry {
+    start: usize,
+    end: usize,
+    code: u32,
+}
+
+impl DictionaryEntry {
+    fn bytes<'a>(&self, entries: &'a [u8]) -> &'a [u8] {
+        &entries[self.start..self.end]
+    }
+}
+
 /// A tag dictionary for one series block. Codes are emitted in row order.
 /// Missing values consume a single zero byte and need no per-row lookup.
 #[derive(Default)]
 pub(super) struct DictionaryBuilder {
-    lookup: HashMap<Box<str>, u32>,
+    lookup: HashTable<DictionaryEntry>,
+    hasher: DefaultHashBuilder,
     entries: Vec<u8>,
     codes: Vec<u8>,
     rows: usize,
@@ -316,15 +333,27 @@ impl DictionaryBuilder {
     /// The writer visits each tag at most once per row. The block row limit
     /// bounds both the number of dictionary entries and the code width.
     pub(super) fn append(&mut self, row: usize, value: &str) -> u32 {
-        let code = if let Some(&code) = self.lookup.get(value) {
-            code
-        } else {
-            let code = self.lookup.len() as u32 + 1;
-            self.lookup.insert(value.into(), code);
-            self.entries.push(1);
-            put_string(&mut self.entries, value);
-            code
-        };
+        let entries = &mut self.entries;
+        let hasher = &self.hasher;
+        let next = self.lookup.len() as u32 + 1;
+        let code = self
+            .lookup
+            .entry(
+                hasher.hash_one(value.as_bytes()),
+                |entry| entry.bytes(entries) == value.as_bytes(),
+                |entry| hasher.hash_one(entry.bytes(entries)),
+            )
+            .or_insert_with(|| {
+                entries.push(1);
+                put_string(entries, value);
+                DictionaryEntry {
+                    start: entries.len() - value.len(),
+                    end: entries.len(),
+                    code: next,
+                }
+            })
+            .get()
+            .code;
         self.append_code(row, code);
         code
     }
@@ -344,11 +373,15 @@ impl DictionaryBuilder {
     }
 
     pub(super) fn bounds(&self) -> Option<(&str, &str)> {
-        let mut values = self.lookup.keys().map(Box::as_ref);
+        let mut values = self.lookup.iter().map(|entry| entry.bytes(&self.entries));
         let first = values.next()?;
-        Some(values.fold((first, first), |(min, max), value| {
+        let (min, max) = values.fold((first, first), |(min, max), value| {
             (min.min(value), max.max(value))
-        }))
+        });
+        Some((
+            std::str::from_utf8(min).expect("encoded string"),
+            std::str::from_utf8(max).expect("encoded string"),
+        ))
     }
 
     pub(super) fn encode(&self, rows: usize, out: &mut Vec<u8>) -> Result<()> {
@@ -380,7 +413,7 @@ impl DictionaryBuilder {
     pub(super) fn capacity_bytes(&self) -> usize {
         self.entries.capacity()
             + self.codes.capacity()
-            + self.lookup.capacity() * size_of::<(Box<str>, u32)>()
+            + self.lookup.capacity() * size_of::<DictionaryEntry>()
     }
 }
 

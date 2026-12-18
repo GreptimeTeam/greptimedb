@@ -9133,6 +9133,7 @@ dependencies = [
  "either",
  "futures",
  "greptime-proto",
+ "hashbrown 0.16.1",
  "humantime",
  "humantime-serde",
  "index",
