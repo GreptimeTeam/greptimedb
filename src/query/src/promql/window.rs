@@ -202,8 +202,6 @@ fn range_millis(duration: Duration) -> Result<i64, WindowError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowGrid {
     spec: GridSpec,
-    /// Last grid point, in milliseconds since the epoch.
-    last_ms: i64,
 }
 
 impl WindowGrid {
@@ -215,10 +213,7 @@ impl WindowGrid {
         i64::try_from(stmt.lookback_delta.as_millis()).map_err(|_| WindowError::Overflow)?;
 
         let spec = grid_spec(millis(stmt.start)?, millis(stmt.end)?, step_ms)?;
-        Ok(Self {
-            spec,
-            last_ms: grid_last_ms(&spec)?,
-        })
+        Ok(Self { spec })
     }
 
     /// First grid point, in milliseconds since the epoch.
@@ -234,21 +229,6 @@ impl WindowGrid {
     /// How many points the grid holds.
     pub fn points(&self) -> u64 {
         self.spec.len
-    }
-
-    /// Last grid point, in milliseconds since the epoch.
-    pub fn last_ms(&self) -> i64 {
-        self.last_ms
-    }
-
-    /// The phase of the grid, in milliseconds: the distance from the last
-    /// step-aligned instant at or before its first point.
-    ///
-    /// Two statements with the same step evaluate on the same grid exactly when
-    /// their phases are equal, so this is what makes spans laid out from one
-    /// statement's grid reusable by another.
-    pub fn phase_ms(&self) -> i64 {
-        self.spec.start_ms.rem_euclid(self.spec.step_ms)
     }
 
     /// The timestamp of grid index `index`, in milliseconds since the epoch.
@@ -291,12 +271,6 @@ fn grid_spec(start_ms: i64, end_ms: i64, step_ms: i64) -> Result<GridSpec, Windo
         return Err(WindowError::InvalidSpan);
     }
     GridSpec::try_from_range(start_ms, end_ms, step_ms).map_err(|_| WindowError::Overflow)
-}
-
-/// The last point of `spec`, in milliseconds since the epoch.
-fn grid_last_ms(spec: &GridSpec) -> Result<i64, WindowError> {
-    let offset = i128::from(spec.len - 1) * i128::from(spec.step_ms);
-    i64::try_from(i128::from(spec.start_ms) + offset).map_err(|_| WindowError::Overflow)
 }
 
 /// A time as the millisecond the planners read for it.
@@ -521,16 +495,6 @@ mod tests {
                 i64::try_from(millis(window.start)).unwrap()
             );
         }
-
-        // A start below the epoch keeps its residue as the phase: `-1.5s` at a `1s` step is
-        // the grid `-2s, -1s, 0s, ...`, whose phase is `500ms`.
-        let pre_epoch = stmt_between(
-            "x",
-            UNIX_EPOCH - Duration::from_millis(1_500),
-            UNIX_EPOCH + Duration::from_millis(1_500),
-            Duration::from_secs(1),
-        );
-        assert_eq!(WindowGrid::of(&pre_epoch).unwrap().phase_ms(), 500);
     }
 
     #[test]
