@@ -55,8 +55,7 @@ use promql::extension_plan::{
 };
 use promql::native::plan::{
     BoundInput, InstantValue, NativeExpr, NativeNode, NativeTree, NativeType,
-    binary_output_field_kind, fused_output_tags, has_only_data_free_parameter_windows,
-    native_tree_supported, uniform_field_kind,
+    binary_output_field_kind, fused_output_tags, native_tree_supported, uniform_field_kind,
 };
 use promql::native::segment::{
     self, NATIVE_ORDERING, canonical_boundary_stages, canonical_local_prefix,
@@ -1872,7 +1871,13 @@ impl PromPlanner {
             && prepared
                 .iter()
                 .all(|(scan, ..)| matches!(scan, LogicalPlan::TableScan(_)))
-            && has_only_data_free_parameter_windows(root);
+            && root.any(&|node| matches!(&node.expr, NativeExpr::ParameterizedWindow { .. }))
+            && !root.any(&|node| {
+                matches!(
+                    &node.expr,
+                    NativeExpr::ParameterizedWindow { parameter, .. } if !parameter.is_data_free()
+                )
+            });
         // The exception: a splittable aggregate over one bare scan keeps it bare, so the dist
         // analyzer runs the `Partial` on the regions, which ship aggregate state instead of raw
         // samples, and the `Final` merges the states above them. A `Partial` cannot reconcile a

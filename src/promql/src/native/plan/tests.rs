@@ -24,8 +24,8 @@ use super::{
     AggregateKind, AggregateStage, BoundAggregate, BoundInput, BoundInstant, BoundMap, BoundScalar,
     BoundVectorOp, BoundWindow, Grouping, InstantValue, MapOp, NativeExpr, NativeNode, NativeTree,
     NativeType, ParameterizedOp, aggregate_state_binding, duplicates_canonical_labels,
-    fused_output_tags, has_only_data_free_parameter_windows, leaves_a_drop_to_the_storage_keys,
-    native_node_supported, reads_across_series, unifies_its_own_contributions,
+    fused_output_tags, leaves_a_drop_to_the_storage_keys, native_node_supported,
+    reads_across_series, unifies_its_own_contributions,
 };
 use crate::extension_plan::FieldKind;
 use crate::extension_plan::{FusedSeries, FusedSeriesBinding, InputLocality};
@@ -462,10 +462,6 @@ fn a_parameterized_window_reads_its_parameter_across_series() {
         reads_across_series(&node),
         "a window folding a parameter read from a whole vector is not region-local"
     );
-    assert!(
-        !has_only_data_free_parameter_windows(&node),
-        "a parameter read from a whole vector is not data-free"
-    );
     // A window whose φ is a constant is the plain `Window`; binding one here would leave the
     // parameter's chunk unread.
     let literal =
@@ -517,10 +513,6 @@ fn a_data_free_parameter_window_reads_across_series() {
         output: NativeType::Scalar(Arc::clone(&out)),
     };
     let node = parameterized_window_on(input(), Arc::clone(&out), parameter);
-    assert!(
-        has_only_data_free_parameter_windows(&node),
-        "the fold's parameter reads no data"
-    );
     assert!(
         reads_across_series(&node),
         "a per-point fold is classified across series by placement policy"
