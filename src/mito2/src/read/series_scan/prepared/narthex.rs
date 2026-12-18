@@ -22,7 +22,7 @@ use datatypes::arrow::compute::filter_record_batch;
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::value::Value;
-use futures::{TryStreamExt, stream::BoxStream};
+use futures::{StreamExt, TryStreamExt, stream, stream::BoxStream};
 use mito_codec::row_converter::{CompositeValues, PrimaryKeyCodec, SparsePrimaryKeyCodec};
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
@@ -149,18 +149,25 @@ pub(crate) async fn open_sources(
             }
         }
     }
-    for i in indices {
-        let file = &context.input.files[i];
-        let reader = SamplesReader::open_cached(
-            context.input.access_layer.object_store().clone(),
-            file.clone(),
-            &context
-                .input
-                .access_layer
-                .build_region_dir(file.region_id()),
-            context.input.cache_strategy.columnar_metadata(),
-        )
-        .await?;
+    const MAX_CONCURRENT_SAMPLE_OPENS: usize = 4;
+    // Consume readers in input order to preserve source order during the merge.
+    let mut opened = stream::iter(indices)
+        .map(|i| async move {
+            let file = &context.input.files[i];
+            let reader = SamplesReader::open_cached(
+                context.input.access_layer.object_store().clone(),
+                file.clone(),
+                &context
+                    .input
+                    .access_layer
+                    .build_region_dir(file.region_id()),
+                context.input.cache_strategy.columnar_metadata(),
+            )
+            .await?;
+            Ok::<_, crate::error::Error>((file, reader))
+        })
+        .buffered(MAX_CONCURRENT_SAMPLE_OPENS);
+    while let Some((file, reader)) = opened.try_next().await? {
         let sequence = reader.sequence_override(context.input.region_metadata().region_id);
         let reader: Arc<dyn SamplesFormatReader> =
             Arc::new(NarthexSamplesReader { reader, sequence });
