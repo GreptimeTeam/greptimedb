@@ -435,6 +435,16 @@ interval = "10m"
 ## Whether GC is enabled. Default to false. Need to be the same with datanode's `mito.gc.enable`
 ## If set to false, no GC will be performed
 enable = false
+## Maximum number of physical tables per automatic GC procedure, per datanode and per mode
+## (fast or full file listing). It also caps concurrent soft-drop table purges.
+## Default is 10; not a global limit across datanodes or procedures.
+max_concurrent_tables = 10
+## Maximum number of datanode groups the scheduler processes concurrently per automatic GC run.
+## This does not limit datanodes contacted by a single procedure; related peers can be contacted independently.
+## Unset by default; when omitted, falls back to `max_concurrent_tables`.
+## This example sets it to 4 as an explicit override.
+## @toml2docs:none-default="Same as max_concurrent_tables"
+max_concurrent_datanodes = 4
 ## Cooldown period between GC operations on the same region.
 gc_cooldown_period = "5m"
 

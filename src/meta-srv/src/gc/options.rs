@@ -55,8 +55,16 @@ pub struct GcSchedulerOptions {
     pub enable: bool,
     /// Experimental soft-drop garbage collection options.
     pub experimental_soft_drop: SoftDropGcOptions,
-    /// Maximum number of tables to process concurrently.
+    /// Maximum number of physical tables per automatic GC procedure, per datanode
+    /// and per mode (fast or full file listing). It also caps concurrent soft-drop
+    /// table purges. Defaults to 10 and is not a global limit across datanodes or
+    /// procedures.
     pub max_concurrent_tables: usize,
+    /// Maximum number of datanode groups the scheduler processes concurrently per
+    /// automatic GC run. It does not limit the datanodes a single procedure contacts;
+    /// related peers can be contacted independently. Defaults to unset, which falls
+    /// back to [`Self::max_concurrent_tables`].
+    pub max_concurrent_datanodes: Option<usize>,
     /// Maximum number of retries per region when GC fails.
     pub max_retries_per_region: usize,
     /// Concurrency for region GC within a table.
@@ -97,6 +105,7 @@ impl Default for GcSchedulerOptions {
             enable: false,
             experimental_soft_drop: SoftDropGcOptions::default(),
             max_concurrent_tables: 10,
+            max_concurrent_datanodes: None,
             max_retries_per_region: 3,
             retry_backoff_duration: Duration::from_secs(5),
             region_gc_concurrency: 16,
@@ -115,6 +124,14 @@ impl Default for GcSchedulerOptions {
 }
 
 impl GcSchedulerOptions {
+    /// Returns the maximum number of datanode groups processed concurrently by the
+    /// scheduler per automatic GC run, falling back to [`Self::max_concurrent_tables`]
+    /// when [`Self::max_concurrent_datanodes`] is unset.
+    pub fn effective_max_concurrent_datanodes(&self) -> usize {
+        self.max_concurrent_datanodes
+            .unwrap_or(self.max_concurrent_tables)
+    }
+
     /// Validates the configuration options.
     pub fn validate(&self) -> Result<()> {
         #[cfg(not(feature = "enterprise"))]
@@ -155,6 +172,13 @@ impl GcSchedulerOptions {
             self.max_concurrent_tables > 0,
             error::InvalidArgumentsSnafu {
                 err_msg: "max_concurrent_tables must be greater than 0",
+            }
+        );
+
+        ensure!(
+            self.max_concurrent_datanodes != Some(0),
+            error::InvalidArgumentsSnafu {
+                err_msg: "max_concurrent_datanodes must be greater than 0",
             }
         );
 
@@ -235,6 +259,48 @@ impl GcSchedulerOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_max_concurrent_datanodes_defaults_and_fallback() {
+        let options = GcSchedulerOptions::default();
+        assert_eq!(options.max_concurrent_tables, 10);
+        assert_eq!(options.max_concurrent_datanodes, None);
+        assert_eq!(options.effective_max_concurrent_datanodes(), 10);
+
+        let options = GcSchedulerOptions {
+            max_concurrent_tables: 3,
+            ..Default::default()
+        };
+        assert_eq!(options.effective_max_concurrent_datanodes(), 3);
+
+        let options = GcSchedulerOptions {
+            max_concurrent_tables: 3,
+            max_concurrent_datanodes: Some(4),
+            ..Default::default()
+        };
+        assert_eq!(options.effective_max_concurrent_datanodes(), 4);
+    }
+
+    #[test]
+    fn test_max_concurrent_datanodes_rejects_zero_only_when_gc_enabled() {
+        let options = GcSchedulerOptions {
+            enable: true,
+            max_concurrent_datanodes: Some(0),
+            ..Default::default()
+        };
+        let err = options.validate().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("max_concurrent_datanodes must be greater than 0")
+        );
+
+        let options = GcSchedulerOptions {
+            enable: false,
+            max_concurrent_datanodes: Some(0),
+            ..Default::default()
+        };
+        assert!(options.validate().is_ok());
+    }
 
     #[test]
     fn test_soft_drop_defaults() {

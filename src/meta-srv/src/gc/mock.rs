@@ -38,6 +38,7 @@ use ordered_float::OrderedFloat;
 use store_api::region_engine::RegionRole;
 use store_api::storage::{FileRefsManifest, GcReport, RegionId};
 use table::metadata::TableId;
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc::Sender;
 
 use crate::error::Result;
@@ -65,6 +66,14 @@ pub fn new_empty_report_with(region_ids: impl IntoIterator<Item = RegionId>) -> 
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct GcRegionsCall {
+    pub region_ids: Vec<RegionId>,
+    pub full_file_listing: bool,
+    pub timeout: Duration,
+    pub region_routes_override: Region2Peers,
+}
+
 #[allow(clippy::type_complexity)]
 #[derive(Debug, Default)]
 pub struct MockSchedulerCtx {
@@ -76,6 +85,8 @@ pub struct MockSchedulerCtx {
     pub candidates: Arc<Mutex<Option<HashMap<TableId, Vec<GcCandidate>>>>>,
     pub get_table_to_region_stats_calls: Arc<Mutex<usize>>,
     pub gc_regions_calls: Arc<Mutex<usize>>,
+    pub gc_regions_call_log: Arc<Mutex<Vec<GcRegionsCall>>>,
+    pub gc_regions_gate: Arc<Mutex<Option<Arc<Semaphore>>>>,
     pub gc_event_contexts: Arc<Mutex<Vec<PersistentEventContext>>>,
     // Error injection fields for testing
     pub get_table_to_region_stats_error: Arc<Mutex<Option<crate::error::Error>>>,
@@ -90,10 +101,10 @@ pub struct MockSchedulerCtx {
 }
 
 impl MockSchedulerCtx {
-    pub fn with_table_routes(
-        self,
+    pub fn set_table_routes(
+        &self,
         table_routes: HashMap<TableId, (TableId, Vec<(RegionId, Peer)>)>,
-    ) -> Self {
+    ) {
         *self.table_routes.lock().unwrap() = table_routes
             .into_iter()
             .map(|(k, (phy_id, region2peer))| {
@@ -111,6 +122,13 @@ impl MockSchedulerCtx {
                 (k, (phy_id, phy))
             })
             .collect();
+    }
+
+    pub fn with_table_routes(
+        self,
+        table_routes: HashMap<TableId, (TableId, Vec<(RegionId, Peer)>)>,
+    ) -> Self {
+        self.set_table_routes(table_routes);
         self
     }
 
@@ -212,9 +230,9 @@ impl SchedulerCtx for MockSchedulerCtx {
     async fn gc_regions(
         &self,
         region_ids: &[RegionId],
-        _full_file_listing: bool,
-        _timeout: Duration,
-        _region_routes_override: Region2Peers,
+        full_file_listing: bool,
+        timeout: Duration,
+        region_routes_override: Region2Peers,
         procedure_context: ProcedureContext,
     ) -> Result<GcReport> {
         *self.gc_regions_calls.lock().unwrap() += 1;
@@ -222,6 +240,23 @@ impl SchedulerCtx for MockSchedulerCtx {
             .lock()
             .unwrap()
             .push(procedure_context.event_context.unwrap_or_default());
+        self.gc_regions_call_log
+            .lock()
+            .unwrap()
+            .push(GcRegionsCall {
+                region_ids: region_ids.to_vec(),
+                full_file_listing,
+                timeout,
+                region_routes_override,
+            });
+
+        let gate = self.gc_regions_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.acquire()
+                .await
+                .expect("gc_regions gate closed")
+                .forget();
+        }
 
         // Check per-region error injection first (for any region)
         for &region_id in region_ids {
@@ -390,6 +425,14 @@ impl TestEnv {
         self
     }
 
+    pub fn with_table_routes(
+        self,
+        table_routes: HashMap<TableId, (TableId, Vec<(RegionId, Peer)>)>,
+    ) -> Self {
+        self.ctx.set_table_routes(table_routes);
+        self
+    }
+
     #[allow(dead_code)]
     pub async fn run_scheduler(mut self) {
         self.scheduler.run().await;
@@ -424,7 +467,7 @@ fn mock_candidate(region_id: RegionId) -> GcCandidate {
 }
 
 /// Helper function to create a mock RegionStat
-fn mock_region_stat(
+pub fn mock_region_stat(
     id: RegionId,
     role: RegionRole,
     approximate_bytes: u64,
