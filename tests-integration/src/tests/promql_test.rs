@@ -21645,12 +21645,12 @@ async fn distributed_native_promql_narthex_aggregate_ratio_finals_before_divisio
 
 /// Two datanodes serve a tag-partitioned logical metric whose series are whole in one region:
 /// direct `rate`, `increase`, `irate`, `delta`, `avg_over_time`, `max_over_time`,
-/// `first_over_time`, `last_over_time`, `quantile_over_time`, `clamp_min(rate)` and an `@`-anchored
-/// `last_over_time` ship evaluated frames from the region that evaluated them, while `sum(rate)`
-/// keeps partial aggregate state in the regions and the final fold on the frontend. Every direct
-/// window reads the left-open window `(t - 5m, t]` and must answer each series at each grid
-/// timestamp once, with the function's own value, naming the series only where the function keeps
-/// the name.
+/// `first_over_time`, `last_over_time`, `quantile_over_time`, `clamp_min(rate)`,
+/// `clamp_max(increase)` and an `@`-anchored `last_over_time` ship evaluated frames from the
+/// region that evaluated them, while `sum(rate)` keeps partial aggregate state in the regions and
+/// the final fold on the frontend. Every direct window reads the left-open window `(t - 5m, t]`
+/// and must answer each series at each grid timestamp once, with the function's own value, naming
+/// the series only where the function keeps the name.
 #[tokio::test(flavor = "multi_thread")]
 async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table() {
     common_telemetry::init_default_ut_logging();
@@ -21686,7 +21686,8 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
     // `val` grows by `k` every 30s, so at each `t` in `[300s, 600s]` the left-open window
     // `(t - 5m, t]` holds the ten samples from `t - 270s` through `t` (`n = t/30`) of a series of
     // slope `k` = 1..=4, and the window `@ 300 offset 30s` holds the ten from `0` through `270s`.
-    // Clamping at 0.08 raises the first two slopes and leaves the last two positive slopes alone.
+    // Clamping rate at 0.08 raises the first two slopes and leaves the last two alone; clamping
+    // increase at 25 caps the last two.
     for (times, flush) in [
         (0..=300u32, true),
         (330..=570u32, true),
@@ -21735,7 +21736,7 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
     // the evaluated frames. The folded `sum(rate)` answers one value for the whole vector, so it
     // reads no series.
     type ProbeAnswer = Option<fn(f64, f64) -> f64>;
-    let probes: [(&str, &str, ProbeAnswer, bool, Option<&str>); 12] = [
+    let probes: [(&str, &str, ProbeAnswer, bool, Option<&str>); 13] = [
         (
             "rate(rate_probe[5m])",
             "Rate",
@@ -21750,6 +21751,13 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
             Some(|k, _| (k / 30.0).max(0.08)),
             false,
             Some("ClampMin"),
+        ),
+        (
+            "clamp_max(increase(rate_probe[5m]), 25)",
+            "Increase",
+            Some(|k, _| (k * 10.0).min(25.0)),
+            false,
+            Some("ClampMax"),
         ),
         (
             "increase(rate_probe[5m])",
