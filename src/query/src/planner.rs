@@ -2268,10 +2268,10 @@ mod tests {
         }
     }
 
-    /// A direct `histogram_count` or `histogram_sum` over a bare native histogram scan whose
-    /// routes prove every series stays in one region runs its map on the regions and publishes
-    /// rows from a frontend consumer: the producer is a `SeriesFrame` node bound to the scan's
-    /// metric over that scan, and the consumer reads its evaluated frame as its one input.
+    /// A direct native histogram map over a bare native histogram scan whose routes prove every
+    /// series stays in one region runs its map on the regions and publishes rows from a frontend
+    /// consumer: the producer is a `SeriesFrame` node bound to the scan's metric over that scan,
+    /// and the consumer reads its evaluated frame as its one input.
     #[tokio::test]
     async fn test_direct_histogram_on_whole_series_routes_pushes_the_evaluated_frame() {
         use promql::extension_plan::FusedOutputFormat;
@@ -2308,6 +2308,15 @@ mod tests {
                 NativeHistogramFunction::Count,
             ),
             ("histogram_sum(hist_metric)", NativeHistogramFunction::Sum),
+            ("histogram_avg(hist_metric)", NativeHistogramFunction::Avg),
+            (
+                "histogram_stddev(hist_metric)",
+                NativeHistogramFunction::StdDev,
+            ),
+            (
+                "histogram_stdvar(hist_metric)",
+                NativeHistogramFunction::StdVar,
+            ),
         ] {
             let stmt = statement(query);
             let plan = engine
@@ -2404,17 +2413,6 @@ mod tests {
                 "{query}: the frontend consumer preserves the statement's rows layout"
             );
         }
-
-        // A histogram function outside Count and Sum keeps the raw reassembly.
-        let averaged = statement("histogram_avg(hist_metric)");
-        let plan = engine
-            .planner()
-            .plan(&averaged, query_ctx.clone())
-            .await
-            .unwrap();
-        let display = plan.display_indent().to_string();
-        assert!(display.contains("RawSeriesSource"), "{display}");
-        assert_eq!(1, fused_series_nodes(&plan).len(), "{display}");
 
         // A root subquery unwraps to the same map shape, but only a statement-level map pushes.
         let subquery = QueryLanguageParser::parse_promql(

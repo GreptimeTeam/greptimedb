@@ -54,7 +54,6 @@ use promql::extension_plan::{
     RawSeriesSource, RowSeriesSource, input_locality, keys_survive_metadata_drop,
     matching_operands_drop_key,
 };
-use promql::histogram_eval::NativeHistogramFunction;
 use promql::native::plan::{
     BoundInput, InstantValue, MapOp, NativeExpr, NativeNode, NativeTree, NativeType,
     binary_output_field_kind, fused_output_tags, isolated_candidate_ranking, native_tree_supported,
@@ -223,7 +222,7 @@ fn native_planned(
     }
 }
 
-/// Whether `tree` is one direct `histogram_count` or `histogram_sum` over one raw scan input.
+/// Whether `tree` is one direct native histogram map operation over one raw scan input.
 fn direct_histogram_map(tree: &NativeTree) -> bool {
     let NativeType::Samples(schema) = &tree.root().output else {
         return false;
@@ -234,12 +233,7 @@ fn direct_histogram_map(tree: &NativeTree) -> bool {
     matches!(
         &tree.root().expr,
         NativeExpr::Map { input, op }
-            if matches!(
-                op.ops.as_ref(),
-                [MapOp::Histogram(
-                    NativeHistogramFunction::Count | NativeHistogramFunction::Sum
-                )]
-            )
+            if matches!(op.ops.as_ref(), [MapOp::Histogram(_)])
                 && matches!(
                     &input.expr,
                     NativeExpr::Instant { input, op }
