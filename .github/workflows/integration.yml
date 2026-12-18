@@ -664,6 +664,9 @@ jobs:
             kafka: true
             values: "with-remote-wal.yaml"
         include:
+          # The merge guard from #10646 still materialises a refused merge through a strict-window
+          # compaction, so the targets cap how often merges happen (MERGE_PROBABILITY) instead of
+          # cutting the action count; the chaos job below never forces a materialisation.
           - group:
               name: "Repartition"
               id: "repartition"
