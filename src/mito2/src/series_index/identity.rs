@@ -206,17 +206,19 @@ impl fmt::Debug for Hex<'_> {
     }
 }
 
-/// Index compact IDs directly; never allocate a table proportional to sparse IDs.
+/// Maps tag column IDs to their positions in schema order.
+/// Dense IDs use at most two slots per tag, even when IDs start far from zero.
 pub(crate) enum TagOrdinals {
     Dense { first: ColumnId, slots: Vec<u32> },
     Sparse(HashMap<ColumnId, usize>),
 }
 
 impl TagOrdinals {
-    pub(crate) fn new(ids: impl Iterator<Item = ColumnId> + Clone) -> Self {
+    pub(crate) fn new(ids: impl ExactSizeIterator<Item = ColumnId> + Clone) -> Self {
         let first = ids.clone().min().unwrap_or(0);
         let span = u64::from(ids.clone().max().unwrap_or(0) - first) + 1;
-        if span > 2 * ids.clone().count() as u64 || span > u32::MAX as u64 {
+        // Reserve u32::MAX for holes in an otherwise compact range.
+        if span > u32::MAX as u64 || ids.len() > u32::MAX as usize || span > 2 * ids.len() as u64 {
             return Self::Sparse(ids.enumerate().map(|(i, id)| (id, i)).collect());
         }
         let mut slots = vec![u32::MAX; span as usize];
@@ -370,15 +372,31 @@ mod tests {
     }
 
     #[test]
-    fn sparse_and_dense_ordinals_keep_input_order() {
-        for ids in [[7, 5, 6], [7, u32::MAX, 6]] {
-            let map = TagOrdinals::new(ids.into_iter());
-            for (i, id) in ids.into_iter().enumerate() {
-                assert_eq!(map.get(id), Some(i));
-            }
-            assert_eq!(map.get(0), None);
-            assert_eq!(map.get(8), None);
+    fn dense_ordinals_preserve_schema_order_and_holes() {
+        let map = TagOrdinals::new([7, 4, 6].into_iter());
+        assert!(matches!(map, TagOrdinals::Dense { .. }));
+        assert_eq!(map.get(7), Some(0));
+        assert_eq!(map.get(4), Some(1));
+        assert_eq!(map.get(6), Some(2));
+        for id in [3, 5, 8] {
+            assert_eq!(map.get(id), None);
         }
+
+        let high = TagOrdinals::new([u32::MAX, u32::MAX - 1].into_iter());
+        assert!(matches!(high, TagOrdinals::Dense { .. }));
+        assert_eq!(high.get(u32::MAX), Some(0));
+        assert_eq!(high.get(u32::MAX - 1), Some(1));
+    }
+
+    #[test]
+    fn sparse_and_empty_ordinals_do_not_allocate_by_max_id() {
+        let map = TagOrdinals::new([7, u32::MAX, 0].into_iter());
+        assert!(matches!(map, TagOrdinals::Sparse(_)));
+        assert_eq!(map.get(7), Some(0));
+        assert_eq!(map.get(u32::MAX), Some(1));
+        assert_eq!(map.get(0), Some(2));
+        assert_eq!(map.get(6), None);
+        assert_eq!(TagOrdinals::new([].into_iter()).get(0), None);
     }
 
     #[test]

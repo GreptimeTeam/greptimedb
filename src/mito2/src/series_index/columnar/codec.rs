@@ -305,7 +305,7 @@ pub(crate) struct Dictionary {
 /// Missing values consume a single zero byte and need no per-row lookup.
 #[derive(Default)]
 pub(super) struct DictionaryBuilder {
-    lookup: HashMap<Box<str>, u32, std::hash::BuildHasherDefault<twox_hash::XxHash64>>,
+    lookup: HashMap<Box<str>, u32>,
     entries: Vec<u8>,
     codes: Vec<u8>,
     rows: usize,
@@ -313,10 +313,6 @@ pub(super) struct DictionaryBuilder {
 }
 
 impl DictionaryBuilder {
-    pub(super) fn is_empty(&self) -> bool {
-        self.present == 0
-    }
-
     /// The writer visits each tag at most once per row. The block row limit
     /// bounds both the number of dictionary entries and the code width.
     pub(super) fn append(&mut self, row: usize, value: &str) -> u32 {

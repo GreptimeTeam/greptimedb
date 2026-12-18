@@ -254,7 +254,8 @@ impl MergeCursor {
             }
             let code = dict.codes[self.head.row] as usize;
             if let Some(label) = dict.values[code].as_deref() {
-                let builder = writer.block.column(column.ordinal);
+                let builder =
+                    writer.block.columns[column.ordinal].get_or_insert_with(Default::default);
                 column.append(builder, row, code, label);
                 remaining -= 1;
             }
