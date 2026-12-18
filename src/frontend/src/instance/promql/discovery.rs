@@ -340,19 +340,13 @@ fn is_reserved_label(name: &str) -> bool {
 
 /// Returns the real row key tags of a logical metric table.
 pub(super) fn metric_tag_names(table: &TableRef) -> Vec<String> {
-    let info = table.table_info();
-    let time_index = info
+    table
+        .table_info()
         .meta
-        .schema
-        .timestamp_column()
-        .map(|column| column.name.as_str());
-    info.meta
         .row_key_column_names()
         .filter(|name| {
             let name = name.as_str();
-            !is_metric_engine_internal_column(name)
-                && Some(name) != time_index
-                && !is_reserved_label(name)
+            !is_metric_engine_internal_column(name) && !is_reserved_label(name)
         })
         .cloned()
         .collect()
