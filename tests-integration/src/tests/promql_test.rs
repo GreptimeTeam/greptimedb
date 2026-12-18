@@ -21731,7 +21731,8 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
     // The query, the function the regions evaluate, the value a series of slope `k` answers at
     // `n = t/30`, and whether the answer keeps the metric name. The folded `sum(rate)` answers one
     // value for the whole vector, so it reads no series.
-    let probes: [(&str, &str, Option<fn(f64, f64) -> f64>, bool); 11] = [
+    type ProbeAnswer = Option<fn(f64, f64) -> f64>;
+    let probes: [(&str, &str, ProbeAnswer, bool); 11] = [
         ("rate(rate_probe[5m])", "Rate", Some(|k, _| k / 30.0), false),
         ("sum(rate(rate_probe[5m]))", "Rate", None, false),
         (
