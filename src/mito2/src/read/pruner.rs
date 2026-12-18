@@ -229,6 +229,66 @@ impl PartitionPruner {
         pruned
     }
 
+    /// Skips `part_range` if every row group it reads is already known to be pruned,
+    /// from the manifest or from a file builder that is ready. Never waits for pruning.
+    ///
+    /// Returns `true` if the range was skipped, which also consumes the references
+    /// that the range holds on its files.
+    pub(crate) fn try_skip_pruned_partition_range(
+        &self,
+        part_range: &PartitionRange,
+        part_metrics: &PartitionMetrics,
+    ) -> bool {
+        let range_meta = &self.pruner.inner.stream_ctx.ranges[part_range.identifier];
+        let mut reader_metrics = ReaderMetrics::default();
+        let pruned = range_meta
+            .row_group_indices
+            .iter()
+            .all(|index| self.is_known_pruned(*index, &mut reader_metrics));
+        if pruned {
+            for index in &range_meta.row_group_indices {
+                self.pruner.skip_file_range(*index, &mut reader_metrics);
+            }
+        }
+        if reader_metrics.filter_metrics.files_manifest_pruned > 0
+            || reader_metrics.metadata_mem_size != 0
+            || reader_metrics.num_range_builders != 0
+        {
+            part_metrics.merge_reader_metrics(&reader_metrics, None);
+        }
+        pruned
+    }
+
+    /// Consumes the references that `part_range` holds on its files without building
+    /// their ranges.
+    pub(crate) fn skip_partition_range(
+        &self,
+        part_range: &PartitionRange,
+        part_metrics: &PartitionMetrics,
+    ) {
+        let range_meta = &self.pruner.inner.stream_ctx.ranges[part_range.identifier];
+        let mut reader_metrics = ReaderMetrics::default();
+        for index in &range_meta.row_group_indices {
+            self.pruner.skip_file_range(*index, &mut reader_metrics);
+        }
+        if reader_metrics.metadata_mem_size != 0 || reader_metrics.num_range_builders != 0 {
+            part_metrics.merge_reader_metrics(&reader_metrics, None);
+        }
+    }
+
+    fn is_known_pruned(&self, index: RowGroupIndex, reader_metrics: &mut ReaderMetrics) -> bool {
+        let Some(file_index) = self.file_index(index) else {
+            return false;
+        };
+        self.pruner
+            .inner
+            .try_mark_manifest_pruned(file_index, reader_metrics)
+            || self
+                .pruner
+                .ready_file_builder(file_index)
+                .is_some_and(|builder| builder.is_pruned(index.row_group_index))
+    }
+
     /// Returns the pre-filter mode for a file index in the scan input.
     /// Defaults to [`PreFilterMode::SkipFields`] when no mode was recorded.
     pub(crate) fn pre_filter_mode(&self, file_index: usize) -> PreFilterMode {
@@ -801,7 +861,7 @@ impl Pruner {
     }
 
     /// Returns whether a cached builder exists for a file (test-only).
-    fn test_has_builder(&self, file_index: usize) -> bool {
+    pub(crate) fn test_has_builder(&self, file_index: usize) -> bool {
         self.inner.file_entries[file_index]
             .lock()
             .unwrap()
