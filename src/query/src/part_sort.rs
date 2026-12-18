@@ -856,6 +856,7 @@ impl PartSortStream {
             end: max_end,
             num_rows: 0,   // Not used for validation
             identifier: 0, // Not used for validation
+            num_rows_unknown: false,
         })
     }
 
@@ -1359,6 +1360,7 @@ mod test {
                     end,
                     num_rows: batches.iter().map(|b| b.num_rows()).sum(),
                     identifier: part_id,
+                    num_rows_unknown: false,
                 };
                 input_ranged_data.push((range, batches));
 
@@ -1582,6 +1584,7 @@ mod test {
                         end: Timestamp::new(range.1, unit.into()),
                         num_rows: data.iter().map(|b| b.len()).sum(),
                         identifier,
+                        num_rows_unknown: false,
                     };
 
                     let batches = data
@@ -1739,6 +1742,7 @@ mod test {
                 end: Timestamp::new(10, unit.into()),
                 num_rows: 9,
                 identifier: 0,
+                num_rows_unknown: false,
             },
             vec![
                 DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![1, 2, 3])])
@@ -1779,6 +1783,7 @@ mod test {
                     end: Timestamp::new(20, unit.into()),
                     num_rows: 6,
                     identifier: 0,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -1799,6 +1804,7 @@ mod test {
                     end: Timestamp::new(10, unit.into()),
                     num_rows: 5,
                     identifier: 1,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![1, 2, 3])])
@@ -1835,6 +1841,7 @@ mod test {
                 end: Timestamp::new(10, unit.into()),
                 num_rows: 9,
                 identifier: 0,
+                num_rows_unknown: false,
             },
             vec![
                 DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![7, 8, 9])])
@@ -1878,6 +1885,7 @@ mod test {
             end: Timestamp::new(10, unit.into()),
             num_rows: 0,
             identifier: 0,
+            num_rows_unknown: false,
         };
         let sort_expr = PhysicalSortExpr {
             expr: Arc::new(Column::new("ts", 0)),
@@ -1936,6 +1944,7 @@ mod test {
             end: Timestamp::new(10, unit.into()),
             num_rows: 9,
             identifier: 0,
+            num_rows_unknown: false,
         };
         let mock_input = Arc::new(MockInputExec::new(vec![vec![]], schema.clone()));
         let exec = PartSortExec::try_new(
@@ -2007,6 +2016,7 @@ mod test {
             end: Timestamp::new(10, unit.into()),
             num_rows: 3,
             identifier: 0,
+            num_rows_unknown: false,
         };
         let mock_input = Arc::new(MockInputExec::new(vec![vec![]], schema.clone()));
         let exec = PartSortExec::try_new(
@@ -2069,6 +2079,7 @@ mod test {
                     end: Timestamp::new(30, unit.into()),
                     num_rows: 10,
                     identifier: 2,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -2089,6 +2100,7 @@ mod test {
                     end: Timestamp::new(20, unit.into()),
                     num_rows: 10,
                     identifier: 1,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -2109,6 +2121,7 @@ mod test {
                     end: Timestamp::new(10, unit.into()),
                     num_rows: 10,
                     identifier: 0,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -2169,6 +2182,7 @@ mod test {
                     end: Timestamp::new(100, unit.into()),
                     num_rows: 3,
                     identifier: 0,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -2184,6 +2198,7 @@ mod test {
                     end: Timestamp::new(100, unit.into()),
                     num_rows: 5,
                     identifier: 1,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -2248,6 +2263,7 @@ mod test {
                     end: Timestamp::new(100, unit.into()),
                     num_rows: 3,
                     identifier: 0,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -2263,6 +2279,7 @@ mod test {
                     end: Timestamp::new(100, unit.into()),
                     num_rows: 3,
                     identifier: 1,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -2278,6 +2295,7 @@ mod test {
                     end: Timestamp::new(95, unit.into()),
                     num_rows: 3,
                     identifier: 2,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -2337,6 +2355,7 @@ mod test {
                     end: Timestamp::new(100, unit.into()),
                     num_rows: 6,
                     identifier: 0,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -2352,6 +2371,7 @@ mod test {
                     end: Timestamp::new(90, unit.into()),
                     num_rows: 3,
                     identifier: 1,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -2411,6 +2431,7 @@ mod test {
                     end: Timestamp::new(100, unit.into()),
                     num_rows: 6,
                     identifier: 0,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -2426,6 +2447,7 @@ mod test {
                     end: Timestamp::new(98, unit.into()),
                     num_rows: 3,
                     identifier: 1,
+                    num_rows_unknown: false,
                 },
                 vec![
                     // Values must be < 70 (outside group 1's range) to avoid ambiguity
@@ -2488,6 +2510,7 @@ mod test {
                     end: Timestamp::new(50, unit.into()),
                     num_rows: 6,
                     identifier: 0,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -2503,6 +2526,7 @@ mod test {
                     end: Timestamp::new(60, unit.into()),
                     num_rows: 3,
                     identifier: 1,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -2519,6 +2543,7 @@ mod test {
                     end: Timestamp::new(70, unit.into()),
                     num_rows: 2,
                     identifier: 1,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![60, 61])])
@@ -2532,6 +2557,7 @@ mod test {
                     end: Timestamp::new(70, unit.into()),
                     num_rows: 2,
                     identifier: 1,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![71, 72])])
@@ -2588,6 +2614,7 @@ mod test {
                     end: Timestamp::new(20, unit.into()),
                     num_rows: 4,
                     identifier: 0,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -2603,6 +2630,7 @@ mod test {
                     end: Timestamp::new(25, unit.into()),
                     num_rows: 1,
                     identifier: 1,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![21])])
@@ -2615,6 +2643,7 @@ mod test {
                     end: Timestamp::new(25, unit.into()),
                     num_rows: 4,
                     identifier: 1,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -2631,6 +2660,7 @@ mod test {
                     end: Timestamp::new(52, unit.into()),
                     num_rows: 2,
                     identifier: 1,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![42, 51])])
@@ -2644,6 +2674,7 @@ mod test {
                     end: Timestamp::new(53, unit.into()),
                     num_rows: 2,
                     identifier: 1,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![48, 51])])
@@ -2705,6 +2736,7 @@ mod test {
                     end: Timestamp::new(100, unit.into()),
                     num_rows: 5,
                     identifier: 0,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -2723,6 +2755,7 @@ mod test {
                     end: Timestamp::new(90, unit.into()),
                     num_rows: 3,
                     identifier: 1,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -2772,6 +2805,7 @@ mod test {
                     end: Timestamp::new(100, unit.into()),
                     num_rows: 5,
                     identifier: 0,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -2790,6 +2824,7 @@ mod test {
                     end: Timestamp::new(90, unit.into()),
                     num_rows: 3,
                     identifier: 1,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -2852,6 +2887,7 @@ mod test {
                     end: Timestamp::new(100, unit.into()),
                     num_rows: 6,
                     identifier: 0,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -2867,6 +2903,7 @@ mod test {
                     end: Timestamp::new(100, unit.into()),
                     num_rows: 3,
                     identifier: 1,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -2923,6 +2960,7 @@ mod test {
                     end: Timestamp::new(100, unit.into()),
                     num_rows: 4,
                     identifier: 0,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -2938,6 +2976,7 @@ mod test {
                     end: Timestamp::new(90, unit.into()),
                     num_rows: 3,
                     identifier: 1,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -2978,6 +3017,7 @@ mod test {
                     end: Timestamp::new(50, unit.into()),
                     num_rows: 4,
                     identifier: 0,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -2993,6 +3033,7 @@ mod test {
                     end: Timestamp::new(60, unit.into()),
                     num_rows: 3,
                     identifier: 1,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -3042,6 +3083,7 @@ mod test {
                     end: Timestamp::new(100, unit.into()),
                     num_rows: 0,
                     identifier: 0,
+                    num_rows_unknown: false,
                 },
                 vec![
                     // Empty batch for first range
@@ -3055,6 +3097,7 @@ mod test {
                     end: Timestamp::new(100, unit.into()),
                     num_rows: 0,
                     identifier: 1,
+                    num_rows_unknown: false,
                 },
                 vec![
                     // Empty batch for second range
@@ -3068,6 +3111,7 @@ mod test {
                     end: Timestamp::new(80, unit.into()),
                     num_rows: 4,
                     identifier: 2,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -3083,6 +3127,7 @@ mod test {
                     end: Timestamp::new(60, unit.into()),
                     num_rows: 3,
                     identifier: 3,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -3122,6 +3167,7 @@ mod test {
                     end: Timestamp::new(100, unit.into()),
                     num_rows: 4,
                     identifier: 0,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
@@ -3137,6 +3183,7 @@ mod test {
                     end: Timestamp::new(90, unit.into()),
                     num_rows: 0,
                     identifier: 1,
+                    num_rows_unknown: false,
                 },
                 vec![
                     // Empty range - should be skipped
@@ -3150,6 +3197,7 @@ mod test {
                     end: Timestamp::new(70, unit.into()),
                     num_rows: 0,
                     identifier: 2,
+                    num_rows_unknown: false,
                 },
                 vec![
                     // Another empty range
@@ -3163,6 +3211,7 @@ mod test {
                     end: Timestamp::new(50, unit.into()),
                     num_rows: 3,
                     identifier: 3,
+                    num_rows_unknown: false,
                 },
                 vec![
                     DfRecordBatch::try_new(
