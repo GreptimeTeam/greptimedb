@@ -4356,3 +4356,112 @@ async fn narthex_id_layout_and_legacy_selection(#[values(false, true)] ipc_pages
         assert!(matches!(&batches[..], [SamplesBatch::Metric { id: actual, .. }] if *actual == id));
     }
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn id_collision_skips_only_out_of_order_rows(
+    #[values(false, true)] ipc_pages: bool,
+    #[values(false, true)] dictionary: bool,
+    #[values(false, true)] split: bool,
+) {
+    let store = store();
+    let meta = metadata();
+    let format = ColumnarSamplesFormat {
+        ipc_pages,
+        block_rows: 1,
+        ..Default::default()
+    };
+    let first = new_sparse_primary_key(&["a", "z"], &meta, 1, 7);
+    let partner = new_sparse_primary_key(&["b", "z"], &meta, 1, 7);
+    let next = new_sparse_primary_key(&["c", "z"], &meta, 1, 8);
+    let input = sample_batch(
+        &meta,
+        &[
+            first.clone(),
+            first,
+            partner.clone(),
+            partner.clone(),
+            partner.clone(),
+            partner,
+            next,
+        ],
+        vec![100, 200, 100, 200, 200, 300, 1],
+        vec![1, 2, 1, 3, 1, 1, 1],
+        vec![0; 7],
+        vec![Some(0.0); 7],
+        dictionary,
+    );
+    let file_id = FileId::random();
+    let prefix = location::narthex_samples_dir(REGION_DIR, file_id);
+    let mut writer = writer::SamplesWriter::new(
+        format.clone(),
+        meta.clone(),
+        store.clone(),
+        &prefix,
+        file_id,
+    )
+    .unwrap();
+    let batches = if split {
+        vec![input.slice(0, 2), input.slice(2, 2), input.slice(4, 3)]
+    } else {
+        vec![input]
+    };
+    for batch in &batches {
+        writer.write(batch).await.unwrap();
+    }
+    assert_eq!(writer.num_series(), 2);
+    let (_, samples) = Box::new(writer).finish().await.unwrap();
+    let handle = samples_handle(RegionFileId::new(meta.region_id, file_id), samples.parts);
+    let reader = format.reader(store, handle).await.unwrap();
+    let out = reader
+        .read(SamplesReadRequest {
+            selection: SampleSelection::AllIds,
+            ..full_request()
+        })
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_rows(&out),
+        [
+            (1, 7, 100, 1, 0, Some(0)),
+            (1, 7, 200, 2, 0, Some(0)),
+            (1, 7, 200, 1, 0, Some(0)),
+            (1, 7, 300, 1, 0, Some(0)),
+            (1, 8, 1, 1, 0, Some(0)),
+        ]
+    );
+    if !ipc_pages {
+        let mut memory = writer::SamplesWriter::memory(meta, format).unwrap();
+        let mut count = 0;
+        for batch in &batches {
+            count += memory.push_memory(batch).unwrap();
+        }
+        assert_eq!(count, 5);
+        assert_eq!(memory.finish_memory().unwrap().series_count(), 2);
+    }
+}
+
+#[tokio::test]
+async fn collision_filter_applies_before_pair_statistics() {
+    use crate::access_layer;
+    use crate::test_util::sst_util::new_flat_source_from_record_batches;
+
+    let meta = metadata();
+    let first = new_sparse_primary_key(&["a", "z"], &meta, 1, 7);
+    let other = new_sparse_primary_key(&["b", "z"], &meta, 1, 7);
+    let source = new_flat_source_from_record_batches(vec![
+        keyed_batch(&meta, &[first], &[100], true),
+        keyed_batch(&meta, &[other.clone(), other], &[10, 200], true),
+    ]);
+    let (samples, index) =
+        access_layer::write_narthex_pair(&store(), REGION_DIR, meta, source, false)
+            .await
+            .unwrap();
+    assert_eq!((samples.num_rows, samples.num_series), (2, 1));
+    assert_eq!(samples.time_range.0.value(), 100);
+    assert_eq!(samples.time_range.1.value(), 200);
+    assert_eq!(samples.time_range, index.time_range);
+    assert_eq!(index.num_series, 1);
+}

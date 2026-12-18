@@ -14,6 +14,7 @@
 
 //! Streaming sample writing with bounded blocks and owned outputs.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -409,11 +410,12 @@ impl SamplesWriter {
         )
     }
 
-    pub(crate) fn push_memory(&mut self, batch: &RecordBatch) -> Result<()> {
+    pub(crate) fn push_memory(&mut self, batch: &RecordBatch) -> Result<usize> {
         // The memory destination has no asynchronous I/O or task dependencies.
-        self.write_batch(batch, None)
+        self.write_with_index(batch, None)
             .now_or_never()
             .expect("memory writer is synchronous")
+            .map(|batch| batch.num_rows())
     }
 
     pub(crate) fn finish_memory(mut self) -> Result<NarthexBulkPart> {
@@ -449,23 +451,84 @@ impl SamplesWriter {
         self.num_series
     }
 
+    /// Different sparse keys can share an ID. Their timestamps can restart when
+    /// the input switches keys. Keep the first labels and skip only rows that
+    /// would break the encoded order. Compare IDs only on an order violation.
+    fn ordered_batch<'a>(&mut self, batch: &'a RecordBatch) -> Result<Cow<'a, RecordBatch>> {
+        if !self.manifest.schema.layout.by_id() || batch.num_rows() == 0 {
+            return Ok(Cow::Borrowed(batch));
+        }
+        let column = |name: &str| {
+            batch
+                .column_by_name(name)
+                .ok_or_else(|| invalid(format!("missing sample input column {name}")))
+        };
+        let (times, _) = timestamp_values(column(&self.manifest.schema.timestamp.name)?)?;
+        let seq = column(consts::SEQUENCE_COLUMN_NAME)?
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .ok_or_else(|| invalid("invalid sample sequence type"))?;
+        require(
+            times.null_count() == 0 && seq.null_count() == 0,
+            "null sample timestamp/sequence",
+        )?;
+        let ids = super::SampleIds::new(column(consts::PRIMARY_KEY_COLUMN_NAME)?.as_ref())?;
+        let mut keep = None;
+        let mut previous = None;
+        for row in 0..batch.num_rows() {
+            let time = times.value(row);
+            let sequence = seq.value(row);
+            let breaks_order = |t, s| time < t || (time == t && sequence > s);
+            let skip = if let Some(i) = previous {
+                breaks_order(times.value(i), seq.value(i)) && ids.id(i)? == ids.id(row)?
+            } else if let Some((id, t, s)) = self.last {
+                breaks_order(t, s) && id == ids.id(row)?
+            } else {
+                false
+            };
+            if skip {
+                keep.get_or_insert_with(|| vec![true; batch.num_rows()])[row] = false;
+            } else {
+                previous = Some(row);
+            }
+        }
+        // Block encoding tracks its own cursor as it fills blocks.
+        if self.ipc_encoder.is_some()
+            && let Some(i) = previous
+        {
+            self.last = Some((ids.id(i)?, times.value(i), seq.value(i)));
+        }
+        let Some(keep) = keep else {
+            return Ok(Cow::Borrowed(batch));
+        };
+        let filtered = datatypes::arrow::compute::filter_record_batch(
+            batch,
+            &datatypes::arrow::array::BooleanArray::from(keep),
+        )
+        .context(ComputeArrowSnafu)?;
+        common_telemetry::warn!(
+            skipped = batch.num_rows() - filtered.num_rows(),
+            "Skipped out-of-order Narthex samples sharing a series ID"
+        );
+        Ok(Cow::Owned(filtered))
+    }
+
     /// Feed the same ID runs to the optional series index without scanning the keys again.
-    pub(crate) async fn write_with_index(
+    pub(crate) async fn write_with_index<'a>(
         &mut self,
-        batch: &RecordBatch,
+        batch: &'a RecordBatch,
         index: Option<&mut ColumnarWriter>,
-    ) -> Result<()> {
+    ) -> Result<Cow<'a, RecordBatch>> {
         require(!self.failed, "sample writer failed previously")?;
         self.failed = true;
-        let result = if self.ipc_encoder.is_some() {
-            self.write_ipc_batch(batch, index).await
+        let batch = self.ordered_batch(batch)?;
+        if self.ipc_encoder.is_some() {
+            self.write_ipc_batch(&batch, index).await?;
         } else {
-            self.write_batch(batch, index).await
-        };
-        if result.is_ok() {
-            self.failed = false;
+            self.write_batch(&batch, index).await?;
         }
-        result
+        self.failed = false;
+        Ok(batch)
     }
 
     async fn write_ipc_batch(
@@ -970,7 +1033,7 @@ impl FormatWriter for SamplesWriter {
     type Output = (u64, NarthexSamplesMeta);
 
     async fn write(&mut self, batch: &RecordBatch) -> Result<()> {
-        self.write_with_index(batch, None).await
+        self.write_with_index(batch, None).await.map(|_| ())
     }
     async fn finish(mut self: Box<Self>) -> Result<Self::Output> {
         let result = self.complete().await;

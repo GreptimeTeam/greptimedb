@@ -414,6 +414,16 @@ async fn write_samples_inner(
             if batch.num_rows() == 0 {
                 continue;
             }
+            let batch = match options.override_sequence {
+                Some(sequence) => replace_sequence_column(&batch, sequence)?,
+                None => batch,
+            };
+            let batch = writer
+                .write_with_index(&batch, index.as_mut().map(|index| index.writer.as_mut()))
+                .await?;
+            if batch.num_rows() == 0 {
+                continue;
+            }
             let ts = batch.column_by_name(timestamp).ok_or_else(|| {
                 InvalidRecordBatchSnafu {
                     reason: "narthex samples lack timestamp".to_string(),
@@ -430,13 +440,6 @@ async fn write_samples_inner(
             lower = lower.min(min(&values).unwrap_or(lower));
             upper = upper.max(max(&values).unwrap_or(upper));
             rows += batch.num_rows();
-            let batch = match options.override_sequence {
-                Some(sequence) => replace_sequence_column(&batch, sequence)?,
-                None => batch,
-            };
-            writer
-                .write_with_index(&batch, index.as_mut().map(|index| index.writer.as_mut()))
-                .await?;
             series_indexes.update_flat(&batch).await;
         }
         Ok(())

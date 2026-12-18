@@ -1670,9 +1670,8 @@ impl BulkPartEncoder {
                 }
                 metrics.raw_size += record_batch_estimated_size(&batch);
                 var_len_bytes += var_len_value_bytes(&batch);
-                total_rows += batch.num_rows();
                 let start = Instant::now();
-                part.push_memory(&batch)?;
+                total_rows += part.push_memory(&batch)?;
                 metrics.write_cost += start.elapsed();
             }
             if total_rows == 0 {
