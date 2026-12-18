@@ -64,7 +64,10 @@ pub(crate) fn compress(bytes: &[u8], compression: Compression, level: i32) -> Re
                 ENCODER.set(Some(encoder));
                 Ok(frame)
             };
-            encode().map_err(|e| invalid(format!("series compression: {e}")))
+            let mut frame = encode().map_err(|e| invalid(format!("series compression: {e}")))?;
+            // Queued frames can outlive the block. Release unused compression capacity.
+            frame.shrink_to_fit();
+            Ok(frame)
         }
     }
 }
