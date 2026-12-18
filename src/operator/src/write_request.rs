@@ -48,11 +48,10 @@ pub(crate) fn write_row_count(request: &RegionRequest) -> Result<usize> {
         ),
         // The record-batch header length is the payload's row count, so the payload is not
         // decoded. Bulk insert headers may be reused from the incoming FlightData or
-        // re-encoded when partitioning rewrites the batch. Storage validates that the header
-        // decodes to a RecordBatch, so an invalid header cannot reach a successful
-        // acknowledgement and this 0 fallback does not turn a successful write into zero rows.
-        // A negative header length is also treated as unknown instead of being converted to a
-        // huge positive row count.
+        // re-encoded when partitioning rewrites the batch. The full Flight IPC decoder rejects
+        // a negative header length before a write can be acknowledged, so this 0 fallback
+        // cannot turn a valid write into zero rows. A negative header length is treated as
+        // unknown instead of being converted to a huge positive row count.
         Some(Body::BulkInsert(BulkInsertRequest {
             body: Some(bulk_insert_request::Body::ArrowIpc(data)),
             ..
@@ -111,7 +110,7 @@ mod tests {
         InsertRequests, bulk_insert_request,
     };
     use api::v1::{ArrowIpc, Row, Rows};
-    use common_grpc::flight::{FlightEncoder, FlightMessage};
+    use common_grpc::flight::{FlightDecoder, FlightEncoder, FlightMessage};
     use common_meta::error::Error;
     use datatypes::arrow::array::{DictionaryArray, Int32Array, StringArray, UInt32Array};
     use datatypes::arrow::datatypes::{DataType, Field, Schema};
@@ -451,6 +450,36 @@ mod tests {
         ipc.data_header = header.into();
 
         assert_eq!(write_row_count(&request).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_flight_decoder_rejects_negative_record_batch_ipc_length() {
+        let mut request = bulk_request_with_ipc(region(1), 3);
+        let Some(Body::BulkInsert(bulk)) = &mut request.body else {
+            unreachable!()
+        };
+        let Some(bulk_insert_request::Body::ArrowIpc(ipc)) = &mut bulk.body else {
+            unreachable!()
+        };
+        let mut header = ipc.data_header.to_vec();
+        set_record_batch_length(&mut header, -1);
+        ipc.data_header = header.into();
+
+        let mut decoder = FlightDecoder::try_from_schema_bytes(&ipc.schema).unwrap();
+        let error = decoder
+            .try_decode_record_batch(&ipc.data_header, &ipc.payload)
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                &error,
+                common_grpc::error::Error::Arrow {
+                    error: datatypes::arrow::error::ArrowError::InvalidArgumentError(message),
+                    ..
+                } if message.contains("specified row count")
+            ),
+            "unexpected decoder error: {error}"
+        );
     }
 
     fn set_record_batch_length(header: &mut [u8], length: i64) {

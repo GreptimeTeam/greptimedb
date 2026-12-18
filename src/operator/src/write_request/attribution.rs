@@ -427,6 +427,57 @@ mod tests {
     }
 
     #[test]
+    fn test_untracked_record_rejects_overflowing_row_count() {
+        // Untracked ownership skips exact affected_rows reconciliation, but
+        // still rejects an overflowing cumulative row count.
+        let mut attribution = WriteAttribution::new(usize::MAX, None);
+        attribution.extend(WriteAttribution::new(1, None));
+
+        let error = attribution.record(0).unwrap_err();
+
+        assert!(
+            matches!(error, common_meta::error::Error::Unexpected { .. }),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("Write attribution row count overflows usize"),
+            "expected overflow error, got: {error}"
+        );
+        assert!(
+            !error.to_string().contains("cannot attribute the result"),
+            "overflow must not be reported as an affected_rows mismatch: {error}"
+        );
+    }
+
+    #[test]
+    fn test_untracked_filter_rejects_overflowing_row_count() {
+        let mut attribution = WriteAttribution::new(usize::MAX, None);
+        attribution.extend(WriteAttribution::new(1, None));
+        let mask = RegionMask::new(BooleanArray::from(vec![true, false, true]), 2);
+
+        let error = attribution.filter(&mask).unwrap_err();
+
+        assert!(
+            matches!(error, common_meta::error::Error::Unexpected { .. }),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("Write attribution row count overflows usize"),
+            "expected overflow error, got: {error}"
+        );
+        assert!(
+            !error
+                .to_string()
+                .contains("does not match the partition mask"),
+            "overflow must not be reported as a mask length mismatch: {error}"
+        );
+    }
+
+    #[test]
     fn test_try_row_count_accumulates_multiple_spans() {
         let owner = Arc::new(WriteProgress::default());
         let mut attribution = WriteAttribution::new(2, Some(Arc::clone(&owner)));
