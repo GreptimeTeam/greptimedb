@@ -326,8 +326,9 @@ pub enum NativeHistogramFunction {
 }
 
 /// Applies `function` to the native histogram samples of `series`; float samples are dropped and
-/// so are `__name__`, `__type__` and `__unit__`. `None` when the series has no histogram sample. Series that share a label
-/// set once their names are dropped must then go through [`merge_same_labelset`].
+/// so are `__name__`, `__type__` and `__unit__`. `None` when the series has no histogram sample.
+/// Series that share a label set once these labels are dropped must then go through
+/// [`merge_same_labelset`].
 pub fn map_native_histogram(
     function: NativeHistogramFunction,
     schema: &Arc<SeriesSchema>,
