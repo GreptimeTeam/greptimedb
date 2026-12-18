@@ -168,7 +168,7 @@ pub async fn merge_series_indexes_for_compaction(
         &registry,
         &handles,
         input.output_file_id,
-        Some((region_id, input.expires_at_millis)),
+        Some(input.expires_at_millis),
     )
     .await?
     .ok_or_else(|| {
@@ -200,12 +200,12 @@ pub(crate) async fn write_merged_series_index(
     registry: &IndexRegistry,
     inputs: &[FileHandle],
     output_file_id: FileId,
-    expires: Option<(RegionId, i64)>,
+    expires_at_millis: Option<i64>,
 ) -> Result<Option<FileMeta>> {
-    if let Some((region_id, expires_at_millis)) = expires {
+    let region_id = metadata.region_id;
+    if let Some(expires_at_millis) = expires_at_millis {
         ensure_not_expired(region_id, expires_at_millis)?;
     }
-    let region_id = metadata.region_id;
     registry.warn_missing_compaction_handlers(&metadata, inputs.iter().map(FileHandle::meta_ref));
     let scope: Option<PartitionExprRef> =
         parse_partition_expr(metadata.partition_expr.as_deref())?.map(Into::into);
@@ -230,7 +230,7 @@ pub(crate) async fn write_merged_series_index(
             indexer.abort().await;
             return Ok(None);
         };
-        if let Some((region_id, expires_at_millis)) = expires {
+        if let Some(expires_at_millis) = expires_at_millis {
             ensure_not_expired(region_id, expires_at_millis)?;
         }
         new_index.partition_expr = scope;
@@ -263,7 +263,7 @@ pub(crate) async fn write_merged_series_index(
         indexer.abort().await;
         return Ok(None);
     };
-    if let Some((region_id, expires_at_millis)) = expires {
+    if let Some(expires_at_millis) = expires_at_millis {
         ensure_not_expired(region_id, expires_at_millis)?;
     }
     new_index.partition_expr = scope;
