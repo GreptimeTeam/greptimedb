@@ -888,11 +888,11 @@ pub(super) fn parameters_to_scalar_values(
                         ScalarValue::IntervalDayTime(
                             data.map(|i| {
                                 if i.months != 0 || i.microseconds % 1000 != 0 {
-                                    Err(mismatch(st))
-                                } else {
-                                    Ok(IntervalDayTime::new(i.days, (i.microseconds / 1000) as i32)
-                                        .into())
+                                    return Err(mismatch(st));
                                 }
+                                let millis = i32::try_from(i.microseconds / 1000)
+                                    .map_err(|_| numeric_out_of_range_error(i.to_postgres()))?;
+                                Ok(IntervalDayTime::new(i.days, millis).into())
                             })
                             .transpose()?,
                         )
@@ -2195,6 +2195,8 @@ mod test {
             (T::INTERVAL, interval(IntervalUnit::YearMonth), "1 mon 1 day", Err(MISMATCH)),
             (T::INTERVAL, interval(IntervalUnit::DayTime), "2 days 00:00:00.003", Ok(V::IntervalDayTime(Some(IntervalDayTime::new(2, 3).into())))),
             (T::INTERVAL, interval(IntervalUnit::DayTime), "00:00:00.000001", Err(MISMATCH)),
+            (T::INTERVAL, interval(IntervalUnit::DayTime), "1000:00:00", Err(OUT_OF_RANGE)),
+            (T::INTERVAL, interval(IntervalUnit::DayTime), "-1000:00:00", Err(OUT_OF_RANGE)),
             (T::INTERVAL, Some(D::Int32), "1 day", Err(MISMATCH)),
             // Integer and string arrays.
             (T::INT4_ARRAY, Some(list(D::Int32)), "{1,NULL}", Ok(V::List(V::new_list(&[V::Int32(Some(1)), V::Int32(None)], &ArrowDataType::Int32, true)))),
