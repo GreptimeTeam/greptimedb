@@ -64,7 +64,7 @@ use flow::{
 };
 use frontend::frontend::Frontend;
 use frontend::instance::builder::FrontendBuilder;
-use frontend::server::Services;
+use frontend_server::FrontendServerBuilder;
 use meta_srv::metasrv::{FLOW_ID_SEQ, TABLE_ID_SEQ};
 use plugins::PluginOptions;
 use plugins::frontend::context::{
@@ -768,7 +768,7 @@ impl StartCommand {
             .set_handler(weak_grpc_handler)
             .await;
 
-        let servers = Services::new(opts, fe_instance.clone(), plugins.clone())
+        let servers = FrontendServerBuilder::new(opts, fe_instance.clone(), plugins.clone())
             .build()
             .context(error::StartFrontendSnafu)?;
 

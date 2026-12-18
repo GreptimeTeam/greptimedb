@@ -486,15 +486,18 @@ impl ManifestObjectStore {
         .fail()
     }
 
-    /// Save the checkpoint manifest file.
+    /// Publishes a checkpoint directly for storage tests.
+    #[cfg(test)]
     pub(crate) async fn save_checkpoint(
         &self,
         version: ManifestVersion,
         bytes: &[u8],
     ) -> Result<()> {
-        self.checkpoint_storage
-            .save_checkpoint(version, bytes)
-            .await
+        let checkpoint = self
+            .checkpoint_storage
+            .prepare_checkpoint(version, bytes.to_vec())
+            .await?;
+        self.checkpoint_storage.publish_checkpoint(checkpoint).await
     }
 
     /// Load the latest checkpoint.
@@ -643,7 +646,7 @@ impl ManifestObjectStore {
             .map(|v| v.to_vec())
     }
 
-    #[cfg(test)]
+    /// Returns the checkpoint storage for this manifest.
     pub(crate) fn checkpoint_storage(&self) -> &CheckpointStorage<CheckpointTracker> {
         &self.checkpoint_storage
     }

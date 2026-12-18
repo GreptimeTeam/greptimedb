@@ -2817,8 +2817,8 @@ pub async fn test_declare_fetch_close_cursor(store_type: StorageType) {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sql_batcher_alignment() {
     use common_telemetry::{dump_metrics, info, init_default_ut_logging};
-    use frontend::server::Services;
     use frontend::service_config::BatcherOptions;
+    use frontend_server::FrontendServerBuilder;
     use servers::batcher::BatchingProtocol;
     use servers::mysql::server::MYSQL_SERVER;
     use tests_integration::standalone::GreptimeDbStandaloneBuilder;
@@ -2856,9 +2856,10 @@ async fn test_sql_batcher_alignment() {
         opts.grpc.bind_addr = "127.0.0.1:0".into();
         opts.mysql.addr = "127.0.0.1:0".into();
         opts.postgres.addr = "127.0.0.1:0".into();
-        let mut servers = Services::new(opts, instance.fe_instance().clone(), Default::default())
-            .build()
-            .unwrap();
+        let mut servers =
+            FrontendServerBuilder::new(opts, instance.fe_instance().clone(), Default::default())
+                .build()
+                .unwrap();
         servers.start_all().await.unwrap();
         let mysql_url = format!("mysql://{}/public", servers.addr(MYSQL_SERVER).unwrap());
         let mut mysql = MySqlConnection::connect(&mysql_url).await.unwrap();
@@ -3001,8 +3002,8 @@ async fn test_sql_batcher_alignment() {
 async fn test_postgres_copy_in_with_batching() {
     use bytes::Bytes;
     use common_telemetry::{dump_metrics, init_default_ut_logging};
-    use frontend::server::Services;
     use frontend::service_config::BatcherOptions;
+    use frontend_server::FrontendServerBuilder;
     use futures::SinkExt;
     use servers::batcher::BatchingProtocol;
     use tests_integration::standalone::GreptimeDbStandaloneBuilder;
@@ -3049,9 +3050,10 @@ async fn test_postgres_copy_in_with_batching() {
         opts.http.addr = "127.0.0.1:0".into();
         opts.grpc.bind_addr = "127.0.0.1:0".into();
         opts.postgres.addr = "127.0.0.1:0".into();
-        let mut servers = Services::new(opts, instance.fe_instance().clone(), Default::default())
-            .build()
-            .unwrap();
+        let mut servers =
+            FrontendServerBuilder::new(opts, instance.fe_instance().clone(), Default::default())
+                .build()
+                .unwrap();
         servers.start_all().await.unwrap();
         let (pg, connection) = tokio_postgres::connect(
             &format!(
@@ -3106,7 +3108,7 @@ async fn test_postgres_copy_in_with_batching() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_create_partitioned_on_value_column_rejected() {
     use common_telemetry::init_default_ut_logging;
-    use frontend::server::Services;
+    use frontend_server::FrontendServerBuilder;
     use tests_integration::standalone::GreptimeDbStandaloneBuilder;
 
     init_default_ut_logging();
@@ -3118,9 +3120,10 @@ async fn test_create_partitioned_on_value_column_rejected() {
     opts.grpc.bind_addr = "127.0.0.1:0".into();
     opts.mysql.addr = "127.0.0.1:0".into();
     opts.postgres.addr = "127.0.0.1:0".into();
-    let mut servers = Services::new(opts, instance.fe_instance().clone(), Default::default())
-        .build()
-        .unwrap();
+    let mut servers =
+        FrontendServerBuilder::new(opts, instance.fe_instance().clone(), Default::default())
+            .build()
+            .unwrap();
     servers.start_all().await.unwrap();
     let (pg, connection) = tokio_postgres::connect(
         &format!(
