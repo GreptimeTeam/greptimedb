@@ -610,7 +610,7 @@ impl SeriesBlock {
         for &index in &self.active {
             let name = &tags[index].1;
             let column = &self.builders[self.slots[index]];
-            let Some((min, max)) = column.bounds() else {
+            let Some((min, max)) = column.bounds()? else {
                 continue;
             };
             let null_count = column.null_count(self.tsids.len()) as u32;
