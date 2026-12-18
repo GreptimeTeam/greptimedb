@@ -1140,47 +1140,55 @@ impl NativeNode {
                 .any(|child| child.any(predicate))
     }
 
+    /// This node with every input leaf replaced by `f(leaf, input)`, called in [`Self::inputs`]
+    /// order.
+    pub fn map_inputs(
+        &self,
+        f: &mut impl FnMut(&NativeNode, &BoundInput) -> NativeNode,
+    ) -> NativeNode {
+        if let NativeExpr::Input(input) = &self.expr {
+            return f(self, input);
+        }
+        let children = self
+            .expr
+            .children()
+            .into_iter()
+            .map(|child| child.map_inputs(f))
+            .collect();
+        NativeNode {
+            expr: self.expr.with_children(children),
+            output: self.output.clone(),
+        }
+    }
+
     /// This node with the time unit of every input leaf set to `units[source_index]`; a leaf whose
     /// index `units` does not reach keeps its unit.
     pub fn with_input_time_units(&self, units: &[RawTimeUnit]) -> NativeNode {
-        let expr = match &self.expr {
-            NativeExpr::Input(input) => NativeExpr::Input(BoundInput {
-                time_unit: units
+        self.map_inputs(&mut |leaf, input| {
+            leaf.with_time_unit(
+                input,
+                units
                     .get(input.source_index)
                     .copied()
                     .unwrap_or(input.time_unit),
-                ..input.clone()
-            }),
-            expr => expr.with_children(
-                expr.children()
-                    .into_iter()
-                    .map(|child| child.with_input_time_units(units))
-                    .collect(),
-            ),
-        };
-        NativeNode {
-            expr,
-            output: self.output.clone(),
-        }
+            )
+        })
     }
 
     /// This node with the time units of its input leaves taken from `units` in [`Self::inputs`]
     /// order; a leaf `units` does not reach keeps its unit.
     pub fn with_leaf_time_units(&self, units: &mut dyn Iterator<Item = RawTimeUnit>) -> NativeNode {
-        let expr = match &self.expr {
-            NativeExpr::Input(input) => NativeExpr::Input(BoundInput {
-                time_unit: units.next().unwrap_or(input.time_unit),
+        self.map_inputs(&mut |leaf, input| {
+            leaf.with_time_unit(input, units.next().unwrap_or(input.time_unit))
+        })
+    }
+
+    fn with_time_unit(&self, input: &BoundInput, time_unit: RawTimeUnit) -> NativeNode {
+        NativeNode {
+            expr: NativeExpr::Input(BoundInput {
+                time_unit,
                 ..input.clone()
             }),
-            expr => expr.with_children(
-                expr.children()
-                    .into_iter()
-                    .map(|child| child.with_leaf_time_units(units))
-                    .collect(),
-            ),
-        };
-        NativeNode {
-            expr,
             output: self.output.clone(),
         }
     }
@@ -1484,65 +1492,15 @@ fn single_source_metric(
     node: &NativeNode,
     source_metrics: &[Option<Arc<str>>],
 ) -> Option<Arc<str>> {
-    let mut pending = vec![node];
-    let mut metric: Option<&Arc<str>> = None;
-    while let Some(node) = pending.pop() {
-        match &node.expr {
-            NativeExpr::Input(input) => {
-                let bound = source_metrics.get(input.source_index)?.as_ref()?;
-                match metric {
-                    None => metric = Some(bound),
-                    Some(seen) if seen == bound => {}
-                    Some(_) => return None,
-                }
-            }
-            NativeExpr::Scalar(_) | NativeExpr::EvalTime { .. } => {}
-            NativeExpr::Instant { input, .. }
-            | NativeExpr::Window { input, .. }
-            | NativeExpr::Map { input, .. }
-            | NativeExpr::Timestamp { input }
-            | NativeExpr::VectorOf { input }
-            | NativeExpr::Merge { input }
-            | NativeExpr::Aggregate { input, .. }
-            | NativeExpr::Vector { input, .. }
-            | NativeExpr::ScalarOf { input } => pending.push(input),
-            NativeExpr::ParameterizedMap {
-                input, parameters, ..
-            }
-            | NativeExpr::ParameterizedHistogram {
-                input, parameters, ..
-            } => {
-                pending.push(input);
-                pending.extend(parameters.iter());
-            }
-            NativeExpr::ParameterizedTopK {
-                input, parameter, ..
-            } => {
-                pending.push(input);
-                pending.push(parameter);
-            }
-            NativeExpr::ParameterizedAggregate {
-                input, parameter, ..
-            }
-            | NativeExpr::ParameterizedWindow {
-                input, parameter, ..
-            } => {
-                pending.push(input);
-                pending.push(parameter);
-            }
-            NativeExpr::Binary { left, right, .. }
-            | NativeExpr::Set { left, right, .. }
-            | NativeExpr::Info {
-                base: left,
-                info: right,
-                ..
-            } => {
-                pending.push(left);
-                pending.push(right);
-            }
-        }
-    }
-    metric.cloned()
+    let mut metrics = node.inputs().into_iter().map(|input| {
+        source_metrics
+            .get(input.source_index)
+            .and_then(Option::as_ref)
+    });
+    let metric = metrics.next()??;
+    metrics
+        .all(|bound| bound == Some(metric))
+        .then(|| Arc::clone(metric))
 }
 
 /// The one metric name every series `node` hands over carries, followed only through nodes that
