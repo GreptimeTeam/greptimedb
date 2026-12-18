@@ -1284,7 +1284,6 @@ mod test {
         );
     }
 
-    /// Opens the physical region and returns whether the logical region is there.
     async fn open_finds_logical_region(
         env: &TestEnv,
         physical_region_id: RegionId,
@@ -1517,14 +1516,8 @@ mod test {
             .unwrap();
         let options = vec![(SKIP_WAL_KEY.to_string(), "false".to_string())];
         assert!(
-            open_finds_logical_region(
-                &env,
-                physical_region_id,
-                env.default_logical_region_id(),
-                options,
-                true
-            )
-            .await
+            open_finds_logical_region(&env, physical_region_id, logical_region_id, options, true)
+                .await
         );
     }
 

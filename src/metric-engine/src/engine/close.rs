@@ -76,12 +76,15 @@ impl MetricEngineInner {
         // between. The close then releases the region's WAL only up to its flushed entry id, so
         // unflushed rows that are in a WAL are kept; a region without a WAL loses them, as on any
         // close of a region that cannot flush.
-        let data_region = self.mito.find_region(data_region_id);
-        let data_region_closed = data_region.is_none();
-        // Read before the close, which drops the region and its memtables.
-        let rows_skip_wal = !flush_on_close
-            && (data_region.is_some_and(|region| region.skip_wal())
-                || self.mito.has_skip_wal_writes(data_region_id));
+        // Read before the close, which drops the region and its memtables. The block drops the
+        // handle of the region, so it doesn't outlive the close.
+        let (data_region_closed, rows_skip_wal) = {
+            let data_region = self.mito.find_region(data_region_id);
+            let rows_skip_wal = !flush_on_close
+                && (data_region.as_ref().is_some_and(|region| region.skip_wal())
+                    || self.mito.has_skip_wal_writes(data_region_id));
+            (data_region.is_none(), rows_skip_wal)
+        };
         self.mito
             .handle_request(
                 data_region_id,
