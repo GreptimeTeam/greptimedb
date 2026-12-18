@@ -7309,12 +7309,6 @@ async fn distributed_native_promql_canonical_merge_over_partitioned_table() {
     );
 }
 
-/// `rows` ordered by timestamp and then by host, the order the expectations are written in.
-fn sorted_rows(mut rows: Vec<(i64, String, f64)>) -> Vec<(i64, String, f64)> {
-    rows.sort_by(|left, right| (left.0, left.1.as_str()).cmp(&(right.0, right.1.as_str())));
-    rows
-}
-
 /// The rows of the disjoint fixture, inserted into the logical tables `{prefix}_a` and
 /// `{prefix}_b`. Both hosts carry the same shape and land in different partitions.
 fn disjoint_fixture_inserts(prefix: &str) -> String {
