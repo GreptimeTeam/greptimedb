@@ -230,7 +230,7 @@ pub(crate) type SharedCharge = Arc<ChargeGuard>;
 /// See [`write_queue`](crate::write_queue) for the accounting model and the
 /// over- and under-reporting boundaries of this estimate.
 #[derive(Debug)]
-#[must_use = "dropping this estimate releases its shared charges and discards the exclusive-byte valuation"]
+#[must_use = "dropping this value discards its exclusive-byte valuation and releases any shared guards it still owns"]
 pub(crate) enum RecordCharge {
     /// The caller can account for every retained allocation of this record.
     Estimated {
@@ -1413,6 +1413,7 @@ pub(crate) mod tests {
     /// moment it is dropped, so a test can check whether the shared charge
     /// covering it was still reserved.
     struct BudgetProbePayload {
+        data: Vec<u8>,
         budget: MemoryBudget,
         dropped: Arc<AtomicBool>,
         expected_retained_bytes: u64,
@@ -1420,7 +1421,7 @@ pub(crate) mod tests {
 
     impl AsRef<[u8]> for BudgetProbePayload {
         fn as_ref(&self) -> &[u8] {
-            &[]
+            &self.data
         }
     }
 
@@ -1443,6 +1444,7 @@ pub(crate) mod tests {
         let ledger = MemoryBudget::new(u64::MAX, 10);
         let dropped = Arc::new(AtomicBool::new(false));
         let payload = Bytes::from_owner(BudgetProbePayload {
+            data: Vec::new(),
             budget: ledger.clone(),
             dropped: Arc::clone(&dropped),
             expected_retained_bytes: 50,
@@ -1468,6 +1470,55 @@ pub(crate) mod tests {
         assert_eq!(
             Record::new(init).unwrap_err(),
             RecordInitError::RegionMismatch
+        );
+
+        // The payload dropped while its shared charge was still reserved, and
+        // the consumed guard released the budget only afterwards.
+        assert!(dropped.load(Ordering::SeqCst));
+        assert_eq!(ledger.retained_bytes(), 0);
+        assert_eq!(ledger.retained_records(), 0);
+    }
+
+    #[test]
+    fn test_record_new_drops_request_before_releasing_shared_charge_on_deadline_overflow() {
+        const ROWS: usize = 3;
+        let region_id = RegionId::new(TEST_TABLE_ID, 1);
+        let mut request = bulk_insert_request_with_ipc(region_id, ROWS);
+        let payload = bulk_payload(&request).to_vec();
+        let ledger = MemoryBudget::new(u64::MAX, 10);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let probe_payload = Bytes::from_owner(BudgetProbePayload {
+            data: payload,
+            budget: ledger.clone(),
+            dropped: Arc::clone(&dropped),
+            expected_retained_bytes: 50,
+        });
+        let Some(Body::BulkInsert(bulk)) = &mut request.body else {
+            panic!("fixture built a bulk insert request");
+        };
+        let Some(bulk_insert_request::Body::ArrowIpc(ipc)) = &mut bulk.body else {
+            panic!("fixture built an arrow ipc body");
+        };
+        ipc.payload = probe_payload.clone();
+        drop(probe_payload);
+
+        let mut init = record_init_for(
+            request,
+            RecordCharge::Estimated {
+                exclusive_bytes: 10,
+                // The passed charge is the guard's only owner. An extra clone
+                // would keep the reservation alive and hide a wrong order.
+                shared: vec![Arc::new(ledger.reserve(50).unwrap())],
+            },
+            Duration::MAX,
+        );
+        init.attribution = tracked_attribution(ROWS);
+        assert_eq!(ledger.retained_bytes(), 50);
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        assert_eq!(
+            Record::new(init).unwrap_err(),
+            RecordInitError::DeadlineOverflow
         );
 
         // The payload dropped while its shared charge was still reserved, and
@@ -2097,6 +2148,7 @@ pub(crate) mod tests {
         let ledger = MemoryBudget::new(u64::MAX, 10);
         let dropped = Arc::new(AtomicBool::new(false));
         let payload = Bytes::from_owner(BudgetProbePayload {
+            data: Vec::new(),
             budget: ledger.clone(),
             dropped: Arc::clone(&dropped),
             expected_retained_bytes: 50,
@@ -2205,6 +2257,7 @@ pub(crate) mod tests {
         let ledger = MemoryBudget::new(u64::MAX, 10);
         let dropped = Arc::new(AtomicBool::new(false));
         let payload = Bytes::from_owner(BudgetProbePayload {
+            data: Vec::new(),
             budget: ledger.clone(),
             dropped: Arc::clone(&dropped),
             // The shared guard and the request charge are still reserved when
@@ -2278,18 +2331,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_take_unmeasurable_exclusive_estimate() {
-        let ledger = MemoryBudget::new(u64::MAX, 10);
-        let shared = Arc::new(ledger.reserve(50).unwrap());
         let mut record = record_with_charge(RecordCharge::Unmeasurable);
-        // `RecordCharge::Unmeasurable` carries no shared guards through
-        // `RecordInit`; attach one directly to the request ownership unit so
-        // this test also verifies that taking the estimate leaves that unit
-        // and its shared-guard lifecycle untouched.
-        record
-            .request
-            .as_mut()
-            .expect("record owns its request")
-            .shared = shared_guard_vec(&shared);
         let request_weak = Arc::downgrade(
             &record
                 .request
@@ -2297,45 +2339,40 @@ pub(crate) mod tests {
                 .expect("record owns its request")
                 .request,
         );
+        assert!(record.request.is_some());
+        assert_eq!(request_weak.strong_count(), 1);
         assert_eq!(record.exclusive_bytes(), None);
-        assert_eq!(record.shared_charges().len(), 1);
-        assert_eq!(Arc::strong_count(&shared), 2);
-        assert_eq!(ledger.retained_bytes(), 50);
 
         let estimate = record
             .take_exclusive_estimate()
             .expect("record holds an unmeasurable estimate");
         assert!(matches!(estimate, RecordCharge::Unmeasurable));
-        assert!(record.take_exclusive_estimate().is_none());
 
-        // Taking the estimate leaves the request, its shared guard and the
-        // ledger unchanged; dropping the returned estimate releases nothing.
+        // Taking the estimate leaves request ownership intact, and dropping
+        // the returned estimate releases nothing.
+        assert!(record.request.is_some());
         assert_eq!(request_weak.strong_count(), 1);
         assert!(request_weak.upgrade().is_some());
-        assert_eq!(record.shared_charges().len(), 1);
-        assert_eq!(Arc::strong_count(&shared), 2);
-        assert_eq!(ledger.retained_bytes(), 50);
         assert_eq!(record.exclusive_bytes(), None);
+        assert!(record.take_exclusive_estimate().is_none());
 
         drop(estimate);
+        assert!(record.request.is_some());
         assert_eq!(request_weak.strong_count(), 1);
-        assert_eq!(Arc::strong_count(&shared), 2);
-        assert_eq!(ledger.retained_bytes(), 50);
 
-        // The request ownership unit, including its shared guard, can still be
-        // transferred and drops in the normal order.
+        // The request can still be transferred through the normal ownership
+        // path.
+        let ledger = MemoryBudget::new(u64::MAX, 10);
         let retained = record.retain_request(ledger.reserve(1).unwrap()).unwrap();
-        assert!(record.shared_charges().is_empty());
-        assert_eq!(ledger.retained_bytes(), 51);
+        assert!(record.request.is_none());
+        assert_eq!(ledger.retained_bytes(), 1);
         drop(record);
-        assert_eq!(ledger.retained_bytes(), 51);
+        assert_eq!(ledger.retained_bytes(), 1);
         assert_eq!(request_weak.strong_count(), 1);
         drop(retained);
         assert_eq!(request_weak.strong_count(), 0);
-        assert_eq!(Arc::strong_count(&shared), 1);
-        assert_eq!(ledger.retained_bytes(), 50);
-        drop(shared);
         assert_eq!(ledger.retained_bytes(), 0);
+        assert_eq!(ledger.retained_records(), 0);
     }
 
     #[test]

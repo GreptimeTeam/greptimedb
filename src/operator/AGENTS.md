@@ -30,14 +30,8 @@ It must not depend on `write_dispatcher` or `write_queue`.
 
 ## Write queue foundation
 
-`write_queue` declares `ledger`, `state`, `settlement` and `record` as a
-foundation layer; the completion and admission layers are not present yet.
-Dependencies point one way: `record` depends on `ledger` and the
-`write_request` row attribution, while future completion and admission layers
-depend on `record` and `settlement`. `write_queue` must not depend on
-`write_dispatcher`; request facts shared by the queue and the dispatcher live
-in `write_request`.
-See `write_queue.rs` for the accounting and settlement contracts.
+Queue-specific ownership, accounting and settlement contracts live in
+`write_queue.rs`; shared request facts remain in `write_request`.
 
 ## Change coupling
 
