@@ -37,6 +37,7 @@ use crate::cache::write_cache::{NarthexUpload, WriteCacheRef};
 use crate::error::{ComputeArrowSnafu, InvalidRecordBatchSnafu, Result};
 use crate::metrics::SERIES_INDEX_BUILD_ELAPSED;
 use crate::read::FlatSource;
+use crate::series_index::artifact_writer;
 use crate::series_index::columnar::reader::ColumnarReader;
 use crate::series_index::columnar::writer::{MergeCursor, timestamp_values};
 use crate::series_index::columnar::{ColumnarSeriesFormat, invalid, require};
@@ -265,7 +266,9 @@ pub async fn write_narthex_pair(
         use_file_sequence,
         context: SstWriteContext::default(),
     };
-    match write_samples_inner(target, metadata, source, options).await {
+    match artifact_writer::measure_pair(write_samples_inner(target, metadata, source, options))
+        .await
+    {
         Ok((mut samples, Some(index))) if samples.len() == 1 => Ok((samples.remove(0), index)),
         Ok(_) => crate::error::InvalidRequestSnafu {
             region_id,
@@ -465,9 +468,10 @@ async fn write_samples_inner(
                 None => batch,
             };
             if let Some(index) = &mut index {
-                index.writer.write(&batch).await?;
+                artifact_writer::component(artifact_writer::SERIES, index.writer.write(&batch))
+                    .await?;
             }
-            writer.write(&batch).await?;
+            artifact_writer::component(artifact_writer::SAMPLES, writer.write(&batch)).await?;
             series_indexes.update_flat(&batch).await;
         }
         Ok(())
@@ -485,16 +489,17 @@ async fn write_samples_inner(
         writer.abort().await?;
         return Ok(Default::default());
     }
-    let (file_size, meta) = match writer.finish().await {
-        Ok(result) => result,
-        Err(error) => {
-            series_indexes.abort().await;
-            if let Some(index) = index {
-                let _ = index.writer.abort().await;
+    let (file_size, meta) =
+        match artifact_writer::component(artifact_writer::SAMPLES, writer.finish()).await {
+            Ok(result) => result,
+            Err(error) => {
+                series_indexes.abort().await;
+                if let Some(index) = index {
+                    let _ = index.writer.abort().await;
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
-    };
+        };
     let unit = metadata.time_index_type().unit();
     let time_range = (
         common_time::Timestamp::new(lower, unit),
@@ -518,7 +523,9 @@ async fn write_samples_inner(
     }
     let index = match index {
         Some(index) => {
-            let mut file = index.finish(time_range).await?;
+            let mut file =
+                artifact_writer::component(artifact_writer::SERIES, index.finish(time_range))
+                    .await?;
             series_indexes.finish().await.apply_to(&mut file)?;
             Some(file)
         }

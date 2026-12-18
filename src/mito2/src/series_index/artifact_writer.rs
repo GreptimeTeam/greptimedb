@@ -56,6 +56,7 @@ pub(super) struct Outputs {
 }
 impl Outputs {
     pub(super) async fn open(&mut self, path: String) -> Result<()> {
+        let output_start = std::time::Instant::now();
         require(self.active.is_none(), "artifact output already open")?;
         let path = if self.upload.is_some() {
             WriteCache::narthex_stage(&path)
@@ -82,9 +83,11 @@ impl Outputs {
             .await
             .context(JoinSnafu)??,
         );
+        add_elapsed(OPEN, output_start.elapsed());
         Ok(())
     }
     pub(super) async fn write(&mut self, bytes: Vec<u8>) -> Result<()> {
+        let output_start = std::time::Instant::now();
         self.active
             .as_mut()
             .and_then(|f| f.writer.as_mut())
@@ -92,9 +95,11 @@ impl Outputs {
             .write(Bytes::from(bytes))
             .await
             .context(OpenDalSnafu)?;
+        add_elapsed(WRITE, output_start.elapsed());
         Ok(())
     }
     pub(super) async fn close(&mut self, kind: FileType) -> Result<()> {
+        let output_start = std::time::Instant::now();
         let file = self
             .active
             .as_mut()
@@ -111,6 +116,7 @@ impl Outputs {
             upload.upload_closed(path, kind).await?;
         }
         self.active = None;
+        add_elapsed(CLOSE, output_start.elapsed());
         Ok(())
     }
     pub(crate) async fn commit(&mut self) {
@@ -183,9 +189,93 @@ impl Drop for Outputs {
     }
 }
 
+pub(crate) const SERIES: usize = 0;
+pub(crate) const SAMPLES: usize = 1;
+const OPEN: usize = 2;
+const WRITE: usize = 3;
+const CLOSE: usize = 4;
+
+// Scoped to the FE's single pair future. Concurrent uploads have independent clocks.
+tokio::task_local! {
+    static PAIR_CLOCK: std::cell::Cell<[std::time::Duration; 5]>;
+}
+fn add_elapsed(slot: usize, elapsed: std::time::Duration) {
+    let _ = PAIR_CLOCK.try_with(|clock| {
+        let mut times = clock.get();
+        times[slot] += elapsed;
+        clock.set(times);
+    });
+}
+fn io_time() -> std::time::Duration {
+    PAIR_CLOCK
+        .try_with(|clock| clock.get()[OPEN..].iter().sum())
+        .unwrap_or_default()
+}
+pub(crate) async fn component<T>(slot: usize, work: impl Future<Output = T>) -> T {
+    let io_start = io_time();
+    let start = std::time::Instant::now();
+    let result = work.await;
+    add_elapsed(
+        slot,
+        start
+            .elapsed()
+            .saturating_sub(io_time().saturating_sub(io_start)),
+    );
+    result
+}
+pub(crate) async fn measure_pair<T>(work: impl Future<Output = T>) -> T {
+    static SECONDS: std::sync::LazyLock<prometheus::HistogramVec> =
+        std::sync::LazyLock::new(|| {
+            prometheus::register_histogram_vec!(
+                "greptime_narthex_pair_stage_seconds",
+                "FE pair wall time. Component times exclude nested output calls.",
+                &["stage"],
+                prometheus::exponential_buckets(0.00001, 2.0, 24).unwrap()
+            )
+            .unwrap()
+        });
+    PAIR_CLOCK
+        .scope(Default::default(), async move {
+            let start = std::time::Instant::now();
+            let value = work.await;
+            let elapsed = start.elapsed();
+            let times = PAIR_CLOCK.with(|clock| clock.get());
+            for (stage, duration) in ["series", "samples", "open", "write", "close"]
+                .into_iter()
+                .zip(times)
+            {
+                SECONDS
+                    .with_label_values(&[stage])
+                    .observe(duration.as_secs_f64());
+            }
+            SECONDS
+                .with_label_values(&["total"])
+                .observe(elapsed.as_secs_f64());
+            value
+        })
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pair_io_times_are_isolated_across_interleaved_futures() {
+        use std::time::Duration;
+        let measure = |ms| {
+            measure_pair(async move {
+                assert_eq!(io_time(), Duration::ZERO);
+                add_elapsed(WRITE, Duration::from_millis(ms));
+                tokio::task::yield_now().await;
+                assert_eq!(io_time(), Duration::from_millis(ms));
+            })
+        };
+        tokio::join!(measure(3), measure(7));
+        // Ordinary single-output writes can run outside the pair scope.
+        add_elapsed(OPEN, Duration::from_secs(1));
+        assert_eq!(io_time(), Duration::ZERO);
+    }
 
     #[tokio::test]
     async fn test_abort_removes_narthex_directory() {
