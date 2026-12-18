@@ -4249,7 +4249,7 @@ mod tests {
         let footer = reader.metadata().await.unwrap();
         for key in [
             "greptime-fulltext-index-bloom-v2-1",
-            "greptime-fulltext-index-v1-2",
+            "greptime-fulltext-index-native-v1-2",
         ] {
             assert!(
                 footer
@@ -4336,8 +4336,8 @@ mod tests {
         assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 2);
         assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 100);
 
-        // Test 2: Tantivy blobs no longer prune, so every row group is kept. This
-        // is the form `matches(text_tantivy, 'lazy')` is planned into.
+        // Test 2: Native postings prune the tantivy-backend column. This is the
+        // form `matches(text_tantivy, 'lazy')` is planned into.
         let preds = vec![Expr::ScalarFunction(ScalarFunction {
             args: vec![
                 datafusion::functions::string::expr_fn::lower(col("text_tantivy")),
@@ -4376,9 +4376,13 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        assert!(fulltext_applier.is_none());
-        assert_eq!(selection.row_group_count(), 4);
-        assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 0);
+        // RG 2 and RG 3 hold "lazy dog".
+        assert!(fulltext_applier.is_some());
+        assert_eq!(selection.row_group_count(), 2);
+        assert_eq!(50, selection.get(2).unwrap().row_count());
+        assert_eq!(50, selection.get(3).unwrap().row_count());
+        assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 2);
+        assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 100);
     }
 
     /// Builds the fulltext bloom applier for `preds` and returns the row groups the reader

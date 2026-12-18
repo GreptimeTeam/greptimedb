@@ -1,0 +1,8 @@
+name = "fulltext_native_upgrade"
+reason = "Verify tantivy-backend fulltext SSTs written by older binaries return every matching row after upgrade, alone, mixed with SSTs carrying the native index written by the current binary, and after compaction rewrites them into one native-indexed SST."
+introduced_by = "feat(fulltext): write and read native term postings"
+topologies = ["distributed", "standalone"]
+from_range = [">=v1.2.0"]
+to_range = ["*"]
+features = ["table", "sst", "fulltext"]
+owner = "storage"

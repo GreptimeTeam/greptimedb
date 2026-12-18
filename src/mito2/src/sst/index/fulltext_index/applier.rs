@@ -25,11 +25,14 @@ use datatypes::schema::{FulltextBackend, FulltextOptions};
 use index::bloom_filter::applier::{BloomFilterApplier, InListPredicate};
 use index::bloom_filter::reader::{BloomFilterReadMetrics, BloomFilterReaderImpl};
 use index::fulltext_index::Config;
+use index::fulltext_index::error::{Error as IndexError, Result as IndexResult};
+use index::fulltext_index::native::NativeIndexReader;
 use index::target::IndexTarget;
 use object_store::ObjectStore;
 use puffin::puffin_manager::cache::PuffinMetadataCacheRef;
 use puffin::puffin_manager::file_key::PuffinFileKey;
 use puffin::puffin_manager::{GuardWithMetadata, PuffinManager, PuffinReader};
+use roaring::RoaringBitmap;
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadata;
 use store_api::region_request::PathType;
@@ -37,7 +40,7 @@ use store_api::region_request::PathType;
 use crate::access_layer::{RegionFilePathFactory, WriteCachePathProvider};
 use crate::cache::file_cache::{FileCacheRef, FileType, IndexKey};
 use crate::cache::index::bloom_filter_index::{
-    BloomFilterIndexCacheRef, CachedBloomFilterIndexBlobReader, Tag,
+    BloomFilterIndexCacheRef, CachedBloomFilterIndexBlobReader, CachedFulltextNativeReader, Tag,
 };
 use crate::error::{
     ApplyBloomFilterIndexSnafu, ApplyFulltextIndexSnafu, MetadataSnafu, PuffinBuildReaderSnafu,
@@ -46,8 +49,8 @@ use crate::error::{
 use crate::metrics::INDEX_APPLY_ELAPSED;
 use crate::sst::file::RegionIndexId;
 use crate::sst::index::column::fulltext_target_options;
-use crate::sst::index::fulltext_index::INDEX_BLOB_TYPE_BLOOM;
 use crate::sst::index::fulltext_index::applier::builder::{FulltextRequest, OrBranchLeaf};
+use crate::sst::index::fulltext_index::{INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_NATIVE};
 use crate::sst::index::puffin_manager::{
     PuffinManagerFactory, SstPuffinBlob, SstPuffinManager, SstPuffinReader,
 };
@@ -230,10 +233,9 @@ impl FulltextIndexApplier {
         else {
             return false;
         };
-        // JSON path hints can change backend, case sensitivity, and analyzer.
-        expected.backend == actual.backend
-            && expected.case_sensitive == actual.case_sensitive
-            && (expected.backend == FulltextBackend::Bloom || expected.analyzer == actual.analyzer)
+        // JSON path hints can change backend and case sensitivity. Neither index
+        // depends on the analyzer.
+        expected.backend == actual.backend && expected.case_sensitive == actual.case_sensitive
     }
 }
 
@@ -265,7 +267,9 @@ impl FulltextIndexApplier {
     ) -> Result<Option<Vec<(usize, Vec<Range<usize>>)>>> {
         let apply_start = Instant::now();
 
-        let (input, mut output) = Self::init_coarse_output(row_groups);
+        let mut file_rows = 0;
+        let (input, mut output) =
+            Self::init_coarse_output(row_groups.inspect(|(len, _)| file_rows += len));
         let mut applied = false;
 
         for (target, request) in requests.iter() {
@@ -277,8 +281,23 @@ impl FulltextIndexApplier {
                 continue;
             }
 
-            applied |= self
-                .apply_coarse_one_column(
+            let native = self
+                .expected_options
+                .get(target)
+                .is_some_and(|options| options.backend == FulltextBackend::Tantivy);
+            applied |= if native {
+                self.apply_native_one_column(
+                    file_id,
+                    file_size_hint,
+                    file_rows,
+                    target,
+                    request,
+                    &mut output,
+                    metrics.as_deref_mut(),
+                )
+                .await?
+            } else {
+                self.apply_coarse_one_column(
                     file_id,
                     file_size_hint,
                     target,
@@ -286,7 +305,8 @@ impl FulltextIndexApplier {
                     &mut output,
                     metrics.as_deref_mut(),
                 )
-                .await?;
+                .await?
+            };
         }
 
         if !applied {
@@ -369,6 +389,118 @@ impl FulltextIndexApplier {
             .context(ApplyBloomFilterIndexSnafu)?;
 
         Ok(true)
+    }
+
+    /// Narrows `output` to the rows the target's native postings allow. Returns
+    /// `false` without pruning when the SST has no usable native blob for it.
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_native_one_column(
+        &self,
+        file_id: RegionIndexId,
+        file_size_hint: Option<u64>,
+        file_rows: usize,
+        target: &IndexTarget,
+        request: &FulltextRequest,
+        output: &mut [(usize, Vec<Range<usize>>)],
+        metrics: Option<&mut FulltextIndexApplyMetrics>,
+    ) -> Result<bool> {
+        let blob_key = format!("{INDEX_BLOB_TYPE_NATIVE}-{}", target.encode());
+        // Files written before the native index, or whose data did not fit it,
+        // have no such blob; they are scanned without pruning.
+        let Some((file_key, blob)) = self
+            .index_source
+            .blob(file_id, &blob_key, file_size_hint, metrics)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let source = blob.reader().await.context(PuffinBuildReaderSnafu)?;
+        let rows = match &self.bloom_filter_index_cache {
+            Some(cache) => {
+                let blob_size = source
+                    .metadata()
+                    .await
+                    .context(MetadataSnafu)?
+                    .content_length;
+                let source = CachedFulltextNativeReader::new(
+                    file_key,
+                    target.clone(),
+                    blob_size,
+                    source,
+                    cache.clone(),
+                );
+                Self::native_rows(&source, file_rows, request).await
+            }
+            None => Self::native_rows(&source, file_rows, request).await,
+        };
+        let rows = match rows {
+            Ok(Some(rows)) => rows,
+            Ok(None) => return Ok(false),
+            // One bad frame makes every lookup of the target unreliable, so the
+            // whole target is scanned instead.
+            Err(err) if is_invalid_native_index(&err) => {
+                warn!(err; "Ignore the invalid native fulltext index of {target:?} in {file_id}");
+                return Ok(false);
+            }
+            Err(err) => return Err(err).context(ApplyFulltextIndexSnafu),
+        };
+        intersect_rows(&rows, output);
+        Ok(true)
+    }
+
+    /// Returns the rows that can satisfy `request`, or `None` if no part of it
+    /// can be looked up in the postings.
+    async fn native_rows(
+        source: &impl RangeReader,
+        file_rows: usize,
+        request: &FulltextRequest,
+    ) -> IndexResult<Option<RoaringBitmap>> {
+        let reader = NativeIndexReader::open(source, file_rows).await?;
+        let lowered = !reader.case_sensitive();
+        // A leaf on `lower(col)` needs lowercased tokens. A leaf on `col` needs
+        // original tokens, which a lowercased file also holds, lowercased, when
+        // lowercasing kept every token; its probe then finds a superset.
+        let usable = |col_lowered: bool| {
+            col_lowered == lowered || (!col_lowered && reader.lowercase_keeps_tokens())
+        };
+        let mut request = request.clone();
+        request.terms.retain(|t| usable(t.col_lowered));
+        request.likes.retain(|t| usable(t.col_lowered));
+        request.regexes.retain(|t| usable(t.col_lowered));
+        // A disjunction with an unusable leaf may hold rows no probe finds.
+        request.or_groups.retain(|group| {
+            group
+                .iter()
+                .flat_map(|branch| &branch.leaves)
+                .all(|leaf| match leaf {
+                    OrBranchLeaf::Term(t) => usable(t.col_lowered),
+                    OrBranchLeaf::Like(t) => usable(t.col_lowered),
+                })
+        });
+        let config = Config {
+            case_sensitive: reader.case_sensitive(),
+            ..Default::default()
+        };
+        let predicates = Self::request_to_predicates(&request, &config);
+        if predicates.is_empty() {
+            return Ok(None);
+        }
+        let mut rows: Option<RoaringBitmap> = None;
+        // Each predicate is a disjunction of probes, and predicates are conjoined.
+        for predicate in predicates {
+            let mut any = RoaringBitmap::new();
+            for probe in &predicate.list {
+                any |= reader.find(probe).await?;
+            }
+            match &mut rows {
+                Some(rows) => *rows &= any,
+                None => rows = Some(any),
+            }
+            if rows.as_ref().is_some_and(RoaringBitmap::is_empty) {
+                break;
+            }
+        }
+        Ok(rows)
     }
 
     /// Initializes the coarse output. Must call `adjust_coarse_output` after applying bloom filters.
@@ -535,6 +667,31 @@ impl FulltextIndexApplier {
 /// A group with more combinations falls back to a single clause, which weakens
 /// pruning but stays sound.
 const MAX_OR_GROUP_CLAUSES: usize = 64;
+
+fn is_invalid_native_index(err: &IndexError) -> bool {
+    matches!(
+        err,
+        IndexError::InvalidNativeIndex { .. } | IndexError::DecodeNativeDirectory { .. }
+    )
+}
+
+/// Keeps the parts of each searched row group's ranges that hold a row of
+/// `rows`. Ranges are offsets from the start of the file.
+fn intersect_rows(rows: &RoaringBitmap, output: &mut [(usize, Vec<Range<usize>>)]) {
+    for (_, ranges) in output {
+        let mut kept: Vec<Range<usize>> = Vec::new();
+        for range in ranges.drain(..) {
+            for row in rows.range(range.start as u32..range.end as u32) {
+                let row = row as usize;
+                match kept.last_mut() {
+                    Some(last) if last.end == row => last.end += 1,
+                    _ => kept.push(row..row + 1),
+                }
+            }
+        }
+        *ranges = kept;
+    }
+}
 
 /// The source of the index.
 #[derive(Clone)]
@@ -800,8 +957,7 @@ mod tests {
                     "missing" => {}
                     _ => unreachable!(),
                 }
-                let compatible = matches!(name, "granularity" | "false_positive_rate")
-                    || (name == "analyzer" && backend == FulltextBackend::Bloom);
+                let compatible = matches!(name, "granularity" | "false_positive_rate" | "analyzer");
                 let sst = json_metadata((name != "missing").then_some(changed));
                 let requests = applier.compatible_requests_for_sst(&sst).unwrap();
                 assert!(requests.contains_key(&ordinary));

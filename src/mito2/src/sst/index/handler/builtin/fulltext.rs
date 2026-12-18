@@ -121,7 +121,6 @@ impl PlannedIndex for FulltextPlan {
             .cloned()
             .collect();
         FulltextIndexer::new_with_targets(
-            &context.metadata.region_id,
             &context.output.file_id(),
             context.intermediate_manager,
             context.metadata,
