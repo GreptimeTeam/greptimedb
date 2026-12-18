@@ -408,7 +408,7 @@ pub struct PuffinIndexMetaEntry {
     pub file_id: String,
     /// Size of the index file in object store (if available).
     pub index_file_size: Option<u64>,
-    /// Logical index type (`bloom_filter`, `fulltext_bloom`, `fulltext_tantivy`, `inverted`).
+    /// Logical index type (`bloom_filter`, `fulltext_bloom`, `fulltext_native`, `fulltext_tantivy`, `inverted`).
     pub index_type: String,
     /// Target type (`column`, ...).
     pub target_type: String,

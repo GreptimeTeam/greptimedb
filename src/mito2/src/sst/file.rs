@@ -559,9 +559,10 @@ pub struct ColumnIndexMetadata {
     pub json_path: Option<Vec<String>>,
     /// Index types successfully created for this target.
     pub created_indexes: IndexTypes,
-    /// Version of the column's fulltext bloom index. `0` means not recorded: the column
-    /// has no bloom index, or its index is the legacy format, which `ssts_index_meta`
-    /// reports as version 1.
+    /// Format version of the column's fulltext index: [`FULLTEXT_NATIVE_VERSION`] for
+    /// native postings, [`FULLTEXT_BLOOM_VERSION`] or above for Bloom. `0` means not
+    /// recorded: the column has no fulltext index, or its index is a Tantivy or legacy
+    /// Bloom index, which `ssts_index_meta` reports as Bloom version 1.
     #[serde(skip_serializing_if = "is_zero")]
     pub fulltext_bloom_version: u8,
 }
@@ -775,8 +776,8 @@ impl FileMeta {
     /// - Each required whole-column index must be present. Extra whole-column indexes are allowed.
     /// - Each configured JSON path index must be present or have a matching [`JsonPathIndexSkip`]
     ///   for the same column, path, and index type.
-    /// - A built full-text index must meet the minimum format version of the configured
-    ///   backend, even if the SST also records a skip for that target.
+    /// - A built full-text index must meet the minimum Bloom format version, or be native
+    ///   postings for other backends, even if the SST also records a skip for that target.
     /// - A built JSON path index whose configuration was removed makes the SST inconsistent.
     ///   A skip left over from a removed configuration is harmless.
     pub fn is_index_consistent_with_region(
@@ -811,6 +812,8 @@ impl FileMeta {
                                    inverted: bool,
                                    fulltext: Option<&FulltextOptions>,
                                    skipping: bool| {
+                let native = fulltext
+                    .is_some_and(|opts| opts.enable && opts.backend != FulltextBackend::Bloom);
                 let fulltext_version = fulltext.filter(|opts| opts.enable).map(|opts| {
                     if opts.backend == FulltextBackend::Bloom {
                         FULLTEXT_BLOOM_VERSION
@@ -833,8 +836,13 @@ impl FileMeta {
                             .filter(|index| index.created_indexes.contains(&kind))
                             .map(|index| index.fulltext_bloom_version),
                     };
+                    // Native and Bloom versions share one field, and every Bloom
+                    // version is above the native one.
+                    let exact = native && kind == IndexType::FulltextIndex;
                     match version {
-                        Some(version) if version >= required => continue,
+                        Some(version) if version == required || (!exact && version > required) => {
+                            continue;
+                        }
                         None if path.is_some_and(|path| skipped.contains(&(id, path, kind))) => {
                             continue;
                         }
@@ -2415,17 +2423,21 @@ mod tests {
             file_meta(FULLTEXT_BLOOM_VERSION)
                 .is_index_consistent_with_region(&bloom, &IndexOptions::default())
         );
-        // Tantivy blobs record 0; the backend now writes native postings.
+        // Tantivy blobs record 0 and must be rebuilt.
         let tantivy = fulltext_column(FulltextBackend::Tantivy);
         assert!(!file_meta(0).is_index_consistent_with_region(&tantivy, &IndexOptions::default()));
         assert!(
             file_meta(FULLTEXT_NATIVE_VERSION)
                 .is_index_consistent_with_region(&tantivy, &IndexOptions::default())
         );
-        // Switching a column from native postings to Bloom rebuilds it.
+        // Switching the backend either way rebuilds the index.
         assert!(
             !file_meta(FULLTEXT_NATIVE_VERSION)
                 .is_index_consistent_with_region(&bloom, &IndexOptions::default())
+        );
+        assert!(
+            !file_meta(FULLTEXT_BLOOM_VERSION)
+                .is_index_consistent_with_region(&tantivy, &IndexOptions::default())
         );
     }
 }

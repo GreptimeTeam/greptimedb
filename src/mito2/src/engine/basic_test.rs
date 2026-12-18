@@ -1537,9 +1537,6 @@ async fn test_all_index_metas_list_all_types_with_format(flat_format: bool, expe
         entry.index_file_path = entry.index_file_path.replace(&entry.file_id, "<file_id>");
         entry.file_id = "<file_id>".to_string();
         entry.index_file_size = entry.index_file_size.map(bucket_size);
-        if entry.index_type == "fulltext_tantivy" {
-            entry.blob_size = bucket_size(entry.blob_size);
-        }
         if let Some(meta_json) = entry.meta_json.as_mut()
             && let Ok(mut value) = serde_json::from_str::<serde_json::Value>(meta_json)
         {

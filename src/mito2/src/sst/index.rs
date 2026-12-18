@@ -178,7 +178,7 @@ pub struct CompletedEntry {
     pub target: IndexTarget,
     /// Registered index identity.
     pub kind: crate::sst::index::kind::IndexKind,
-    /// Fulltext bloom version published in column metadata. Extension format
+    /// Fulltext index format version published in column metadata. Extension format
     /// versions belong to their Puffin blob properties and are not published here.
     pub format_version: u32,
 }
@@ -187,7 +187,7 @@ impl CompletedEntry {
     fn fulltext_bloom_version(&self) -> Result<u8> {
         u8::try_from(self.format_version).map_err(|_| {
             InvalidConfigSnafu {
-                reason: format!("fulltext bloom version {} exceeds u8", self.format_version),
+                reason: format!("fulltext index version {} exceeds u8", self.format_version),
             }
             .build()
         })
@@ -3310,7 +3310,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("fulltext bloom version 256 exceeds u8")
+                .contains("fulltext index version 256 exceeds u8")
         );
     }
 
