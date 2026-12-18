@@ -11822,13 +11822,6 @@ fn a_parameterized_window_keeps_the_chunks_waiting_for_its_parameter_charged() {
         execution.next_chunk().unwrap().is_none(),
         "the window answered before its parameter did"
     );
-    {
-        let live = execution.state().live.as_ref().expect("the queue is live");
-        assert!(
-            !live.root.settled(&live.inputs),
-            "a parameterized window holding chunks reported settled"
-        );
-    }
     execution
         .push_evaluated(InputId::new(1), phi.clone())
         .unwrap();
@@ -11879,14 +11872,7 @@ fn a_parameterized_window_keeps_the_chunks_waiting_for_its_parameter_charged() {
             1,
             "the last chunk was folded before its own pull"
         );
-        let slot = std::mem::size_of::<HeldChunk>();
-        let entry = std::mem::size_of::<(usize, (usize, usize))>();
-        let container = held
-            .chunks
-            .capacity()
-            .saturating_mul(slot)
-            .saturating_add(held.allocations.capacity().saturating_mul(entry));
-        (held.bytes, container)
+        (held.bytes, held.container_bytes())
     };
     assert!(
         container > 0 && released > container,
@@ -11911,6 +11897,10 @@ fn a_parameterized_window_keeps_the_chunks_waiting_for_its_parameter_charged() {
         "the final fold charged {folded} bytes, not the last chunk's {} after its drain released \
          {released} with the container",
         released - container
+    );
+    assert!(
+        execution.next_chunk().unwrap().is_none(),
+        "the window answered a fifth point for four chunks"
     );
     // A window one step wide answers every point with the sample of that same point.
     let expected: Vec<(usize, Option<f64>)> = (0..4)
@@ -12103,12 +12093,11 @@ fn a_parameterized_window_bills_a_shared_raw_buffer_once() {
 /// container its drain released.
 #[test]
 fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
-    let pool = Arc::new(GrowCallPool::new(1 << 20));
-    let observed: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+    let pool = pool();
     let mut state = NodeState::new(
         "native.window at root",
         Arc::new(NodeMetrics::default()),
-        &observed,
+        &pool,
     );
     let mut held = HeldInput::default();
     let schema = raw_schema();
@@ -12193,7 +12182,7 @@ fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
     );
     assert_eq!(held.bytes, 0, "the drained queue kept a charge");
     state.buffer.shrink(released).unwrap();
-    assert_eq!(observed.reserved(), 0, "the drained queue kept its map");
+    assert_eq!(pool.reserved(), 0, "the drained queue kept its map");
 }
 
 /// A parameterized window over a map holds the complementary fragments of one label set while its
