@@ -6976,16 +6976,6 @@ fn partial_tree(prefix: NativeTree, kind: AggregateKind, grouped_by: &[&str]) ->
     .unwrap()
 }
 
-fn partial_op(kind: AggregateKind, grouped_by: &[&str]) -> BoundAggregate {
-    let labels: Vec<Arc<str>> = grouped_by.iter().map(|label| Arc::from(*label)).collect();
-    BoundAggregate {
-        kind,
-        group: Grouping::By(labels.into()),
-        stage: AggregateStage::Complete,
-        field_kind: FieldKind::Float,
-    }
-}
-
 /// The logical node that runs the prefix and exports `kind`'s state, grouped by `host`.
 ///
 /// The prefix's one raw input is bound to source `0`, which is the only child the node carries: a
@@ -7005,16 +6995,16 @@ fn partial_node(kind: AggregateKind) -> FusedSeries {
     .expect("the binding matches the partial tree")
 }
 
-/// The physical node that runs `tree` and exports `op`'s per-partition state over `input`.
+/// The physical node that runs `tree` and exports `kind`'s per-partition state over `input`.
 ///
 /// `tags` are the labels the node declares, which the exported state layout is built from.
 fn partial_plan(
     tree: NativeTree,
     input: Arc<dyn ExecutionPlan>,
-    op: BoundAggregate,
+    kind: AggregateKind,
     tags: &[&str],
 ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-    let tree = partial_tree(tree, op.kind, tags);
+    let tree = partial_tree(tree, kind, tags);
     FusedSeries::try_new_with_format(
         Arc::from(PROMQL),
         tree.clone(),
@@ -7130,7 +7120,7 @@ async fn a_partial_root_exports_state_frames_from_every_partition() {
     let exec = partial_plan(
         rate_tree(),
         memory_exec_partitioned(partitions),
-        partial_op(AggregateKind::Count, &[JOB]),
+        AggregateKind::Count,
         &[JOB],
     )
     .expect("a rate tree with a partial count is executable");
@@ -7213,7 +7203,7 @@ async fn a_state_export_releases_its_charge_on_drain_and_on_early_drop() {
     let exec = partial_plan(
         rate_tree(),
         memory_exec(frames(&chunks)),
-        partial_op(AggregateKind::Count, &[HOST]),
+        AggregateKind::Count,
         &[HOST],
     )
     .expect("a rate tree with a partial count is executable");
@@ -7257,7 +7247,7 @@ async fn disjoint_partial_state_points_across_partitions() {
     let exec = partial_plan(
         rate_tree(),
         memory_exec_partitioned(partitions),
-        partial_op(AggregateKind::Sum, &[HOST]),
+        AggregateKind::Sum,
         &[HOST],
     )
     .expect("a rate tree with a partial sum is executable");
@@ -7338,7 +7328,7 @@ async fn a_constant_broadcast_prefix_exports_the_values_the_constant_computes() 
     let exec = partial_plan(
         tree,
         memory_exec(two_series_frames()),
-        partial_op(AggregateKind::Max, &[]),
+        AggregateKind::Max,
         &[],
     )
     .expect("a per-series broadcast is a prefix one partition evaluates on its own");
@@ -10847,7 +10837,7 @@ fn state_producer() -> Arc<dyn ExecutionPlan> {
     partial_plan(
         rate_tree(),
         memory_exec_partitioned(partitions),
-        partial_op(AggregateKind::Sum, &[JOB]),
+        AggregateKind::Sum,
         &[JOB],
     )
     .expect("a rate tree with a partial sum is executable")
@@ -11284,7 +11274,7 @@ fn two_group_state_producer() -> Arc<dyn ExecutionPlan> {
     partial_plan(
         rate_tree(),
         memory_exec_partitioned(partitions),
-        partial_op(AggregateKind::Sum, &[JOB]),
+        AggregateKind::Sum,
         &[JOB],
     )
     .expect("a rate tree with a partial sum is executable")
@@ -11393,13 +11383,10 @@ async fn the_two_entry_points_cannot_be_mixed_on_one_execution() {
 
 /// The tree for `quantile_over_time(<parameter>, m[5m])` over `points` positions, every evaluated
 /// node on the one grid the compiler binds for the statement.
-fn parameterized_window_tree(
-    points: u64,
-    parameter: impl FnOnce(&Arc<EvalGrid>) -> NativeNode,
-) -> (NativeTree, Arc<EvalGrid>) {
+fn parameterized_window_tree(parameter: impl FnOnce(&Arc<EvalGrid>) -> NativeNode) -> NativeTree {
     let grid = Arc::new(
         EvalGrid::try_deferred(
-            GridSpec::try_new(GRID_START, GRID_STEP, points).expect("the grid spec is legal"),
+            GridSpec::try_new(GRID_START, GRID_STEP, GRID_LEN).expect("the grid spec is legal"),
         )
         .expect("the grid is legal"),
     );
@@ -11408,7 +11395,7 @@ fn parameterized_window_tree(
         fields: raw_schema().fields.clone(),
         eval_grid: Some(Arc::clone(&grid)),
     }));
-    let tree = NativeTree::try_new(NativeNode {
+    NativeTree::try_new(NativeNode {
         expr: NativeExpr::ParameterizedWindow {
             input: Box::new(NativeNode {
                 expr: NativeExpr::Input(BoundInput {
@@ -11435,8 +11422,7 @@ fn parameterized_window_tree(
         },
         output,
     })
-    .expect("a parameterized window is a legal tree");
-    (tree, grid)
+    .expect("a parameterized window is a legal tree")
 }
 
 /// `tree` through the wire a distributed plan travels: the node's own envelope, decoded again.
@@ -11451,7 +11437,7 @@ fn round_tripped(tree: NativeTree) -> FusedSeries {
 /// the answers: `time() / 600` is 0.5 through 0.9 at those points, and each answers differently.
 #[tokio::test]
 async fn a_round_tripped_parameterized_window_folds_each_point_with_its_own_parameter() {
-    let (tree, _) = parameterized_window_tree(GRID_LEN, |grid| {
+    let tree = parameterized_window_tree(|grid| {
         let scalar = |value| NativeNode {
             expr: NativeExpr::Scalar(BoundScalar { value }),
             output: NativeType::Scalar(Arc::clone(grid)),

@@ -420,7 +420,7 @@ fn window_and_limitk_collect_only_unified_contributions() {
             .build(tree.root(), "root".to_string())
             .unwrap()
     };
-    let build = |node: NativeNode| build_with(node, &SourceFacts::none());
+    let build = |node: NativeNode| build_with(node, &SourceFacts::default());
 
     let raw_window = build(window_with(
         evaluated_input(Arc::clone(&grid)),

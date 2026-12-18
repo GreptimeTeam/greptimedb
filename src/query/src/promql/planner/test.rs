@@ -14076,9 +14076,7 @@ async fn date_functions_skip_native_histogram_columns_with_float_alternative() {
 #[tokio::test]
 async fn native_histogram_all_function_arms_route_correctly() {
     // Every native-histogram match arm in `create_function_expr` must route to the
-    // expected UDF when all field columns are native histograms. `holt_winters` shares
-    // the `double_exponential_smoothing` arm but is not registered in the promql
-    // parser (0.10), so it cannot be exercised through a query string.
+    // expected UDF when all field columns are native histograms.
     let cases = [
         // Range functions routed to native histogram UDFs.
         (

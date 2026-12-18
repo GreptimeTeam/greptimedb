@@ -3728,7 +3728,6 @@ impl PromPlanner {
                     | "quantile_over_time"
                     | "predict_linear"
                     | "double_exponential_smoothing"
-                    | "holt_winters"
             )
         {
             return Ok(None);
@@ -4058,7 +4057,7 @@ impl PromPlanner {
                     ScalarFunc::Udf(Arc::new(PredictLinear::scalar_udf()))
                 }
             }
-            "double_exponential_smoothing" | "holt_winters" => {
+            "double_exponential_smoothing" => {
                 if all_field_columns_are_native_histogram_ranges {
                     ScalarFunc::Udf(native_histogram_drop_udf(func.name))
                 } else {

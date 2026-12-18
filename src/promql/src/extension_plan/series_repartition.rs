@@ -114,7 +114,6 @@
 //! partition can still claim its queue; the execution going away as a whole, which no later `execute`
 //! can reach, is the other point at which everything is released.
 
-use std::any::Any;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::{self, Formatter};
@@ -915,10 +914,6 @@ impl ExecutionPlan for SeriesRepartitionExec {
 }
 
 impl SeriesExecutionPlan for SeriesRepartitionExec {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     /// One owner's publications, as the chunks they are.
     ///
     /// This is [`ExecutionPlan::execute`] without the encode: the same claim of the same output of
@@ -3437,11 +3432,6 @@ impl Routing {
     }
 
     /// The output a label-carrying chunk belongs on.
-    #[cfg(test)]
-    fn output(&self, metric: &SeriesLabels) -> usize {
-        self.output_labels(metric)
-    }
-
     fn output_labels(&self, metric: &SeriesLabels) -> usize {
         let mut hasher = XxHash64::with_seed(self.seed);
         match &self.policy {
