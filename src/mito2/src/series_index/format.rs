@@ -396,7 +396,7 @@ pub(crate) fn field_id(field: &Field) -> Result<u32> {
 
 /// Checks whether a series index contains exactly the current non-reserved tags, each once.
 ///
-/// Discovery re-encodes series keys from these tags without validating them again.
+/// Discovery binds projected labels by column ID and name.
 pub(crate) fn validate_series_schema(schema: &SchemaRef, metadata: &RegionMetadata) -> Result<()> {
     let mut ids = HashSet::new();
     for field in schema.fields().iter().skip(3) {

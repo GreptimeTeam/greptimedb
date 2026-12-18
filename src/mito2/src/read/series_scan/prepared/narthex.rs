@@ -287,7 +287,7 @@ impl SamplesFormatReader for NarthexSamplesReader {
     }
 }
 
-/// A series index is optional: sample metadata already owns the full exact key. Empty
+/// Legacy sample metadata and raw memtables still contain sparse keys. Empty
 /// projection discovers keys without reading sample payloads. Actual sample reads enforce
 /// time/sequence visibility, so discovery may conservatively retain empty series.
 struct NarthexSeriesReader {

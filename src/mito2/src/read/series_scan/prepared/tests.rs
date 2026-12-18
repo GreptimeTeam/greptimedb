@@ -464,16 +464,8 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
         );
         SeriesScan::new(input)
     };
-    let reference = make_scan();
     let ctx = QueryScanContext::default();
     let metrics = ExecutionPlanMetricsSet::new();
-    let oracle = reference
-        .scan_series_partition(&ctx, &metrics, 0, &labels(reference.metadata()))
-        .unwrap()
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
     let scan = make_scan();
     scan.prepare_series(&ctx, &metrics, &labels(scan.metadata()))
         .await
@@ -510,11 +502,8 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
     let stream = source.read_series(0..source.num_series()).unwrap();
     assert!(requests.lock().unwrap().is_empty());
     let result = stream.try_collect::<Vec<_>>().await.unwrap();
-    // SST time-range pruning is inexact; apply the exact residual bounds to the oracle.
-    let expected = rows(&oracle)
-        .into_iter()
-        .filter(|(_, time, _)| (1001..1601).contains(time))
-        .collect::<Vec<_>>();
+    let id = |tsid: u64| [10u32.to_be_bytes().as_slice(), tsid.to_be_bytes().as_slice()].concat();
+    let expected = vec![(id(1), 1500, 2.0), (id(2), 1600, 3.0)];
     assert_eq!(expected, rows(&result));
     assert_eq!(
         vec![1500, 1600],
@@ -523,7 +512,7 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
     {
         let requests = requests.lock().unwrap();
         assert_eq!(source.samples.len(), requests.len());
-        // All sample readers share the exact selection and its derived coarse keys.
+        // All sample readers share the same sorted, distinct IDs.
         let keys = source
             .candidates
             .iter()

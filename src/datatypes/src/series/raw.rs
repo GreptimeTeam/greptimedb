@@ -42,6 +42,9 @@ pub struct MetricSeriesId {
 /// | Ordinary Mito | PrimaryKey | KeyThenTime |
 /// | File engine | PrimaryKey | Contiguous |
 ///
+/// All regions and transports must use the same variant for one series. Variants
+/// compare unequal even for matching IDs. Narthex assumes TSIDs are unique within a table.
+///
 /// A hash of an ordinary primary key would lose its ordering. Ordered inputs let
 /// repartitioning release a series as soon as all inputs have passed its key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +93,14 @@ impl SeriesIdentity {
         match self {
             Self::PrimaryKey(key) => Some(key),
             Self::Metric(_) => None,
+        }
+    }
+
+    /// Identity payload size excluding padding and shared backing storage.
+    pub fn logical_byte_size(&self) -> usize {
+        match self {
+            Self::PrimaryKey(key) => key.len(),
+            Self::Metric(_) => size_of::<u32>() + size_of::<u64>(),
         }
     }
 
@@ -172,19 +183,19 @@ impl AsRef<[i64]> for RawTimestamps {
 
 /// One raw source batch, with fields aligned to its timestamps.
 ///
-/// `metric: None` means labels are not yet decoded because identity is bound by the source; it
+/// `metric: None` means labels have not yet been attached to this chunk. It
 /// does not mean the metric name is absent. An explicit `Some(metric)` is always complete.
 ///
 /// Public fields allow direct access and construction, which bypasses the checks in
 /// [`RawSeriesChunk::try_new`]; callers crossing a trust boundary must validate input.
 #[derive(Clone, Debug)]
 pub struct RawSeriesChunk {
-    /// Complete identity of the source series, not a TSID or hash alone. Fragments of one
+    /// Source identity, including the table ID for Narthex. Fragments of one
     /// series read from different regions carry the same identity; only a stream declaring a
     /// label decode specification requires a label-bearing key.
     pub identity: SeriesIdentity,
-    /// `None` denotes an encoded key under bound-label mode; `Some` contains complete
-    /// explicit labels and retains their identity.
+    /// Key-bound sources defer label decoding. Intermediate Narthex merge chunks
+    /// also omit labels until the prepared reader attaches them from discovery.
     pub metric: Option<SeriesLabels>,
     /// Source timestamps aligned with every field.
     pub time: RawTimestamps,

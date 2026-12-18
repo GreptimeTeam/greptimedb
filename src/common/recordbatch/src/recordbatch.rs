@@ -346,8 +346,7 @@ pub fn ensure_column_type(field: &Field, actual: &ArrowDataType) -> Result<()> {
 pub fn raw_series_chunk_memory_size(chunk: &RawSeriesChunk) -> usize {
     let bytes = chunk
         .identity
-        .primary_key()
-        .map_or(12, |key| key.len())
+        .logical_byte_size()
         .saturating_add(
             chunk
                 .metric

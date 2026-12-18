@@ -651,7 +651,7 @@ impl SamplesReader {
                     };
                     // A full sample scan can stream adjacent groups with one bounded read.
                     // Keys-only discovery leaves samples on disk and uses group-local ranges.
-                    let read_ahead = complete && !by_id
+                    let read_ahead = complete
                         && projection.iter().any(|&column| column >= 2);
                     let mut window = None;
                     let window_reservation = consumer("Narthex IPC read-ahead");

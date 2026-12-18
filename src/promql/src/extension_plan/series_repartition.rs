@@ -2580,10 +2580,14 @@ fn raw_identity(chunk: &RawSeriesChunk, by_label_set: bool) -> DataFusionResult<
         })?;
         return Ok(OwnerKey::RawLabelSet(label_set(labels)));
     }
-    Ok(OwnerKey::Raw(chunk.identity.clone()))
+    // A frame slice can pin every other key for the lifetime of the owner.
+    Ok(OwnerKey::Raw(match &chunk.identity {
+        SeriesIdentity::PrimaryKey(key) => SeriesIdentity::PrimaryKey(key.as_slice().to_vec().into()),
+        SeriesIdentity::Metric(id) => SeriesIdentity::Metric(*id),
+    }))
 }
 
-/// The raw identity of one chunk: its complete stored primary key and nothing else.
+/// Charges one chunk for its visible slice. Inline IDs are included in the chunk size.
 ///
 /// Labels are deliberately not part of the key. Two pieces of one physical key must always meet in
 /// the same owner so a label disagreement can be rejected there, instead of being split across
@@ -2634,7 +2638,7 @@ fn raw_chunk_slice_bytes(chunk: &RawSeriesChunk) -> DataFusionResult<usize> {
         fields_bytes = fields_bytes.saturating_add(field_bytes);
     }
     Ok(std::mem::size_of::<RawSeriesChunk>()
-        .saturating_add(chunk.identity.retained_bytes())
+        .saturating_add(chunk.identity.primary_key().map_or(0, |key| key.len()))
         .saturating_add(metric_bytes)
         .saturating_add(
             chunk
