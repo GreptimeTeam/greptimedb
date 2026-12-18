@@ -209,10 +209,13 @@ impl ExportMemory {
             return Ok(compacted);
         }
         let share = parent.bytes() as u128 * rows.len() as u128 / batch.num_rows().max(1) as u128;
+        let header_bytes = batch_header_size(&slice);
+        let header = self.batches.charge_immediately(header_bytes);
         Ok(ChargedBatch {
             batch: slice,
-            bytes: share as usize,
+            bytes: (share as usize).saturating_add(header_bytes),
             _permit: parent.clone(),
+            _header: Some(header),
         })
     }
 
@@ -395,6 +398,8 @@ pub(crate) struct ChargedBatch {
     /// Share of the charge that these rows account for.
     pub(crate) bytes: usize,
     _permit: SharedBatchPermit,
+    /// Header charge for a shared slice whose headers are not part of `_permit`.
+    _header: Option<ByteCharge>,
 }
 
 impl ChargedBatch {
@@ -404,6 +409,7 @@ impl ChargedBatch {
             batch,
             bytes: permit.bytes(),
             _permit: permit,
+            _header: None,
         }
     }
 }
@@ -605,6 +611,19 @@ impl ByteBudget {
                     .filter(|total| *total <= self.capacity)
             })
             .is_ok()
+    }
+
+    /// Charges `bytes` immediately without waiting, even past `capacity`.
+    /// Used for slice headers when the caller already holds a parent permit from
+    /// this budget and waiting could deadlock.
+    fn charge_immediately(self: &Arc<Self>, bytes: usize) -> ByteCharge {
+        if bytes > 0 {
+            self.used.fetch_add(bytes, Ordering::AcqRel);
+        }
+        ByteCharge {
+            budget: self.clone(),
+            bytes,
+        }
     }
 
     fn release(&self, bytes: usize) {
@@ -848,10 +867,17 @@ impl RowGroupEncoderPool {
         result.map(Some)
     }
 
-    /// Cancels all jobs and waits until they have released their memory.
-    pub(crate) async fn abort(mut self) {
+    /// Cancels all jobs and waits until they have released their memory, returning
+    /// any errors reported by finished jobs.
+    pub(crate) async fn abort(mut self) -> Vec<error::Error> {
         self.token.cancel();
-        while self.tasks.next().await.is_some() {}
+        let mut errors = Vec::new();
+        while let Some(result) = self.tasks.next().await {
+            if let Err(error) = result.context(error::JoinTaskSnafu).flatten() {
+                errors.push(error);
+            }
+        }
+        errors
     }
 }
 
@@ -995,7 +1021,12 @@ mod tests {
             })
             .collect::<Vec<_>>();
         drop(parent);
-        assert_eq!(memory.in_use().0, size);
+        let headers: usize = tables
+            .iter()
+            .map(|charged| batch_header_size(&charged.batch))
+            .sum();
+        assert!(headers > 0);
+        assert_eq!(memory.in_use().0, size + headers);
         for (table, charged) in tables.iter().enumerate() {
             assert_same_rows(&charged.batch, &batch.slice(table * 10, 10));
         }
@@ -1037,10 +1068,12 @@ mod tests {
                 .unwrap()
         });
         drop(parent);
-        assert_eq!(memory.in_use().0, size);
         let [first, second] = halves;
+        let first_header = batch_header_size(&first.batch);
+        let second_header = batch_header_size(&second.batch);
+        assert_eq!(memory.in_use().0, size + first_header + second_header);
         drop(first);
-        assert_eq!(memory.in_use().0, size);
+        assert_eq!(memory.in_use().0, size + second_header);
         assert_same_rows(&second.batch, &batch.slice(400, 400));
         drop(second);
         assert_eq!(memory.in_use().0, 0);

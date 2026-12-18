@@ -412,7 +412,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn incompressible_row_groups_fit_their_reservation() {
         let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
-        let writer_limits = LogicalTableExportLimits::default().writer;
+        let writer_limits = LogicalTableExportLimits::default().writer_limits();
         let token = CancellationToken::new();
         let mut random = Random(0x9e37_79b9_7f4a_7c15);
         // Dictionaries of 4-byte values fall back to plain pages after about 260,000 rows.
@@ -482,7 +482,7 @@ mod tests {
             batch.schema(),
             store,
             "t",
-            Some(LogicalTableExportLimits::default().writer),
+            Some(LogicalTableExportLimits::default().writer_limits()),
             0,
             ParquetCreationPolicy::Overwrite,
         )

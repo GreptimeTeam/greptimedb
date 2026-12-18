@@ -26,7 +26,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow::array::{Array, AsArray, RecordBatch};
+use arrow::array::{AsArray, RecordBatch};
 use arrow::buffer::{Buffer, MutableBuffer};
 use arrow::compute::concat_batches;
 use arrow::error::ArrowError;
@@ -335,10 +335,8 @@ fn merge(rows: &[ChargedBatch]) -> Result<RecordBatch> {
         .columns()
         .iter()
         .map(|array| match array.as_any_dictionary_opt() {
-            Some(dictionary) if dictionary.values().len() > dictionary.len() => {
-                garbage_collect_any_dictionary(dictionary)
-            }
-            _ => Ok(array.clone()),
+            Some(dictionary) => garbage_collect_any_dictionary(dictionary),
+            None => Ok(array.clone()),
         })
         .collect::<std::result::Result<Vec<_>, _>>()
         .context(error::ComputeArrowSnafu)?;
@@ -348,7 +346,7 @@ fn merge(rows: &[ChargedBatch]) -> Result<RecordBatch> {
 #[cfg(test)]
 mod tests {
     use arrow::array::{
-        ArrayRef, BooleanArray, DictionaryArray, Int64Array, ListArray, StringArray,
+        Array, ArrayRef, BooleanArray, DictionaryArray, Int64Array, ListArray, StringArray,
     };
     use arrow::buffer::OffsetBuffer;
     use arrow::datatypes::{Field, UInt32Type};
@@ -682,5 +680,41 @@ mod tests {
         assert_eq!(spill.assign(10), 0);
         drop((second, spill));
         assert_eq!(available(), 6);
+    }
+
+    #[tokio::test]
+    async fn merge_drops_large_unreferenced_dictionary_value_even_when_small() {
+        let resources = TestResources::default();
+        // Dictionary has fewer values (2) than rows (4), yet one value is a large
+        // unreferenced string that must not be serialized to the spill file.
+        let unused = "x".repeat(128 * 1024);
+        let dict = DictionaryArray::<UInt32Type>::try_new(
+            arrow::array::UInt32Array::from(vec![0u32; 4]),
+            Arc::new(StringArray::from(vec!["ok", unused.as_str()])) as ArrayRef,
+        )
+        .unwrap();
+        assert!(dict.values().len() <= dict.len());
+        let batch = RecordBatch::try_from_iter([("tag", Arc::new(dict) as ArrayRef)]).unwrap();
+        let rows = vec![charged(&resources, &batch).await];
+        let bucket = bucket(&resources, SpillCompression::Uncompressed).await;
+        let size = RowGroupSize {
+            rows: batch.num_rows(),
+            memory_bytes: batch_memory_size(&batch),
+            value_bytes: 0,
+        };
+        let extent = bucket.write(rows, size).unwrap();
+        assert!(
+            extent.length < 8 * 1024,
+            "spilled extent retained unreferenced dictionary value: {} bytes",
+            extent.length
+        );
+        let read_back = bucket.read_extent(extent).unwrap();
+        assert_eq!(read_back.num_rows(), 4);
+        let dict_back = read_back
+            .column(0)
+            .as_any()
+            .downcast_ref::<DictionaryArray<UInt32Type>>()
+            .unwrap();
+        assert_eq!(dict_back.values().len(), 1);
     }
 }

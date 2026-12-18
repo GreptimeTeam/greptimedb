@@ -371,10 +371,12 @@ async fn stream_to_managed_parquet_with_packed(
     let (writer, path) = match destination {
         ManagedParquetDestination::Packed(packed) => {
             let path = packed.path().to_owned();
-            let limits =
-                crate::statement::export_logical_tables::LogicalTableExportLimits::default();
             (
-                ParquetFileWriter::open_packed(schema, Some(limits.writer), packed),
+                ParquetFileWriter::open_packed(
+                    schema,
+                    Some(crate::statement::export_logical_tables::PACKED_WRITER_LIMITS),
+                    packed,
+                ),
                 path,
             )
         }

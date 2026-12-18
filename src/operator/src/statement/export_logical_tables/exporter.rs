@@ -205,7 +205,7 @@ impl TableExporter {
         let (spare_output, spill_fds) = memory.reserve_export(file_bytes, cancellation).await?;
         // Several row groups must fit in each pool, even in a small one.
         let row_group = RowGroupSize {
-            rows: limits.writer.row_group_rows,
+            rows: limits.row_group_rows,
             memory_bytes: limits
                 .row_group_memory_bytes
                 .min(memory.batch_capacity() / 8),
@@ -221,7 +221,7 @@ impl TableExporter {
             tables,
             destination,
             input_batch_bytes: limits.input_batch_bytes,
-            writer_limits: limits.writer,
+            writer_limits: limits.writer_limits(),
             row_group,
             spill: SpillBuckets::new(disk, compression, memory.clone(), spill_fds),
             retiring_buckets: Vec::new(),
@@ -890,7 +890,9 @@ impl TableExporter {
     async fn abort(mut self, error: error::Error) -> error::Error {
         self.token.cancel();
         let mut first_error = Some(error);
-        self.encoders.abort().await;
+        for error in self.encoders.abort().await {
+            retain_error(&mut first_error, error);
+        }
         while let Some(result) = self.writes.next().await {
             if let Err(error) = result.context(error::JoinTaskSnafu).flatten() {
                 retain_error(&mut first_error, error);
@@ -1759,8 +1761,10 @@ mod tests {
         let resources = TestResources::default();
         assert_eq!(resources.memory.encode_workers(), WORKERS);
         let output = Output::in_memory(false);
-        let mut limits = LogicalTableExportLimits::default();
-        limits.writer.row_group_rows = HOT_ROWS;
+        let limits = LogicalTableExportLimits {
+            row_group_rows: HOT_ROWS,
+            ..Default::default()
+        };
         let token = CancellationToken::new();
         let export = resources.export(&unit, waiting, output.destination(), limits, &token);
         let summary = tokio::time::timeout(TIMEOUT, export)
@@ -1799,8 +1803,10 @@ mod tests {
             ..AMPLE
         };
         assert!(scan.iter().map(batch_memory_size).sum::<usize>() < few_files.batch_bytes);
-        let mut small_row_groups = LogicalTableExportLimits::default();
-        small_row_groups.writer.row_group_rows = 100;
+        let small_row_groups = LogicalTableExportLimits {
+            row_group_rows: 100,
+            ..Default::default()
+        };
         for packed in [false, true] {
             let token = CancellationToken::new();
             for (memory, limits) in [
@@ -2290,8 +2296,10 @@ mod tests {
         let ids = |rows| [vec![first; rows], vec![second; rows]].concat();
         let mut random = Random(83);
         let scan = [ids(500), ids(1000)].map(|ids| scan_batch(&mut random, ids));
-        let mut limits = LogicalTableExportLimits::default();
-        limits.writer.row_group_rows = 1000;
+        let limits = LogicalTableExportLimits {
+            row_group_rows: 1000,
+            ..Default::default()
+        };
         for cancel in [false, true] {
             let directory = common_test_util::temp_dir::create_temp_dir("export_read_parallel");
             let token = CancellationToken::new();
@@ -2363,7 +2371,7 @@ mod tests {
             ..Default::default()
         };
         let mut by_rows = small_buffers;
-        by_rows.writer.row_group_rows = 7000;
+        by_rows.row_group_rows = 7000;
         let by_values = LogicalTableExportLimits {
             conversion_bytes: 128 * KIB,
             ..small_buffers
@@ -2641,8 +2649,10 @@ mod tests {
         let batch = scan_batch(&mut random, vec![PHYSICAL_TABLE + 1; 1000]);
         let (store, writers) = counted_store(|| {});
         let resources = TestResources::default();
-        let mut limits = LogicalTableExportLimits::default();
-        limits.writer.row_group_rows = 100;
+        let limits = LogicalTableExportLimits {
+            row_group_rows: 100,
+            ..Default::default()
+        };
         let (written, mut wait) = tokio::sync::mpsc::unbounded_channel();
         let schema = batch.schema();
         let input = async_stream::stream! {
@@ -2811,8 +2821,10 @@ mod tests {
             (unit_in(&export.to_string(), 30), scan)
         });
         let exports = exports.collect::<Vec<_>>();
-        let mut row_groups = LogicalTableExportLimits::default();
-        row_groups.writer.row_group_rows = 100;
+        let row_groups = LogicalTableExportLimits {
+            row_group_rows: 100,
+            ..Default::default()
+        };
         for export_files in [3, 5, 6, 16] {
             // Memory holds all rows, and a file for every table of every export.
             let limits = ExportMemoryLimits {
@@ -3076,5 +3088,84 @@ mod tests {
                 output.assert_tables(&unit, scan).await;
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abort_preserves_encoder_error_over_cancellation() {
+        let unit = unit(1);
+        let resources = TestResources::default();
+        let output = Output::in_memory(false);
+        let limits = LogicalTableExportLimits {
+            row_group_rows: 1,
+            ..Default::default()
+        };
+        let token = CancellationToken::new();
+        let mut exporter = resources
+            .exporter(&unit, output.destination(), limits, &token)
+            .await
+            .unwrap();
+        let table_id = *unit.logical_tables.keys().next().unwrap();
+        let schema = unit.logical_tables[&table_id].schema.clone();
+        let (file, encoder) =
+            common_datasource::parquet_row_group::RowGroupFile::open_with_creation(
+                schema.clone(),
+                output.store.clone(),
+                "failing.parquet",
+                Some(limits.writer_limits()),
+                0,
+                common_datasource::parquet_writer::ParquetCreationPolicy::Overwrite,
+            )
+            .await
+            .unwrap();
+        // Two rows exceed row_group_rows = 1 so the encoder job fails with a resource error.
+        let mut random = Random(7);
+        let raw = scan_batch(&mut random, vec![table_id, table_id]);
+        let batch = raw
+            .project(&unit.logical_tables[&table_id].projection)
+            .unwrap();
+        let batch_bytes = batch_memory_size(&batch);
+        let permit = resources
+            .memory
+            .admit_batch(batch_bytes, &token)
+            .await
+            .unwrap();
+        let reservation = resources
+            .memory
+            .reserve_encode(
+                EncodeEstimate {
+                    scratch_bytes: 1024,
+                    output_bytes: 1024,
+                },
+                &token,
+            )
+            .await
+            .unwrap();
+        let job = EncodeJob {
+            table_id,
+            encoder,
+            schema,
+            ordinal: 0,
+            input: EncodeInput::Memory(vec![ChargedBatch::new(batch, permit)]),
+            memory: reservation,
+        };
+        assert!(exporter.encoders.submit(job).await.unwrap().is_none());
+        // Wait for the background encoder job to fail and release its reservation
+        // before aborting with a cancellation error.
+        tokio::time::timeout(TIMEOUT, async {
+            while resources.memory.in_use().1 > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let error = exporter
+            .abort(error::LogicalTableExportCancelledSnafu.build())
+            .await;
+        assert!(
+            matches!(error, error::Error::LogicalTableExportResource { .. }),
+            "expected encoder resource error, got {error:?}"
+        );
+        file.abort().await.unwrap();
+        resources.assert_idle();
     }
 }

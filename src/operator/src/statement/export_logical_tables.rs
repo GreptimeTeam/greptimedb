@@ -68,6 +68,15 @@ use crate::statement::export_logical_tables::exporter::TableExporter;
 use crate::statement::export_logical_tables::spill::spill_compression;
 use crate::statement::export_timing::{ExportJobStats, ExportJobTimer};
 
+/// Default limits for streaming single-table packed Parquet exports via [`ParquetFileWriter`].
+pub(crate) const PACKED_WRITER_LIMITS: ParquetWriterLimits = ParquetWriterLimits {
+    row_group_rows: 1024 * 1024,
+    flush_threshold_bytes: 8 * 1024 * 1024,
+    // Row groups of narrow tables reach a limit after about 300,000 rows or
+    // more, so this allows files of over 4 billion rows.
+    max_row_groups: 16384,
+};
+
 /// Export preprocessing and per-file limits. Query memory remains governed by the
 /// query engine.
 /// Batch checks happen after allocation; flush thresholds are not hard RSS caps.
@@ -81,8 +90,10 @@ pub struct LogicalTableExportLimits {
     /// or spilled as one row group. Spilled rows are read back into row groups that
     /// only the row and value limits bound.
     pub row_group_memory_bytes: usize,
-    /// Limits of one Parquet file.
-    pub writer: ParquetWriterLimits,
+    /// Maximum rows in one Parquet row group.
+    pub row_group_rows: usize,
+    /// Maximum row groups retained in one Parquet file footer.
+    pub max_row_groups: usize,
 }
 
 impl Default for LogicalTableExportLimits {
@@ -91,26 +102,28 @@ impl Default for LogicalTableExportLimits {
             input_batch_bytes: 64 * 1024 * 1024,
             conversion_bytes: 64 * 1024 * 1024,
             row_group_memory_bytes: 32 * 1024 * 1024,
-            writer: ParquetWriterLimits {
-                row_group_rows: 1024 * 1024,
-                flush_threshold_bytes: 8 * 1024 * 1024,
-                // Row groups of narrow tables reach a limit after about 300,000 rows or
-                // more, so this allows files of over 4 billion rows.
-                max_row_groups: 16384,
-            },
+            row_group_rows: PACKED_WRITER_LIMITS.row_group_rows,
+            max_row_groups: PACKED_WRITER_LIMITS.max_row_groups,
         }
     }
 }
 
 impl LogicalTableExportLimits {
+    pub(crate) fn writer_limits(&self) -> ParquetWriterLimits {
+        ParquetWriterLimits {
+            row_group_rows: self.row_group_rows,
+            flush_threshold_bytes: self.row_group_memory_bytes,
+            max_row_groups: self.max_row_groups,
+        }
+    }
+
     fn validate(self) -> Result<()> {
         ensure!(
             self.input_batch_bytes > 0
                 && self.conversion_bytes > 0
                 && self.row_group_memory_bytes > 0
-                && self.writer.row_group_rows > 0
-                && self.writer.flush_threshold_bytes > 0
-                && self.writer.max_row_groups > 0,
+                && self.row_group_rows > 0
+                && self.max_row_groups > 0,
             InvalidLogicalTableExportSnafu {
                 reason: "export limits must be positive"
             }

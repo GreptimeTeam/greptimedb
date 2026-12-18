@@ -145,9 +145,10 @@ pub(crate) fn table(id: u32, name: &str, fields: Vec<Field>, physical: bool) -> 
 }
 
 fn export_limits() -> LogicalTableExportLimits {
-    let mut limits = LogicalTableExportLimits::default();
-    limits.writer.row_group_rows = 1;
-    limits
+    LogicalTableExportLimits {
+        row_group_rows: 1,
+        ..Default::default()
+    }
 }
 
 fn unit() -> LogicalTableExport {
@@ -528,13 +529,12 @@ async fn routes_across_batches_and_writes_empty_files() {
 #[test]
 fn zero_limits_are_rejected() {
     LogicalTableExportLimits::default().validate().unwrap();
-    let clear: [fn(&mut LogicalTableExportLimits); 6] = [
+    let clear: [fn(&mut LogicalTableExportLimits); 5] = [
         |limits| limits.input_batch_bytes = 0,
         |limits| limits.conversion_bytes = 0,
         |limits| limits.row_group_memory_bytes = 0,
-        |limits| limits.writer.row_group_rows = 0,
-        |limits| limits.writer.flush_threshold_bytes = 0,
-        |limits| limits.writer.max_row_groups = 0,
+        |limits| limits.row_group_rows = 0,
+        |limits| limits.max_row_groups = 0,
     ];
     for clear in clear {
         let mut limits = LogicalTableExportLimits::default();
@@ -1136,7 +1136,7 @@ async fn cleanup_failure_preserves_resource_error() {
                 .unwrap(),
         );
     let mut limits = export_limits();
-    limits.writer.max_row_groups = 1;
+    limits.max_row_groups = 1;
     let result = export_stream(
         &unit(),
         stream(vec![batch(vec![Some(1025); 2], vec![Some("a"); 2])]),
