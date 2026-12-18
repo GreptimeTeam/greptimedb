@@ -554,12 +554,30 @@ impl MetricEngineInner {
                 }
             });
 
+        #[cfg(feature = "enterprise")]
+        let first_internal = data_region_request.column_metadatas.len();
+
         // add internal columns if not defined in the request
         if !table_id_col_def {
             data_region_request.column_metadatas.push(table_id_col());
         }
         if !tsid_col_def {
             data_region_request.column_metadatas.push(tsid_col());
+        }
+        // Repartition and restore can supply the original columns. Preserve their
+        // index settings, including an explicit UNSET, rather than reapplying defaults.
+        #[cfg(feature = "enterprise")]
+        if data_region_request
+            .options
+            .remove(store_api::metric_engine_consts::METRIC_INTERNAL_KLL_KEY)
+            .is_some()
+        {
+            for column in &mut data_region_request.column_metadatas[first_internal..] {
+                column
+                    .column_schema
+                    .set_kll_options(&datatypes::schema::KllOptions::default())
+                    .expect("default KLL options are valid");
+            }
         }
         data_region_request.primary_key = primary_key;
 
@@ -1038,6 +1056,53 @@ mod test {
             data_region_request.requirements,
             RegionRequirements::object_storage()
         );
+
+        #[cfg(feature = "enterprise")]
+        {
+            use datatypes::schema::KllOptions;
+            use store_api::metric_engine_consts::METRIC_INTERNAL_KLL_KEY;
+
+            for col in &data_region_request.column_metadatas[2..] {
+                assert_eq!(None, col.column_schema.kll_options().unwrap());
+            }
+            let mut request = request.clone();
+            request
+                .options
+                .insert(METRIC_INTERNAL_KLL_KEY.into(), String::new());
+            let data = engine_inner.create_request_for_data_region(&request);
+            assert!(!data.options.contains_key(METRIC_INTERNAL_KLL_KEY));
+            for col in &data.column_metadatas[..2] {
+                assert_eq!(None, col.column_schema.kll_options().unwrap());
+            }
+            for col in &data.column_metadatas[2..] {
+                assert_eq!(
+                    Some(KllOptions::default()),
+                    col.column_schema.kll_options().unwrap()
+                );
+            }
+
+            let mut supplied = tsid_col();
+            supplied
+                .column_schema
+                .set_kll_options(&KllOptions { capacity: 128 })
+                .unwrap();
+            request.column_metadatas.extend([table_id_col(), supplied]);
+            let data = engine_inner.create_request_for_data_region(&request);
+            assert_eq!(
+                None,
+                data.column_metadatas[2]
+                    .column_schema
+                    .kll_options()
+                    .unwrap()
+            );
+            assert_eq!(
+                Some(KllOptions { capacity: 128 }),
+                data.column_metadatas[3]
+                    .column_schema
+                    .kll_options()
+                    .unwrap()
+            );
+        }
 
         // check create metadata region request
         let metadata_region_request = engine_inner.create_request_for_metadata_region(&request);
