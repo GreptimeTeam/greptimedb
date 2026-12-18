@@ -101,6 +101,7 @@ pub struct FulltextIndexApplierBuilder<'a> {
     puffin_manager_factory: PuffinManagerFactory,
     metadata: &'a RegionMetadata,
     file_cache: Option<FileCacheRef>,
+    download_on_miss: bool,
     puffin_metadata_cache: Option<PuffinMetadataCacheRef>,
     bloom_filter_cache: Option<BloomFilterIndexCacheRef>,
 }
@@ -121,14 +122,20 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
             puffin_manager_factory,
             metadata,
             file_cache: None,
+            download_on_miss: false,
             puffin_metadata_cache: None,
             bloom_filter_cache: None,
         }
     }
 
     /// Sets the file cache to be used by the `FulltextIndexApplier`.
-    pub fn with_file_cache(mut self, file_cache: Option<FileCacheRef>) -> Self {
+    pub fn with_file_cache(
+        mut self,
+        file_cache: Option<FileCacheRef>,
+        download_on_miss: bool,
+    ) -> Self {
         self.file_cache = file_cache;
+        self.download_on_miss = download_on_miss;
         self
     }
 
@@ -166,7 +173,7 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
                 self.puffin_manager_factory,
                 self.metadata,
             )
-            .with_file_cache(self.file_cache)
+            .with_file_cache(self.file_cache, self.download_on_miss)
             .with_puffin_metadata_cache(self.puffin_metadata_cache)
             .with_bloom_filter_cache(self.bloom_filter_cache)
         }))

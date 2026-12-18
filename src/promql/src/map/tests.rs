@@ -688,6 +688,63 @@ fn math_drops_reserved_metadata_and_empty_labels_with_the_name() {
     assert_eq!(names, ["__other__", "host"]);
 }
 
+#[test]
+fn rebuild_labels_reuses_clean_labels() {
+    type Tags<'a> = &'a [(&'a str, &'a str)];
+    // metric name, input labels, expected name, expected labels
+    let cases: &[(Option<&str>, Tags<'_>, Option<&str>, Tags<'_>)] = &[
+        // No empty value: nothing to drop.
+        (Some("cpu"), &[("host", "a")], Some("cpu"), &[("host", "a")]),
+        (None, &[("host", "a")], None, &[("host", "a")]),
+        // Only the empty metric name goes; the labels are still reused.
+        (Some(""), &[("host", "a")], None, &[("host", "a")]),
+        (Some("cpu"), &[], Some("cpu"), &[]),
+        // One empty value, several, and all of them.
+        (
+            Some("cpu"),
+            &[("empty", ""), ("host", "a")],
+            Some("cpu"),
+            &[("host", "a")],
+        ),
+        (
+            Some("cpu"),
+            &[("a", ""), ("b", ""), ("c", "3")],
+            Some("cpu"),
+            &[("c", "3")],
+        ),
+        (Some("cpu"), &[("a", "")], Some("cpu"), &[]),
+        (Some(""), &[("a", "")], None, &[]),
+    ];
+    for &(name, tags, expected_name, expected_tags) in cases {
+        let input = labels(name, tags);
+        let before = input.clone();
+        let name_to_keep = input.name().filter(|name| !name.is_empty()).map(Arc::from);
+        let output = rebuild_labels(&input, name_to_keep, |_| true).unwrap();
+        assert_eq!(output.name(), expected_name, "{tags:?}");
+        assert_eq!(output.tags().len(), expected_tags.len(), "{tags:?}");
+        for (got, want) in output.tags().iter().zip(expected_tags) {
+            assert_eq!(
+                (got.name.as_ref(), got.value.as_ref()),
+                *want,
+                "{name:?} {tags:?}"
+            );
+        }
+        assert_eq!(input, before, "{tags:?}");
+
+        let drops_tag = tags.iter().any(|(_, value)| value.is_empty());
+        if !drops_tag {
+            assert_eq!(output.tags(), input.tags(), "{tags:?}");
+            assert!(
+                std::ptr::eq(input.tags().as_ptr(), output.tags().as_ptr()),
+                "clean labels must stay shared instead of being rebuilt: {tags:?}"
+            );
+        }
+        if !drops_tag && output.name() == input.name() {
+            assert_eq!(output, input, "{tags:?}");
+        }
+    }
+}
+
 /// Time-varying scalars pair by absolute position; a point either one lacks has no result. Not
 /// reachable from a compiled tree, whose scalars cover the whole grid.
 #[test]

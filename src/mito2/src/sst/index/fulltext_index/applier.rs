@@ -186,8 +186,13 @@ impl FulltextIndexApplier {
     }
 
     /// Sets the file cache.
-    pub fn with_file_cache(mut self, file_cache: Option<FileCacheRef>) -> Self {
-        self.index_source.set_file_cache(file_cache);
+    pub fn with_file_cache(
+        mut self,
+        file_cache: Option<FileCacheRef>,
+        download_on_miss: bool,
+    ) -> Self {
+        self.index_source
+            .set_file_cache(file_cache, download_on_miss);
         self
     }
 
@@ -709,6 +714,9 @@ struct IndexSource {
     /// Local file cache.
     file_cache: Option<FileCacheRef>,
 
+    /// Whether a read that misses the file cache queues a download into it.
+    download_on_miss: bool,
+
     /// The puffin metadata cache.
     puffin_metadata_cache: Option<PuffinMetadataCacheRef>,
 }
@@ -732,11 +740,12 @@ impl IndexSource {
             cached_puffin_manager: None,
             remote_store,
             file_cache: None,
+            download_on_miss: false,
             puffin_metadata_cache: None,
         }
     }
 
-    fn set_file_cache(&mut self, file_cache: Option<FileCacheRef>) {
+    fn set_file_cache(&mut self, file_cache: Option<FileCacheRef>, download_on_miss: bool) {
         self.cached_puffin_manager = file_cache.as_ref().map(|cache| {
             self.puffin_manager_factory.build_cached(
                 &self.remote_puffin_manager,
@@ -745,6 +754,7 @@ impl IndexSource {
             )
         });
         self.file_cache = file_cache;
+        self.download_on_miss = download_on_miss;
     }
 
     fn set_puffin_metadata_cache(&mut self, puffin_metadata_cache: Option<PuffinMetadataCacheRef>) {
@@ -847,7 +857,7 @@ impl IndexSource {
 
         // Trigger background download if file cache and file size are available
         trigger_index_background_download(
-            self.file_cache.as_ref(),
+            self.file_cache.as_ref().filter(|_| self.download_on_miss),
             &file_id,
             file_size_hint,
             &path_factory,
