@@ -149,7 +149,8 @@ pub(crate) async fn open_sources(
             }
         }
     }
-    // Overlap remote tail reads without changing the order of the original serial scan.
+    const MAX_CONCURRENT_SAMPLE_OPENS: usize = 4;
+    // Consume readers in input order to preserve source order during the merge.
     let mut opened = stream::iter(indices)
         .map(|i| async move {
             let file = &context.input.files[i];
@@ -165,7 +166,7 @@ pub(crate) async fn open_sources(
             .await?;
             Ok::<_, crate::error::Error>((file, reader))
         })
-        .buffered(4);
+        .buffered(MAX_CONCURRENT_SAMPLE_OPENS);
     while let Some((file, reader)) = opened.try_next().await? {
         let sequence = reader.sequence_override(context.input.region_metadata().region_id);
         let reader: Arc<dyn SamplesFormatReader> =
