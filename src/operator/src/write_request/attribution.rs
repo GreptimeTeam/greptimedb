@@ -637,10 +637,9 @@ mod tests {
         // The mask selects the second row of owner A, the middle row of the
         // untracked span, and the only row of owner B, so no span is selected
         // as a whole.
-        let mask = RegionMask::new(
-            BooleanArray::from(vec![false, true, false, true, false, true]),
-            2,
-        );
+        let mask = RegionMask::from(BooleanArray::from(vec![
+            false, true, false, true, false, true,
+        ]));
         let selected = attribution.filter(&mask).unwrap();
 
         // Filtering keeps exactly the rows the mask selected, with the same
