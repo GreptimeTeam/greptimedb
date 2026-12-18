@@ -3373,6 +3373,7 @@ mod tests {
                 ("/v1/prometheus/api/v1/query", false, true),
             ] {
                 let handler = Arc::new(TestPrometheusHandler {
+                    fused_series_planner: false,
                     catalog_manager: MemoryCatalogManager::new(),
                     deny_operation: false,
                     denied_table: None,
@@ -3380,6 +3381,7 @@ mod tests {
                     label_metric_names: Vec::new(),
                     label_lookups: Mutex::new(Vec::new()),
                     queries: Mutex::new(Vec::new()),
+                    permission_batches: Mutex::new(Vec::new()),
                     ordered_outputs: Mutex::new(Vec::new()),
                     nocache: Mutex::new(Vec::new()),
                     series_hosts: Vec::new(),
@@ -3503,6 +3505,7 @@ mod tests {
             })
             .unwrap();
         let handler = Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
             catalog_manager,
             deny_operation: false,
             denied_table: None,
@@ -3510,6 +3513,7 @@ mod tests {
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
             series_hosts: Vec::new(),
@@ -3616,6 +3620,7 @@ mod tests {
     async fn test_exemplar_timeout_cancels_scan() {
         for explicit in [false, true] {
             let handler = Arc::new(TestPrometheusHandler {
+                fused_series_planner: false,
                 catalog_manager: MemoryCatalogManager::new(),
                 deny_operation: false,
                 denied_table: None,
@@ -3623,6 +3628,7 @@ mod tests {
                 label_metric_names: Vec::new(),
                 label_lookups: Mutex::new(Vec::new()),
                 queries: Mutex::new(Vec::new()),
+                permission_batches: Mutex::new(Vec::new()),
                 ordered_outputs: Mutex::new(Vec::new()),
                 nocache: Mutex::new(Vec::new()),
                 series_hosts: Vec::new(),
@@ -3653,6 +3659,7 @@ mod tests {
     #[tokio::test]
     async fn range_query_honors_nocache_from_the_url_and_from_the_post_form() {
         let handler = Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
             catalog_manager: MemoryCatalogManager::new(),
             deny_operation: false,
             denied_table: None,
@@ -3660,6 +3667,7 @@ mod tests {
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
             series_hosts: Vec::new(),
@@ -3944,6 +3952,7 @@ mod tests {
     #[tokio::test]
     async fn range_query_does_not_require_execution_output_ordering() {
         let handler = Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
             catalog_manager: MemoryCatalogManager::new(),
             deny_operation: false,
             denied_table: None,
@@ -3951,6 +3960,7 @@ mod tests {
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
             series_hosts: Vec::new(),
@@ -4003,6 +4013,7 @@ mod tests {
     #[tokio::test]
     async fn range_query_rejects_range_vector_with_equal_endpoints() {
         let handler = Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
             catalog_manager: MemoryCatalogManager::new(),
             deny_operation: false,
             denied_table: None,
@@ -4010,6 +4021,7 @@ mod tests {
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
             series_hosts: Vec::new(),
@@ -4044,6 +4056,7 @@ mod tests {
 
     fn string_query_handler(deny_operation: bool) -> Arc<TestPrometheusHandler> {
         Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
             catalog_manager: MemoryCatalogManager::new(),
             deny_operation,
             denied_table: None,
@@ -4051,6 +4064,7 @@ mod tests {
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
             series_hosts: Vec::new(),
@@ -4186,6 +4200,7 @@ mod tests {
     #[tokio::test]
     async fn range_query_rejects_reversed_range() {
         let handler = Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
             catalog_manager: MemoryCatalogManager::new(),
             deny_operation: false,
             denied_table: None,
@@ -4193,6 +4208,7 @@ mod tests {
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
             series_hosts: Vec::new(),
@@ -4493,6 +4509,7 @@ mod tests {
     #[tokio::test]
     async fn test_promql_timer_records_parse_errors() {
         let handler: PrometheusHandlerRef = Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
             catalog_manager: MemoryCatalogManager::new(),
             deny_operation: false,
             denied_table: None,
@@ -4500,6 +4517,7 @@ mod tests {
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
             series_hosts: Vec::new(),
@@ -4547,6 +4565,7 @@ mod tests {
 
     fn metadata_test_handler(manager: CatalogManagerRef) -> PrometheusHandlerRef {
         Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
             catalog_manager: manager,
             deny_operation: false,
             denied_table: Some("denied"),
@@ -4554,6 +4573,7 @@ mod tests {
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
             series_hosts: Vec::new(),
@@ -5690,6 +5710,7 @@ mod tests {
         }
         let manager: CatalogManagerRef = manager;
         let handler: PrometheusHandlerRef = Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
             catalog_manager: manager.clone(),
             deny_operation: false,
             denied_table: Some(METRICS_EXEMPLARS_TABLE),
@@ -5697,6 +5718,7 @@ mod tests {
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
             series_hosts: Vec::new(),
@@ -6343,6 +6365,7 @@ mod tests {
         let response = metadata_query(
             None,
             State(Arc::new(TestPrometheusHandler {
+                fused_series_planner: false,
                 catalog_manager: manager.clone(),
                 deny_operation: true,
                 denied_table: None,
@@ -6350,6 +6373,7 @@ mod tests {
                 label_metric_names: Vec::new(),
                 label_lookups: Mutex::new(Vec::new()),
                 queries: Mutex::new(Vec::new()),
+                permission_batches: Mutex::new(Vec::new()),
                 ordered_outputs: Mutex::new(Vec::new()),
                 nocache: Mutex::new(Vec::new()),
                 series_hosts: Vec::new(),
@@ -6361,6 +6385,7 @@ mod tests {
         assert_eq!(Some(StatusCode::PermissionDenied), response.status_code);
 
         let handler: PrometheusHandlerRef = Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
             catalog_manager: manager,
             deny_operation: false,
             denied_table: Some("denied"),
@@ -6368,6 +6393,7 @@ mod tests {
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
             series_hosts: Vec::new(),
