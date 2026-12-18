@@ -2172,7 +2172,7 @@ impl RegionServerInner {
         };
 
         let logical_regions = if matches!(region_change, RegionChange::Deregisters { .. }) {
-            self.prepare_logical_regions_for_deregistration(&engine, region_id, &region_change)
+            self.prepare_logical_regions_for_deregistration(&engine, region_id)
         } else {
             Vec::new()
         };
@@ -2205,8 +2205,10 @@ impl RegionServerInner {
                 })
             }
             Err(err) => {
-                for (logical_region, status) in logical_regions {
-                    self.region_map.insert(logical_region, status);
+                for (logical_region, claimed) in logical_regions {
+                    if let Some(status) = claimed {
+                        self.region_map.insert(logical_region, status);
+                    }
                 }
                 // Removes the region status if the operation fails.
                 self.unset_region_status(region_id, &engine, region_change);
@@ -2343,30 +2345,32 @@ impl RegionServerInner {
         Ok(())
     }
 
-    /// Captures only ready registrations so failures cannot resurrect closed logical regions. A
-    /// registering or deregistering logical region belongs to another request, which settles it.
+    /// Returns the registered logical regions of the physical region. A ready one is marked
+    /// deregistering and returned with its saved status, which a failure restores. A registering
+    /// or deregistering one belongs to another request, which settles it on failure; a success
+    /// deregisters it too, because the engine removes it with the physical region.
     fn prepare_logical_regions_for_deregistration(
         &self,
         engine: &RegionEngineRef,
         physical_region_id: RegionId,
-        region_change: &RegionChange,
-    ) -> Vec<(RegionId, RegionEngineWithStatus)> {
+    ) -> Vec<(RegionId, Option<RegionEngineWithStatus>)> {
         let Some(metric_engine) = engine.as_any().downcast_ref::<MetricEngine>() else {
             return Vec::new();
         };
-        let logical_regions = metric_engine
+        metric_engine
             .loaded_logical_regions(physical_region_id)
             .into_iter()
             .filter_map(|id| {
-                let status = self.region_map.get(&id)?;
-                matches!(status.value(), RegionEngineWithStatus::Ready(_))
-                    .then(|| (id, status.clone()))
+                let mut status = self.region_map.get_mut(&id)?;
+                let claimed = matches!(*status, RegionEngineWithStatus::Ready(_)).then(|| {
+                    std::mem::replace(
+                        &mut *status,
+                        RegionEngineWithStatus::Deregistering(engine.clone()),
+                    )
+                });
+                Some((id, claimed))
             })
-            .collect::<Vec<_>>();
-        for (region_id, _) in &logical_regions {
-            self.set_region_status_not_ready(*region_id, engine, region_change);
-        }
-        logical_regions
+            .collect()
     }
 
     async fn register_logical_regions(
@@ -5186,11 +5190,11 @@ mod tests {
         }
     }
 
-    /// A physical drop or close leaves the logical regions of other requests alone: if it captured
-    /// a logical region whose own drop is in flight, its rollback would put that region back as
-    /// deregistering after the logical drop removed it, and every later drop would be busy.
+    /// A failed physical drop restores only the logical regions it marked, so it cannot put back a
+    /// logical region that another request owns. A successful physical close deregisters all of
+    /// them, because the engine closes them with the physical region.
     #[tokio::test]
-    async fn test_physical_deregistration_skips_logical_regions_of_other_requests() {
+    async fn test_physical_deregistration_settles_logical_regions() {
         let mut env = TestEnv::with_prefix("region-server-metric-deregistration").await;
         let mito = env.create_engine(MitoConfig::default()).await;
         let metric = Arc::new(
@@ -5227,23 +5231,53 @@ mod tests {
             RegionEngineWithStatus::Registering(metric.clone()),
         );
 
+        // Only the ready logical region is claimed, so a failure restores only it.
         let engine: RegionEngineRef = metric.clone();
-        let captured = server.inner.prepare_logical_regions_for_deregistration(
-            &engine,
-            physical,
-            &RegionChange::Deregisters { drop: true },
-        );
-        let captured = captured.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
-        assert_eq!(vec![ready], captured);
-        for (logical, deregistering_now) in
-            [(ready, true), (deregistering, true), (registering, false)]
-        {
-            let status = region_map.get(&logical).unwrap();
-            assert_eq!(
-                deregistering_now,
-                matches!(status.value(), RegionEngineWithStatus::Deregistering(_)),
-                "{logical}"
-            );
+        let claimed = server
+            .inner
+            .prepare_logical_regions_for_deregistration(&engine, physical)
+            .into_iter()
+            .filter_map(|(id, saved)| saved.map(|_| id))
+            .collect::<Vec<_>>();
+        assert_eq!(vec![ready], claimed);
+        region_map.insert(ready, RegionEngineWithStatus::Ready(metric.clone()));
+
+        // A physical drop without force fails while logical regions remain.
+        server
+            .handle_request(
+                physical,
+                RegionRequest::Drop(RegionDropRequest {
+                    fast_path: false,
+                    force: false,
+                    partial_drop: false,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            region_map.get(&ready).unwrap().value(),
+            RegionEngineWithStatus::Ready(_)
+        ));
+        assert!(matches!(
+            region_map.get(&deregistering).unwrap().value(),
+            RegionEngineWithStatus::Deregistering(_)
+        ));
+        assert!(matches!(
+            region_map.get(&registering).unwrap().value(),
+            RegionEngineWithStatus::Registering(_)
+        ));
+
+        server
+            .handle_request(
+                physical,
+                RegionRequest::Close(RegionCloseRequest {
+                    flush_on_close: false,
+                }),
+            )
+            .await
+            .unwrap();
+        for region_id in [physical, ready, deregistering, registering] {
+            assert!(region_map.get(&region_id).is_none(), "{region_id}");
         }
     }
 }
