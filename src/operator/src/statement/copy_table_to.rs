@@ -42,6 +42,7 @@ use datafusion_expr::LogicalPlanBuilder;
 use futures::StreamExt;
 use object_store::ObjectStore;
 use object_store::layers::WrittenBytesLayer;
+use query::options::with_bulk_once_scans;
 use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt, ensure};
 use table::TableRef;
@@ -189,7 +190,10 @@ impl StatementExecutor {
         let plan = builder.build().context(BuildDfLogicalPlanSnafu)?;
 
         let output = timer
-            .scan(self.query_engine.execute(plan, query_ctx))
+            .scan(
+                self.query_engine
+                    .execute(plan, with_bulk_once_scans(&query_ctx)),
+            )
             .await
             .context(ExecLogicalPlanSnafu)?;
         let data = match output.data {

@@ -45,6 +45,7 @@ pub struct BloomFilterIndexApplierBuilder<'a> {
     metadata: &'a RegionMetadata,
     puffin_manager_factory: PuffinManagerFactory,
     file_cache: Option<FileCacheRef>,
+    download_on_miss: bool,
     puffin_metadata_cache: Option<PuffinMetadataCacheRef>,
     bloom_filter_index_cache: Option<BloomFilterIndexCacheRef>,
     predicates: BTreeMap<IndexTarget, Vec<InListPredicate>>,
@@ -65,14 +66,20 @@ impl<'a> BloomFilterIndexApplierBuilder<'a> {
             metadata,
             puffin_manager_factory,
             file_cache: None,
+            download_on_miss: false,
             puffin_metadata_cache: None,
             bloom_filter_index_cache: None,
             predicates: BTreeMap::default(),
         }
     }
 
-    pub fn with_file_cache(mut self, file_cache: Option<FileCacheRef>) -> Self {
+    pub fn with_file_cache(
+        mut self,
+        file_cache: Option<FileCacheRef>,
+        download_on_miss: bool,
+    ) -> Self {
         self.file_cache = file_cache;
+        self.download_on_miss = download_on_miss;
         self
     }
 
@@ -111,7 +118,7 @@ impl<'a> BloomFilterIndexApplierBuilder<'a> {
             self.predicates,
             expected_predicate_target_types,
         )
-        .with_file_cache(self.file_cache)
+        .with_file_cache(self.file_cache, self.download_on_miss)
         .with_puffin_metadata_cache(self.puffin_metadata_cache)
         .with_bloom_filter_cache(self.bloom_filter_index_cache);
 

@@ -1076,7 +1076,9 @@ impl ParquetReaderBuilder {
             }
 
             // Slow path: apply the index from the file.
-            metrics.fulltext_index_cache_miss += 1;
+            if self.cache_strategy.index_result_cache().is_some() {
+                metrics.fulltext_index_cache_miss += 1;
+            }
             let file_size_hint = self.file_handle.meta_ref().index_file_size();
             let apply_res = index_applier
                 .apply_fine(
@@ -1159,7 +1161,9 @@ impl ParquetReaderBuilder {
             }
 
             // Slow path: apply the index from the file.
-            metrics.inverted_index_cache_miss += 1;
+            if self.cache_strategy.index_result_cache().is_some() {
+                metrics.inverted_index_cache_miss += 1;
+            }
             let file_size_hint = self.file_handle.meta_ref().index_file_size();
             let apply_res = index_applier
                 .apply(
@@ -1248,7 +1252,9 @@ impl ParquetReaderBuilder {
             }
 
             // Slow path: apply the index from the file.
-            metrics.bloom_filter_cache_miss += 1;
+            if self.cache_strategy.index_result_cache().is_some() {
+                metrics.bloom_filter_cache_miss += 1;
+            }
             let file_size_hint = self.file_handle.meta_ref().index_file_size();
             let rgs = parquet_meta.row_groups().iter().enumerate().map(|(i, rg)| {
                 (
@@ -1337,7 +1343,9 @@ impl ParquetReaderBuilder {
             }
 
             // Slow path: apply the index from the file.
-            metrics.fulltext_index_cache_miss += 1;
+            if self.cache_strategy.index_result_cache().is_some() {
+                metrics.fulltext_index_cache_miss += 1;
+            }
             let file_size_hint = self.file_handle.meta_ref().index_file_size();
             let rgs = parquet_meta.row_groups().iter().enumerate().map(|(i, rg)| {
                 (
