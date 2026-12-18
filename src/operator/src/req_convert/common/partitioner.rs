@@ -147,9 +147,7 @@ impl TablePartitioner {
             .try_row_count()
             .map_err(BoxedError::new)
             .context(error::ExternalSnafu)?;
-        let request_rows = write_request::write_row_count(&request)
-            .map_err(BoxedError::new)
-            .context(error::ExternalSnafu)?;
+        let request_rows = write_request::write_row_count(&request);
         ensure!(
             attribution_rows == request_rows,
             error::UnexpectedSnafu {
@@ -182,9 +180,7 @@ impl TablePartitioner {
         )?
         .into_iter()
         .map(|(request, notification)| {
-            let request_rows = write_request::write_row_count(&request)
-                .map_err(BoxedError::new)
-                .context(error::ExternalSnafu)?;
+            let request_rows = write_request::write_row_count(&request);
             let attribution = attribution
                 .for_rows(request_rows)
                 .map_err(BoxedError::new)
@@ -3590,7 +3586,7 @@ mod tests {
 
         for (request, attribution, _) in rebuilt {
             attribution
-                .record(write_request::write_row_count(&request).unwrap())
+                .record(write_request::write_row_count(&request))
                 .unwrap();
         }
         // The rebuilt attributions all kept the original owner, and the
@@ -3733,7 +3729,7 @@ mod tests {
         // duplicating or reordering rows within a region is observable.
         let request = build_row_request(build_rows(&[70, 1, 20, 80, 2, 30]), insert, 99, Some(0));
         let header = request.header.clone();
-        let original_rows = write_request::write_row_count(&request).unwrap();
+        let original_rows = write_request::write_row_count(&request);
         let mut attribution = WriteAttribution::new(2, Some(Arc::clone(&progress)));
         attribution.extend(WriteAttribution::new(1, Some(Arc::clone(&progress))));
         attribution.extend(WriteAttribution::new(3, Some(Arc::clone(&progress))));

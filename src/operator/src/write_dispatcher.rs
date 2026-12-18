@@ -375,23 +375,16 @@ impl WriteDispatcher {
                 }
             };
             if let Some(progress) = progress {
-                let mut attribution_error = None;
                 match &mut attempt {
                     WriteAttempt::Success(response) => progress.add_written(response.affected_rows),
                     WriteAttempt::Failed {
                         request: Some(write),
                         ..
-                    } => match direct_attribution(&write.request, Some(progress.clone())) {
-                        Ok(attribution) => write.attribution = attribution,
-                        Err(error) => attribution_error = Some(error),
-                    },
+                    } => {
+                        write.attribution =
+                            direct_attribution(&write.request, Some(progress.clone()))
+                    }
                     WriteAttempt::Failed { request: None, .. } => {}
-                }
-                if let Some(error) = attribution_error {
-                    attempt = WriteAttempt::Failed {
-                        error,
-                        request: None,
-                    };
                 }
             }
             return vec![(owners.into_iter().flatten().collect(), attempt)];
@@ -502,32 +495,22 @@ impl WriteDispatcher {
                         let failed_owners = owners.clone().unwrap_or_default();
                         let notification = notifications.get(index).cloned().flatten();
                         if error.retry_hint().is_retryable() {
-                            match direct_attribution(&request, progress.cloned()) {
-                                Ok(attribution) => {
-                                    attempts.push((
-                                        failed_owners,
-                                        WriteAttempt::Failed {
-                                            error,
-                                            request: Some(RoutedWrite {
-                                                peer: Arc::clone(&peer),
-                                                attribution,
-                                                request: Arc::new(request),
-                                                owners,
-                                                notification,
-                                            }),
-                                        },
-                                    ));
-                                }
-                                Err(attribution_error) => {
-                                    attempts.push((
-                                        failed_owners,
-                                        WriteAttempt::Failed {
-                                            error: attribution_error,
-                                            request: None,
-                                        },
-                                    ));
-                                }
-                            }
+                            attempts.push((
+                                failed_owners,
+                                WriteAttempt::Failed {
+                                    error,
+                                    request: Some(RoutedWrite {
+                                        peer: Arc::clone(&peer),
+                                        attribution: direct_attribution(
+                                            &request,
+                                            progress.cloned(),
+                                        ),
+                                        request: Arc::new(request),
+                                        owners,
+                                        notification,
+                                    }),
+                                },
+                            ));
                         } else {
                             attempts.push((
                                 failed_owners,
@@ -564,19 +547,16 @@ impl WriteDispatcher {
                     let failed_owners = owners.clone().unwrap_or_default();
                     let notification = notifications.get(index).cloned().flatten();
                     let (error, request) = if error.retry_hint().is_retryable() {
-                        match direct_attribution(&request, progress.cloned()) {
-                            Ok(attribution) => (
-                                BatchRequestSnafu.into_error(Arc::clone(&error)),
-                                Some(RoutedWrite {
-                                    peer: Arc::clone(&peer),
-                                    attribution,
-                                    request: Arc::new(request),
-                                    owners,
-                                    notification,
-                                }),
-                            ),
-                            Err(attribution_error) => (attribution_error, None),
-                        }
+                        (
+                            BatchRequestSnafu.into_error(Arc::clone(&error)),
+                            Some(RoutedWrite {
+                                peer: Arc::clone(&peer),
+                                attribution: direct_attribution(&request, progress.cloned()),
+                                request: Arc::new(request),
+                                owners,
+                                notification,
+                            }),
+                        )
                     } else {
                         (BatchRequestSnafu.into_error(Arc::clone(&error)), None)
                     };
@@ -1043,11 +1023,8 @@ fn acknowledged(response: RegionResponse, attribution: &WriteAttribution) -> Wri
 fn direct_attribution(
     request: &RegionRequest,
     progress: Option<Arc<WriteProgress>>,
-) -> Result<WriteAttribution> {
-    Ok(WriteAttribution::new(
-        write_request::write_row_count(request)?,
-        progress,
-    ))
+) -> WriteAttribution {
+    WriteAttribution::new(write_request::write_row_count(request), progress)
 }
 
 async fn resolve_peers(

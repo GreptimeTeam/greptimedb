@@ -46,6 +46,7 @@ impl WriteAttribution {
     ///
     /// Panics if the cumulative row count overflows `usize`. Correctness-critical
     /// callers must use [`Self::try_row_count`].
+    #[cfg(test)]
     pub fn row_count(&self) -> usize {
         self.try_row_count()
             .expect("Write attribution row count overflows usize")
