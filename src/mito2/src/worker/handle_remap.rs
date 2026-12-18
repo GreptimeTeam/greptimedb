@@ -27,6 +27,7 @@ use tokio::sync::mpsc;
 
 use crate::error::{self, FetchManifestsSnafu, InvalidRequestSnafu, MissingManifestSnafu, Result};
 use crate::manifest::action::RegionManifest;
+use crate::manifest::codec;
 use crate::manifest::storage::staging::StagingBlobStorage;
 use crate::manifest::storage::utils::CHUNK_SIZE;
 use crate::region::{MitoRegionRef, RegionMetadataLoader};
@@ -235,19 +236,23 @@ async fn stage_manifests(
     manifests: StagingManifests,
 ) -> Result<HashMap<RegionId, String>> {
     match manifests {
-        StagingManifests::PerTarget(targets) => {
+        StagingManifests::PerTargetFiles(targets) => {
             let can_stream = storage.object_store().info().capability().write_can_multi();
             let uploads = targets.into_iter().map(|(region_id, manifest)| {
                 stage_manifest(storage, region_id, manifest, can_stream)
             });
             run_remap_targets(uploads).await
         }
-        StagingManifests::Shared { source, targets } => {
-            // A retry waiting for the same region must not retain another encoded inventory.
-            let blobs =
-                common_runtime::spawn_blocking_compact(move || source.encode_split(targets))
-                    .await
-                    .context(error::JoinSnafu)??;
+        StagingManifests::SharedFiles {
+            source_manifest,
+            target_manifests,
+        } => {
+            // A retry must not encode another copy of the files while waiting for the lock.
+            let blobs = common_runtime::spawn_blocking_compact(move || {
+                source_manifest.encode_shared_files(target_manifests)
+            })
+            .await
+            .context(error::JoinSnafu)??;
             let uploads = blobs.into_iter().map(|(region_id, blob)| async move {
                 let key = remap_manifest_key(&region_id);
                 let mut writer = storage.writer(&key).await?;
@@ -281,7 +286,7 @@ async fn stage_manifest(
     } else {
         let (bytes, encode) = common_runtime::spawn_blocking_compact(move || {
             let start = Instant::now();
-            let bytes = serde_json::to_vec(&manifest);
+            let bytes = codec::encode(&manifest);
             (bytes, start.elapsed())
         })
         .await
@@ -309,14 +314,14 @@ async fn stream_manifest(
     let encoder = common_runtime::spawn_blocking_global(move || {
         let mut output = ManifestChunkWriter::<CHUNK_SIZE> {
             sender,
-            bytes: Vec::new(),
-            blocked: Duration::ZERO,
+            buffer: Vec::new(),
+            send_elapsed: Duration::ZERO,
         };
         let start = Instant::now();
-        serde_json::to_writer(&mut output, &manifest)
+        codec::encode_to(&mut output, &manifest)
             .and_then(|()| output.flush().map_err(serde_json::Error::io))
             .context(error::SerializeManifestSnafu { region_id })?;
-        Ok::<_, error::Error>(start.elapsed() - output.blocked)
+        Ok::<_, error::Error>(start.elapsed() - output.send_elapsed)
     });
 
     upload_manifest_chunks(region_id, writer, upload, chunks, encoder).await
@@ -361,27 +366,27 @@ async fn upload_manifest_chunks(
 /// Splits serde's synchronous writes at chunk boundaries, including inside a JSON string.
 struct ManifestChunkWriter<const SIZE: usize> {
     sender: mpsc::Sender<Vec<u8>>,
-    bytes: Vec<u8>,
-    blocked: Duration,
+    buffer: Vec<u8>,
+    send_elapsed: Duration,
 }
 
 impl<const SIZE: usize> Write for ManifestChunkWriter<SIZE> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let len = bytes.len().min(SIZE - self.bytes.len());
-        self.bytes.extend_from_slice(&bytes[..len]);
-        if self.bytes.len() == SIZE {
+        let len = bytes.len().min(SIZE - self.buffer.len());
+        self.buffer.extend_from_slice(&bytes[..len]);
+        if self.buffer.len() == SIZE {
             self.flush()?;
         }
         Ok(len)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if !self.bytes.is_empty() {
+        if !self.buffer.is_empty() {
             let start = Instant::now();
             self.sender
-                .blocking_send(std::mem::take(&mut self.bytes))
+                .blocking_send(std::mem::take(&mut self.buffer))
                 .map_err(|_| io::ErrorKind::BrokenPipe)?;
-            self.blocked += start.elapsed();
+            self.send_elapsed += start.elapsed();
         }
         Ok(())
     }
@@ -486,8 +491,8 @@ mod tests {
         let (sender, mut chunks) = mpsc::channel(8);
         let mut output = ManifestChunkWriter::<5> {
             sender,
-            bytes: Vec::new(),
-            blocked: Duration::ZERO,
+            buffer: Vec::new(),
+            send_elapsed: Duration::ZERO,
         };
         let value = "abc日本語\n\"def";
         serde_json::to_writer(&mut output, value).unwrap();

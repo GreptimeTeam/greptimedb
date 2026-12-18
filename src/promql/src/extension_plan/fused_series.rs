@@ -1297,7 +1297,8 @@ fn same_source(node: &NativeNode) -> Option<usize> {
         | NativeExpr::ScalarOf { .. }
         | NativeExpr::ParameterizedTopK { .. }
         | NativeExpr::ParameterizedHistogram { .. }
-        | NativeExpr::ParameterizedAggregate { .. } => None,
+        | NativeExpr::ParameterizedAggregate { .. }
+        | NativeExpr::ParameterizedWindow { .. } => None,
     }
 }
 
@@ -1424,6 +1425,9 @@ fn needs_vector_matching(node: &NativeNode) -> bool {
         // own inside it: `quantile(scalar(a * on(k) b), c)`. A vector match anywhere in the tree
         // needs its match keys co-located, wherever it sits.
         NativeExpr::ParameterizedAggregate {
+            input, parameter, ..
+        }
+        | NativeExpr::ParameterizedWindow {
             input, parameter, ..
         } => needs_vector_matching(input) || needs_vector_matching(parameter),
         NativeExpr::Set { left, right, .. } => {
@@ -1583,9 +1587,13 @@ fn state_routing(root: &NativeNode) -> Option<(StateGroup, SeriesRouting)> {
             }
             // A fold whose argument is read per point folds its group's whole sample set, and the
             // state it reads may sit under either child: as the vector it folds, or as the series
-            // its `scalar()` argument is answered from. Either way this node reads across groups,
-            // so neither half may be left to another owner.
+            // its `scalar()` argument is answered from (or, for a grid-bound window parameter,
+            // the parameter itself). Either way this node reads across groups, so neither half
+            // may be left to another owner.
             NativeExpr::ParameterizedAggregate {
+                input, parameter, ..
+            }
+            | NativeExpr::ParameterizedWindow {
                 input, parameter, ..
             } => find(input, histogram, true).or_else(|| find(parameter, histogram, true)),
             NativeExpr::Instant { input, .. }
