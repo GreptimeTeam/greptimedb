@@ -313,6 +313,10 @@ pub(super) struct DictionaryBuilder {
 }
 
 impl DictionaryBuilder {
+    pub(super) fn is_empty(&self) -> bool {
+        self.present == 0
+    }
+
     /// The writer visits each tag at most once per row. The block row limit
     /// bounds both the number of dictionary entries and the code width.
     pub(super) fn append(&mut self, row: usize, value: &str) -> u32 {

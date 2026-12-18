@@ -27,7 +27,7 @@ use datatypes::arrow::array::{Array, BinaryArray, DictionaryArray};
 use datatypes::arrow::datatypes::UInt32Type;
 use datatypes::arrow::record_batch::RecordBatch;
 use mito_codec::row_converter::SparseOffsetsCache;
-use mito_codec::row_converter::sparse::SparsePrimaryKeyView;
+use mito_codec::row_converter::sparse::{COLUMN_ID_ENCODE_SIZE, SparsePrimaryKeyView};
 use object_store::ObjectStore;
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
@@ -85,7 +85,9 @@ struct SeriesBlock {
     maxs: Vec<u64>,
     // A wide region can contain many tags that are absent from this table.
     columns: Vec<Option<Box<DictionaryBuilder>>>,
-    decoded_bytes: usize,
+    active_columns: usize,
+    // Decoded values and per-row statistics, excluding codes and null entries.
+    value_bytes: usize,
 }
 
 /// Final file statistics and layout for a columnar series index.
@@ -210,9 +212,7 @@ impl ColumnarWriter {
             &self.ordinals,
             &mut self.buffer,
             |ordinal, value| {
-                block.columns[ordinal]
-                    .get_or_insert_with(Default::default)
-                    .append(row, value);
+                block.column(ordinal).append(row, value);
             },
         )?;
         block.push(view.tsid(), stats);
@@ -493,6 +493,29 @@ pub(crate) fn timestamp_values(
 }
 
 impl SeriesBlock {
+    fn column(&mut self, ordinal: usize) -> &mut DictionaryBuilder {
+        let column = self.columns[ordinal].get_or_insert_with(Default::default);
+        if column.is_empty() {
+            self.active_columns += 1;
+        }
+        column
+    }
+
+    // Charge at most one new dictionary entry per encoded label. Every label
+    // contains a column ID, so this upper bound needs no extra scan of the key.
+    fn row_bytes(&self, key_len: usize) -> (usize, usize) {
+        let labels = self.columns.len().min(key_len / COLUMN_ID_ENCODE_SIZE);
+        let values = key_len + size_of::<[u64; 4]>() + labels * size_of::<Option<String>>();
+        // A tag first seen in this row needs codes for all preceding rows too.
+        let columns = self.columns.len().min(self.active_columns + labels);
+        let per_column = size_of::<Option<String>>() + (self.counts.len() + 1) * size_of::<u32>();
+        let projected = self
+            .value_bytes
+            .saturating_add(values)
+            .saturating_add(columns.saturating_mul(per_column));
+        (values, projected)
+    }
+
     /// Only a new exact key can split a block. The two input paths use the same
     /// encoded length so a merge and a flush make identical packing decisions.
     fn prepare_row(
@@ -502,18 +525,18 @@ impl SeriesBlock {
         table_id: u32,
         key_len: usize,
     ) -> Result<Option<EncodedBlock>> {
-        let bytes = key_len + size_of::<[u64; 4]>() + tags.len() * size_of::<Option<String>>();
+        let (values, projected) = self.row_bytes(key_len);
         let pending = if !self.counts.is_empty()
             && (self.table_id != table_id
                 || self.counts.len() >= options.block_rows
-                || self.decoded_bytes.saturating_add(bytes) > BLOCK_BYTE_BUDGET)
+                || projected > BLOCK_BYTE_BUDGET)
         {
             Some(self.encode(tags, options)?)
         } else {
             None
         };
         self.table_id = table_id;
-        self.decoded_bytes += bytes;
+        self.value_bytes += values;
         Ok(pending)
     }
 
@@ -620,7 +643,8 @@ impl SeriesBlock {
         self.counts.clear();
         self.mins.clear();
         self.maxs.clear();
-        self.decoded_bytes = 0;
+        self.value_bytes = 0;
+        self.active_columns = 0;
         // Avoid retaining the sum of unrelated high-cardinality tables' peaks.
         let mut retained = 0;
         for slot in &mut self.columns {
@@ -636,4 +660,29 @@ impl SeriesBlock {
         }
         Ok((block, chunks))
     }
+}
+
+#[test]
+fn sparse_block_charges_late_columns_for_prior_rows() {
+    let mut block = SeriesBlock {
+        columns: (0..10_000).map(|_| None).collect(),
+        counts: vec![1; 200],
+        value_bytes: 4096,
+        ..Default::default()
+    };
+    block.column(42).append(0, "a");
+    block.column(42).append(1, "b");
+    assert_eq!(block.active_columns, 1);
+    let key_len = 128;
+    let (values, projected) = block.row_bytes(key_len);
+    let possible = key_len / COLUMN_ID_ENCODE_SIZE;
+    assert_eq!(
+        values,
+        key_len + size_of::<[u64; 4]>() + possible * size_of::<Option<String>>()
+    );
+    assert_eq!(
+        projected,
+        4096 + values + (1 + possible) * (size_of::<Option<String>>() + 201 * size_of::<u32>())
+    );
+    assert!(projected < BLOCK_BYTE_BUDGET);
 }
