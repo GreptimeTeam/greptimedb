@@ -556,16 +556,6 @@ impl QueryEngineState {
             .cloned()
     }
 
-    /// Retrieve table function names.
-    pub fn table_function_names(&self) -> Vec<String> {
-        self.table_functions
-            .read()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect()
-    }
-
     /// Register an scalar function.
     /// Will override if the function with same name is already registered.
     pub fn register_scalar_function(&self, func: ScalarFunctionFactory) {

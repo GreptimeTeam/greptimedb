@@ -170,15 +170,6 @@ fn fetch_partition_range(input: Arc<dyn ExecutionPlan>) -> DataFusionResult<Opti
             return Ok(Transformed::no(plan));
         }
 
-        // Unappliable case, reset the state.
-        if plan.is::<RepartitionExec>()
-            || plan.is::<CoalescePartitionsExec>()
-            || plan.is::<SortExec>()
-            || plan.is::<WindowedSortExec>()
-        {
-            partition_ranges = None;
-        }
-
         // only a very limited set of plans can exist between region scan and sort exec
         // other plans might make this optimize wrong, so be safe here by limiting it
         if !(plan.is::<ProjectionExec>() || plan.is::<FilterExec>()) {

@@ -140,27 +140,6 @@ impl QueryEngineFactory {
         with_dist_planner: bool,
         options: QueryOptions,
     ) -> Self {
-        Self::try_new(
-            catalog_manager,
-            region_query_handler,
-            table_mutation_handler,
-            procedure_service_handler,
-            flow_service_handler,
-            with_dist_planner,
-            options,
-        )
-        .expect("Failed to build query engine factory")
-    }
-
-    pub fn try_new(
-        catalog_manager: CatalogManagerRef,
-        region_query_handler: Option<RegionQueryHandlerRef>,
-        table_mutation_handler: Option<TableMutationHandlerRef>,
-        procedure_service_handler: Option<ProcedureServiceHandlerRef>,
-        flow_service_handler: Option<FlowServiceHandlerRef>,
-        with_dist_planner: bool,
-        options: QueryOptions,
-    ) -> datafusion::error::Result<Self> {
         Self::try_new_with_plugins(
             catalog_manager,
             None,
@@ -170,31 +149,6 @@ impl QueryEngineFactory {
             flow_service_handler,
             with_dist_planner,
             Default::default(),
-            options,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_with_plugins(
-        catalog_manager: CatalogManagerRef,
-        partition_rule_manager: Option<PartitionRuleManagerRef>,
-        region_query_handler: Option<RegionQueryHandlerRef>,
-        table_mutation_handler: Option<TableMutationHandlerRef>,
-        procedure_service_handler: Option<ProcedureServiceHandlerRef>,
-        flow_service_handler: Option<FlowServiceHandlerRef>,
-        with_dist_planner: bool,
-        plugins: Plugins,
-        options: QueryOptions,
-    ) -> Self {
-        Self::try_new_with_plugins(
-            catalog_manager,
-            partition_rule_manager,
-            region_query_handler,
-            table_mutation_handler,
-            procedure_service_handler,
-            flow_service_handler,
-            with_dist_planner,
-            plugins,
             options,
         )
         .expect("Failed to build query engine factory")
