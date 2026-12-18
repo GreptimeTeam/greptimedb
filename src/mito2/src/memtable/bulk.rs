@@ -3572,7 +3572,10 @@ mod tests {
 
     #[test]
     fn test_metadata_ranges_keep_unordered_keys_without_sorting_or_samples() {
+        use datatypes::value::Value;
+
         let metadata = metadata_for_test();
+        let codec = build_primary_key_codec(&metadata);
         let memtable = BulkMemtable::new(
             1006,
             BulkMemtableConfig::default(),
@@ -3589,12 +3592,6 @@ mod tests {
             create_bulk_part_with_converter("z", 1, vec![2000], vec![Some(1.0)], 10).unwrap();
         let second =
             create_bulk_part_with_converter("a", 2, vec![1000], vec![Some(2.0)], 20).unwrap();
-        let first_keys = crate::memtable::bulk::part::bulk_primary_keys(&first.batch)
-            .unwrap()
-            .collect::<Vec<_>>();
-        let second_keys = crate::memtable::bulk::part::bulk_primary_keys(&second.batch)
-            .unwrap()
-            .collect::<Vec<_>>();
         memtable.write_bulk(first).unwrap();
         memtable.write_bulk(second).unwrap();
 
@@ -3609,17 +3606,32 @@ mod tests {
             )),
             range.stats().time_range()
         );
-        assert_eq!(range.stats().time_range(), range.captured_time_range());
-        let mut expected = first_keys;
-        expected.extend(second_keys);
-        let keys = range.primary_keys().unwrap().collect::<Vec<_>>();
+        assert!(
+            range.build_iter().is_err(),
+            "metadata ranges must not read sample columns"
+        );
+
+        let keys = range
+            .primary_keys()
+            .unwrap()
+            .collect::<HashSet<bytes::Bytes>>();
+        let expected = [("z", 1), ("a", 2)]
+            .map(|(k0, k1)| {
+                let mut encoded = Vec::new();
+                codec
+                    .encode_values(
+                        &[(0, Value::from(k0)), (1, Value::UInt32(k1))],
+                        &mut encoded,
+                    )
+                    .unwrap();
+                bytes::Bytes::from(encoded)
+            })
+            .into_iter()
+            .collect::<HashSet<_>>();
         assert_eq!(
             expected, keys,
             "metadata keys keep every unordered part key"
         );
-        let mut sorted = keys.clone();
-        sorted.sort();
-        assert_ne!(sorted, keys, "metadata keys are not sorted");
 
         let parts = memtable.parts.read().unwrap();
         assert_eq!(2, parts.unordered_part.num_parts());

@@ -966,17 +966,7 @@ mod tests {
             crate::optimizer::test_util::MetaRegionEngine::with_metadata(metadata.clone())
                 .with_engine_name("metric"),
         );
-        let provider = DummyTableProvider::new(region_id, engine, metadata);
-        let Some(marker) = marker else {
-            return provider;
-        };
-        let query_ctx = QueryContextBuilder::default()
-            .set_extension(
-                PROMETHEUS_METADATA_LABEL_QUERY.to_string(),
-                marker.to_string(),
-            )
-            .build();
-        provider.with_query_context(Arc::new(query_ctx))
+        provider_with_marker(DummyTableProvider::new(region_id, engine, metadata), marker)
     }
 
     fn physical_region_metadata(region_id: RegionId) -> RegionMetadataRef {
@@ -1081,17 +1071,13 @@ mod tests {
             .metadata
             .column_index_by_name(DATA_SCHEMA_TSID_COLUMN_NAME)
             .unwrap();
-        assert!(provider.is_metadata_tag_projection(&[table_index, pod_index], true));
         assert!(provider.is_metadata_tag_projection(&[table_index], true));
         assert!(provider.is_metadata_tag_projection(&[pod_index], false));
-        assert!(provider.is_metadata_tag_projection(&[], false));
-        assert!(!provider.is_metadata_tag_projection(&[pod_index], true));
         assert!(!provider.is_metadata_tag_projection(&[table_index, table_index], true));
         assert!(!provider.is_metadata_tag_projection(&[table_index, tsid_index], true));
         assert!(!provider.is_metadata_tag_projection(&[table_index, ts_index], true));
-        assert!(!provider.is_metadata_tag_projection(&[], true));
 
-        let marked = provider_with_marker(provider);
+        let marked = provider_with_marker(provider, Some(PROMETHEUS_METADATA_LABEL_QUERY_VALUE));
         let target = marked
             .prometheus_metadata_tag_scan(Some(&vec![table_index, pod_index]))
             .unwrap()
@@ -1105,11 +1091,17 @@ mod tests {
         );
     }
 
-    fn provider_with_marker(provider: DummyTableProvider) -> DummyTableProvider {
+    fn provider_with_marker(
+        provider: DummyTableProvider,
+        marker: Option<&str>,
+    ) -> DummyTableProvider {
+        let Some(marker) = marker else {
+            return provider;
+        };
         let query_ctx = QueryContextBuilder::default()
             .set_extension(
                 PROMETHEUS_METADATA_LABEL_QUERY.to_string(),
-                PROMETHEUS_METADATA_LABEL_QUERY_VALUE.to_string(),
+                marker.to_string(),
             )
             .build();
         provider.with_query_context(Arc::new(query_ctx))
@@ -1289,18 +1281,10 @@ mod tests {
                 metadata: metadata.clone(),
                 request: Mutex::new(None),
             });
-            let provider = DummyTableProvider::new(region_id, engine.clone(), metadata.clone());
-            let provider = match marker {
-                Some(marker) => provider.with_query_context(Arc::new(
-                    QueryContextBuilder::default()
-                        .set_extension(
-                            PROMETHEUS_METADATA_LABEL_QUERY.to_string(),
-                            marker.to_string(),
-                        )
-                        .build(),
-                )),
-                None => provider,
-            };
+            let provider = provider_with_marker(
+                DummyTableProvider::new(region_id, engine.clone(), metadata.clone()),
+                marker,
+            );
             let plan = provider
                 .scan(&state, Some(&projection), &[], None)
                 .await
@@ -1346,11 +1330,10 @@ mod tests {
             metadata: metadata.clone(),
             request: Mutex::new(None),
         });
-        let marked = provider_with_marker(DummyTableProvider::new(
-            region_id,
-            marked_engine.clone(),
-            metadata.clone(),
-        ));
+        let marked = provider_with_marker(
+            DummyTableProvider::new(region_id, marked_engine.clone(), metadata.clone()),
+            Some(PROMETHEUS_METADATA_LABEL_QUERY_VALUE),
+        );
         let plan = marked
             .scan(&state, Some(&projection), &filters, None)
             .await

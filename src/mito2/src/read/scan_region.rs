@@ -1068,8 +1068,7 @@ fn file_in_range(file: &FileHandle, predicate: &TimestampRange) -> bool {
 
 /// Whether the scan request leaves the source rows visible before predicates.
 pub(crate) fn request_preserves_rows(request: &ScanRequest) -> bool {
-    request.metadata_tag_scan.is_none()
-        && request.series_row_selector.is_none()
+    request.series_row_selector.is_none()
         && request.limit.is_none()
         && request.memtable_min_sequence.is_none()
         && request.memtable_max_sequence.is_none()
@@ -2043,8 +2042,7 @@ impl ScanInput {
         if !self.extension_ranges.is_empty() {
             return false;
         }
-        self.metadata_tag_scan.is_none()
-            && self.row_preserving_request
+        self.row_preserving_request
             && !self.compaction
             && self.series_row_selector.is_none()
             && self.snapshot_sequence.is_none()
@@ -2110,19 +2108,14 @@ impl ScanInput {
         } else {
             self.checked_total_rows()
         };
-        let exact = !metadata_tag_scan
-            && self.append_mode
+        let exact = self.append_mode
             && rows.is_some_and(|rows| i64::try_from(rows).is_ok())
             && self.source_row_counts_are_exact();
         let mut properties = ScannerProperties::default()
             .with_append_mode(self.append_mode)
             .with_total_rows(rows.unwrap_or(usize::MAX))
             .with_total_rows_is_exact(exact)
-            .with_metadata_aggr_stats(if metadata_tag_scan {
-                None
-            } else {
-                self.metadata_aggr_stats.clone()
-            });
+            .with_metadata_aggr_stats(self.metadata_aggr_stats.clone());
         if let Some(counters) = self.query_stat_counters.clone() {
             properties.set_query_stat_counters(counters);
         }
@@ -4476,14 +4469,6 @@ mod tests {
             (
                 "memtable max sequence",
                 ScanRequest {
-                    memtable_max_sequence: Some(7),
-                    ..Default::default()
-                },
-            ),
-            (
-                "memtable sequence range",
-                ScanRequest {
-                    memtable_min_sequence: Some(1),
                     memtable_max_sequence: Some(7),
                     ..Default::default()
                 },

@@ -15,7 +15,7 @@
 //! Scanner-wide columnar candidates and independent, lazy sample reads.
 
 mod candidates;
-mod narthex;
+pub(crate) mod narthex;
 #[cfg(test)]
 mod tests;
 
@@ -50,8 +50,8 @@ use store_api::metric_engine_consts::{
 use store_api::region_engine::{
     PartitionRange, PreparedSeriesSource, RawLabelSource, SendableRawSeriesStream, SeriesInfo,
 };
+use store_api::storage::SequenceRange;
 use store_api::storage::consts::{ReservedColumnId, SEQUENCE_COLUMN_NAME};
-use store_api::storage::{MetadataTagScan, SequenceRange};
 use table::predicate::Predicate;
 use tokio::sync::OnceCell;
 
@@ -80,46 +80,6 @@ fn invalid(reason: impl Into<String>) -> Error {
         reason: reason.into(),
     }
     .build()
-}
-
-fn metadata_stream_error(error: Error) -> common_recordbatch::error::Error {
-    let result: std::result::Result<(), common_recordbatch::error::Error> =
-        Err(BoxedError::new(error)).context(common_recordbatch::error::ExternalSnafu);
-    result.expect_err("external metadata stream error conversion")
-}
-
-/// Streams metadata tag batches for one partition of a hinted metadata tag
-/// scan.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn scan_metadata_tags(
-    context: Arc<StreamContext>,
-    hint: &MetadataTagScan,
-    ranges: &[PartitionRange],
-    partition: usize,
-    num_partitions: usize,
-    ranges_narrowed: bool,
-    logical_region: bool,
-    memory_pool: Arc<dyn MemoryPool>,
-    metrics: PartitionMetrics,
-) -> Result<BoxStream<'static, common_recordbatch::error::Result<common_recordbatch::RecordBatch>>>
-{
-    let plan = narthex::MetadataTagPlan::new(
-        context,
-        hint,
-        ranges,
-        partition,
-        num_partitions,
-        ranges_narrowed,
-        logical_region,
-    )?;
-    let stream: BoxStream<
-        'static,
-        common_recordbatch::error::Result<common_recordbatch::RecordBatch>,
-    > = Box::pin(
-        plan.into_stream(memory_pool, metrics)
-            .map_err(metadata_stream_error),
-    );
-    Ok(stream)
 }
 
 /// Errors are shared too: a failed execution must not restart discovery in another partition.

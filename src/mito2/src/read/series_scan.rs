@@ -45,7 +45,7 @@ use datatypes::series::SeriesOrdering;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use smallvec::SmallVec;
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use store_api::metadata::RegionMetadataRef;
 use store_api::metric_engine_consts::is_metric_engine_internal_column;
 use store_api::region_engine::{
@@ -516,7 +516,7 @@ impl SeriesScan {
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             let output_schema = self.stream_ctx.input.mapper.output_schema();
-            let stream = prepared::scan_metadata_tags(
+            let plan = prepared::narthex::MetadataTagPlan::new(
                 self.stream_ctx.clone(),
                 hint,
                 ranges,
@@ -524,9 +524,12 @@ impl SeriesScan {
                 self.properties.num_partitions(),
                 self.ranges_narrowed,
                 self.properties.is_logical_region(),
-                ctx.memory_pool.clone(),
-                metrics,
             )?;
+            let stream = plan
+                .into_stream(ctx.memory_pool.clone(), metrics)
+                .map_err(|error| {
+                    common_recordbatch::error::ExternalSnafu.into_error(BoxedError::new(error))
+                });
             return Ok(Box::pin(RecordBatchStreamWrapper::new(
                 output_schema,
                 stream,
@@ -912,9 +915,7 @@ impl RegionScanner for SeriesScan {
         'static,
         Result<Option<Arc<dyn store_api::region_engine::PreparedSeriesSource>>, BoxedError>,
     > {
-        if !self.stream_ctx.input.requires_narthex_preparation()
-            && self.stream_ctx.input.metadata_tag_scan.is_none()
-        {
+        if !self.stream_ctx.input.requires_narthex_preparation() {
             return Box::pin(async { Ok(None) });
         }
         let preparation = self
