@@ -19,7 +19,6 @@ use common_telemetry::warn;
 use datafusion_common::ScalarValue;
 use datafusion_expr::expr::{Like, ScalarFunction};
 use datafusion_expr::{BinaryExpr, Expr, Operator};
-use datatypes::schema::FulltextBackend;
 use index::target::IndexTarget;
 use object_store::ObjectStore;
 use puffin::puffin_manager::cache::PuffinMetadataCacheRef;
@@ -354,10 +353,7 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         let Some(target) = Self::index_target_from_expr(metadata, expr)? else {
             return Ok(None);
         };
-        let Some(options) = fulltext_target_options(metadata, &target)? else {
-            return Ok(None);
-        };
-        if options.backend != FulltextBackend::Bloom {
+        if fulltext_target_options(metadata, &target)?.is_none() {
             return Ok(None);
         }
 
@@ -398,10 +394,7 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         let Some(target) = Self::index_target_from_expr(metadata, expr)? else {
             return Ok(None);
         };
-        let Some(options) = fulltext_target_options(metadata, &target)? else {
-            return Ok(None);
-        };
-        if options.backend != FulltextBackend::Bloom {
+        if fulltext_target_options(metadata, &target)?.is_none() {
             return Ok(None);
         }
 
@@ -440,10 +433,7 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         let Some(target) = Self::index_target_from_expr(metadata, expr)? else {
             return Ok(None);
         };
-        let Some(options) = fulltext_target_options(metadata, &target)? else {
-            return Ok(None);
-        };
-        if options.backend != FulltextBackend::Bloom {
+        if fulltext_target_options(metadata, &target)?.is_none() {
             return Ok(None);
         }
 
@@ -522,6 +512,7 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
 
 #[cfg(test)]
 mod tests {
+    use datatypes::schema::FulltextBackend;
     use std::sync::Arc;
 
     use common_function::function::FunctionRef;
@@ -730,15 +721,15 @@ mod tests {
             assert!(requests.is_empty(), "{expr}");
         }
 
-        // Another backend or no index at all has no bloom tokens to probe.
-        for metadata in [
-            mock_metadata_with_fulltext(FulltextBackend::Tantivy),
-            mock_metadata_without_fulltext(),
+        // Both backends are probed; a column without an index is not.
+        for (metadata, indexed) in [
+            (mock_metadata_with_fulltext(FulltextBackend::Tantivy), true),
+            (mock_metadata_without_fulltext(), false),
         ] {
             let expr = regex_expr(datafusion_expr::col("text"), pattern.lit());
             let mut requests = BTreeMap::new();
             FulltextIndexApplierBuilder::extract_requests(&expr, &metadata, &mut requests);
-            assert!(requests.is_empty(), "{expr}");
+            assert_eq!(!requests.is_empty(), indexed, "{expr}");
         }
 
         // A JSON path resolves through its fulltext hint.
@@ -771,9 +762,7 @@ mod tests {
                 ..Default::default()
             }),
         ] {
-            let bloom_enabled = options
-                .as_ref()
-                .is_some_and(|options| options.enable && options.backend == FulltextBackend::Bloom);
+            let enabled = options.as_ref().is_some_and(|options| options.enable);
             let mut metadata = mock_metadata_without_fulltext();
             if let Some(options) = options {
                 metadata.column_metadatas[0]
@@ -791,14 +780,14 @@ mod tests {
                 ),
                 (
                     matches_term_func().call(vec![column.clone(), "error".lit()]),
-                    bloom_enabled,
+                    enabled,
                 ),
                 (
                     matches_term_func()
                         .call(vec![lower().call(vec![column.clone()]), "error".lit()]),
-                    bloom_enabled,
+                    enabled,
                 ),
-                (column.like("%error timeout retry%".lit()), bloom_enabled),
+                (column.like("%error timeout retry%".lit()), enabled),
             ];
             for (expr, expected) in expressions {
                 let mut requests = BTreeMap::new();
@@ -975,19 +964,17 @@ mod tests {
                 None
             );
         }
-        // Only columns with a bloom fulltext index.
-        for metadata in [
-            mock_metadata_without_fulltext(),
-            mock_metadata_with_fulltext(FulltextBackend::Tantivy),
+        // Both backends are probed; a column without an index is not.
+        for (metadata, indexed) in [
+            (mock_metadata_with_fulltext(FulltextBackend::Tantivy), true),
+            (mock_metadata_without_fulltext(), false),
         ] {
-            assert_eq!(
-                FulltextIndexApplierBuilder::expr_to_like(
-                    &metadata,
-                    &like(false, false, None, "%foo bar baz%")
-                )
-                .unwrap(),
-                None
-            );
+            let request = FulltextIndexApplierBuilder::expr_to_like(
+                &metadata,
+                &like(false, false, None, "%foo bar baz%"),
+            )
+            .unwrap();
+            assert_eq!(request.is_some(), indexed);
         }
     }
 
@@ -1147,20 +1134,20 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_requests_or_requires_bloom_target() {
+    fn test_extract_requests_or_on_either_backend() {
         let chain = term("alpha", false).or(term("beta", false).and(term("gamma", false)));
-
-        let tantivy = mock_metadata_with_fulltext(FulltextBackend::Tantivy);
-        assert!(extract(&chain, &tantivy).is_empty(), "{chain}");
-
-        let bloom = mock_metadata();
-        assert_eq!(
-            or_branches(&extract(&chain, &bloom)),
-            vec![vec![
-                branch(vec![term_leaf("alpha", false)]),
-                branch(vec![term_leaf("beta", false), term_leaf("gamma", false)]),
-            ]]
-        );
+        for metadata in [
+            mock_metadata(),
+            mock_metadata_with_fulltext(FulltextBackend::Tantivy),
+        ] {
+            assert_eq!(
+                or_branches(&extract(&chain, &metadata)),
+                vec![vec![
+                    branch(vec![term_leaf("alpha", false)]),
+                    branch(vec![term_leaf("beta", false), term_leaf("gamma", false)]),
+                ]]
+            );
+        }
     }
 
     #[test]

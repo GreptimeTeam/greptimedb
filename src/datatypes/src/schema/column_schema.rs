@@ -1001,10 +1001,12 @@ impl TryFrom<HashMap<String, String>> for FulltextOptions {
         if let Some(backend) = options.get(COLUMN_FULLTEXT_OPT_KEY_BACKEND) {
             match backend.to_ascii_lowercase().as_str() {
                 "bloom" => fulltext_options.backend = FulltextBackend::Bloom,
-                "tantivy" => fulltext_options.backend = FulltextBackend::Tantivy,
+                // Both names select the native index. The variant keeps its
+                // `tantivy` name so that older versions can read the schema.
+                "inverted" | "tantivy" => fulltext_options.backend = FulltextBackend::Tantivy,
                 _ => {
                     return InvalidFulltextOptionSnafu {
-                        msg: format!("{backend}, expected: 'bloom' | 'tantivy'"),
+                        msg: format!("{backend}, expected: 'bloom' | 'inverted' | 'tantivy'"),
                     }
                     .fail();
                 }

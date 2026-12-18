@@ -105,6 +105,39 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Invalid native fulltext index: {reason}"))]
+    InvalidNativeIndex {
+        reason: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "A row needs {bytes} bytes of native index terms, over the budget of {budget}"
+    ))]
+    RowOverBudget {
+        bytes: usize,
+        budget: usize,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Failed to build a native fulltext index directory"))]
+    BuildNativeDirectory {
+        #[snafu(source)]
+        error: fst::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Failed to decode a native fulltext index directory"))]
+    DecodeNativeDirectory {
+        #[snafu(source)]
+        error: fst::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to serialize to json"))]
     SerializeToJson {
         #[snafu(source)]
@@ -140,6 +173,9 @@ impl ErrorExt for Error {
             External { source, .. } => source.status_code(),
 
             SerializeToJson { .. } | DeserializeFromJson { .. } => StatusCode::Internal,
+
+            InvalidNativeIndex { .. } | DecodeNativeDirectory { .. } => StatusCode::Internal,
+            RowOverBudget { .. } | BuildNativeDirectory { .. } => StatusCode::Unexpected,
         }
     }
 

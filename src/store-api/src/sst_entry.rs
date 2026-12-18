@@ -67,6 +67,8 @@ pub const PUFFIN_INDEX_TYPE_BLOOM_FILTER: &str = "bloom_filter";
 pub const PUFFIN_INDEX_TYPE_FULLTEXT_BLOOM: &str = "fulltext_bloom";
 /// Puffin index type for Tantivy-backed full-text indexes.
 pub const PUFFIN_INDEX_TYPE_FULLTEXT_TANTIVY: &str = "fulltext_tantivy";
+/// Index type for fulltext native postings.
+pub const PUFFIN_INDEX_TYPE_FULLTEXT_NATIVE: &str = "fulltext_native";
 /// Puffin index type for inverted indexes.
 pub const PUFFIN_INDEX_TYPE_INVERTED: &str = "inverted";
 
