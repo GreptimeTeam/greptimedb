@@ -440,9 +440,7 @@ impl DictionaryBuilder {
     }
 
     pub(super) fn capacity_bytes(&self) -> usize {
-        self.entries.capacity()
-            + self.codes.capacity()
-            + self.lookup.capacity() * size_of::<DictionaryEntry>()
+        self.entries.capacity() + self.codes.capacity() + self.lookup.allocation_size()
     }
 }
 
