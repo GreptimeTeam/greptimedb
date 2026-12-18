@@ -17,6 +17,7 @@ use std::any::Any;
 use common_error::ext::{BoxedError, ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
+use log_store::error::OpenMetadataError;
 use snafu::{Location, Snafu};
 
 #[derive(Snafu)]
@@ -67,6 +68,26 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<OpenMetadataError> for Error {
+    fn from(error: OpenMetadataError) -> Self {
+        match error {
+            OpenMetadataError::ParseUrl {
+                url,
+                location,
+                error,
+            } => Self::ParseUrl {
+                url,
+                location,
+                error,
+            },
+            OpenMetadataError::InvalidUrlScheme { scheme } => Self::InvalidUrlScheme { scheme },
+            OpenMetadataError::OpenMetadataKvBackend { location, source } => {
+                Self::OpenMetadataKvBackend { location, source }
+            }
+        }
+    }
+}
 
 impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {

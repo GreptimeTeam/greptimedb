@@ -141,7 +141,7 @@ pub trait InvertedIndexReader: Send + Sync {
         self.read_vec(ranges, metrics)
             .await?
             .into_iter()
-            .map(|bytes| FstMap::new(bytes.to_vec()).context(DecodeFstSnafu))
+            .map(|bytes| FstMap::new(bytes.into()).context(DecodeFstSnafu))
             .collect::<Result<Vec<_>>>()
     }
 

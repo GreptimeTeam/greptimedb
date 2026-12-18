@@ -30,7 +30,7 @@ pub(crate) mod writer;
 
 use bytes::Bytes;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use common_query::native_histogram::{is_native_histogram_value_type, native_histogram_value_type};
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
@@ -41,6 +41,7 @@ use store_api::storage::FileId;
 use crate::error::Result;
 use crate::series_index::columnar::{invalid, require, unsupported};
 use crate::series_index::{MetricSeriesId, TABLE_ID_COLUMN, TSID_COLUMN};
+use crate::sst::file::FileMeta;
 use crate::sst::file::NarthexSamplePartMeta;
 
 /// Reject unsupported narthex schemas before accepting mutations that cannot flush.
@@ -129,6 +130,8 @@ const PRIMARY_KEY: &str = store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 #[derive(Debug, Clone)]
 pub(crate) struct ColumnarSamplesFormat {
     pub(crate) ipc_pages: bool,
+    /// The producer requests the file's admission sequence for every row.
+    pub(crate) use_file_sequence: bool,
     pub(crate) block_rows: usize,
     pub(crate) part_bytes: u64,
     pub(crate) metadata_bytes: usize,
@@ -139,6 +142,7 @@ impl Default for ColumnarSamplesFormat {
     fn default() -> Self {
         Self {
             ipc_pages: false,
+            use_file_sequence: false,
             block_rows: MAX_ROWS,
             part_bytes: 512 * 1024 * 1024,
             metadata_bytes: 4 * 1024 * 1024,
@@ -282,6 +286,9 @@ struct PartDescriptor<S> {
     #[serde(flatten)]
     schema: S,
     part: Part,
+    /// The producer repeats this file-wide choice in every part.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    use_file_sequence: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -309,6 +316,8 @@ impl From<&MemorySamplePart> for NarthexSamplePartMeta {
 #[derive(Debug)]
 struct MemoryArtifact {
     file_id: FileId,
+    /// Series file and sidecar published together on a retry of this encoded part.
+    flush_series_index: Mutex<Option<FileMeta>>,
     parts: Vec<MemorySamplePart>,
     /// Decoded keys addressed by the resident block descriptors.
     keys: Bytes,

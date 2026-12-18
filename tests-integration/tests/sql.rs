@@ -2143,6 +2143,51 @@ pub async fn test_postgres_extended_query_row_returning_statements(store_type: S
         .unwrap();
     assert!(!rows.is_empty());
 
+    // ---- TRUNCATE: no rows when it waits, the procedure ID when it doesn't ----
+    client
+        .execute(
+            "CREATE TABLE truncate_demo (ts timestamp time index, val double)",
+            &[],
+        )
+        .await
+        .unwrap();
+    client
+        .execute("INSERT INTO truncate_demo VALUES (1000, 1.0)", &[])
+        .await
+        .unwrap();
+    let rows = client
+        .query("TRUNCATE TABLE truncate_demo", &[])
+        .await
+        .unwrap();
+    assert!(rows.is_empty());
+    client
+        .execute("INSERT INTO truncate_demo VALUES (2000, 2.0)", &[])
+        .await
+        .unwrap();
+    let rows = client
+        .query("TRUNCATE TABLE truncate_demo WITH (wait = false)", &[])
+        .await
+        .unwrap();
+    assert_eq!(1, rows.len());
+    let names: Vec<&str> = rows[0].columns().iter().map(|c| c.name()).collect();
+    assert_eq!(vec!["Procedure ID"], names);
+    assert!(!rows[0].get::<_, String>(0).is_empty());
+    // The submitted procedure still truncates the table.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let row = client
+                .query_one("SELECT count(*) FROM truncate_demo", &[])
+                .await
+                .unwrap();
+            if row.get::<_, i64>(0) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+
     // ---- the same statements also work over the simple query protocol ----
     for sql in [
         "SHOW DATABASES",
@@ -2772,8 +2817,8 @@ pub async fn test_declare_fetch_close_cursor(store_type: StorageType) {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sql_batcher_alignment() {
     use common_telemetry::{dump_metrics, info, init_default_ut_logging};
-    use frontend::server::Services;
     use frontend::service_config::BatcherOptions;
+    use frontend_server::FrontendServerBuilder;
     use servers::batcher::BatchingProtocol;
     use servers::mysql::server::MYSQL_SERVER;
     use tests_integration::standalone::GreptimeDbStandaloneBuilder;
@@ -2811,9 +2856,10 @@ async fn test_sql_batcher_alignment() {
         opts.grpc.bind_addr = "127.0.0.1:0".into();
         opts.mysql.addr = "127.0.0.1:0".into();
         opts.postgres.addr = "127.0.0.1:0".into();
-        let mut servers = Services::new(opts, instance.fe_instance().clone(), Default::default())
-            .build()
-            .unwrap();
+        let mut servers =
+            FrontendServerBuilder::new(opts, instance.fe_instance().clone(), Default::default())
+                .build()
+                .unwrap();
         servers.start_all().await.unwrap();
         let mysql_url = format!("mysql://{}/public", servers.addr(MYSQL_SERVER).unwrap());
         let mut mysql = MySqlConnection::connect(&mysql_url).await.unwrap();
@@ -2956,8 +3002,8 @@ async fn test_sql_batcher_alignment() {
 async fn test_postgres_copy_in_with_batching() {
     use bytes::Bytes;
     use common_telemetry::{dump_metrics, init_default_ut_logging};
-    use frontend::server::Services;
     use frontend::service_config::BatcherOptions;
+    use frontend_server::FrontendServerBuilder;
     use futures::SinkExt;
     use servers::batcher::BatchingProtocol;
     use tests_integration::standalone::GreptimeDbStandaloneBuilder;
@@ -3004,9 +3050,10 @@ async fn test_postgres_copy_in_with_batching() {
         opts.http.addr = "127.0.0.1:0".into();
         opts.grpc.bind_addr = "127.0.0.1:0".into();
         opts.postgres.addr = "127.0.0.1:0".into();
-        let mut servers = Services::new(opts, instance.fe_instance().clone(), Default::default())
-            .build()
-            .unwrap();
+        let mut servers =
+            FrontendServerBuilder::new(opts, instance.fe_instance().clone(), Default::default())
+                .build()
+                .unwrap();
         servers.start_all().await.unwrap();
         let (pg, connection) = tokio_postgres::connect(
             &format!(
@@ -3061,7 +3108,7 @@ async fn test_postgres_copy_in_with_batching() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_create_partitioned_on_value_column_rejected() {
     use common_telemetry::init_default_ut_logging;
-    use frontend::server::Services;
+    use frontend_server::FrontendServerBuilder;
     use tests_integration::standalone::GreptimeDbStandaloneBuilder;
 
     init_default_ut_logging();
@@ -3073,9 +3120,10 @@ async fn test_create_partitioned_on_value_column_rejected() {
     opts.grpc.bind_addr = "127.0.0.1:0".into();
     opts.mysql.addr = "127.0.0.1:0".into();
     opts.postgres.addr = "127.0.0.1:0".into();
-    let mut servers = Services::new(opts, instance.fe_instance().clone(), Default::default())
-        .build()
-        .unwrap();
+    let mut servers =
+        FrontendServerBuilder::new(opts, instance.fe_instance().clone(), Default::default())
+            .build()
+            .unwrap();
     servers.start_all().await.unwrap();
     let (pg, connection) = tokio_postgres::connect(
         &format!(

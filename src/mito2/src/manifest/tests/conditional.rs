@@ -43,7 +43,7 @@ use crate::manifest::storage::{
 };
 use crate::manifest::tests::utils::{basic_region_metadata, fail_manifest_reads_layer};
 use crate::sst::FormatType;
-use crate::sst::file::FileMeta;
+use crate::sst::file::{FileMeta, FileMetaRef};
 use crate::test_util::{DeltaFaults, encode_delta, nop_action};
 
 fn temp_store() -> (TempDir, ObjectStore) {
@@ -157,10 +157,13 @@ fn assert_conflict(error: &Error) {
 
 fn import(file_id: FileId) -> RegionMetaActionList {
     RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
-        files_to_add: vec![FileMeta {
-            file_id,
-            ..Default::default()
-        }],
+        files_to_add: vec![
+            FileMeta {
+                file_id,
+                ..Default::default()
+            }
+            .into(),
+        ],
         ..Default::default()
     }))
 }
@@ -549,9 +552,8 @@ async fn test_backend_without_conditional_create_is_refused_at_open() {
     let (_dir, store) = temp_store();
     let compress_type = CompressionType::Gzip;
     create_manager(options(&store, compress_type, 0, false)).await;
-    let unsupported = store.layer(CapabilityOverrideLayer::new(|mut capability| {
-        capability.write_with_if_not_exists = false;
-        capability
+    let unsupported = store.layer(CapabilityOverrideLayer::new(|capability| {
+        capability.with_write_with_if_not_exists(false)
     }));
 
     let conditional = options(&unsupported, compress_type, 0, true);
@@ -589,6 +591,37 @@ async fn test_deltas_are_readable_across_modes(
 
     assert_eq!(1, reader.last_version());
     assert_eq!(2, commit(&mut reader).await.unwrap());
+}
+
+#[tokio::test]
+async fn test_staged_edit_shares_decoded_file_metadata() {
+    let (_dir, store) = temp_store();
+    let mut manager = create_manager(options(&store, CompressionType::Uncompressed, 0, true)).await;
+    let actions = RegionMetaActionList::decode(include_bytes!(
+        "../../../../../tests/compatibility/manifest/narthex/delta.json"
+    ))
+    .unwrap();
+    let RegionMetaAction::Edit(edit) = &actions.actions[0] else {
+        panic!("expected a file edit");
+    };
+    let file = edit.files_to_add[0].clone();
+    let index = edit.series_indexes_to_add[0].clone();
+    manager.update(actions, true).await.unwrap();
+    let staged = manager.staging_manifest().unwrap();
+    let (_, committed) = manager.commit_staged(|| false).await.unwrap();
+    let (_, _, applied) = committed.split_region_change_and_edit();
+    for manifest in [staged, manager.manifest()] {
+        assert!(FileMetaRef::ptr_eq(&file, &manifest.files[&file.file_id]));
+        assert!(FileMetaRef::ptr_eq(
+            &index,
+            &manifest.series_indexes[&index.file_id]
+        ));
+    }
+    assert!(FileMetaRef::ptr_eq(&file, &applied.files_to_add[0]));
+    assert!(FileMetaRef::ptr_eq(
+        &index,
+        &applied.series_indexes_to_add[0]
+    ));
 }
 
 #[tokio::test]

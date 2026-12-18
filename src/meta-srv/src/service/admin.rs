@@ -23,12 +23,17 @@ pub(crate) mod recovery;
 pub(crate) mod sequencer;
 mod util;
 
+use std::convert::Infallible;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
-use auth::{PermissionCheckerRef, UserProviderRef};
-use axum::http::StatusCode;
+use auth::{DefaultPermissionChecker, PermissionCheckerRef, UserProviderRef};
+use axum::http::{StatusCode, header};
 use axum::{Router as AxumRouter, middleware, routing};
-use servers::http::authorize::{AuthState, check_admin_auth};
+use servers::http::authorize::{AuthState, check_admin_auth, inner_admin_auth};
+use tonic::body::Body;
+use tonic::codegen::{BoxFuture, Service, http};
+use tonic::server::NamedService;
 
 use crate::metasrv::Metasrv;
 use crate::service::admin::heartbeat::HeartBeatHandler;
@@ -39,6 +44,83 @@ use crate::service::admin::procedure::ProcedureManagerHandler;
 use crate::service::admin::recovery::RecoveryHandler;
 use crate::service::admin::sequencer::TableIdAllocatorHandler;
 use crate::service::admin::util::{invalid_request_response, render_admin_reply};
+
+/// Legacy maintenance API for Operators using the metasrv RPC port.
+pub(crate) fn make_admin_service(metasrv: Arc<Metasrv>) -> Admin {
+    Admin {
+        user_provider: metasrv.plugins().get::<UserProviderRef>(),
+        permission_checker: metasrv
+            .plugins()
+            .get::<PermissionCheckerRef>()
+            .unwrap_or_else(DefaultPermissionChecker::arc),
+        handler: MaintenanceHandler { metasrv },
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Admin {
+    handler: MaintenanceHandler,
+    user_provider: Option<UserProviderRef>,
+    permission_checker: PermissionCheckerRef,
+}
+
+impl NamedService for Admin {
+    const NAME: &'static str = "admin";
+}
+
+impl Service<http::Request<Body>> for Admin {
+    type Response = http::Response<Body>;
+    type Error = Infallible;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: http::Request<Body>) -> Self::Future {
+        let handler = self.handler.clone();
+        let user_provider = self.user_provider.clone();
+        let permission_checker = self.permission_checker.clone();
+        Box::pin(async move {
+            if !matches!(
+                req.uri().path(),
+                "/admin/maintenance"
+                    | "/admin/maintenance/status"
+                    | "/admin/maintenance/enable"
+                    | "/admin/maintenance/disable"
+            ) {
+                let mut response = http::Response::new(Body::empty());
+                *response.status_mut() = http::StatusCode::NOT_FOUND;
+                return Ok(response);
+            }
+            let req = match inner_admin_auth(user_provider, permission_checker, req).await {
+                Ok(req) => req,
+                Err(resp) => return Ok(resp.map(Body::new)),
+            };
+            let query_params = req
+                .uri()
+                .query()
+                .map(|q| {
+                    url::form_urlencoded::parse(q.as_bytes())
+                        .into_owned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let response = match handler
+                .handle(req.uri().path(), req.method().clone(), &query_params)
+                .await
+            {
+                Ok(response) => response.map(Body::new),
+                Err(e) => {
+                    let mut response = http::Response::new(Body::new(e.to_string()));
+                    *response.status_mut() = http::StatusCode::INTERNAL_SERVER_ERROR;
+                    response
+                }
+            };
+            Ok(response)
+        })
+    }
+}
 
 /// Expose admin HTTP endpoints as an Axum router for the main HTTP server.
 pub fn admin_axum_router(metasrv: Arc<Metasrv>) -> AxumRouter {
@@ -85,10 +167,6 @@ pub(crate) fn builtin_admin_router(metasrv: Arc<Metasrv>) -> AxumRouter {
                     routing::get(datanode::scheduling_status),
                 )
                 .with_state(metasrv.clone()),
-        )
-        .route(
-            "/procedure/status",
-            routing::get(procedure::procedure_status).with_state(metasrv),
         )
         .route("/health", routing::get(health::health))
         .route(
@@ -141,13 +219,6 @@ pub(crate) fn builtin_admin_router(metasrv: Arc<Metasrv>) -> AxumRouter {
                     .with_state(table_id_allocator_handler.clone()),
             ),
         )
-        .method_not_allowed_fallback(|format| async move {
-            invalid_request_response(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "Method not allowed".to_string(),
-                format,
-            )
-        })
         .fallback(|format| async move {
             invalid_request_response(
                 StatusCode::NOT_FOUND,
@@ -156,7 +227,23 @@ pub(crate) fn builtin_admin_router(metasrv: Arc<Metasrv>) -> AxumRouter {
             )
         })
         // Axum layers only routes already registered; unrendered admin replies return 500.
-        .layer(middleware::map_response(render_admin_reply));
+        .layer(middleware::map_response(render_admin_reply))
+        .route(
+            "/procedure/status",
+            routing::get(procedure::procedure_status)
+                .with_state(metasrv)
+                .route_layer(middleware::map_response(async |format, response| {
+                    let rendered = render_admin_reply(format, response).await;
+                    ([(header::CACHE_CONTROL, "no-store")], rendered)
+                })),
+        )
+        .method_not_allowed_fallback(|format| async move {
+            invalid_request_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "Method not allowed".to_string(),
+                format,
+            )
+        });
 
     AxumRouter::new().nest("/admin", admin_router)
 }
@@ -246,9 +333,18 @@ mod axum_admin_tests {
     }
 
     #[tokio::test]
-    async fn test_admin_auth() {
+    async fn test_admin_auth_on_both_listeners() {
         for configured in [false, true] {
-            for checker_mode in [0, 1, 2, 3] {
+            for (legacy, checker_mode) in [
+                (false, 0),
+                (true, 0),
+                (false, 1),
+                (true, 1),
+                (false, 2),
+                (true, 2),
+                (false, 3),
+                (true, 3),
+            ] {
                 let plugins = common_base::Plugins::new();
                 if configured {
                     plugins.insert::<UserProviderRef>(auth::user_provider_from_option(
@@ -301,13 +397,21 @@ mod axum_admin_tests {
                     if let Some(header) = header {
                         request = request.header("Authorization", header);
                     }
-                    let status = admin_axum_router(metasrv.clone())
-                        .oneshot(request.body(Body::empty()).unwrap())
-                        .await
-                        .unwrap()
-                        .status();
+                    let status = if legacy {
+                        make_admin_service(metasrv.clone())
+                            .oneshot(request.body(tonic::body::Body::empty()).unwrap())
+                            .await
+                            .unwrap()
+                            .status()
+                    } else {
+                        admin_axum_router(metasrv.clone())
+                            .oneshot(request.body(Body::empty()).unwrap())
+                            .await
+                            .unwrap()
+                            .status()
+                    };
                     let expected = expected_status(authenticated_status);
-                    assert_eq!(status, expected, "configured={configured}");
+                    assert_eq!(status, expected, "configured={configured}, legacy={legacy}");
                     assert_eq!(
                         metasrv
                             .runtime_switch_manager()
@@ -318,13 +422,21 @@ mod axum_admin_tests {
                     );
                 }
                 let unknown = Request::builder().uri("/admin/unknown");
-                let status = admin_axum_router(metasrv.clone())
-                    .oneshot(unknown.body(Body::empty()).unwrap())
-                    .await
-                    .unwrap()
-                    .status();
+                let status = if legacy {
+                    make_admin_service(metasrv.clone())
+                        .oneshot(unknown.body(tonic::body::Body::empty()).unwrap())
+                        .await
+                        .unwrap()
+                        .status()
+                } else {
+                    admin_axum_router(metasrv.clone())
+                        .oneshot(unknown.body(Body::empty()).unwrap())
+                        .await
+                        .unwrap()
+                        .status()
+                };
                 assert_eq!(status, StatusCode::NOT_FOUND);
-                if configured {
+                if configured && !legacy {
                     // Health is not an implicit exception to the admin policy.
                     for (header, expected) in [
                         (None, StatusCode::UNAUTHORIZED),
@@ -491,6 +603,116 @@ mod axum_admin_tests {
     }
 
     #[tokio::test]
+    async fn test_operator_maintenance_on_rpc_port() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_stream::wrappers::TcpListenerStream;
+
+        use crate::bootstrap::LEGACY_MAINTENANCE_ENV;
+
+        // Exercise the startup environment without changing it for other tests.
+        const CHILD: &str = "GREPTIME_TEST_LEGACY_RPC_MAINTENANCE";
+        let Some(expected) = std::env::var_os(CHILD) else {
+            for value in [None, Some("false"), Some("invalid"), Some("true")] {
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.args([
+                    "--exact",
+                    "service::admin::axum_admin_tests::test_operator_maintenance_on_rpc_port",
+                ])
+                .env(CHILD, if value == Some("true") { "on" } else { "off" })
+                .env_remove(LEGACY_MAINTENANCE_ENV);
+                if let Some(value) = value {
+                    cmd.env(LEGACY_MAINTENANCE_ENV, value);
+                }
+                assert!(cmd.status().unwrap().success(), "env={value:?}");
+            }
+            return;
+        };
+        let metasrv = Arc::new(
+            MetasrvBuilder::new()
+                .kv_backend(Arc::new(MemoryKvBackend::new()))
+                .build()
+                .await
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(
+            crate::bootstrap::router(metasrv.clone())
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+
+        for (method, path, status, enabled) in [
+            ("GET", "/admin/maintenance?enable=true", 200, true),
+            ("GET", "/admin/maintenance", 200, true),
+            ("GET", "/admin/maintenance/status", 200, true),
+            ("PUT", "/admin/maintenance?enable=false", 200, false),
+            ("POST", "/admin/maintenance?enable=true", 200, true),
+            ("POST", "/admin/maintenance/disable", 200, false),
+            ("POST", "/admin/maintenance/enable", 200, true),
+            ("GET", "/admin/maintenance/disable", 404, true),
+            ("GET", "/admin/maintenance?enable=bad", 500, true),
+            ("GET", "/admin/health", 404, true),
+        ] {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let request =
+                format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            client.write_all(request.as_bytes()).await.unwrap();
+            if expected == "off" {
+                let mut bytes = Vec::new();
+                if let Err(err) = client.read_to_end(&mut bytes).await {
+                    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+                }
+                assert!(!bytes.starts_with(b"HTTP/1.1 200"));
+
+                // HTTP/2 reaches tonic's router even when HTTP/1.1 is disabled.
+                let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+                    .unwrap()
+                    .connect()
+                    .await
+                    .unwrap();
+                let request = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .body(tonic::body::Body::empty())
+                    .unwrap();
+                let response = channel.oneshot(request).await.unwrap();
+                assert_eq!(StatusCode::OK, response.status());
+                assert_eq!(response.headers()["grpc-status"], "12");
+                assert!(
+                    !metasrv
+                        .runtime_switch_manager()
+                        .maintenance_mode()
+                        .await
+                        .unwrap()
+                );
+                break;
+            }
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{response}"
+            );
+            if status == 200 {
+                assert!(
+                    response.ends_with(&format!(r#"{{"enabled":{enabled}}}"#)),
+                    "{response}"
+                );
+            }
+            assert_eq!(
+                metasrv
+                    .runtime_switch_manager()
+                    .maintenance_mode()
+                    .await
+                    .unwrap(),
+                enabled
+            );
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn test_admin_maintenance() {
         let app = setup_axum_app().await;
         let response = app
@@ -571,6 +793,7 @@ mod axum_admin_tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key(header::CACHE_CONTROL));
         let body = get_body_string(response).await;
         assert!(body.contains("status"));
     }

@@ -12,9 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-/// This crate is designed to be at the bottom of the depencey tree
-/// to provide common and useful utils and consts to all plugin usage,
-/// since `plugins` crate is at the top depending on crates like `frontend` and `datanode`
+//! Shared plugin interfaces for components that cannot depend on the plugins crate.
+
 mod consts;
 
+use std::sync::Arc;
+
 pub use consts::{GREPTIME_EXEC_PREFIX, GREPTIME_EXEC_READ_COST, GREPTIME_EXEC_WRITE_COST};
+use serde::de::DeserializeOwned;
+
+/// Serializes plugin options for the metasrv configuration service.
+pub trait PluginOptionsSerializer: Send + Sync {
+    fn serialize(&self) -> Result<String, serde_json::Error>;
+}
+
+/// Shared serializer registered by the plugin implementation.
+pub type PluginOptionsSerializerRef = Arc<dyn PluginOptionsSerializer>;
+
+/// Decodes plugin options fetched from the metasrv configuration service.
+pub trait PluginOptionsDeserializer<T: DeserializeOwned>: Send + Sync {
+    fn deserialize(&self, payload: &str) -> Result<T, serde_json::Error>;
+}

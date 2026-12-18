@@ -42,15 +42,15 @@ use opensrv_mysql::{
     Column, ColumnFlags, ColumnType, ErrorKind, OkResponse, QueryResultWriter, RowWriter,
     ToMysqlValue,
 };
+use servers_api::error::{
+    self, ConvertSqlValueSnafu, DataFusionSnafu, InternalSnafu, MysqlValueConversionSnafu,
+    NotSupportedSnafu, Result, TimestampOverflowSnafu,
+};
 use session::SessionRef;
 use session::context::QueryContextRef;
 use snafu::prelude::*;
 use tokio::io::AsyncWrite;
 
-use crate::error::{
-    self, ConvertSqlValueSnafu, DataFusionSnafu, InternalSnafu, MysqlValueConversionSnafu,
-    NotSupportedSnafu, Result, TimestampOverflowSnafu,
-};
 use crate::metrics::*;
 
 const MYSQL_DATETIME_MIN_YEAR: i32 = 1000;
@@ -631,9 +631,10 @@ pub fn create_mysql_column_def(schema: &SchemaRef) -> Result<Vec<Column>> {
 fn mysql_error_kind(status_code: &StatusCode) -> ErrorKind {
     match status_code {
         StatusCode::Success => ErrorKind::ER_YES,
-        StatusCode::PartialFailure | StatusCode::Unknown | StatusCode::External => {
-            ErrorKind::ER_UNKNOWN_ERROR
-        }
+        StatusCode::PartialFailure
+        | StatusCode::Unknown
+        | StatusCode::External
+        | StatusCode::ResourceNotFound => ErrorKind::ER_UNKNOWN_ERROR,
         StatusCode::Unsupported => ErrorKind::ER_NOT_SUPPORTED_YET,
         StatusCode::Cancelled | StatusCode::DeadlineExceeded => ErrorKind::ER_QUERY_INTERRUPTED,
         StatusCode::RuntimeResourcesExhausted => ErrorKind::ER_OUT_OF_RESOURCES,
@@ -697,6 +698,14 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn resource_not_found_maps_to_generic_mysql_error() {
+        assert_eq!(
+            mysql_error_kind(&StatusCode::ResourceNotFound),
+            ErrorKind::ER_UNKNOWN_ERROR
+        );
+    }
 
     fn time_column() -> Column {
         create_mysql_column(&ConcreteDataType::time_nanosecond_datatype(), "t").unwrap()

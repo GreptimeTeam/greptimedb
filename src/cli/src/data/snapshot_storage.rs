@@ -290,6 +290,10 @@ pub trait SnapshotStorage: Send + Sync {
     /// Lists files recursively under a relative prefix.
     async fn list_files_recursive(&self, prefix: &str) -> Result<Vec<String>>;
 
+    /// Lists files recursively under a relative prefix with the lengths the
+    /// listing reports, without a request per file.
+    async fn list_file_sizes_recursive(&self, prefix: &str) -> Result<Vec<(String, u64)>>;
+
     /// Checks fresh output directories or removes a terminated, unfinished chunk's files.
     async fn prepare_export_chunk(
         &self,
@@ -609,11 +613,11 @@ impl OpenDalStorage {
         }
     }
 
-    /// Iterates files recursively under a relative prefix without materializing
-    /// the full listing first.
+    /// Iterates files and their listed lengths recursively under a relative
+    /// prefix without materializing the full listing first.
     pub(crate) async fn for_each_file_recursive<F>(&self, prefix: &str, mut f: F) -> Result<()>
     where
-        F: FnMut(String) -> Result<()>,
+        F: FnMut(String, u64) -> Result<()>,
     {
         let mut lister = match self.object_store.lister_with(prefix).recursive(true).await {
             Ok(lister) => lister,
@@ -631,7 +635,7 @@ impl OpenDalStorage {
             if entry.metadata().is_dir() {
                 continue;
             }
-            f(entry.path().to_string())?;
+            f(entry.path().to_string(), entry.metadata().content_length())?;
         }
 
         Ok(())
@@ -737,8 +741,18 @@ impl SnapshotStorage for OpenDalStorage {
 
     async fn list_files_recursive(&self, prefix: &str) -> Result<Vec<String>> {
         let mut files = Vec::new();
-        self.for_each_file_recursive(prefix, |path| {
+        self.for_each_file_recursive(prefix, |path, _| {
             files.push(path);
+            Ok(())
+        })
+        .await?;
+        Ok(files)
+    }
+
+    async fn list_file_sizes_recursive(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        let mut files = Vec::new();
+        self.for_each_file_recursive(prefix, |path, size| {
+            files.push((path, size));
             Ok(())
         })
         .await?;
@@ -1151,6 +1165,34 @@ mod tests {
         let loaded = storage.read_text("schema/ddl/public.sql").await.unwrap();
 
         assert_eq!(loaded, content);
+    }
+
+    #[tokio::test]
+    async fn test_list_file_sizes_recursive_reports_listed_lengths() {
+        let dir = tempdir().unwrap();
+        let storage = make_storage_with_rooted_fs(dir.path());
+        storage
+            .write_text("data/public/1/a.parquet", "abc")
+            .await
+            .unwrap();
+        storage
+            .write_text("data/public/1/nested/b.parquet", "defgh")
+            .await
+            .unwrap();
+
+        let mut files = storage
+            .list_file_sizes_recursive("data/public/1/")
+            .await
+            .unwrap();
+        files.sort();
+
+        assert_eq!(
+            files,
+            vec![
+                ("data/public/1/a.parquet".to_string(), 3),
+                ("data/public/1/nested/b.parquet".to_string(), 5),
+            ]
+        );
     }
 
     #[tokio::test]

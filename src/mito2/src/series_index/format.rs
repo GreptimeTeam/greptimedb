@@ -14,7 +14,7 @@
 
 //! Reader and writer interfaces for native series and samples files.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -22,7 +22,7 @@ use api::v1::SemanticType;
 use async_trait::async_trait;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use datatypes::arrow::buffer::ScalarBuffer;
-use datatypes::arrow::datatypes::{Field, SchemaRef};
+use datatypes::arrow::datatypes::{Field, Schema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
 use futures::{TryStreamExt, stream::BoxStream};
 use store_api::metadata::RegionMetadata;
@@ -57,6 +57,9 @@ pub(crate) struct SeriesReadRequest {
     pub(crate) filters: Vec<SimpleFilterEvaluator>,
     /// Original expressions in filter order, used for structural mask-cache identity.
     pub(crate) filter_exprs: std::sync::Arc<[datafusion::logical_expr::Expr]>,
+    /// Scan range `[start, end)`. Readers with per-series time bounds skip series that
+    /// have no sample in it; others ignore it.
+    pub(crate) time_range: Option<common_time::range::TimestampRange>,
 }
 
 pub(crate) trait FormatReader: Send + Sync {
@@ -347,6 +350,15 @@ pub(crate) trait SamplesFormatReader: Send + Sync {
     }
 }
 
+/// Keeps the first position per name to avoid quadratic schema lookups.
+pub(crate) fn column_positions(schema: &Schema) -> HashMap<&str, usize> {
+    let mut positions = HashMap::with_capacity(schema.fields().len());
+    for (index, field) in schema.fields().iter().enumerate() {
+        positions.entry(field.name().as_str()).or_insert(index);
+    }
+    positions
+}
+
 /// Reads a column ID from an artifact schema field.
 pub(crate) fn field_id(field: &Field) -> Result<u32> {
     field
@@ -356,18 +368,22 @@ pub(crate) fn field_id(field: &Field) -> Result<u32> {
         .ok_or_else(|| invalid(format!("missing column ID for {}", field.name())))
 }
 
-/// Checks whether a series index contains exactly the current non-reserved tags.
+/// Checks whether a series index contains exactly the current non-reserved tags, each once.
+///
+/// Discovery re-encodes series keys from these tags without validating them again.
 pub(crate) fn validate_series_schema(schema: &SchemaRef, metadata: &RegionMetadata) -> Result<()> {
     let mut ids = HashSet::new();
     for field in schema.fields().iter().skip(3) {
         let id = field_id(field)?;
+        if ReservedColumnId::is_reserved(id) || !ids.insert(id) {
+            return Err(invalid("duplicate or reserved series tag"));
+        }
         let column = metadata
             .column_by_id(id)
             .ok_or_else(|| invalid("series tag absent from scan schema"))?;
         if column.semantic_type != SemanticType::Tag || column.column_schema.name != *field.name() {
             return Err(invalid("series tag schema changed; rebuild series indexes"));
         }
-        ids.insert(id);
     }
     if metadata
         .primary_key_columns()
@@ -392,9 +408,32 @@ mod tests {
     use datatypes::arrow::datatypes::{DataType, Schema};
     use datatypes::prelude::DataType as _;
     use store_api::codec::PrimaryKeyEncoding;
+    use store_api::metric_engine_consts::{
+        DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
+    };
 
     use super::*;
     use crate::test_util::sst_util::sst_region_metadata_with_encoding;
+
+    #[test]
+    fn column_positions_keep_first_match() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DataType::UInt32, false),
+            Field::new(DATA_SCHEMA_TSID_COLUMN_NAME, DataType::UInt64, false),
+            Field::new("tag_b", DataType::Utf8, true),
+            Field::new("tag_a", DataType::Utf8, true),
+            Field::new("tag_b", DataType::Utf8, true),
+        ]));
+        let positions = column_positions(&schema);
+        for field in schema.fields() {
+            assert_eq!(
+                positions.get(field.name().as_str()),
+                schema.index_of(field.name()).ok().as_ref(),
+                "{}",
+                field.name()
+            );
+        }
+    }
 
     #[test]
     fn series_schema_requires_current_tags() {
@@ -439,5 +478,9 @@ mod tests {
         let mut reordered = fields.clone();
         reordered[index..].reverse();
         validate(reordered).unwrap();
+        // Discovery encodes keys from these fields without validating them again.
+        let mut duplicated = fields.clone();
+        duplicated.push(fields[index].clone());
+        assert!(validate(duplicated).is_err());
     }
 }

@@ -42,6 +42,10 @@ use pipeline::{ContextReq, GreptimePipelineParams, PipelineContext, PipelineDefi
 use prometheus::{HistogramVec, IntCounterVec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Deserializer, Map, Value as JsonValue, json};
+use servers_api::error::{
+    Error, InvalidParameterSnafu, OtherSnafu, ParseJsonSnafu, PipelineSnafu, Result,
+    status_code_to_http_status,
+};
 use session::context::{Channel, QueryContext, QueryContextRef};
 use simd_json::Buffers;
 use snafu::{OptionExt, ResultExt, ensure};
@@ -50,10 +54,6 @@ use strum::{EnumIter, IntoEnumIterator};
 use table::table_reference::TableReference;
 use vrl::value::{KeyString, Value as VrlValue};
 
-use crate::error::{
-    Error, InvalidParameterSnafu, OtherSnafu, ParseJsonSnafu, PipelineSnafu, Result,
-    status_code_to_http_status,
-};
 use crate::http::HttpResponse;
 use crate::http::header::constants::{
     GREPTIME_LOG_PIPELINE_NAME_HEADER_NAME, GREPTIME_PIPELINE_NAME_HEADER_NAME,
@@ -129,16 +129,7 @@ pub struct LogIngesterQueryParams {
     pub skip_error: Option<bool>,
 }
 
-/// LogIngestRequest is the internal request for log ingestion. The raw log input can be transformed into multiple LogIngestRequests.
-/// Multiple LogIngestRequests will be ingested into the same database with the same pipeline.
-#[derive(Debug, PartialEq)]
-pub(crate) struct PipelineIngestRequest {
-    /// The table where the log data will be written to.
-    pub table: String,
-    /// The log data to be ingested.
-    pub values: Vec<VrlValue>,
-}
-
+pub(crate) use servers_api::http::event::PipelineIngestRequest;
 pub struct PipelineContent(String);
 
 impl<S> FromRequest<S> for PipelineContent
@@ -502,7 +493,9 @@ async fn dryrun_pipeline_inner(
                                 let value_ref = pb_value_to_value_ref(
                                     &v,
                                     result_schema[idx].datatype_extension.as_ref(),
-                                );
+                                )
+                                .map_err(BoxedError::new)
+                                .context(OtherSnafu)?;
                                 let greptime_value: datatypes::value::Value = value_ref.into();
                                 let serde_json_value =
                                     serde_json::Value::try_from(greptime_value).unwrap();
@@ -516,23 +509,28 @@ async fn dryrun_pipeline_inner(
                                     "data_type".to_string(),
                                     schema[idx][data_type_key].clone(),
                                 );
-                                JsonValue::Object(map)
+                                Ok(JsonValue::Object(map))
                             })
-                            .collect()
+                            .collect::<Result<Vec<_>>>()
+                            .map(JsonValue::Array)
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>>>();
+                let rows = match rows {
+                    Ok(rows) => rows,
+                    Err(e) => return Some(Err(e)),
+                };
 
                 let mut result = Map::new();
                 result.insert("schema".to_string(), JsonValue::Array(schema));
                 result.insert("rows".to_string(), JsonValue::Array(rows));
                 result.insert("table_name".to_string(), JsonValue::String(table_name));
                 let result = JsonValue::Object(result);
-                Some(result)
+                Some(Ok(result))
             } else {
                 None
             }
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     Ok(Json(JsonValue::Array(results)).into_response())
 }
 

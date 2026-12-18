@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -26,6 +26,7 @@ use store_api::storage::{FileId, FileRefsManifest, GcReport, RegionId};
 
 use crate::gc::mock::{
     MockSchedulerCtx, TEST_REGION_SIZE_200MB, TestEnv, mock_region_stat, new_candidate,
+    new_empty_report_with,
 };
 use crate::gc::{GcScheduler, GcSchedulerOptions};
 
@@ -71,6 +72,7 @@ async fn test_parallel_process_datanodes_with_candidates() {
         region_id,
         GcReport {
             deleted_files: HashMap::from([(region_id, deleted_files.clone())]),
+            processed_regions: HashSet::from([region_id]),
             ..Default::default()
         },
     );
@@ -135,7 +137,7 @@ async fn test_handle_tick() {
     let candidates = HashMap::from([(table_id, vec![new_candidate(region_id, 1.0)])]);
 
     let mut gc_reports = HashMap::new();
-    gc_reports.insert(region_id, GcReport::default());
+    gc_reports.insert(region_id, new_empty_report_with([region_id]));
     let file_refs = FileRefsManifest {
         manifest_version: HashMap::from([(region_id, 1)]),
         ..Default::default()
@@ -227,7 +229,7 @@ async fn test_handle_manual_gc_without_regions_records_manual_event_context() {
             )])))),
             gc_reports: Arc::new(Mutex::new(HashMap::from([(
                 region_id,
-                GcReport::default(),
+                new_empty_report_with([region_id]),
             )]))),
             candidates: Arc::new(Mutex::new(Some(candidates))),
             file_refs: Arc::new(Mutex::new(Some(file_refs))),
@@ -264,4 +266,76 @@ async fn test_handle_manual_gc_without_regions_records_manual_event_context() {
         ctx.gc_event_contexts.lock().unwrap().as_slice(),
         &[PersistentEventContext::new(TriggerReason::Manual)]
     );
+}
+
+#[tokio::test]
+async fn test_manual_gc_rejects_logical_table_regions_before_submission() {
+    use std::time::Duration;
+
+    init_default_ut_logging();
+
+    let physical_table_id = 1024;
+    let logical_table_id = 2048;
+    let physical_region = RegionId::new(physical_table_id, 1);
+    let logical_region = RegionId::new(logical_table_id, 1);
+    let peer = Peer::new(1, "");
+
+    let ctx = Arc::new(
+        MockSchedulerCtx {
+            gc_reports: Arc::new(Mutex::new(HashMap::from([(
+                physical_region,
+                new_empty_report_with([physical_region]),
+            )]))),
+            ..Default::default()
+        }
+        .with_table_routes(HashMap::from([
+            (
+                physical_table_id,
+                (physical_table_id, vec![(physical_region, peer.clone())]),
+            ),
+            (
+                logical_table_id,
+                (physical_table_id, vec![(physical_region, peer)]),
+            ),
+        ])),
+    );
+    let scheduler = GcScheduler {
+        ctx: ctx.clone(),
+        runtime_switch_manager: crate::gc::scheduler::new_test_runtime_switch_manager(),
+        receiver: GcScheduler::channel().1,
+        config: GcSchedulerOptions::default(),
+        region_gc_tracker: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        last_tracker_cleanup: Arc::new(tokio::sync::Mutex::new(Instant::now())),
+    };
+
+    let err = scheduler
+        .handle_manual_gc(
+            Some(vec![physical_region, logical_region]),
+            Some(false),
+            Some(Duration::from_secs(1)),
+            ProcedureContext::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::error::Error::InvalidArguments { .. }),
+        "expected invalid arguments, got: {err:?}"
+    );
+    assert!(err.to_string().contains("logical table"), "{err}");
+    assert_eq!(
+        *ctx.gc_regions_calls.lock().unwrap(),
+        0,
+        "invalid logical region must be rejected before submitting GC"
+    );
+
+    scheduler
+        .handle_manual_gc(
+            Some(vec![physical_region]),
+            Some(false),
+            Some(Duration::from_secs(1)),
+            ProcedureContext::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(*ctx.gc_regions_calls.lock().unwrap(), 1);
 }

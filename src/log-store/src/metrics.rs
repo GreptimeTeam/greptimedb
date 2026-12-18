@@ -89,7 +89,28 @@ lazy_static! {
         &[LOGSTORE_LABEL, PARTITION_LABEL],
     )
     .unwrap();
+}
 
+/// Declares the object store WAL metrics together with
+/// `init_object_store_wal_metrics`, which registers every one of them.
+macro_rules! object_store_wal_metrics {
+    ($($(#[$attr:meta])* pub static ref $name:ident: $ty:ty = $init:expr;)*) => {
+        lazy_static! {
+            $($(#[$attr])* pub static ref $name: $ty = $init;)*
+        }
+
+        #[cfg(test)]
+        pub(crate) const OBJECT_STORE_WAL_METRIC_COUNT: usize = [$(stringify!($name)),*].len();
+
+        /// Registers the object store WAL metrics, so they are exported at 0
+        /// before their first change.
+        pub(crate) fn init_object_store_wal_metrics() {
+            $(lazy_static::initialize(&$name);)*
+        }
+    };
+}
+
+object_store_wal_metrics! {
     /// Counter of segments a read of the object store logstore skipped because
     /// they did not decode.
     pub static ref METRIC_OBJECT_STORE_WAL_SKIPPED_SEGMENTS_TOTAL: IntCounter = register_int_counter!(
@@ -145,9 +166,48 @@ lazy_static! {
     )
     .unwrap();
 
-    /// How long an append of the object store logstore waits for its
-    /// acknowledgement in the `durable` mode, which is the write latency a
-    /// caller sees.
+    /// How long one conditional create of the object store logstore takes at
+    /// the object store, from issuing it to its result, client retries and the
+    /// read that settles a refused create included, sampled for every create
+    /// of a WAL object that returns, so not for the capability probe of a new
+    /// store. Unlike the seal-to-durable time above, it leaves out the
+    /// wait for an upload slot and the delay before a repeated attempt.
+    pub static ref METRIC_OBJECT_STORE_WAL_CREATE_SECONDS: Histogram = register_histogram!(
+        "greptime_logstore_object_store_wal_create_seconds",
+        "object store logstore seconds of one conditional create at the object store, excluding upload slot waits and the delays before a repeated attempt",
+        exponential_buckets(0.001, 2.0, 14).unwrap(),
+    )
+    .unwrap();
+
+    /// Number of conditional creates of the object store logstore that hold
+    /// an upload slot, a create waiting to repeat a failed attempt included.
+    pub static ref METRIC_OBJECT_STORE_WAL_CREATES_IN_FLIGHT: IntGauge = register_int_gauge!(
+        "greptime_logstore_object_store_wal_creates_in_flight",
+        "object store logstore conditional creates holding an upload slot",
+    )
+    .unwrap();
+
+    /// Number of sealed batches of the object store logstore not indexed yet.
+    /// Appends of a store stall when it nears its limit of sealed batches.
+    pub static ref METRIC_OBJECT_STORE_WAL_SEALED_BATCHES: IntGauge = register_int_gauge!(
+        "greptime_logstore_object_store_wal_sealed_batches",
+        "object store logstore sealed batches not indexed yet",
+    )
+    .unwrap();
+
+    /// Bytes of the object store logstore in the `enqueued` mode that are not
+    /// durable and indexed yet, the open batch included. Appends of a store
+    /// stall once its backlog reaches `max_unpersisted_bytes`.
+    pub static ref METRIC_OBJECT_STORE_WAL_UNPERSISTED_BYTES: IntGauge = register_int_gauge!(
+        "greptime_logstore_object_store_wal_unpersisted_bytes",
+        "object store logstore bytes of the enqueued backlog not durable and indexed yet",
+    )
+    .unwrap();
+
+    /// How long the object store logstore takes to acknowledge an append in
+    /// the `durable` mode: from just before the append is queued until the
+    /// store answers it, whenever the caller polls its ticket. The store skips
+    /// the sample if it finds the ticket dropped just before it answers.
     ///
     /// The wait is one seal plus every earlier object plus one create, so with
     /// the default 100ms flush interval it sits in the tens of milliseconds;
@@ -235,14 +295,19 @@ lazy_static! {
     .unwrap();
 
     /// How long a read stream of the object store logstore took to serve the
-    /// replay of one region, recorded once the stream has been read to its
-    /// end; one that fails or is dropped part way records nothing.
+    /// replay of one region, or of a batch of regions as one sample, recorded
+    /// once the stream has been read to its end. `read` ends at its first error
+    /// and then records nothing, as does a stream dropped part way, while
+    /// `read_regions` goes on after the errors of regions. The time includes
+    /// what the reader does between two items, but not what it does with their
+    /// entries after the end of the stream.
     ///
-    /// A read fetches one segment per object of the region, so the buckets run
-    /// from 5ms, a region with nothing to replay, to minutes.
+    /// A read fetches one segment per object of the region, or the segments of
+    /// the batch in each object, so the buckets run from 5ms, nothing to
+    /// replay, to minutes.
     pub static ref METRIC_OBJECT_STORE_WAL_READ_SECONDS: Histogram = register_histogram!(
         "greptime_logstore_object_store_wal_read_seconds",
-        "object store logstore seconds spent serving a region read that ran to its end",
+        "object store logstore seconds spent serving a read of one region or of a batch of regions that ran to its end, the time its reader takes between two items included",
         exponential_buckets(0.005, 3.0, 10).unwrap(),
     )
     .unwrap();

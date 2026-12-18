@@ -45,6 +45,8 @@ pub const EXPLAIN_VERBOSE_NODE_NAME: &str = "EXPLAIN VERBOSE";
 pub const ANALYZE_NODE_NAME: &str = "ANALYZE";
 pub const ANALYZE_VERBOSE_NODE_NAME: &str = "ANALYZE VERBOSE";
 pub const ALIAS_NODE_NAME: &str = "ALIAS";
+/// The smallest step the PromQL planner can evaluate, as it works in milliseconds.
+const MIN_PROMQL_STEP: Duration = Duration::from_millis(1);
 
 #[derive(Debug, Clone)]
 pub enum QueryStatement {
@@ -245,11 +247,7 @@ impl QueryLanguageParser {
                 query: &query.query,
             })?;
 
-        let step = query
-            .step
-            .parse::<u64>()
-            .map(Duration::from_secs)
-            .or_else(|_| promql_parser::util::parse_duration(&query.step))
+        let step = Self::parse_promql_step(&query.step)
             .map_err(|msg| BoxedError::new(PlainError::new(msg, StatusCode::InvalidArguments)))
             .context(QueryParseSnafu {
                 query: &query.query,
@@ -284,6 +282,36 @@ impl QueryLanguageParser {
             }),
         });
         eval_stmt
+    }
+
+    /// Parses the evaluation step like Prometheus: a number of seconds or a duration string.
+    /// The planner evaluates in whole milliseconds, so a step below 1ms is rejected rather
+    /// than truncated to zero.
+    fn parse_promql_step(step: &str) -> std::result::Result<Duration, String> {
+        // A plain number is a count of seconds, as in Prometheus.
+        let duration = match step.parse::<f64>() {
+            Ok(secs) if secs <= 0.0 => {
+                return Err(
+                    "zero or negative query resolution step widths are not accepted. Try a positive integer"
+                        .to_string(),
+                );
+            }
+            Ok(secs) => Duration::try_from_secs_f64(secs)
+                .map_err(|e| format!("cannot parse {step:?} to a valid duration: {e}"))?,
+            Err(_) => parse_duration_string(step)?,
+        };
+        if duration < MIN_PROMQL_STEP {
+            return Err(format!(
+                "query resolution step width {step} is not supported, it must be at least 1ms"
+            ));
+        }
+        // Prometheus keeps the step in int64 nanoseconds; a larger one would wrap in the planner.
+        if i64::try_from(duration.as_nanos()).is_err() {
+            return Err(format!(
+                "cannot parse {step:?} to a valid duration. It overflows int64"
+            ));
+        }
+        Ok(duration)
     }
 
     pub fn parse_promql_timestamp(timestamp: &str) -> Result<SystemTime> {
@@ -606,6 +634,56 @@ mod test {
 
         let result = QueryLanguageParser::parse_promql(&promql, &QueryContext::arc()).unwrap();
         assert_eq!(format!("{result:?}"), expected);
+    }
+
+    #[test]
+    fn parse_promql_validates_step() {
+        let parse = |step: &str| {
+            let promql = PromQuery {
+                query: "vector(1)".to_string(),
+                start: "0".to_string(),
+                end: "10".to_string(),
+                step: step.to_string(),
+                ..Default::default()
+            };
+            QueryLanguageParser::parse_promql(&promql, &QueryContext::arc())
+        };
+
+        for (step, expected) in [
+            ("1", Duration::from_secs(1)),
+            ("0.5", Duration::from_millis(500)),
+            ("0.001", Duration::from_millis(1)),
+            ("15s", Duration::from_secs(15)),
+            // Unit counts above u32::MAX are kept, as in Prometheus.
+            ("4294967296s", Duration::from_secs(4_294_967_296)),
+        ] {
+            let Ok(QueryStatement::Promql(eval_stmt, _)) = parse(step) else {
+                panic!("step {step} should parse");
+            };
+            assert_eq!(expected, eval_stmt.interval, "{step}");
+        }
+
+        let non_positive = "zero or negative query resolution step widths are not accepted";
+        for (step, error) in [
+            ("0", non_positive),
+            ("-1", non_positive),
+            ("-0.5", non_positive),
+            ("0.0001", "it must be at least 1ms"),
+            ("NaN", "cannot parse \"NaN\" to a valid duration"),
+            ("1e30", "cannot parse \"1e30\" to a valid duration"),
+            ("inf", "cannot parse \"inf\" to a valid duration"),
+            (
+                "2305843009213693952",
+                "cannot parse \"2305843009213693952\" to a valid duration. It overflows int64",
+            ),
+            (
+                "4294967296y1s",
+                "cannot parse \"4294967296y1s\" to a valid duration",
+            ),
+        ] {
+            let error_msg = common_error::ext::ErrorExt::output_msg(&parse(step).unwrap_err());
+            assert!(error_msg.contains(error), "{step}: {error_msg}");
+        }
     }
 
     #[test]

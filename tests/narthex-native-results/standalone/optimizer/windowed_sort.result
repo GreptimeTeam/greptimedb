@@ -289,18 +289,16 @@ TQL ANALYZE('2023-10-01 00:00:00.000'::TIMESTAMP, '2023-10-01 00:00:05.000'::TIM
 |_|_|_Aggregate: sum by [] final, REDACTED
 |_|_|_Input: aggregate state, REDACTED
 |_|_|_]_|
-|_|_|_SeriesRepartitionExec REDACTED
+|_|_|_CooperativeExec REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_SeriesRepartitionExec REDACTED
 |_|_|_FusedSeriesExec: (output: series_frame) REDACTED
 |_|_|_native_tree=[_|
 |_|_|_Aggregate: sum by [] partial, REDACTED
 |_|_|_Instant: lookback 300000ms offset 0 on grid 1696118400000/1000x6, REDACTED
 |_|_|_Input: raw samples source=0, contiguous, REDACTED
 |_|_|_]_|
-|_|_|_SeriesRepartitionExec REDACTED
-|_|_|_MergeScanExec: REDACTED
-|_|_|_|
-| 1_| 0_|_SeriesRepartitionExec REDACTED
-|_|_|_RawSeriesSourceExec REDACTED
 |_|_|_CooperativeExec REDACTED
 |_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 REDACTED
 |_|_|_|

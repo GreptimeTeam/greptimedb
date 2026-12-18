@@ -170,7 +170,7 @@ Reread the body and delete every sentence that breaks a rule above.
 
 ## Step 5: Create or update
 
-1. `git push <fork-remote> <branch>`. Never force-push a branch under review
+1. `git push -u <fork-remote> <branch>`. Never force-push a branch under review
    unless the user asks.
 2. Write the body to a temp file outside the repository, then
    `gh pr create --repo GreptimeTeam/greptimedb --base <base> --head <fork-owner>:<branch> --title "<title>" --body-file <file> --draft`.
