@@ -20,7 +20,9 @@ use std::time::Instant;
 
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use common_time::Timestamp;
-use datatypes::arrow::array::{ArrayRef, StringArray, UInt32Array, UInt64Array};
+use datatypes::arrow::array::{
+    Array, ArrayRef, BooleanArray, StringArray, UInt32Array, UInt64Array,
+};
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datatypes::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datatypes::value::{Value, ValueRef};
@@ -409,6 +411,38 @@ impl MergeBlock {
         }
     }
 
+    fn partition_batch(&self, schema: &SchemaRef) -> Result<RecordBatch> {
+        let rows = self.tsids.len();
+        let columns = schema
+            .fields()
+            .iter()
+            .map(|field| -> ArrayRef {
+                match field.name().as_str() {
+                    TABLE_ID_COLUMN => Arc::new(UInt32Array::from(vec![self.table_id; rows])),
+                    TSID_COLUMN => Arc::new(UInt64Array::from(self.tsids.clone())),
+                    name => {
+                        let Some((_, dict)) =
+                            self.tags.iter().find(|(tag, _)| tag.name.as_ref() == name)
+                        else {
+                            return Arc::new(StringArray::new_null(rows));
+                        };
+                        Arc::new(StringArray::from_iter(
+                            dict.codes
+                                .iter()
+                                .map(|&code| dict.values[code as usize].as_deref()),
+                        ))
+                    }
+                }
+            })
+            .collect();
+        RecordBatch::try_new_with_options(
+            schema.clone(),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(rows)),
+        )
+        .context(NewRecordBatchSnafu)
+    }
+
     /// The sparse key omits nulls but includes empty strings.
     pub(crate) fn labels(&self, row: usize) -> impl Iterator<Item = (u32, &str)> {
         self.tags.iter().filter_map(move |(tag, dict)| {
@@ -424,13 +458,43 @@ impl ColumnarReader {
         &self,
         file_range: FileTimeRange,
     ) -> BoxStream<'static, Result<(ExactSeriesKey, u64, Timestamp, Timestamp)>> {
+        self.read_partition_keys(file_range, None)
+    }
+
+    /// Evaluate the partition on just its tag columns before encoding sparse keys.
+    pub(crate) fn read_partition_keys(
+        &self,
+        file_range: FileTimeRange,
+        partition: Option<crate::sst::file::PartitionExprRef>,
+    ) -> BoxStream<'static, Result<(ExactSeriesKey, u64, Timestamp, Timestamp)>> {
+        let schema = self.schema.clone();
         let mut blocks = self.read_merge_blocks(file_range);
         Box::pin(async_stream::try_stream! {
+            let filter = partition.map(|rule| {
+                let mut names = HashSet::new();
+                rule.collect_column_names(&mut names);
+                let fields = schema.fields().iter()
+                    .filter(|field| field.name() != ROW_COUNT_COLUMN && names.contains(field.name()))
+                    .cloned().collect::<Vec<_>>();
+                let schema = Arc::new(Schema::new(fields));
+                let expr = rule.try_as_physical_expr(&schema).map_err(|e| invalid(e.to_string()))?;
+                Ok::<_, crate::error::Error>((schema, expr))
+            }).transpose()?;
             let codec = SparsePrimaryKeyCodec::schemaless();
             let mut offsets = SparseOffsetsCache::new();
             let mut encoded = Vec::new();
             while let Some(block) = blocks.try_next().await? {
+                let mask = if let Some((schema, expr)) = &filter {
+                    let batch = block.partition_batch(schema)?;
+                    Some(expr.evaluate(&batch).and_then(|value| value.into_array(batch.num_rows()))
+                        .map_err(|e| invalid(e.to_string()))?)
+                } else { None };
+                let mask = mask.as_ref().map(|array| array.as_any().downcast_ref::<BooleanArray>()
+                    .ok_or_else(|| invalid("expected boolean series partition filter"))).transpose()?;
                 for (row, &tsid) in block.tsids.iter().enumerate() {
+                    if mask.is_some_and(|mask| mask.is_null(row) || !mask.value(row)) {
+                        continue;
+                    }
                     let (min, max) = block.time_range(row);
                     encoded.clear();
                     codec.encode_internal(block.table_id, tsid, &mut encoded)

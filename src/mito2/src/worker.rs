@@ -679,6 +679,12 @@ impl WorkerGroup {
     pub(crate) fn stalling_count(&self, region_id: RegionId) -> i64 {
         self.worker(region_id).stalling_count.get()
     }
+
+    /// Makes the worker of the region refuse requests as a stopped worker does.
+    #[cfg(test)]
+    pub(crate) fn refuse_requests(&self, region_id: RegionId) {
+        self.worker(region_id).set_running(false);
+    }
 }
 
 fn region_id_to_index(id: RegionId, num_workers: usize) -> usize {
