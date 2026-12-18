@@ -106,8 +106,10 @@ async fn roundtrip(instance: &Arc<Instance>) {
             TimestampRange::new(Timestamp::new_millisecond(2), Timestamp::new_millisecond(4))
                 .unwrap();
         sql(instance, &format!("CREATE TABLE target_{physical} (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY) ENGINE=metric WITH (physical_metric_table='')")).await;
-        let mut limits = LogicalTableExportLimits::default();
-        limits.writer.row_group_rows = 1;
+        let limits = LogicalTableExportLimits {
+            row_group_rows: 1,
+            ..Default::default()
+        };
         for partitions in [1, 2, 4] {
             let directory = destination.path().join(format!("{physical}_{partitions}"));
             let mut ctx = QueryContext::with("greptime", "public");
