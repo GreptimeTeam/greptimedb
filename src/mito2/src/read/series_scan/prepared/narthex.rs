@@ -103,13 +103,20 @@ pub(crate) async fn open_sources(
     context: &StreamContext,
     ranges: &[PartitionRange],
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    stream_all: bool,
+    partition: Option<&partition::expr::PartitionExpr>,
 ) -> Result<(Vec<PreparedSamplesSource>, SeriesDiscovery)> {
     let mut samples = Vec::new();
     let mut series = SeriesDiscovery::default();
     let indices = file_indices(context, ranges)?;
     let mut opened_ranges = Vec::new();
     let mut failed_ranges = Vec::new();
-    for file in &context.input.narthex_series_indexes {
+    for file in context
+        .input
+        .narthex_series_indexes
+        .iter()
+        .filter(|_| !stream_all)
+    {
         let index_range = file.time_range();
         if !indices
             .iter()
@@ -164,26 +171,34 @@ pub(crate) async fn open_sources(
         let sequence = reader.sequence_override(context.input.region_metadata().region_id);
         let reader: Arc<dyn SamplesFormatReader> =
             Arc::new(NarthexSamplesReader { reader, sequence });
-        let range = file.time_range();
-        if !opened_ranges.iter().any(|index| overlaps(index, &range))
-            || failed_ranges.iter().any(|index| overlaps(index, &range))
-        {
-            series.readers.push_back((
-                Box::new(NarthexSeriesReader::new(
-                    context.input.region_metadata().clone(),
-                    reader.clone(),
-                    pool.clone(),
-                )?),
-                None,
-            ));
-        } else {
-            series
-                .covered_samples
-                .push((file.time_range(), samples.len()));
+        if !stream_all {
+            let range = file.time_range();
+            if !opened_ranges.iter().any(|index| overlaps(index, &range))
+                || failed_ranges.iter().any(|index| overlaps(index, &range))
+            {
+                series.readers.push_back((
+                    Box::new(NarthexSeriesReader::new(
+                        context.input.region_metadata().clone(),
+                        reader.clone(),
+                        pool.clone(),
+                    )?),
+                    None,
+                ));
+            } else {
+                series
+                    .covered_samples
+                    .push((file.time_range(), samples.len()));
+            }
         }
         samples.push(PreparedSamplesSource {
             reader,
             clips_time_range: true,
+            // Only a local, sequence-stamped bulk file has the destination's admission
+            // check. A normal flush can copy the region rule onto unfiltered rows.
+            partition_matches: sequence.is_some()
+                && file.region_id() == context.input.region_metadata().region_id
+                && partition.is_some()
+                && file.meta_ref().partition_expr.as_deref() == partition,
         });
     }
     let mut seen = BTreeSet::new();
@@ -208,6 +223,7 @@ pub(crate) async fn open_sources(
                 samples.push(PreparedSamplesSource {
                     reader,
                     clips_time_range: false,
+                    partition_matches: false,
                 });
             }
         }

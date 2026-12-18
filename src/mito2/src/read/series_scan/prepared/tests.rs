@@ -468,6 +468,7 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
     let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let source = ColumnarPreparedSource {
+        stream_all: false,
         dedup_append_raw: false,
         sample_partition: None,
         scan_pool: source.scan_pool.clone(),
@@ -489,6 +490,7 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
                         requests: requests.clone(),
                     }),
                     clips_time_range: source.clips_time_range,
+                    partition_matches: source.partition_matches,
                 })
                 .collect(),
         ),
@@ -635,6 +637,11 @@ async fn scan_time_predicate_rows(
         })
         .collect::<Vec<_>>();
     rows.sort_unstable_by_key(|(time, _)| *time);
+    let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
+    assert_eq!(range.is_some(), source.stream_all);
+    if source.stream_all {
+        assert!(source.candidates.is_empty());
+    }
     let (time_filters, residuals) = scan
         .prepared
         .source
@@ -2106,6 +2113,91 @@ async fn authoritative_fixture_with(
     (env, engine, region)
 }
 
+// A split child can inherit files containing both partitions. A strict compaction
+// window must still read the full sparse key without enumerating any candidates.
+#[tokio::test]
+async fn narthex_streams_sparse_split_keys_once() {
+    use common_time::{Timestamp, range::TimestampRange};
+    let rule = partition::expr::col("tag_0").eq(Value::from("a"));
+    let (_env, engine, region) =
+        authoritative_fixture_with("last_row", Some(rule.as_json_str().unwrap())).await;
+    for (tag, value) in [("a", 1.0), ("b", 2.0), ("a", 3.0)] {
+        write_with_tags(&engine, &region, 7, 2000, Some(value), &[tag, "x"]).await;
+        flush_region(&engine, region.region_id, None).await;
+    }
+    let version = region.version();
+    for compaction in [true, false] {
+        let mapper = FlatProjectionMapper::new(
+            &version.metadata,
+            0..version.metadata.column_metadatas.len(),
+        )
+        .unwrap();
+        let input =
+            ScanInput::builder(region.access_layer.clone(), mapper)
+                .with_files(
+                    version
+                        .ssts
+                        .levels()
+                        .iter()
+                        .flat_map(|level| level.files())
+                        .cloned()
+                        .collect(),
+                )
+                .with_narthex_format(true)
+                .with_compaction(compaction)
+                .with_predicate(
+                    PredicateGroup::new(
+                        &version.metadata,
+                        &[col("ts").gt_eq(lit(
+                            datafusion_common::ScalarValue::TimestampMillisecond(Some(1000), None),
+                        ))],
+                    )
+                    .unwrap(),
+                )
+                .with_time_range(TimestampRange::new(
+                    Timestamp::new_millisecond(1000),
+                    Timestamp::new_millisecond(3000),
+                ))
+                .build();
+        let scan = SeriesScan::new(input);
+        let mut values = Vec::new();
+        for partition in [1, 0] {
+            let metrics = super::super::new_partition_metrics(
+                &scan.stream_ctx,
+                false,
+                &ExecutionPlanMetricsSet::new(),
+                partition,
+                &scan.metrics_list,
+            );
+            let mut batches = scan_batches(
+                scan.prepared.clone(),
+                scan.stream_ctx.clone(),
+                scan.stream_ctx.partition_ranges(),
+                partition,
+                2,
+                metrics,
+                QueryScanContext::default().memory_pool,
+            );
+            while let Some(batch) = batches.try_next().await.unwrap() {
+                let ScanBatch::RecordBatch(batch) = batch else {
+                    panic!("expected record batch")
+                };
+                let field = batch
+                    .column_by_name("field_0")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<datatypes::arrow::array::Float64Array>()
+                    .unwrap();
+                values.extend_from_slice(field.values());
+            }
+        }
+        let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
+        assert!(source.stream_all && source.candidates.is_empty());
+        assert_eq!(vec![3.0], values);
+    }
+    engine.stop().await.unwrap();
+}
+
 /// A time-partitioned region keeps only its own rows, though a file shared after repartition
 /// holds rows of both partitions and series rows carry no time index to filter on. Key columns
 /// a mixed rule references take the series' values, `__table_id` included.
@@ -2912,7 +3004,6 @@ fn candidate_runs_handle_unsorted_and_repeated_input() {
 fn tsid_candidate(tsid: u64) -> Candidate {
     Candidate {
         key: candidate_key(tsid),
-        tags: HashMap::new(),
         metric: None,
     }
 }
@@ -2977,5 +3068,54 @@ fn candidate_runs_match_a_set_across_many_readers() {
             .into_iter()
             .collect();
         assert_eq!(collect_candidates(&readers), expected, "round {round}");
+    }
+}
+
+#[test]
+fn narthex_series_range_agrees_with_row_partition() {
+    use partition::expr::col as tag;
+    let metadata = Arc::new(sst_region_metadata_with_encoding(
+        PrimaryKeyEncoding::Sparse,
+    ));
+    let rules = [
+        tag("tag_0").lt(Value::from("b")),
+        tag("tag_0").gt_eq(Value::from("b")),
+        tag("tag_0")
+            .gt_eq(Value::from("a"))
+            .and(tag("tag_0").lt(Value::from("b"))),
+        tag("tag_0").eq(Value::from("b")),
+        tag(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).eq(Value::UInt32(10)),
+        tag(DATA_SCHEMA_TSID_COLUMN_NAME).eq(Value::UInt64(7)),
+    ];
+    for (i, rule) in rules.iter().enumerate() {
+        let filter = SamplePartitionFilter::try_new(rule, &metadata).unwrap();
+        assert!(filter.key_only);
+        assert_eq!(filter.tag_range.is_some(), i < 3);
+        let mut scratch = PartitionScratch::default();
+        for tags in [
+            &["b"][..],
+            &[],
+            &["a"],
+            &["a"],
+            &["ba"],
+            &[""],
+            &["北"],
+            &[],
+        ] {
+            // Reuse the same TSID to prove selection uses the complete sparse key.
+            let key = new_sparse_primary_key(tags, &metadata, 10, 7);
+            let candidate = Candidate {
+                key: ExactSeriesKey::from_sparse_key(&key, &mut Default::default()).unwrap(),
+                metric: None,
+            };
+            let expected = filter
+                .evaluate(None, &candidate, &mut PartitionScratch::default())
+                .unwrap();
+            assert_eq!(
+                filter.accepts_key(&candidate, &mut scratch).unwrap(),
+                expected.is_valid(0) && expected.value(0),
+                "{rule:?} {tags:?}"
+            );
+        }
     }
 }

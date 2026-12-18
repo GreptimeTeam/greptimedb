@@ -19,7 +19,7 @@ mod narthex;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
@@ -282,17 +282,13 @@ struct Candidate {
     /// series has to report the same identity, or the fragments never meet in one owner above
     /// the regions.
     key: ExactSeriesKey,
-    tags: HashMap<u32, Option<String>>,
     metric: Option<SeriesLabels>,
 }
 
 impl Candidate {
     /// Bytes this candidate owns outside its slot in a candidate vector.
     fn heap_bytes(&self) -> usize {
-        self.key.bytes().len()
-            + self.tags.values().flatten().map(String::len).sum::<usize>()
-            + self.tags.capacity() * (size_of::<(u32, Option<String>)>() + 16)
-            + 64
+        self.key.bytes().len() + 64
     }
 }
 
@@ -304,6 +300,8 @@ pub(crate) struct ColumnarPreparedSource {
     merge_field_start: usize,
     // Append-mode Narthex raw reads still require one row per series/timestamp.
     dedup_append_raw: bool,
+    // No discovery, candidate list or selection tree for whole-file sample reads.
+    stream_all: bool,
     sample_partition: Option<Arc<SamplePartitionFilter>>,
     candidates: Arc<Vec<Candidate>>,
     samples: Arc<Vec<PreparedSamplesSource>>,
@@ -317,6 +315,7 @@ pub(crate) struct PreparedSamplesSource {
     reader: Arc<dyn SamplesFormatReader>,
     // The SST reader clips the requested bounds before yielding rows.
     clips_time_range: bool,
+    partition_matches: bool,
 }
 
 /// Only Narthex index readers carry index time bounds. A failed index read can
@@ -361,7 +360,40 @@ impl ColumnarPreparedSource {
         let started = Instant::now();
         let input = &context.input;
         let metadata = input.region_metadata();
-        let (samples, mut series) = narthex::open_sources(&context, &ranges, &scan_pool).await?;
+        let batch_output = matches!(labels, RawLabelSource::Explicit);
+        let conjuncts = predicate_conjuncts(input.predicate_group().predicate());
+        // The sample reader already supplies the exact sparse key. Compaction
+        // carries only a window and the region rule. Repartition sampling reads
+        // a bounded time range and may repeat the region rule in its SQL.
+        // Replay those predicates on samples instead of discovering every key.
+        let partition = narthex_partition_filter(metadata.partition_expr.as_deref(), None)?;
+        let time_name = &metadata.time_index_column().column_schema.name;
+        let stream_all = batch_output
+            && input.num_memtables() == 0
+            && (input.compaction
+                || (input
+                    .time_range
+                    .as_ref()
+                    .is_some_and(|r| r.start().is_some() && r.end().is_some())
+                    && {
+                        let mut routing = HashSet::new();
+                        if let Some(rule) = &partition {
+                            rule.collect_column_names(&mut routing);
+                        }
+                        conjuncts.iter().all(|expr| {
+                            expr.column_refs()
+                                .iter()
+                                .all(|c| &c.name == time_name || routing.contains(c.name.as_str()))
+                        })
+                    }));
+        let (samples, mut series) = narthex::open_sources(
+            &context,
+            &ranges,
+            &scan_pool,
+            stream_all,
+            partition.as_ref(),
+        )
+        .await?;
         preparation_metrics.add_elapsed("columnar_prepare_coverage", started.elapsed());
         preparation_metrics
             .counts
@@ -372,7 +404,6 @@ impl ColumnarPreparedSource {
         let reservation = MemoryConsumer::new("ColumnarPreparedSource").register(&scan_pool);
         let started = Instant::now();
         let mut raw = raw;
-        let batch_output = matches!(labels, RawLabelSource::Explicit);
         let dedup_append_raw = input.append_mode && !batch_output;
         let sample_schema = if batch_output {
             Some(input.mapper.input_arrow_schema(input.compaction))
@@ -399,12 +430,12 @@ impl ColumnarPreparedSource {
         preparation_metrics.bytes.insert("prepare_encoded_keys", 0);
         preparation_metrics.counts.insert("prepare_batch_series", 0);
         let direct_labels = !batch_output && sample_schema.is_some();
-        let conjuncts = predicate_conjuncts(input.predicate_group().predicate());
-        let partition = narthex_partition_filter(metadata.partition_expr.as_deref(), None)?;
         // Series rows carry tags only, so a rule over any other column, such as the time index,
         // filters sample rows instead.
         let (series_partition, sample_partition) = match partition {
-            Some(rule) if partition_on_tags_only(&rule, metadata) => (Some(rule), None),
+            Some(rule) if !stream_all && partition_on_tags_only(&rule, metadata) => {
+                (Some(rule), None)
+            }
             Some(rule) => (None, Some(SamplePartitionFilter::try_new(&rule, metadata)?)),
             None => (None, None),
         };
@@ -671,20 +702,15 @@ impl ColumnarPreparedSource {
                         .ok_or_else(|| invalid("re-encoded series key lacks its prefix"))?;
                     fresh.push((key, row));
                 }
-                // Retain only rows that introduce a new identity; the retained batch backs
-                // both explicit labels and the metadata rows of direct-label candidates.
-                let retained = if fresh.len() == batch.num_rows() {
-                    batch.clone()
-                } else {
-                    let selected: Vec<u64> = fresh.iter().map(|(_, row)| *row as u64).collect();
-                    take_record_batch(&batch, &UInt64Array::from(selected))
-                        .context(ComputeArrowSnafu)?
-                };
-                if direct_labels {
-                    // Only explicit-label chunks retain a batch to resolve labels from.
-                    retained_rows += retained.num_rows();
-                }
                 let label_batch = if direct_labels {
+                    let retained = if fresh.len() == batch.num_rows() {
+                        batch.clone()
+                    } else {
+                        let selected: Vec<u64> = fresh.iter().map(|(_, row)| *row as u64).collect();
+                        take_record_batch(&batch, &UInt64Array::from(selected))
+                            .context(ComputeArrowSnafu)?
+                    };
+                    retained_rows += retained.num_rows();
                     let RawLabelSource::PrimaryKey { logical_tags, .. } = &labels else {
                         return Err(invalid("expected bound labels"));
                     };
@@ -711,32 +737,8 @@ impl ColumnarPreparedSource {
                 } else {
                     None
                 };
-                let mut tag_values = 0_u64;
                 let mut batch_series = 0_u64;
-                for (retained_row, (exact, row)) in fresh.into_iter().enumerate() {
-                    let mut values = HashMap::new();
-                    if !direct_labels && (!batch_output || !input.compaction) {
-                        values.reserve(tag_arrays.len());
-                        for (column_id, strings) in &tag_arrays {
-                            values.insert(
-                                *column_id,
-                                (!strings.is_null(row)).then(|| strings.value(row).to_owned()),
-                            );
-                        }
-                    } else if let Some(filter) = &sample_partition {
-                        for column_id in filter.tag_ids() {
-                            let (_, strings) =
-                                tag_arrays
-                                    .iter()
-                                    .find(|(id, _)| *id == column_id)
-                                    .ok_or_else(|| invalid("missing partition tag column"))?;
-                            values.insert(
-                                column_id,
-                                (!strings.is_null(row)).then(|| strings.value(row).to_owned()),
-                            );
-                        }
-                    }
-                    tag_values += values.len() as u64;
+                for (retained_row, (exact, _)) in fresh.into_iter().enumerate() {
                     let metric = if let Some(label_batch) = &label_batch {
                         batch_series += 1;
                         let RawLabelSource::PrimaryKey { metric_name, .. } = &labels else {
@@ -753,21 +755,13 @@ impl ColumnarPreparedSource {
                     } else {
                         None
                     };
-                    let candidate = Candidate {
-                        key: exact,
-                        tags: values,
-                        metric,
-                    };
+                    let candidate = Candidate { key: exact, metric };
                     candidates.push(candidate, &reservation)?;
                 }
                 *preparation_metrics
                     .bytes
                     .entry("prepare_encoded_keys")
                     .or_default() += encoded_key_bytes;
-                *preparation_metrics
-                    .counts
-                    .entry("prepare_tag_values")
-                    .or_default() += tag_values;
                 *preparation_metrics
                     .counts
                     .entry("prepare_duplicate_rows")
@@ -802,6 +796,7 @@ impl ColumnarPreparedSource {
             sample_schema,
             merge_field_start,
             dedup_append_raw,
+            stream_all,
             sample_partition: sample_partition.map(Arc::new),
             candidates: Arc::new(candidates),
             samples: Arc::new(samples),
@@ -925,6 +920,7 @@ impl ColumnarPreparedSource {
         let scan_pool = self.scan_pool.clone();
         let field_column_start = self.merge_field_start;
         let dedup_append_raw = self.dedup_append_raw;
+        let stream_all = self.stream_all;
         let sample_partition = self.sample_partition.clone();
         // Time-only conjuncts drop every version of a (series, time) key alike, so they
         // commute with dedup and, when they still need replaying, must run before the merge:
@@ -936,7 +932,7 @@ impl ColumnarPreparedSource {
         let time_filters = Arc::new(time_filters);
         let stream = async_stream::try_stream! {
             let _reservation = reservation;
-            if range.is_empty() { return; }
+            if !stream_all && range.is_empty() { return; }
             // The candidate reservation covers the shared key bytes. Charge the selection
             // tree once for all sample readers in this range.
             let selection = MemoryConsumer::new("ColumnarSamplesSelection").register(&scan_pool);
@@ -944,10 +940,10 @@ impl ColumnarPreparedSource {
             let selection_bytes = sample_candidates.len()
                 * (std::mem::size_of::<ExactSeriesKey>() + std::mem::size_of::<MetricSeriesId>() + 64);
             selection.try_grow(selection_bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
-            let keys = Arc::new(sample_candidates
+            let keys = (!stream_all).then(|| Arc::new(sample_candidates
                 .iter()
                 .map(|candidate| candidate.key.clone())
-                .collect::<SampleKeySelection>());
+                .collect::<SampleKeySelection>()));
             let mut sources = Vec::<RawInputStream>::new();
             for source in samples.iter() {
                 let candidates = candidates.clone();
@@ -957,7 +953,7 @@ impl ColumnarPreparedSource {
                 let clips_time_range = source.clips_time_range;
                 let sample_schema = sample_schema.clone();
                 let scan_pool = scan_pool.clone();
-                let sample_partition = sample_partition.clone();
+                let sample_partition = sample_partition.clone().filter(|_| !source.partition_matches);
                 let time_filters = time_filters.clone();
                 let keys = keys.clone();
                 sources.push(Box::pin(async_stream::try_stream! {
@@ -1019,13 +1015,18 @@ impl ColumnarPreparedSource {
                         projection,
                         page_batches,
                         memory_pool: Some(scan_pool.clone()),
-                        keys: Some(keys),
+                        keys,
                         start,
                         end,
                         ..Default::default()
                     };
                     let allow_float_put = time_range_applied && direct_columns.is_some();
                     let mut batches = reader.read_for_merge(request, allow_float_put)?;
+                    let (series_filter, row_filter) = match sample_partition.as_deref() {
+                        Some(filter) if filter.key_only => (Some(filter), None),
+                        other => (None, other),
+                    };
+                    let mut scratch = PartitionScratch::default();
                     while let Some(samples) = batches.try_next().await? {
                         let samples = match samples {
                             MergeSamples::Batch(batch) => batch,
@@ -1055,10 +1056,21 @@ impl ColumnarPreparedSource {
                                 sample_schema.as_ref().ok_or_else(|| invalid("missing page merge schema"))?,
                             )?,
                             SamplesBatch::Series { batch, key } => {
-                                let ordinal = candidates[range.clone()]
-                                    .binary_search_by(|candidate| candidate.key.bytes().cmp(key.bytes()))
-                                    .map_err(|_| invalid("sample contains an unselected series"))?
-                                    + range.start;
+                                let direct;
+                                let candidate = if stream_all {
+                                    direct = Candidate { key, metric: None };
+                                    &direct
+                                } else {
+                                    let ordinal = candidates[range.clone()]
+                                        .binary_search_by(|candidate| candidate.key.bytes().cmp(key.bytes()))
+                                        .map_err(|_| invalid("sample contains an unselected series"))?;
+                                    &candidates[range.start + ordinal]
+                                };
+                                if let Some(filter) = series_filter
+                                    && !filter.accepts_key(candidate, &mut scratch)?
+                                {
+                                    continue;
+                                }
                                 if let Some(columns) = direct_columns
                                     && columns.iter().all(|&i| i < batch.num_columns())
                                     && columns[1..].iter().all(|&i| batch.column(i).null_count() == 0)
@@ -1067,13 +1079,13 @@ impl ColumnarPreparedSource {
                                     if batch.num_rows() == 0 { continue; }
                                     let bytes = batch.get_array_memory_size();
                                     reservation.try_grow(bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
-                                    yield RawInput::Dense { batch, key: candidates[ordinal].key.buffer(), columns };
+                                    yield RawInput::Dense { batch, key: candidate.key.buffer(), columns };
                                     reservation.shrink(bytes);
                                     continue;
                                 }
-                                let flat = sample_to_flat(batch, &candidates[ordinal], &context, sample_schema.as_ref())?;
-                                match &sample_partition {
-                                    Some(filter) => filter.filter(flat, &candidates[ordinal])?,
+                                let flat = sample_to_flat(batch, candidate, &context, sample_schema.as_ref())?;
+                                match row_filter {
+                                    Some(filter) => filter.filter(flat, candidate, &mut scratch)?,
                                     None => flat,
                                 }
                             }
@@ -1330,6 +1342,11 @@ fn sample_to_flat(
         .cloned()
         .unwrap_or_else(|| context.input.mapper.input_arrow_schema(false));
     let key = &candidate.key;
+    let mut offsets = mito_codec::row_converter::SparseOffsetsCache::new();
+    let mut buffer = Vec::new();
+    let mut labels =
+        mito_codec::row_converter::sparse::SparsePrimaryKeyView::new(key.bytes(), &mut offsets)
+            .context(crate::error::DecodeSnafu)?;
     let metadata = context.input.region_metadata();
     let mut arrays = Vec::<ArrayRef>::new();
     for field in schema.fields() {
@@ -1373,11 +1390,12 @@ fn sample_to_flat(
                             batch.num_rows()
                         ]))
                     } else {
-                        let value = candidate
-                            .tags
-                            .get(&column.column_id)
-                            .ok_or_else(|| invalid("missing series tag"))?;
-                        constant_tag_array(value.as_deref(), batch.num_rows(), field.data_type())?
+                        // Resolve only projected tags, without retaining nulls for every
+                        // possible label of every candidate on wide physical tables.
+                        let value = labels
+                            .label(column.column_id, &mut buffer)
+                            .context(crate::error::DecodeSnafu)?;
+                        constant_tag_array(value, batch.num_rows(), field.data_type())?
                     }
                 } else {
                     match batch.column_by_name(name) {
@@ -1552,15 +1570,73 @@ fn partition_on_tags_only(
     })
 }
 
-/// A region partition rule that references a column other than a tag, applied to sample rows.
-///
-/// Files shared after repartition can hold rows of other partitions, so the rule has to drop them
-/// row by row; a series may own rows on both sides of the rule.
+#[derive(Default)]
+struct PartitionScratch {
+    offsets: mito_codec::row_converter::SparseOffsetsCache,
+    buffer: Vec<u8>,
+    last: Option<(ExactSeriesKey, bool)>,
+}
+
+/// A single UTF-8 tag with inclusive lower and/or exclusive upper bounds.
+/// Other expressions use the normal partition evaluator.
+struct TagRange {
+    id: u32,
+    lower: Option<String>,
+    upper: Option<String>,
+}
+
+impl TagRange {
+    fn try_new(id: u32, rule: &partition::expr::PartitionExpr) -> Option<Self> {
+        use partition::expr::{Operand, RestrictedOp};
+        let mut range = Self {
+            id,
+            lower: None,
+            upper: None,
+        };
+        let mut add = |expr: &partition::expr::PartitionExpr| {
+            let (Operand::Column(_), Operand::Value(Value::String(bound))) =
+                (expr.lhs(), expr.rhs())
+            else {
+                return None;
+            };
+            match expr.op() {
+                RestrictedOp::GtEq if range.lower.is_none() => {
+                    range.lower = Some(bound.as_utf8().to_owned())
+                }
+                RestrictedOp::Lt if range.upper.is_none() => {
+                    range.upper = Some(bound.as_utf8().to_owned())
+                }
+                _ => return None,
+            }
+            Some(())
+        };
+        if let (Operand::Expr(left), RestrictedOp::And, Operand::Expr(right)) =
+            (rule.lhs(), rule.op(), rule.rhs())
+        {
+            add(left)?;
+            add(right)?;
+        } else {
+            add(rule)?;
+        }
+        Some(range)
+    }
+
+    fn contains(&self, value: Option<&str>) -> bool {
+        // Partition routing orders a missing tag before every non-null value.
+        self.lower.as_deref().is_none_or(|lo| value >= Some(lo))
+            && self.upper.as_deref().is_none_or(|hi| value < Some(hi))
+    }
+}
+
+/// Whole-file reads check key-only rules before adapting samples. Rules involving
+/// time or field values still need to filter individual rows.
 struct SamplePartitionFilter {
     /// The columns the rule references, typed as the region declares them.
     schema: SchemaRef,
     /// Where each schema field's values come from.
     inputs: Vec<PartitionInput>,
+    key_only: bool,
+    tag_range: Option<TagRange>,
     expr: Arc<dyn datafusion::physical_plan::PhysicalExpr>,
 }
 
@@ -1568,6 +1644,7 @@ enum PartitionInput {
     /// Logical table ID of the series. Repartitioning a metric table may route on it, and the
     /// series index keeps it outside the tag columns.
     TableId,
+    Tsid,
     /// A tag column, by column ID, valued from the series.
     Tag(u32),
     /// A column the sample rows carry.
@@ -1596,6 +1673,8 @@ impl SamplePartitionFilter {
             ));
             inputs.push(if column.column_id == ReservedColumnId::table_id() {
                 PartitionInput::TableId
+            } else if column.column_id == ReservedColumnId::tsid() {
+                PartitionInput::Tsid
             } else if column.semantic_type == SemanticType::Tag {
                 PartitionInput::Tag(column.column_id)
             } else {
@@ -1606,23 +1685,68 @@ impl SamplePartitionFilter {
         let expr = rule
             .try_as_physical_expr(&schema)
             .map_err(|error| invalid(error.to_string()))?;
+        let key_only = inputs
+            .iter()
+            .all(|input| !matches!(input, PartitionInput::Sample));
+        let tag_range = match inputs.as_slice() {
+            [PartitionInput::Tag(id)] => TagRange::try_new(*id, rule),
+            _ => None,
+        };
         Ok(Self {
             schema,
             inputs,
             expr,
+            key_only,
+            tag_range,
         })
     }
 
-    fn tag_ids(&self) -> impl Iterator<Item = u32> + '_ {
-        self.inputs.iter().filter_map(|input| match input {
-            PartitionInput::Tag(column_id) => Some(*column_id),
-            _ => None,
-        })
+    fn accepts_key(&self, candidate: &Candidate, scratch: &mut PartitionScratch) -> Result<bool> {
+        if let Some((previous, keep)) = &scratch.last
+            && previous.bytes() == candidate.key.bytes()
+        {
+            return Ok(*keep);
+        }
+        let keep = if let Some(range) = &self.tag_range {
+            let mut labels = mito_codec::row_converter::sparse::SparsePrimaryKeyView::new(
+                candidate.key.bytes(),
+                &mut scratch.offsets,
+            )
+            .context(crate::error::DecodeSnafu)?;
+            let value = labels
+                .label(range.id, &mut scratch.buffer)
+                .context(crate::error::DecodeSnafu)?;
+            range.contains(value)
+        } else {
+            let mask = self.evaluate(None, candidate, scratch)?;
+            mask.is_valid(0) && mask.value(0)
+        };
+        scratch.last = Some((candidate.key.clone(), keep));
+        Ok(keep)
     }
 
-    /// Keeps the rows of `flat`, all of `candidate`, that the rule assigns to this region.
-    fn filter(&self, flat: RecordBatch, candidate: &Candidate) -> Result<RecordBatch> {
-        let rows = flat.num_rows();
+    fn filter(
+        &self,
+        flat: RecordBatch,
+        candidate: &Candidate,
+        scratch: &mut PartitionScratch,
+    ) -> Result<RecordBatch> {
+        let mask = self.evaluate(Some(&flat), candidate, scratch)?;
+        filter_record_batch(&flat, &mask).context(ComputeArrowSnafu)
+    }
+
+    fn evaluate(
+        &self,
+        flat: Option<&RecordBatch>,
+        candidate: &Candidate,
+        scratch: &mut PartitionScratch,
+    ) -> Result<BooleanArray> {
+        let rows = flat.map_or(1, RecordBatch::num_rows);
+        let mut labels = mito_codec::row_converter::sparse::SparsePrimaryKeyView::new(
+            candidate.key.bytes(),
+            &mut scratch.offsets,
+        )
+        .context(crate::error::DecodeSnafu)?;
         let columns = self
             .schema
             .fields()
@@ -1635,16 +1759,21 @@ impl SamplePartitionFilter {
                             as ArrayRef,
                     )
                 }
+                PartitionInput::Tsid => {
+                    Ok(
+                        Arc::new(UInt64Array::from(vec![candidate.key.id().tsid; rows]))
+                            as ArrayRef,
+                    )
+                }
                 PartitionInput::Tag(column_id) => {
-                    let value = candidate
-                        .tags
-                        .get(column_id)
-                        .ok_or_else(|| invalid("missing partition tag"))?;
-                    Ok(Arc::new(StringArray::from(vec![value.as_deref(); rows])) as ArrayRef)
+                    let value = labels
+                        .label(*column_id, &mut scratch.buffer)
+                        .context(crate::error::DecodeSnafu)?;
+                    Ok(Arc::new(StringArray::from(vec![value; rows])) as ArrayRef)
                 }
                 PartitionInput::Sample => {
                     let array = flat
-                        .column_by_name(field.name())
+                        .and_then(|batch| batch.column_by_name(field.name()))
                         .ok_or_else(|| invalid("missing partition column in samples"))?;
                     if array.data_type() == field.data_type() {
                         Ok(array.clone())
@@ -1669,7 +1798,7 @@ impl SamplePartitionFilter {
             .as_any()
             .downcast_ref::<BooleanArray>()
             .ok_or_else(|| invalid("partition rule must evaluate to booleans"))?;
-        filter_record_batch(&flat, mask).context(ComputeArrowSnafu)
+        Ok(mask.clone())
     }
 }
 
@@ -1685,6 +1814,8 @@ pub(crate) fn scan_batches(
 ) -> crate::read::stream::ScanBatchStream {
     Box::pin(async_stream::try_stream! {
         let source = preparation.prepare_batches(context, ranges, metrics, scan_pool).await?;
+        // One merge must own all files for deduplication when there is no key selection.
+        if source.stream_all && partition != 0 { return; }
         let n = source.candidates.len() as u128;
         let start = (n * partition as u128 / partitions as u128) as usize;
         let end = (n * (partition + 1) as u128 / partitions as u128) as usize;
