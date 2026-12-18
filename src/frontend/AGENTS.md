@@ -156,6 +156,7 @@ cargo nextest run -p frontend -p frontend-server
 - A statement whose tables are known only at execution time (`COPY DATABASE`)
   resolves them first, authorizes every resolved table, then executes exactly
   the authorized set. Do not authorize such a statement with empty targets.
+- For `UNDROP TABLE`, authorize the name and physical metric status from the tombstone and submit that same table ID. A live table may have reused the name.
 - Built-in permission action names are a contract with external
   `PermissionChecker` implementations. Define each as a constant in
   `src/auth/src/permission.rs` and list it in `ALL_ACTIONS`; do not build them

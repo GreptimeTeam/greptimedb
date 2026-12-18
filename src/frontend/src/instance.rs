@@ -479,6 +479,31 @@ impl Instance {
                 if let Statement::Copy(sql::statements::copy::Copy::CopyDatabase(copy)) = &stmt {
                     return self.copy_database(copy.clone(), &stmt, query_ctx).await;
                 }
+                #[cfg(feature = "enterprise")]
+                if let Statement::UndropTable(undrop) = &stmt {
+                    let prepared = self
+                        .statement_executor
+                        .prepare_undrop_table(undrop, &query_ctx)
+                        .await?;
+                    let info = prepared.table_info();
+                    let target = PermissionTableTarget::new(
+                        &info.catalog_name,
+                        &info.schema_name,
+                        &info.name,
+                    )
+                    .with_physical_metric_table(info.is_physical_table());
+                    self.check_table_permission(
+                        &query_ctx,
+                        PermissionReq::SqlStatement(&stmt),
+                        PermissionTableTargets::resolved(vec![target]),
+                    )
+                    .context(PermissionSnafu)?;
+                    return self
+                        .statement_executor
+                        .undrop_table(prepared, query_ctx)
+                        .await
+                        .context(TableOperationSnafu);
+                }
                 if let Statement::CreateFlow(stmt) = stmt {
                     let (catalog, schema, table) = session::table_name::table_idents_to_full_name(
                         &stmt.sink_table_name,
@@ -812,6 +837,11 @@ impl Instance {
 
         // Database COPY needs the full table set before table-target authorization.
         if matches!(stmt, Statement::Copy(Copy::CopyDatabase(_))) {
+            return Ok(query_ctx.clone());
+        }
+        // A live table with this name may be unrelated. Authorize the tombstone at execution.
+        #[cfg(feature = "enterprise")]
+        if matches!(stmt, Statement::UndropTable(_)) {
             return Ok(query_ctx.clone());
         }
 
