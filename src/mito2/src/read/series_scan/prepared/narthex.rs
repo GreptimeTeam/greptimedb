@@ -149,7 +149,7 @@ pub(crate) async fn open_sources(
             }
         }
     }
-    // Keep source positions stable for covered_samples while overlapping remote tail reads.
+    // Overlap remote tail reads without changing the order of the original serial scan.
     let mut opened = stream::iter(indices)
         .map(|i| async move {
             let file = &context.input.files[i];
