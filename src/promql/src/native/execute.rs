@@ -5865,9 +5865,7 @@ fn map_chunk(
                     admit(rewrite.written_bytes(&metric))?;
                     rewrite.apply(&mut metric)?;
                 }
-                MapOp::Math(_) => metric = drop_metric_name(&metric)?,
-                // `simpleHistogramFunc` drops only the name, not the type and unit.
-                MapOp::Histogram(_) => metric.remove("__name__"),
+                MapOp::Math(_) | MapOp::Histogram(_) => metric = drop_metric_name(&metric)?,
             }
         }
         let empty = no_row_series(schema, &series, metric)?;
