@@ -78,6 +78,107 @@ async fn indexed_fixture(merge_mode: &str) -> (TestEnv, MitoEngine, MitoRegionRe
     (env, engine, region)
 }
 
+#[tokio::test]
+async fn cold_sample_opens_overlap_and_preserve_file_order() {
+    use object_store::layers::mock;
+    use tokio::sync::Semaphore;
+
+    use crate::access_layer::AccessLayer;
+
+    struct TailReader {
+        inner: mock::oio::Reader,
+        first: bool,
+        second_done: Arc<Semaphore>,
+    }
+
+    impl mock::oio::Read for TailReader {
+        async fn open(
+            &self,
+            range: mock::BytesRange,
+        ) -> object_store::Result<(mock::RpRead, Box<dyn mock::oio::ReadStreamDyn>)> {
+            let (reply, bytes) = self.read(range).await?;
+            Ok((reply, Box::new(bytes)))
+        }
+
+        async fn read(
+            &self,
+            range: mock::BytesRange,
+        ) -> object_store::Result<(mock::RpRead, mock::Buffer)> {
+            if self.first {
+                drop(self.second_done.acquire().await.unwrap());
+            }
+            let result = self.inner.read(range).await?;
+            if !self.first {
+                self.second_done.add_permits(1);
+            }
+            Ok(result)
+        }
+    }
+
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    for tsid in [1, 2] {
+        write(&engine, &region, tsid, tsid as i64 * 1000, Some(1.0)).await;
+        flush_region(&engine, region.region_id, None).await;
+    }
+    let mut input = scan_input(
+        &region,
+        false,
+        (0..region.metadata().column_metadatas.len()).collect(),
+    );
+    input.files.sort_by_key(|file| file.time_range().0);
+    assert_eq!(input.files.len(), 2);
+    let first = input.files[0].meta_ref().file_id.to_string();
+    let second = input.files[1].meta_ref().file_id.to_string();
+    let second_done = Arc::new(Semaphore::new(0));
+    let layer = mock::MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            let is_first = path.contains(&first);
+            assert_ne!(is_first, path.contains(&second), "unexpected path {path}");
+            Box::new(TailReader {
+                inner,
+                first: is_first,
+                second_done: second_done.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
+    let access = &region.access_layer;
+    input.access_layer = Arc::new(AccessLayer::new(
+        access.table_dir(),
+        access.path_type(),
+        access.object_store().clone().layer(layer),
+        access.puffin_manager_factory().clone(),
+        access.intermediate_manager().clone(),
+    ));
+    let context = StreamContext::seq_scan_ctx(input);
+    let pool: Arc<dyn MemoryPool> =
+        Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+    // Serial opens deadlock on the first tail. Unordered opens return the second TSID first.
+    let (sources, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        narthex::open_sources(&context, &context.partition_ranges(), &pool),
+    )
+    .await
+    .expect("the second tail must finish while the first is blocked")
+    .unwrap();
+    let mut ids = Vec::new();
+    for source in sources {
+        use crate::series_index::format::{SampleSelection, SamplesBatch};
+        let mut batches = source
+            .reader
+            .read(SamplesReadRequest {
+                selection: SampleSelection::AllIds,
+                ..Default::default()
+            })
+            .unwrap();
+        let SamplesBatch::Metric { id, .. } = batches.try_next().await.unwrap().unwrap() else {
+            panic!("expected ID-only samples");
+        };
+        ids.push(id.tsid);
+    }
+    assert_eq!(ids, [1, 2]);
+}
+
 async fn parquet_fixture() -> (TestEnv, MitoEngine, MitoRegionRef) {
     let mut env = TestEnv::with_prefix("prepared-columnar").await;
     let mut metadata = sst_region_metadata_with_encoding(PrimaryKeyEncoding::Sparse);

@@ -22,7 +22,7 @@ use datatypes::arrow::compute::filter_record_batch;
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::value::Value;
-use futures::{TryStreamExt, stream::BoxStream};
+use futures::{StreamExt, TryStreamExt, stream, stream::BoxStream};
 use mito_codec::row_converter::{CompositeValues, PrimaryKeyCodec, SparsePrimaryKeyCodec};
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
@@ -152,9 +152,16 @@ pub(crate) async fn open_sources(
             }
         }
     }
-    for i in indices {
-        let file = &context.input.files[i];
-        let reader = open_samples(context, file).await?;
+    const MAX_CONCURRENT_SAMPLE_OPENS: usize = 4;
+    // Consume readers in input order to preserve source order during the merge.
+    let mut opened = stream::iter(indices)
+        .map(|i| async move {
+            let file = &context.input.files[i];
+            let reader = open_samples(context, file).await?;
+            Ok::<_, crate::error::Error>((file, reader))
+        })
+        .buffered(MAX_CONCURRENT_SAMPLE_OPENS);
+    while let Some((file, reader)) = opened.try_next().await? {
         let range = file.time_range();
         let covered = opened_ranges.iter().any(|index| overlaps(index, &range));
         let failed = failed_ranges.iter().any(|index| overlaps(index, &range));
