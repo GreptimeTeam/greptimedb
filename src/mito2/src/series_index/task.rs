@@ -43,7 +43,7 @@ use crate::request::{
     WorkerRequestWithTime,
 };
 use crate::series_index::is_sparse_metric_metadata;
-use crate::sst::file::{FileHandle, FileMeta, RegionFileId};
+use crate::sst::file::{FileHandle, FileMeta, FileTimeRange, RegionFileId, overlaps};
 use crate::sst::index::IndexBuildType;
 use crate::sst::index::handler::PlanContext;
 use crate::sst::index::registry::IndexRegistryRef;
@@ -286,6 +286,37 @@ fn pick_group<'a>(
         .map(|(rank, inputs)| (rank, std::array::from_fn(|i| inputs[i].1)))
 }
 
+/// A sample file can span several independent index ranges. Replace the entire
+/// connected component of the stale index so no retained index counts the same rows.
+fn rebuild_range<'a>(
+    files: impl Iterator<Item = &'a FileHandle>,
+    stale: &FileHandle,
+) -> (FileTimeRange, Vec<FileHandle>) {
+    let mut ordered: Vec<_> = files.collect();
+    ordered.sort_unstable_by_key(|file| file.time_range().0);
+    let target = stale.time_range().0;
+    let mut range = ordered[0].time_range();
+    let mut start = 0;
+    let mut end = ordered.len();
+    for (i, file) in ordered.iter().enumerate().skip(1) {
+        let next = file.time_range();
+        if next.0 > range.1 {
+            if range.1 >= target {
+                end = i;
+                break;
+            }
+            start = i;
+            range = next;
+        } else {
+            range.1 = range.1.max(next.1);
+        }
+    }
+    (
+        range,
+        ordered[start..end].iter().map(|f| (*f).clone()).collect(),
+    )
+}
+
 impl SeriesIndexTask {
     /// Runs periodic maintenance until the worker stops.
     async fn run(mut self) {
@@ -365,8 +396,8 @@ impl SeriesIndexTask {
         self.validate_manual_region(&region)
     }
 
-    /// Flush wakes only run regular merges. Periodic and manual maintenance
-    /// can also repair stale files when no group is eligible.
+    /// Flush wakes never read samples. Periodic and manual maintenance give
+    /// missing coverage priority so continuous flushes cannot starve a repair.
     async fn merge_indexes(
         &mut self,
         region: &MitoRegionRef,
@@ -396,9 +427,7 @@ impl SeriesIndexTask {
                 .plan_series_indexes(&metadata, &index_options, IndexBuildType::Compact);
         plan.check_success()
             .context(BuildIndexAsyncSnafu { region_id })?;
-        // Import-only providers validate the stored configuration during build.
-        // Missing coverage alone cannot trigger a repair for those providers.
-        let current = |file: &FileMeta| {
+        let current = |file: &FileMeta, samples: bool| {
             let context = PlanContext {
                 metadata: &metadata,
                 index_options: &index_options,
@@ -406,15 +435,34 @@ impl SeriesIndexTask {
                 existing_indexes: &file.indexes,
             };
             file.partition_expr == scope
-                && plan
-                    .planned()
-                    .iter()
-                    .all(|p| !p.supports_series_updates() || p.is_current(file, &context))
+                && plan.planned().iter().all(|p| {
+                    !(p.supports_series_updates() || (samples && p.supports_sample_updates()))
+                        || p.is_current(file, &context)
+                })
         };
-        let (inputs, rank) = if let Some((rank, group)) = picked {
-            (Vec::from(group), Some(rank))
-        } else if let Some(stale) = files.values().find(|file| !current(file.meta_ref())) {
-            (vec![stale.clone()], None)
+        let replay = trigger != MaintenanceTrigger::Flush
+            && plan.planned().iter().any(|p| p.supports_sample_updates());
+        let stale = if replay || picked.is_none() {
+            files
+                .values()
+                .find(|file| !current(file.meta_ref(), replay))
+        } else {
+            None
+        };
+        let (inputs, rank, rebuild) = if replay && let Some(stale) = stale {
+            let (range, inputs) = rebuild_range(files.values(), stale);
+            let samples = ssts
+                .levels()
+                .iter()
+                .flat_map(|level| level.files())
+                .filter(|file| overlaps(&range, &file.time_range()))
+                .cloned()
+                .collect::<Vec<_>>();
+            (inputs, None, Some((range, samples)))
+        } else if let Some((rank, group)) = picked {
+            (Vec::from(group), Some(rank), None)
+        } else if let Some(stale) = stale {
+            (vec![stale.clone()], None, None)
         } else {
             return Ok(());
         };
@@ -433,29 +481,55 @@ impl SeriesIndexTask {
         drop(ssts);
         let id = RegionFileId::new(region_id, FileId::random());
         let layer = &region.access_layer;
-        let can_merge = inputs.iter().all(|file| {
-            let meta = file.meta_ref();
-            meta.partition_expr == scope && meta.exists_index()
+        let sources = rebuild.is_none().then(|| {
+            if inputs.iter().all(|file| {
+                let meta = file.meta_ref();
+                meta.partition_expr == scope && meta.exists_index()
+            }) {
+                inputs.as_slice()
+            } else {
+                &[]
+            }
         });
         let mut indexer = narthex::series_indexer(
             layer,
             metadata.clone(),
             index_options.clone(),
             plan.clone(),
-            if can_merge { &inputs } else { &[] },
+            sources,
             id,
         )
         .await;
-        let result = narthex::merge_series(
-            layer,
-            self.write_cache.as_ref(),
-            metadata.clone(),
-            &inputs,
-            id.file_id(),
-            scope.as_ref(),
-            &mut indexer,
-        )
-        .await;
+        let result = if let Some((range, samples)) = &rebuild {
+            if samples.is_empty() {
+                Ok(None)
+            } else {
+                narthex::rebuild_series(
+                    layer,
+                    self.write_cache.as_ref(),
+                    metadata.clone(),
+                    id.file_id(),
+                    narthex::SeriesRebuild {
+                        range: *range,
+                        plan: &plan,
+                        sources: samples,
+                    },
+                    &mut indexer,
+                )
+                .await
+            }
+        } else {
+            narthex::merge_series(
+                layer,
+                self.write_cache.as_ref(),
+                metadata.clone(),
+                &inputs,
+                id.file_id(),
+                scope.as_ref(),
+                &mut indexer,
+            )
+            .await
+        };
         let mut additions = Vec::new();
         match result {
             Ok(Some(mut file)) => {
@@ -466,7 +540,7 @@ impl SeriesIndexTask {
                         .check_success()
                         .context(BuildIndexAsyncSnafu { region_id })?;
                     ensure!(
-                        current(&file),
+                        current(&file, rebuild.is_some()),
                         UnexpectedSnafu {
                             reason: format!(
                                 "incomplete series index coverage for region {region_id}"
@@ -498,7 +572,10 @@ impl SeriesIndexTask {
             series_indexes_to_remove: inputs.iter().map(FileHandle::file_id).collect(),
             ..Default::default()
         };
-        self.publish(region, truncated, &metadata, edit, &inputs)
+        let samples = rebuild
+            .as_ref()
+            .map_or(&[][..], |(_, files)| files.as_slice());
+        self.publish(region, truncated, &metadata, edit, &inputs, samples)
             .await?;
         self.state.wake(region_id);
         Ok(())
@@ -540,7 +617,7 @@ impl SeriesIndexTask {
             series_indexes_to_remove: expired.iter().map(FileHandle::file_id).collect(),
             ..Default::default()
         };
-        self.publish(region, truncated, &metadata, edit, &expired)
+        self.publish(region, truncated, &metadata, edit, &expired, &[])
             .await
     }
 
@@ -551,6 +628,7 @@ impl SeriesIndexTask {
         metadata: &RegionMetadataRef,
         mut edit: RegionEdit,
         inputs: &[FileHandle],
+        samples: &[FileHandle],
     ) -> Result<()> {
         region.manifest_ctx.intern_edit_partition_exprs(&mut edit);
         let handles: Vec<_> = edit
@@ -572,7 +650,7 @@ impl SeriesIndexTask {
         let (tx, rx) = oneshot::channel();
         let result = region
             .manifest_ctx
-            .publish_series_indexes(&edit, truncated, metadata, inputs)
+            .publish_series_indexes(&edit, truncated, metadata, inputs, samples)
             .await;
         if let Err(error) = &result
             && (matches!(error, Error::RegionBusy { .. })
@@ -675,6 +753,38 @@ mod tests {
             .await
             .unwrap();
         flush_region(engine, region.region_id, None).await;
+    }
+
+    #[test]
+    fn test_rebuild_range_includes_transitive_overlaps() {
+        let ts = Timestamp::new_millisecond;
+        let file = |first, last| {
+            FileHandle::new(
+                FileMeta {
+                    file_id: FileId::random(),
+                    time_range: (ts(first), ts(last)),
+                    ..Default::default()
+                },
+                crate::test_util::new_noop_file_purger(),
+            )
+        };
+        let files = [
+            file(8, 10),
+            file(11, 12),
+            file(3, 4),
+            file(0, 1),
+            file(2, 6),
+            file(6, 8),
+        ];
+        let (range, inputs) = rebuild_range(files.iter(), &files[2]);
+        assert_eq!(range, (ts(2), ts(10)));
+        assert_eq!(
+            inputs
+                .iter()
+                .map(FileHandle::time_range)
+                .collect::<Vec<_>>(),
+            [4, 2, 5, 0].map(|i| files[i].time_range())
+        );
     }
 
     #[test]

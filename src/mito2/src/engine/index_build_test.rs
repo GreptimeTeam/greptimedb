@@ -2854,6 +2854,7 @@ async fn test_truncate_while_indexing_encoded_bulk_part_removes_uploaded_sst() {
 #[derive(Debug, Default, Clone)]
 struct RebuildSketchProvider {
     series_updates: bool,
+    sample_updates: bool,
     fail_manual_plan: bool,
     build_on_flush: Arc<AtomicBool>,
     memory_limit: Option<usize>,
@@ -2940,6 +2941,10 @@ impl PlannedIndex for RebuildSketchProvider {
 
     fn supports_series_updates(&self) -> bool {
         self.series_updates
+    }
+
+    fn supports_sample_updates(&self) -> bool {
+        self.sample_updates
     }
 
     fn is_current(&self, file: &FileMeta, _: &PlanContext<'_>) -> bool {
@@ -3257,13 +3262,17 @@ async fn assert_sketch_rows(
     assert_eq!(bytes.as_ref(), expected_rows.to_le_bytes().as_slice());
 }
 
-fn narthex_sketch_setup(series_updates: bool) -> (RegionCreateRequest, Plugins, Arc<AtomicBool>) {
+fn narthex_sketch_setup(
+    series_updates: bool,
+    sample_updates: bool,
+) -> (RegionCreateRequest, Plugins, Arc<AtomicBool>) {
     use crate::test_util::sparse_metric_create_request;
 
     let plugins = Plugins::new();
     let build_on_flush = Arc::new(AtomicBool::new(true));
     plugins.insert::<IndexKindProviderRef>(Arc::new(RebuildSketchProvider {
         series_updates,
+        sample_updates,
         build_on_flush: build_on_flush.clone(),
         ..Default::default()
     }));
@@ -3288,7 +3297,7 @@ async fn test_narthex_flush_builds_series_sketch(#[case] direct: bool) {
     use crate::test_util::sst_util::new_sparse_primary_key;
 
     let mut env = TestEnv::new().await;
-    let (mut request, plugins, _) = narthex_sketch_setup(true);
+    let (mut request, plugins, _) = narthex_sketch_setup(true, false);
     let engine = env
         .create_engine_with_plugins(MitoConfig::default(), plugins)
         .await;
@@ -3372,7 +3381,7 @@ async fn test_narthex_sample_compaction_preserves_series_sketches() {
 
     let mut env = TestEnv::new().await;
     let config = async_build_mode_config(false);
-    let (mut request, plugins, _) = narthex_sketch_setup(true);
+    let (mut request, plugins, _) = narthex_sketch_setup(true, false);
     request.column_metadatas[0]
         .column_schema
         .set_inverted_index(true);
@@ -3435,7 +3444,7 @@ async fn test_narthex_series_merge_sketch_coverage(#[case] first_indexed: bool) 
     use crate::test_util::sparse_metric_put;
     use crate::test_util::sst_util::new_sparse_primary_key;
     let mut env = TestEnv::new().await;
-    let (request, plugins, build_on_flush) = narthex_sketch_setup(true);
+    let (request, plugins, build_on_flush) = narthex_sketch_setup(true, false);
     let engine = env
         .create_engine_with_plugins(MitoConfig::default(), plugins)
         .await;
@@ -3544,7 +3553,7 @@ async fn test_narthex_series_maintenance_without_provider() {
     use partition::expr::col;
 
     let mut env = TestEnv::new().await;
-    let (request, plugins, _) = narthex_sketch_setup(true);
+    let (request, plugins, _) = narthex_sketch_setup(true, false);
     let table_dir = request.table_dir.clone();
     let options = request.options.clone();
     let id = RegionId::new(1024, 0);
@@ -3622,15 +3631,102 @@ async fn test_narthex_series_maintenance_without_provider() {
 }
 
 #[tokio::test]
-async fn test_narthex_series_incomplete_coverage_preserves_input() {
+async fn test_narthex_replay_clips_compacted_samples_to_missing_coverage() {
     use crate::test_util::sst_util::new_sparse_primary_key;
     use crate::test_util::{build_series_index_request, sparse_metric_put};
 
     let mut env = TestEnv::new().await;
-    let (request, _, _) = narthex_sketch_setup(true);
+    let (mut request, plugins, enabled) = narthex_sketch_setup(false, true);
+    request.options.remove("memtable.bulk.encode_row_threshold");
+    request
+        .options
+        .remove("memtable.bulk.encode_bytes_threshold");
+    let engine = env
+        .create_engine_with_plugins(MitoConfig::default(), plugins)
+        .await;
+    let id = RegionId::new(1024, 0);
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let region = engine.get_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    for (indexed, times) in [(false, [10, 30]), (true, [20, 40]), (true, [41, 50])] {
+        enabled.store(indexed, Ordering::Relaxed);
+        for ts in times {
+            engine
+                .handle_request(id, sparse_metric_put(key.clone(), ts, Some(1.0)))
+                .await
+                .unwrap();
+        }
+        flush_region(&engine, id, None).await;
+    }
+    engine
+        .handle_request(
+            id,
+            RegionRequest::Compact(RegionCompactRequest {
+                options: compact_request::Options::StrictWindow(StrictWindow {
+                    window_seconds: 3600,
+                }),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let before = region.version();
+    assert_eq!(
+        before.ssts.levels().iter().flat_map(|l| l.files()).count(),
+        1
+    );
+    let untouched = before
+        .ssts
+        .series_indexes()
+        .values()
+        .max_by_key(|f| f.time_range())
+        .unwrap()
+        .meta_ref()
+        .file_id;
+    engine
+        .handle_request(id, build_series_index_request())
+        .await
+        .unwrap();
+    let after = region.version();
+    let indexes = after.ssts.series_indexes();
+    assert_eq!(indexes.len(), 2);
+    assert!(indexes.contains_key(&untouched));
+    let rebuilt = indexes
+        .values()
+        .find(|f| f.meta_ref().file_id != untouched)
+        .unwrap();
+    assert_sketch_rows(&region.access_layer, rebuilt.index_id(), 4).await;
+    engine
+        .handle_request(id, build_series_index_request())
+        .await
+        .unwrap();
+    assert!(
+        region
+            .version()
+            .ssts
+            .series_indexes()
+            .contains_key(&rebuilt.meta_ref().file_id)
+    );
+    engine.stop().await.unwrap();
+}
+
+#[rstest::rstest]
+#[case::weighted(false)]
+#[case::samples(true)]
+#[tokio::test]
+async fn test_narthex_series_incomplete_coverage_preserves_input(#[case] sample_updates: bool) {
+    use crate::test_util::sst_util::new_sparse_primary_key;
+    use crate::test_util::{build_series_index_request, sparse_metric_put};
+
+    let mut env = TestEnv::new().await;
+    let (request, _, _) = narthex_sketch_setup(true, false);
     let plugins = Plugins::new();
     plugins.insert::<IndexKindProviderRef>(Arc::new(RebuildSketchProvider {
-        series_updates: true,
+        series_updates: !sample_updates,
+        sample_updates,
         memory_limit: Some(1),
         ..Default::default()
     }));
@@ -3671,15 +3767,18 @@ async fn test_narthex_series_incomplete_coverage_preserves_input() {
 }
 
 #[rstest::rstest]
-#[case::tag("api", vec![60_000, 120_000, 180_000], true)]
-#[case::peer("peer", vec![120_000], true)]
-#[case::import_only("peer", vec![120_000], false)]
-#[case::empty("absent", vec![], true)]
+#[case::tag("api", vec![60_000, 120_000, 180_000], true, false)]
+#[case::peer("peer", vec![120_000], true, false)]
+#[case::import_only("peer", vec![120_000], false, false)]
+#[case::empty("absent", vec![], true, false)]
+#[case::samples("api", vec![60_000, 120_000, 180_000], false, true)]
+#[case::empty_samples("absent", vec![], false, true)]
 #[tokio::test]
 async fn test_narthex_rebuild_inherited_series(
     #[case] tag: &str,
     #[case] expected: Vec<i64>,
     #[case] series_updates: bool,
+    #[case] sample_updates: bool,
 ) {
     use crate::test_util::sst_util::new_sparse_primary_key;
     use crate::test_util::{build_series_index_request, sparse_metric_put};
@@ -3689,7 +3788,7 @@ async fn test_narthex_rebuild_inherited_series(
     use partition::expr::col;
 
     let mut env = TestEnv::new().await;
-    let (mut request, plugins, _) = narthex_sketch_setup(series_updates);
+    let (mut request, plugins, _) = narthex_sketch_setup(series_updates, sample_updates);
     // Keep all writes in one bulk part so the flush produces one parent index.
     request.options.remove("memtable.bulk.encode_row_threshold");
     request
@@ -3755,7 +3854,7 @@ async fn test_narthex_rebuild_inherited_series(
             (ms(expected[0]), ms(*expected.last().unwrap()))
         );
         assert_eq!(file.time_range(), (*min, *max));
-        if series_updates {
+        if series_updates || sample_updates {
             assert_sketch_rows(&region.access_layer, file.index_id(), expected.len()).await;
         } else {
             assert!(!file.meta_ref().exists_index());

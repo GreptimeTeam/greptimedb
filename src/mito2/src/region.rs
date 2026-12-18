@@ -2459,6 +2459,7 @@ impl ManifestContext {
         truncated: Option<crate::wal::EntryId>,
         metadata: &RegionMetadataRef,
         inputs: &[FileHandle],
+        samples: &[FileHandle],
     ) -> Result<()> {
         let mut manager = self.manifest_manager.write().await;
         let manifest = manager.manifest();
@@ -2471,6 +2472,18 @@ impl ManifestContext {
                 && manifest.metadata == *metadata,
             RegionBusySnafu { region_id }
         );
+        // A compaction may have replaced the samples (including deduplication)
+        // without changing any series index. New paired writes stay independent.
+        for sample in samples {
+            ensure!(
+                manifest
+                    .files
+                    .get(&sample.meta_ref().file_id)
+                    .map(AsRef::as_ref)
+                    == Some(sample.meta_ref()),
+                RegionBusySnafu { region_id }
+            );
+        }
         for input in inputs {
             ensure!(
                 manifest
@@ -4512,6 +4525,7 @@ mod tests {
                 None,
                 &metadata,
                 &[input],
+                &[],
             )
             .await
             .unwrap();
@@ -4558,6 +4572,7 @@ mod tests {
                 None,
                 &metadata,
                 &[input],
+                &[],
             )
             .await
             .unwrap_err();
@@ -4576,8 +4591,13 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::changed_index(false)]
+    #[case::replaced_sample(true)]
     #[tokio::test]
-    async fn test_series_index_publication_rejects_changed_input_in_editing_state() {
+    async fn test_series_index_publication_rejects_changed_input_in_editing_state(
+        #[case] sample: bool,
+    ) {
         let env = SchedulerEnv::new().await;
         let region = build_test_region(&env).await;
         let (input_meta, metadata) = seed_series_index_input(&region).await;
@@ -4585,6 +4605,13 @@ mod tests {
         stale_meta.file_size += 1;
         let stale_input = FileHandle::new(stale_meta, crate::test_util::new_noop_file_purger());
         let input_id = stale_input.file_id();
+        let original =
+            FileHandle::new(input_meta.clone(), crate::test_util::new_noop_file_purger());
+        let (input, samples) = if sample {
+            (original, vec![stale_input])
+        } else {
+            (stale_input, vec![])
+        };
         region.set_editing(RegionLeaderState::Writable).unwrap();
 
         let output = FileMeta {
@@ -4602,7 +4629,8 @@ mod tests {
                 },
                 None,
                 &metadata,
-                &[stale_input],
+                &[input],
+                &samples,
             )
             .await
             .unwrap_err();

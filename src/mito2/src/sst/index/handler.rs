@@ -166,6 +166,12 @@ pub trait PlannedIndex: Send + Sync + Debug {
         false
     }
 
+    /// Whether Narthex maintenance can replay retained samples for this plan.
+    /// Unlike weighted series updates, replay supplies individual timestamps.
+    fn supports_sample_updates(&self) -> bool {
+        false
+    }
+
     /// Optional hard ceiling; built-in creators use their existing spill budgets.
     fn memory_limit(&self) -> Option<usize> {
         None

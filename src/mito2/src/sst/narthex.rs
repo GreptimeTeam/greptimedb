@@ -15,16 +15,23 @@
 //! Narthex sample and series-index writers.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
 use common_time::Timestamp;
-use datatypes::arrow::array::{Array, BinaryArray, DictionaryArray};
+use common_time::timestamp::TimeUnit;
+use datatypes::arrow::array::{
+    Array, ArrayRef, BinaryArray, DictionaryArray, UInt32Array, new_null_array,
+};
+use datatypes::arrow::buffer::OffsetBuffer;
 use datatypes::arrow::compute::{cast, max, min};
-use datatypes::arrow::datatypes::{DataType, UInt32Type};
+use datatypes::arrow::datatypes::{DataType, SchemaRef, UInt32Type};
 use datatypes::arrow::record_batch::RecordBatch;
+use datatypes::prelude::ConcreteDataType;
+use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
+use mito_codec::row_converter::SparsePrimaryKeyCodec;
 use object_store::{ErrorKind, ObjectStore};
 use snafu::ResultExt;
 use store_api::metadata::{RegionMetadata, RegionMetadataRef};
@@ -34,13 +41,17 @@ use crate::access_layer::{
     AccessLayer, EncodedSstIndexBuildParams, OperationType, SstInfoArray, SstWriteRequest,
 };
 use crate::cache::write_cache::{NarthexUpload, WriteCacheRef};
-use crate::error::{ComputeArrowSnafu, InvalidRecordBatchSnafu, Result};
+use crate::error::{ComputeArrowSnafu, InvalidRecordBatchSnafu, NewRecordBatchSnafu, Result};
 use crate::metrics::SERIES_INDEX_BUILD_ELAPSED;
 use crate::read::FlatSource;
+use crate::read::read_columns::ReadColumns;
 use crate::series_index::columnar::reader::ColumnarReader;
 use crate::series_index::columnar::writer::{MergeCursor, timestamp_values};
 use crate::series_index::columnar::{ColumnarSeriesFormat, invalid, require};
-use crate::series_index::format::{FormatWriter, SamplesFormatReader, SamplesReadRequest};
+use crate::series_index::format::{
+    self, FormatWriter, SamplesBatch, SamplesFormatReader, SamplesReadRequest,
+};
+use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::ColumnarSamplesFormat;
 use crate::series_index::samples::bulk::NarthexBulkPart;
 use crate::series_index::samples::reader::SamplesReader;
@@ -48,10 +59,12 @@ use crate::sst::file::{
     FileFormat, FileHandle, FileMeta, FileTimeRange, NarthexFileKind, RegionFileId,
 };
 use crate::sst::index::build::IndexBuildInputs;
+use crate::sst::index::registry::IndexBuildPlan;
 use crate::sst::index::{IndexBuildType, IndexOutput, Indexer, IndexerBuilder};
 use crate::sst::location;
 use crate::sst::parquet::SstInfo;
-use crate::sst::parquet::flat_format::replace_sequence_column;
+use crate::sst::parquet::file_range::{PartitionFilterContext, PreFilterMode, RangeBase};
+use crate::sst::parquet::flat_format::{self, FlatReadFormat, replace_sequence_column};
 use crate::sst::parquet::writer::{SstWriteContext, SstWriteGuard};
 
 /// Counts changes in a sorted key stream, including across independent Arrow dictionaries.
@@ -178,21 +191,23 @@ pub(crate) async fn build_part_indexes(
     Ok(indexer.finish().await)
 }
 
-/// Only pass series inputs when the entire output can reuse their sketches.
+/// `None` replays samples. An empty series input slice can only supply weighted
+/// keys, while a nonempty slice allows reuse of the input sidecars.
 pub(crate) async fn series_indexer(
     layer: &AccessLayer,
     metadata: RegionMetadataRef,
     index_options: crate::region::options::IndexOptions,
-    mut plan: crate::sst::index::registry::IndexBuildPlan,
-    sources: &[FileHandle],
+    mut plan: IndexBuildPlan,
+    sources: Option<&[FileHandle]>,
     output: RegionFileId,
 ) -> Indexer {
-    if sources.is_empty() {
+    if let Some([]) = sources {
         plan.retain_series_updates();
     }
     if plan.is_empty() {
         return Indexer::default();
     }
+    let sources = sources.unwrap_or_default();
     let inputs = IndexBuildInputs {
         plan: Arc::new(plan),
         inputs: Arc::from(sources),
@@ -638,18 +653,284 @@ pub(crate) async fn write_bulk_series(
     index.finish(time_range).await
 }
 
-/// Time bounds of one series block read with only the time index projected.
-fn batch_time_bounds(batch: &RecordBatch) -> Result<(Timestamp, Timestamp)> {
-    require(
-        batch.num_columns() == 1,
-        "expected a time-only samples batch",
-    )?;
-    let (values, unit) = timestamp_values(batch.column(0))?;
+/// Time bounds of the retained rows of one series block.
+fn batch_time_bounds(time: &ArrayRef) -> Result<FileTimeRange> {
+    let (values, unit) = timestamp_values(time)?;
     let min = datatypes::arrow::compute::min(&values)
         .ok_or_else(|| invalid("empty samples series block"))?;
     let max = datatypes::arrow::compute::max(&values)
         .ok_or_else(|| invalid("empty samples series block"))?;
     Ok((Timestamp::new(min, unit), Timestamp::new(max, unit)))
+}
+
+async fn open_samples(
+    layer: &AccessLayer,
+    cache: Option<&WriteCacheRef>,
+    source: &FileHandle,
+) -> Result<SamplesReader> {
+    SamplesReader::open_cached(
+        layer.object_store().clone(),
+        source.clone(),
+        &layer.build_region_dir(source.region_id()),
+        crate::cache::columnar::MetadataCache::maintenance(cache),
+    )
+    .await
+}
+
+/// The inclusive repair range and the pinned samples that overlap it.
+pub(crate) struct SeriesRebuild<'a> {
+    pub(crate) range: FileTimeRange,
+    pub(crate) plan: &'a IndexBuildPlan,
+    pub(crate) sources: &'a [FileHandle],
+}
+
+/// Rebuilds the series file and its sidecars from the same retained sample rows.
+pub(crate) async fn rebuild_series(
+    layer: &AccessLayer,
+    cache: Option<&WriteCacheRef>,
+    metadata: RegionMetadataRef,
+    id: FileId,
+    rebuild: SeriesRebuild<'_>,
+    indexer: &mut Indexer,
+) -> Result<Option<FileMeta>> {
+    let SeriesRebuild {
+        range,
+        plan,
+        sources,
+    } = rebuild;
+    let scope = crate::region::parse_partition_expr(metadata.partition_expr.as_deref())?;
+    let rule = scope.as_ref().filter(|rule| {
+        sources
+            .iter()
+            .any(|source| source.meta_ref().partition_expr.as_deref() != Some(*rule))
+    });
+    let mut names = HashSet::new();
+    if let Some(rule) = rule {
+        rule.collect_column_names(&mut names);
+    }
+    let columns = ReadColumns::new(
+        plan.entries().map(|entry| entry.column_id).chain(
+            metadata
+                .field_columns()
+                .filter(|column| names.contains(&column.column_schema.name))
+                .map(|column| column.column_id),
+        ),
+    );
+    // Use the sparse scan layout and its exact partition filter. Only tags
+    // referenced by the predicate are decoded, not the region's full label set.
+    let read_format = FlatReadFormat::new(metadata.clone(), columns, None, "narthex", true)?;
+    let schema = read_format.output_arrow_schema()?;
+    let filter = if let Some(rule) = rule {
+        let columns = metadata
+            .column_metadatas
+            .iter()
+            .filter(|column| names.contains(&column.column_schema.name))
+            .map(|column| {
+                let mut field = column.column_schema.clone();
+                if metadata.primary_key_index(column.column_id).is_some()
+                    && field.data_type.is_string()
+                {
+                    field.data_type = ConcreteDataType::dictionary_datatype(
+                        ConcreteDataType::uint32_datatype(),
+                        field.data_type,
+                    );
+                }
+                field
+            })
+            .collect();
+        let partition_schema = Arc::new(datatypes::schema::Schema::new(columns));
+        let region_partition_physical_expr = rule
+            .try_as_physical_expr(partition_schema.arrow_schema())
+            .map_err(|error| invalid(error.to_string()))?;
+        Some(RangeBase {
+            filters: Vec::new(),
+            dyn_filters: Vec::new(),
+            read_format,
+            expected_metadata: None,
+            prune_schema: metadata.schema.clone(),
+            codec: Arc::new(SparsePrimaryKeyCodec::schemaless()),
+            compat_batch: None,
+            pre_filter_mode: PreFilterMode::All,
+            partition_filter: Some(PartitionFilterContext {
+                region_partition_physical_expr,
+                partition_schema,
+            }),
+        })
+    } else {
+        None
+    };
+
+    let mut index = SeriesSstWriter::new(
+        NarthexTarget {
+            store: layer.object_store(),
+            region_dir: &layer.build_region_dir(metadata.region_id),
+            cache,
+        },
+        id,
+        metadata,
+        range,
+        OperationType::Compact,
+        None,
+    )
+    .await?;
+    let mut retained: Option<FileTimeRange> = None;
+    let write_result: Result<()> = async {
+        // A repair can span many more files than a regular merge. Prime one
+        // reader at a time and put only its key and aggregate in the heap.
+        let mut streams = Vec::with_capacity(sources.len());
+        let mut heads = BinaryHeap::new();
+        for (position, source) in sources.iter().enumerate() {
+            let reader = open_samples(layer, cache, source).await?;
+            let filter = filter
+                .as_ref()
+                .filter(|_| source.meta_ref().partition_expr.as_deref() != scope.as_ref());
+            let mut stream = ReplayStream::new(reader, &schema, filter, range)?;
+            if let Some((key, rows, min, max)) = stream.next(indexer).await? {
+                heads.push(Reverse((key, position, rows, min, max)));
+            }
+            streams.push(stream);
+        }
+        while let Some(Reverse((key, position, rows, min, max))) = heads.pop() {
+            index.writer.append_key(key.bytes(), rows, min, max).await?;
+            let bounds = retained.get_or_insert((min, max));
+            bounds.0 = bounds.0.min(min);
+            bounds.1 = bounds.1.max(max);
+            if let Some((key, rows, min, max)) = streams[position].next(indexer).await? {
+                heads.push(Reverse((key, position, rows, min, max)));
+            }
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = write_result {
+        return Err(abort_narthex_write(index.writer, error).await);
+    }
+    let Some(bounds) = retained else {
+        index.writer.abort().await?;
+        return Ok(None);
+    };
+    index.finish(bounds).await.map(Some)
+}
+
+/// Maps a file's projected samples into the current sparse flat layout.
+struct ReplayStream<'a> {
+    batches: BoxStream<'static, Result<SamplesBatch>>,
+    schema: &'a SchemaRef,
+    projection: Vec<Option<usize>>,
+    filter: Option<&'a RangeBase>,
+}
+
+impl<'a> ReplayStream<'a> {
+    fn new(
+        reader: SamplesReader,
+        schema: &'a SchemaRef,
+        filter: Option<&'a RangeBase>,
+        range: FileTimeRange,
+    ) -> Result<Self> {
+        let source = reader.schema();
+        // Resolve fields by ID so a dropped and re-created field of the same
+        // name does not inherit the old values. Added nullable fields read null.
+        let by_id = source
+            .fields()
+            .iter()
+            .filter(|field| {
+                field
+                    .metadata()
+                    .contains_key(crate::sst::PARQUET_FIELD_ID_KEY)
+            })
+            .map(|field| Ok((format::field_id(field)?, field)))
+            .collect::<Result<HashMap<_, _>>>()?;
+        let time = flat_format::time_index_column_index(schema.fields().len());
+        let mut request = SamplesReadRequest::default();
+        let mut projection = Vec::with_capacity(schema.fields().len());
+        for (index, field) in schema.fields().iter().enumerate() {
+            let name = if index <= time {
+                let Some(stored) = by_id.get(&format::field_id(field)?) else {
+                    require(field.is_nullable(), "missing non-null sample column")?;
+                    projection.push(None);
+                    continue;
+                };
+                if index == time {
+                    let DataType::Timestamp(unit, _) = stored.data_type() else {
+                        return Err(invalid("invalid sample time column"));
+                    };
+                    // The samples reader clips [start, end) in the stored unit.
+                    let unit = TimeUnit::from(unit);
+                    request.start = range.0.convert_to_ceil(unit).map(|t| t.value());
+                    request.end = range
+                        .1
+                        .convert_to(unit)
+                        .and_then(|t| t.value().checked_add(1));
+                }
+                stored.name()
+            } else if index == time + 1 {
+                projection.push(None);
+                continue;
+            } else {
+                field.name()
+            };
+            projection.push(Some(request.projection.len()));
+            request.projection.push(name.clone());
+        }
+        Ok(Self {
+            batches: reader.read(request)?,
+            schema,
+            projection,
+            filter,
+        })
+    }
+
+    async fn next(
+        &mut self,
+        indexer: &mut Indexer,
+    ) -> Result<Option<(ExactSeriesKey, u64, Timestamp, Timestamp)>> {
+        let pk = flat_format::primary_key_column_index(self.projection.len());
+        while let Some(block) = self.batches.try_next().await? {
+            let SamplesBatch::Series { batch, key } = block else {
+                return Err(invalid("expected a series maintenance key"));
+            };
+            let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.projection.len());
+            for (index, (slot, field)) in
+                self.projection.iter().zip(self.schema.fields()).enumerate()
+            {
+                columns.push(match slot {
+                    Some(i) if batch.column(*i).data_type() == field.data_type() => {
+                        batch.column(*i).clone()
+                    }
+                    Some(i) => {
+                        cast(batch.column(*i), field.data_type()).context(ComputeArrowSnafu)?
+                    }
+                    None if index == pk => {
+                        let len = i32::try_from(key.bytes().len())
+                            .map_err(|_| invalid("series key exceeds Arrow offset limit"))?;
+                        let values = BinaryArray::new(
+                            OffsetBuffer::new(vec![0, len].into()),
+                            key.buffer(),
+                            None,
+                        );
+                        Arc::new(DictionaryArray::<UInt32Type>::new(
+                            UInt32Array::from_value(0, batch.num_rows()),
+                            Arc::new(values),
+                        ))
+                    }
+                    None => new_null_array(field.data_type(), batch.num_rows()),
+                });
+            }
+            let mut flat =
+                RecordBatch::try_new(self.schema.clone(), columns).context(NewRecordBatchSnafu)?;
+            if let Some(filter) = self.filter {
+                let Some(filtered) = filter.precise_filter_flat(flat, false, false)? else {
+                    continue;
+                };
+                flat = filtered;
+            }
+            let time = flat_format::time_index_column_index(flat.num_columns());
+            let (min, max) = batch_time_bounds(flat.column(time))?;
+            indexer.update_flat(&flat).await;
+            return Ok(Some((key, flat.num_rows() as u64, min, max)));
+        }
+        Ok(None)
+    }
 }
 
 /// Merges sorted sample keys or index rows into one series index.
@@ -763,27 +1044,24 @@ pub(crate) async fn merge_series(
                             reader.read_full_keys(source.time_range())
                         }
                     }
-                    FileFormat::NarthexSamples(_) => SamplesReader::open_cached(
-                        layer.object_store().clone(),
-                        source.clone(),
-                        &layer.build_region_dir(source.region_id()),
-                        crate::cache::columnar::MetadataCache::maintenance(cache),
-                    )
-                    .await?
-                    .read(SamplesReadRequest {
-                        projection: vec![metadata.time_index_column().column_schema.name.clone()],
-                        ..Default::default()
-                    })?
-                    .map(|block| {
-                        let mut block = block?;
-                        let rows = block.num_rows() as u64;
-                        let (min, max) = batch_time_bounds(block.batch_mut())?;
-                        let key = block
-                            .into_key()
-                            .ok_or_else(|| invalid("expected a series maintenance key"))?;
-                        Ok((key, rows, min, max))
-                    })
-                    .boxed(),
+                    FileFormat::NarthexSamples(_) => open_samples(layer, cache, source)
+                        .await?
+                        .read(SamplesReadRequest {
+                            projection: vec![
+                                metadata.time_index_column().column_schema.name.clone(),
+                            ],
+                            ..Default::default()
+                        })?
+                        .map(|block| {
+                            let block = block?;
+                            let rows = block.num_rows() as u64;
+                            let (min, max) = batch_time_bounds(block.column(0))?;
+                            let key = block
+                                .into_key()
+                                .ok_or_else(|| invalid("expected a series maintenance key"))?;
+                            Ok((key, rows, min, max))
+                        })
+                        .boxed(),
                     FileFormat::Parquet => {
                         return Err(invalid("expected Narthex series or samples"));
                     }
