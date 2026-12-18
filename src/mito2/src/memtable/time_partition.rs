@@ -81,7 +81,7 @@ impl TimePartition {
 
 /// Parts of a write, split by time partition, with the memtables that take them.
 #[derive(Default)]
-pub(crate) struct PreparedWrite(SmallVec<[(MemtableRef, BulkPart); 2]>);
+pub(crate) struct PreparedWrite(pub(crate) SmallVec<[(MemtableRef, BulkPart); 2]>);
 
 impl PreparedWrite {
     /// Writes the parts to their memtables.

@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use api::v1::{BulkWalEntry, Mutation, OpType, Rows, WalEntry, WriteHint};
 use datatypes::arrow::datatypes::SchemaRef;
+use futures::future::join_all;
 use futures::stream::{FuturesUnordered, StreamExt};
 use snafu::ResultExt;
 use store_api::logstore::LogStore;
@@ -364,7 +366,8 @@ impl RegionWriteCtx {
     ///
     /// Such a memtable may merge the parts it holds at any time. A merge of the writes before and
     /// after a missing one gives their row the later sequence, which hides what the missing write
-    /// sets. So the writes are prepared concurrently but installed in sequence order.
+    /// sets. So the writes are prepared concurrently, and each memtable takes its parts in sequence
+    /// order.
     async fn write_in_sequence_order(&mut self, bulk_schema: &SchemaRef) {
         let mutable_memtable = &self.version.memtables.mutable;
         let has_bulk_parts = !self.bulk_parts.is_empty();
@@ -399,13 +402,18 @@ impl RegionWriteCtx {
         }
         writes.sort_by_key(|(sequence, ..)| *sequence);
 
-        let (mut waiting, mut prepared) = (Vec::new(), Vec::new());
+        let mut waiting = Vec::new();
+        // The parts of each memtable with the indices of their writes in `waiting`.
+        let mut parts_by_memtable: HashMap<_, Vec<_>> = HashMap::new();
         for (_, notify, num_rows, task) in writes {
             // First unwrap the result from `spawn` above.
             match task.await.unwrap() {
-                Ok(write) => {
-                    waiting.push((notify, num_rows));
-                    prepared.push(write);
+                Ok(PreparedWrite(parts)) => {
+                    for (memtable, part) in parts {
+                        let parts = parts_by_memtable.entry(memtable.id()).or_default();
+                        parts.push((waiting.len(), memtable, part));
+                    }
+                    waiting.push((notify, num_rows, None));
                 }
                 Err(err) => notify.err = Some(Arc::new(err)),
             }
@@ -415,18 +423,27 @@ impl RegionWriteCtx {
         if has_bulk_parts {
             test_hooks::pause_before_bulk_install(self.region_id, &self.version_control).await;
         }
-        let results = common_runtime::spawn_blocking_global(move || {
-            prepared
-                .into_iter()
-                .map(PreparedWrite::install)
-                .collect::<Vec<_>>()
-        })
-        .await
-        .unwrap();
-        for ((notify, num_rows), result) in waiting.into_iter().zip(results) {
-            match result {
-                Ok(()) => self.put_num += num_rows,
-                Err(err) => notify.err = Some(Arc::new(err)),
+        let tasks = parts_by_memtable.into_values().map(|parts| {
+            common_runtime::spawn_blocking_global(move || {
+                parts
+                    .into_iter()
+                    .map(|(i, memtable, part)| (i, memtable.write_bulk(part)))
+                    .collect::<Vec<_>>()
+            })
+        });
+        // Wait for all tasks before a panic spreads, so none outlives this write.
+        for results in join_all(tasks).await {
+            for (i, result) in results.unwrap() {
+                if let Err(err) = result {
+                    waiting[i].2 = Some(Arc::new(err));
+                }
+            }
+        }
+        for (notify, num_rows, err) in waiting {
+            if err.is_none() {
+                self.put_num += num_rows;
+            } else {
+                notify.err = err;
             }
         }
     }
@@ -1560,6 +1577,7 @@ mod tests {
         });
 
         assert_eq!(vec![Some(num_rows); 4], results);
+        assert_eq!(4 * num_rows, region.ctx.put_num);
         let expected: Vec<_> = timestamps.iter().map(|ts| (*ts, 2.0)).collect();
         assert_eq!(expected, region.rows());
     }
