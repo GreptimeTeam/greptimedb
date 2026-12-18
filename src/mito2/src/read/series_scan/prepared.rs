@@ -959,23 +959,8 @@ impl ColumnarPreparedSource {
                     let mut stage_metrics = crate::metrics::ColumnarReadMetrics::default();
                     let schema = reader.schema();
                     let metadata = context.input.region_metadata();
-                    let name = &metadata.time_index_column().column_schema.name;
-                    let field = schema.field_with_name(name).map_err(|err| invalid(err.to_string()))?;
-                    let unit = match field.data_type() {
-                        datatypes::arrow::datatypes::DataType::Timestamp(unit, _) => Ok(common_time::timestamp::TimeUnit::from(unit)),
-                        _ => Err(invalid(format!("sample time index {name} must be a timestamp"))),
-                    }?;
-                    let bounds = context.input.time_range.as_ref();
-                    let start = bounds.and_then(|r| *r.start()).and_then(|t| t.convert_to_ceil(unit)).map(|t| t.value());
-                    let end = bounds.and_then(|r| *r.end()).and_then(|t| t.convert_to_ceil(unit)).map(|t| t.value());
-                    // A failed conversion leaves a bound unset. Keep the original
-                    // check in that case and when the adapter casts the time index.
-                    let time_range_applied = clips_time_range
-                        && unit == metadata.time_index_type().unit()
-                        && bounds.is_none_or(|range| {
-                            (range.start().is_none() || start.is_some())
-                                && (range.end().is_none() || end.is_some())
-                        });
+                    let (start, end, exact_bounds) = sample_bounds(&schema, &context)?;
+                    let time_range_applied = clips_time_range && exact_bounds;
                     let page_batches = reader.supports_page_batches() && sample_partition.is_none()
                         && sample_schema.fields().iter().all(|field| {
                             metadata.column_by_name(field.name()).is_none_or(|column| column.semantic_type != SemanticType::Tag)
@@ -984,13 +969,8 @@ impl ColumnarPreparedSource {
                     if page_batches {
                         projection.retain(|name| sample_schema.index_of(name).is_ok());
                     }
-                    let bounds_applied = bounds.is_none_or(|range| {
-                        range.start().is_none_or(|_| start.is_some())
-                            && range.end().is_none_or(|_| end.is_some())
-                    });
                     let direct_columns = if direct_raw
-                        && bounds_applied
-                        && unit == metadata.time_index_type().unit()
+                        && exact_bounds
                         && context.input.snapshot_sequence.is_none()
                         && context.input.sequence_range.is_none()
                     {
@@ -1066,9 +1046,10 @@ impl ColumnarPreparedSource {
                                     reservation.shrink(bytes);
                                     continue;
                                 }
-                                let flat = sample_to_flat(batch, &candidates[ordinal], &context, &sample_schema)?;
+                                let candidate = &candidates[ordinal];
+                                let flat = sample_to_flat(batch, key, &candidate.tags, &context, &sample_schema)?;
                                 match &sample_partition {
-                                    Some(filter) => filter.filter(flat, &candidates[ordinal])?,
+                                    Some(filter) => filter.filter(flat, key, &candidate.tags)?,
                                     None => flat,
                                 }
                             }
@@ -1269,6 +1250,105 @@ pub(crate) fn sample_merge_schema(
     Ok(Some(schema))
 }
 
+/// Converts the half-open scan window into the file's timestamp unit. A missing
+/// conversion or a cast requires rechecking visibility after adapting the batch.
+fn sample_bounds(
+    schema: &Schema,
+    context: &StreamContext,
+) -> Result<(Option<i64>, Option<i64>, bool)> {
+    let metadata = context.input.region_metadata();
+    let name = &metadata.time_index_column().column_schema.name;
+    let field = schema
+        .field_with_name(name)
+        .map_err(|err| invalid(err.to_string()))?;
+    let DataType::Timestamp(unit, _) = field.data_type() else {
+        return Err(invalid(format!(
+            "sample time index {name} must be a timestamp"
+        )));
+    };
+    let unit = common_time::timestamp::TimeUnit::from(unit);
+    let bounds = context.input.time_range.as_ref();
+    let start = bounds
+        .and_then(|r| *r.start())
+        .and_then(|t| t.convert_to_ceil(unit))
+        .map(|t| t.value());
+    let end = bounds
+        .and_then(|r| *r.end())
+        .and_then(|t| t.convert_to_ceil(unit))
+        .map(|t| t.value());
+    let exact = unit == metadata.time_index_type().unit()
+        && bounds.is_none_or(|range| {
+            (range.start().is_none() || start.is_some()) && (range.end().is_none() || end.is_some())
+        });
+    Ok((start, end, exact))
+}
+
+/// Compaction reads all sample IDs directly. Series files have an independent
+/// lifetime and are unnecessary for the sparse flat merge.
+pub(crate) async fn compact_samples(
+    context: &Arc<StreamContext>,
+    ranges: &[PartitionRange],
+    metrics: &PartitionMetrics,
+    pool: Arc<dyn MemoryPool>,
+) -> Result<BoxedRecordBatchStream> {
+    let metadata = context.input.region_metadata();
+    let schema = context.input.mapper.input_arrow_schema(true);
+    let mut sources = Vec::<BoxedRecordBatchStream>::new();
+    for index in narthex::file_indices(context, ranges)? {
+        let file = &context.input.files[index];
+        let partition = narthex_partition_filter(
+            metadata.partition_expr.as_deref(),
+            file.meta_ref().partition_expr.as_deref(),
+        )?
+        .map(|rule| SamplePartitionFilter::try_new(&rule, metadata))
+        .transpose()?;
+        if partition
+            .as_ref()
+            .is_some_and(|filter| filter.tag_ids().next().is_some())
+        {
+            return Err(invalid(
+                "cannot compact shared Narthex samples with a partition rule requiring series labels",
+            ));
+        }
+        let reader = narthex::open_samples(context, file).await?;
+        let input = reader.schema();
+        let (start, end, exact) = sample_bounds(&input, context)?;
+        let mut batches = reader.read(SamplesReadRequest {
+            projection: sample_projection(&input, context),
+            page_batches: reader.supports_page_batches() && partition.is_none(),
+            ids_only: true,
+            memory_pool: Some(pool.clone()),
+            start,
+            end,
+            ..Default::default()
+        })?;
+        let context = context.clone();
+        let schema = schema.clone();
+        sources.push(Box::pin(async_stream::try_stream! {
+            let tags = HashMap::new();
+            while let Some(batch) = batches.try_next().await? {
+                let flat = match batch {
+                    SamplesBatch::Page(batch) => sample_page_to_flat(batch, &schema)?,
+                    SamplesBatch::Metric { batch, id } => {
+                        let flat = sample_to_flat(batch, id, &tags, &context, &schema)?;
+                        match &partition {
+                            Some(filter) => filter.filter(flat, id, &tags)?,
+                            None => flat,
+                        }
+                    }
+                    SamplesBatch::Series { .. } => Err(invalid("expected sample IDs during compaction"))?,
+                };
+                let flat = filter_visibility(flat, &context, exact)?;
+                if flat.num_rows() > 0 {
+                    yield flat;
+                }
+            }
+        }));
+    }
+    // Sparse compaction omits tag columns, so fields start at column zero.
+    SeqScan::merge_flat_sources(context, sources, Some(metrics), false, schema, 0).await
+}
+
 fn sample_page_to_flat(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     let columns = schema
         .fields()
@@ -1320,7 +1400,8 @@ fn constant_tag_array(value: Option<&str>, rows: usize, data_type: &DataType) ->
 
 fn sample_to_flat(
     batch: RecordBatch,
-    candidate: &Candidate,
+    key: MetricSeriesId,
+    tags: &HashMap<u32, Option<String>>,
     context: &StreamContext,
     schema: &SchemaRef,
 ) -> Result<RecordBatch> {
@@ -1330,7 +1411,7 @@ fn sample_to_flat(
     for field in schema.fields() {
         let array: ArrayRef = match field.name().as_str() {
             "__primary_key" => {
-                let prefix = encode_metric_prefix(candidate.key);
+                let prefix = encode_metric_prefix(key);
                 Arc::new(
                     DictionaryArray::<UInt32Type>::try_new(
                         UInt32Array::from_value(0, batch.num_rows()),
@@ -1349,18 +1430,11 @@ fn sample_to_flat(
                     .ok_or_else(|| invalid("unknown flat column"))?;
                 if column.semantic_type == SemanticType::Tag {
                     if column.column_id == ReservedColumnId::table_id() {
-                        Arc::new(UInt32Array::from(vec![
-                            candidate.key.table_id;
-                            batch.num_rows()
-                        ]))
+                        Arc::new(UInt32Array::from(vec![key.table_id; batch.num_rows()]))
                     } else if column.column_id == ReservedColumnId::tsid() {
-                        Arc::new(UInt64Array::from(vec![
-                            candidate.key.tsid;
-                            batch.num_rows()
-                        ]))
+                        Arc::new(UInt64Array::from(vec![key.tsid; batch.num_rows()]))
                     } else {
-                        let value = candidate
-                            .tags
+                        let value = tags
                             .get(&column.column_id)
                             .ok_or_else(|| invalid("missing series tag"))?;
                         constant_tag_array(value.as_deref(), batch.num_rows(), field.data_type())?
@@ -1613,8 +1687,13 @@ impl SamplePartitionFilter {
         })
     }
 
-    /// Keeps the rows of `flat`, all of `candidate`, that the rule assigns to this region.
-    fn filter(&self, flat: RecordBatch, candidate: &Candidate) -> Result<RecordBatch> {
+    /// Keeps the rows of `flat`, all of one series, that the rule assigns to this region.
+    fn filter(
+        &self,
+        flat: RecordBatch,
+        key: MetricSeriesId,
+        tags: &HashMap<u32, Option<String>>,
+    ) -> Result<RecordBatch> {
         let rows = flat.num_rows();
         let columns = self
             .schema
@@ -1623,14 +1702,13 @@ impl SamplePartitionFilter {
             .zip(&self.inputs)
             .map(|(field, input)| match input {
                 PartitionInput::TableId => {
-                    Ok(Arc::new(UInt32Array::from(vec![candidate.key.table_id; rows])) as ArrayRef)
+                    Ok(Arc::new(UInt32Array::from(vec![key.table_id; rows])) as ArrayRef)
                 }
                 PartitionInput::Tsid => {
-                    Ok(Arc::new(UInt64Array::from(vec![candidate.key.tsid; rows])) as ArrayRef)
+                    Ok(Arc::new(UInt64Array::from(vec![key.tsid; rows])) as ArrayRef)
                 }
                 PartitionInput::Tag(column_id) => {
-                    let value = candidate
-                        .tags
+                    let value = tags
                         .get(column_id)
                         .ok_or_else(|| invalid("missing partition tag"))?;
                     Ok(Arc::new(StringArray::from(vec![value.as_deref(); rows])) as ArrayRef)

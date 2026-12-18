@@ -568,7 +568,7 @@ impl SamplesReader {
             !KEYS_ONLY || !id_layout,
             "Narthex series index unavailable for ID-only samples",
         )?;
-        let by_id = id_layout || request.keys.as_ref().is_some_and(|keys| keys.by_id());
+        let by_id = id_layout || request.by_id();
         let schema = self.schema();
         let mut projection = Vec::new();
         let mut seen = HashSet::new();
@@ -1483,7 +1483,7 @@ async fn read_block(
     // The block's exact key is returned with the batch, once per block rather than once per
     // row, so it costs one key regardless of how many rows the block holds. Time pruning
     // cannot add output rows, so no per-row term is needed for identity at all.
-    let key_bytes = if block.key.length == 0 || request.keys.as_ref().is_some_and(|k| k.by_id()) {
+    let key_bytes = if block.key.length == 0 || request.by_id() {
         std::mem::size_of::<MetricSeriesId>()
     } else {
         std::mem::size_of::<ExactSeriesKey>() + block.key.length as usize + BUFFER_ALIGNMENT

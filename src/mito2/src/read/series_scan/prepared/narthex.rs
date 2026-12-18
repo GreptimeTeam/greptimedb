@@ -47,7 +47,10 @@ use store_api::metric_engine_consts::{
 
 /// Validates every assignment before opening authoritative objects. Missing support is an
 /// error, never permission to read narthex files through the legacy adapter.
-fn file_indices(context: &StreamContext, ranges: &[PartitionRange]) -> Result<BTreeSet<usize>> {
+pub(crate) fn file_indices(
+    context: &StreamContext,
+    ranges: &[PartitionRange],
+) -> Result<BTreeSet<usize>> {
     let mut files = BTreeSet::new();
     for range in ranges {
         let range = context
@@ -151,19 +154,7 @@ pub(crate) async fn open_sources(
     }
     for i in indices {
         let file = &context.input.files[i];
-        let reader = SamplesReader::open_cached(
-            context.input.access_layer.object_store().clone(),
-            file.clone(),
-            &context
-                .input
-                .access_layer
-                .build_region_dir(file.region_id()),
-            context.input.cache_strategy.columnar_metadata(),
-        )
-        .await?;
-        let sequence = reader.sequence_override(context.input.region_metadata().region_id);
-        let reader: Arc<dyn SamplesFormatReader> =
-            Arc::new(NarthexSamplesReader { reader, sequence });
+        let reader: Arc<dyn SamplesFormatReader> = Arc::new(open_samples(context, file).await?);
         let range = file.time_range();
         if !opened_ranges.iter().any(|index| overlaps(index, &range))
             || failed_ranges.iter().any(|index| overlaps(index, &range))
@@ -217,6 +208,24 @@ pub(crate) async fn open_sources(
         }
     }
     Ok((samples, series))
+}
+
+pub(crate) async fn open_samples(
+    context: &StreamContext,
+    file: &crate::sst::file::FileHandle,
+) -> Result<impl SamplesFormatReader + use<>> {
+    let reader = SamplesReader::open_cached(
+        context.input.access_layer.object_store().clone(),
+        file.clone(),
+        &context
+            .input
+            .access_layer
+            .build_region_dir(file.region_id()),
+        context.input.cache_strategy.columnar_metadata(),
+    )
+    .await?;
+    let sequence = reader.sequence_override(context.input.region_metadata().region_id);
+    Ok(NarthexSamplesReader { reader, sequence })
 }
 
 /// Applies COPY admission sequences before snapshot visibility and deduplication.

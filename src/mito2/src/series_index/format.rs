@@ -76,10 +76,18 @@ pub(crate) struct SamplesReadRequest {
     pub(crate) table_id: Option<u32>,
     /// Allow the reader to return multiple series with an Arrow identity column.
     pub(crate) page_batches: bool,
+    /// Read numeric identities even on an unfiltered scan of legacy samples.
+    pub(crate) ids_only: bool,
     /// Shared, sorted selection for this scan.
     pub(crate) keys: Option<Arc<SampleKeySelection>>,
     pub(crate) start: Option<i64>,
     pub(crate) end: Option<i64>,
+}
+
+impl SamplesReadRequest {
+    pub(crate) fn by_id(&self) -> bool {
+        self.ids_only || self.keys.as_ref().is_some_and(|keys| keys.by_id())
+    }
 }
 
 /// A shared ID selection. Legacy readers may also request byte-exact matches.

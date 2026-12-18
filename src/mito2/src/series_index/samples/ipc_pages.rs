@@ -412,8 +412,7 @@ impl Decoder {
         } else {
             group.payload_end
         };
-        let by_id = group.payload_end == group.key_end
-            || request.keys.as_ref().is_some_and(|keys| keys.by_id());
+        let by_id = group.payload_end == group.key_end || request.by_id();
         let full_scan = ids.is_none() && request.table_id.is_none();
         // Cap extra key bytes independently of the full-scan window. Coalesce a small
         // group if several selected IDs would use its chunks.

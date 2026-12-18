@@ -4393,6 +4393,18 @@ async fn narthex_id_layout_and_legacy_selection(#[values(false, true)] ipc_pages
             assert_eq!(actual, expected);
         }
         let reader = format.reader(store.clone(), handle).await.unwrap();
+        // Compaction has no candidate list, even for legacy files with unreadable key frames.
+        let all = reader
+            .read(SamplesReadRequest {
+                ids_only: true,
+                ..full_request()
+            })
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_rows(&all), rows);
+        assert!(matches!(&all[..], [SamplesBatch::Metric { id: actual, .. }] if *actual == id));
         let mut req = full_request();
         req.keys = Some(Arc::new(SampleKeySelection::from_sorted_ids([id])));
         let batches = reader

@@ -847,9 +847,9 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
             .handle_request(peer, RegionRequest::Create(request.clone()))
             .await
             .unwrap();
-        let partitions = [(target, "api"), (peer, "worker")].map(|(id, tag)| {
-            let expression = col("tag_0")
-                .eq(Value::String(tag.into()))
+        let partitions = [(target, 7), (peer, 8)].map(|(id, tsid)| {
+            let expression = col(store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME)
+                .eq(Value::UInt64(tsid))
                 .as_json_str()
                 .unwrap();
             (id, expression)
@@ -1112,7 +1112,12 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
         }
     };
     assert_target_indexes();
+    reads.lock().unwrap().clear();
     crate::engine::compaction_test::compact(&engine, target).await;
+    assert!(
+        reads.lock().unwrap().is_empty(),
+        "sample compaction read a series file"
+    );
     assert_target_indexes();
     let compacted = engine.get_region(target).unwrap();
     assert!(

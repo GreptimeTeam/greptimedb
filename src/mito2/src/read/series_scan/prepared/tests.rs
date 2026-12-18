@@ -1897,13 +1897,6 @@ async fn narthex_id_only_samples_require_a_readable_series_index(#[case] stream_
 }
 
 async fn authoritative_fixture(merge_mode: &str) -> (TestEnv, MitoEngine, MitoRegionRef) {
-    authoritative_fixture_with(merge_mode, None).await
-}
-
-async fn authoritative_fixture_with(
-    merge_mode: &str,
-    partition_expr: Option<String>,
-) -> (TestEnv, MitoEngine, MitoRegionRef) {
     let mut env = TestEnv::with_prefix("narthex-review").await;
     let engine = env
         .create_engine(MitoConfig {
@@ -1924,7 +1917,6 @@ async fn authoritative_fixture_with(
         .insert_option("primary_key_encoding", "sparse")
         .insert_option("sst_format", "narthex")
         .insert_option("merge_mode", merge_mode)
-        .partition_expr_json(partition_expr)
         .build();
     create.column_metadatas = metadata.column_metadatas;
     create.primary_key = metadata.primary_key;
@@ -1941,14 +1933,18 @@ async fn authoritative_fixture_with(
 /// holds rows of both partitions and series rows carry no time index to filter on. Key columns
 /// a mixed rule references take the series' values, `__table_id` included.
 #[rstest::rstest]
-#[case::time(None)]
-#[case::tag_and_time(Some(partition::expr::col("tag_0").eq(Value::from("a"))))]
+#[case::time(None, false)]
+#[case::tag_and_time(Some(partition::expr::col("tag_0").eq(Value::from("a"))), true)]
+#[case::tsid_and_time(Some(
+    partition::expr::col(DATA_SCHEMA_TSID_COLUMN_NAME).eq(Value::UInt64(7))
+), false)]
 #[case::table_id_and_time(Some(
     partition::expr::col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).eq(Value::UInt32(10))
-))]
+), false)]
 #[tokio::test]
 async fn authoritative_time_partition_filters_sample_rows(
     #[case] key_rule: Option<partition::expr::PartitionExpr>,
+    #[case] needs_labels: bool,
 ) {
     let time_rule = partition::expr::col("ts").lt(Value::Timestamp(
         common_time::Timestamp::new_millisecond(60_000),
@@ -1957,13 +1953,17 @@ async fn authoritative_time_partition_filters_sample_rows(
         Some(key_rule) => key_rule.and(time_rule),
         None => time_rule,
     };
-    let (_env, engine, region) =
-        authoritative_fixture_with("last_row", Some(rule.as_json_str().unwrap())).await;
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
     // 61_000 belongs to the other partition, as rows of a shared file do.
     for timestamp in [1000, 61_000] {
         write(&engine, &region, 7, timestamp, Some(7.0)).await;
     }
     flush_region(&engine, region.region_id, None).await;
+
+    // Simulate repartition after flush. The file must retain its old scope.
+    let mut metadata = region.metadata().as_ref().clone();
+    metadata.partition_expr = Some(rule.as_json_str().unwrap());
+    region.version_control.alter_metadata(Arc::new(metadata));
 
     let stream = engine
         .scan_to_stream(region.region_id, ScanRequest::default())
@@ -1979,7 +1979,7 @@ async fn authoritative_time_partition_filters_sample_rows(
 
     // Compaction reads without the region predicate, so only the rule keeps the other
     // partition's row out of the output.
-    engine
+    let result = engine
         .handle_request(
             region.region_id,
             RegionRequest::Compact(store_api::region_request::RegionCompactRequest {
@@ -1990,8 +1990,16 @@ async fn authoritative_time_partition_filters_sample_rows(
                 time_range: None,
             }),
         )
-        .await
-        .unwrap();
+        .await;
+    if needs_labels {
+        let error = result.unwrap_err();
+        assert!(
+            format!("{error:?}").contains("requiring series labels"),
+            "{error:?}"
+        );
+    } else {
+        result.unwrap();
+    }
     let version = region.version();
     let rows = version
         .ssts
@@ -2000,7 +2008,7 @@ async fn authoritative_time_partition_filters_sample_rows(
         .flat_map(|level| level.files.values())
         .map(|file| file.meta_ref().num_rows)
         .sum::<u64>();
-    assert_eq!(rows, 1);
+    assert_eq!(rows, if needs_labels { 2 } else { 1 });
     engine.stop().await.unwrap();
 }
 
@@ -2175,7 +2183,6 @@ async fn authoritative_compaction_and_raw_reads_use_last_non_null() {
         cache: engine.cache_manager(),
         inputs: &inputs,
         append_mode: false,
-        series_indexes: version.ssts.series_indexes().values().cloned().collect(),
         narthex_format: true,
         filter_deleted: false,
         time_range: None,

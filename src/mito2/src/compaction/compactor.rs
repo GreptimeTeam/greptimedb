@@ -146,8 +146,6 @@ pub struct CompactionRegion {
 /// files that another unit has already replaced.
 #[derive(Clone)]
 pub struct CompactionContext {
-    /// Pin label owners from the same version as the selected sample files.
-    series_indexes: Arc<[FileHandle]>,
     /// Region whose files are being compacted.
     pub region_id: RegionId,
     /// Region options including resolved dynamic compaction options.
@@ -180,7 +178,6 @@ impl TryFrom<&CompactionRegion> for CompactionContext {
             existing_indexes: &[],
         }));
         Ok(Self {
-            series_indexes: Arc::default(),
             region_id: region.region_id,
             region_options: region.region_options.clone(),
             version_options: region.current_version.options.clone(),
@@ -508,23 +505,6 @@ async fn invoke_sst_hook(
 }
 
 impl CompactionContext {
-    /// Pin only indexes the prepared reader can open for this unit, before
-    /// dropping the version that supplied both samples and label owners.
-    pub(crate) fn pin_series(&mut self, region: &CompactionRegion, inputs: &[FileHandle]) {
-        self.series_indexes = region
-            .current_version
-            .ssts
-            .series_indexes()
-            .values()
-            .filter(|file| {
-                inputs.iter().any(|input| {
-                    crate::sst::file::overlaps(&file.time_range(), &input.time_range())
-                })
-            })
-            .cloned()
-            .collect();
-    }
-
     /// Missing sketch implementations must not block compaction after a downgrade.
     fn warn_missing_index_handlers<'a>(&self, inputs: impl Iterator<Item = &'a FileHandle>) {
         self.index_registry.warn_missing_compaction_handlers(
@@ -870,7 +850,6 @@ impl DefaultSstMerger {
             .join(",");
         let sequence_metadata = output_sequence_metadata(&context, &output.inputs);
         let builder = CompactionSstReaderBuilder {
-            series_indexes: context.series_indexes.to_vec(),
             narthex_format: context.region_options.sst_format == Some(FormatType::Narthex),
             metadata: context.region_metadata.clone(),
             sst_layer: context.access_layer.clone(),
@@ -1188,8 +1167,7 @@ where
                 encode_runtime: EncodeRuntime::Compact,
             };
             let merger = self.merger.clone();
-            let mut context = context.clone();
-            context.pin_series(compaction_region, &output.inputs);
+            let context = context.clone();
             let uncommitted = self.uncommitted.clone();
             let cancellation = self.cancel_token.clone();
             let fut = async move {
@@ -2062,7 +2040,6 @@ mod tests {
             });
             let mut reader = CompactionSstReaderBuilder {
                 narthex_format: false,
-                series_indexes: vec![],
                 metadata: compaction_region.region_metadata.clone(),
                 sst_layer: region.access_layer.clone(),
                 cache: engine.cache_manager(),
@@ -2141,7 +2118,6 @@ mod tests {
         // Delete after selecting the inputs; a fresh cache avoids hiding the missing
         // footer behind the metadata populated by flush.
         let context = CompactionContext {
-            series_indexes: Arc::default(),
             region_id,
             region_options: version.options.clone(),
             version_options: version.options.clone(),
