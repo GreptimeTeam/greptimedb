@@ -65,6 +65,7 @@ use crate::batching_mode::time_window::TimeWindowExpr;
 use crate::batching_mode::utils::{
     AddFilterRewriter, ColumnMatcherRewriter, analyze_incremental_aggregate_plan, df_plan_to_sql,
     gen_plan_with_matching_schema_and_values, get_table_info_df_schema, sql_to_df_plan,
+    sql_to_df_plan_for_flow,
 };
 use crate::df_optimizer::apply_df_optimizer;
 use crate::error::{
@@ -2119,8 +2120,11 @@ impl BatchingTask {
         engine: QueryEngineRef,
     ) -> Result<CreateTableExpr, Error> {
         let query_ctx = self.state.read().unwrap().query_ctx.clone();
+        // The sink is created from this plan's columns, so it is planned the way the flow was
+        // created: `sql_to_df_plan_for_flow` reads the route pinned on the query context.
         let plan =
-            sql_to_df_plan(query_ctx.clone(), engine.clone(), &self.config.query, true).await?;
+            sql_to_df_plan_for_flow(query_ctx.clone(), engine.clone(), &self.config.query, true)
+                .await?;
         create_table_with_expr(&plan, &self.config.sink_table_name, &self.config.query_type)
     }
 
