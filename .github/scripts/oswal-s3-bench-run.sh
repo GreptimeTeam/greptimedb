@@ -103,6 +103,8 @@ generate() {
             --summary-output /work/corpus/summary.json --evidence-output /work/corpus/evidence.json \
             >> "$RESULTS/generator.log" 2>&1
         jq -e --argjson rows "$rows" '.line_count == $rows' "$dir/summary.json" >/dev/null
+        python3 "$here/oswal-s3-bench-spread-times.py" "$dir/agent_observations.jsonl" "$dir/summary.json" \
+            >> "$RESULTS/generator.log"
     done < <(jq -c '.corpora[]' "$PLAN")
 }
 
@@ -438,10 +440,9 @@ cell() {
     load=(scripts/agent-observability/greptimedb.sh load) script=()
     if ((partitions > 1)) || jq -e '.restart or .env.OSWAL_LAST_NON_NULL' <<< "$spec" >/dev/null; then
         table=$(python3 "$here/oswal-s3-bench.py" table --summary "$corpus/summary.json" --partitions "$partitions")
-        # Same table with merge mode last_non_null. The unique key keeps every row of the corpus.
+        # Same table with merge mode last_non_null. The corpus has no two rows with the same key and time.
         if jq -e .env.OSWAL_LAST_NON_NULL <<< "$spec" >/dev/null; then
             table=${table/"append_mode = 'true'"/"merge_mode = 'last_non_null', sst_format = 'flat'"}
-            table=${table/'`environment`)'/'`environment`, `observation_id`)'}
         fi
         sql "$table" >/dev/null
         sql "SHOW CREATE TABLE agent_observations" > "$dir/table.json"
