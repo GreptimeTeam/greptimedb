@@ -1,63 +1,53 @@
-# Narthex series index
+# Narthex format: series index
 
-With `sst_format = 'narthex'`, the region manifest tracks two kinds of files
-keyed by `(table_id, tsid)`.
+The **Narthex format**, selected by `sst_format = 'narthex'`, is optimized
+for Prometheus-style metric data. It separates series identities and string tags
+from timestamped numeric samples.
 
-| Manifest kind | Contents |
-| --- | --- |
-| `narthex_series_index` | Series IDs, labels, row counts and time bounds |
-| [`narthex_samples`](mito-samples.md) | Timestamped values and row versions |
-
-## Persisted series discovery
-
-The series index is the source of truth for persisted series. A scan uses
-the indexes in its pinned manifest that overlap the selected sample SSTs in
-time. It reads points for matching IDs from the SSTs. Unflushed memtables
-supply their own series and labels.
-
-| Index state | Scan result |
-| --- | --- |
-| No applicable index | No persisted series |
-| Applicable index fails to open or read | Return the error |
-| Index lacks a newly added nullable label | Return null for that label |
-
-These rules also apply to legacy SSTs with embedded keys. **Restore samples
-and indexes together.** Missing index metadata can silently hide data.
+The format has two artifact roles: `NarthexSamples` owns sample data, and
+`NarthexSeriesIndex` indexes exact series identities for sample discovery.
+Region manifests serialize these roles as `narthex_samples` and
+`narthex_series_index`.
 
 ## Region manifest
 
-Each index owns `<region_dir>/index/<file_id>/part-<n>.series` objects.
-The manifest records each part's `file_size` in ordinal order, the file time
-range and the final part's `catalog_tail_size` from catalog start to EOF.
+A series index owns numbered `<region_dir>/index/<file_id>/part-<n>.series`
+objects. The region manifest records each part's `file_size` in ordinal order
+and the final part's `catalog_tail_size`, measured from the start of its catalog
+to EOF. The manifest determines physical ownership. Physical region COPY preserves part
+bytes and file UUIDs and publishes copied samples and indexes together.
+The caller must wait for deletion to finish before copying a retired UUID back
+into the destination region.
 
-### Publication and expiration
+Flush publishes samples and their series files together. Sample compaction and
+series-file merging rewrite their own files independently. TTL can retire an
+expired index only if it ends before every visible sample SST starts.
 
-- **Flush and COPY.** Since v1.4.0-beta.1, regular and bulk flushes publish
-  samples and indexes in one manifest edit. Physical region COPY publishes
-  both together and preserves bytes and UUIDs. Wait for deletion to finish
-  before copying a retired UUID back into the destination.
-- **Compaction and repartitioning.** Sample compaction runs independently
-  of index maintenance. If a rebuild finds no series in the new partition,
-  it removes the input indexes without a replacement. Local and shared
-  sample SSTs can remain until compaction.
-- **TTL.** An expired index can retire only if its end is strictly earlier
-  than every visible sample SST's start, including shared SSTs and expired
-  SSTs awaiting removal. Maintenance rechecks this under the manifest lock.
-  With no sample SSTs, normal TTL applies.
+Prepared scans discover persisted series only from indexes whose time bounds
+overlap the assigned sample SSTs. With no such index, a scan finds no persisted
+series. This can happen after an empty partition rebuild even while sample
+SSTs remain. An unreadable index fails the scan. Memtables supply their own
+labels. Sample reads determine row visibility.
+
+The reader supplies null for newly added nullable labels absent from the
+build-time dictionary.
 
 ## Wire specification
 
-Current writers use version 2 in both the header and trailer. Readers also
-accept version 1. All fixed-width integers are little-endian. Byte offsets
-are absolute within a part, ranges are half-open and fields have no padding.
-Strings start with a u64 byte length followed by UTF-8 bytes. Decode fields
-explicitly and reject trailing bytes.
+The header and `NXSERIES` trailer both carry the file version, 2 for current
+writers. Region manifests containing series indexes must record
+`catalog_tail_size`. Keep each series index with the samples it covers.
+
+Each row represents one `(table_id, tsid)` pair. The Arrow schema consists of
+`__table_id`, `__tsid`, `__series_row_count`, and the nullable UTF-8 labels in
+build-time dictionary order. For samples, see the [samples format](mito-samples.md).
 
 ## Inline catalog
 
-Only the final part carries a catalog. It contains label mapping pages
-followed by a length-delimited UTF-8 JSON descriptor. An empty index has
-one part with zero series, zero bounds and no root.
+The final part contains mapping pages and one length-delimited UTF-8 JSON object
+after its root. An empty index consists of a single catalog-bearing part with a
+zero-count summary and no root. Part positions in the JSON `parts` array determine
+their ordinals. The descriptor has the following fields.
 
 ```json
 {
@@ -70,14 +60,15 @@ one part with zero series, zero bounds and no root.
 }
 ```
 
-`time_bounds.unit` is `Second`, `Millisecond`, `Microsecond` or `Nanosecond`.
-Granularity is a positive number of these units. Array positions give part
-ordinals. Inclusive ID bounds permit pruning. Adjacent legacy parts may
-share an endpoint.
-
-Readers check part count against the manifest, bounds against each accessed
-trailer and series counts against block counts on full scans. They may skip
-unknown JSON fields.
+`time_bounds` describes the per-series time bounds. `unit` is one of `Second`,
+`Millisecond`, `Microsecond`, or `Nanosecond`, and `granularity` is a positive
+number of units. Part summaries hold
+inclusive series bounds for pruning. Adjacent legacy parts may share a bound. The empty summary
+uses zero bounds. The part count must match the region inventory, and readers
+check the bounds against each accessed part's trailer. The per-part series count
+identifies an empty part and is checked against the block counts on a full scan.
+The region manifest supplies file time bounds. Readers can skip unknown JSON
+fields.
 
 Each mapping page starts with a 32-byte header. The fields are entry count
 (u64), codec (u16), six zero bytes, stored length (u64), and decoded length
@@ -112,6 +103,12 @@ section can be empty when the schema has no labels.
 └──────────────────────────────────────────────┘
 ```
 
+All fixed-width integers are little-endian. Offsets are absolute from the start
+of the part; ranges are half-open. There is
+no alignment padding. A string is `length <u64>` followed by that many UTF-8
+bytes. Parse fields explicitly; Rust struct layout, `usize`, and enum declaration
+order are not wire contracts. Reject trailing bytes in decoded structures.
+
 ### Header
 
 | Field | Bytes | Value |
@@ -122,11 +119,7 @@ section can be empty when the schema has no labels.
 
 ### Column payloads
 
-Each row represents one series. Rows sort numerically by
-`(__table_id, __tsid)`. A table boundary ends the current block.
-The writer defaults to 8,192 series per block. Readers use the recorded count.
-Each column chunk is independently encoded and compressed without an inline
-header. [Metadata pages](#metadata-pages) locate the chunks.
+An artifact indexes series in one certified Narthex window. Each record contains the following fields.
 
 | Logical column | Type | Storage |
 | --- | --- | --- |
@@ -137,31 +130,52 @@ header. [Metadata pages](#metadata-pages) locate the chunks.
 | Maximum timestamp | Int64 | Independently encoded column chunk |
 | Tag columns | Nullable UTF-8 | Independent dictionary/code chunks |
 
-The Arrow schema exposes the IDs, count and nullable UTF-8 labels in dictionary
-order. `job` and `instance` are ordinary labels. Counts include input rows
-before deduplication and snapshot filtering. Within a table, TSIDs identify
-label sets. If IDs collide, index merges keep the first labels and combine
-counts and bounds. Samples with different labels can then share one ID.
+Group records from one table into a block, using a writer row limit that defaults
+to 8,192. This is a packing choice, not a wire-format limit: every block records
+its actual number of series. A writer can use another limit without changing
+the file version, provided the encoded counts and payload sizes remain supported.
+Readers must not assume that blocks contain 8,192 rows. Write each stored column
+as an independent encoded and compressed chunk, then continue with the next
+block. Chunks have no inline header: their locations, lengths, and codecs are recorded in the later [metadata pages](#metadata-pages).
 
-The two time columns give inclusive bounds for pruning. Each stores the u64 bit pattern of
-a signed i64 value `q`, representing `q × granularity` in the catalog unit.
-Writers use the time index unit and 60-second granularity. They round minima
-down and maxima up. Readers round scan bounds outward to the catalog unit
-and saturate on overflow.
+Records are ordered numerically by `(__table_id, __tsid)`. The first ID
+distinguishes logical tables. Within a table, Narthex assumes that TSIDs
+uniquely identify label sets. An ID collision can combine samples with different
+labels. Index merges retain the first matching label set and combine counts
+and time bounds. Prepared scans read the requested tag columns directly.
 
-Version 1 omits both time columns and `time_bounds`. Readers skip per-series
-time pruning and merges use the source file's time range for each series.
+The row count records input rows aggregated for each identifier. Tags are constant
+for that identifier under the uniqueness assumption. The count is not necessarily
+the query-visible row count after deduplication or snapshot filtering.
+
+The minimum and maximum timestamps are inclusive bounds of the input rows
+aggregated for the identifier. A stored value `q` stands for `q * granularity`
+in `unit`, and is written as the u64 bit pattern of the i64 `q`. Writers use
+the time index unit and a granularity of 60 seconds, rounding minimums down and
+maximums up, so the bounds contain every input row. A series may have no
+sample at some instants between its bounds. Readers round a scan range outward
+into `unit` and compare it with `q * granularity`, saturating on overflow. The region manifest records file time
+coverage. These two columns are not part of the logical schema readers expose.
+Readers also accept version 1 artifacts, which have neither these columns nor
+`time_bounds`. A scan never prunes their series by time, and an index merge
+uses the source file's time range as the bounds of each of their series.
+Tags named `job` and `instance` are ordinary tag columns, not dedicated
+identifier components.
 
 #### Integer encoding 1
 
-Set `previous = 0` at the start of each chunk. For each value, subtract the previous value with
-u64 wrapping, interpret the delta as i64, ZigZag-encode it and write the
-shortest unsigned base-128 varint. Reverse ZigZag and use wrapping addition
-to decode.
+Start each chunk with `previous = 0`. For each value, compute wrapping u64
+subtraction from the previous value, reinterpret the result as i64,
+ZigZag-encode it, and write an unsigned base-128 varint. The previous value
+becomes the current value. Decoding
+uses wrapping addition after reversing ZigZag. This preserves all UInt64 values,
+including differences beyond the signed range.
 
-Each byte has seven data bits and a high continuation bit. Only bit zero may
-be set in byte ten. Decode one value per series. Reject truncation, overflow
-and trailing bytes. TSIDs must increase strictly and match both block bounds.
+A varint has seven low data bits per byte and the high continuation bit. It is
+at most ten bytes; the tenth byte can contain only bit zero and cannot continue.
+The writer uses the shortest representation. Decode exactly the block's number
+of series and reject truncation, overflow, and trailing bytes. TSID values must
+be strictly increasing and agree with the descriptor's first/last values.
 
 #### Dictionary encoding 2
 
@@ -175,42 +189,141 @@ dictionary:
 row_codes <one uvarint per series>
 ```
 
-Entry zero is the only null. Other entries are distinct strings in first-use
-order, including the empty string. Dictionary length includes count and
-framing. Reject out-of-range codes and consume both streams exactly.
+Entry zero is null; remaining entries are distinct non-null strings in
+first-occurrence order. Null cannot occur at another entry. The empty string is
+a non-null entry with zero bytes. Dictionary length includes its count and entry
+framing. Codes must be in range; the dictionary and code streams must each be
+consumed exactly.
 
 ### Metadata pages
 
-The trailer points to the root. Depth 0 means an empty final part, depth 1
-a single leaf and depth 2 an internal root following its leaves. Each page
-is independently encoded and compressed, including its 12-byte prefix
-`kind <u32>, entry_count <u64>`.
+The metadata is a tree that maps identifier ranges to column locations:
 
-| Kind | Entries in decoded order |
-| --- | --- |
-| 0, leaf | One variable-length [block descriptor](#block-descriptor) per block |
-| 1, internal root | One 48-byte [page reference](#page-reference) per leaf |
+- A **leaf page** describes data blocks and where their column chunks are stored.
+- An **internal page** points to other metadata pages, with an identifier range
+  for each child so the reader can skip unrelated children.
+- The **root page** is the tree's entrypoint, referenced by the trailer. It is
+  either a leaf or an internal page; there is no separate root page encoding.
 
-For example, if two leaves cover TSIDs 10–29 and 30–49 in table 7, a lookup
-for `(7, 35)` follows only the second leaf. Decode the candidate block's TSID
-chunk to check whether 35 exists before reading the requested labels.
+Versions 1 and 2 use depth 0 for an empty final part, depth 1 for a leaf root, and
+depth 2 for an internal root. Internal pages cannot occur below the root.
+
+Each page is encoded and compressed independently. The diagrams below show its
+**decoded bytes**. The stored bytes are the compressed form of that entire page;
+the kind and entry count are inside the compressed payload. The parent's page
+reference supplies the location, lengths and codecs needed to read it.
+For the root, that reference is in the trailer.
+
+#### Leaf page
+
+A leaf uses kind 0. Its entry count is the number of block descriptors, not the
+number of series. Block descriptors have variable length because their column
+names and label statistics have variable length.
+
+```text
+┌───────────────────────────────────────────────────────┐
+│ kind = 0                                        u32   │
+│ entry_count = N                                 u64   │
+├───────────────────────────────────────────────────────┤
+│ Block descriptor 0                                    │
+│   table_id                                      u32   │
+│   first_tsid, last_tsid                         2 × u64│
+│   num_series, num_columns                       2 × u32│
+│   Column descriptor 0                                │
+│     reference tag and ordinal (labels only)           │
+│     payload reference                       24 bytes  │──→ column chunk
+│     null_count, statistics_kind                 2 × u32│    in payload area
+│     optional label min/max strings                    │
+│   ...                                                 │
+│   Column descriptor num_columns - 1                   │
+├───────────────────────────────────────────────────────┤
+│ ...                                                   │
+│ Block descriptor N - 1                                │
+└───────────────────────────────────────────────────────┘
+```
+
+The leaf contains locations and statistics, not the column values themselves.
+Its table ID supplies the constant `__table_id` value for each series in a block.
+The exact descriptor fields are specified under [Block descriptor](#block-descriptor).
+
+#### Internal page
+
+An internal page uses kind 1. Its entry count is the number of child metadata
+pages. Each entry is a fixed-size 48-byte page reference:
+
+```text
+┌───────────────────────────────────────────────────────┐
+│ kind = 1                                        u32   │
+│ entry_count = N                                 u64   │
+├───────────────────────────────────────────────────────┤
+│ Child page reference 0                       48 bytes │
+│   first = (table_id, tsid)                    12 bytes │
+│   last  = (table_id, tsid)                    12 bytes │
+│   payload reference                          24 bytes │──→ child page
+├───────────────────────────────────────────────────────┤
+│ ...                                                   │
+│ Child page reference N - 1                    48 bytes │
+└───────────────────────────────────────────────────────┘
+```
+
+An internal page's decoded size is `12 + N × 48` bytes. It is always the root and all its children are leaves. An internal page has no
+block descriptors or column data. At the 65,536-byte page limit, the root holds
+at most `floor((65536 - 12) / 48) = 1365` leaf references.
+
+#### Root page and traversal example
+
+If all block descriptors fit in one leaf, that leaf is also the root and the
+trailer records depth 1. Otherwise the root is an internal page and the trailer
+records depth 2: root → leaves. An empty index records depth 0.
+
+For example, four data blocks can be indexed by two leaves and an internal root.
+The ranges below are inclusive `(table_id, tsid)` bounds; they do not imply that
+every ID between the endpoints exists.
+
+```text
+Trailer: depth = 2
+  root reference: [(7,10), (7,49)]
+    │
+    ▼
+  Root R: internal page, kind = 1, entry_count = 2
+    ├─ reference [(7,10), (7,29)] ──→ Leaf A: kind = 0, entry_count = 2
+    │                                  ├─ Block 0: table 7, TSIDs [10,19]
+    │                                  └─ Block 1: table 7, TSIDs [20,29]
+    └─ reference [(7,30), (7,49)] ──→ Leaf B: kind = 0, entry_count = 2
+                                       ├─ Block 2: table 7, TSIDs [30,39]
+                                       └─ Block 3: table 7, TSIDs [40,49]
+
+Physical order, from payload_end to end of part:
+  [compressed Leaf A] [compressed Leaf B] [compressed Root R] [Trailer]
+```
+
+To find `(7,35)`, read the trailer and Root R, then follow only the reference to
+Leaf B. Its Block 2 descriptor locates the TSID and requested label/count chunks
+in the earlier column payload area. Decode the TSID chunk to find the exact row;
+metadata bounds only identify a candidate block. Leaf A and Block 3's payloads
+are not needed.
+
+The root's own bounds and storage reference live in the trailer; its page bytes
+have exactly the leaf or internal layout above. At depth 2 the writer emits all
+leaves and then the internal root. At depth 1 it emits only the single leaf.
 
 #### Page ordering and size limits
 
-Pages are nonempty and inherit their first and last entry bounds. Child and
-block ID ranges must be strictly ordered and disjoint. Children precede the
-parent in storage without overlap. Column ranges within a leaf are also
-ordered and disjoint.
+Pages are nonempty. A leaf's bounds are its first/last block bounds; an internal
+page's bounds are its first/last child bounds. Child key ranges are strictly
+ordered and disjoint, as are block ranges. Children physically precede their
+parent and their stored ranges do not overlap. Columns within a leaf are likewise
+physically ordered and non-overlapping.
 
-Pages target 65,536 decoded bytes including the prefix. Descriptors never
-span pages. An oversized descriptor gets its own leaf, capped at 8 MiB
-including framing. Larger descriptors fail the build. An internal root fits
-at most 1,365 references in 65,536 bytes. Start another part when full.
-Stored pages are capped at 8 MiB plus 64 KiB.
+Pages target 65,536 decoded bytes including the 12-byte prefix. A descriptor
+never straddles pages. A descriptor larger than the target gets its own leaf,
+capped at 8 MiB including framing; a larger descriptor fails the build. Internal
+pages never exceed 65,536 decoded bytes. Stored pages are capped at 8 MiB plus
+64 KiB. Readers validate sizes and counts before allocating or decompressing.
 
 #### Payload reference
 
-Each column chunk and metadata page uses a 24-byte reference.
+Every column chunk and metadata page has this 24-byte reference:
 
 | Field | Bytes | Meaning |
 | --- | ---: | --- |
@@ -221,16 +334,31 @@ Each column chunk and metadata page uses a 24-byte reference.
 | Compression ID | 2 | Compression of the encoded payload |
 | Reserved | 4 | Zero |
 
-Check `offset + stored_length` for u64 overflow. The u32 lengths apply to
-individual payloads. Decompression must yield exactly the declared length.
+The offset is u64, so a payload can start beyond the 4 GiB boundary. The two u32
+lengths limit a single stored or decoded payload to at most `2^32 - 1` bytes;
+they do not limit the whole part to 4 GiB. File length and `payload_end` are also
+u64. This version keeps u32 payload lengths because chunks and pages have much
+smaller bounded sizes. Check `offset + stored_length` in u64 with overflow
+handling, and validate decoded sizes before converting to allocation sizes.
+
+Decompression must produce exactly
+the declared length. Encoding and compression are independent: encode first,
+compress second. Compression parameters needed for decoding must be in the codec
+frame; the Zstd level is a writer choice, not a decoding requirement.
 
 #### Page reference
 
-Each 48-byte reference holds the first and last inclusive IDs
-(`table_id <u32>, tsid <u64>` each), then a 24-byte payload reference.
-Compare IDs numerically.
+A page reference is 48 bytes: `first table ID <u32>`, `first TSID <u64>`,
+`last table ID <u32>`, `last TSID <u64>`, then a 24-byte payload reference.
+Bounds are inclusive. Compare identifiers as integer pairs, not by the byte
+ordering of their little-endian representation.
 
 #### Block descriptor
+
+A block contains series from one table; its actual row count is recorded below.
+The writer defaults to 8,192 series per block. A table boundary ends the current
+block without necessarily ending the part. The decoded block descriptor has the
+following fields in order:
 
 | Field | Encoding |
 | --- | --- |
@@ -240,22 +368,24 @@ Compare IDs numerically.
 | Number of stored columns | u32 |
 | Column descriptors | Repeated in logical-schema order, excluding table ID |
 
-The non-null positional columns are TSID, row count and, in version 2,
-minimum and maximum timestamps. Label columns follow in increasing dictionary
-ordinal order. Dictionary names and physical IDs must be unique.
+Each column descriptor contains `payload <24-byte reference>`,
+`null_count <u32>`, and `statistics_kind <u32>`. Statistics kind 0 has no extra
+fields; kind 1 adds minimum and maximum non-null strings, in that order. Only
+tag columns use kind 1. String bounds use UTF-8 byte lexicographic order.
 
-| Column descriptor field | Encoding |
-| --- | --- |
-| Label reference, labels only | Tag 0 (u8), then dictionary ordinal (u32) |
-| Payload | 24-byte reference |
-| Null count | u32 |
-| Statistics kind | u32, 0 for none or 1 for label bounds |
-| Bounds, kind 1 only | Minimum and maximum non-null strings in UTF-8 byte order |
+TSID, row count, minimum timestamp, and maximum timestamp are mandatory
+positional columns, in that order. Each label descriptor
+starts with a u8 reference tag before its payload reference. Tag 0 is followed
+by a u32 dictionary ordinal. Tag 1 is reserved for a future inline UTF-8 name
+encoded as a u64 length and bytes. Current readers reject unsupported reference
+tags. Label ordinals increase within each block.
 
-Readers reject unknown reference tags, including tag 1 reserved for an
-inline length-prefixed name. An omitted label column is null for every row.
-Writers may omit label bounds to fit a page. Readers then skip pruning on
-those bounds.
+The four positional columns are non-null. An all-null tag column can
+be omitted; its logical values are all null
+and its inferred null count equals the number of series. A present tag chunk
+may omit its string bounds to fit the metadata page. Readers skip
+bounds-based pruning for that tag. Null and the empty string are distinct.
+Dictionary names and physical IDs must be unique.
 
 ### Trailer
 
@@ -274,14 +404,16 @@ those bounds.
 | Extension size | 8 | Zero for current writers |
 | Magic | 8 | ASCII `NXSERIES` |
 
-Columns lie between the header and `payload_end`. Metadata pages follow,
-ending with the root immediately before the catalog or extension. Validate
-the optional extension's bounds before skipping it. It ends at the trailer.
+The root ends immediately before the catalog or extension area. The optional
+extension lies immediately before the trailer. Readers validate its bounds
+before skipping it. Page ranges lie in the metadata area, and column ranges
+lie between the header and `payload_end`. Series Zstd writers disable the
+frame content checksum.
 
 ## Codec selection and evolution
 
 Encoding IDs have separate column and metadata namespaces. IDs are explicitly
-assigned and never reused. Both versions use the following IDs.
+assigned and never reused. Versions 1 and 2 support:
 
 | Namespace | ID | Meaning |
 | --- | ---: | --- |
@@ -291,21 +423,35 @@ assigned and never reused. Both versions use the following IDs.
 | Compression | 0 | None; stored length equals decoded length |
 | Compression | 1 | Zstd frame |
 
-Encode before compression. Zstd frames carry decoding parameters. Writers
-disable the frame checksum and may choose any compression level.
+Compression 0 stores encoded bytes without compression. Compression 1 stores
+a Zstd frame; its level does not affect the decoding contract.
 
-Assign fresh IDs to new encodings or compression methods. Encodings can
-coexist and carry their own parameter prefixes. Changing an existing field's
-meaning or outer structure requires a new version. Block packing and part
-rollover can change within the limits below.
+Changing the writer's block row limit (for example, from 8,192 to 16,384) requires
+no codec ID, trailer extension, or file-version change: the block descriptor
+already supplies the actual row count. The same applies to part rollover choices.
+These choices remain subject to field-width and reader resource limits. They
+are distinct from changing the serialized structure of a descriptor or trailer.
 
-Reject unknown versions, nonzero reserved fields and unsupported metadata
-codecs. Skip an unknown column codec only if neither projection nor filtering
-requires that column. Otherwise return an unsupported-codec error.
+A new encoding gets a new ID and its own documented payload interpretation;
+it can coexist with older encodings in the same file. A codec can define its
+own payload prefix for parameters. A new compression method likewise receives
+a new ID. Neither change requires rewriting the outer layout. Changing the outer structures or the meaning of an existing field
+requires a new file version. Reserved fields must remain zero in versions 1 and 2.
+
+Unknown versions, reserved bits, or metadata codecs fail open/read explicitly.
+An unknown column codec may be skipped when its column is neither projected nor
+needed for filtering; attempting to read it returns an unsupported-codec error.
+It must never be interpreted as null or silently decoded with a default codec.
 
 ## Format limits
 
-A block holds at most 8,388,608 series. A column chunk is capped at 64 MiB
-decoded and 65 MiB stored. Mapping pages and JSON may span bounded range
-reads. Validate sizes, counts and ranges before allocation or decompression.
-Reject arithmetic overflow and counts that exceed the enclosing payload.
+Versions 1 and 2 use depth 0 for an empty final part, depth 1 for a leaf root, and
+depth 2 for an internal root. At most 1,365 leaf references fit in the root. An
+artifact may use additional parts when that limit is reached.
+Part size and block packing choices do not alter the wire layout.
+
+An individual column chunk is capped at 64 MiB decoded and 64 MiB plus 1 MiB
+stored. A block contains at most 8,388,608 series. Mapping pages and JSON can span multiple bounded range reads.
+Offsets, lengths, and counts must fit their enclosing areas without arithmetic
+overflow. Counts must not imply allocations larger than the enclosing decoded
+payload permits.
