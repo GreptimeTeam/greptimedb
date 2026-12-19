@@ -14,18 +14,25 @@
 
 //! Foundation of the process-local write retry queue.
 //!
-//! This module contains only the layers that do not depend on record,
-//! completion or admission ownership:
+//! The queue is built in layers, each depending only on the layers below it:
 //!
 //! - `ledger` tracks the retained-memory budget and hands out charge guards.
 //! - `state` models the one-way queue lifecycle transitions.
 //! - `settlement` defines the terminal replay settlement and the evidence used
 //!   to derive it.
+//! - `record` holds the retry record, its retained request handle and the
+//!   planning metadata replay needs.
 //!
-//! The dependency direction is one-way: the record, completion and admission
-//! layers depend on these primitives; the primitives never depend on them.
-//! This foundation provides no queue store, replay runtime, worker, transport
-//! submission or frontend integration, and the queue is not operational yet.
+//! The dependency direction is one-way: `record` depends on `ledger` and on
+//! the shared `write_request` row attribution, while record-specific request
+//! and Arrow IPC header validation stays in `record`. `write_queue` does not
+//! depend on `write_dispatcher`; request facts shared by the queue and the
+//! dispatcher live in `write_request`. Later additions keep this direction:
+//! `completion` depends on `ledger` and `settlement`, and `admission` depends
+//! on `record`, `completion`, `ledger`, `state` and `settlement`. The lower
+//! layers never depend on the layers above them. This foundation provides no
+//! queue store, replay runtime, worker, transport submission or frontend
+//! integration, and the queue is not operational yet.
 //!
 //! # Memory accounting
 //!
@@ -39,20 +46,22 @@
 //! or underestimated retained allocation is not detected by the ledger and
 //! can cause actual retained memory to exceed the configured limit.
 //!
-//! The following costs are outside the budget's estimate:
+//! Allocator metadata, usable-size and size-class rounding, container spare
+//! capacity, and timer-heap entries, channel buffers and per-task allocations
+//! added by a later scheduler or worker are outside the estimate: components
+//! that add those costs account for their own memory when they are added, and
+//! the budget reserves no placeholder for storage that does not exist yet.
+//! Callers must size retained buffers by capacity and estimate conservatively,
+//! because admission cannot verify them.
 //!
-//! - allocator metadata and usable-size or size-class rounding;
-//! - container capacity and per-node overhead in a queue store's `VecDeque` or
-//!   `HashMap` index;
-//! - timer-heap entries, channel buffers and per-task allocations added by a
-//!   later scheduler or worker.
-//!
-//! Components that add those costs account for their own memory when they are
-//! added; the budget does not reserve a placeholder charge for storage that
-//! does not exist yet. An allocation shared by several owners is charged once
-//! through one guard the owners share, and that charge is released when the
-//! last owner drops the guard. Because sizes are layout estimates, the budget
-//! can reject earlier than the actual retained bytes require.
+//! An allocation shared by several owners is charged once through one guard
+//! that all owners share. The charge is not rebilled when the guard is cloned,
+//! and it is released when the last owner drops the guard. Every owner able to
+//! reach the shared allocation must hold a clone for as long as it can reach
+//! it; an owner outside the queue is invisible to admission and must retain
+//! its own clone. An allocation reachable from several records but charged as
+//! if exclusive is over-accounted, whereas an allocation reachable through a
+//! clone without a matching guard is under-reported.
 //!
 //! # Settlement
 //!
@@ -83,7 +92,7 @@
 //! - `ReplayNotSent`: no replay was submitted and no submission uncertainty
 //!   remains unresolved.
 //!
-//! The later record/completion layer is responsible for publishing exactly
+//! The later completion layer is responsible for publishing exactly
 //! one settlement per record and making that settlement observable to every
 //! waiter. When several facts hold at once, the earliest variant in this
 //! order is the settlement.
@@ -118,5 +127,6 @@
 //! admission layer, which is not part of this foundation.
 
 mod ledger;
+mod record;
 mod settlement;
 mod state;
