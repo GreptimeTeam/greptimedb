@@ -45,7 +45,7 @@ use datatypes::series::time::{GridSpan, TimeAxis};
 
 use crate::functions::kahan_inc;
 use crate::go_format::format_float_f;
-use crate::grid_series::{GridSeriesBuilder, external};
+use crate::grid_series::{GridSeriesBuilder, METADATA_LABELS, external};
 use crate::histogram_eval::float_histogram::FloatHistogram;
 use crate::histogram_eval::histogram_string;
 use crate::map::{rebuild_labels, validate_grid_series, validate_scalar};
@@ -988,7 +988,9 @@ impl Grouping<'_> {
         Ok(())
     }
 
-    /// Prometheus `generateGroupingLabels`; empty values are dropped as absent labels.
+    /// Prometheus `generateGroupingLabels`; empty values are dropped as absent labels. `without`
+    /// drops `__name__`, `__type__` and `__unit__` (`schema.Metadata{}.SetToLabels`, Prometheus
+    /// v0.317.0); `by` keeps whichever of them it names.
     fn apply(self, input: &SeriesLabels) -> Result<SeriesLabels> {
         match self {
             Self::By(labels) => {
@@ -999,7 +1001,9 @@ impl Grouping<'_> {
                 };
                 rebuild_labels(input, name, |label| labels.contains(&label))
             }
-            Self::Without(labels) => rebuild_labels(input, None, |label| !labels.contains(&label)),
+            Self::Without(labels) => rebuild_labels(input, None, |label| {
+                !labels.contains(&label) && !METADATA_LABELS.contains(&label)
+            }),
         }
     }
 }

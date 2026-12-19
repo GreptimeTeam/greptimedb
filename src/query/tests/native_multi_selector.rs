@@ -32,8 +32,11 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-use datatypes::arrow::array::Float64Array;
+use datatypes::arrow::array::{Float64Array, UInt32Array};
 use datatypes::arrow::buffer::{Buffer, ScalarBuffer};
+use datatypes::series::histogram::{
+    BucketSideView, CounterResetHint, HistogramBatchBuilder, HistogramView,
+};
 use datatypes::series::raw::{RawSeriesChunk, RawTimestamps};
 use datatypes::series::samples::{FieldSpec, SampleRef, Samples, SeriesFields, SeriesSchema};
 use datatypes::series::{Label, SeriesLabels, SeriesOrdering};
@@ -939,5 +942,71 @@ fn historical_range_sources_are_not_clipped_to_the_statement_start() {
         output,
         BTreeMap::from([("{}".to_string(), vec![(0, 110.0)])]),
         "historical range samples were clipped or a selector reused the other window"
+    );
+}
+
+/// `sum without(instance)(c)` drops `__type__` and `__unit__` as Prometheus v0.317
+/// `generateGroupingLabels` does, so it matches a histogram function's result, which drops them
+/// too.
+#[test]
+fn a_without_aggregate_matches_a_histogram_function_result() {
+    let compiled = compile("sum without(instance) (c) / histogram_count(h)");
+    let counter = raw_chunk(
+        compiled.inputs[0].schema.as_ref(),
+        "c-i1",
+        metric(
+            "c",
+            &[
+                ("__type__", "counter"),
+                ("__unit__", "seconds"),
+                ("instance", "i1"),
+                ("job", "x"),
+            ],
+        ),
+        &[(0, 8.0)],
+    );
+    let mut builder = HistogramBatchBuilder::new();
+    let index = builder
+        .push(HistogramView {
+            schema: 0,
+            zero_threshold: 0.0,
+            zero_count: 0.0,
+            count: 4.0,
+            sum: 4.0,
+            reset_hint: CounterResetHint::Unknown,
+            start_timestamp: None,
+            custom_values: &[],
+            positive: BucketSideView {
+                span_offsets: &[0],
+                span_lengths: &[4],
+                buckets: &[1.0; 4],
+            },
+            negative: BucketSideView {
+                span_offsets: &[],
+                span_lengths: &[],
+                buckets: &[],
+            },
+        })
+        .unwrap();
+    let histogram = RawSeriesChunk::try_new(
+        compiled.inputs[1].schema.as_ref(),
+        Buffer::from_slice_ref(b"h"),
+        Some(metric("h", &[("__type__", "histogram"), ("job", "x")])),
+        RawTimestamps::try_new(ScalarBuffer::from(vec![0])).unwrap(),
+        SeriesFields::one(
+            Samples::try_from_histogram(
+                UInt32Array::from(vec![Some(index)]),
+                builder.finish().unwrap(),
+            )
+            .unwrap(),
+        ),
+        true,
+    )
+    .unwrap();
+
+    let output = results(&run(&compiled, vec![(0, counter), (1, histogram)]));
+    assert_eq!(
+        output,
+        BTreeMap::from([("{job=\"x\"}".to_string(), every_point(2.0))]),
     );
 }
