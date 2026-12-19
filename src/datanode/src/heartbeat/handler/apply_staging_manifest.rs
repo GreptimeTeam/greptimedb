@@ -12,15 +12,34 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use common_error::ext::RetryHint;
+use common_error::status_code::StatusCode;
 use common_meta::instruction::{
-    ApplyStagingManifest, ApplyStagingManifestReply, ApplyStagingManifestsReply, InstructionError,
-    InstructionReply,
+    self, ApplyStagingManifest, ApplyStagingManifestReply, ApplyStagingManifestsReply,
+    InstructionError, InstructionReply,
 };
 use common_telemetry::{error, warn};
 use futures::future::join_all;
 use store_api::region_request::{ApplyStagingManifestRequest, RegionRequest};
 
 use crate::heartbeat::handler::{HandlerContext, InstructionHandler};
+
+/// Imports private split manifests without exposing the targets to writes.
+pub struct ApplyPrivateSplitManifestsHandler;
+
+impl InstructionHandler for ApplyPrivateSplitManifestsHandler {
+    type Instruction = Vec<ApplyStagingManifest>;
+
+    async fn handle(
+        &self,
+        ctx: &HandlerContext,
+        requests: Self::Instruction,
+    ) -> Option<InstructionReply> {
+        Some(InstructionReply::ApplyPrivateSplitManifests(
+            ApplyStagingManifestsHandler::apply(ctx, requests, true).await,
+        ))
+    }
+}
 
 pub struct ApplyStagingManifestsHandler;
 
@@ -31,28 +50,37 @@ impl InstructionHandler for ApplyStagingManifestsHandler {
         ctx: &HandlerContext,
         requests: Self::Instruction,
     ) -> Option<InstructionReply> {
-        let results = join_all(
-            requests
-                .into_iter()
-                .map(|request| Self::handle_apply_staging_manifest(ctx, request)),
-        )
-        .await;
         Some(InstructionReply::ApplyStagingManifests(
-            ApplyStagingManifestsReply::new(results),
+            Self::apply(ctx, requests, false).await,
         ))
     }
 }
 
 impl ApplyStagingManifestsHandler {
+    async fn apply(
+        ctx: &HandlerContext,
+        requests: Vec<ApplyStagingManifest>,
+        private_split: bool,
+    ) -> ApplyStagingManifestsReply {
+        let results = join_all(
+            requests
+                .into_iter()
+                .map(|request| Self::handle_apply_staging_manifest(ctx, request, private_split)),
+        )
+        .await;
+        ApplyStagingManifestsReply::new(results)
+    }
+
     async fn handle_apply_staging_manifest(
         ctx: &HandlerContext,
         request: ApplyStagingManifest,
+        private_split: bool,
     ) -> ApplyStagingManifestReply {
         let ApplyStagingManifest {
             region_id,
-            ref partition_expr,
+            partition_expr,
             central_region_id,
-            ref manifest_path,
+            manifest_path,
         } = request;
         common_telemetry::info!(
             "Datanode received apply staging manifest request, region_id: {}, central_region_id: {}, partition_expr: {}, manifest_path: {}",
@@ -82,14 +110,29 @@ impl ApplyStagingManifestsHandler {
             };
         }
 
+        // The engine selects the import path by key. Never acknowledge an ordinary
+        // apply (possibly a no-op for a matching expression) as a private import.
+        if private_split != instruction::is_split_manifest(&manifest_path) {
+            return ApplyStagingManifestReply {
+                region_id,
+                exists: true,
+                ready: false,
+                error: Some(InstructionError::new(
+                    StatusCode::InvalidArguments,
+                    "Manifest path does not match the apply instruction",
+                    RetryHint::NonRetryable,
+                )),
+            };
+        }
+
         match ctx
             .region_server
             .handle_request(
                 region_id,
                 RegionRequest::ApplyStagingManifest(ApplyStagingManifestRequest {
-                    partition_expr: partition_expr.clone(),
+                    partition_expr,
                     central_region_id,
-                    manifest_path: manifest_path.clone(),
+                    manifest_path,
                 }),
             )
             .await
@@ -118,19 +161,23 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use common_meta::instruction::RemapManifest;
+    use api::v1::Rows;
+    use common_meta::instruction::{Instruction, PRIVATE_SPLIT_OPTION, RemapManifest};
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use datatypes::value::Value;
     use mito2::config::MitoConfig;
     use mito2::engine::MITO_ENGINE_NAME;
-    use mito2::test_util::{CreateRequestBuilder, TestEnv};
+    use mito2::test_util::{
+        CreateRequestBuilder, TestEnv, build_rows, flush_region, put_rows, rows_schema,
+    };
     use partition::expr::{PartitionExpr, col};
     use store_api::path_utils::table_dir;
-    use store_api::region_engine::RegionRole;
+    use store_api::region_engine::{RegionRole, SplitPhase};
     use store_api::region_request::{EnterStagingRequest, StagingPartitionDirective};
     use store_api::storage::RegionId;
 
     use super::*;
+    use crate::heartbeat::handler::RegionHeartbeatResponseHandler;
     use crate::heartbeat::handler::remap_manifest::RemapManifestHandler;
     use crate::region_server::RegionServer;
     use crate::tests::{MockRegionEngine, mock_region_server};
@@ -229,6 +276,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_private_split_manifest_acknowledges_import() {
+        let mut server = mock_region_server();
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(MitoConfig::default()).await;
+        server.register_engine(Arc::new(engine.clone()));
+        let source = RegionId::new(1024, 1);
+        let left = RegionId::new(1024, 2);
+        let right = RegionId::new(1024, 3);
+        let dir = table_dir("test", 1024);
+        let create = CreateRequestBuilder::new().table_dir(&dir).build();
+        let rows = Rows {
+            schema: rows_schema(&create),
+            rows: build_rows(0, 2),
+        };
+        server
+            .handle_request(source, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        put_rows(&engine, source, rows).await;
+        flush_region(&engine, source, None).await;
+        let (_, source_files) = engine.find_memtable_and_sst_stats(source).unwrap();
+
+        let boundary = Value::String("1".into());
+        let expressions = HashMap::from([
+            (
+                left,
+                col("tag_0").lt(boundary.clone()).as_json_str().unwrap(),
+            ),
+            (right, col("tag_0").gt_eq(boundary).as_json_str().unwrap()),
+        ]);
+        for target in [left, right] {
+            let mut builder = CreateRequestBuilder::new()
+                .table_dir(&dir)
+                .partition_expr_json(Some(expressions[&target].clone()));
+            // The right target models a node that ignored the create-only option.
+            if target == left {
+                builder = builder.insert_option(PRIVATE_SPLIT_OPTION, "true");
+            }
+            server
+                .handle_request(target, RegionRequest::Create(builder.build()))
+                .await
+                .unwrap();
+        }
+
+        let kv = Arc::new(MemoryKvBackend::new());
+        let dispatcher = RegionHeartbeatResponseHandler::new(server.clone(), kv.clone());
+        let ctx = HandlerContext::new_for_test(server, kv);
+        let remap = RemapManifestHandler
+            .handle(
+                &ctx,
+                RemapManifest {
+                    region_id: source,
+                    input_regions: vec![source],
+                    region_mapping: HashMap::from([(source, vec![left, right])]),
+                    new_partition_exprs: expressions.clone(),
+                    validate_only: false,
+                    use_remap_staging_blob: false,
+                    split_phase: Some(SplitPhase::Base),
+                },
+            )
+            .await
+            .unwrap()
+            .expect_remap_manifest_reply();
+        assert!(remap.error.is_none(), "{remap:?}");
+        let request = |region_id| ApplyStagingManifest {
+            region_id,
+            central_region_id: source,
+            partition_expr: expressions[&region_id].clone(),
+            manifest_path: remap.manifest_paths[&region_id].clone(),
+        };
+
+        // A plain key would make ordinary apply return success on the right without
+        // fetching anything, since it already has the requested expression.
+        let mut ordinary = request(right);
+        ordinary.manifest_path = format!("remap_manifest_{}", right.as_u64());
+        let instruction =
+            Instruction::ApplyPrivateSplitManifests(vec![request(left), request(right), ordinary]);
+        let handler = dispatcher.build_handler(&instruction).unwrap().unwrap();
+        let reply = handler.handle(&ctx, instruction).await.unwrap();
+        let InstructionReply::ApplyPrivateSplitManifests(reply) = reply else {
+            panic!("expected private split acknowledgement");
+        };
+        let [imported, not_private, wrong_key] = reply.replies.as_slice() else {
+            panic!("expected one result per request");
+        };
+        assert!(imported.ready && imported.error.is_none(), "{imported:?}");
+        let (_, files) = engine.find_memtable_and_sst_stats(left).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].file_id, source_files[0].file_id);
+        assert!(!not_private.ready && not_private.error.is_some());
+        assert!(!wrong_key.ready);
+        assert_eq!(
+            wrong_key.error.as_ref().unwrap().code,
+            StatusCode::InvalidArguments
+        );
+        assert!(
+            engine
+                .find_memtable_and_sst_stats(right)
+                .unwrap()
+                .1
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
     async fn test_apply_staging_manifest() {
         common_telemetry::init_default_ut_logging();
         let mut region_server = mock_region_server();
@@ -247,6 +399,7 @@ mod tests {
                 RemapManifest {
                     validate_only: false,
                     use_remap_staging_blob: false,
+                    split_phase: None,
                     region_id,
                     input_regions: vec![region_id, region_id2],
                     region_mapping: HashMap::from([

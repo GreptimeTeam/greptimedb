@@ -1181,6 +1181,7 @@ impl WorkerRequest {
             new_partition_exprs,
             validate_only,
             use_remap_staging_blob,
+            split_phase,
         }: store_api::region_engine::RemapManifestsRequest,
     ) -> Result<(WorkerRequest, Receiver<Result<HashMap<RegionId, String>>>)> {
         let (sender, receiver) = oneshot::channel();
@@ -1203,6 +1204,7 @@ impl WorkerRequest {
             new_partition_exprs,
             validate_only,
             use_remap_staging_blob,
+            split_phase,
             sender,
         };
 
@@ -1785,7 +1787,10 @@ pub(crate) struct RemapManifestsRequest {
     pub(crate) new_partition_exprs: HashMap<RegionId, PartitionExpr>,
     /// Only verify the ownership rule of [`Self::region_id`] instead of remapping.
     pub(crate) validate_only: bool,
+    /// Ordinary remaps can use the compact blob when all peers support it.
     pub(crate) use_remap_staging_blob: bool,
+    /// Private splits stage a full manifest per target for each pass.
+    pub(crate) split_phase: Option<store_api::region_engine::SplitPhase>,
     /// Sender for the result of the remap operation.
     ///
     /// The result is a map from region IDs to their corresponding staging manifest paths.

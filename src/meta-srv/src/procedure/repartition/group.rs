@@ -38,6 +38,7 @@ use common_meta::node_manager::NodeManagerRef;
 use common_meta::peer::Peer;
 use common_meta::region_registry::LeaderRegionRegistryRef;
 use common_meta::rpc::router::RegionRoute;
+use common_meta::wal_provider::RegionWalOptions;
 use common_procedure::error::{FromJsonSnafu, ToJsonSnafu};
 use common_procedure::{
     Context as ProcedureContext, Error as ProcedureError, EventContext, EventTrigger, LockKey,
@@ -47,6 +48,7 @@ use common_telemetry::{error, info};
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt};
 use store_api::storage::{RegionId, TableId};
+use table::metadata::TableInfo;
 use uuid::Uuid;
 
 use crate::error::{self, Result};
@@ -185,6 +187,11 @@ impl RepartitionGroupProcedure {
         }
     }
 
+    pub(crate) fn with_private_split(mut self, split: PrivateSplit) -> Self {
+        self.context.volatile_ctx.private_split = Some(Box::new(split));
+        self
+    }
+
     pub fn from_json<F>(json: &str, ctx_factory: F) -> ProcedureResult<Self>
     where
         F: FnOnce(PersistentContext) -> Context,
@@ -233,7 +240,14 @@ impl Procedure for RepartitionGroupProcedure {
                 Ok(status)
             }
             Err(e) => {
-                if e.is_retryable() {
+                // Replaying target creation or the base import would reuse a partially
+                // prepared pair. Let the parent retire it, preserving the original error.
+                let single_attempt = self.context.persistent_ctx.is_private_split()
+                    && (state.as_any().is::<repartition_start::RepartitionStart>()
+                        || state
+                            .as_any()
+                            .is::<enter_staging_region::EnterStagingRegion>());
+                if e.is_retryable() && !single_attempt {
                     Err(ProcedureError::retry_later(e))
                 } else {
                     error!(
@@ -305,6 +319,29 @@ pub struct VolatileContext {
     pub metrics: Metrics,
     /// After recovery, remap falls back to standalone blobs unless staging is negotiated again.
     pub use_remap_staging_blob: bool,
+    private_split: Option<Box<PrivateSplit>>,
+}
+
+/// The parent durably owns placement. Only a live child may create and publish it.
+#[derive(Debug, Clone)]
+pub(crate) struct PrivateSplit {
+    pub(crate) original_version: u64,
+    pub(crate) table_info: TableInfo,
+    pub(crate) target_routes: Vec<RegionRoute>,
+    pub(crate) wal_options: RegionWalOptions,
+}
+
+impl PrivateSplit {
+    fn check_version(&self, value: &TableRouteValue, staged: bool) -> Result<()> {
+        let expected = self.original_version + u64::from(staged);
+        snafu::ensure!(
+            matches!(value, TableRouteValue::Physical(route) if route.version() == expected),
+            error::UnexpectedSnafu {
+                violated: format!("Split source route changed, expected version {expected}"),
+            }
+        );
+        Ok(())
+    }
 }
 
 impl Context {
@@ -381,6 +418,14 @@ pub struct PersistentContext {
 }
 
 impl PersistentContext {
+    // The allocated and retiring ids are persisted by the parent before dispatch.
+    fn is_private_split(&self) -> bool {
+        self.sources.len() == 1
+            && self.targets.len() == 2
+            && self.allocated_region_ids.len() == 2
+            && self.pending_deallocate_region_ids.len() == 1
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         group_id: GroupId,

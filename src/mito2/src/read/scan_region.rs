@@ -2220,12 +2220,10 @@ fn pre_filter_mode(append_mode: bool, merge_mode: MergeMode) -> PreFilterMode {
 /// proves Flow has already consumed the entire file, so such a file is excluded
 /// before the capability check. An unknown bound cannot prove this exclusion.
 ///
-/// A foreign file is different: the parquet reader virtualizes every row to its
-/// target-local `FileMeta.sequence`. Consequently, a present sequence is the
-/// only trust requirement for a foreign file; its source marker is irrelevant.
-/// A foreign file without that barrier is retained as a failed-closed error so
-/// it cannot be mistaken for a local sequence domain. This check is performed
-/// even when another exact-range capability condition would return `None`.
+/// A private split inherits the source's local sequence domain, even though
+/// the file owner differs. For an ordinary foreign import the Parquet reader
+/// substitutes `FileMeta.sequence` for every row. A missing barrier is an
+/// error even when another exact-range capability check would return `None`.
 pub(crate) fn exact_sequence_range(
     request: &ScanRequest,
     version: &crate::region::version::Version,
@@ -2272,7 +2270,8 @@ pub(crate) fn exact_sequence_range(
         if let Some(min) = min
             && check_capability
         {
-            if meta.region_id != version.metadata.region_id && meta.sequence.is_none() {
+            let local_sequence = meta.uses_local_sequence(version.metadata.region_id);
+            if !local_sequence && meta.sequence.is_none() {
                 return RegionSequenceDomainBrokenSnafu {
                     region_id: version.metadata.region_id,
                     file_region_id: meta.region_id,
@@ -2280,8 +2279,8 @@ pub(crate) fn exact_sequence_range(
                 }
                 .fail();
             }
-            if meta.region_id == version.metadata.region_id
-                && !file.is_effective_target_sequence_trusted(version.metadata.region_id)
+            if local_sequence
+                && !meta.preserve_row_sequence
                 && meta.sequence.is_none_or(|barrier| barrier.get() > min)
             {
                 // Match the capability helper's short-circuit behavior: once
@@ -2432,7 +2431,8 @@ impl StreamContext {
                 file.region_id().as_u64(),
                 meta.index_version,
                 meta.sequence.map_or(0, |s| s.get()),
-                meta.preserve_row_sequence,
+                u8::from(meta.preserve_row_sequence)
+                    | (u8::from(meta.inherits_source_sequence) << 1),
             );
             for i in overlapping(file.time_range()) {
                 if !reads_memtable[i] {
@@ -2469,14 +2469,12 @@ impl StreamContext {
                 files.sort_unstable();
                 let mut bytes = Vec::with_capacity(header.len() + files.len() * 41);
                 bytes.extend_from_slice(&header);
-                for (file_id, source_region, index_version, sequence, preserve_row_sequence) in
-                    files
-                {
+                for (file_id, source_region, index_version, sequence, sequence_flags) in files {
                     bytes.extend_from_slice(file_id.as_bytes());
                     bytes.extend_from_slice(&source_region.to_le_bytes());
                     bytes.extend_from_slice(&index_version.to_le_bytes());
                     bytes.extend_from_slice(&sequence.to_le_bytes());
-                    bytes.push(preserve_row_sequence as u8);
+                    bytes.push(sequence_flags);
                 }
                 TimeRangeRows::Fingerprint(TimeRangeFingerprint::new(bytes))
             })

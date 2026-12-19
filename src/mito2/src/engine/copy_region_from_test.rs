@@ -858,6 +858,7 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
             .remap_manifests(RemapManifestsRequest {
                 validate_only: false,
                 use_remap_staging_blob: false,
+                split_phase: None,
                 region_id: source,
                 input_regions: vec![source],
                 region_mapping: HashMap::from([(source, vec![target, peer])]),

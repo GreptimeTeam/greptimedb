@@ -17,8 +17,10 @@ use std::collections::{HashMap, HashSet};
 use common_error::ext::BoxedError;
 use common_meta::ddl::utils::get_region_wal_options;
 use common_meta::key::datanode_table::{DatanodeTableKey, DatanodeTableValue, RegionInfo};
+use common_meta::key::table_repart::TableRepartValue;
 use common_meta::key::table_route::TableRouteValue;
 use common_meta::key::{DeserializedValueWithBytes, TableMetadataManagerRef};
+use common_meta::kv_backend::txn::Txn;
 use common_meta::rpc::router::RegionRoute;
 use common_meta::wal_provider::RegionWalOptions;
 use common_telemetry::info;
@@ -67,23 +69,62 @@ pub async fn update_table_route(
     new_region_routes: Vec<RegionRoute>,
     new_region_wal_options: RegionWalOptions,
 ) -> Result<()> {
+    let (region_info, wal_options) = prepare_table_route_update(
+        table_metadata_manager,
+        table_id,
+        current_table_route_value,
+        &new_region_routes,
+        new_region_wal_options,
+    )
+    .await?;
+    let region_options = region_info.region_options.clone();
+    table_metadata_manager
+        .update_table_route(
+            table_id,
+            region_info,
+            current_table_route_value,
+            new_region_routes,
+            &region_options,
+            &wal_options,
+        )
+        .await
+        .context(error::TableMetadataManagerSnafu)
+}
+
+/// Collects the storage and WAL options for the post-repartition routes.
+pub(crate) async fn prepare_table_route_update(
+    table_metadata_manager: &TableMetadataManagerRef,
+    table_id: TableId,
+    current_table_route_value: &TableRouteValue,
+    new_region_routes: &[RegionRoute],
+    new_region_wal_options: RegionWalOptions,
+) -> Result<(RegionInfo, RegionWalOptions)> {
     if new_region_routes.is_empty() {
         return error::UnexpectedSnafu {
             violated: format!("new_region_routes is empty for table: {}", table_id),
         }
         .fail();
     }
-    let datanode_id = new_region_routes
-        .first()
-        .unwrap()
+    // Read storage options from an existing assignment. New leaders may not have
+    // a datanode-table entry until this transaction creates it.
+    let current_routes = current_table_route_value
+        .region_routes()
+        .context(error::TableMetadataManagerSnafu)?;
+    let first_leader = new_region_routes[0]
         .leader_peer
         .as_ref()
+        .context(error::NoLeaderSnafu)?;
+    let mut leaders = current_routes
+        .iter()
+        .filter_map(|route| route.leader_peer.as_ref());
+    let datanode_id = leaders
+        .clone()
+        .find(|peer| peer.id == first_leader.id)
+        .or_else(|| leaders.next())
         .context(error::NoLeaderSnafu)?
         .id;
     let datanode_table_value =
         get_datanode_table_value(table_metadata_manager, table_id, datanode_id).await?;
-
-    let RegionInfo { region_options, .. } = &datanode_table_value.region_info;
 
     let mut region_wal_options =
         get_region_wal_options(table_metadata_manager, current_table_route_value, table_id)
@@ -91,7 +132,7 @@ pub async fn update_table_route(
             .context(error::TableMetadataManagerSnafu)?;
     // Legacy regions without a persisted WAL option use RaftEngine. Only
     // existing routes get this default; allocated regions must supply one.
-    for route in current_table_route_value.region_routes().unwrap() {
+    for route in current_routes {
         region_wal_options
             .entry(route.region.id.region_number())
             .or_default();
@@ -101,24 +142,87 @@ pub async fn update_table_route(
     let validated_region_wal_options = merge_and_validate_region_wal_options(
         &region_wal_options,
         new_region_wal_options,
-        &new_region_routes,
+        new_region_routes,
         table_id,
     )?;
     info!(
         "Updating table route for table: {}, new region routes: {:?}",
         table_id, new_region_routes
     );
-    table_metadata_manager
-        .update_table_route(
-            table_id,
-            datanode_table_value.region_info.clone(),
-            current_table_route_value,
-            new_region_routes,
-            region_options,
-            &validated_region_wal_options,
-        )
+    Ok((
+        datanode_table_value.region_info,
+        validated_region_wal_options,
+    ))
+}
+
+/// Couples a split decision to its GC records. A delayed commit and a rollback
+/// compare the same route version, so only the winner can retire regions.
+pub(crate) async fn build_split_metadata_txn(
+    manager: &TableMetadataManagerRef,
+    table_id: TableId,
+    route_txn: Txn,
+    update_mapping: impl FnOnce(&mut TableRepartValue),
+) -> Result<Txn> {
+    let mappings = manager.table_repart_manager();
+    let mut current = mappings
+        .get_with_raw_bytes(table_id)
         .await
-        .context(error::TableMetadataManagerSnafu)
+        .context(error::TableMetadataManagerSnafu)?;
+    // The CAS compares the original bytes, so we can reuse the decoded map.
+    let mut next = current
+        .as_deref_mut()
+        .map(std::mem::take)
+        .unwrap_or_default();
+    update_mapping(&mut next);
+    let mapping_txn = match &current {
+        Some(current) => {
+            mappings
+                .build_update_txn(table_id, current, &next)
+                .context(error::TableMetadataManagerSnafu)?
+                .0
+        }
+        None => {
+            mappings
+                .build_create_txn(table_id, &next)
+                .context(error::TableMetadataManagerSnafu)?
+                .0
+        }
+    };
+    let txn = route_txn.merge(mapping_txn);
+    let max_ops = manager
+        .max_txn_ops()
+        .context(error::TableMetadataManagerSnafu)?;
+    ensure!(
+        txn.max_operations() <= max_ops,
+        error::InvalidArgumentsSnafu {
+            err_msg: format!(
+                "Split of table {table_id} requires {} transaction operations, limit: {max_ops}",
+                txn.max_operations()
+            ),
+        }
+    );
+    Ok(txn)
+}
+
+/// On a conflict, the caller must re-read the route to distinguish a lost
+/// commit reply from a rollback that won the race.
+pub(crate) async fn update_split_metadata(
+    manager: &TableMetadataManagerRef,
+    table_id: TableId,
+    txn: Txn,
+) -> Result<()> {
+    let response = manager
+        .kv_backend()
+        .txn(txn)
+        .await
+        .context(error::TableMetadataManagerSnafu)?;
+    ensure!(
+        response.succeeded,
+        error::RetryLaterSnafu {
+            reason: format!("Route or repartition mapping changed for table {table_id}"),
+        }
+    );
+    Ok(())
 }
 
 /// Merges and validates region WAL options for repartition.
@@ -200,6 +304,36 @@ pub(crate) fn is_group_committed(
         && retiring_region_ids
             .iter()
             .all(|region_id| !region_routes.iter().any(|r| r.region.id == *region_id))
+}
+
+/// The CAS replaces the source with both targets. Anything else is unsafe to clean up.
+pub(crate) fn is_private_split_committed(
+    routes: &[RegionRoute],
+    source: RegionId,
+    targets: &[RegionRoute],
+) -> Result<bool> {
+    let [left, right] = targets else {
+        return error::UnexpectedSnafu {
+            violated: format!("Expected two private targets for source {source}"),
+        }
+        .fail();
+    };
+    let visible = |id| routes.iter().any(|route| route.region.id == id);
+    match (
+        visible(source),
+        visible(left.region.id),
+        visible(right.region.id),
+    ) {
+        (true, false, false) => Ok(false),
+        (false, true, true) => Ok(true),
+        _ => error::UnexpectedSnafu {
+            violated: format!(
+                "Ambiguous split routes for source {source}, targets: {}, {}",
+                left.region.id, right.region.id
+            ),
+        }
+        .fail(),
+    }
 }
 
 /// Restores group staging metadata in-place for parent repartition rollback.

@@ -523,7 +523,7 @@ impl ParquetReaderBuilder {
             );
         }
         let file_meta = self.file_handle.meta_ref();
-        let override_sequence = if is_foreign {
+        let override_sequence = if !file_meta.uses_local_sequence(expected_region_id) {
             file_meta.sequence.map(|sequence| sequence.get())
         } else if file_meta.preserve_row_sequence {
             None

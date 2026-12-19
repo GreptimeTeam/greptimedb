@@ -15,6 +15,7 @@
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 
+use common_catalog::consts::{MITO_ENGINE, MITO2_ENGINE};
 use common_meta::affinity::{
     AffinityFallback, AffinityReference, AffinityRequirements, AffinityResolver,
 };
@@ -23,6 +24,8 @@ use common_meta::ddl::create_table::template::{
     CreateRequestBuilder, build_template_from_raw_table_info_for_physical_table,
 };
 use common_meta::ddl::utils::get_region_wal_options;
+use common_meta::instruction::PRIVATE_SPLIT_OPTION;
+use common_meta::key::table_route::TableRouteValue;
 use common_meta::lock_key::TableLock;
 use common_meta::node_manager::NodeManagerRef;
 use common_meta::peer::PeerAllocContext;
@@ -34,20 +37,24 @@ use common_procedure::{Context as ProcedureContext, Status};
 use common_telemetry::{debug, info};
 use common_wal::options::WalOptions;
 use serde::{Deserialize, Deserializer, Serialize};
-use snafu::{OptionExt, ResultExt};
+use snafu::{OptionExt, ResultExt, ensure};
+use store_api::mito_engine_options::SST_FORMAT_KEY;
 use store_api::region_request::RegionRequirements;
 use store_api::storage::{RegionId, RegionNumber, TableId};
 use table::metadata::TableInfo;
 use table::table_reference::TableReference;
 use tokio::time::Instant;
 
+use crate::discovery::utils::accept_ingest_workload;
 use crate::error::{self, Result};
 use crate::procedure::repartition::dispatch::Dispatch;
+use crate::procedure::repartition::group::PrivateSplit;
 use crate::procedure::repartition::plan::{
     AllocationPlanEntry, RepartitionPlanEntry, TargetRegionDescriptor,
     convert_allocation_plan_to_repartition_plan,
 };
 use crate::procedure::repartition::{Context, State};
+use crate::selector::common::active_schedulable_datanodes;
 
 #[derive(Debug, Clone, Serialize)]
 pub enum AllocateRegion {
@@ -108,7 +115,9 @@ impl BuildPlan {
         let table_lock = TableLock::Write(table_id).into();
         let _guard = procedure_ctx.provider.acquire_lock(&table_lock).await;
         let table_route_value = ctx.get_table_route_value().await?;
-        let to_allocate = AllocateRegion::count_regions_to_allocate(&self.plan_entries);
+        let private_split = self.can_use_private_split(ctx, &table_route_value).await?;
+        let to_allocate = AllocateRegion::count_regions_to_allocate(&self.plan_entries)
+            + usize::from(private_split);
         // A crash before the plan is persisted can leave a gap, but no datanode
         // can create a region until its number has been durably reserved.
         let mut next_region_number = if to_allocate > 0 {
@@ -119,12 +128,28 @@ impl BuildPlan {
         };
 
         // Converts allocation plan to repartition plan.
-        let repartition_plan_entries = AllocateRegion::convert_to_repartition_plans(
-            table_id,
-            &mut next_region_number,
-            &self.plan_entries,
-            table_route_value.region_routes().unwrap(),
-        )?;
+        let repartition_plan_entries = if private_split {
+            // Neither side can reuse the writable source. The two fresh ids and
+            // retiring source identify this plan even after a configuration change.
+            let mut plan = convert_allocation_plan_to_repartition_plan(
+                table_id,
+                &mut next_region_number,
+                &self.plan_entries[0],
+            );
+            let fresh = RegionId::new(table_id, next_region_number);
+            plan.pending_deallocate_region_ids
+                .push(plan.source_regions[0].region_id());
+            plan.target_regions[0].region_id = fresh;
+            plan.allocated_region_ids.push(fresh);
+            vec![plan]
+        } else {
+            AllocateRegion::convert_to_repartition_plans(
+                table_id,
+                &mut next_region_number,
+                &self.plan_entries,
+                table_route_value.region_routes().unwrap(),
+            )?
+        };
         let plan_count = repartition_plan_entries.len();
         info!(
             "Repartition allocate regions start, table_id: {}, groups: {}, regions_to_allocate: {}",
@@ -149,12 +174,106 @@ impl BuildPlan {
             Status::executing(true),
         ))
     }
+
+    async fn can_use_private_split(&self, ctx: &Context, routes: &TableRouteValue) -> Result<bool> {
+        let [plan] = self.plan_entries.as_slice() else {
+            return Ok(false);
+        };
+        if plan.source_regions.len() != 1
+            || plan.target_partition_exprs.len() != 2
+            || !ctx
+                .private_split_options
+                .as_ref()
+                .is_some_and(|o| o.enabled)
+        {
+            return Ok(false);
+        }
+        let source = plan.source_regions[0].region_id();
+        if !matches!(routes, TableRouteValue::Physical(route)
+            if route.region_routes.iter().any(|r| r.region.id == source
+                && r.leader_peer.is_some() && r.leader_state.is_none() && r.follower_peers.is_empty()))
+        {
+            return Ok(false);
+        }
+        let meta = ctx.get_table_info_value().await?.table_info.meta;
+        if !matches!(meta.engine.as_str(), MITO_ENGINE | MITO2_ENGINE)
+            || meta.options.skip_wal
+            || !matches!(
+                meta.options
+                    .extra_options
+                    .get(SST_FORMAT_KEY)
+                    .map(String::as_str),
+                None | Some("primary_key" | "flat")
+            )
+        {
+            return Ok(false);
+        }
+        let table_id = ctx.persistent_ctx.table_id;
+        let wal = get_region_wal_options(&ctx.table_metadata_manager, routes, table_id)
+            .await
+            .context(error::AllocateWalOptionsSnafu { table_id })?;
+        // Legacy regions without a persisted provider use local RaftEngine.
+        Ok(wal
+            .values()
+            .all(|option| matches!(option, WalOptions::RaftEngine)))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutePlan;
 
 impl ExecutePlan {
+    /// GC collects a retired source's reader references from the table's current
+    /// leaders. Keep its datanode represented even when neither new leader was
+    /// placed there. Never override an exclusion, workload or affinity constraint.
+    async fn keep_source_reader_refs(
+        ctx: &Context,
+        source: RegionId,
+        routes: &[RegionRoute],
+        targets: &mut [RegionRoute],
+        affinity: Option<&AllocationAffinity>,
+    ) -> Result<()> {
+        let leader = routes
+            .iter()
+            .find(|r| r.region.id == source)
+            .and_then(|r| r.leader_peer.as_ref())
+            .context(error::NoLeaderSnafu)?;
+        if routes
+            .iter()
+            .filter(|r| r.region.id != source)
+            .chain(targets.iter())
+            .any(|r| {
+                r.leader_peer
+                    .as_ref()
+                    .is_some_and(|peer| peer.id == leader.id)
+            })
+        {
+            return Ok(());
+        }
+
+        let placement = &ctx
+            .private_split_options
+            .as_ref()
+            .context(error::UnexpectedSnafu {
+                violated: "Missing private split placement context",
+            })?
+            .placement;
+        let target = &mut targets[0];
+        let requirements = affinity.and_then(|a| {
+            a.target_sources
+                .get(&target.region.id)
+                .and_then(|&index| a.requirements[index].as_ref())
+        });
+        let node = active_schedulable_datanodes(placement, Some(accept_ingest_workload))
+            .await?.into_iter().find(|node| node.peer.id == leader.id
+                && requirements.is_none_or(|req| placement.affinity.matches(req, node)))
+            .context(error::InvalidArgumentsSnafu {
+                err_msg: format!("Cannot keep a split target on the source datanode {} to protect active readers", leader.id),
+            })?;
+        target.leader_peer = Some(node.peer);
+        Ok(())
+    }
+
     async fn next(
         &mut self,
         ctx: &mut Context,
@@ -270,6 +389,57 @@ impl ExecutePlan {
             table_id, new_region_count, new_regions_brief
         );
 
+        if let [plan] = ctx.persistent_ctx.plans.as_slice()
+            && plan.source_regions.len() == 1
+            && plan.allocated_region_ids.len() == 2
+            && plan.pending_deallocate_region_ids.len() == 1
+        {
+            ensure!(
+                new_region_count == 2
+                    && plan.allocated_region_ids.iter().all(|id| {
+                        new_allocated_region_routes.iter().any(|r| {
+                            r.region.id == *id
+                                && r.leader_peer.is_some()
+                                && r.follower_peers.is_empty()
+                        }) && matches!(
+                            wal_options.get(&id.region_number()),
+                            Some(WalOptions::RaftEngine)
+                        )
+                    }),
+                error::UnexpectedSnafu {
+                    violated: "Private split requires two leaders with local RaftEngine WAL",
+                }
+            );
+            let TableRouteValue::Physical(current) = table_route_value.get_inner_ref() else {
+                return error::UnexpectedSnafu {
+                    violated: "Private split requires a physical table",
+                }
+                .fail();
+            };
+            Self::keep_source_reader_refs(
+                ctx,
+                plan.source_regions[0].region_id(),
+                &current.region_routes,
+                &mut new_allocated_region_routes,
+                affinity.as_ref(),
+            )
+            .await?;
+            for route in &mut new_allocated_region_routes {
+                route.set_leader_staging();
+            }
+            ctx.update_allocate_region_elapsed(timer.elapsed());
+            return Dispatch::private_split(
+                ctx,
+                procedure_ctx,
+                PrivateSplit {
+                    original_version: current.version(),
+                    table_info: table_info_value.table_info,
+                    target_routes: new_allocated_region_routes,
+                    wal_options,
+                },
+            );
+        }
+
         // The table route metadata is not updated yet; register it in memory for region lease renewal.
         let _operating_guards = Context::register_operating_regions(
             &ctx.memory_region_keeper,
@@ -281,6 +451,7 @@ impl ExecutePlan {
             &table_info_value.table_info,
             &new_allocated_region_routes,
             &wal_options,
+            false,
         )
         .await?;
 
@@ -439,11 +610,12 @@ impl AllocateRegion {
             .sum()
     }
 
-    async fn allocate_regions(
+    pub(crate) async fn allocate_regions(
         node_manager: &NodeManagerRef,
         raw_table_info: &TableInfo,
         region_routes: &[RegionRoute],
         wal_options: &RegionWalOptions,
+        private: bool,
     ) -> Result<()> {
         let table_ref = TableReference::full(
             &raw_table_info.catalog_name,
@@ -453,8 +625,13 @@ impl AllocateRegion {
         let table_id = raw_table_info.ident.table_id;
         // Repartition allocation targets physical regions, so exclude metric internal columns
         // and derive primary keys from tag semantics.
-        let request = build_template_from_raw_table_info_for_physical_table(raw_table_info)
+        let mut request = build_template_from_raw_table_info_for_physical_table(raw_table_info)
             .context(error::BuildCreateRequestSnafu { table_id })?;
+        if private {
+            request
+                .options
+                .insert(PRIVATE_SPLIT_OPTION.into(), "true".into());
+        }
         common_telemetry::debug!(
             "Allocating regions request, table_id: {}, request: {:?}",
             table_id,
@@ -641,12 +818,12 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::procedure::repartition::State;
     use crate::procedure::repartition::plan::SourceRegionDescriptor;
     use crate::procedure::repartition::test_util::{
         TestingEnv, current_parent_region_routes, new_parent_context, range_expr,
         test_region_wal_options,
     };
+    use crate::procedure::repartition::{PrivateSplitOptions, State};
 
     fn create_region_descriptor(
         table_id: TableId,
@@ -966,6 +1143,121 @@ mod tests {
         // Verify partition expressions are serialized
         assert!(!result[0].1.is_empty());
         assert!(!result[1].1.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_private_split_preserves_reader_refs_without_bypassing_scheduling() {
+        use crate::key::NodeSchedulingRole;
+        use crate::metasrv::SelectorContext;
+        use crate::test_util::{
+            create_meta_peer_client, new_node_scheduling_discovery, put_datanodes,
+        };
+
+        let env = TestingEnv::new();
+        let mut ctx = new_parent_context(&env, Arc::new(MockDatanodeManager::new(())), 1024);
+        let client = create_meta_peer_client();
+        put_datanodes(&client, vec![Peer::empty(1)]).await;
+        let (manager, discovery) = new_node_scheduling_discovery(&client);
+        // Recovery must still honor placement even after the feature is disabled.
+        ctx.private_split_options = Some(PrivateSplitOptions {
+            enabled: false,
+            placement: SelectorContext {
+                peer_discovery: Arc::new(discovery),
+                affinity: Arc::new(common_meta::affinity::NoopAffinity),
+                affinity_fallback: Default::default(),
+            },
+        });
+        let routes = create_current_region_routes(1024, &[1, 4]);
+        let source = routes[0].region.id;
+        let mut targets = create_current_region_routes(1024, &[2, 3]);
+        targets[0].leader_peer = Some(Peer::empty(2));
+        targets[1].leader_peer = Some(Peer::empty(3));
+        let mut allocated = targets.clone();
+        ExecutePlan::keep_source_reader_refs(&ctx, source, &routes[..1], &mut allocated, None)
+            .await
+            .unwrap();
+        assert_eq!(allocated[0].leader_peer.as_ref().unwrap().id, 1);
+        assert_eq!(allocated[1], targets[1]);
+
+        manager
+            .mark_unschedulable(NodeSchedulingRole::Datanode, 1)
+            .await
+            .unwrap();
+        assert!(
+            ExecutePlan::keep_source_reader_refs(&ctx, source, &routes[..1], &mut targets, None)
+                .await
+                .is_err()
+        );
+        // Another table region still reports the reader refs, so no replacement is needed.
+        ExecutePlan::keep_source_reader_refs(&ctx, source, &routes, &mut targets, None)
+            .await
+            .unwrap();
+        assert_eq!(targets[0].leader_peer.as_ref().unwrap().id, 2);
+    }
+
+    #[tokio::test]
+    async fn test_private_split_reserves_both_targets_without_publishing_them() {
+        for (enabled, wal, private) in [
+            (false, WalOptions::RaftEngine, false),
+            (
+                true,
+                WalOptions::Kafka(KafkaWalOptions::new("topic".to_string())),
+                false,
+            ),
+            (true, WalOptions::RaftEngine, true),
+        ] {
+            let env = TestingEnv::new();
+            let table_id = 1024;
+            let routes = create_current_region_routes(table_id, &[1]);
+            let mut info = new_test_table_info_with_name(table_id, "test_table");
+            info.meta.engine = MITO_ENGINE.to_string();
+            info.meta.column_ids = vec![0, 1, 2];
+            env.table_metadata_manager
+                .create_table_metadata(
+                    info,
+                    TableRouteValue::physical(routes.clone()),
+                    HashMap::from([(1, wal)]),
+                )
+                .await
+                .unwrap();
+            let mut ctx =
+                new_parent_context(&env, Arc::new(MockDatanodeManager::new(())), table_id);
+            ctx.private_split_options = Some(PrivateSplitOptions {
+                enabled,
+                placement: crate::selector::test_utils::new_test_selector_context(),
+            });
+            let mut entry = create_allocation_plan_entry(table_id, &[1], &[(0, 50), (50, 100)]);
+            entry.transition_map = vec![vec![0, 1]];
+            let mut build = BuildPlan {
+                plan_entries: vec![entry],
+            };
+            build
+                .next(&mut ctx, &TestingEnv::procedure_context())
+                .await
+                .unwrap();
+
+            let plan = &ctx.persistent_ctx.plans[0];
+            let ids: Vec<_> = plan
+                .target_regions
+                .iter()
+                .map(|t| t.region_id.region_number())
+                .collect();
+            assert_eq!(ids, if private { [3, 2] } else { [1, 2] });
+            assert_eq!(
+                plan.pending_deallocate_region_ids,
+                if private {
+                    vec![RegionId::new(table_id, 1)]
+                } else {
+                    vec![]
+                }
+            );
+            let current = ctx.get_table_route_value().await.unwrap();
+            assert_eq!(current.region_routes().unwrap(), &routes);
+            assert_eq!(
+                current.max_region_number().unwrap(),
+                if private { 3 } else { 2 }
+            );
+        }
     }
 
     #[tokio::test]

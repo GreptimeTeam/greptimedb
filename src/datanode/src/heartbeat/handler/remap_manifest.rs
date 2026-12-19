@@ -36,6 +36,7 @@ impl InstructionHandler for RemapManifestHandler {
             new_partition_exprs,
             validate_only,
             use_remap_staging_blob,
+            split_phase,
         } = request;
         info!(
             "Datanode received remap manifest request, region_id: {}, input_regions: {}, target_regions: {}, validate_only: {}",
@@ -69,6 +70,7 @@ impl InstructionHandler for RemapManifestHandler {
             .remap_manifests(RemapManifestsRequest {
                 validate_only,
                 use_remap_staging_blob,
+                split_phase,
                 region_id,
                 input_regions,
                 region_mapping,
@@ -137,6 +139,7 @@ mod tests {
                 RemapManifest {
                     validate_only: false,
                     use_remap_staging_blob: false,
+                    split_phase: None,
                     region_id,
                     input_regions: vec![],
                     region_mapping: HashMap::new(),
@@ -169,6 +172,7 @@ mod tests {
                 RemapManifest {
                     validate_only: false,
                     use_remap_staging_blob: false,
+                    split_phase: None,
                     region_id,
                     input_regions: vec![],
                     region_mapping: HashMap::new(),
@@ -235,6 +239,7 @@ mod tests {
                 RemapManifest {
                     validate_only: false,
                     use_remap_staging_blob: false,
+                    split_phase: None,
                     region_id,
                     input_regions: vec![region_id, region_id2],
                     region_mapping: HashMap::from([
@@ -261,6 +266,7 @@ mod tests {
                 RemapManifest {
                     validate_only: false,
                     use_remap_staging_blob: false,
+                    split_phase: None,
                     region_id,
                     input_regions: vec![region_id],
                     region_mapping: HashMap::from([

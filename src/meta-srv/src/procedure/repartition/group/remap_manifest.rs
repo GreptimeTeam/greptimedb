@@ -17,13 +17,16 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use api::v1::meta::MailboxMessage;
-use common_meta::instruction::{Instruction, InstructionReply, RemapManifestReply};
+use common_meta::instruction::{
+    Instruction, InstructionReply, RemapManifestReply, SPLIT_BASE_PREFIX, SPLIT_DELTA_PREFIX,
+};
 use common_meta::peer::Peer;
 use common_procedure::{Context as ProcedureContext, Status};
 use common_telemetry::tracing_context::TracingContext;
 use common_telemetry::{info, warn};
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt, ensure};
+use store_api::region_engine::SplitPhase;
 use store_api::storage::RegionId;
 
 use crate::error::{self, Result};
@@ -45,6 +48,22 @@ impl State for RemapManifest {
         ctx: &mut Context,
         _procedure_ctx: &ProcedureContext,
     ) -> Result<(Box<dyn State>, Status)> {
+        let phase = ctx
+            .persistent_ctx
+            .is_private_split()
+            .then_some(SplitPhase::Delta);
+        Self::remap(ctx, phase).await?;
+        Ok((Box::new(ApplyStagingManifest), Status::executing(true)))
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+impl RemapManifest {
+    /// Remaps the ordinary staging manifest or one pass of a private split.
+    pub(crate) async fn remap(ctx: &mut Context, split_phase: Option<SplitPhase>) -> Result<()> {
         let timer = Instant::now();
         let prepare_result = ctx.persistent_ctx.group_prepare_result.as_ref().unwrap();
         let remap = Self::build_remap_manifest_instructions(
@@ -53,6 +72,7 @@ impl State for RemapManifest {
             &ctx.persistent_ctx.region_mapping,
             prepare_result.central_region,
             ctx.volatile_ctx.use_remap_staging_blob,
+            split_phase,
         )?;
         let operation_timeout =
             ctx.next_operation_timeout()
@@ -87,24 +107,32 @@ impl State for RemapManifest {
             );
         }
 
+        if let Some(phase) = split_phase {
+            let prefix = match phase {
+                SplitPhase::Base => SPLIT_BASE_PREFIX,
+                SplitPhase::Delta => SPLIT_DELTA_PREFIX,
+            };
+            ensure!(
+                ctx.persistent_ctx.targets.iter().all(|t| manifest_paths
+                    .get(&t.region_id)
+                    .is_some_and(|path| path.starts_with(prefix))),
+                error::UnexpectedSnafu {
+                    violated: format!("Missing or stale {phase:?} split manifest")
+                }
+            );
+        }
         ctx.persistent_ctx.staging_manifest_paths = manifest_paths;
         ctx.update_remap_manifest_elapsed(timer.elapsed());
-
-        Ok((Box::new(ApplyStagingManifest), Status::executing(true)))
+        Ok(())
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-impl RemapManifest {
     fn build_remap_manifest_instructions(
         source_regions: &[SourceRegionDescriptor],
         target_regions: &[TargetRegionDescriptor],
         region_mapping: &HashMap<RegionId, Vec<RegionId>>,
         central_region_id: RegionId,
         use_remap_staging_blob: bool,
+        split_phase: Option<SplitPhase>,
     ) -> Result<common_meta::instruction::RemapManifest> {
         let new_partition_exprs = target_regions
             .iter()
@@ -124,7 +152,9 @@ impl RemapManifest {
             region_mapping: region_mapping.clone(),
             new_partition_exprs,
             validate_only: false,
-            use_remap_staging_blob,
+            // Private targets do not negotiate staging blobs. Both passes need full manifests.
+            use_remap_staging_blob: split_phase.is_none() && use_remap_staging_blob,
+            split_phase,
         })
     }
 

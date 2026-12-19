@@ -344,6 +344,7 @@ fn remap_copied_file_meta(file_meta: &FileMeta, target_region_id: RegionId) -> F
     // a stale source-domain `sequence` hint could be silently skipped as
     // "proven disjoint".
     new_file_meta.preserve_row_sequence = false;
+    new_file_meta.inherits_source_sequence = false;
     new_file_meta.sequence = None;
     // The copy is a new creator object: the numbers in it were allocated by the source
     // region, so the target states no proof of its own.

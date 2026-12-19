@@ -17,11 +17,13 @@ use std::sync::Arc;
 
 use partition::expr::PartitionExpr;
 use snafu::{OptionExt, ResultExt, ensure};
+use store_api::metadata::RegionMetadataRef;
 use store_api::storage::{FileId, RegionId};
 
 use crate::error;
 pub use crate::error::{Error, Result};
 use crate::manifest::action::{RegionManifest, RemovedFilesRecord};
+use crate::sst::FormatType;
 use crate::sst::file::FileFormat;
 
 /// Staging manifests with either shared or per-target files.
@@ -32,6 +34,76 @@ pub(crate) enum StagingManifests {
         target_manifests: HashMap<RegionId, RegionManifest>,
     },
     PerTargetFiles(HashMap<RegionId, RegionManifest>),
+}
+
+/// Selects only new files. A replacement, removal or schema change would require
+/// undoing part of the already imported base, which an additive edit cannot do.
+pub(crate) fn split_delta(
+    baseline: &Arc<RegionManifest>,
+    current: &Arc<RegionManifest>,
+) -> Result<RegionManifest> {
+    let region_id = current.metadata.region_id;
+    ensure!(
+        current.metadata == baseline.metadata
+            && current.sst_format == baseline.sst_format
+            && current.append_mode == baseline.append_mode
+            && current.truncated_entry_id == baseline.truncated_entry_id
+            && current.manifest_version >= baseline.manifest_version,
+        error::InvalidRequestSnafu {
+            region_id,
+            reason: "Source metadata changed after split prepare",
+        }
+    );
+    let mut delta = empty_manifest(current.metadata.clone(), current.sst_format);
+    delta.flushed_sequence = current.flushed_sequence;
+    delta.committed_sequence = current.committed_sequence;
+    if Arc::ptr_eq(baseline, current) {
+        return Ok(delta);
+    }
+
+    delta
+        .files
+        .reserve(current.files.len().saturating_sub(baseline.files.len()));
+    for (&file_id, file) in &current.files {
+        if let Some(original) = baseline.files.get(&file_id) {
+            ensure!(
+                original == file,
+                error::InconsistentFileSnafu {
+                    file_id,
+                    reason: "SST metadata changed after split prepare",
+                }
+            );
+        } else {
+            delta.files.insert(file_id, file.clone());
+        }
+    }
+    ensure!(
+        current.files.len() - delta.files.len() == baseline.files.len(),
+        error::InvalidRequestSnafu {
+            region_id,
+            reason: "Source lost SSTs after split prepare",
+        }
+    );
+    Ok(delta)
+}
+
+fn empty_manifest(metadata: RegionMetadataRef, sst_format: FormatType) -> RegionManifest {
+    RegionManifest {
+        metadata,
+        files: HashMap::new(),
+        removed_files: RemovedFilesRecord::default(),
+        flushed_entry_id: 0,
+        flushed_sequence: 0,
+        committed_sequence: None,
+        manifest_version: 0,
+        truncated_entry_id: None,
+        compaction_time_window: None,
+        sst_format,
+        append_mode: None,
+        pending_tails: Default::default(),
+        series_indexes: Default::default(),
+        handoff_floors: Default::default(),
+    }
 }
 
 /// Remaps file references from old region manifests to new region manifests.
@@ -87,6 +159,30 @@ impl RemapManifest {
             new_manifests,
             stats,
         })
+    }
+
+    /// Both fresh targets continue the source's sequence domain, not its WAL.
+    /// A direct import can advance the frontier without flushing a WAL entry.
+    pub(crate) fn into_private_split_manifests(
+        self,
+    ) -> Result<(Arc<RegionManifest>, HashMap<RegionId, RegionManifest>)> {
+        let StagingManifests::SharedFiles {
+            source_manifest,
+            mut target_manifests,
+        } = self.into_staging_manifests()?
+        else {
+            return error::UnexpectedSnafu {
+                reason: "Private split requires one shared source inventory",
+            }
+            .fail();
+        };
+        let frontier = source_manifest
+            .flushed_sequence
+            .max(source_manifest.committed_sequence.unwrap_or_default());
+        for target in target_manifests.values_mut() {
+            target.committed_sequence = Some(frontier);
+        }
+        Ok((source_manifest, target_manifests))
     }
 
     /// Shares files when every target receives the same files and series indexes.
@@ -225,22 +321,7 @@ impl RemapManifest {
                 .context(error::SerializePartitionExprSnafu)?;
             new_metadata.set_partition_expr(Some(new_partition_expr));
 
-            let manifest = RegionManifest {
-                metadata: Arc::new(new_metadata),
-                files: HashMap::new(),
-                removed_files: RemovedFilesRecord::default(),
-                flushed_entry_id: 0,
-                flushed_sequence: 0,
-                committed_sequence: None,
-                manifest_version: 0,
-                truncated_entry_id: None,
-                compaction_time_window: None,
-                sst_format,
-                append_mode: None,
-                pending_tails: Default::default(),
-                series_indexes: Default::default(),
-                handoff_floors: Default::default(),
-            };
+            let manifest = empty_manifest(Arc::new(new_metadata), sst_format);
 
             new_manifests.insert(*region_id, manifest);
         }
@@ -751,6 +832,50 @@ mod tests {
         col(col_name)
             .gt_eq(Value::Int64(start))
             .and(col(col_name).lt(Value::Int64(end)))
+    }
+
+    #[test]
+    fn test_split_delta_requires_append_only_inventory() {
+        let source = RegionId::new(1, 0);
+        let base = Arc::new(create_manifest(source, 1, None, 1, 1));
+        let original = *base.files.keys().next().unwrap();
+        assert!(split_delta(&base, &base).unwrap().files.is_empty());
+
+        let mut current = base.clone();
+        let added = FileId::random();
+        let next = Arc::make_mut(&mut current);
+        next.manifest_version += 1;
+        next.flushed_entry_id = 2;
+        next.flushed_sequence = 5;
+        next.committed_sequence = Some(7);
+        next.files
+            .insert(added, create_file_meta(source, added, None).into());
+        let delta = split_delta(&base, &current).unwrap();
+        assert_eq!(0, delta.flushed_entry_id);
+        assert_eq!(5, delta.flushed_sequence);
+        assert_eq!(Some(7), delta.committed_sequence);
+        assert_eq!(
+            delta.files,
+            HashMap::from([(added, current.files[&added].clone())])
+        );
+
+        let next = Arc::make_mut(&mut current);
+        next.files
+            .get_mut(&original)
+            .unwrap()
+            .make_mut()
+            .index_version += 1;
+        assert!(matches!(
+            split_delta(&base, &current),
+            Err(Error::InconsistentFile { file_id, .. }) if file_id == original
+        ));
+
+        // Removing one file and adding another preserves the count, not the inventory.
+        Arc::make_mut(&mut current).files.remove(&original);
+        assert!(matches!(
+            split_delta(&base, &current),
+            Err(Error::InvalidRequest { .. })
+        ));
     }
 
     #[test]

@@ -1077,6 +1077,7 @@ impl DefaultSstMerger {
                     primary_key_min,
                     primary_key_max,
                     preserve_row_sequence: sequence_metadata.exact_sequence_trusted,
+                    inherits_source_sequence: false,
                     dedup_marker_trusted: sst_info
                         .file_metadata
                         .as_deref()

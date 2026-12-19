@@ -35,6 +35,44 @@ pub struct ProcedureMeta {
     pub procedure_id: ProcedureId,
 }
 
+/// The result observed by the parent, which may have lost contact with the child.
+pub(crate) enum GroupOutcome {
+    Succeeded,
+    Failed(String),
+    Unknown,
+}
+
+/// Waits for one live group, preserving the underlying cause of a failure.
+pub(crate) async fn wait_for_group(
+    ctx: &ProcedureContext,
+    procedure_id: ProcedureId,
+    group_id: GroupId,
+) -> Result<GroupOutcome> {
+    let Some(mut receiver) = ctx
+        .provider
+        .procedure_state_receiver(procedure_id)
+        .await
+        .context(RepartitionSubprocedureStateReceiverSnafu { procedure_id })?
+    else {
+        error!(
+            "failed to get procedure state receiver, procedure_id: {}, group_id: {}",
+            procedure_id, group_id
+        );
+        return Ok(GroupOutcome::Unknown);
+    };
+
+    match watcher::wait(&mut receiver).await {
+        Ok(_) => Ok(GroupOutcome::Succeeded),
+        Err(e) => {
+            error!(e; "failed to wait for repartition subprocedure, procedure_id: {}, group_id: {}", procedure_id, group_id);
+            Ok(GroupOutcome::Failed(format!(
+                "group {group_id}: {}",
+                describe_cause(&e)
+            )))
+        }
+    }
+}
+
 /// State for collecting results from dispatched sub-procedures.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Collect {
@@ -74,30 +112,19 @@ impl State for Collect {
     ) -> Result<(Box<dyn State>, Status)> {
         let table_id = ctx.persistent_ctx.table_id;
         for procedure_meta in self.inflight_procedures.iter() {
-            let procedure_id = procedure_meta.procedure_id;
-            let group_id = procedure_meta.group_id;
-            let Some(mut receiver) = procedure_ctx
-                .provider
-                .procedure_state_receiver(procedure_id)
-                .await
-                .context(RepartitionSubprocedureStateReceiverSnafu { procedure_id })?
-            else {
-                error!(
-                    "failed to get procedure state receiver, procedure_id: {}, group_id: {}",
-                    procedure_id, group_id
-                );
-                self.unknown_procedures.push(*procedure_meta);
-                continue;
-            };
-
-            match watcher::wait(&mut receiver).await {
-                Ok(_) => self.succeeded_procedures.push(*procedure_meta),
-                Err(e) => {
-                    error!(e; "failed to wait for repartition subprocedure, procedure_id: {}, group_id: {}", procedure_id, group_id);
+            match wait_for_group(
+                procedure_ctx,
+                procedure_meta.procedure_id,
+                procedure_meta.group_id,
+            )
+            .await?
+            {
+                GroupOutcome::Succeeded => self.succeeded_procedures.push(*procedure_meta),
+                GroupOutcome::Failed(reason) => {
                     self.failed_procedures.push(*procedure_meta);
-                    self.failed_procedure_errors
-                        .push(format!("group {group_id}: {}", describe_cause(&e)));
+                    self.failed_procedure_errors.push(reason);
                 }
+                GroupOutcome::Unknown => self.unknown_procedures.push(*procedure_meta),
             }
         }
 

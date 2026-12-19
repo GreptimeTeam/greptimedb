@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use serde_json::json;
+use store_api::storage::RegionId;
 
 use crate::manifest::action::{RegionCheckpoint, RegionMetaAction, RegionMetaActionList};
 use crate::sst::file::FileMeta;
@@ -62,6 +63,38 @@ fn test_file_only_manifest_compatibility() {
             "level {level}"
         );
     }
+}
+
+#[test]
+fn test_private_split_sequence_domain_compatibility() {
+    let target = RegionId::new(1, 2);
+    let legacy = RegionMetaActionList::decode(EDIT.as_bytes()).unwrap();
+    let RegionMetaAction::Edit(edit) = &legacy.actions[0] else {
+        panic!("expected edit");
+    };
+    let legacy_file = &edit.files_to_add[0];
+    assert!(!legacy_file.uses_local_sequence(target));
+    assert!(
+        serde_json::to_value(legacy_file)
+            .unwrap()
+            .get("inherits_source_sequence")
+            .is_none()
+    );
+
+    let actions = RegionMetaActionList::decode(include_bytes!(
+        "../../../../../tests/compatibility/manifest/region_edit/private-split.json"
+    ))
+    .unwrap();
+    let reopened = RegionMetaActionList::decode(&actions.encode().unwrap()).unwrap();
+    let RegionMetaAction::Edit(edit) = &reopened.actions[0] else {
+        panic!("expected edit");
+    };
+    let local = &edit.files_to_add[0];
+    let imported = &edit.files_to_add[1];
+    assert!(local.uses_local_sequence(target));
+    assert!(!local.is_effective_target_sequence_trusted(target));
+    assert!(!imported.uses_local_sequence(target));
+    assert!(imported.is_effective_target_sequence_trusted(target));
 }
 
 #[test]
