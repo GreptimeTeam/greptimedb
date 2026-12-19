@@ -44,11 +44,13 @@ pub(crate) fn write_row_count(request: &RegionRequest) -> usize {
             .filter_map(|request| request.rows.as_ref())
             .map(|rows| rows.rows.len())
             .sum(),
-        // The record-batch header length is the payload's row count, so the payload is not
-        // decoded. Bulk insert headers may be reused from the incoming FlightData or
-        // re-encoded when partitioning rewrites the batch. Storage rejects a header that is
-        // unparsable, is not a RecordBatch, or has a negative length, so this 0 fallback does
-        // not turn a successful write into zero rows.
+        // The record-batch header length is the payload's row count, so the payload is not decoded.
+        // Bulk insert headers may be reused from incoming FlightData or re-encoded when partitioning
+        // rewrites the batch. Unparsable and non-RecordBatch headers cannot produce a valid batch.
+        // Arrow rejects negative lengths for batches with columns, but a zero-column batch may decode
+        // with `usize::MAX` rows; storage schema validation then rejects it because the required
+        // time-index column is missing. Thus, this `0` fallback cannot turn a successful write
+        // into zero rows.
         Some(Body::BulkInsert(BulkInsertRequest {
             body: Some(bulk_insert_request::Body::ArrowIpc(data)),
             ..
