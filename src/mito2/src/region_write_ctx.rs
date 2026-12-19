@@ -566,8 +566,8 @@ impl RegionWriteCtx {
     }
 }
 
-/// Takes the mutations that have rows. Their notifiers stay in the context until all writes
-/// complete.
+/// Takes the mutations out of the context and extracts their key values. The notifiers stay in the
+/// context until all writes complete.
 fn take_mutations<'a>(
     metadata: &'a RegionMetadataRef,
     wal_mutations: &mut Vec<Mutation>,
@@ -1335,9 +1335,8 @@ mod tests {
         Bulk,
     }
 
-    fn last_non_null_ctx() -> RegionWriteCtx {
+    fn last_non_null_region() -> VersionControlRef {
         let metadata = metadata_for_test();
-        let region_id = metadata.region_id;
         let builder = Arc::new(MergingMemtableBuilder);
         let mutable = TimePartitions::new(metadata.clone(), builder, 0, None);
         let options = RegionOptions {
@@ -1347,9 +1346,14 @@ mod tests {
         let version = VersionBuilder::new(metadata, mutable)
             .options(options)
             .build();
+        Arc::new(VersionControl::new(version))
+    }
+
+    fn ctx_of(region: &VersionControlRef) -> RegionWriteCtx {
+        let region_id = region.current().version.metadata.region_id;
         RegionWriteCtx::new(
             region_id,
-            &Arc::new(VersionControl::new(version)),
+            region,
             Provider::raft_engine_provider(region_id.as_u64()),
             None,
             WriteSource::Request,
@@ -1418,7 +1422,12 @@ mod tests {
             [Via::Bulk, Via::Wal, Via::Bulk],
             [Via::Bulk, Via::Bulk, Via::Bulk],
         ] {
-            let mut ctx = last_non_null_ctx();
+            let region = last_non_null_region();
+            let mut ctx = ctx_of(&region);
+            let _waiter = push_value(&mut ctx, Via::Wal, Some(0.0));
+            ctx.write_memtables().await;
+
+            let mut ctx = ctx_of(&region);
             let values = [Some(1.0), Some(2.0), None];
             let waiters = vias
                 .into_iter()
@@ -1428,7 +1437,7 @@ mod tests {
             ctx.write_memtables().await;
             assert_eq!(Some(2.0), merged_value(&ctx), "{vias:?}");
             assert_eq!(3, ctx.put_num);
-            assert_eq!(3, ctx.version_control.committed_sequence());
+            assert_eq!(4, region.committed_sequence());
             drop(ctx);
             for waiter in waiters {
                 assert_eq!(1, waiter.await.unwrap().unwrap());
@@ -1438,7 +1447,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_failed_last_non_null_write_leaves_the_others() {
-        let mut ctx = last_non_null_ctx();
+        let mut ctx = ctx_of(&last_non_null_region());
         let waiters = [
             (Via::Wal, 1.0),
             (Via::Bulk, 2.0),
@@ -1469,7 +1478,7 @@ mod tests {
     #[test]
     fn test_only_last_non_null_batches_need_sequence_order() {
         for via in [Via::Wal, Via::SkipWal, Via::Bulk] {
-            let mut ctx = last_non_null_ctx();
+            let mut ctx = ctx_of(&last_non_null_region());
             let _first = push_value(&mut ctx, via, None);
             assert!(!ctx.needs_sequence_order(), "{via:?}");
             let _second = push_value(&mut ctx, via, None);
