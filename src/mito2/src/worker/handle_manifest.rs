@@ -454,7 +454,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
         };
 
-        if matches!(kind, RegionEditKind::Ingest { .. }) && edit.files_to_add.is_empty() {
+        if matches!(
+            kind,
+            RegionEditKind::Ingest { .. } | RegionEditKind::NarthexGroup { .. }
+        ) && edit.files_to_add.is_empty()
+        {
             waiters.reply_with(|| Ok(()));
             return RegionEditDispatch::Completed;
         }
@@ -1020,9 +1024,12 @@ fn prepare_region_edit(
 ) -> Result<u64> {
     let external = match kind {
         RegionEditKind::Import { external } => external,
-        RegionEditKind::Ingest { .. } => true,
+        RegionEditKind::Ingest { .. } | RegionEditKind::NarthexGroup { .. } => true,
     };
-    let is_ingest = matches!(kind, RegionEditKind::Ingest { .. });
+    let is_ingest = matches!(
+        kind,
+        RegionEditKind::Ingest { .. } | RegionEditKind::NarthexGroup { .. }
+    );
     let region_id = region.region_id;
     region.version().options.validate_file_formats(
         region_id,
@@ -1033,6 +1040,9 @@ fn prepare_region_edit(
     // The worker checks the current routing version before publishing new files.
     let ingest_scope = match kind {
         RegionEditKind::Ingest {
+            partition_expr_version,
+        }
+        | RegionEditKind::NarthexGroup {
             partition_expr_version,
         } => {
             region.check_partition_expr_version(Some(partition_expr_version))?;
@@ -1054,6 +1064,61 @@ fn prepare_region_edit(
     if is_ingest {
         for index in &mut edit.series_indexes_to_add {
             index.make_mut().partition_expr = ingest_scope.clone();
+        }
+    }
+    if matches!(kind, RegionEditKind::NarthexGroup { .. }) {
+        // Check the entire group here, serialized with other manifest edits.
+        // The ordinary ingest path filters already-visible sample IDs individually.
+        let index = &edit.series_indexes_to_add[0];
+        let ssts = &current.version.ssts;
+        let mut visible = 0;
+        for handle in ssts
+            .levels()
+            .iter()
+            .flat_map(|l| l.files.values())
+            .chain(ssts.series_indexes().values())
+        {
+            let old = handle.meta_ref();
+            let expected = edit
+                .files_to_add
+                .iter()
+                .chain(&edit.series_indexes_to_add)
+                .find(|f| f.file_id == old.file_id);
+            if let Some(f) = expected {
+                snafu::ensure!(
+                    old.region_id == f.region_id
+                        && old.format == f.format
+                        && old.time_range == f.time_range
+                        && old.num_rows == f.num_rows
+                        && old.num_series == f.num_series
+                        && old.file_size == f.file_size,
+                    crate::error::InvalidRequestSnafu {
+                        region_id,
+                        reason: "conflicting Narthex file ID"
+                    }
+                );
+                visible += 1;
+            } else {
+                snafu::ensure!(
+                    !file::overlaps(&index.time_range, &old.time_range),
+                    crate::error::InvalidRequestSnafu {
+                        region_id,
+                        reason: "overlapping Narthex group"
+                    }
+                );
+            }
+        }
+        if visible != 0 {
+            snafu::ensure!(
+                visible == edit.files_to_add.len() + 1,
+                crate::error::InvalidRequestSnafu {
+                    region_id,
+                    reason: "partially visible Narthex group"
+                }
+            );
+            edit.files_to_add.clear();
+            edit.series_indexes_to_add.clear();
+            return Ok(0);
         }
     }
     // Single-file edits need no allocation for duplicate detection.

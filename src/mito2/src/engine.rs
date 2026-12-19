@@ -740,6 +740,64 @@ impl MitoEngine {
             .await
     }
 
+    /// Atomically ingest disjoint time windows under a single series index.
+    /// Callers must verify exact union coverage before uploading. Identical retries
+    /// succeed while the whole group is visible. Rewrites require reconciliation.
+    pub async fn ingest_narthex_group(
+        &self,
+        region_id: RegionId,
+        samples: Vec<FileMeta>,
+        index: FileMeta,
+        partition_expr_version: u64,
+    ) -> Result<()> {
+        use crate::sst::file::FileFormat;
+        let mut ids = HashSet::new();
+        ensure!(
+            matches!(index.format, FileFormat::NarthexSeriesIndex(_))
+                && index.num_rows == index.num_series
+                && samples.first().map(|f| f.time_range.0) == Some(index.time_range.0)
+                && samples.last().map(|f| f.time_range.1) == Some(index.time_range.1)
+                && samples
+                    .windows(2)
+                    .all(|w| w[0].time_range.1 < w[1].time_range.0)
+                && samples
+                    .iter()
+                    .all(|f| matches!(f.format, FileFormat::NarthexSamples(_))
+                        && f.num_series <= index.num_series)
+                && index.num_series
+                    <= samples
+                        .iter()
+                        .map(|f| f.num_series)
+                        .fold(0u64, u64::saturating_add)
+                && samples
+                    .iter()
+                    .chain([&index])
+                    .all(|f| f.region_id == region_id
+                        && ids.insert(f.file_id)
+                        && f.time_range.0 <= f.time_range.1
+                        && f.file_size > 0
+                        && f.num_series > 0
+                        && f.num_rows >= f.num_series),
+            InvalidRequestSnafu {
+                region_id,
+                reason: "invalid Narthex group ownership, IDs, counts or bounds"
+            }
+        );
+        let edit = RegionEdit {
+            files_to_add: samples.into_iter().map(Into::into).collect(),
+            series_indexes_to_add: vec![index.into()],
+            ..Default::default()
+        };
+        self.edit_region_with_kind(
+            region_id,
+            edit,
+            RegionEditKind::NarthexGroup {
+                partition_expr_version,
+            },
+        )
+        .await
+    }
+
     async fn ingest_edit(
         &self,
         region_id: RegionId,
@@ -776,7 +834,9 @@ impl MitoEngine {
 
         let (tx, rx) = oneshot::channel();
         let preload = match kind {
-            RegionEditKind::Ingest { .. } => *PRELOAD_SST_ON_INGEST,
+            RegionEditKind::NarthexGroup { .. } | RegionEditKind::Ingest { .. } => {
+                *PRELOAD_SST_ON_INGEST
+            }
             RegionEditKind::Import { .. } => true,
         };
         let mut request = RegionEditRequest::new(region_id, edit, preload, tx);

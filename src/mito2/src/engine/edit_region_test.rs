@@ -2776,6 +2776,68 @@ async fn test_ingest_ssts_write_statistics() {
 }
 
 #[tokio::test]
+async fn narthex_group_retry_is_all_or_nothing() {
+    use common_time::Timestamp;
+    use store_api::storage::FileId;
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            id,
+            RegionRequest::Create(crate::test_util::sparse_metric_create_request("narthex")),
+        )
+        .await
+        .unwrap();
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/compatibility/manifest/narthex/delta.json"
+    ))
+    .unwrap();
+    let edit = &fixture["actions"][0]["Edit"];
+    let mut sample: FileMeta = serde_json::from_value(edit["files_to_add"][0].clone()).unwrap();
+    let mut index: FileMeta =
+        serde_json::from_value(edit["series_indexes_to_add"][0].clone()).unwrap();
+    sample.region_id = id;
+    sample.num_series = 1;
+    sample.num_rows = 2;
+    index.region_id = id;
+    index.num_series = 1;
+    index.num_rows = 1;
+    let ts = Timestamp::new_millisecond;
+    index.time_range = (ts(0), ts(119));
+    let mut files: Vec<_> = (0..60)
+        .map(|i| FileMeta {
+            file_id: FileId::random(),
+            time_range: (ts(i * 2), ts(i * 2 + 1)),
+            ..sample.clone()
+        })
+        .collect();
+    let region = engine.get_region(id).unwrap();
+    engine
+        .ingest_narthex_group(id, files.clone(), index.clone(), 0)
+        .await
+        .unwrap();
+    let first = region.manifest_ctx.manifest().await;
+    assert_eq!(first.files.len(), 60);
+    assert_eq!(first.series_indexes.len(), 1);
+    engine
+        .ingest_narthex_group(id, files.clone(), index.clone(), 0)
+        .await
+        .unwrap();
+    files[1].file_id = FileId::random();
+    assert!(
+        engine
+            .ingest_narthex_group(id, files, index, 0)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        first.manifest_version,
+        region.manifest_ctx.manifest().await.manifest_version
+    );
+}
+
+#[tokio::test]
 async fn test_retry_narthex_ingest_after_series_index_removal() {
     let mut env = TestEnv::new().await;
     let engine = env.create_engine(MitoConfig::default()).await;
