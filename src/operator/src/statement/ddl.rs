@@ -130,7 +130,8 @@ use crate::expr_helper::{self, RepartitionRequest, RepartitionSource};
 use crate::statement::StatementExecutor;
 pub use crate::statement::partition::parse_partitions;
 use crate::statement::partition::{
-    catalog_columns, create_partitions_stmt, prepare_table_partitions, validate_logical_create,
+    catalog_columns, create_partitions_stmt, prepare_table_partitions, validate_create_like,
+    validate_logical_create,
 };
 use crate::utils::{to_executor_context, to_executor_context_with_origin_frontend};
 
@@ -527,12 +528,12 @@ impl StatementExecutor {
 
         let quote_style = ctx.quote_style();
         let mut table_info = table_ref.table_info();
-        let partitions = create_partitions_stmt(&mut table_info, &partition_info.partitions)?
-            .filter(|p| !p.column_list.is_empty())
-            .map(|mut p| {
-                p.set_quote(quote_style);
-                p
-            });
+        let mut partitions = create_partitions_stmt(&mut table_info, &partition_info.partitions)?
+            .filter(|p| !p.column_list.is_empty());
+        if let Some(partitions) = &mut partitions {
+            validate_create_like(&table_info, partitions)?;
+            partitions.set_quote(quote_style);
+        }
         let mut create_stmt = create_table_stmt(&table_info, schema_options, quote_style)
             .context(error::ParseQuerySnafu)?;
         create_stmt.name = stmt.table_name;
@@ -4398,6 +4399,17 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
             }
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn test_parse_partitions_missing_column() {
+        let create = create_expr_from_sql("CREATE TABLE t (ts TIMESTAMP TIME INDEX, val DOUBLE)");
+        let partitions = Partitions {
+            column_list: vec![Ident::new("missing")],
+            exprs: vec![],
+        };
+        let err = parse_partitions(&create, Some(partitions), &QueryContext::arc()).unwrap_err();
+        assert!(matches!(err, error::Error::ColumnNotFound { msg, .. } if msg == "missing"));
     }
 
     #[test]
