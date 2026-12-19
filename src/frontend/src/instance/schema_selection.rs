@@ -197,13 +197,13 @@ fn classify_statement_database_scope(
             classify_statement_database_scope(&explain.statement, query_ctx)
         }
         Statement::ShowTables(show) => {
-            explicit_optional_database(show.database.as_deref(), query_ctx)
+            explicit_optional_database(show.database.as_ref().map(|d| d.value.as_str()), query_ctx)
         }
         Statement::ShowTableStatus(show) => {
-            explicit_optional_database(show.database.as_deref(), query_ctx)
+            explicit_optional_database(show.database.as_ref().map(|d| d.value.as_str()), query_ctx)
         }
         Statement::ShowViews(show) => {
-            explicit_optional_database(show.database.as_deref(), query_ctx)
+            explicit_optional_database(show.database.as_ref().map(|d| d.value.as_str()), query_ctx)
         }
         Statement::CreateDatabase(create) => explicit_database_name(&create.name, query_ctx),
         Statement::AlterDatabase(alter) => explicit_database_name(alter.database_name(), query_ctx),

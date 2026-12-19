@@ -423,7 +423,7 @@ pub async fn show_columns_dataframe(
     query_ctx: QueryContextRef,
 ) -> Result<DataFrame> {
     let schema_name = if let Some(database) = &stmt.database {
-        database.clone()
+        database.value.clone()
     } else {
         query_ctx.current_schema()
     };
@@ -454,7 +454,7 @@ pub async fn show_columns_dataframe(
     };
 
     let filters = vec![
-        col(columns::TABLE_NAME).eq(lit(&stmt.table)),
+        col(columns::TABLE_NAME).eq(lit(&stmt.table.value)),
         col(columns::TABLE_SCHEMA).eq(lit(schema_name.clone())),
         col(columns::TABLE_CATALOG).eq(lit(query_ctx.current_catalog())),
     ];
@@ -495,7 +495,7 @@ pub async fn show_index_dataframe(
     query_ctx: QueryContextRef,
 ) -> Result<DataFrame> {
     let schema_name = if let Some(database) = &stmt.database {
-        database.clone()
+        database.value.clone()
     } else {
         query_ctx.current_schema()
     };
@@ -537,7 +537,7 @@ pub async fn show_index_dataframe(
     ];
 
     let filters = vec![
-        col(statistics::TABLE_NAME).eq(lit(&stmt.table)),
+        col(statistics::TABLE_NAME).eq(lit(&stmt.table.value)),
         col(statistics::TABLE_SCHEMA).eq(lit(schema_name.clone())),
     ];
     let like_field = None;
@@ -580,13 +580,13 @@ pub async fn show_region_dataframe(
     query_ctx: QueryContextRef,
 ) -> Result<DataFrame> {
     let schema_name = if let Some(database) = &stmt.database {
-        database.clone()
+        database.value.clone()
     } else {
         query_ctx.current_schema()
     };
 
     let filters = vec![
-        col(region_peers::TABLE_NAME).eq(lit(&stmt.table)),
+        col(region_peers::TABLE_NAME).eq(lit(&stmt.table.value)),
         col(region_peers::TABLE_SCHEMA).eq(lit(schema_name.clone())),
         col(region_peers::TABLE_CATALOG).eq(lit(query_ctx.current_catalog())),
     ];
@@ -637,7 +637,7 @@ pub async fn show_tables_dataframe(
     query_ctx: QueryContextRef,
 ) -> Result<DataFrame> {
     let schema_name = if let Some(database) = &stmt.database {
-        database.clone()
+        database.value.clone()
     } else {
         query_ctx.current_schema()
     };
@@ -705,7 +705,7 @@ pub async fn show_table_status_dataframe(
     query_ctx: QueryContextRef,
 ) -> Result<DataFrame> {
     let schema_name = if let Some(database) = &stmt.database {
-        database.clone()
+        database.value.clone()
     } else {
         query_ctx.current_schema()
     };
@@ -1188,7 +1188,7 @@ pub async fn show_views_dataframe(
     query_ctx: QueryContextRef,
 ) -> Result<DataFrame> {
     let schema_name = if let Some(database) = &stmt.database {
-        database.clone()
+        database.value.clone()
     } else {
         query_ctx.current_schema()
     };
