@@ -39,6 +39,7 @@ use store_api::region_request::{
 };
 use store_api::storage::RegionId;
 use tokio::sync::oneshot;
+use tokio::sync::oneshot::error::TryRecvError;
 use tokio::task::JoinHandle;
 
 use crate::config::MitoConfig;
@@ -190,6 +191,19 @@ async fn wait_drain(drain: test_hooks::ArmedHook<()>) {
         .await
         .expect("the worker never waited for its writes in flight")
         .unwrap();
+}
+
+/// Sends a request to the region's worker and returns the receiver of its result.
+async fn send_to_worker(
+    engine: &MitoEngine,
+    region: &MitoRegionRef,
+    request: RegionRequest,
+) -> oneshot::Receiver<crate::error::Result<AffectedRows>> {
+    let (region_id, metadata) = (region.region_id, region.metadata());
+    let (request, result) =
+        WorkerRequest::try_from_region_request(region_id, request, Some(metadata)).unwrap();
+    submit_to_worker(engine, region_id, request).await;
+    result
 }
 
 /// Sends a write to `region_id` and returns once the worker has submitted it and has `inflight`
@@ -443,7 +457,10 @@ async fn test_completed_writes_share_a_memtable_write() {
     let (mut tickets, mut writes) = (Vec::new(), Vec::new());
     for (i, request) in requests.into_iter().enumerate() {
         tickets.push(hold_next_ticket(&log_store));
-        writes.push(submit_write(&engine, region_id, request, i + 1).await);
+        let (paused, resume) = test_hooks::pause_after_round(&region);
+        writes.push(send_to_worker(&engine, &region, request).await);
+        assert_eq!(i + 1, wait_paused(paused).await);
+        resume.send(()).unwrap();
     }
     let size = region.region_stats.inflight_write_bytes();
     let write_wal = WRITE_STAGE_ELAPSED.with_label_values(&["write_wal"]);
@@ -457,16 +474,19 @@ async fn test_completed_writes_share_a_memtable_write() {
     }
     tokio::time::timeout(WAIT, barrier.wait_until_reached())
         .await
-        .expect("the worker never installed the bulk insert");
+        .expect("the worker never reached the bulk insert");
     // A memtable write installs the bulk inserts last.
     assert_eq!(4, region.version().memtables.num_rows());
-    assert!(writes.iter().all(|write| !write.is_finished()));
+    for write in &mut writes {
+        assert_eq!(Some(TryRecvError::Empty), write.try_recv().err());
+    }
     assert_eq!(size, region.region_stats.inflight_write_bytes());
     assert_eq!(0, region.version_control.committed_sequence());
+    assert_eq!(0, last_entry_id(&region));
     barrier.release();
 
     for (affected_rows, write) in [3, 1, 1, 2].into_iter().zip(writes) {
-        assert_eq!(affected_rows, wait_written(write).await);
+        assert_eq!(affected_rows, write.await.unwrap().unwrap());
     }
     assert_eq!((rounds + 1, batches + 4.0), applied());
     assert_eq!(wal_writes + 4, write_wal.get_sample_count());
@@ -564,6 +584,21 @@ async fn test_completed_writes_keep_their_own_results() {
             .is_err()
     );
     assert_eq!(applied_before, applied());
+
+    // Writes to two regions submitted together are one batch.
+    let skip_wal_put = |i| put_request(rows_of(&schema, build_rows(i, i + 1)), true);
+    let (paused, resume) = test_hooks::pause_after_round(&region);
+    let before = send_to_worker(&engine, &region, skip_wal_put(9)).await;
+    assert_eq!(0, wait_paused(paused).await);
+    let (rounds, batches) = applied();
+    let failing_region = engine.get_region(failing).unwrap();
+    let first = send_to_worker(&engine, &region, skip_wal_put(10)).await;
+    let second = send_to_worker(&engine, &failing_region, skip_wal_put(11)).await;
+    resume.send(()).unwrap();
+    for write in [before, first, second] {
+        assert_eq!(1, write.await.unwrap().unwrap());
+    }
+    assert_eq!((rounds + 1, batches + 1.0), applied());
 }
 
 /// Returns the number of rounds that applied writes and the number of batches they applied.

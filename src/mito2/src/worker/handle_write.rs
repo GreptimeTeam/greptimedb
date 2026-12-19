@@ -227,7 +227,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .iter()
             .flat_map(|(write, _)| &write.charge.regions)
             .any(|(region, _)| stalled.contains_key(&region.region_id));
-        let mut region_ctxs: HashMap<RegionId, RegionWriteCtx> = HashMap::new();
+        let mut region_ctxs = HashMap::new();
         let mut batches = 0;
         for (write, result) in &mut writes {
             if let Some(result) = result.take() {
@@ -243,7 +243,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 .region_ctxs
                 .retain(|_, region_ctx| !region_ctx.is_failed());
             batches += usize::from(!write.region_ctxs.is_empty());
-            for (region_id, region_ctx) in write.region_ctxs.drain() {
+            let completed = std::mem::take(&mut write.region_ctxs);
+            if region_ctxs.is_empty() {
+                region_ctxs = completed;
+                continue;
+            }
+            for (region_id, region_ctx) in completed {
                 match region_ctxs.entry(region_id) {
                     hash_map::Entry::Vacant(e) => {
                         e.insert(region_ctx);

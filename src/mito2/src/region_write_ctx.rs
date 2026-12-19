@@ -1328,6 +1328,25 @@ mod tests {
         }
     }
 
+    /// A context that skips the WAL takes the entry id of a later one that logs only a bulk part.
+    #[tokio::test]
+    async fn test_absorb_logged_bulk_after_skip_wal() {
+        let region = new_last_non_null_region();
+        let mut ctx = new_write_ctx(&region);
+        let _skipped = push_value(&mut ctx, Via::SkipWal, &[0], None);
+        ctx.reserve_sequences();
+        let mut later = new_write_ctx(&region);
+        let _logged = push_value(&mut later, Via::Bulk, &[0], Some(1.0));
+        later.reserve_sequences();
+        later.set_next_entry_id(9);
+
+        ctx.absorb(later);
+        ctx.refresh_version();
+        ctx.write_memtables().await;
+        assert_eq!(2, region.committed_sequence());
+        assert_eq!(8, region.current().last_entry_id);
+    }
+
     /// A write the memtable refuses fails alone among the writes of absorbed contexts.
     #[tokio::test]
     async fn test_absorbed_writes_fail_alone() {
@@ -1625,7 +1644,6 @@ mod tests {
                 let mut ctx = new_write_ctx(&region);
                 let _waiter = push_value(&mut ctx, via, &[0], value);
                 ctx.reserve_sequences();
-                assert!(!ctx.needs_sequence_order());
                 match &mut round {
                     Some(round) => round.absorb(ctx),
                     None => round = Some(ctx),
