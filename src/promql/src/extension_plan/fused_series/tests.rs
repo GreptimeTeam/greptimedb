@@ -2038,12 +2038,7 @@ fn zone_output_schema() -> SchemaRef {
     ]))
 }
 
-/// `rate(x[5m])` over frames that carry `zone` as well as `host`, with both in the output.
-fn zone_node() -> FusedSeries {
-    zone_node_with(rate_tree())
-}
-
-/// The same node over `tree`, so a test can stage the tree the canonical pass produces.
+/// `tree` over frames that carry `zone` as well as `host`, with both in the output.
 fn zone_node_with(tree: NativeTree) -> FusedSeries {
     let binding = binding_of(
         &tree,
@@ -3623,24 +3618,17 @@ async fn differing_raw_keys_that_close_on_one_label_set_are_refused() {
 async fn a_runtime_error_after_rows_releases_the_input() {
     let dropped = Arc::new(AtomicBool::new(false));
     let schema = frame_schema();
-    // The second series is cut off: its chunk does not close it.
-    let mut chunks = zone_chunks();
-    chunks.pop().expect("the collision stages two series");
     let samples = series_samples(1.0);
-    chunks.push(chunk_of(
-        &raw_schema(),
-        "zone-absent",
-        metric(&[(HOST, "web-1")], Some(METRIC)),
-        &times_of(&samples),
-        vec![values_of(&samples)],
-        false,
-    ));
-    let batches = frames(&chunks);
+    // The second series is cut off: its chunk does not close it.
+    let batches = frames(&[
+        series_chunk("web-1", &samples, true),
+        series_chunk("web-2", &samples, false),
+    ]);
     let source = staged(schema.clone(), {
         let dropped = Arc::clone(&dropped);
         move || Box::pin(StagedStream::new(schema.clone(), batches.clone()).dropped(&dropped))
     });
-    let mut stream = plan_of(zone_node(), source)
+    let mut stream = plan(rate_tree(), source)
         .expect("the runtime executes a rate tree")
         .execute(0, SessionContext::default().task_ctx())
         .expect("the node executes");
@@ -3651,7 +3639,7 @@ async fn a_runtime_error_after_rows_releases_the_input() {
             Some(Ok(batch)) => answered.push(batch),
             Some(Err(error)) => break error,
             None => panic!(
-                "the collision was answered instead of refused: {:?}",
+                "the truncated series was answered instead of refused: {:?}",
                 rows(&answered)
             ),
         }
@@ -5788,14 +5776,22 @@ fn physical_plan_requires_matching_source_count() {
     let zero = node
         .to_execution_plan(Vec::new())
         .expect_err("a raw-series tree cannot run with zero sources");
-    assert!(zero.to_string().contains("count") || zero.to_string().contains("source"));
+    assert!(
+        zero.to_string()
+            .contains("physical input count 0 does not match its 1 logical children"),
+        "{zero}"
+    );
 
     let source = memory_exec(Vec::new());
     let tuple = || explicit(Arc::clone(&source));
     let many = node
         .to_execution_plan(vec![tuple(), tuple()])
         .expect_err("physical input count differs from the tree's source count");
-    assert!(many.to_string().contains("source") || many.to_string().contains("input"));
+    assert!(
+        many.to_string()
+            .contains("physical input count 2 does not match its 1 logical children"),
+        "{many}"
+    );
 }
 
 /// An input that ends without a series still runs the tree, and yields no rows.
@@ -5847,6 +5843,7 @@ async fn an_upstream_error_after_rows_is_reported() {
         error.to_string().contains("the source failed"),
         "reported another error: {error}"
     );
+    assert!(!answered.is_empty(), "the closed series is answered first");
     // Still alive here: the release is the stream's, not the drop of a temporary.
     assert!(
         dropped.load(Ordering::SeqCst),
@@ -6640,9 +6637,7 @@ async fn a_later_repeated_source_enqueue_failure_releases_the_input() {
         .expect("the later enqueue fails")
         .expect_err("no output is produced before feed-all completes");
     assert!(
-        error_chain(&error).to_lowercase().contains("memory")
-            || error_chain(&error).to_lowercase().contains("reservation")
-            || error_chain(&error).to_lowercase().contains("resource"),
+        matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)),
         "the failure is the exhausted memory pool: {error}"
     );
     assert_eq!(
@@ -7252,11 +7247,13 @@ async fn disjoint_partial_state_points_across_partitions() {
     )
     .expect("a rate tree with a partial sum is executable");
 
-    for partition in 0..2 {
-        let batches = state_batches(&exec, partition).await;
-        assert!(!batches.is_empty());
-        let batch = &batches[0];
-        assert!(batch.num_rows() > 0);
+    for (partition, answered) in [(0, (0, 1)), (1, (4, 1))] {
+        let states = decode_state_batches(state_batches(&exec, partition).await).await;
+        let runs: Vec<_> = states
+            .iter()
+            .flat_map(|state| state.time().runs().map(|run| (run.position, run.len)))
+            .collect();
+        assert_eq!(vec![answered], runs, "partition {partition}");
     }
 }
 
