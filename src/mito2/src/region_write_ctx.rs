@@ -367,11 +367,15 @@ impl RegionWriteCtx {
 
     /// Consumes mutations and bulk parts and writes them into mutable memtables one by one.
     async fn write_in_sequence_order(&mut self) {
-        let _timer = (!self.bulk_parts.is_empty()).then(|| {
-            metrics::REGION_WORKER_HANDLE_WRITE_ELAPSED
-                .with_label_values(&["write_bulk"])
-                .start_timer()
-        });
+        let only_bulk = self.wal_entry.mutations.is_empty() && self.memtable_mutations.is_empty();
+        let stage = if only_bulk {
+            "write_bulk"
+        } else {
+            "write_in_sequence_order"
+        };
+        let _timer = metrics::REGION_WORKER_HANDLE_WRITE_ELAPSED
+            .with_label_values(&[stage])
+            .start_timer();
 
         enum Write {
             Mutation(KeyValues),
