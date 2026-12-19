@@ -251,37 +251,17 @@ privileged QEMU or binfmt setup, and never run an unpinned privileged image.
 
 ### 2. Build the executable for the image platform
 
-Use the collector's `expected_binary.path` and pass `expected_binary.rust_target`
-to `build_binary.sh --target` when set. A null target means the Linux host
-can build directly, so omit `--target`. Docker's server determines whether packaging needs Buildx. The OS and
-architecture running Cargo determine whether the executable needs cross-compilation.
+Use the selected package, binary, profile and features with
+`scripts/build_binary.sh` unless the user opted to reuse a binary. Pass
+`--target` with the collector's `expected_binary.rust_target` when set.
+Omit it for a native Linux build. Use `expected_binary.path` for packaging.
 
-On macOS, even an ARM Mac targeting `linux/arm64` needs a Linux toolchain.
-For `linux/amd64`, check `rustup target list --installed` in the worktree and
-`command -v x86_64-linux-gnu-gcc`. If missing, suggest
-`rustup target add x86_64-unknown-linux-gnu` and
-`brew install messense/macos-cross-toolchains/x86_64-unknown-linux-gnu`
-as applicable. Keep the existing installation approval step. If available,
-use `greptimedb-cross-compile` for GNU setup or jemalloc troubleshooting.
-
-For example, with that GNU toolchain on macOS, scope the settings to the
-build if Cargo isn't already configured:
-
-```bash
-CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
-CXX_x86_64_unknown_linux_gnu=x86_64-linux-gnu-g++ \
-AR_x86_64_unknown_linux_gnu=x86_64-linux-gnu-ar \
-RANLIB_x86_64_unknown_linux_gnu=x86_64-linux-gnu-ranlib \
-CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
-<skill-dir>/scripts/build_binary.sh \
-  --source <source-checkout> --package cmd --bin greptime --profile nightly \
-  --target x86_64-unknown-linux-gnu
-```
-
-For `linux/arm64` cross-compilation, use the corresponding AArch64 Linux
-toolchain and `--target aarch64-unknown-linux-gnu`. For Enterprise, use the
-selected package, binary and features with the same target selection.
-Use the selected profile and rebuild unless the user opted to reuse a binary.
+On macOS, Cargo needs a Linux target even when the Mac and Docker server
+share the same CPU architecture. For `linux/amd64`, follow the
+[macOS GNU cross-compilation guide](references/macos-cross-compile.md)
+for setup, the helper invocation and jemalloc troubleshooting. For
+`linux/arm64`, use an AArch64 Linux toolchain with
+`--target aarch64-unknown-linux-gnu`.
 
 Do not use a binary compiled for the host architecture in an image intended for
 another architecture. Determine the binary path from the Cargo target and
@@ -324,9 +304,11 @@ target platform per image:
   --mode local|push
 ```
 
-`--mode local` builds a native image locally or uses `docker buildx --load` for
-a non-native image. `--mode push` pushes the selected single-platform image.
-The helper never pushes in `local` mode.
+The helper compares the image platform with the Docker server platform.
+For a match it runs `docker build` and, in push mode, `docker push`.
+For example, an ARM64 Docker Desktop server building a `linux/amd64` image
+uses `docker buildx build --platform linux/amd64` with `--load` for local
+use or `--push` for registry publication. Local mode never pushes.
 
 This is intentionally a runtime image built from a precompiled binary, not a
 multi-stage Dockerfile. Ubuntu 24.04 is the runtime base image only; select one
