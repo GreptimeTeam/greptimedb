@@ -174,10 +174,7 @@ impl TlsOption {
         };
 
         // TODO(SSebo): with_client_cert_verifier if TlsMode is Required.
-        //
-        // The provider is passed explicitly instead of relying on the process-level
-        // default (vrl still compiles `ring` in as a second provider), and rustls 0.23.49
-        // deprecates `ServerConfig::builder()`.
+        // Explicit provider: see the workspace `rustls` dependency.
         let config = ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))

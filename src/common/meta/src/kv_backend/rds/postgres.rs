@@ -333,10 +333,8 @@ impl ExecutorFactory<PgClient> for PgExecutorFactory {
 /// It uses [deadpool_postgres::Pool] as the connection pool for [RdsStore].
 pub type PgStore = RdsStore<PgClient, PgExecutorFactory, PgSqlTemplateSet>;
 
-/// Creates a PostgreSQL TLS connector based on the provided configuration.
-///
-/// Starts a `ClientConfig` with the aws-lc-rs crypto provider instead of the
-/// process-level default; rustls 0.23.49 deprecates `ClientConfig::builder()`.
+/// Starts a `ClientConfig` with an explicit crypto provider (see the workspace
+/// `rustls` dependency).
 fn client_config_builder() -> Result<ConfigBuilder<ClientConfig, WantsVerifier>> {
     ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
@@ -348,6 +346,8 @@ fn client_config_builder() -> Result<ConfigBuilder<ClientConfig, WantsVerifier>>
         })
 }
 
+/// Creates a PostgreSQL TLS connector based on the provided configuration.
+///
 /// This function creates a rustls-based TLS connector for PostgreSQL connections,
 /// following PostgreSQL's TLS mode specifications exactly:
 ///

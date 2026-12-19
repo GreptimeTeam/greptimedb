@@ -141,8 +141,8 @@ pub struct KafkaClientTls {
 }
 
 impl KafkaClientTls {
-    /// Builds the [`ClientConfig`] with the aws-lc-rs crypto provider instead of the
-    /// process-level default; rustls 0.23.49 deprecates `ClientConfig::builder()`.
+    /// Builds the [`ClientConfig`] with an explicit crypto provider (see the
+    /// workspace `rustls` dependency).
     pub async fn to_tls_config(&self) -> Result<Arc<ClientConfig>> {
         let builder = ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
