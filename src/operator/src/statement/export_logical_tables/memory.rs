@@ -562,7 +562,7 @@ struct ByteBudget {
     used: AtomicUsize,
     /// Serves waiting requests in order. Only its holder waits for `released`.
     queue: Mutex<()>,
-    /// Requests that wait for `queue` or for free bytes.
+    /// Requests that are trying to get bytes or wait for them.
     waiting: AtomicUsize,
     released: Notify,
 }
@@ -594,13 +594,14 @@ impl ByteBudget {
         );
         let mut charge = ByteCharge::empty(self);
         // Callers spill when this has to wait, so it must not wait for its turn while
-        // there are free bytes that no other request needs.
-        if self.waiting.load(Ordering::Acquire) == 0 && charge.try_resize(bytes) {
+        // there are free bytes that no other request needs. It counts as waiting before it
+        // tries, so that later requests queue for bytes that are released in between.
+        let (_waiting, is_first) = WaitingGuard::new(&self.waiting);
+        if is_first && charge.try_resize(bytes) {
             check_cancelled(token)?;
             return Ok(charge);
         }
         let acquire = async {
-            let _waiting = Waiting::new(&self.waiting);
             let _turn = self.queue.lock().await;
             while !charge.try_resize(bytes) {
                 self.released.notified().await;
@@ -648,16 +649,17 @@ impl ByteBudget {
 }
 
 /// Counts a request until it ends or is cancelled.
-struct Waiting<'a>(&'a AtomicUsize);
+struct WaitingGuard<'a>(&'a AtomicUsize);
 
-impl<'a> Waiting<'a> {
-    fn new(requests: &'a AtomicUsize) -> Self {
-        requests.fetch_add(1, Ordering::AcqRel);
-        Self(requests)
+impl<'a> WaitingGuard<'a> {
+    /// Also returns whether no other request is counted.
+    fn new(requests: &'a AtomicUsize) -> (Self, bool) {
+        let others = requests.fetch_add(1, Ordering::AcqRel);
+        (Self(requests), others == 0)
     }
 }
 
-impl Drop for Waiting<'_> {
+impl Drop for WaitingGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
@@ -1159,7 +1161,11 @@ mod tests {
         let turn = memory.batches.queue.lock().await;
         let next = futures::poll!(Box::pin(memory.admit_batch(size, &token)));
         assert!(matches!(next, std::task::Poll::Ready(Ok(_))));
-        drop((turn, next, small, first));
+        // A request that is counted but not in the queue yet keeps later ones from it.
+        let (waiting, _) = WaitingGuard::new(&memory.batches.waiting);
+        let mut late = Box::pin(memory.admit_batch(size, &token));
+        assert!(futures::poll!(&mut late).is_pending());
+        drop((waiting, late, turn, next, small, first));
         assert_eq!(memory.in_use().0, 0);
     }
 
