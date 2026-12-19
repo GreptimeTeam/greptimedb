@@ -73,7 +73,9 @@ use uuid::Uuid;
 
 pub use self::registration::wait_for_datanode_registration;
 pub use self::transport::DatanodeRpcStats;
-use crate::cluster::transport::{ActiveDoGet, build_datanode_clients, create_datanode_client};
+use crate::cluster::transport::{
+    ActiveDoGet, build_datanode_clients, create_datanode_client, create_offline_client,
+};
 use crate::test_util::{
     self, FileDirGuard, StorageType, TestGuard, create_datanode_opts,
     create_tmp_dir_and_datanode_opts,
@@ -121,6 +123,13 @@ pub struct GreptimeDbCluster {
 impl GreptimeDbCluster {
     pub fn fe_instance(&self) -> &Arc<FeInstance> {
         &self.frontend.instance
+    }
+
+    fn datanode_options(&self, node_id: DatanodeId) -> &DatanodeOptions {
+        self.datanode_options
+            .iter()
+            .find(|options| options.node_id == Some(node_id))
+            .unwrap()
     }
 
     /// The stats of the network address of the datanode `datanode_id`, if the cluster serves the
@@ -232,6 +241,7 @@ pub struct GreptimeDbClusterBuilder {
     frontend_real_datanode_grpc: bool,
     query_options: query::options::QueryOptions,
     otlp_store_exemplars: bool,
+    region_failover: bool,
 }
 
 impl GreptimeDbClusterBuilder {
@@ -278,7 +288,16 @@ impl GreptimeDbClusterBuilder {
             frontend_real_datanode_grpc: false,
             query_options: query::options::QueryOptions::default(),
             otlp_store_exemplars: false,
+            region_failover: false,
         }
+    }
+
+    /// Enables region failover with the default failure detector, which starts right away instead
+    /// of after the default initialization delay.
+    #[must_use]
+    pub fn with_region_failover(mut self) -> Self {
+        self.region_failover = true;
+        self
     }
 
     /// Enables or disables OTLP exemplar persistence for frontends in this cluster.
@@ -456,6 +475,8 @@ impl GreptimeDbClusterBuilder {
             },
             gc: self.metasrv_gc_config.clone(),
             event_recorder: self.event_recorder_options.clone(),
+            enable_region_failover: self.region_failover,
+            region_failure_detector_initialization_delay: Duration::ZERO,
             ..Default::default()
         };
 
@@ -561,12 +582,29 @@ impl GreptimeDbClusterBuilder {
         let mut old = cluster.datanode_instances.remove(&node_id).unwrap();
         old.shutdown().await.unwrap();
         drop(old);
-        let options = cluster
-            .datanode_options
-            .iter()
-            .find(|options| options.node_id == Some(node_id))
-            .unwrap()
-            .clone();
+        self.start_datanode(cluster, node_id).await;
+    }
+
+    /// Takes one in-process datanode offline: new requests to it fail to connect. Returns the
+    /// datanode, which the caller has to stop.
+    pub async fn disconnect_datanode(
+        &self,
+        cluster: &mut GreptimeDbCluster,
+        node_id: DatanodeId,
+    ) -> Datanode {
+        assert!(!self.real_datanode_grpc_addr);
+        let addr = cluster.datanode_options(node_id).grpc.server_addr.clone();
+        let client = create_offline_client(&addr);
+        cluster
+            .datanode_clients
+            .insert_client(Peer::new(node_id, addr), client)
+            .await;
+        cluster.datanode_instances.remove(&node_id).unwrap()
+    }
+
+    /// Starts a datanode that is offline and connects the shared client pool to it.
+    pub async fn start_datanode(&self, cluster: &mut GreptimeDbCluster, node_id: DatanodeId) {
+        let options = cluster.datanode_options(node_id).clone();
         let instance = self
             .create_datanode(options.clone(), cluster.metasrv_connection.clone())
             .await;
