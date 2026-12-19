@@ -3731,7 +3731,7 @@ mod tests {
     }
 
     #[test]
-    fn range_query_identity_uses_source_from_the_statement_across_sliding_windows() {
+    fn range_query_identity_uses_all_source_pairs_across_sliding_windows() {
         let mut query = metric_range_query("sum(rate(cpu[5m]))");
         let stmt = EvalStmt {
             expr: promql_parser::parser::parse(&query.query).unwrap(),
@@ -3742,51 +3742,64 @@ mod tests {
         };
         let context = test_query_ctx(1);
         let plan = LogicalPlanBuilder::empty(false).build().unwrap();
+        let sources = vec![
+            ("cpu".to_string(), CPU_TABLE_ID),
+            ("memory".to_string(), CPU_TABLE_ID + 1),
+        ];
         let first =
-            Instance::range_query_identity(&query, &stmt, None, &plan, &context, CPU_TABLE_ID)
-                .expect("the expression names one admitted table");
-        assert_eq!(first.source_table, "cpu");
-        assert_eq!(first.table_id, CPU_TABLE_ID);
+            Instance::range_query_identity(&query, &stmt, None, &plan, &context, sources.clone())
+                .expect("every source table pair is part of the identity");
+        assert_eq!(first.source_tables, sources);
 
         query.start = "36300".to_string();
         query.end = "38040".to_string();
         let mut sliding = stmt.clone();
         sliding.start += Duration::from_secs(300);
         sliding.end += Duration::from_secs(300);
-        let second =
-            Instance::range_query_identity(&query, &sliding, None, &plan, &context, CPU_TABLE_ID)
-                .expect("the sliding expression names the same table");
+        let second = Instance::range_query_identity(
+            &query,
+            &sliding,
+            None,
+            &plan,
+            &context,
+            sources.clone(),
+        )
+        .expect("the sliding expression names the same sources");
         assert_eq!(first, second);
-        assert_eq!(second.source_table, "cpu");
-
-        // The statement expression, not the original query text, is authoritative.
-        sliding.expr = promql_parser::parser::parse("sum(rate(memory[5m]))").unwrap();
-        let other =
-            Instance::range_query_identity(&query, &sliding, None, &plan, &context, CPU_TABLE_ID)
-                .expect("the statement names a table");
-        assert_eq!(other.source_table, "memory");
-        assert_ne!(first, other);
     }
 
-    #[test]
-    fn range_query_identity_bypasses_when_the_source_is_unknown() {
+    #[tokio::test]
+    async fn rollup_sources_resolve_and_bypass_unknown_ones() -> TestResult<()> {
+        let instance = metric_instance(None).await?;
         let context = test_query_ctx(1);
-        let plan = LogicalPlanBuilder::empty(false).build().unwrap();
-        for text in ["cpu + memory", "avg(cpu)", "{host=\"a\"}"] {
-            let query = metric_range_query(text);
-            let stmt = EvalStmt {
-                expr: promql_parser::parser::parse(text).unwrap(),
-                start: std::time::UNIX_EPOCH,
-                end: std::time::UNIX_EPOCH + Duration::from_secs(300),
-                interval: Duration::from_secs(60),
-                lookback_delta: Duration::from_secs(60),
-            };
+        let stmt = |text: &str| EvalStmt {
+            expr: promql_parser::parser::parse(text).unwrap(),
+            start: std::time::UNIX_EPOCH,
+            end: std::time::UNIX_EPOCH + Duration::from_secs(300),
+            interval: Duration::from_secs(60),
+            lookback_delta: Duration::from_secs(60),
+        };
+
+        assert_eq!(
+            Some(vec![
+                ("cpu".to_string(), CPU_TABLE_ID),
+                ("target".to_string(), 1025),
+            ]),
+            instance
+                .promql_rollup_source_tables(&stmt("cpu + target"), &context)
+                .await,
+            "every source resolves in sorted order"
+        );
+        for text in ["cpu + memory", "cpu offset 1m", "{host=\"a\"}", "1"] {
             assert!(
-                Instance::range_query_identity(&query, &stmt, None, &plan, &context, CPU_TABLE_ID)
+                instance
+                    .promql_rollup_source_tables(&stmt(text), &context)
+                    .await
                     .is_none(),
                 "{text}"
             );
         }
+        Ok(())
     }
 
     #[tokio::test]
@@ -3946,8 +3959,8 @@ mod tests {
 
         // `__schema__` makes the planner read another schema, and the cache key only
         // names the current one. The expression is a `rate` around a named selector, so
-        // what bypasses is the override leaving the window allowlist rather than the
-        // bare-selector heuristic.
+        // what bypasses is the override making the selector not windowable rather than
+        // the bare-selector heuristic.
         let overridden = metric_range_query(r#"rate(cpu{__schema__="public"}[5m])"#);
         let answer = promql_rows(&cached, &overridden, test_query_ctx(1)).await?;
         let uncached = promql_rows(&plain, &overridden, test_query_ctx(2)).await?;
