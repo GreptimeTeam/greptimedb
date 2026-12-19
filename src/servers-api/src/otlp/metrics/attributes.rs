@@ -22,9 +22,10 @@
 //! Collisions that involve a flattened map, array, or bytes value are rejected.
 //! Two plain scalars that share a generated name keep last-write-wins, matching
 //! pre-flattening ingest. Recursion depth, per-attribute and per-set label
-//! counts, and key/value length of composite output are bounded, and the bounds
-//! are enforced while walking and encoding so oversized input is rejected
-//! before it is fully expanded, cloned, or serialized.
+//! counts, and key/value length of composite output are bounded. Label-level
+//! bounds are enforced while walking; the JSON byte bound is enforced while
+//! writing, after a nested map's entries are collected for sorting and
+//! duplicate detection.
 //!
 //! Flattened labels become tag columns on the destination metric table (and, with
 //! the metric engine, on the shared physical table). There is no ingest-time
@@ -443,9 +444,9 @@ impl io::Write for CappedWriter {
 /// building an intermediate `serde_json::Value` or cloning strings.
 ///
 /// Output matches the previous `serde_json::Value` encoding: maps have sorted
-/// keys with the last duplicate winning (`serde_json::Map` without
-/// `preserve_order`), bytes are hex strings, missing values are `null`, and
-/// non-finite floats become `"NaN"` / `"Infinity"` / `"-Infinity"`.
+/// keys and duplicate keys are rejected, bytes are hex strings, missing values
+/// are `null`, and non-finite floats become `"NaN"` / `"Infinity"` /
+/// `"-Infinity"`.
 struct JsonAnyValue<'a> {
     value: &'a any_value::Value,
     depth: usize,
@@ -1119,6 +1120,27 @@ mod tests {
                 r#"[{"a":"NaN","b":2,"c":null},null,"Infinity","-Infinity",1.5,false,"01ff",["q\"uote"]]"#
                     .to_string()
             )]
+        );
+    }
+
+    #[test]
+    fn rejects_empty_key_in_array_nested_map() {
+        let attrs = vec![kv(
+            "mixed",
+            array_value(vec![any(kvlist_value(vec![
+                string_kv("ok", "v"),
+                string_kv("", "v"),
+            ]))]),
+        )];
+        let err = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation).unwrap_err();
+        assert!(
+            matches!(err, error::Error::InvalidOtlpMetricInput { .. }),
+            "{err:?}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("nested map contains an empty key"),
+            "{message}"
         );
     }
 
