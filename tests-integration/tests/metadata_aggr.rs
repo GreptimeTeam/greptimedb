@@ -974,7 +974,7 @@ async fn test_fulltext_time_topk_distributed() {
         .with_mito_config(term_count_config())
         .build(false)
         .await;
-    check_fulltext_time_topk(cluster.fe_instance(), false).await;
+    check_fulltext_time_topk(cluster.fe_instance(), true).await;
 }
 
 /// A sort keeping the first rows by time over `matches_term` filters must

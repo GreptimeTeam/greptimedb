@@ -382,6 +382,10 @@ impl ScanHintRule {
                 .collect(),
             _ => HashMap::new(),
         };
+        // The key must be the time index the scan reads, not an alias of it.
+        if aliases.contains_key(&key.name) {
+            return Ok(Transformed::no(plan));
+        }
         let pushed: Vec<&Expr> = scan
             .filters
             .iter()
@@ -1098,6 +1102,64 @@ mod test {
     use crate::optimizer::test_util::{
         MetaRegionEngine, mock_table_provider, mock_table_provider_with_tsid,
     };
+
+    #[test]
+    fn time_topk_hint_requires_the_time_index_key() {
+        use datafusion::functions::string::expr_fn::lower;
+        use datafusion_expr::{ColumnarValue, Volatility, create_udf};
+
+        let region_id = RegionId::new(1, 1);
+        let metadata = mock_table_provider(region_id).region_metadata();
+        let provider = Arc::new(DummyTableProvider::new(
+            region_id,
+            Arc::new(MetaRegionEngine::with_metadata(metadata.clone()).with_engine_name("mito")),
+            metadata,
+        ));
+        let matches_term = create_udf(
+            "matches_term",
+            vec![DataType::Utf8, DataType::Utf8],
+            DataType::Boolean,
+            Volatility::Immutable,
+            Arc::new(|_: &[ColumnarValue]| -> Result<ColumnarValue> {
+                unreachable!("a logical hint does not evaluate the function")
+            }),
+        );
+        let term = |expr: Expr| matches_term.call(vec![expr, lit("error")]);
+        // CSE extracts `lower(k0)` below the filter; an alias named after the
+        // time index must not pass for it.
+        for (alias, expected) in [
+            (
+                "__common_expr_1",
+                Some(TimeTopK {
+                    fetch: 1,
+                    descending: true,
+                }),
+            ),
+            ("ts", None),
+        ] {
+            let mut exprs = vec![lower(col("k0")).alias(alias)];
+            if alias != "ts" {
+                exprs.push(col("ts"));
+            }
+            let plan = LogicalPlanBuilder::scan_with_filters(
+                "t",
+                Arc::new(DefaultTableSource::new(provider.clone())),
+                None,
+                vec![term(lower(col("t.k0")))],
+            )
+            .unwrap()
+            .project(exprs)
+            .unwrap()
+            .filter(term(col(alias)))
+            .unwrap()
+            .sort_with_limit(vec![col("ts").sort(false, true)], Some(1))
+            .unwrap()
+            .build()
+            .unwrap();
+            let rewritten = ScanHintRule::optimize(plan).unwrap().data;
+            assert_eq!(scan_requests(&rewritten)[0].time_topk, expected, "{alias}");
+        }
+    }
 
     #[test]
     fn metadata_aggr_hint_is_scoped_and_restricted() {

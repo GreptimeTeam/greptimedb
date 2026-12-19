@@ -1935,11 +1935,16 @@ impl ScanInput {
         };
         let time_topk = match (&self.time_topk, &exact_rows) {
             (Some(topk), None) if !self.compaction => {
-                topk.rows(file).await.map(|rows| TimeTopKSelection {
-                    rows,
-                    fetch: topk.fetch,
-                    descending: topk.descending,
-                })
+                // A file with at most `fetch` proven rows has nothing to narrow,
+                // so it keeps read-ahead and the lazy page index.
+                topk.rows(file)
+                    .await
+                    .filter(|rows| rows.len() > topk.fetch as u64)
+                    .map(|rows| TimeTopKSelection {
+                        rows,
+                        fetch: topk.fetch,
+                        descending: topk.descending,
+                    })
             }
             _ => None,
         };

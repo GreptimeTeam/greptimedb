@@ -52,7 +52,7 @@ pub struct ParquetFetchMetricsData {
     pub prefilter_cost: std::time::Duration,
     /// Number of rows filtered out by prefiltering.
     pub prefilter_filtered_rows: usize,
-    /// Number of proven rows a time-index Top-K left unread.
+    /// Number of proven rows a time-index Top-K excluded from the full projection.
     pub time_topk_filtered_rows: usize,
 }
 
