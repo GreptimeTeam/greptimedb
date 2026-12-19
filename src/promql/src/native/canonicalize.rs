@@ -91,6 +91,16 @@ fn rewrite(
     source_tags: &[Vec<String>],
     source_metrics: &[Option<Arc<str>>],
 ) -> DfResult<NativeNode> {
+    stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+        rewrite_within_stack(node, source_tags, source_metrics)
+    })
+}
+
+fn rewrite_within_stack(
+    node: &NativeNode,
+    source_tags: &[Vec<String>],
+    source_metrics: &[Option<Arc<str>>],
+) -> DfResult<NativeNode> {
     let expr = match &node.expr {
         NativeExpr::Input(_) | NativeExpr::Scalar(_) | NativeExpr::EvalTime { .. } => {
             node.expr.clone()

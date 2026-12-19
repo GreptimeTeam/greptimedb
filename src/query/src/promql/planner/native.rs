@@ -52,7 +52,7 @@ use futures::future::BoxFuture;
 use promql::extension_plan::{
     FieldKind, FusedOutputFormat, FusedSeries, FusedSeriesBinding, FusedSeriesExec, InputLocality,
     RawSeriesSource, RowSeriesSource, input_locality, keys_survive_metadata_drop,
-    matching_operands_drop_key,
+    matching_operands_drop_key, metadata_labels_keep_keys_apart,
 };
 use promql::native::plan::{
     BoundInput, InstantValue, NativeExpr, NativeNode, NativeTree, NativeType,
@@ -60,13 +60,14 @@ use promql::native::plan::{
     uniform_field_kind,
 };
 use promql::native::segment::{
-    self, NATIVE_ORDERING, RegionalPlacement, canonical_boundary_stages, canonical_local_prefix,
-    contains_canonical_merge, contains_global_consumer, evaluated_frame_stages,
-    region_local_segment, regional_placement, segment_tree, with_row_name_column,
+    self, KeyDropSafety, NATIVE_ORDERING, RegionalPlacement, SelectorRoute,
+    canonical_boundary_stages, canonical_local_prefix, contains_canonical_merge,
+    contains_global_consumer, evaluated_frame_stages, region_local_segment, regional_placement,
+    segment_tree, with_row_name_column,
 };
 // Re-exported for the dist planner's commutativity check, `crate::planner` and tests.
 pub(crate) use promql::native::segment::{
-    independent_scan_pair, is_empty_discovered_input, pointwise_operand,
+    independent_scan_pair, is_empty_discovered_input, is_sourced_plan, pointwise_operand,
 };
 use promql::raw_time::RawTimeUnit;
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher, Matchers};
@@ -87,9 +88,8 @@ use crate::promql::error::{
     UnsupportedExprSnafu,
 };
 use crate::promql::native_compile::{
-    InfoInput, SelectorTiming, bind_evaluated_binary, bind_evaluated_broadcast,
-    compile_selectors_with_grid, compile_statement_with_grid, constant_value, info_input,
-    statement_grid, subquery_child_grid,
+    InfoInput, bind_evaluated_binary, bind_evaluated_broadcast, compile_selectors_with_grid,
+    compile_statement_with_grid, constant_value, info_input, statement_grid, subquery_child_grid,
 };
 use crate::promql::planner::{
     DB_COLUMN_MATCHER, DEFAULT_FIELD_COLUMN, DEFAULT_TIME_INDEX_COLUMN, FIELD_COLUMN_MATCHER,
@@ -182,9 +182,9 @@ type PreparedInput = (
     bool,
     // `split_series`: a partition column is not a tag, so one series can span regions.
     bool,
-    // `keys_survive`: every primary-key column always decodes a value (no `NULL` vs `''`
-    // ambiguity after a metadata drop); see `keys_survive_metadata_drop`.
-    bool,
+    // `keys`: what the primary-key columns prove about identity after a metadata drop; see
+    // `KeyDropSafety`.
+    KeyDropSafety,
 );
 
 /// A fully placed native operand and the evaluated layout its frame carries.
@@ -444,6 +444,13 @@ impl PromPlanner {
                 .iter()
                 .map(|index| &table_meta.schema.column_schemas()[*index]),
         );
+        let metadata_labels_keep_keys_apart = metadata_labels_keep_keys_apart(
+            tags.iter().map(String::as_str),
+            table_meta
+                .primary_key_indices
+                .iter()
+                .map(|index| &table_meta.schema.column_schemas()[*index]),
+        );
         // Checked here because a physical-planning refusal is an error, not a fallback. A
         // file-engine table reads through a `RowSeriesSource`, which sorts its rows into series; a
         // metric-engine selector needs its verified logical rewrite or names the physical table.
@@ -544,7 +551,13 @@ impl PromPlanner {
         }
         // A row source reads every key column as a label value with no null, so two rows that differ
         // only by `NULL` against `''` are already one series there.
-        let keys_survive = keys_survive || reads_rows;
+        let keys = if keys_survive || reads_rows {
+            KeyDropSafety::Injective
+        } else if metadata_labels_keep_keys_apart {
+            KeyDropSafety::MetadataLabelsOnly
+        } else {
+            KeyDropSafety::Unproven
+        };
         Ok(Some((
             input,
             series_schema,
@@ -553,7 +566,7 @@ impl PromPlanner {
             tags,
             partitioned,
             split_series,
-            keys_survive,
+            keys,
         )))
     }
 
@@ -1348,7 +1361,7 @@ impl PromPlanner {
                     let mut selector_metadata: Option<DiscoveredSelectorMetadata> = None;
                     let mut discovered_partitioned = false;
                     let mut discovered_split_series = false;
-                    let mut discovered_keys_survive = true;
+                    let mut discovered_keys = KeyDropSafety::Injective;
                     for table in metrics {
                         self.ctx.table_name = Some(table.table_info().name.clone());
                         if self.setup_context().await?.is_some() {
@@ -1362,7 +1375,7 @@ impl PromPlanner {
                             mut tags,
                             partitioned,
                             split_series,
-                            keys_survive,
+                            keys,
                         )) = self
                             .prepare_one_scan(
                                 matchers.clone(),
@@ -1378,7 +1391,7 @@ impl PromPlanner {
                         };
                         discovered_partitioned |= partitioned;
                         discovered_split_series |= split_series;
-                        discovered_keys_survive &= keys_survive;
+                        discovered_keys = discovered_keys.combine(keys);
                         let Some(metric) = metric else {
                             return Ok(declined("discovered_selector_names_no_metric"));
                         };
@@ -1456,7 +1469,7 @@ impl PromPlanner {
                         tags,
                         discovered_partitioned,
                         discovered_split_series,
-                        discovered_keys_survive,
+                        discovered_keys,
                     ));
                     continue;
                 }
@@ -1853,7 +1866,9 @@ impl PromPlanner {
             .iter()
             .map(|(_, _, metric, _, _, _, _, _)| metric.clone())
             .collect::<Vec<_>>();
-        let keys_survive = prepared.iter().all(|input| input.7);
+        let keys_survive = prepared
+            .iter()
+            .all(|input| input.7 == KeyDropSafety::Injective);
         let any_partitioned = prepared.iter().any(|input| input.5);
         // Inserts a `NativeExpr::Merge` where a label rewrite can give two series one label set.
         let tree = match promql::native::canonicalize::merge_label_rewrites(
@@ -1917,24 +1932,20 @@ impl PromPlanner {
         let placement = if spans_regions
             && !partial_candidate
             && !canonical_merge
-            && subquery_root.is_none()
             && statement_kind == Some(FieldKind::Float)
         {
-            let mut routes = vec![false; prepared.len()];
+            let mut routes = vec![SelectorRoute::default(); prepared.len()];
             let mut tables = HashMap::new();
-            for (input, (scan, _, metric, _, _, _, split, _)) in
+            for (input, (scan, _, metric, _, _, _, split, keys)) in
                 compiled.inputs.iter().zip(&prepared)
             {
                 let LogicalPlan::TableScan(table) = scan else {
                     continue;
                 };
-                if *split
-                    || metric.is_none()
-                    || !matches!(input.requirement.timing, SelectorTiming::Window { .. })
-                {
+                if *split || metric.is_none() {
                     continue;
                 }
-                routes[input.source_index] = if let Some(proved) = tables.get(&table.table_name) {
+                let proved = if let Some(proved) = tables.get(&table.table_name) {
                     *proved
                 } else {
                     let proved = self
@@ -1943,9 +1954,13 @@ impl PromPlanner {
                     tables.insert(table.table_name.clone(), proved);
                     proved
                 };
+                routes[input.source_index] = SelectorRoute {
+                    whole_series: proved,
+                    keys: *keys,
+                };
             }
-            if routes.contains(&true) {
-                regional_placement(&tree, &routes)
+            if routes.iter().any(|route| route.whole_series) {
+                regional_placement(&tree, &routes).context(DataFusionPlanningSnafu)?
             } else {
                 None
             }
@@ -2461,7 +2476,7 @@ impl PromPlanner {
 /// planner may later re-lay it out to match a set-operation sibling.
 fn empty_discovered_input(time_index: String, schema: Arc<SeriesSchema>) -> Result<PreparedInput> {
     let input = empty_discovered_frame(&schema)?;
-    // No table, so not partitioned, and no key metadata proves `keys_survive`.
+    // No table, so not partitioned, and no key metadata proves a drop safe.
     Ok((
         input,
         schema,
@@ -2470,7 +2485,7 @@ fn empty_discovered_input(time_index: String, schema: Arc<SeriesSchema>) -> Resu
         Vec::new(),
         false,
         false,
-        false,
+        KeyDropSafety::Unproven,
     ))
 }
 
@@ -2616,18 +2631,6 @@ fn reads_presence(expr: &PromExpr) -> bool {
     let mut presence = Presence::default();
     let _ = promql_parser::util::walk_expr(&mut presence, expr);
     presence.0
-}
-
-/// Whether a prepared selector is already a discovered [`RawSeriesSource`], a `Union` of them, or
-/// a file-engine [`RowSeriesSource`], which must not be wrapped in another source.
-fn is_sourced_plan(plan: &LogicalPlan) -> bool {
-    matches!(plan, LogicalPlan::Union(_))
-        || matches!(
-            plan,
-            LogicalPlan::Extension(extension)
-                if extension.node.as_any().is::<RawSeriesSource>()
-                    || extension.node.as_any().is::<RowSeriesSource>()
-        )
 }
 
 /// Reads every tag as its text with `NULL` as `''`, since Prometheus treats an empty label as
@@ -4121,6 +4124,26 @@ mod tests {
         assert!(!segment.cut.is_empty());
         assert_eq!(segment.cut.len(), 1);
         assert_eq!(vec![0], input_sources(&segment.cut[0]));
+    }
+
+    #[test]
+    fn regional_placement_turns_proven_instant_prefixes_into_evaluated_cuts() {
+        use promql::native::segment::{KeyDropSafety, SelectorRoute, regional_placement};
+
+        for query in ["quantile(0.9, x)", "sum(topk(1, x))"] {
+            let tree = compiled_test_tree(query);
+            let routes = [SelectorRoute {
+                whole_series: true,
+                keys: KeyDropSafety::Injective,
+            }];
+            let placement = regional_placement(&tree, &routes)
+                .unwrap()
+                .unwrap_or_else(|| panic!("`{query}` has a proven instant prefix"));
+            assert!(
+                !placement.at_root(),
+                "`{query}` cuts its instant prefix as a regional producer and gathers above it"
+            );
+        }
     }
 
     #[test]

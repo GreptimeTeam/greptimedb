@@ -1949,8 +1949,8 @@ mod tests {
             (true, "rate(split_metric[5m])", None, None, true, "10"),
             // The metadata partitions by a tag, but the routes split each series by time.
             (true, "rate(ts_routed_metric[5m])", None, None, true, "10"),
-            // A subquery root compiles its inner `rate` on the subquery's grid, not as the direct
-            // statement whose window the regions evaluate, so it keeps the per-region source.
+            // A subquery root compiles its inner `rate` on the subquery's grid; the regions
+            // evaluate that window on the child grid too, so no per-region source is needed.
             (
                 false,
                 "rate(some_metric[5m])[10m:1m]",
@@ -1959,7 +1959,14 @@ mod tests {
                 false,
                 "0",
             ),
-            (true, "rate(some_metric[5m])[10m:1m]", None, None, true, "0"),
+            (
+                true,
+                "rate(some_metric[5m])[10m:1m]",
+                None,
+                None,
+                false,
+                "0",
+            ),
             (
                 true,
                 "sum by (tag_0) (rate(some_metric[5m]))",

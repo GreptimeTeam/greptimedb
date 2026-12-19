@@ -382,6 +382,20 @@ fn a_fresh_destination_needs_no_collection() {
 }
 
 #[test]
+fn a_rewrite_after_ungrouped_topk_one_needs_no_collection() {
+    let out = grid(0, 1000, 2);
+    let renamed = map_ops(
+        vector_over(selected(&out), topk(1.0)),
+        vec![MapOp::Label(Arc::new(
+            LabelRewrite::replace("host", "same", "host", ".*").unwrap(),
+        ))],
+    );
+    let tree = passed(renamed, &scan_tags());
+    assert_eq!(0, merges(&tree));
+    assert!(matches!(tree.root().expr, NativeExpr::Map { .. }));
+}
+
+#[test]
 fn a_rewrite_of_a_scan_tag_is_collected_at_the_root() {
     let out = grid(0, 1000, 2);
     let tree = passed(rewrite(selected(&out), "host", "host"), &scan_tags());
