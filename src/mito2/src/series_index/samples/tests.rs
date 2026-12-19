@@ -3028,14 +3028,7 @@ async fn projected_prefetch_merges_across_values_only_for_full_scans() {
             .map(|id| exact(&m, &["a", "b"], 1, id))
             .collect(),
     ));
-    let mut first_chunk = None;
-    for (req, series, points, dense) in [
-        (table, 4, 1024, false),
-        (keys, 2, 1024, false),
-        (partial, 4, 1023, false),
-        (all, 4, 1024, true),
-        (bounded, 4, 1024, true),
-    ] {
+    let first_read_size = async |req, series: usize, points: i64| {
         reads.lock().unwrap().clear();
         let batches = reader
             .read(req)
@@ -3054,10 +3047,20 @@ async fn projected_prefetch_merges_across_values_only_for_full_scans() {
             .iter()
             .find(|(_, range)| range.offset() == HEADER_SIZE)
             .unwrap();
-        // A selective read stops after the first timestamp chunk. A full
-        // scan reaches the next block in that same physical read.
-        let size = first.1.size().unwrap();
-        assert_eq!(size > *first_chunk.get_or_insert(size), dense);
+        first.1.size().unwrap()
+    };
+
+    // A selective read stops after the first timestamp chunk. A full
+    // scan reaches the next block in that same physical read.
+    let selective_size = first_read_size(table, 4, 1024).await;
+    for (req, series, points, coalesced) in [
+        (keys, 2, 1024, false),
+        (partial, 4, 1023, false),
+        (all, 4, 1024, true),
+        (bounded, 4, 1024, true),
+    ] {
+        let size = first_read_size(req, series, points).await;
+        assert_eq!(size > selective_size, coalesced);
     }
 }
 

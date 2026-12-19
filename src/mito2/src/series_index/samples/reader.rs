@@ -684,7 +684,7 @@ impl SamplesReader {
             if empty { return; }
             let ids = request.keys.as_deref().map(SampleKeySelection::ids);
             let payload_projection = PayloadProjection::new(&projection, &manifest.schema.fields);
-            let gap = prefetch_gap(&request, &manifest);
+            let max_gap = prefetch_gap(&request, &manifest);
             let samples = samples_meta(&handle)?;
             // The stream reuses its output and read buffers. Only the synchronous decoder
             // uses the current worker's Zstd context, so waiting for I/O never pins it.
@@ -882,7 +882,7 @@ impl SamplesReader {
                                 if block_index >= prefetched.end {
                                     // Release the previous window before reserving the next one.
                                     drop(std::mem::take(&mut prefetched));
-                                    prefetched = prefetch_blocks(&payload, blocks, block_index, &payload_projection, &request, ids, group.areas(), gap, &mut metrics).await?;
+                                    prefetched = prefetch_blocks(&payload, blocks, block_index, &payload_projection, &request, ids, group.areas(), max_gap, &mut metrics).await?;
                                 }
                                 *metrics.counts.entry("blocks").or_default() += 1;
                                 *metrics.counts.entry("decoded_rows").or_default() += u64::from(block.rows);
@@ -1166,7 +1166,7 @@ impl GroupKeyReader<'_> {
 }
 
 /// Leaf decoding validates ordering by table and series ID.
-fn leaf_table_span(blocks: &[Block], table_id: u32) -> std::ops::Range<usize> {
+fn leaf_table_span(blocks: &[Block], table_id: u32) -> Range<usize> {
     let start = blocks.partition_point(|block| block.id.table_id < table_id);
     let end = start + blocks[start..].partition_point(|block| block.id.table_id == table_id);
     start..end
@@ -1299,9 +1299,9 @@ pub(crate) fn scratches_built() -> usize {
 #[derive(Default)]
 struct ReadScratch {
     /// Stored ranges of the columns this block decodes.
-    ranges: Vec<std::ops::Range<u64>>,
+    ranges: Vec<Range<u64>>,
     /// [`Self::ranges`] after bounded gap coalescing.
-    merged: Vec<std::ops::Range<u64>>,
+    merged: Vec<Range<u64>>,
     /// This block's payload slices, keyed by their stored offset.
     buffers: HashMap<u64, bytes::Bytes>,
     /// Projection indices in physical order.
@@ -1819,8 +1819,8 @@ async fn fetch_columns(
 /// Fetches nearby ranges in bounded merged reads.
 async fn fetch_ranges(
     reader: &PartArea,
-    ranges: &[std::ops::Range<u64>],
-    gap: u64,
+    ranges: &[Range<u64>],
+    max_gap: u64,
     reservation: Option<&MemoryReservation>,
     metrics: &mut ColumnarReadMetrics,
 ) -> Result<Vec<bytes::Bytes>> {
@@ -1868,7 +1868,7 @@ async fn fetch_ranges(
 
     // Merging is bounded by [`MAX_READ_BYTES`], and a requested range never exceeds that, so
     // every range lies inside exactly one merged read.
-    let merged = merge_read_ranges(ranges, gap);
+    let merged = merge_read_ranges(ranges, max_gap);
     *metrics.counts.entry("payload_reads").or_default() += 1;
     let fetched = reader
         .reader
@@ -1910,8 +1910,9 @@ const MAX_READ_GAP: u64 = 4 * 1024;
 const MAX_READ_BYTES: u64 = 256 * 1024;
 
 /// A full scan can skip a value column between every pair of timestamp blocks.
-/// Use the shared SST gap only for read-ahead; filtered scans and single-block
-/// retries keep the smaller gap. The window still caps the total bytes fetched.
+/// Full-scan read-ahead shares Parquet's `MERGE_GAP` with the series reader
+/// to amortize remote reads across skipped chunks. The window still caps bytes
+/// fetched. Filtered scans and single-block retries keep the smaller gap.
 fn prefetch_gap(request: &SamplesReadRequest, manifest: &Manifest) -> u64 {
     if request.keys.is_some() || request.table_id.is_some() {
         return MAX_READ_GAP;
@@ -1940,18 +1941,18 @@ fn can_merge_ranges(previous: &Range<u64>, next: &Range<u64>, max_gap: u64) -> b
             .is_some_and(|bytes| bytes <= MAX_READ_BYTES)
 }
 
-fn merge_read_ranges(ranges: &[Range<u64>], gap: u64) -> Vec<Range<u64>> {
+fn merge_read_ranges(ranges: &[Range<u64>], max_gap: u64) -> Vec<Range<u64>> {
     let mut merged = Vec::new();
-    merge_read_ranges_into(ranges, &mut merged, gap);
+    merge_read_ranges_into(ranges, &mut merged, max_gap);
     merged
 }
 
 /// [`merge_read_ranges`] into a caller-owned buffer, so a stream coalesces into one allocation.
-fn merge_read_ranges_into(ranges: &[Range<u64>], merged: &mut Vec<Range<u64>>, gap: u64) {
+fn merge_read_ranges_into(ranges: &[Range<u64>], merged: &mut Vec<Range<u64>>, max_gap: u64) {
     merged.clear();
     for range in ranges {
         if let Some(previous) = merged.last_mut()
-            && can_merge_ranges(previous, range, gap)
+            && can_merge_ranges(previous, range, max_gap)
         {
             previous.end = range.end;
         } else {
@@ -1967,9 +1968,9 @@ struct CoalescedReadSize {
 }
 
 impl CoalescedReadSize {
-    fn push(&mut self, range: Range<u64>, gap: u64) {
+    fn push(&mut self, range: Range<u64>, max_gap: u64) {
         if let Some(previous) = self.last.as_mut()
-            && can_merge_ranges(previous, &range, gap)
+            && can_merge_ranges(previous, &range, max_gap)
         {
             self.bytes += (range.end - previous.end) as usize;
             previous.end = range.end;
@@ -2074,7 +2075,7 @@ async fn prefetch_blocks(
     request: &SamplesReadRequest,
     ids: Option<&[MetricSeriesId]>,
     areas: Areas,
-    gap: u64,
+    max_gap: u64,
     metrics: &mut ColumnarReadMetrics,
 ) -> Result<PrefetchedBlocks> {
     const MAX_BLOCKS: usize = 128;
@@ -2104,7 +2105,7 @@ async fn prefetch_blocks(
                 .payload
                 .validate(areas.payload_start, areas.payload_end, false)?;
             let range = column.payload.offset..column.payload.end()?;
-            next_size.push(range.clone(), gap);
+            next_size.push(range.clone(), max_gap);
             block_size.push(range.clone(), MAX_READ_GAP);
             ranges.push(range);
             stored += column.payload.stored as usize;
@@ -2155,7 +2156,7 @@ async fn prefetch_blocks(
     let fetched = if ranges.is_empty() {
         Vec::new()
     } else {
-        fetch_ranges(reader, &ranges, gap, reservation.as_ref(), metrics).await?
+        fetch_ranges(reader, &ranges, max_gap, reservation.as_ref(), metrics).await?
     };
     let buffers = ranges
         .into_iter()
