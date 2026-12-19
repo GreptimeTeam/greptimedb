@@ -48,8 +48,8 @@ pub enum ExprSplitDegradeReason {
 ///
 /// Supported shape:
 /// - `split_expr` must be a single atomic range predicate (`<`, `<=`, `>`, `>=`).
-/// - `base_expr` must be a pure `AND` tree of atomic range predicates, possibly
-///   across unrelated columns.
+/// - `base_expr` must be a pure `AND` tree of atomic range or equality predicates,
+///   possibly across unrelated columns.
 ///
 /// Returns [`ExprSplitDegradeReason`] when this cannot safely process the shape/type.
 pub fn split_partition_expr(
@@ -115,9 +115,6 @@ pub fn split_partition_expr(
 /// Notes:
 /// - This is still a conservative fast path focused on conjunction emptiness
 ///   detection for split degradation.
-/// - `split_partition_expr` currently restricts its main path to range-only
-///   conjunctions, but this helper remains slightly more general so shared
-///   bound collection and direct conflict checks stay reusable.
 fn is_empty_and_conjunction(expr: &PartitionExpr) -> bool {
     let Some(collected) = collect_conjunction_bounds(expr) else {
         return false;
@@ -355,12 +352,7 @@ fn validate_atomic(expr: &PartitionExpr) -> Result<()> {
     }
 }
 
-/// Validates that `base_expr` stays within the range-only split contract.
-///
-/// Scope and intent:
-/// - The split utility only handles interval-style partition predicates.
-/// - `base_expr` may mention multiple columns, but it must remain a pure `AND`
-///   tree of atomic range predicates.
+/// A base partition can fix some columns by equality while splitting another.
 fn validate_base_expr_shape(expr: &PartitionExpr) -> bool {
     let mut atoms = Vec::new();
     if !collect_and_atoms(expr, &mut atoms) {
@@ -369,7 +361,7 @@ fn validate_base_expr_shape(expr: &PartitionExpr) -> bool {
 
     atoms
         .into_iter()
-        .all(|atom| is_atomic_range_expr(&atom.canonicalize()))
+        .all(|atom| matches!(atom.op(), RestrictedOp::Eq) || is_atomic_range_expr(&atom))
 }
 
 /// Validates that `split_expr` is a single atomic range predicate.
@@ -455,7 +447,8 @@ struct CollectedConjunction {
 ///   tightest one.
 /// - For each column, collect all upper-bound predicates (`<` / `<=`) and keep the
 ///   tightest one.
-/// - Non-range predicates (for example `=` / `!=`) are preserved as-is.
+/// - Matching inclusive bounds become one equality. Other predicates such as
+///   `!=` are preserved as-is.
 /// - If the expression contains `OR`, this function returns the original expression.
 ///
 /// Tightness rules:
@@ -473,7 +466,7 @@ fn simplify_and_bounds(expr: PartitionExpr) -> PartitionExpr {
 
     let CollectedConjunction {
         lowers,
-        uppers,
+        mut uppers,
         not_equals: _,
         passthrough,
         has_conflict: _,
@@ -481,15 +474,18 @@ fn simplify_and_bounds(expr: PartitionExpr) -> PartitionExpr {
 
     let mut out = passthrough;
     out.extend(lowers.into_iter().map(|(col, lower)| {
-        PartitionExpr::new(
-            Operand::Column(col),
-            if lower.inclusive {
-                RestrictedOp::GtEq
-            } else {
-                RestrictedOp::Gt
-            },
-            Operand::Value(lower.value),
-        )
+        let op = if !lower.inclusive {
+            RestrictedOp::Gt
+        } else if uppers
+            .get(&col)
+            .is_some_and(|upper| upper.inclusive && upper.value == lower.value)
+        {
+            uppers.remove(&col);
+            RestrictedOp::Eq
+        } else {
+            RestrictedOp::GtEq
+        };
+        PartitionExpr::new(Operand::Column(col), op, Operand::Value(lower.value))
     }));
     out.extend(uppers.into_iter().map(|(col, upper)| {
         PartitionExpr::new(
@@ -555,15 +551,10 @@ fn atom_col_op_val(expr: &PartitionExpr) -> Option<(String, RestrictedOp, Value)
 /// Behavior:
 /// - Tightest lower/upper bounds are recorded per column.
 /// - `=` contributes both a lower and an upper bound at the same value.
-/// - `!=` and non-range atoms are preserved in `passthrough` for callers that
+/// - `!=` and unrecognized atoms are preserved in `passthrough` for callers that
 ///   need to rebuild the conjunction.
 /// - `has_conflict` is set when atomic constraints already contradict each
 ///   other (for example `a = 1 AND a <> 1`).
-///
-/// Notes:
-/// - This helper is intentionally a bit more general than the current
-///   `split_partition_expr` contract, which now only feeds range-only
-///   conjunctions into the main split path.
 fn collect_conjunction_bounds(expr: &PartitionExpr) -> Option<CollectedConjunction> {
     let mut atoms = Vec::new();
     if !collect_and_atoms(expr, &mut atoms) {
@@ -631,7 +622,6 @@ fn collect_conjunction_bounds(expr: &PartitionExpr) -> Option<CollectedConjuncti
                         inclusive: true,
                     },
                 );
-                push_unique_expr(&mut passthrough, &mut seen, atom);
             }
             RestrictedOp::NotEq => {
                 if equals.get(&col).is_some_and(|eq| eq == &val) {
@@ -882,14 +872,50 @@ mod tests {
     }
 
     #[test]
-    fn test_split_rejects_eq_in_base_expr() {
-        // R: a = 5 falls outside the range-only base_expr contract.
-        let base = col("a").eq(Value::Int64(5));
-        // S: a < 6 remains a valid range split.
-        let split = col("a").lt(Value::Int64(6));
+    fn test_split_closed_point_then_split_another_column() {
+        let base = col("host")
+            .gt_eq(Value::from("a"))
+            .and(col("host").lt(Value::from("b")));
+        let (point, rest) =
+            split_partition_expr(base, col("host").lt_eq(Value::from("a"))).unwrap();
+        assert_eq!(point, col("host").eq(Value::from("a")));
+        assert_eq!(
+            rest,
+            col("host")
+                .gt(Value::from("a"))
+                .and(col("host").lt(Value::from("b")))
+        );
 
-        let result = split_partition_expr(base, split);
-        assert_eq!(result.unwrap_err(), ExprSplitDegradeReason::UnsupportedType);
+        let (left, right) =
+            split_partition_expr(point.clone(), col("tsid").lt(Value::UInt64(100))).unwrap();
+        assert_eq!(left, point.clone().and(col("tsid").lt(Value::UInt64(100))));
+        assert_eq!(right, point.and(col("tsid").gt_eq(Value::UInt64(100))));
+    }
+
+    #[test]
+    fn test_split_preserves_eq_in_base_conjunction() {
+        let point = col("a").eq(Value::Int64(5));
+        let base = point.clone().and(col("b").lt(Value::Int64(10)));
+        let (left, right) = split_partition_expr(base, col("b").lt(Value::Int64(4))).unwrap();
+        assert_eq!(left, point.clone().and(col("b").lt(Value::Int64(4))));
+        assert_eq!(
+            right,
+            point
+                .and(col("b").gt_eq(Value::Int64(4)))
+                .and(col("b").lt(Value::Int64(10)))
+        );
+    }
+
+    #[test]
+    fn test_split_fixed_column_has_empty_branch() {
+        let base = col("a").eq(Value::Int64(5));
+        for split in [
+            col("a").lt(Value::Int64(5)),
+            col("a").lt_eq(Value::Int64(5)),
+        ] {
+            let result = split_partition_expr(base.clone(), split);
+            assert_eq!(result.unwrap_err(), ExprSplitDegradeReason::EmptyBranch);
+        }
     }
 
     #[test]
