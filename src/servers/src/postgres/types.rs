@@ -44,9 +44,9 @@ use pgwire::api::Type;
 use pgwire::api::portal::{Format, Portal};
 use pgwire::api::results::FieldInfo;
 use pgwire::error::{PgWireError, PgWireResult};
-use pgwire::types::ToSqlText;
 use pgwire::types::format::FormatOptions as PgFormatOptions;
-use postgres_types::{IsNull, ToSql};
+use pgwire::types::{FromSqlText, ToSqlText};
+use postgres_types::{FromSql, IsNull, ToSql};
 use query::planner::DfLogicalPlanner;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -648,13 +648,81 @@ where
         .transpose()
 }
 
-/// Converts a decimal to an integer, rejecting a fractional value like an SQL number literal
-/// does.
+/// A NUMERIC parameter and whether the value the client sent is an integer.
+///
+/// `Decimal` keeps at most 28 fractional digits and rounds the rest of a binary NUMERIC, so
+/// `1e-29` decodes to `0`; `is_integer` comes from the wire digits instead.
+#[derive(Debug)]
+struct NumericParameter {
+    value: Decimal,
+    is_integer: bool,
+}
+
+impl<'a> FromSql<'a> for NumericParameter {
+    fn from_sql(
+        ty: &Type,
+        raw: &'a [u8],
+    ) -> std::result::Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        let value = Decimal::from_sql(ty, raw)?;
+        // Binary NUMERIC: ndigits u16, weight i16, sign u16, dscale u16, then ndigits
+        // base-10000 digits; the first weighs 10000^weight, so digits past index `weight`
+        // are fractional. A successful decode above has validated this layout.
+        let ndigits = usize::from(u16::from_be_bytes([raw[0], raw[1]]));
+        let weight = i16::from_be_bytes([raw[2], raw[3]]);
+        let first_fraction = usize::try_from(i32::from(weight) + 1).unwrap_or(0);
+        let is_integer = raw[8..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(ndigits)
+            .skip(first_fraction)
+            .all(|digit| *digit == [0, 0]);
+        Ok(Self { value, is_integer })
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        <Decimal as FromSql>::accepts(ty)
+    }
+}
+
+impl std::fmt::Display for NumericParameter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if !self.is_integer && self.value.is_integer() {
+            write!(f, "{} plus a fraction beyond 28 digits", self.value)
+        } else {
+            write!(f, "{}", self.value)
+        }
+    }
+}
+
+impl<'a> FromSqlText<'a> for NumericParameter {
+    fn from_sql_text(
+        ty: &Type,
+        input: &'a [u8],
+        format_options: &PgFormatOptions,
+    ) -> std::result::Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        // Text NUMERIC is parsed exactly, so the decoded value tells.
+        let value = Decimal::from_sql_text(ty, input, format_options)?;
+        Ok(Self {
+            is_integer: value.is_integer(),
+            value,
+        })
+    }
+}
+
+/// Converts a numeric parameter to an integer, rejecting a fractional value like an SQL
+/// number literal does.
 fn decimal_to_integer<U>(
-    data: Option<Decimal>,
+    data: Option<NumericParameter>,
     convert: fn(&Decimal) -> Option<U>,
 ) -> PgWireResult<Option<U>> {
-    checked_cast(data, |n| if n.is_integer() { convert(n) } else { None })
+    checked_cast(data, |n| {
+        if n.is_integer {
+            convert(&n.value)
+        } else {
+            None
+        }
+    })
 }
 
 /// Converts a numeric parameter to an integer server type, or returns `None` for other types.
@@ -746,7 +814,7 @@ fn list_parameter<T: Into<ScalarValue>>(
     }
 }
 
-fn uint64_list_parameter(data: Vec<Option<Decimal>>) -> PgWireResult<ScalarValue> {
+fn uint64_list_parameter(data: Vec<Option<NumericParameter>>) -> PgWireResult<ScalarValue> {
     let values = data
         .into_iter()
         .map(|n| Ok(ScalarValue::UInt64(decimal_to_integer(n, Decimal::to_u64)?)))
@@ -830,9 +898,11 @@ pub(super) fn parameters_to_scalar_values(
                 ScalarValue::Int64,
             )?,
             &Type::NUMERIC => {
-                let data = portal.parameter::<Decimal>(idx, &client_type)?;
+                let data = portal.parameter::<NumericParameter>(idx, &client_type)?;
                 match server_type {
-                    Some(ConcreteDataType::Decimal128(dt)) => to_decimal_scalar_value(data, dt),
+                    Some(ConcreteDataType::Decimal128(dt)) => {
+                        to_decimal_scalar_value(data.map(|n| n.value), dt)
+                    }
                     Some(st @ ConcreteDataType::Timestamp(unit)) => to_timestamp_scalar_value(
                         decimal_to_integer(data, Decimal::to_i64)?,
                         unit,
@@ -955,7 +1025,7 @@ pub(super) fn parameters_to_scalar_values(
                 &ArrowDataType::Int64,
             ),
             &Type::NUMERIC_ARRAY => {
-                match portal.parameter::<Vec<Option<Decimal>>>(idx, &client_type)? {
+                match portal.parameter::<Vec<Option<NumericParameter>>>(idx, &client_type)? {
                     None => ScalarValue::Null,
                     Some(data) => match server_type {
                         None => uint64_list_parameter(data)?,
@@ -964,7 +1034,7 @@ pub(super) fn parameters_to_scalar_values(
                             ConcreteDataType::Decimal128(dt) => {
                                 let values = data
                                     .into_iter()
-                                    .map(|n| to_decimal_scalar_value(n, dt))
+                                    .map(|n| to_decimal_scalar_value(n.map(|n| n.value), dt))
                                     .collect::<Vec<_>>();
                                 ScalarValue::List(ScalarValue::new_list(
                                     &values,
@@ -2264,6 +2334,112 @@ mod test {
                 error.detail
             ),
             result => panic!("expected a type mismatch, got {result:?}"),
+        }
+    }
+
+    /// Encodes a NUMERIC in the binary wire format: base-10000 `digits`, the first one
+    /// weighted 10000^`weight`.
+    fn binary_numeric(weight: i16, dscale: u16, digits: &[i16]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(digits.len() as i16).to_be_bytes());
+        buf.extend_from_slice(&weight.to_be_bytes());
+        buf.extend_from_slice(&0u16.to_be_bytes());
+        buf.extend_from_slice(&dscale.to_be_bytes());
+        for digit in digits {
+            buf.extend_from_slice(&digit.to_be_bytes());
+        }
+        buf
+    }
+
+    fn binary_numeric_array(elements: &[Vec<u8>]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        for header in [1, 0, Type::NUMERIC.oid() as i32, elements.len() as i32, 1] {
+            buf.extend_from_slice(&header.to_be_bytes());
+        }
+        for element in elements {
+            buf.extend_from_slice(&(element.len() as i32).to_be_bytes());
+            buf.extend_from_slice(element);
+        }
+        buf
+    }
+
+    /// Binary NUMERIC carries any number of fractional digits, more than `Decimal` holds.
+    #[test]
+    fn test_binary_numeric_fraction_for_integer_targets() {
+        let list = |item| DataType::List(Arc::new(Field::new("item", item, true)));
+        let ms = DataType::Timestamp(TimeUnit::Millisecond, None);
+        // 1e-29: one base-10000 digit 1000 weighted 10000^-8.
+        let tiny_fraction = binary_numeric(-8, 29, &[1000]);
+        // 3.00 with an explicit zero fraction group.
+        let three = binary_numeric(0, 2, &[3, 0]);
+        let cases = [
+            (Type::NUMERIC, None, tiny_fraction.clone(), None),
+            (
+                Type::NUMERIC,
+                Some(DataType::UInt64),
+                tiny_fraction.clone(),
+                None,
+            ),
+            (
+                Type::NUMERIC,
+                Some(ms.clone()),
+                binary_numeric(0, 29, &[1000, 0, 0, 0, 0, 0, 0, 0, 1000]),
+                None,
+            ),
+            (
+                Type::NUMERIC,
+                Some(DataType::UInt64),
+                three.clone(),
+                Some(ScalarValue::UInt64(Some(3))),
+            ),
+            (
+                Type::NUMERIC,
+                Some(ms),
+                three.clone(),
+                Some(ScalarValue::TimestampMillisecond(Some(3), None)),
+            ),
+            (
+                Type::NUMERIC_ARRAY,
+                Some(list(DataType::UInt64)),
+                binary_numeric_array(&[three.clone(), tiny_fraction]),
+                None,
+            ),
+            (
+                Type::NUMERIC_ARRAY,
+                Some(list(DataType::UInt64)),
+                binary_numeric_array(&[three]),
+                Some(ScalarValue::List(ScalarValue::new_list(
+                    &[ScalarValue::UInt64(Some(3))],
+                    &ArrowDataType::UInt64,
+                    true,
+                ))),
+            ),
+        ];
+        for (client_type, server_type, value, expected) in cases {
+            let plan = match &server_type {
+                Some(server_type) => build_plan_with_params(vec![("$1", server_type.clone())]),
+                None => LogicalPlanBuilder::empty(true).build().unwrap(),
+            };
+            let bind = Bind::new(None, None, vec![1], vec![Some(Bytes::from(value))], vec![]);
+            let statement = Arc::new(StoredStatement::new(
+                String::new(),
+                PgSqlPlan {
+                    plan: SqlPlan::Empty,
+                    copy_to_stdout_format: None,
+                    copy_from_stdin: None,
+                },
+                vec![Some(client_type.clone())],
+            ));
+            let portal = Portal::try_new(&bind, statement).unwrap();
+            let result = parameters_to_scalar_values(&plan, &portal);
+            let case = format!("{client_type} -> {server_type:?}");
+            match (result, expected) {
+                (Ok(values), Some(expected)) => assert_eq!(vec![expected], values, "{case}"),
+                (Err(PgWireError::UserError(error)), None) => {
+                    assert_eq!("numeric_value_out_of_range", error.message, "{case}")
+                }
+                (result, expected) => panic!("{case}: expected {expected:?}, got {result:?}"),
+            }
         }
     }
 
