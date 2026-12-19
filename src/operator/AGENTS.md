@@ -31,7 +31,7 @@ It must not depend on `write_dispatcher` or `write_queue`.
 ## Write queue foundation
 
 Queue-specific ownership, accounting and settlement contracts live in
-`write_queue.rs`; shared request facts remain in `write_request`.
+`write_queue` and its submodules; shared request facts remain in `write_request`.
 
 ## Change coupling
 
