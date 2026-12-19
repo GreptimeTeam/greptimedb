@@ -557,8 +557,13 @@ impl MitoRegion {
         }
     }
 
-    fn remove_region_metrics(&self) {
-        let region_id = self.region_id.as_u64().to_string();
+    /// Remove metrics when the worker stops serving this region ID. An old
+    /// instance may outlive a reopen and must not clear the new counters on drop.
+    pub(crate) fn deactivate_region_metrics(&self) {
+        self.deactivate_region_manifest_size_metric();
+
+        // MergeScan labels query load with the Display form of the region ID.
+        let region_id = self.region_id.to_string();
         let labels = &[region_id.as_str()];
         let _ = REGION_QUERY_CPU_TIME.remove_label_values(labels);
         let _ = REGION_QUERY_SCANNED_BYTES.remove_label_values(labels);
@@ -1839,12 +1844,6 @@ impl MitoRegion {
                 )
             })
             .unwrap_or(false)
-    }
-}
-
-impl Drop for MitoRegion {
-    fn drop(&mut self) {
-        self.remove_region_metrics();
     }
 }
 

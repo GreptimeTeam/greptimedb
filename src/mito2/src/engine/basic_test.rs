@@ -2405,6 +2405,81 @@ async fn test_manifest_scan_table_filter() {
 }
 
 #[tokio::test]
+async fn test_region_query_load_metrics_lifecycle() {
+    use prometheus::core::Collector;
+    use store_api::metrics::{REGION_LABEL, REGION_QUERY_CPU_TIME, REGION_QUERY_SCANNED_BYTES};
+    use store_api::region_request::{RegionCloseRequest, RegionDropRequest};
+
+    let mut env = TestEnv::with_prefix("query-load-metrics").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(u32::MAX, 71);
+    let other_id = RegionId::new(u32::MAX, 72);
+    let request = CreateRequestBuilder::new().build();
+    let record_load = |id: RegionId| {
+        // MergeScan exports the Display form of the physical region ID.
+        let label = id.to_string();
+        for counter in [&*REGION_QUERY_CPU_TIME, &*REGION_QUERY_SCANNED_BYTES] {
+            counter.with_label_values(&[&label]).inc();
+        }
+    };
+    let assert_present = |id: RegionId, expected: bool| {
+        let label = id.to_string();
+        for counter in [&*REGION_QUERY_CPU_TIME, &*REGION_QUERY_SCANNED_BYTES] {
+            // Looking up a counter by label would recreate a removed series.
+            let present = counter.collect().iter().any(|family| {
+                family.get_metric().iter().any(|metric| {
+                    metric
+                        .get_label()
+                        .iter()
+                        .any(|pair| pair.name() == REGION_LABEL && pair.value() == label)
+                })
+            });
+            assert_eq!(present, expected, "{label}");
+        }
+    };
+    for id in [region_id, other_id] {
+        engine
+            .handle_request(id, RegionRequest::Create(request.clone()))
+            .await
+            .unwrap();
+        record_load(id);
+        assert_present(id, true);
+    }
+
+    let old_region = engine.get_region(region_id).unwrap();
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Close(RegionCloseRequest::default()),
+        )
+        .await
+        .unwrap();
+    assert_present(region_id, false);
+    assert_present(other_id, true);
+
+    reopen_region(&engine, region_id, request.table_dir, true, HashMap::new()).await;
+    record_load(region_id);
+    drop(old_region);
+    assert_present(region_id, true);
+
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Drop(RegionDropRequest {
+                fast_path: false,
+                force: false,
+                partial_drop: false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_present(region_id, false);
+    assert_present(other_id, true);
+    engine.stop().await.unwrap();
+    assert_present(other_id, false);
+}
+
+#[tokio::test]
 async fn test_region_manifest_size_metrics_lifecycle() {
     use crate::metrics::manifest_size::remove_region_manifest_size;
     use crate::metrics::manifest_size::tests::manifest_metric_sample;
