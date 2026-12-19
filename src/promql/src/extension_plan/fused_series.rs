@@ -919,21 +919,18 @@ impl FusedSeries {
                     // One partition is what a global tree needs; a router over one already there
                     // would change nothing.
                     (count != required).then_some(SeriesRouting::CanonicalLabels)
-                } else {
+                } else if let Some(routing) = matching_policy
+                    .as_ref()
+                    .map(|policy| SeriesRouting::Matching(policy.clone()))
+                    .filter(|routing| required > 1 && !routes_as(input.as_ref(), required, routing))
+                {
                     // Either there is no router yet or the one there routes by another key. The
                     // second case re-routes what the first produced: a router's output is plain
                     // partitions, so another one above it is a legitimate shuffle rather than a
                     // no-op, and refusing the query would be worse than paying for the move.
-                    matching_policy
-                        .as_ref()
-                        .map(|policy| SeriesRouting::Matching(policy.clone()))
-                        .filter(|routing| {
-                            required > 1 && !routes_as(input.as_ref(), required, routing)
-                        })
-                } else if (window_sources.contains(&index)
-                    && !(count == 1 && actual_ordering == SeriesOrdering::Contiguous)
-                    && input.downcast_ref::<SeriesRepartitionExec>().is_none())
-                    || ((matching_policy.is_none() || self.canonical_producer) && required != count)
+                    Some(routing)
+                } else if (matching_policy.is_none() || self.canonical_producer)
+                    && required != count
                 {
                     Some(SeriesRouting::CanonicalLabels)
                 } else {
