@@ -641,6 +641,9 @@ impl FulltextIndexApplier {
                         OrBranchLeaf::Like(like) => {
                             probes(like.col_lowered, extract_like_probes(&like.pattern))
                         }
+                        OrBranchLeaf::Regex(regex) => {
+                            probes(regex.col_lowered, extract_regex_probes(&regex.pattern))
+                        }
                     })
                     .collect::<Vec<_>>();
                 branch_probes.sort();
@@ -962,7 +965,7 @@ mod tests {
     use super::*;
     use crate::cache::index::result_cache::PredicateKey;
     use crate::sst::index::fulltext_index::applier::builder::{
-        FulltextLike, FulltextRegex, FulltextTerm, OrBranch,
+        FulltextLike, FulltextRegex, FulltextTerm, OrBranch, OrBranchLeaf,
     };
 
     #[test]
@@ -1597,6 +1600,15 @@ mod tests {
         }
     }
 
+    fn regex_branch(pattern: &str, col_lowered: bool) -> OrBranch {
+        OrBranch {
+            leaves: vec![OrBranchLeaf::Regex(FulltextRegex {
+                col_lowered,
+                pattern: pattern.into(),
+            })],
+        }
+    }
+
     /// Returns the probe lists of the predicates for `request`, sorted.
     fn predicate_lists(request: &FulltextRequest, config: &Config) -> Vec<BTreeSet<Vec<u8>>> {
         let mut lists = FulltextIndexApplier::request_to_predicates(request, config)
@@ -1811,6 +1823,41 @@ mod tests {
             BTreeSet::from([b"flow".to_vec(), b"disk".to_vec()])
         );
     }
+
+    #[test]
+    fn test_request_to_predicates_or_regex_group() {
+        // `text ~ 'code=alpha status' OR matches_term(text, 'beta')`: the regex leaf
+        // requires `alpha` and the term branch requires `beta`.
+        let mixed = FulltextRequest {
+            or_groups: vec![vec![
+                regex_branch("code=alpha status", false),
+                term_branch("beta", false),
+            ]],
+            ..Default::default()
+        };
+        assert_eq!(
+            predicate_lists(&mixed, &test_config(false)),
+            vec![BTreeSet::from([b"alpha".to_vec(), b"beta".to_vec()])]
+        );
+
+        // `lower(text) ~ pattern` gets what `LIKE` gets: no probes on a case-sensitive
+        // index, the pattern's own case on a case-insensitive one.
+        let lowered = FulltextRequest {
+            or_groups: vec![vec![
+                regex_branch("code=alpha status", true),
+                term_branch("beta", false),
+            ]],
+            ..Default::default()
+        };
+        assert!(
+            FulltextIndexApplier::request_to_predicates(&lowered, &test_config(true)).is_empty()
+        );
+        assert_eq!(
+            predicate_lists(&lowered, &test_config(false)),
+            vec![BTreeSet::from([b"alpha".to_vec(), b"beta".to_vec()])]
+        );
+    }
+
     pub(crate) fn json_metadata(options: Option<FulltextOptions>) -> RegionMetadata {
         let mut builder = RegionMetadataBuilder::from_existing(mock_metadata_with_fulltext(
             FulltextBackend::Bloom,
