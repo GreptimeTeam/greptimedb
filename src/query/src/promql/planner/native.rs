@@ -2256,15 +2256,19 @@ impl PromPlanner {
 
         let mut children = children;
         let mut source_tags = source_tags;
-        let frontend = placement.and_then(|placement| {
-            placement.into_frontend(
-                &mut children,
-                &mut source_tags,
-                &per_source,
-                &grid,
-                fused_output_tags,
-            )
-        });
+        let frontend = placement
+            .map(|placement| {
+                placement.into_frontend(
+                    &mut children,
+                    &mut source_tags,
+                    &per_source,
+                    &grid,
+                    fused_output_tags,
+                )
+            })
+            .transpose()
+            .context(DataFusionPlanningSnafu)?
+            .flatten();
         let placed_operands = frontend.is_some();
         let tree = frontend.unwrap_or(tree);
         if required_placement
