@@ -19,8 +19,6 @@ use std::fmt;
 use std::str::FromStr;
 
 use common_base::readable_size::ReadableSize;
-use common_datasource::object_store::oss::is_supported_in_oss;
-use common_datasource::object_store::s3::is_supported_in_s3;
 use common_query::AddColumnLocation;
 use common_time::TimeToLive;
 use common_time::range::TimestampRange;
@@ -29,6 +27,7 @@ use datatypes::json::JsonSettings;
 use datatypes::prelude::VectorRef;
 use datatypes::schema::{ColumnDefaultConstraint, ColumnSchema, Schema};
 use greptime_proto::v1::region::{build_index_request, compact_request};
+use object_store::connection::{is_supported_in_oss, is_supported_in_s3};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 pub use store_api::metric_engine_consts::LOGICAL_TABLE_METADATA_KEY;
@@ -315,6 +314,11 @@ impl TableOptions {
     /// Returns the table data model, if specified.
     pub fn data_model(&self) -> Option<&str> {
         self.extra_options.get(TABLE_DATA_MODEL).map(String::as_str)
+    }
+
+    /// Returns true when the table is the metric engine's physical table.
+    pub(crate) fn is_physical_table(&self) -> bool {
+        self.extra_options.contains_key(PHYSICAL_TABLE_METADATA_KEY)
     }
 
     pub fn try_from_iter<T: ToString, U: IntoIterator<Item = (T, T)>>(
@@ -637,7 +641,7 @@ pub fn validate_annotation_keys<'a>(
 
 /// Table shape an annotation option is validated against.
 pub struct AnnotationContext<'a> {
-    pub data_model: Option<&'a str>,
+    pub options: &'a TableOptions,
     pub schema: &'a Schema,
     pub partition_key_indices: &'a [usize],
 }
@@ -667,6 +671,7 @@ pub enum AnnotationValidationError {
         value: String,
     },
     InvalidColumnList,
+    MetricPhysicalTableConflict,
     PartitionMetadataConflict,
     TimeIndexConflict,
 }
@@ -691,6 +696,11 @@ impl fmt::Display for AnnotationValidationError {
             Self::InvalidColumnList => write!(
                 f,
                 "{REPARTITION_COLUMN_HINT_KEY} expects distinct, non-empty column names"
+            ),
+            Self::MetricPhysicalTableConflict => write!(
+                f,
+                "cannot set {REPARTITION_COLUMN_HINT_KEY} on a metric physical table: \
+                 the system manages its partition columns"
             ),
             Self::PartitionMetadataConflict => write!(
                 f,
@@ -727,8 +737,9 @@ pub(crate) fn validate_and_normalize_annotation(
                 });
             }
             if parse_entity_option_key(key).is_some() {
+                let data_model = cx.options.data_model();
                 for column in parse_entity_columns(value) {
-                    if trace_v2_attribute(cx.schema, cx.data_model, &column).is_some() {
+                    if trace_v2_attribute(cx.schema, data_model, &column).is_some() {
                         continue;
                     }
                     let schema = cx.schema.column_schema_by_name(&column).ok_or_else(|| {
@@ -757,6 +768,9 @@ pub(crate) fn validate_and_normalize_annotation(
             Ok(value.to_string())
         }
         AnnotationFamily::RepartitionHint => {
+            if cx.options.is_physical_table() {
+                return Err(AnnotationValidationError::MetricPhysicalTableConflict);
+            }
             let columns: Vec<_> = value.split(',').map(str::trim).collect();
             let mut seen = HashSet::new();
             if columns.iter().any(|&c| c.is_empty() || !seen.insert(c)) {
@@ -789,7 +803,7 @@ pub fn validate_and_normalize_annotation_options(
     partition_key_indices: &[usize],
 ) -> std::result::Result<(), AnnotationValidationError> {
     let cx = AnnotationContext {
-        data_model: options.data_model(),
+        options,
         schema,
         partition_key_indices,
     };

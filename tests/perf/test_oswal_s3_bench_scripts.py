@@ -884,7 +884,13 @@ for arg in "$@"; do
         printf '%s\n' 'greptime_logstore_object_store_wal_poisoned_total 1' 'other_total 2' \
             'opendal_operation_duration_seconds_sum{operation="read",scheme="s3"} 0.5' \
             'opendal_operation_duration_seconds_count{operation="read",scheme="s3"} 4' \
-            'opendal_operation_duration_seconds_bucket{operation="read",scheme="s3",le="1"} 4'
+            'opendal_operation_duration_seconds_bucket{operation="read",scheme="s3",le="1"} 4' \
+            '# HELP greptime_mito_request_wait_time mito request wait time' \
+            '# TYPE greptime_mito_request_wait_time histogram' \
+            'greptime_mito_request_wait_time_bucket{worker="0",le="0.001"} 7' \
+            'greptime_mito_request_wait_time_count{worker="0"} 7' 'greptime_mito_request_wait_timeouts_total 1' \
+            'greptime_mito_write_stage_elapsed_count{stage="write_wal"} 7' 'greptime_mito_write_rows_total 9' \
+            'greptime_mito_handle_request_elapsed_sum{type="Write"} 0.5'
         [[ -z "${FAKE_FULL_METRICS:-}" ]] || printf '%s\n' \
             "greptime_logstore_object_store_wal_indexed_objects $FAKE_FULL_METRICS" \
             'greptime_logstore_object_store_wal_recovery_seconds_count 1' \
@@ -957,7 +963,13 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
                                  'greptime_mito_flush_requests_total{reason="Manual"} 3\n'
                                  "greptime_logstore_object_store_wal_poisoned_total 1\n"
                                  'opendal_operation_duration_seconds_sum{operation="read",scheme="s3"} 0.5\n'
-                                 'opendal_operation_duration_seconds_count{operation="read",scheme="s3"} 4\n')
+                                 'opendal_operation_duration_seconds_count{operation="read",scheme="s3"} 4\n'
+                                 "# HELP greptime_mito_request_wait_time mito request wait time\n"
+                                 "# TYPE greptime_mito_request_wait_time histogram\n"
+                                 'greptime_mito_request_wait_time_bucket{worker="0",le="0.001"} 7\n'
+                                 'greptime_mito_request_wait_time_count{worker="0"} 7\n'
+                                 'greptime_mito_write_stage_elapsed_count{stage="write_wal"} 7\n'
+                                 'greptime_mito_handle_request_elapsed_sum{type="Write"} 0.5\n')
                 self.assertFalse((cell / "metrics.all").exists())
                 self.assertEqual((cell / "server.log").read_text(), "server log\n")
             self.assertEqual(log.count("docker stop -t 120 fakecid"), 2)

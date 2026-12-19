@@ -25,6 +25,7 @@ use store_api::metadata::RegionMetadataRef;
 use store_api::storage::FileRef;
 
 use crate::error::InvalidRequestSnafu;
+use crate::sst::FormatType;
 use crate::sst::file::FileHandle;
 use crate::sst::index::puffin_manager::{SstPuffinManager, SstPuffinReader};
 use crate::sst::version::SstVersionRef;
@@ -32,6 +33,7 @@ use crate::sst::version::SstVersionRef;
 /// Pins the region metadata and SST version used to resolve index files.
 pub(crate) struct MitoIndexSnapshot {
     metadata: RegionMetadataRef,
+    format: FormatType,
     ssts: SstVersionRef,
     manager: SstPuffinManager,
 }
@@ -39,14 +41,59 @@ pub(crate) struct MitoIndexSnapshot {
 impl MitoIndexSnapshot {
     pub(crate) fn new(
         metadata: RegionMetadataRef,
+        format: FormatType,
         ssts: SstVersionRef,
         manager: SstPuffinManager,
     ) -> Self {
         Self {
             metadata,
+            format,
             ssts,
             manager,
         }
+    }
+
+    /// Narthex persists the write distribution on series indexes independently of sample rewrites.
+    pub(crate) fn sketch_files(
+        &self,
+        range: TimestampRange,
+    ) -> Box<dyn Iterator<Item = Result<SnapshotFile, BoxedError>> + Send + '_> {
+        match self.format {
+            FormatType::Narthex => Self::snapshot_files(self.ssts.series_indexes().values(), range),
+            FormatType::PrimaryKey | FormatType::Flat => self.files(range, None),
+        }
+    }
+
+    fn snapshot_files<'a>(
+        files: impl Iterator<Item = &'a FileHandle> + Send + 'a,
+        range: TimestampRange,
+    ) -> Box<dyn Iterator<Item = Result<SnapshotFile, BoxedError>> + Send + 'a> {
+        if range.is_empty() {
+            return Box::new(std::iter::empty());
+        }
+        Box::new(
+            files
+                .map(|file| file.meta_ref())
+                .filter(move |meta| {
+                    range.start().is_none_or(|start| start <= meta.time_range.1)
+                        && range.end().is_none_or(|end| meta.time_range.0 < end)
+                })
+                .map(|meta| {
+                    Ok(SnapshotFile {
+                        file: FileRef::new(meta.region_id, meta.file_id, meta.index_version()),
+                        level: meta.level,
+                        time_range: meta.time_range,
+                        file_size: meta.file_size,
+                        num_rows: meta.num_rows,
+                        partition_expr: meta
+                            .partition_expr
+                            .as_ref()
+                            .map(|expr| expr.as_json_str())
+                            .transpose()
+                            .map_err(BoxedError::new)?,
+                    })
+                }),
+        )
     }
 
     fn indexed_file(&self, file: &FileRef) -> Result<&FileHandle, BoxedError> {
@@ -57,15 +104,25 @@ impl MitoIndexSnapshot {
                 reason: format!("File reference {file:?} has no index version"),
             })
             .map_err(BoxedError::new)?;
+        let matches_ref = |handle: &&FileHandle| {
+            handle.region_id() == file.region_id
+                && handle.meta_ref().exists_index()
+                && handle.index_id().version == version
+        };
+        if self.format == FormatType::Narthex
+            && let Some(handle) = self
+                .ssts
+                .series_indexes()
+                .get(&file.file_id)
+                .filter(matches_ref)
+        {
+            return Ok(handle);
+        }
         self.ssts
             .levels()
             .iter()
             .filter_map(|level| level.files.get(&file.file_id))
-            .find(|handle| {
-                handle.region_id() == file.region_id
-                    && handle.meta_ref().exists_index()
-                    && handle.index_id().version == version
-            })
+            .find(matches_ref)
             .with_context(|| InvalidRequestSnafu {
                 region_id: self.metadata.region_id,
                 reason: format!("Index generation for {file:?} is absent from this snapshot"),
@@ -96,35 +153,13 @@ impl RegionIndexSnapshot for MitoIndexSnapshot {
         range: TimestampRange,
         max_level: Option<u8>,
     ) -> Box<dyn Iterator<Item = Result<SnapshotFile, BoxedError>> + Send + '_> {
-        Box::new(
-            self.ssts
-                .levels()
-                .iter()
-                .filter(move |level| {
-                    !range.is_empty() && max_level.is_none_or(|max| level.level <= max)
-                })
-                .flat_map(|level| level.files())
-                .map(|file| file.meta_ref())
-                .filter(move |meta| {
-                    range.start().is_none_or(|start| start <= meta.time_range.1)
-                        && range.end().is_none_or(|end| meta.time_range.0 < end)
-                })
-                .map(|meta| {
-                    Ok(SnapshotFile {
-                        file: FileRef::new(meta.region_id, meta.file_id, meta.index_version()),
-                        level: meta.level,
-                        time_range: meta.time_range,
-                        file_size: meta.file_size,
-                        num_rows: meta.num_rows,
-                        partition_expr: meta
-                            .partition_expr
-                            .as_ref()
-                            .map(|expr| expr.as_json_str())
-                            .transpose()
-                            .map_err(BoxedError::new)?,
-                    })
-                }),
-        )
+        let files = self
+            .ssts
+            .levels()
+            .iter()
+            .filter(move |level| max_level.is_none_or(|max| level.level <= max))
+            .flat_map(|level| level.files());
+        Self::snapshot_files(files, range)
     }
 
     fn index_file_key(&self, file: &FileRef) -> Result<StorageFileKey<FileRef>, BoxedError> {
@@ -203,6 +238,7 @@ mod tests {
         ssts.add_files(new_noop_file_purger(), files.into_iter());
         MitoIndexSnapshot::new(
             metadata,
+            region.version().options.sst_format.unwrap_or_default(),
             ssts.into(),
             region.access_layer.build_puffin_manager(),
         )

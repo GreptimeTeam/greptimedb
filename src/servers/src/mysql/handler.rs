@@ -50,14 +50,14 @@ use sql::statements::statement::Statement;
 use tokio::io::AsyncWrite;
 
 use crate::SqlPlan;
-use crate::error::{
-    self, DataFrameSnafu, InferParameterTypesSnafu, InvalidPrepareStatementSnafu, Result,
-};
 use crate::metrics::METRIC_AUTH_FAILURE;
 use crate::mysql::helper::{self, format_placeholder, transform_placeholders_with_count};
 use crate::mysql::writer;
 use crate::mysql::writer::{create_mysql_column, handle_err};
 use crate::query_handler::sql::ServerSqlQueryHandlerRef;
+use servers_api::error::{
+    self, DataFrameSnafu, InferParameterTypesSnafu, InvalidPrepareStatementSnafu, Result,
+};
 
 /// Parameters for the prepared statement
 enum Params<'a> {
@@ -456,9 +456,6 @@ impl MysqlInstanceShim {
                 let query = replace_params(param_strs, stmt, query)?;
                 debug!("Mysql execute replaced query: {}", query);
                 self.do_query(&query, query_ctx.clone()).await
-            }
-            _ => {
-                return error::PrepareStatementNotFoundSnafu { name: stmt_key }.fail();
             }
         };
 

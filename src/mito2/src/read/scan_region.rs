@@ -61,8 +61,8 @@ use store_api::region_engine::{
     TimeRangeFingerprint, TimeRangeRows,
 };
 use store_api::storage::{
-    ColumnId, RegionId, ScanRequest, SequenceNumber, SequenceRange, TimeSeriesDistribution,
-    TimeSeriesRowSelector,
+    ColumnId, RegionId, ScanReadPolicy, ScanRequest, SequenceNumber, SequenceRange,
+    TimeSeriesDistribution, TimeSeriesRowSelector,
 };
 use table::predicate::{
     Predicate, build_time_range_predicate, extract_time_range_without_bucketing,
@@ -110,11 +110,15 @@ use crate::sst::primary_key::PrimaryKeyRangeMapper;
 const QUERY_IGNORE_FILE_NOT_FOUND_ENV: &str = "GREPTIME_QUERY_IGNORE_FILE_NOT_FOUND";
 
 /// Emergency switch for serving partial results when a referenced SST is missing.
+///
+/// The query and compaction readers share it: compaction reads a missing input as an empty
+/// range and then removes it from the manifest, so enabling the switch also accepts losing that
+/// input's rows.
 static QUERY_IGNORE_FILE_NOT_FOUND: LazyLock<bool> = LazyLock::new(|| {
     match std::env::var(QUERY_IGNORE_FILE_NOT_FOUND_ENV).as_deref() {
         Ok("true") => {
             warn!(
-                "Queries may return partial results because {QUERY_IGNORE_FILE_NOT_FOUND_ENV} is enabled"
+                "Queries may return partial results and compaction may drop missing rows because {QUERY_IGNORE_FILE_NOT_FOUND_ENV} is enabled"
             );
             true
         }
@@ -125,6 +129,14 @@ static QUERY_IGNORE_FILE_NOT_FOUND: LazyLock<bool> = LazyLock::new(|| {
         }
     }
 });
+
+/// Returns whether a read may skip a referenced SST that is gone.
+///
+/// Compaction consults the same switch as the query path. Skipping there is lossy, because the
+/// edit it publishes removes the skipped input from the manifest.
+pub(crate) fn ignore_file_not_found() -> bool {
+    *QUERY_IGNORE_FILE_NOT_FOUND
+}
 
 /// A scanner scans a region and returns a [SendableRecordBatchStream].
 pub(crate) enum Scanner {
@@ -613,6 +625,10 @@ impl ScanRegion {
             self.version.options.append_mode,
         );
 
+        // The index appliers read the cache strategy before the input builder applies the policy.
+        self.cache_strategy = self
+            .cache_strategy
+            .with_read_policy(self.request.read_policy);
         let (non_field_filters, field_filters) = self.partition_by_field_filters();
         let inverted_index_appliers = [
             self.build_invereted_index_applier(&non_field_filters),
@@ -657,6 +673,7 @@ impl ScanRegion {
             .with_merge_mode(self.version.options.merge_mode())
             .with_series_row_selector(self.request.series_row_selector)
             .with_distribution(self.request.distribution)
+            .with_read_policy(self.request.read_policy)
             .with_explain_flat_format(
                 self.version.options.sst_format == Some(crate::sst::FormatType::Flat),
             )
@@ -918,7 +935,7 @@ impl ScanRegion {
             ),
             self.access_layer.puffin_manager_factory().clone(),
         )
-        .with_file_cache(file_cache)
+        .with_file_cache(file_cache, self.cache_strategy.download_on_miss())
         .with_inverted_index_cache(inverted_index_cache)
         .with_puffin_metadata_cache(puffin_metadata_cache)
         .build(filters)
@@ -945,7 +962,7 @@ impl ScanRegion {
             self.version.metadata.as_ref(),
             self.access_layer.puffin_manager_factory().clone(),
         )
-        .with_file_cache(file_cache)
+        .with_file_cache(file_cache, self.cache_strategy.download_on_miss())
         .with_bloom_filter_index_cache(bloom_filter_index_cache)
         .with_puffin_metadata_cache(puffin_metadata_cache)
         .build(filters)
@@ -971,7 +988,7 @@ impl ScanRegion {
             self.access_layer.puffin_manager_factory().clone(),
             self.version.metadata.as_ref(),
         )
-        .with_file_cache(file_cache)
+        .with_file_cache(file_cache, self.cache_strategy.download_on_miss())
         .with_puffin_metadata_cache(puffin_metadata_cache)
         .with_bloom_filter_cache(bloom_filter_index_cache)
         .build(filters)
@@ -1117,6 +1134,7 @@ struct ScanAnalysis {
 /// Builder for a finalized [ScanInput].
 pub(crate) struct ScanInputBuilder {
     input: ScanInput,
+    read_policy: ScanReadPolicy,
 }
 
 impl ScanInput {
@@ -1222,6 +1240,7 @@ impl ScanInput {
                 #[cfg(feature = "enterprise")]
                 extension_ranges: Vec::new(),
             },
+            read_policy: ScanReadPolicy::Default,
         }
     }
 
@@ -1282,6 +1301,7 @@ impl ScanInputBuilder {
         if self.input.compaction {
             self.input.scan_memory_tracker = None;
         }
+        self.input.cache_strategy = self.input.cache_strategy.with_read_policy(self.read_policy);
         let input = &self.input;
         let eligible = !input.compaction
             && !input.files.is_empty()
@@ -1338,7 +1358,7 @@ impl ScanInputBuilder {
                     .is_some()
             {
                 time_only_exprs.push(expr);
-            } else {
+            } else if eligible {
                 filters.push(expr.to_string());
             }
         }
@@ -1516,6 +1536,13 @@ impl ScanInputBuilder {
     #[must_use]
     pub(crate) fn with_merge_mode(mut self, merge_mode: MergeMode) -> Self {
         self.input.merge_mode = merge_mode;
+        self
+    }
+
+    /// Sets how the scan uses caches that only pay off when it is repeated.
+    #[must_use]
+    pub(crate) fn with_read_policy(mut self, read_policy: ScanReadPolicy) -> Self {
+        self.read_policy = read_policy;
         self
     }
 
@@ -3456,6 +3483,12 @@ mod tests {
         .with_predicate(PredicateGroup::new(metadata.as_ref(), &filters).unwrap())
         .build();
         assert!(disabled.scan_fingerprint().is_none());
+
+        let bulk_once = new_scan_input(metadata.clone(), filters.clone())
+            .await
+            .with_read_policy(ScanReadPolicy::BulkOnce)
+            .build();
+        assert!(bulk_once.scan_fingerprint().is_none());
 
         let compaction = new_scan_input(metadata.clone(), filters.clone())
             .await

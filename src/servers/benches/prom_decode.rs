@@ -452,46 +452,11 @@ fn bench_label_name_validation(c: &mut Criterion) {
     group.finish();
 }
 
-/// Benchmark comparing `std::str::from_utf8` vs `simdutf8::basic::from_utf8`
-/// across varying input data lengths.
-fn bench_utf8_validation(c: &mut Criterion) {
-    let mut group = c.benchmark_group("utf8_validation");
-    group.measurement_time(Duration::from_secs(3));
-
-    // Generate valid ASCII/UTF-8 byte slices of varying lengths.
-    // Uses a repeating pattern of typical label characters.
-    let pattern = b"http_request_duration_seconds_total_bucket";
-    let lengths: Vec<usize> = vec![8, 32, 64, 128, 256, 512, 1024, 4096, 16384, 65536];
-
-    for &len in &lengths {
-        let data: Vec<u8> = pattern.iter().copied().cycle().take(len).collect();
-
-        group.bench_with_input(BenchmarkId::new("std_from_utf8", len), &data, |b, data| {
-            b.iter(|| {
-                black_box(std::str::from_utf8(black_box(data)).unwrap());
-            });
-        });
-
-        group.bench_with_input(
-            BenchmarkId::new("simdutf8_basic_from_utf8", len),
-            &data,
-            |b, data| {
-                b.iter(|| {
-                    black_box(simdutf8::basic::from_utf8(black_box(data)).unwrap());
-                });
-            },
-        );
-    }
-
-    group.finish();
-}
-
 criterion_group!(
     benches,
     bench_decode_prom_request,
     bench_prom_v1_vs_v2_decode,
     bench_prom_v2_histograms,
-    bench_label_name_validation,
-    bench_utf8_validation
+    bench_label_name_validation
 );
 criterion_main!(benches);

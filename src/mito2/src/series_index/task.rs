@@ -14,7 +14,7 @@
 
 //! Worker-owned background maintenance for series indexes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,7 +22,7 @@ use std::time::Duration;
 use common_meta::key::SchemaMetadataManagerRef;
 use common_telemetry::{info, warn};
 use common_time::{TimeToLive, Timestamp};
-use snafu::ensure;
+use snafu::{ResultExt, ensure};
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::{FileId, RegionId};
 use tokio::sync::mpsc::{self, Receiver, Sender};
@@ -31,19 +31,31 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::compaction::find_dynamic_options;
-use crate::error::{Error, InvalidRequestSnafu, RegionBusySnafu, Result, WorkerStoppedSnafu};
+use crate::error::{
+    BuildIndexAsyncSnafu, InvalidRequestSnafu, RegionBusySnafu, Result, UnexpectedSnafu,
+    WorkerStoppedSnafu,
+};
 use crate::manifest::action::RegionEdit;
 use crate::metrics::SERIES_INDEX_FAILURES_TOTAL;
-use crate::region::{MitoRegion, MitoRegionRef, RegionLeaderState, RegionMapRef, RegionRoleState};
+use crate::region::{MitoRegion, MitoRegionRef, RegionMapRef};
 use crate::request::{
     BackgroundNotify, RegionEditOutcome, RegionEditResult, Waiters, WorkerRequest,
     WorkerRequestWithTime,
 };
 use crate::series_index::is_sparse_metric_metadata;
-
-use crate::sst::file::FileHandle;
+use crate::sst::file::{FileHandle, FileMeta, RegionFileId};
+use crate::sst::index::IndexBuildType;
+use crate::sst::index::handler::PlanContext;
+use crate::sst::index::registry::IndexRegistryRef;
 use crate::sst::narthex;
 use crate::time_provider::TimeProviderRef;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MaintenanceTrigger {
+    Flush,
+    Periodic,
+    Manual,
+}
 
 /// Commands serialized with periodic series-index maintenance.
 #[derive(Debug)]
@@ -144,6 +156,7 @@ pub(crate) fn spawn_series_index_tasks(
     schema_metadata_manager: SchemaMetadataManagerRef,
     state: Arc<SeriesIndexTaskState>,
     receiver: Receiver<SeriesIndexCommand>,
+    registry: IndexRegistryRef,
     interval: Duration,
     time_provider: TimeProviderRef,
 ) -> JoinHandle<()> {
@@ -156,6 +169,7 @@ pub(crate) fn spawn_series_index_tasks(
             failed_merge: HashMap::new(),
             state,
             receiver,
+            registry,
             interval,
             time_provider,
         }
@@ -174,6 +188,7 @@ struct SeriesIndexTask {
     worker_id: u32,
     state: Arc<SeriesIndexTaskState>,
     receiver: Receiver<SeriesIndexCommand>,
+    registry: IndexRegistryRef,
     interval: Duration,
     time_provider: TimeProviderRef,
 }
@@ -195,14 +210,78 @@ struct MergeRank {
     file_ids: [FileId; MERGE_FAN_IN],
 }
 
+/// Sample and index compactions run independently. Expired samples still
+/// need their labels until their removal is visible in the manifest.
+fn pick_expired_indexes<'a>(
+    samples: impl Iterator<Item = &'a FileHandle>,
+    indexes: impl Iterator<Item = &'a FileHandle>,
+    now: Timestamp,
+    ttl: TimeToLive,
+) -> Vec<FileHandle> {
+    let oldest = samples.map(|file| file.time_range().0).min();
+    indexes
+        .filter(|file| {
+            oldest.is_none_or(|start| file.time_range().1 < start) && file.is_expired(&now, &ttl)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Picks the lowest-ranked mergeable window, wrapping around after a failed rank.
+/// `partition_expr` is the region's current partition expression as JSON.
+/// Current indexed files must share index coverage; inherited and unindexed
+/// files form a separate group.
 fn pick_index_merge<'a>(
     files: impl Iterator<Item = &'a FileHandle>,
+    partition_expr: Option<&str>,
     after: Option<MergeRank>,
-) -> Option<(MergeRank, [FileHandle; MERGE_FAN_IN])> {
+) -> Result<Option<(MergeRank, [FileHandle; MERGE_FAN_IN])>> {
     let mut files = files
         .filter_map(|file| index_bucket(file).map(|bucket| (bucket, file)))
         .collect::<Vec<_>>();
     files.sort_unstable_by_key(|(bucket, file)| (*bucket, file.size(), file.meta_ref().file_id));
+    // Retries need all groups, including those interleaved in size order.
+    if after.is_none() {
+        let Some((rank, inputs)) = pick_group(&files, None) else {
+            return Ok(None);
+        };
+        let first = inputs[0].meta_ref();
+        if inputs[1..].iter().all(|file| {
+            let meta = file.meta_ref();
+            meta.partition_expr == first.partition_expr
+                && meta.available_indexes == first.available_indexes
+                && meta.indexes == first.indexes
+        }) {
+            return Ok(Some((rank, inputs.map(Clone::clone))));
+        }
+    }
+
+    // A single inherited or unindexed input can strip all sidecars from the
+    // output. Keep those files mergeable, but apart from current indexes.
+    // Each group retains the original bucket, size and file ID order.
+    let expected_partition_expr = crate::region::parse_partition_expr(partition_expr)?;
+    let mut groups = BTreeMap::new();
+    for (bucket, file) in files {
+        let meta = file.meta_ref();
+        let coverage = (meta.exists_index()
+            && meta.partition_expr.as_deref() == expected_partition_expr.as_ref())
+        .then_some((&meta.available_indexes, &meta.indexes));
+        groups
+            .entry(coverage)
+            .or_insert_with(Vec::new)
+            .push((bucket, file));
+    }
+    Ok(groups
+        .values()
+        .filter_map(|group| pick_group(group, after))
+        .min_by_key(|(rank, _)| (after.is_some_and(|last| *rank <= last), *rank))
+        .map(|(rank, inputs)| (rank, inputs.map(Clone::clone))))
+}
+
+fn pick_group<'a>(
+    files: &[(i64, &'a FileHandle)],
+    after: Option<MergeRank>,
+) -> Option<(MergeRank, [&'a FileHandle; MERGE_FAN_IN])> {
     files
         .windows(MERGE_FAN_IN)
         .filter_map(|inputs| {
@@ -221,7 +300,7 @@ fn pick_index_merge<'a>(
             Some((rank, inputs))
         })
         .min_by_key(|(rank, _)| (after.is_some_and(|last| *rank <= last), *rank))
-        .map(|(rank, inputs)| (rank, std::array::from_fn(|i| inputs[i].1.clone())))
+        .map(|(rank, inputs)| (rank, std::array::from_fn(|i| inputs[i].1)))
 }
 
 impl SeriesIndexTask {
@@ -298,42 +377,147 @@ impl SeriesIndexTask {
     async fn reconcile_manual(&mut self, region: MitoRegionRef) -> Result<()> {
         self.validate_manual_region(&region)?;
         region.version().ensure_no_pending_tails()?;
-        self.merge_indexes(&region).await?;
+        self.merge_indexes(&region, MaintenanceTrigger::Manual)
+            .await?;
         self.validate_manual_region(&region)
     }
 
-    /// Performs one index-only merge for a publication wake.
-    async fn merge_indexes(&mut self, region: &MitoRegionRef) -> Result<()> {
+    /// Flush wakes only run regular merges. Periodic and manual maintenance
+    /// can also repair stale files when no group is eligible.
+    async fn merge_indexes(
+        &mut self,
+        region: &MitoRegionRef,
+        trigger: MaintenanceTrigger,
+    ) -> Result<()> {
         let version = region.version();
-        let after = self.failed_merge.remove(&region.region_id);
-        let Some((rank, inputs)) = pick_index_merge(version.ssts.series_indexes().values(), after)
-        else {
-            return Ok(());
-        };
+        let ssts = version.ssts.clone();
         let metadata = version.metadata.clone();
         let truncated = version.truncated_entry_id;
+        let index_options = version.options.index_options.clone();
         drop(version);
-        let new_index = narthex::write_series(
-            &region.access_layer,
+        let files = ssts.series_indexes();
+        let after = self.failed_merge.remove(&region.region_id);
+        let picked = if files.len() >= MERGE_FAN_IN {
+            pick_index_merge(files.values(), metadata.partition_expr.as_deref(), after)?
+        } else {
+            None
+        };
+        if picked.is_none() && (trigger == MaintenanceTrigger::Flush || files.is_empty()) {
+            return Ok(());
+        }
+        let region_id = region.region_id;
+        let scope = crate::region::parse_partition_expr(metadata.partition_expr.as_deref())?
+            .map(Into::into);
+        let plan =
+            self.registry
+                .plan_series_indexes(&metadata, &index_options, IndexBuildType::Compact);
+        plan.check_success()
+            .context(BuildIndexAsyncSnafu { region_id })?;
+        // Import-only providers validate the stored configuration during build.
+        // Missing coverage alone cannot trigger a repair for those providers.
+        let current = |file: &FileMeta| {
+            let context = PlanContext {
+                metadata: &metadata,
+                index_options: &index_options,
+                build_type: IndexBuildType::Compact,
+                existing_indexes: &file.indexes,
+            };
+            file.partition_expr == scope
+                && plan
+                    .planned()
+                    .iter()
+                    .all(|p| !p.supports_series_updates() || p.is_current(file, &context))
+        };
+        let (inputs, rank) = if let Some((rank, group)) = picked {
+            (Vec::from(group), Some(rank))
+        } else if let Some(stale) = files.values().find(|file| !current(file.meta_ref())) {
+            (vec![stale.clone()], None)
+        } else {
+            return Ok(());
+        };
+        let metas = inputs.iter().map(FileHandle::meta_ref);
+        if trigger == MaintenanceTrigger::Manual {
+            self.registry
+                .validate_required_kinds(&metadata, metas)
+                .context(crate::error::ExternalSnafu {
+                    context: "series index maintenance",
+                })?;
+        } else {
+            // Like sample compaction, background merges must progress after a downgrade.
+            self.registry
+                .warn_missing_compaction_handlers(&metadata, metas);
+        }
+        drop(ssts);
+        let id = RegionFileId::new(region_id, FileId::random());
+        let layer = &region.access_layer;
+        let can_merge = inputs.iter().all(|file| {
+            let meta = file.meta_ref();
+            meta.partition_expr == scope && meta.exists_index()
+        });
+        let mut indexer = narthex::series_indexer(
+            layer,
+            metadata.clone(),
+            index_options.clone(),
+            plan.clone(),
+            if can_merge { &inputs } else { &[] },
+            id,
+        )
+        .await;
+        let result = narthex::merge_series(
+            layer,
             self.write_cache.as_ref(),
             metadata.clone(),
             &inputs,
+            id.file_id(),
+            scope.as_ref(),
+            &mut indexer,
         )
-        .await
-        .inspect_err(|_| {
-            self.failed_merge.insert(region.region_id, rank);
-            SERIES_INDEX_FAILURES_TOTAL
-                .with_label_values(&["merge", "write"])
-                .inc();
-        })?;
+        .await;
+        let mut additions = Vec::new();
+        match result {
+            Ok(Some(mut file)) => {
+                file.partition_expr = scope.clone();
+                let output = indexer.finish().await;
+                let result = output.apply_to(&mut file).and_then(|_| {
+                    indexer
+                        .check_success()
+                        .context(BuildIndexAsyncSnafu { region_id })?;
+                    ensure!(
+                        current(&file),
+                        UnexpectedSnafu {
+                            reason: format!(
+                                "incomplete series index coverage for region {region_id}"
+                            )
+                        }
+                    );
+                    Ok(())
+                });
+                if let Err(error) = result {
+                    FileHandle::new(file, region.file_purger.clone()).mark_deleted();
+                    return Err(error);
+                }
+                additions.push(file.into());
+            }
+            Ok(None) => indexer.abort().await,
+            Err(error) => {
+                indexer.abort().await;
+                if let Some(rank) = rank {
+                    self.failed_merge.insert(region_id, rank);
+                }
+                SERIES_INDEX_FAILURES_TOTAL
+                    .with_label_values(&["merge", "write"])
+                    .inc();
+                return Err(error);
+            }
+        }
         let edit = RegionEdit {
-            series_indexes_to_add: vec![new_index],
+            series_indexes_to_add: additions,
             series_indexes_to_remove: inputs.iter().map(FileHandle::file_id).collect(),
             ..Default::default()
         };
         self.publish(region, truncated, &metadata, edit, &inputs)
             .await?;
-        self.state.wake(region.region_id);
+        self.state.wake(region_id);
         Ok(())
     }
 
@@ -356,13 +540,12 @@ impl SeriesIndexTask {
         }
         let now = Timestamp::new_millisecond(self.time_provider.current_time_millis());
         let version = region.version();
-        let expired: Vec<_> = version
-            .ssts
-            .series_indexes()
-            .values()
-            .filter(|file| file.is_expired(&now, &ttl))
-            .cloned()
-            .collect();
+        let expired = pick_expired_indexes(
+            version.ssts.levels().iter().flat_map(|level| level.files()),
+            version.ssts.series_indexes().values(),
+            now,
+            ttl,
+        );
         if expired.is_empty() {
             return Ok(());
         }
@@ -382,9 +565,10 @@ impl SeriesIndexTask {
         region: &MitoRegionRef,
         truncated: Option<crate::wal::EntryId>,
         metadata: &RegionMetadataRef,
-        edit: RegionEdit,
+        mut edit: RegionEdit,
         inputs: &[FileHandle],
     ) -> Result<()> {
+        region.manifest_ctx.intern_edit_partition_exprs(&mut edit);
         let handles: Vec<_> = edit
             .series_indexes_to_add
             .iter()
@@ -407,8 +591,7 @@ impl SeriesIndexTask {
             .publish_series_indexes(&edit, truncated, metadata, inputs)
             .await;
         if let Err(error) = &result
-            && (matches!(error, Error::RegionBusy { .. })
-                || !error.may_have_persisted_manifest_update())
+            && !error.may_have_persisted_manifest_update()
         {
             for handle in handles {
                 handle.mark_deleted();
@@ -451,22 +634,29 @@ impl SeriesIndexTask {
 
     async fn maintain_region(&mut self, region: MitoRegionRef, periodic: bool) {
         let version = region.version();
+        // Ordinary edits may add series indexes, but publication revalidates the pinned
+        // inputs against the manifest under the manifest write lock. Staged edits publish
+        // to another manifest and are excluded by the stored edit kind.
         if version.options.sst_format != Some(crate::sst::FormatType::Narthex)
             || version.has_pending_tails()
-            || region.state() != RegionRoleState::Leader(RegionLeaderState::Writable)
+            || !region.can_run_series_index_maintenance()
+            || region.manifest_ctx.awaits_leader_lease()
             || !self.state.is_running()
         {
             return;
         }
         drop(version);
         let region_id = region.region_id;
-        if periodic {
+        let trigger = if periodic {
             let ttl = self.region_ttl(&region).await;
             if let Err(error) = self.expire_indexes(&region, ttl).await {
                 warn!(error; "Failed to expire series indexes in region {region_id}");
             }
-        }
-        if let Err(error) = self.merge_indexes(&region).await {
+            MaintenanceTrigger::Periodic
+        } else {
+            MaintenanceTrigger::Flush
+        };
+        if let Err(error) = self.merge_indexes(&region, trigger).await {
             warn!(error; "Failed to compact series indexes in region {region_id}");
         }
     }
@@ -477,16 +667,27 @@ mod tests {
     use super::*;
     use crate::config::MitoConfig;
     use crate::engine::MitoEngine;
+    use crate::manifest::action::{RegionMetaAction, RegionMetaActionList};
+    use crate::region::{RegionLeaderState, RegionMap};
+    use crate::sst::file::FileMeta;
+    use crate::sst::index::registry::IndexRegistry;
     use crate::test_util::sst_util::new_sparse_primary_key;
     use crate::test_util::{
         TestEnv, build_series_index_request, flush_region, sparse_metric_create_request,
         sparse_metric_put,
     };
+    use crate::time_provider::StdTimeProvider;
     use store_api::region_engine::RegionEngine;
     use store_api::region_request::RegionRequest;
 
-    async fn flush_sample(engine: &MitoEngine, region: &MitoRegionRef, tag: &str, timestamp: i64) {
-        let key = new_sparse_primary_key(&[tag], &region.metadata(), 42, 7);
+    async fn flush_sample(
+        engine: &MitoEngine,
+        region: &MitoRegionRef,
+        tag: &str,
+        tsid: u64,
+        timestamp: i64,
+    ) {
+        let key = new_sparse_primary_key(&[tag], &region.metadata(), 42, tsid);
         engine
             .handle_request(
                 region.region_id,
@@ -498,18 +699,109 @@ mod tests {
     }
 
     #[test]
-    fn test_pick_index_merge_rotates_between_buckets() {
-        use common_time::Timestamp;
+    fn test_pick_index_merge_preserves_current_coverage() {
+        use datatypes::value::Value;
+        use partition::expr::col;
 
-        let file = |id, first, last| {
-            let meta = crate::sst::file::FileMeta {
+        use crate::sst::file::{ColumnIndexMetadata, FileMeta, IndexType};
+
+        let scope = col("shard").lt(Value::UInt32(1));
+        let json = scope.as_json_str().unwrap();
+        let file = |id, current: bool, columns: &[u32]| {
+            let meta = FileMeta {
                 file_id: FileId::from_bytes([id; 16]),
                 file_size: 1024,
-                time_range: (Timestamp::new_second(first), Timestamp::new_second(last)),
+                partition_expr: current.then(|| scope.clone().into()),
+                indexes: columns
+                    .iter()
+                    .map(|&column_id| ColumnIndexMetadata {
+                        column_id,
+                        created_indexes: smallvec::smallvec![IndexType::KllIndex],
+                        ..Default::default()
+                    })
+                    .collect(),
                 ..Default::default()
             };
             FileHandle::new(meta, crate::test_util::new_noop_file_purger())
         };
+        let columns = &[0, 1];
+        let files = [
+            file(1, true, columns),
+            file(3, true, columns),
+            file(5, true, columns),
+            file(2, false, columns),
+            file(4, true, &[]),
+            file(6, true, &[0, 2]),
+            file(7, true, columns),
+            file(8, false, columns),
+            file(9, true, &[]),
+        ];
+        let partial = file(10, true, &[0]);
+        for other in [&files[3], &files[4], &files[5], &partial] {
+            assert!(
+                pick_index_merge(files[..3].iter().chain([other]), Some(&json), None)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let (first, inputs) = pick_index_merge(files.iter(), Some(&json), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            inputs.map(|file| file.meta_ref().file_id.as_bytes()[0]),
+            [1, 3, 5, 7]
+        );
+        let (_, inputs) = pick_index_merge(files.iter(), Some(&json), Some(first))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            inputs.map(|file| file.meta_ref().file_id.as_bytes()[0]),
+            [2, 4, 8, 9]
+        );
+    }
+
+    fn timed_file(id: u8, first: i64, last: i64) -> FileHandle {
+        let meta = FileMeta {
+            file_id: FileId::from_bytes([id; 16]),
+            file_size: 1024,
+            time_range: (Timestamp::new_second(first), Timestamp::new_second(last)),
+            ..Default::default()
+        };
+        FileHandle::new(meta, crate::test_util::new_noop_file_purger())
+    }
+
+    #[test]
+    fn index_expiration_respects_compacted_sample_range() {
+        let indexes = [
+            timed_file(1, 1, 2),
+            timed_file(2, 3, 4),
+            timed_file(3, 8, 9),
+        ];
+        let expired = |samples: &[FileHandle]| {
+            pick_expired_indexes(
+                samples.iter(),
+                indexes.iter(),
+                Timestamp::new_second(10),
+                Duration::from_secs(5).into(),
+            )
+            .into_iter()
+            .map(|file| file.file_id())
+            .collect::<Vec<_>>()
+        };
+        // Compaction spans expired and live points. An equal endpoint overlaps.
+        assert_eq!(
+            expired(&[timed_file(4, 8, 9), timed_file(5, 4, 8)]),
+            vec![indexes[0].file_id()]
+        );
+        assert_eq!(
+            expired(&[]),
+            vec![indexes[0].file_id(), indexes[1].file_id()]
+        );
+    }
+
+    #[test]
+    fn test_pick_index_merge_rotates_between_buckets() {
+        let file = timed_file;
         let bucket = INDEX_BUCKET_SECONDS;
         let mixed = [
             file(1, -1, -1),
@@ -517,21 +809,115 @@ mod tests {
             file(3, 0, 0),
             file(4, -1, 0),
         ];
-        assert!(pick_index_merge(mixed.iter(), None).is_none());
+        assert!(
+            pick_index_merge(mixed.iter(), None, None)
+                .unwrap()
+                .is_none()
+        );
         let mut files = (1..=4).map(|id| file(id, -1, -1)).collect::<Vec<_>>();
         files.extend((5..=8).map(|id| file(id, bucket, bucket + 1)));
         files.push(file(0, -1, bucket));
-        let (first, inputs) = pick_index_merge(files.iter(), None).unwrap();
+        let (first, inputs) = pick_index_merge(files.iter(), None, None).unwrap().unwrap();
         assert_eq!(
             inputs.map(|file| file.meta_ref().file_id.as_bytes()[0]),
             [1, 2, 3, 4]
         );
-        let (second, inputs) = pick_index_merge(files.iter(), Some(first)).unwrap();
+        let (second, inputs) = pick_index_merge(files.iter(), None, Some(first))
+            .unwrap()
+            .unwrap();
         assert_eq!(
             inputs.map(|file| file.meta_ref().file_id.as_bytes()[0]),
             [5, 6, 7, 8]
         );
-        assert!(pick_index_merge(files.iter(), Some(second)).unwrap().0 == first);
+        assert!(
+            pick_index_merge(files.iter(), None, Some(second))
+                .unwrap()
+                .unwrap()
+                .0
+                == first
+        );
+    }
+
+    #[tokio::test]
+    async fn test_maintain_region_skips_awaiting_leader_lease() {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                schedule_compaction_after_edit: false,
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Create(sparse_metric_create_request("narthex")),
+            )
+            .await
+            .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+
+        let edit = RegionEdit {
+            series_indexes_to_add: (0..MERGE_FAN_IN)
+                .map(|_| {
+                    FileMeta {
+                        region_id,
+                        file_id: FileId::random(),
+                        file_size: 1024,
+                        time_range: (
+                            common_time::Timestamp::new_second(0),
+                            common_time::Timestamp::new_second(0),
+                        ),
+                        ..Default::default()
+                    }
+                    .into()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        region
+            .manifest_ctx
+            .update_manifest(
+                RegionLeaderState::Writable,
+                RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
+                false,
+            )
+            .await
+            .unwrap();
+        region.apply_published_edit(edit, &[]).await;
+
+        let (state, receiver) = SeriesIndexTaskState::new(0, 1);
+        let regions = Arc::new(RegionMap::default());
+        regions.insert_region(region.clone());
+        let mut task = SeriesIndexTask {
+            write_cache: None,
+            regions,
+            schema_metadata_manager: env.get_schema_metadata_manager(),
+            failed_merge: std::collections::HashMap::new(),
+            worker_id: 0,
+            state: Arc::new(state),
+            receiver,
+            registry: Arc::new(IndexRegistry::from_config(&MitoConfig::default(), None).unwrap()),
+            interval: Duration::from_secs(60),
+            time_provider: Arc::new(StdTimeProvider),
+        };
+
+        region
+            .manifest_ctx
+            .start_leader_lease_wait_for_test(region_id, None);
+        assert!(region.manifest_ctx.awaits_leader_lease());
+        task.maintain_region(region.clone(), false).await;
+        assert!(task.failed_merge.is_empty());
+
+        region
+            .manifest_ctx
+            .record_leader_lease(std::time::Instant::now());
+        assert!(!region.manifest_ctx.awaits_leader_lease());
+        task.maintain_region(region.clone(), false).await;
+        assert!(task.failed_merge.contains_key(&region_id));
+
+        engine.stop().await.unwrap();
     }
 
     #[tokio::test]
@@ -561,7 +947,7 @@ mod tests {
             .await
             .unwrap();
         let region = engine.get_region(id).unwrap();
-        flush_sample(&engine, &region, "old", now).await;
+        flush_sample(&engine, &region, "old", 7, now).await;
         let old = region
             .version()
             .ssts
@@ -570,11 +956,43 @@ mod tests {
             .next()
             .unwrap()
             .clone();
-        flush_sample(&engine, &region, "new", now + 3 * hour_ms).await;
+        flush_sample(&engine, &region, "new", 8, now + 3 * hour_ms).await;
         let path = old
             .meta_ref()
             .file_path(region.access_layer.table_dir(), region.path_type());
         clock.set_now(now + 2 * hour_ms);
+        {
+            let scanner = engine.scanner(id, Default::default()).await.unwrap();
+            let rows =
+                common_recordbatch::RecordBatches::try_collect(scanner.scan().await.unwrap())
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|batch| batch.num_rows())
+                    .sum::<usize>();
+            assert_eq!(rows, 2);
+        }
+        // An expired index whose endpoint equals the oldest sample is still needed.
+        let sample = region
+            .version()
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files())
+            .find(|file| file.time_range() == old.time_range())
+            .unwrap()
+            .meta_ref()
+            .clone();
+        engine
+            .edit_region(
+                id,
+                RegionEdit {
+                    files_to_remove: vec![sample],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         crate::engine::object_store_wal_test::wait_until(|| {
             !region
                 .version()

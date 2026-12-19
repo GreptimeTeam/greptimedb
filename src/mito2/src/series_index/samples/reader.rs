@@ -14,7 +14,7 @@
 
 //! Lazy, selective sample reads with independent traversal and pinned lifetimes.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -33,7 +33,7 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStore;
 use snafu::ResultExt;
-use store_api::storage::consts;
+use store_api::storage::{RegionId, SequenceNumber, consts};
 use tokio::sync::OnceCell;
 
 use crate::cache::columnar::{
@@ -42,11 +42,12 @@ use crate::cache::columnar::{
 use crate::error::{ComputeArrowSnafu, NewRecordBatchSnafu, OpenDalSnafu, Result};
 use crate::metrics::ColumnarReadMetrics;
 use crate::series_index::format::{
-    FloatPutBlock, MergeSamples, PutSequence, SampleKeySelection, SampleTimeView, SampleTimestamps,
-    SamplesBatch, SamplesFormatReader, SamplesReadRequest,
+    FloatPutBlock, MergeSamples, PutSequence, SampleTimeView, SampleTimestamps, SamplesBatch,
+    SamplesFormatReader, SamplesReadRequest,
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::bulk::NarthexBulkPart;
+use crate::series_index::samples::ipc_pages;
 use crate::series_index::samples::metadata::{
     self, Areas, Block, BlockOrder, Bounds, Column, Page, PageReference,
 };
@@ -54,11 +55,11 @@ use crate::series_index::samples::{
     FLOAT64_ENCODING, Manifest, MetricSeriesId, PartDescriptor, SHUFFLED_FLOAT64_ENCODING,
     SamplesSchema, TimestampUnit, ValueColumn, codec, histogram, invalid, require, unsupported,
 };
-use crate::series_index::samples::{SamplesLayout, ipc_pages};
 use crate::sst::file::{FileFormat, FileHandle, NarthexSamplePartMeta, NarthexSamplesMeta};
 use crate::sst::location;
 
 pub(crate) struct SamplesDescriptor {
+    use_file_sequence: bool,
     inventory: NarthexSamplesMeta,
     tail_groups: Arc<Vec<metadata::PartTailIndex>>,
     manifest: Arc<Manifest>,
@@ -121,6 +122,8 @@ pub(crate) struct NarthexBlocks {
     part: NarthexBulkPart,
     schema: SchemaRef,
     next: usize,
+    raw_key: Vec<u8>,
+    labels: Option<crate::series_index::columnar::reader::MergeBlock>,
 }
 
 impl NarthexBlocks {
@@ -131,7 +134,8 @@ impl NarthexBlocks {
         keep: &mut dyn FnMut(&[u8], usize) -> Result<bool>,
     ) -> Result<bool> {
         while let Some((_, block)) = self.part.0.blocks.get(self.next) {
-            match keep(self.part.key_bytes(block), block.rows as usize) {
+            self.raw_key = self.part.series().raw_key(block.id, &mut self.labels)?;
+            match keep(&self.raw_key, block.rows as usize) {
                 Ok(true) => return Ok(true),
                 Ok(false) => self.next += 1,
                 Err(e) => {
@@ -147,13 +151,7 @@ impl NarthexBlocks {
     pub(crate) fn decode(&mut self) -> Result<RecordBatch> {
         let (i, block) = &self.part.0.blocks[self.next];
         self.next += 1;
-        decode_block(
-            &self.part,
-            &self.schema,
-            *i,
-            block,
-            self.part.key_bytes(block),
-        )
+        decode_block(&self.part, &self.schema, *i, block, &self.raw_key)
     }
 }
 
@@ -163,10 +161,33 @@ impl NarthexBulkPart {
             part: self.clone(),
             schema,
             next: 0,
+            raw_key: Vec::new(),
+            labels: None,
         }
     }
 
-    #[cfg(test)]
+    /// Decode only the selected blocks. The schema excludes the raw primary key.
+    pub(crate) fn selected(
+        &self,
+        schema: SchemaRef,
+        request: SamplesReadRequest,
+    ) -> impl Iterator<Item = Result<SamplesBatch>> + use<> {
+        let part = self.clone();
+        (0..part.0.blocks.len()).filter_map(move |idx| {
+            let (i, block) = &part.0.blocks[idx];
+            if !request.includes(block.id) {
+                return None;
+            }
+            Some(
+                decode_block(&part, &schema, *i, block, &[]).map(|batch| SamplesBatch::Metric {
+                    batch,
+                    id: block.id,
+                }),
+            )
+        })
+    }
+
+    /// Decodes the in-memory sample blocks one batch at a time.
     pub(crate) fn read(&self, schema: SchemaRef) -> impl Iterator<Item = Result<RecordBatch>> {
         let mut blocks = self.blocks(schema);
         std::iter::from_fn(move || match blocks.seek(&mut |_, _| Ok(true)) {
@@ -256,6 +277,7 @@ fn decode_block(
 type PartReaders = Arc<Vec<OnceCell<ObjectReader>>>;
 
 pub(crate) struct SamplesReader {
+    use_file_sequence: bool,
     tail_groups: Arc<Vec<metadata::PartTailIndex>>,
     store: ObjectStore,
     manifest: Arc<Manifest>,
@@ -266,6 +288,17 @@ pub(crate) struct SamplesReader {
     prefix: Arc<str>,
 }
 impl SamplesReader {
+    /// A foreign file belongs to a different sequence domain. A local file's sequence is
+    /// normally only an upper bound; substitute it only when the producer opted in.
+    pub(crate) fn sequence_override(&self, target: RegionId) -> Option<SequenceNumber> {
+        let file = self.handle.meta_ref();
+        if file.region_id != target || (!file.preserve_row_sequence && self.use_file_sequence) {
+            file.sequence.map(|seq| seq.get())
+        } else {
+            None
+        }
+    }
+
     pub(crate) async fn open_cached(
         store: ObjectStore,
         handle: FileHandle,
@@ -341,6 +374,7 @@ impl SamplesReader {
             handle,
             parts,
             prefix,
+            use_file_sequence: descriptor.use_file_sequence,
             tail_groups: descriptor.tail_groups.clone(),
             manifest: descriptor.manifest.clone(),
             schema: descriptor.schema.clone(),
@@ -366,6 +400,7 @@ impl SamplesReader {
         let file = handle.meta_ref();
         let samples = samples_meta(&handle)?;
         let mut manifest: Option<Manifest> = None;
+        let mut use_file_sequence = true;
         let mut directories = Vec::with_capacity(samples.parts.len());
         let mut readers = Vec::with_capacity(samples.parts.len());
         let mut metrics = ColumnarReadMetrics::default();
@@ -416,6 +451,7 @@ impl SamplesReader {
                 descriptor.file_id == file.file_id,
                 "sample tail descriptor identity mismatch",
             )?;
+            use_file_sequence &= descriptor.use_file_sequence;
             let part = descriptor.part;
             require(
                 part.part_id == part_id && part.min_timestamp <= part.max_timestamp,
@@ -449,6 +485,7 @@ impl SamplesReader {
         let manifest = manifest.ok_or_else(|| invalid("missing sample part tail"))?;
         Ok((
             SamplesDescriptor {
+                use_file_sequence,
                 inventory: samples.clone(),
                 schema: manifest.schema(),
                 manifest: Arc::new(manifest),
@@ -460,7 +497,7 @@ impl SamplesReader {
 }
 impl SamplesFormatReader for SamplesReader {
     fn supports_page_batches(&self) -> bool {
-        self.manifest.schema.layout == SamplesLayout::ArrowIpc
+        self.manifest.schema.layout.ipc()
     }
 
     fn schema(&self) -> SchemaRef {
@@ -470,16 +507,10 @@ impl SamplesFormatReader for SamplesReader {
         &self,
         request: SamplesReadRequest,
     ) -> Result<BoxStream<'static, Result<SamplesBatch>>> {
-        Ok(Box::pin(self.read_for_merge(request, false)?.and_then(
-            |output| async move {
-                match output {
-                    MergeSamples::Batch(batch) => Ok(batch),
-                    MergeSamples::FloatPut { .. } | MergeSamples::Key(_) => {
-                        Err(invalid("expected Arrow samples"))
-                    }
-                }
-            },
-        )))
+        Ok(Box::pin(
+            self.read_for_merge(request, false)?
+                .map(|result| result.and_then(MergeSamples::into_batch)),
+        ))
     }
 
     fn read_for_merge(
@@ -487,40 +518,8 @@ impl SamplesFormatReader for SamplesReader {
         request: SamplesReadRequest,
         allow_float_put: bool,
     ) -> Result<BoxStream<'static, Result<MergeSamples>>> {
-        self.read_selected::<false>(request, allow_float_put)
-    }
-
-    fn read_series_keys(
-        &self,
-        table_id: Option<u32>,
-        memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
-    ) -> Result<BoxStream<'static, Result<ExactSeriesKey>>> {
-        let stream = self.read_selected::<true>(
-            SamplesReadRequest {
-                table_id,
-                memory_pool,
-                ..Default::default()
-            },
-            false,
-        )?;
-        Ok(Box::pin(stream.and_then(|item| async move {
-            match item {
-                MergeSamples::Key(key) => Ok(key),
-                MergeSamples::Batch(batch) => batch
-                    .into_key()
-                    .ok_or_else(|| invalid("expected a series discovery key")),
-                MergeSamples::FloatPut { .. } => Err(invalid("expected a series discovery key")),
-            }
-        })))
-    }
-}
-
-impl SamplesReader {
-    fn read_selected<const KEYS_ONLY: bool>(
-        &self,
-        request: SamplesReadRequest,
-        allow_float_put: bool,
-    ) -> Result<BoxStream<'static, Result<MergeSamples>>> {
+        let id_layout = self.manifest.schema.layout.by_id();
+        let by_id = id_layout || request.selection.by_id();
         let schema = self.schema();
         let mut projection = Vec::new();
         let mut seen = HashSet::new();
@@ -543,12 +542,9 @@ impl SamplesReader {
                 .is_none_or(|(start, end)| start <= end),
             "reversed sample time range",
         )?;
-        let empty = request
-            .keys
-            .as_ref()
-            .is_some_and(|keys| keys.ids().is_empty())
+        let empty = request.selection.ids().is_some_and(<[_]>::is_empty)
             || request.start.zip(request.end).is_some_and(|(a, b)| a == b);
-        let complete = request.keys.is_none()
+        let complete = request.selection.ids().is_none()
             && request.table_id.is_none()
             && request.start.is_none()
             && request.end.is_none();
@@ -564,14 +560,14 @@ impl SamplesReader {
         let handle = self.handle.clone();
         let parts = self.parts.clone();
         let tail_groups = self.tail_groups.clone();
-        if manifest.schema.layout == SamplesLayout::ArrowIpc {
+        if manifest.schema.layout.ipc() {
             let disk_schema = ipc_pages::disk_schema(&schema);
             let page_schema = request
                 .page_batches
                 .then(|| ipc_pages::flat_page_schema(&projected));
             return Ok(Box::pin(async_stream::try_stream! {
                 if empty { return; }
-                let ids = request.keys.as_deref().map(SampleKeySelection::ids);
+                let ids = request.selection.ids();
                 let samples = samples_meta(&handle)?;
                 let mut decoder = ipc_pages::Decoder::default();
                 let consumer = |name| {
@@ -604,7 +600,6 @@ impl SamplesReader {
                         ).await?
                     };
                     // A full sample scan can stream adjacent groups with one bounded read.
-                    // Keys-only discovery leaves samples on disk and uses group-local ranges.
                     let read_ahead = complete
                         && projection.iter().any(|&column| column >= 2);
                     let mut window = None;
@@ -664,7 +659,7 @@ impl SamplesReader {
         Ok(Box::pin(async_stream::try_stream! {
             let mut metrics = ColumnarReadMetrics::default();
             if empty { return; }
-            let ids = request.keys.as_deref().map(SampleKeySelection::ids);
+            let ids = request.selection.ids();
             let payload_projection = PayloadProjection::new(&projection, &manifest.schema.fields);
             let samples = samples_meta(&handle)?;
             // The stream reuses its output and read buffers. Only the synchronous decoder
@@ -742,10 +737,7 @@ impl SamplesReader {
                     // `KeyRef` is the cache key; its fields are readable, so the map needs no
                     // ordering or hashing of the reference type itself.
                     let mut group_keys = HashMap::<(u64, u32), Arc<ExactSeriesKey>>::new();
-                    let mut frames = GroupKeyReader {
-                        selection: request.keys.as_deref().map(SampleKeySelection::keys),
-                        ..Default::default()
-                    };
+                    let mut frames = GroupKeyReader::default();
                     loop {
                         let page = if let Some(page) = active.take() { page } else {
                             let Some(child) = children.next() else { break; };
@@ -764,7 +756,11 @@ impl SamplesReader {
                             block_count += 1;
                             let order = block.order(group_id);
                             if let Some(prior) = &previous {
-                                if prior.group() == order.group() {
+                                if id_layout {
+                                    require(prior.id() <= order.id(), "unordered sample series IDs")?;
+                                    if prior.id() == order.id() { prior.continues(&order, adjacent)?; }
+                                    else if adjacent { require(block.ordinal == 0, "first sample block has nonzero ordinal")?; }
+                                } else if prior.group() == order.group() {
                                     // References name one group’s key area: only a block of the same
                                     // group may be compared with the previous block's reference.
                                     prior.precedes(&order, adjacent)?;
@@ -779,21 +775,13 @@ impl SamplesReader {
                                 column.payload.validate(payload_position, group.payload_end, false)?;
                                 payload_position = column.payload.end()?;
                             }
-                            // Ownership is exact, so it needs the block's key rather than its
-                            // coarse identifier. Pruned blocks never load one, and every key this
-                            // page selects was already fetched in one merged read.
                             let key_id = (block.key.offset, block.key.length);
-                            let same_reference = KEYS_ONLY
-                                && loaded_key.as_ref().is_some_and(|prior| {
-                                    prior.group() == group_id && prior.key() == block.key
-                                });
-                            let mut owner = false;
                             let selected = match &table_span {
                                 Some(span) => span.contains(&block_index)
                                     && overlaps_time(block.min, block.max, &request),
                                 None => matches(block.bounds(), &request, ids),
                             };
-                            if selected {
+                            if selected && !by_id {
                                 if let std::collections::hash_map::Entry::Vacant(slot) =
                                     group_keys.entry(key_id)
                                 {
@@ -845,21 +833,8 @@ impl SamplesReader {
                                     }
                                 }
                                 loaded_key = Some(order);
-                                owner = owns(key.bytes(), &request);
                             }
-                            if KEYS_ONLY {
-                                // Keep the same descriptor validation without reading row payloads.
-                                previous = Some(order);
-                                adjacent = true;
-                                if owner && !same_reference {
-                                    let key = group_keys
-                                        .get(&key_id)
-                                        .ok_or_else(|| invalid("missing sample key"))?;
-                                    yield MergeSamples::Key(key.as_ref().clone());
-                                }
-                                continue;
-                            }
-                            let batch = if owner {
+                            let batch = if selected {
                                 if block_index >= prefetched.end {
                                     // Release the previous window before reserving the next one.
                                     drop(std::mem::take(&mut prefetched));
@@ -875,16 +850,14 @@ impl SamplesReader {
                             // reservation is then the only charge alive with the batch.
                             scratch.release();
                             if let Some((batch, _reservation)) = batch {
-                                // `read_block` reserves the key bytes the batch can retain
-                                // after the group or selection is released.
-                                let key = group_keys
-                                    .get(&key_id)
-                                    .ok_or_else(|| invalid("missing sample key"))?
-                                    .as_ref().clone();
                                 *metrics.counts.entry("batches").or_default() += 1;
                                 let (rows, output) = match batch {
-                                    DecodedBlock::Arrow(batch) => (batch.num_rows(), MergeSamples::Batch(SamplesBatch::Series { batch, key })),
-                                    DecodedBlock::FloatPut(block) => (block.time.len(), MergeSamples::FloatPut { key, block }),
+                                    DecodedBlock::Arrow(batch) if by_id => (batch.num_rows(), MergeSamples::Batch(SamplesBatch::Metric { batch, id: block.id })),
+                                    DecodedBlock::Arrow(batch) => {
+                                        let key = group_keys.get(&key_id).ok_or_else(|| invalid("missing sample key"))?.as_ref().clone();
+                                        (batch.num_rows(), MergeSamples::Batch(SamplesBatch::Series { batch, key }))
+                                    },
+                                    DecodedBlock::FloatPut(block) => (block.time.len(), MergeSamples::FloatPut { id: order.id(), block }),
                                 };
                                 *metrics.counts.entry("output_rows").or_default() += rows as u64;
                                 yield output;
@@ -915,14 +888,6 @@ impl SamplesReader {
             }
         }))
     }
-}
-/// Every block records the exact series key that owns its rows. A coarse identifier
-/// match is not ownership: a colliding partner shares the identifier.
-fn owns(key: &[u8], request: &SamplesReadRequest) -> bool {
-    request
-        .keys
-        .as_ref()
-        .is_none_or(|keys| keys.keys().contains(key))
 }
 
 /// Retained bytes per cached key beyond the key bytes themselves: the boxed key and the
@@ -981,13 +946,12 @@ pub(crate) fn reserve_scan(reservation: Option<&MemoryReservation>, bytes: usize
 }
 
 #[derive(Default)]
-struct GroupKeyReader<'a> {
-    selection: Option<&'a BTreeSet<ExactSeriesKey>>,
+struct GroupKeyReader {
     offsets: Vec<u64>,
     cached: Option<(usize, bytes::Bytes)>,
 }
 
-impl GroupKeyReader<'_> {
+impl GroupKeyReader {
     async fn load_directory(
         &mut self,
         reader: &PartArea,
@@ -1099,7 +1063,7 @@ impl GroupKeyReader<'_> {
             }
             if matching.is_none() {
                 if !spans_frames {
-                    return self.reuse_or_decode_key(slice).map(Arc::new);
+                    return Self::decode_key(slice).map(Arc::new);
                 }
                 if consumed == 0 {
                     assembled.reserve_exact(assembly_bytes);
@@ -1112,18 +1076,14 @@ impl GroupKeyReader<'_> {
         if let Some(prior) = matching {
             return Ok(Arc::clone(prior));
         }
-        let key = self.reuse_or_decode_key(&assembled)?;
+        let key = Self::decode_key(&assembled)?;
         if let Some(pool) = pool {
             pool.shrink(length);
         }
         Ok(Arc::new(key))
     }
 
-    fn reuse_or_decode_key(&self, bytes: &[u8]) -> Result<ExactSeriesKey> {
-        // The complete stored key determines whether it shares discovery's identity.
-        if let Some(key) = self.selection.and_then(|keys| keys.get(bytes)) {
-            return Ok(key.clone());
-        }
+    fn decode_key(bytes: &[u8]) -> Result<ExactSeriesKey> {
         ExactSeriesKey::from_prevalidated_sparse_key(bytes)
             .ok_or_else(|| invalid("truncated sample key prefix"))
     }
@@ -1428,11 +1388,12 @@ async fn read_block(
             .sum();
         payload_reservation_bytes(merged, stored, decoded, columns.len())
     };
-    // The block's exact key is returned with the batch, once per block rather than once per
-    // row, so it costs one key regardless of how many rows the block holds. Time pruning
-    // cannot add output rows, so no per-row term is needed for identity at all.
-    let key_bytes =
-        std::mem::size_of::<ExactSeriesKey>() + block.key.length as usize + BUFFER_ALIGNMENT;
+    // Each batch carries one ID or one legacy key, regardless of its row count.
+    let key_bytes = if block.key.length == 0 || request.selection.by_id() {
+        std::mem::size_of::<MetricSeriesId>()
+    } else {
+        std::mem::size_of::<ExactSeriesKey>() + block.key.length as usize + BUFFER_ALIGNMENT
+    };
     let bytes = payload_bytes
         + block.rows as usize * (32 * (projection.len() + 1) + std::mem::size_of::<usize>())
         + key_bytes

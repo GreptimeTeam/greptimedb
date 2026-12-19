@@ -444,7 +444,7 @@ mod test {
         use mito2::sst::index::sketch_reader::{
             SketchReadContext, SketchReadHandler, SketchReadHandlerRef,
         };
-        use store_api::sketch::{SketchQuery, SketchTimeRange};
+        use store_api::sketch::{ColumnSketchQuery, SketchQuery, SketchTimeRange};
 
         #[derive(Debug)]
         struct Handler;
@@ -461,6 +461,7 @@ mod test {
                     utils::to_data_region_id(RegionId::new(1, 2))
                 );
                 Ok(SketchResponse {
+                    groups: vec![],
                     results: vec![],
                     sampling_info: context.sampling,
                 })
@@ -480,8 +481,10 @@ mod test {
                 start: Timestamp::new_millisecond(0),
                 end: Timestamp::new_millisecond(1),
             },
-            columns: vec![DATA_SCHEMA_TABLE_ID_COLUMN_NAME.into()],
-            queries: vec![SketchQuery::DistinctCount],
+            items: vec![ColumnSketchQuery {
+                column_name: DATA_SCHEMA_TABLE_ID_COLUMN_NAME.into(),
+                op: SketchQuery::DistinctCount,
+            }],
             sampling: None,
         };
         let engine = env.metric();
@@ -1353,8 +1356,8 @@ mod test {
             let chunks = stream.try_collect::<Vec<_>>().await.unwrap();
             for chunk in chunks {
                 assert!(chunk.metric.is_none());
-                assert!(!chunk.primary_key.is_empty());
-                let key_bytes = chunk.primary_key.as_slice();
+                assert!(!chunk.identity.primary_key().unwrap().is_empty());
+                let key_bytes = chunk.identity.primary_key().unwrap().as_slice();
                 let key_codec = SparsePrimaryKeyCodec::new(&physical_metadata);
                 let (table_id, _) = key_codec.decode_ids(key_bytes).unwrap();
                 assert_eq!(table_id, logical_a.table_id());

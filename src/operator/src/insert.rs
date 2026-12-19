@@ -15,7 +15,7 @@
 pub(crate) mod exemplar;
 mod otlp;
 
-pub use exemplar::{Exemplar, ExemplarBatch, is_reserved_exemplar_tag};
+pub use exemplar::{Exemplar, ExemplarBatch, TsidHash, is_reserved_exemplar_tag};
 pub use otlp::MetricInsertPreflight;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -5631,6 +5631,29 @@ mod tests {
                 .map(String::as_str)
         );
         assert!(!table_options.contains_key("compaction.unknown"));
+    }
+
+    #[test]
+    fn test_validate_exemplar_table_rejects_legacy_tag_default() {
+        let mut info = test_exemplar_table_info(
+            12,
+            DEFAULT_CATALOG_NAME,
+            DEFAULT_SCHEMA_NAME,
+            &["site"],
+            false,
+        );
+        let mut columns = info.meta.schema.column_schemas().to_vec();
+        let site = info.meta.schema.column_index_by_name("site").unwrap();
+        columns[site] = columns[site]
+            .clone()
+            .with_default_constraint(Some(ColumnDefaultConstraint::Value(
+                datatypes::value::Value::from("east"),
+            )))
+            .unwrap();
+        Arc::make_mut(&mut info).meta.schema = Arc::new(Schema::new(columns));
+
+        let err = validate_exemplar_table(&info).unwrap_err();
+        assert!(err.to_string().contains("non-NULL defaults"), "{err:?}");
     }
 
     #[test]
