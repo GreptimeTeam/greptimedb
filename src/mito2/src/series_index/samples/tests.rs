@@ -4465,3 +4465,78 @@ async fn collision_filter_applies_before_pair_statistics() {
     assert_eq!(samples.time_range, index.time_range);
     assert_eq!(index.num_series, 1);
 }
+
+#[tokio::test]
+async fn independent_windows_share_labels_across_sample_layouts() {
+    use crate::access_layer::{NarthexSeriesWriter, write_narthex_samples};
+    use crate::test_util::{
+        TestEnv, sparse_metric_create_request, sst_util::new_flat_source_from_record_batches,
+    };
+    use common_recordbatch::RecordBatches;
+    use common_time::Timestamp;
+    use store_api::{
+        region_engine::RegionEngine, region_request::RegionRequest, storage::ScanRequest,
+    };
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(Default::default()).await;
+    let id = RegionId::new(1024, 0);
+    engine
+        .handle_request(
+            id,
+            RegionRequest::Create(sparse_metric_create_request("narthex")),
+        )
+        .await
+        .unwrap();
+    let region = engine.find_region(id).unwrap();
+    let meta = region.metadata();
+    let layer = &region.access_layer;
+    let dir = layer.build_region_dir(id);
+    let key = new_sparse_primary_key(&["api"], &meta, 42, 7);
+    let mut files = vec![];
+    for (base, n) in [(0, 2usize), (7200000, 240)] {
+        let batch = sample_batch(
+            &meta,
+            &vec![key.clone(); n],
+            (base..base + n as i64).collect(),
+            vec![0; n],
+            vec![api::v1::OpType::Put as u8; n],
+            vec![Some(3.0); n],
+            true,
+        );
+        let source = new_flat_source_from_record_batches(vec![batch]);
+        files.push(
+            write_narthex_samples(layer.object_store(), &dir, meta.clone(), source)
+                .await
+                .unwrap(),
+        );
+    }
+    let mut writer = NarthexSeriesWriter::new(layer.object_store(), &dir, meta.clone())
+        .await
+        .unwrap();
+    writer
+        .append(
+            &key,
+            242,
+            Timestamp::new_millisecond(0),
+            Timestamp::new_millisecond(7200239),
+        )
+        .await
+        .unwrap();
+    let index = writer.finish().await.unwrap();
+    engine
+        .ingest_narthex_group(id, files, index, meta.partition_expr_version)
+        .await
+        .unwrap();
+    let rows = RecordBatches::try_collect(
+        engine
+            .scan_to_stream(id, ScanRequest::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let count: usize = rows.iter().map(|b| b.df_record_batch().num_rows()).sum();
+    assert_eq!(242, count);
+    engine.stop().await.unwrap();
+}
