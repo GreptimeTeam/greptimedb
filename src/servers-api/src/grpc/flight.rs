@@ -248,6 +248,12 @@ impl FlightCraft for GreptimeRequestHandler {
         .await
     }
 
+    /// Writes the record batches of the stream and returns an initial ack followed by one
+    /// response per batch.
+    ///
+    /// Clients must read the response stream concurrently with writing. While the response
+    /// channel is full, the handler stops reading request batches, so a client that writes
+    /// the whole stream before reading any response can stall.
     async fn do_put(
         &self,
         request: Request<Streaming<FlightData>>,
