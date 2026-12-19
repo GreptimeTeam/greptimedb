@@ -459,7 +459,7 @@ impl RegionWriteCtx {
                     break;
                 }
                 let Some((_, notify, WriteData::Mutation(kvs))) = writes.next() else {
-                    break;
+                    unreachable!("only a mutation can join")
                 };
                 num_rows += kvs.num_rows();
                 notifiers.push((notify, 0));

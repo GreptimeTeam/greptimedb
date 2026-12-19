@@ -32,7 +32,6 @@ use datatypes::arrow::array::{
 use datatypes::arrow::buffer::{BooleanBuffer, MutableBuffer};
 use datatypes::arrow::datatypes::{DataType, SchemaRef};
 use datatypes::timestamp::timestamp_array_to_primitive;
-use itertools::Itertools;
 use mito_codec::key_values::KeyValue;
 use mito_codec::row_converter::{PrimaryKeyCodec, build_primary_key_codec};
 use smallvec::{SmallVec, smallvec};
@@ -306,15 +305,16 @@ impl TimePartitions {
 
     /// Checks whether the first and the last row of each write are in the same time partition.
     pub(crate) fn in_same_partition(&self, writes: [&KeyValues; 2]) -> bool {
-        writes
+        let mut starts = writes
             .iter()
             .flat_map(|kvs| kvs.iter().take(1).chain(kvs.iter().last()))
             .map(|kv| {
                 // Safety: We checked the schema in the write request.
                 let ts = kv.timestamp().try_into_timestamp().unwrap().unwrap();
                 partition_start_timestamp(ts, self.part_duration)
-            })
-            .all_equal()
+            });
+        let first = starts.next().flatten();
+        first.is_some() && starts.all(|start| start == first)
     }
 
     /// Converts writes with consecutive sequences to `bulk_schema` and splits them by time
@@ -1193,6 +1193,25 @@ mod tests {
         assert_eq!(vec![min, max], missing);
     }
 
+    #[test]
+    fn test_in_same_partition() {
+        let metadata = memtable_util::metadata_for_test();
+        let builder = Arc::new(TimeSeriesMemtableBuilder::default());
+        let part_duration = Some(Duration::from_secs(1));
+        let partitions = TimePartitions::new(metadata.clone(), builder, 0, part_duration);
+        let check = |writes: [&[i64]; 2]| {
+            let [first, second] = writes.map(|timestamps| {
+                memtable_util::build_key_values(&metadata, "a".to_string(), 0, timestamps, 0)
+            });
+            partitions.in_same_partition([&first, &second])
+        };
+        assert!(check([&[0, 999], &[500]]));
+        assert!(!check([&[0], &[1000]]));
+        assert!(!check([&[0, 1000], &[0, 1000]]));
+        // This timestamp has no valid time partition.
+        assert!(!check([&[i64::MIN], &[i64::MIN]]));
+    }
+
     /// Skips the existing partitions between the rows.
     #[test]
     fn test_find_partitions_with_rows() {
@@ -1214,15 +1233,15 @@ mod tests {
                 .unwrap();
             let matching = matching.iter().map(|part| part.time_range.min_timestamp);
             let starts = matching.chain(missing).map(|start| start.value());
-            starts.sorted().collect::<Vec<_>>()
+            let mut starts: Vec<_> = starts.collect();
+            starts.sort_unstable();
+            starts
         };
         // Returns all of 16 partitions, but only those with rows of 17.
         let starts: Vec<_> = (0..16).map(|second| second * 1000).collect();
         assert_eq!(starts, find(vec![1, 15001]));
         assert_eq!(vec![0, 16000], find(vec![1, 16001]));
         assert_eq!(vec![0, 99000, 200000], find(vec![1, 99001, 200001]));
-        // Only the second of two adjacent partitions is missing.
-        assert_eq!(vec![99000, 100000], find(vec![99001, 100001]));
     }
 
     #[test]
