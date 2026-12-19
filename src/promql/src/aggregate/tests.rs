@@ -1507,8 +1507,9 @@ fn groups_keep_first_seen_order_for_nested_aggregation() {
 }
 
 #[test]
-fn grouping_keeps_type_and_unit_labels() {
-    // Unlike math and arithmetic, Prometheus `generateGroupingLabels` drops only the name.
+fn without_drops_type_and_unit_labels_and_by_keeps_named_ones() {
+    // Prometheus v0.317 `generateGroupingLabels`: `without` drops `__type__` and `__unit__` with
+    // the name; `by` keeps the ones it names.
     let schema = schema(&["value"]);
     let series = [input(
         &schema,
@@ -1525,14 +1526,8 @@ fn grouping_keeps_type_and_unit_labels() {
             .clone()
     };
     assert_eq!(
-        labels(Grouping::Without(&["job"])),
-        SeriesLabels::try_new(
-            None,
-            metric("a", &[("__type__", "gauge"), ("__unit__", "seconds")])
-                .tags()
-                .to_vec()
-        )
-        .unwrap()
+        labels(Grouping::Without(&["instance"])),
+        SeriesLabels::try_new(None, metric("a", &[("job", "x")]).tags().to_vec()).unwrap()
     );
     assert_eq!(
         labels(Grouping::By(&["__unit__"])),
@@ -1542,6 +1537,71 @@ fn grouping_keeps_type_and_unit_labels() {
         )
         .unwrap()
     );
+}
+
+/// Prometheus keys a `without` group as `generateGroupingKey` does, which keeps `__type__` and
+/// `__unit__`, and drops them only from the result labels. Groups apart only by them are never
+/// folded together: as under Prometheus' delayed name removal, their results merge where their
+/// points are disjoint and fail where both hold one.
+#[test]
+fn without_keeps_groups_that_differ_only_in_type_or_unit_apart() {
+    let schema = schema(&["value"]);
+    let series = |unit, instance, start, value| {
+        input(
+            &schema,
+            metric(
+                "c",
+                &[("__unit__", unit), ("instance", instance), ("job", "x")],
+            ),
+            start,
+            &[vec![Some(value)]],
+        )
+    };
+    let without = Grouping::Without(&["instance"]);
+    let collides_at = |result: Result<Vec<Series>>, labels: &str| {
+        let error = result.expect_err("two groups answered one label set at one point");
+        assert!(
+            error.to_string().contains(&format!(
+                "vector cannot contain metrics with the same labelset {labels}"
+            )),
+            "{error}"
+        );
+    };
+    let collides = |result| collides_at(result, "{job=\"x\"}");
+
+    let overlapping = [series("seconds", "a", 0, 2.0), series("bytes", "b", 0, 2.0)];
+    for op in OPS {
+        collides(aggregate_float(&schema, &overlapping, op, without));
+    }
+    collides_at(
+        count_values(&schema, &overlapping, "value", without),
+        "{job=\"x\", value=\"2\"}",
+    );
+    let q = input(
+        &schema,
+        SeriesLabels::try_new(None, Vec::new()).unwrap(),
+        0,
+        &[vec![Some(0.5)]],
+    );
+    collides(aggregate_quantile(&schema, &overlapping, &q, without));
+
+    // Each partition exports its group under the key; the merge keeps the two apart.
+    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum, without).unwrap();
+    for series in &overlapping {
+        let mut partition = FloatAggregator::try_new(&schema, AggregateOp::Sum, without).unwrap();
+        partition.update(series).unwrap();
+        merge_partial(&mut merger, partition.finish_partial().unwrap());
+    }
+    collides(merger.finish());
+
+    let disjoint = [series("seconds", "a", 0, 2.0), series("bytes", "b", 1, 3.0)];
+    let output = aggregate_float(&schema, &disjoint, AggregateOp::Sum, without).unwrap();
+    assert_eq!(output.len(), 1);
+    assert_eq!(
+        output[0].metric,
+        SeriesLabels::try_new(None, metric("c", &[("job", "x")]).tags().to_vec()).unwrap()
+    );
+    assert_eq!(values(&output[0], 0), (0, vec![Some(2.0), Some(3.0)]));
 }
 
 #[test]
@@ -2031,7 +2091,7 @@ fn merged_and_serial(op: AggregateOp, partitions: &[&[f64]]) -> (f64, f64) {
             .map(|&value| input(&schema, metric("m", &[]), 0, &[vec![Some(value)]]))
             .collect()
     };
-    let mut merger = FloatMerger::try_new(&schema, op).unwrap();
+    let mut merger = FloatMerger::try_new(&schema, op, Grouping::By(&[])).unwrap();
     for samples in partitions {
         let mut aggregator = FloatAggregator::try_new(&schema, op, Grouping::By(&[])).unwrap();
         for series in series(samples) {
@@ -2189,7 +2249,7 @@ fn merge_charges_one_block_per_new_block_not_per_point() {
     let partial = aggregator.finish_partial().unwrap();
     assert_eq!(partial.groups[0].states[0].len(), 64);
     let block = block_bytes(64, AggregateOp::Sum);
-    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum).unwrap();
+    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum, Grouping::By(&[])).unwrap();
     let (peak, result) =
         peak_admission(|budget| merge_partial_budgeted(&mut merger, partial, budget));
     result.unwrap();
@@ -2224,7 +2284,7 @@ fn a_refused_merge_leaves_the_retained_figure_unchanged() {
             })
             .collect(),
     };
-    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum).unwrap();
+    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum, Grouping::By(&[])).unwrap();
     let (peak, result) =
         peak_admission(|budget| merge_partial_budgeted(&mut merger, partial(0..64), budget));
     result.unwrap();
@@ -2264,7 +2324,7 @@ fn merge_admits_the_key_even_for_an_existing_group() {
         aggregator.update(&series).unwrap();
         aggregator.finish_partial().unwrap()
     };
-    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum).unwrap();
+    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum, Grouping::By(&[])).unwrap();
     merge_partial(&mut merger, partial());
     let retained = merger.state_bytes();
     let mut calls = 0;
@@ -2277,7 +2337,7 @@ fn merge_admits_the_key_even_for_an_existing_group() {
     assert_eq!(merger.state_bytes(), retained, "a refused key was kept");
 
     // An existing group and block allocate no block, but the key still is admitted.
-    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum).unwrap();
+    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum, Grouping::By(&[])).unwrap();
     merge_partial(&mut merger, partial());
     let mut calls = 0;
     merge_partial_budgeted(&mut merger, partial(), |_| {
@@ -2309,7 +2369,8 @@ fn a_long_metric_name_is_held_by_the_group_and_by_its_key() {
                 states: vec![vec![Some(StatePayload::Float(AccumulatorState::default()))]],
             }],
         };
-        let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum).unwrap();
+        let mut merger =
+            FloatMerger::try_new(&schema, AggregateOp::Sum, Grouping::By(&[])).unwrap();
         merge_partial(&mut merger, partial);
         merger.state_bytes()
     };
@@ -2376,7 +2437,7 @@ fn partials_merge_to_the_serial_result() {
 
         for op in OPS {
             let serial = aggregate_float(&schema, &series, op, grouping).unwrap();
-            let mut merger = FloatMerger::try_new(&schema, op).unwrap();
+            let mut merger = FloatMerger::try_new(&schema, op, Grouping::By(&[])).unwrap();
             for &part in &order {
                 let mut aggregator = FloatAggregator::try_new(&schema, op, grouping).unwrap();
                 for (series, _) in series.iter().zip(&parts).filter(|(_, p)| **p == part) {
@@ -2392,7 +2453,7 @@ fn partials_merge_to_the_serial_result() {
             for series in &series {
                 aggregator.update(series).unwrap();
             }
-            let mut merger = FloatMerger::try_new(&schema, op).unwrap();
+            let mut merger = FloatMerger::try_new(&schema, op, Grouping::By(&[])).unwrap();
             merge_partial(&mut merger, aggregator.finish_partial().unwrap());
             assert_flat_close(
                 &merger.finish().unwrap(),
@@ -2501,7 +2562,7 @@ fn equal_zero_extremes_follow_the_merge_order() {
     let schema = schema(&["value"]);
     for op in [AggregateOp::Min, AggregateOp::Max] {
         for (first, second) in [(0.0, -0.0), (-0.0, 0.0)] {
-            let mut merger = FloatMerger::try_new(&schema, op).unwrap();
+            let mut merger = FloatMerger::try_new(&schema, op, Grouping::By(&[])).unwrap();
             for value in [first, second] {
                 let mut aggregator =
                     FloatAggregator::try_new(&schema, op, Grouping::By(&[])).unwrap();
@@ -2532,7 +2593,7 @@ fn a_merge_rejects_state_that_does_not_fit() {
             .unwrap();
         aggregator.finish_partial().unwrap()
     };
-    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum).unwrap();
+    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum, Grouping::By(&[])).unwrap();
     // Another aggregation: its state is not this merge's state.
     let other = state_row_of(AggregateOp::Avg, partial(AggregateOp::Avg).groups.remove(0));
     assert!(merger.merge_row(&other, |_| Ok(())).is_err());
@@ -3828,7 +3889,7 @@ fn a_single_histogram_is_admitted_for_the_answer_it_finishes() {
             partial.groups[0].metric.clone(),
             &[Some(only_payload(&partial))],
         );
-        let mut merger = FloatMerger::try_new(&schema, op).unwrap();
+        let mut merger = FloatMerger::try_new(&schema, op, Grouping::By(&[])).unwrap();
         merger.merge_row(&row, |_| Ok(())).unwrap();
         let state = merger.state_bytes();
         let mut peak = 0;
@@ -4160,7 +4221,7 @@ fn merge_histogram_rows(
     op: AggregateOp,
     rows: &[StateRow],
 ) -> FloatMerger {
-    let mut merger = FloatMerger::try_new(schema, op).unwrap();
+    let mut merger = FloatMerger::try_new(schema, op, Grouping::By(&[])).unwrap();
     for row in rows {
         merger.merge_row(row, |_| Ok(())).unwrap();
     }
@@ -5120,7 +5181,7 @@ fn a_histogram_row_with_a_missing_component_is_refused() {
         metric("m", &[]),
         &[Some(only_payload(&sum_partial))],
     );
-    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum).unwrap();
+    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum, Grouping::By(&[])).unwrap();
     let error = merger
         .merge_row(
             &row_without_component(&sum_row, StateComponent::HistogramCompensation),
@@ -5141,7 +5202,7 @@ fn a_histogram_row_with_a_missing_component_is_refused() {
         metric("m", &[]),
         &[Some(only_payload(&avg_partial))],
     );
-    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Avg).unwrap();
+    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Avg, Grouping::By(&[])).unwrap();
     let error = merger
         .merge_row(
             &row_without_component(&avg_row, StateComponent::Count),
@@ -5161,7 +5222,7 @@ fn a_histogram_row_with_a_missing_component_is_refused() {
         metric("m", &[]),
         &[None],
     );
-    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum).unwrap();
+    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum, Grouping::By(&[])).unwrap();
     let error = merger
         .merge_row(&empty, |_| Ok(()))
         .expect_err("a position no field carries");
@@ -5241,7 +5302,7 @@ fn a_histogram_row_whose_compensation_carries_another_layout_never_shifts_the_va
 
     // A compensation of the other bucket family decodes, so the row is accepted; the refusal is the
     // kernel's, where the two layouts would be indexed together.
-    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum).unwrap();
+    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum, Grouping::By(&[])).unwrap();
     merger
         .merge_row(
             &row_of(compensation_batch(CUSTOM_BUCKETS, &[1.0], &[0], &[0.0])),
