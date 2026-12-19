@@ -1,0 +1,37 @@
+src/query/src/dist_plan/filter_id.rs
+  s_65c3d8db9d2f8f::t_03b1e736a30b26 19
+src/common/query/src/logical_plan/materialized_input.rs
+  s_65c3d8db9d2f8f::t_03b1e736a30b26 1-226,229-280,282-284,286-453
+  s_65c3d8db9d2f8f::t_18f93bba0c81c6 227-228,281,285
+src/common/query/src/logical_plan/merge_scan.rs
+  s_65c3d8db9d2f8f::t_03b1e736a30b26 1-107,109-165
+  s_65c3d8db9d2f8f::t_9ce38a8f058c10 108
+src/common/query/src/logical_plan.rs
+  s_65c3d8db9d2f8f::t_03b1e736a30b26 16-17,31-32
+src/query/src/dist_plan.rs
+  s_65c3d8db9d2f8f::t_5b94db90d51564 31-32
+  s_65c3d8db9d2f8f::t_03b1e736a30b26 43,46
+src/query/src/dist_plan/merge_scan.rs
+  s_65c3d8db9d2f8f::t_03b1e736a30b26 51-52
+  s_65c3d8db9d2f8f::t_f8cda244d82193 1833,1864,2375,2761
+src/query/src/dist_plan/analyzer.rs
+  s_65c3d8db9d2f8f::t_6849f9473a8602 51
+src/query/src/dist_plan/planner.rs
+  s_65c3d8db9d2f8f::t_d2cbad3a8a4623 58-59,63
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "0308ddf0f6c362608d3a4f82ff6e841714e18f8d",
+  "prompts": {},
+  "sessions": {
+    "s_65c3d8db9d2f8f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a62-47be-7b83-b16c-0214dccc49a8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
