@@ -52,6 +52,14 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Failed to build TLS client config"))]
+    BuildClientConfig {
+        #[snafu(source)]
+        error: rustls::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to read cert, path: {}", path))]
     ReadCerts {
         path: String,
