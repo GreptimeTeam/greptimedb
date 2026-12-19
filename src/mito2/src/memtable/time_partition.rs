@@ -77,7 +77,7 @@ impl TimePartition {
 }
 
 /// Writes are converted into one part until they take this many bytes.
-const MAX_CONVERT_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_CONVERT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Parts of a write, split by time partition, with the memtables that take them.
 pub(crate) type PreparedWrite = SmallVec<[(MemtableRef, BulkPart); 2]>;

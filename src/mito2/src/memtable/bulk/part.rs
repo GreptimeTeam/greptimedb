@@ -735,7 +735,7 @@ impl BulkPartConverter {
         }
     }
 
-    /// Returns the size of the encoded keys and the field values appended so far.
+    /// Returns the approximate size of the keys and the field values appended so far.
     pub(crate) fn num_bytes(&self) -> usize {
         self.num_bytes
     }
@@ -793,6 +793,10 @@ impl BulkPartConverter {
                 .append(&self.key_buf)
                 .context(ComputeArrowSnafu)?;
             self.num_bytes += self.key_buf.len();
+            if !self.primary_key_column_builders.is_empty() {
+                // The columns of the key are stored as well.
+                self.num_bytes += self.key_buf.len();
+            }
         };
 
         // If storing primary key columns, append values to individual builders
