@@ -210,6 +210,115 @@ struct SamplesWriteOptions<'a> {
     context: SstWriteContext,
 }
 
+/// Streams sorted samples into one multipart file using the admission sequence.
+/// The caller must publish it together with a covering series index.
+pub async fn write_narthex_samples(
+    store: &ObjectStore,
+    region_dir: &str,
+    metadata: RegionMetadataRef,
+    source: FlatSource,
+) -> Result<FileMeta> {
+    let region_id = metadata.region_id;
+    let target = NarthexTarget {
+        store,
+        region_dir,
+        cache: None,
+    };
+    let options = SamplesWriteOptions {
+        samples_id: FileId::random(),
+        series_id: None,
+        index_build: None,
+        op_type: OperationType::Flush,
+        override_sequence: None,
+        use_file_sequence: true,
+        context: SstWriteContext::default(),
+    };
+    let (mut files, _) = write_samples_inner(target, metadata, source, options).await?;
+    let Some(info) = files.pop() else {
+        return crate::error::InvalidRequestSnafu {
+            region_id,
+            reason: "empty Narthex sample file",
+        }
+        .fail();
+    };
+    Ok(FileMeta {
+        region_id,
+        file_id: info.file_id,
+        time_range: info.time_range,
+        file_size: info.file_size,
+        num_rows: info.num_rows as u64,
+        num_series: info.num_series,
+        format: info.format,
+        ..Default::default()
+    })
+}
+
+/// Streaming writer for one index spanning multiple sample files.
+pub struct NarthexSeriesWriter {
+    inner: SeriesSstWriter,
+    bounds: Option<FileTimeRange>,
+}
+
+impl NarthexSeriesWriter {
+    /// Opens a new index under the destination region directory.
+    pub async fn new(
+        store: &ObjectStore,
+        region_dir: &str,
+        metadata: RegionMetadataRef,
+    ) -> Result<Self> {
+        let target = NarthexTarget {
+            store,
+            region_dir,
+            cache: None,
+        };
+        let inner = SeriesSstWriter::new(
+            target,
+            FileId::random(),
+            metadata,
+            Default::default(),
+            OperationType::Flush,
+            None,
+        )
+        .await?;
+        Ok(Self {
+            inner,
+            bounds: None,
+        })
+    }
+
+    /// Append each sorted sparse key once, with its total count and inclusive extrema.
+    pub async fn append(
+        &mut self,
+        key: &[u8],
+        count: u64,
+        first: Timestamp,
+        last: Timestamp,
+    ) -> Result<()> {
+        self.inner
+            .writer
+            .append_key(key, count, first, last)
+            .await?;
+        let (lo, hi) = self.bounds.get_or_insert((first, last));
+        *lo = (*lo).min(first);
+        *hi = (*hi).max(last);
+        Ok(())
+    }
+
+    /// Finalize the multipart index. The caller owns the unpublished objects.
+    pub async fn finish(self) -> Result<FileMeta> {
+        let Some(bounds) = self.bounds else {
+            let region_id = self.inner.file.region_id;
+            self.inner.writer.abort().await?;
+            return crate::error::InvalidRequestSnafu {
+                region_id,
+                reason: "empty Narthex index",
+            }
+            .fail();
+        };
+        self.inner.finish(bounds).await
+    }
+}
+
 /// Writes one nonempty, sorted flat source directly to the destination region directory.
 /// `region_dir` is the full region path, not the table directory. Set `use_file_sequence`
 /// to read every row at the destination's admission sequence. On success the caller owns
