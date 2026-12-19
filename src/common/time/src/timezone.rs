@@ -168,6 +168,39 @@ pub fn system_timezone_name() -> String {
     format!("{}", get_timezone(None))
 }
 
+/// Run just this test with a private default timezone and TZ environment.
+/// Returns true in the child, where the caller should run its assertions.
+#[cfg(test)]
+pub(crate) fn in_timezone_child(tz: Option<&str>) -> bool {
+    use std::env;
+    use std::process::Command;
+
+    const CHILD: &str = "GREPTIME_TIMEZONE_TEST_CHILD";
+    let thread = std::thread::current();
+    let name = thread.name().expect("libtest names each test thread");
+    if env::var(CHILD).as_deref() == Ok(name) {
+        return true;
+    }
+
+    // The default timezone is write-once, so even serial tests cannot reset it.
+    let mut command = Command::new(env::current_exe().unwrap());
+    command.args(["--exact", name]).env(CHILD, name);
+    if let Some(tz) = tz {
+        command.env("TZ", tz);
+    } else {
+        command.env_remove("TZ");
+    }
+
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{name}: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,8 +291,8 @@ mod tests {
 
     #[test]
     fn test_from_tz_string() {
-        unsafe {
-            std::env::remove_var("TZ");
+        if !in_timezone_child(None) {
+            return;
         }
         assert_eq!(
             Timezone::Named(Tz::UTC),

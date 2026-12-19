@@ -258,7 +258,7 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
-    use crate::timezone::set_default_timezone;
+    use crate::timezone::{in_timezone_child, set_default_timezone};
 
     #[test]
     fn test_time() {
@@ -348,6 +348,9 @@ mod tests {
 
     #[test]
     fn test_to_iso8601_string() {
+        if !in_timezone_child(None) {
+            return;
+        }
         set_default_timezone(Some("+10:00")).unwrap();
         let time_millis = 1000001;
         let ts = Time::new_millisecond(time_millis);
@@ -372,6 +375,9 @@ mod tests {
 
     #[test]
     fn test_serialize_to_json_value() {
+        if !in_timezone_child(None) {
+            return;
+        }
         set_default_timezone(Some("+10:00")).unwrap();
         assert_eq!(
             "10:00:01+1000",
@@ -408,15 +414,15 @@ mod tests {
 
     #[test]
     fn test_to_timezone_aware_string() {
+        if !in_timezone_child(Some("Asia/Shanghai")) {
+            return;
+        }
         set_default_timezone(Some("+10:00")).unwrap();
 
         assert_eq!(
             "10:00:00.001",
             Time::new(1, TimeUnit::Millisecond).to_timezone_aware_string(None)
         );
-        unsafe {
-            std::env::set_var("TZ", "Asia/Shanghai");
-        }
         assert_eq!(
             "08:00:00.001",
             Time::new(1, TimeUnit::Millisecond)

@@ -761,7 +761,7 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
-    use crate::timezone::set_default_timezone;
+    use crate::timezone::{in_timezone_child, set_default_timezone};
 
     #[test]
     fn test_div_mod_units() {
@@ -1049,6 +1049,9 @@ mod tests {
 
     #[test]
     fn test_to_iso8601_string() {
+        if !in_timezone_child(None) {
+            return;
+        }
         set_default_timezone(Some("Asia/Shanghai")).unwrap();
         let datetime_str = "2020-09-08 13:42:29.042+0000";
         let ts = Timestamp::from_str_utc(datetime_str).unwrap();
@@ -1073,6 +1076,9 @@ mod tests {
 
     #[test]
     fn test_serialize_to_json_value() {
+        if !in_timezone_child(None) {
+            return;
+        }
         set_default_timezone(Some("Asia/Shanghai")).unwrap();
         assert_eq!(
             "1970-01-01 08:00:01+0800",
@@ -1314,11 +1320,11 @@ mod tests {
         assert_eq!(TimeUnit::Second, res.unit);
     }
 
-    // $TZ doesn't take effort.
+    // Parsing as UTC must ignore TZ.
     #[test]
     fn test_parse_in_timezone() {
-        unsafe {
-            std::env::set_var("TZ", "Asia/Shanghai");
+        if !in_timezone_child(Some("Asia/Shanghai")) {
+            return;
         }
         assert_eq!(
             Timestamp::new(28800, TimeUnit::Second),
@@ -1338,6 +1344,9 @@ mod tests {
 
     #[test]
     fn test_to_local_string() {
+        if !in_timezone_child(None) {
+            return;
+        }
         set_default_timezone(Some("Asia/Shanghai")).unwrap();
 
         assert_eq!(
@@ -1371,10 +1380,10 @@ mod tests {
 
     #[test]
     fn test_to_timezone_aware_string() {
-        set_default_timezone(Some("Asia/Shanghai")).unwrap();
-        unsafe {
-            std::env::set_var("TZ", "Asia/Shanghai");
+        if !in_timezone_child(Some("Asia/Shanghai")) {
+            return;
         }
+        set_default_timezone(Some("Asia/Shanghai")).unwrap();
         assert_eq!(
             "1970-01-01 08:00:00.001",
             Timestamp::new(1, TimeUnit::Millisecond)
