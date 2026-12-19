@@ -11381,7 +11381,7 @@ async fn the_two_entry_points_cannot_be_mixed_on_one_execution() {
     assert!(message.contains("cannot read it as chunks"), "{message}");
 }
 
-/// The tree for `quantile_over_time(<parameter>, m[5m])` over `points` positions, every evaluated
+/// The tree for `quantile_over_time(<parameter>, m[5m])` over `GRID_LEN` positions, every evaluated
 /// node on the one grid the compiler binds for the statement.
 fn parameterized_window_tree(parameter: impl FnOnce(&Arc<EvalGrid>) -> NativeNode) -> NativeTree {
     let grid = Arc::new(
