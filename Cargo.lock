@@ -7276,6 +7276,7 @@ dependencies = [
  "common-runtime",
  "common-telemetry",
  "common-test-util",
+ "crc32fast",
  "criterion 0.7.0",
  "datatypes",
  "fastbloom",
@@ -7302,6 +7303,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
+ "zstd",
 ]
 
 [[package]]
@@ -9153,6 +9155,7 @@ dependencies = [
  "rand 0.9.4",
  "rayon",
  "regex",
+ "roaring",
  "rskafka",
  "rstest",
  "rstest_reuse",
