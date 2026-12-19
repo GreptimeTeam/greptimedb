@@ -136,15 +136,14 @@ pub(crate) async fn open_sources(
                 };
                 let reader = Arc::new(NarthexMemtableReader {
                     range,
-                    encoded: encoded.clone(),
+                    encoded,
                     schema: context.input.mapper.input_arrow_schema(false),
                 });
-                let mut discovery = MemtableSeriesReader::new(
+                let discovery = MemtableSeriesReader::new(
                     context.input.region_metadata().clone(),
                     reader.clone(),
                     pool.clone(),
                 )?;
-                discovery.encoded = encoded;
                 series.push_back((Box::new(discovery), None));
                 samples.push(PreparedSamplesSource {
                     reader,
@@ -230,7 +229,6 @@ impl SamplesFormatReader for NarthexSamplesReader {
 
 /// Discovers labels in raw and encoded memtables before flush publishes a series index.
 struct MemtableSeriesReader {
-    encoded: Option<crate::series_index::samples::bulk::NarthexBulkPart>,
     metadata: RegionMetadataRef,
     pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     schema: SchemaRef,
@@ -265,7 +263,6 @@ impl MemtableSeriesReader {
         Ok(Self {
             metadata,
             schema,
-            encoded: None,
             samples,
             pool,
         })
@@ -286,7 +283,7 @@ impl FormatReader for MemtableSeriesReader {
 
     fn read(&self, request: SeriesReadRequest) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         let schema = self.schema.clone();
-        if let Some(part) = &self.encoded {
+        if let Some(part) = &self.samples.encoded {
             let part = part.clone();
             return Ok(Box::pin(async_stream::try_stream! {
                 let projection = projection_indices(&schema, &request.projection)?;
