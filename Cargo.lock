@@ -14712,6 +14712,7 @@ name = "sqlness-runner"
 version = "1.4.0-beta.1"
 dependencies = [
  "async-trait",
+ "chrono",
  "clap",
  "client",
  "common-error",
