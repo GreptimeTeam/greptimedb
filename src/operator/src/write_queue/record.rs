@@ -36,11 +36,14 @@
 //! own clone while it can still reach that allocation. A successful
 //! [`Record::retain_request`] also leaves a lifecycle obligation: keep at least
 //! one [`RetainedRequest`] handle alive until the corresponding [`Record`] is
-//! released, and drop that record before the last retained handle. The
-//! request `ChargeGuard` covers the record's whole exclusive estimate, so
-//! releasing the last handle first would stop charging metadata that is still
-//! alive. These conditions are not verifiable or enforced by the types here;
-//! each input and handle below documents the obligation attached to it.
+//! released, and drop that record before the last retained handle. Dropping
+//! the last handle first releases both the request `ChargeGuard`, which covers
+//! the record's whole exclusive estimate, and the shared guards, while the
+//! record and its attribution can still be alive and reach shared memory
+//! covered by those guards. This ordering is a caller contract, not a
+//! type-level guarantee: the types do not verify coverage, estimates or
+//! destruction order, and each input and handle below documents the obligation
+//! attached to it.
 //!
 //! # Requirements on future integration
 //!
@@ -64,6 +67,20 @@
 //! alone: future admitted-record integration must keep its settlement owner
 //! alive across the replay lifecycle. None of these requirements is enforced
 //! by the types in this module.
+//!
+//! Future admission and queue integration must provide structured resource
+//! ownership instead of relying on the caller destruction order above. The
+//! intended direction is a shared resource lease (`SharedResourceLease`) that
+//! owns the shared guards and is held by every object able to reach the shared
+//! resources, combined with an admitted-record aggregate such as
+//! `AdmittedRecord { record, retained_request }` that keeps the record and
+//! retained request together. That layer must ensure the shared budget is
+//! released only after the last valid owner releases it, request-exclusive
+//! budget follows the actual payload owner, metadata does not unnecessarily
+//! extend the payload's exclusive lifetime, admission construction failures,
+//! cancellation and eviction release acquired charges, and no path depends on
+//! implicit caller destruction order. These types and guarantees are not part
+//! of this module.
 //!
 //! See [`write_queue`](crate::write_queue) for the memory accounting model.
 
@@ -331,8 +348,9 @@ struct RecordRequest {
 /// at least one handle alive until the record is released. When releasing both,
 /// drop the [`Record`] before the last retained-request handle; clones share
 /// one charge, so it is the last handle's release that must follow this order.
-/// This lifecycle constraint is a caller obligation that the types do not
-/// enforce.
+/// Dropping the last handle first also releases the shared guards while the
+/// record and its attribution may still reach shared memory they cover. This
+/// lifecycle constraint is a caller obligation that the types do not enforce.
 ///
 /// Caller obligation: an independently allocated copy of the request is not
 /// covered by the charge this handle holds. The component that copies must
@@ -734,13 +752,12 @@ impl Record {
     /// admission linearization point. This method only updates the deadline; it
     /// does not make the record part of a queue store or replay-eligible.
     ///
-    /// This cannot fail: [`Record::new`] already rejected a `retry_budget` that
-    /// overflowed at construction, so only the later `now` can make the sum
-    /// unrepresentable, and that requires a budget within nanoseconds of the
-    /// `Instant` maximum. Such a deadline is not reachable in practice; if it
-    /// were, writing the admission instant keeps the window closed
-    /// (`is_before_deadline_at` is strictly less-than), so the record fails
-    /// closed instead of becoming replay-eligible for an unbounded time.
+    /// This method does not return an error. [`Record::new`] rejects an
+    /// overflow at construction, but adding the stored `retry_budget` to the
+    /// later `now` can still overflow. If `now.checked_add(self.retry_budget)`
+    /// returns `None`, the deadline is set to `now`. Because
+    /// [`Self::is_before_deadline_at`] compares strictly, the window is then
+    /// closed at and after `now`, so the record fails closed.
     pub(crate) fn start_admission_window(&mut self, now: Instant) {
         self.deadline = now.checked_add(self.retry_budget).unwrap_or(now);
     }
@@ -834,14 +851,15 @@ impl Record {
     /// least one [`RetainedRequest`] handle alive until this [`Record`] is
     /// released. When releasing both, the caller must release the record first
     /// and then the last retained-request handle, so the supplied request
-    /// charge does not stop covering the record's still-live exclusive
-    /// metadata. This lifecycle constraint is a caller obligation; the types
-    /// do not enforce drop order.
+    /// charge does not stop covering the record's still-live exclusive metadata
+    /// and the shared guards are not released while the record's attribution
+    /// can still reach memory they cover. This ordering is a caller contract;
+    /// the types do not enforce drop order.
     ///
-    /// After a successful transfer the record holds no part of the request.
-    /// The shared guards now live only in the returned handle, so future
-    /// integration must keep that handle alive while this record's attribution
-    /// can still reach memory covered by one of those guards. A record
+    /// After a successful transfer the record holds no part of the request and
+    /// no shared guard. The shared guards now live only in the returned handle,
+    /// so future integration must keep that handle alive while this record's
+    /// attribution can still reach memory covered by one of those guards. A record
     /// transfers its request at most once. A second call returns
     /// [`RetainRequestError::RequestAlreadyRetained`] and leaves the record
     /// unchanged; it never builds a handle without the shared guards. The
