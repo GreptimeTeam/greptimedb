@@ -31,6 +31,7 @@ use datatypes::arrow::array::{
 };
 use datatypes::arrow::buffer::{BooleanBuffer, MutableBuffer};
 use datatypes::arrow::datatypes::{DataType, Int64Type, SchemaRef};
+use itertools::Itertools;
 use mito_codec::key_values::KeyValue;
 use mito_codec::row_converter::{PrimaryKeyCodec, build_primary_key_codec};
 use smallvec::{SmallVec, smallvec};
@@ -300,6 +301,19 @@ impl TimePartitions {
     /// Returns the schema of the parts that the memtables take, if they use bulk insert.
     pub(crate) fn bulk_schema(&self) -> Option<&SchemaRef> {
         self.bulk_schema.as_ref()
+    }
+
+    /// Checks whether the first and the last row of each write are in the same time partition.
+    pub(crate) fn in_same_partition(&self, writes: [&KeyValues; 2]) -> bool {
+        writes
+            .iter()
+            .flat_map(|kvs| kvs.iter().take(1).chain(kvs.iter().last()))
+            .map(|kv| {
+                // Safety: We checked the schema in the write request.
+                let ts = kv.timestamp().try_into_timestamp().unwrap().unwrap();
+                partition_start_timestamp(ts, self.part_duration)
+            })
+            .all_equal()
     }
 
     /// Converts writes with consecutive sequences to `bulk_schema` and splits them by time
@@ -928,7 +942,6 @@ mod tests {
     use datatypes::arrow::record_batch::RecordBatch;
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::ColumnSchema;
-    use itertools::Itertools;
     use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
     use store_api::storage::{RegionId, SequenceNumber};
 

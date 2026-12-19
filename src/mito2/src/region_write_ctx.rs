@@ -418,6 +418,8 @@ impl RegionWriteCtx {
             .filter_map(|(_, _, data)| small_rows(data))
             .sum();
         let shared_rows = shared_part_rows(num_small_rows);
+        // Parts of fewer rows are too small for their memtables once they are split.
+        let any_partition = shared_rows >= 2 * UNORDERED_PART_THRESHOLD;
 
         let installer = Arc::new(PartInstaller::default());
         let mut tasks = Vec::new();
@@ -440,8 +442,16 @@ impl RegionWriteCtx {
                         if num_bytes >= MAX_SHARED_BYTES {
                             break;
                         }
+                        let can_take = |data: &WriteData| match data {
+                            WriteData::Mutation(kvs) if small_rows(data).is_some() => {
+                                any_partition
+                                    || kvs.num_rows() < MIN_SHARED_ROWS
+                                    || mutable.partitions().in_same_partition([&mutations[0], kvs])
+                            }
+                            _ => false,
+                        };
                         let Some((_, notify, WriteData::Mutation(kvs))) =
-                            writes.next_if(|(_, _, data)| small_rows(data).is_some())
+                            writes.next_if(|(_, _, data)| can_take(data))
                         else {
                             break;
                         };
@@ -2103,6 +2113,32 @@ mod tests {
             vec![(1, 0), (2001, 0), (4001, 0), (5001, 0)],
             region.probe.installed()
         );
+    }
+
+    /// Otherwise the memtables would get parts that they have to sort again.
+    #[tokio::test]
+    async fn test_small_batch_shares_parts_within_a_partition() {
+        let mut region = ProbedRegion::new(Probe::default());
+        let both_days: Vec<_> = (0..1000).map(|i| i % 2 * DAY).collect();
+        let (first_day, second_day) = ([0; 1000], [DAY; 1000]);
+        for timestamps in [
+            &first_day,
+            &second_day,
+            &second_day,
+            &both_days[..],
+            &both_days,
+        ] {
+            region.push(Via::Wal, timestamps, Some(1.0));
+        }
+        // Few rows share a part in any case.
+        region.push(Via::Wal, &[DAY], Some(1.0));
+        let expected = [vec![Some(1000); 5], vec![Some(1)]].concat();
+        assert_eq!(expected, region.write().await);
+        let mut installed = region.probe.installed();
+        installed.sort_unstable();
+        let mut expected = vec![(1, 0), (1001, DAY)];
+        expected.extend([3001, 4001].iter().flat_map(|id| [(*id, 0), (*id, DAY)]));
+        assert_eq!(expected, installed);
     }
 
     #[tokio::test]
