@@ -4277,9 +4277,8 @@ async fn test_term_selection_keeps_failed_file_residual() {
         .collect();
     assert_eq!(ts, expected);
 
-    // Data reads overlapping a file's `field_0` chunks. The footer prefetch,
-    // a fixed tail read up to the end of the file, may cover the text chunk's
-    // end and is not counted.
+    // Bytes of a file's `field_0` chunks fetched outside the footer prefetch,
+    // which reads a fixed 64 KiB tail and may cover the text chunk's end.
     let store = region.access_layer.object_store().clone();
     let reads = reads.lock().unwrap().clone();
     let text_reads = async |file: &FileHandle| {
@@ -4310,16 +4309,30 @@ async fn test_term_selection_keeps_failed_file_residual() {
             })
             .collect();
         let file_len = bytes.len() as u64;
+        let text_bytes = |range: &mock::BytesRange| {
+            let end = range.size().map_or(file_len, |size| range.offset() + size);
+            text.iter()
+                .map(|text| {
+                    end.min(text.end)
+                        .saturating_sub(range.offset().max(text.start))
+                })
+                .sum::<u64>()
+        };
+        let footer_start = file_len.saturating_sub(64 * 1024);
+        let fetched = |range: &mock::BytesRange| {
+            let footer = range.offset() == footer_start
+                && range
+                    .size()
+                    .is_none_or(|size| footer_start + size == file_len);
+            if footer { 0 } else { text_bytes(range) }
+        };
+        // Whole-file and open-ended reads still count.
+        assert!(fetched(&mock::BytesRange::new(0, None)) > 0);
+        assert!(fetched(&mock::BytesRange::new(text[0].start, None)) > 0);
         file_reads
             .iter()
-            .filter(|(_, range)| {
-                let end = range.size().map_or(file_len, |size| range.offset() + size);
-                end < file_len
-                    && text
-                        .iter()
-                        .any(|text| range.offset() < text.end && text.start < end)
-            })
-            .count()
+            .map(|(_, range)| fetched(range))
+            .sum::<u64>()
     };
     assert!(text_reads(&files[0]).await > 0);
     assert_eq!(text_reads(&files[1]).await, 0);
