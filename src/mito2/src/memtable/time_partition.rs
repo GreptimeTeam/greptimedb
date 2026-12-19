@@ -305,16 +305,16 @@ impl TimePartitions {
 
     /// Checks whether the first and the last row of each write are in the same time partition.
     pub(crate) fn in_same_partition(&self, writes: [&KeyValues; 2]) -> bool {
-        let mut starts = writes
-            .iter()
-            .flat_map(|kvs| kvs.iter().take(1).chain(kvs.iter().last()))
-            .map(|kv| {
-                // Safety: We checked the schema in the write request.
-                let ts = kv.timestamp().try_into_timestamp().unwrap().unwrap();
-                partition_start_timestamp(ts, self.part_duration)
-            });
-        let first = starts.next().flatten();
-        first.is_some() && starts.all(|start| start == first)
+        let [first, second] = writes.map(|kvs| {
+            // Safety: We checked the schema in the write request.
+            let timestamp = |kv: KeyValue| kv.timestamp().try_into_timestamp().unwrap().unwrap();
+            let start =
+                partition_start_timestamp(timestamp(kvs.iter().next()?), self.part_duration)?;
+            PartTimeRange::from_start_duration(start, self.part_duration)?
+                .contains_timestamp(timestamp(kvs.iter().last()?))
+                .then_some(start)
+        });
+        first.is_some() && first == second
     }
 
     /// Converts writes with consecutive sequences to `bulk_schema` and splits them by time
@@ -1207,9 +1207,12 @@ mod tests {
         };
         assert!(check([&[0, 999], &[500]]));
         assert!(!check([&[0], &[1000]]));
-        assert!(!check([&[0, 1000], &[0, 1000]]));
-        // This timestamp has no valid time partition.
+        assert!(!check([&[0, 1000], &[0]]));
+        assert!(!check([&[0], &[0, 1000]]));
+        assert!(!check([&[], &[0]]));
+        // These timestamps have no valid time partition.
         assert!(!check([&[i64::MIN], &[i64::MIN]]));
+        assert!(!check([&[i64::MAX], &[i64::MAX]]));
     }
 
     /// Skips the existing partitions between the rows.
