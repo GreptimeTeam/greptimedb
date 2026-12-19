@@ -28,12 +28,12 @@ use snafu::{ResultExt, ensure};
 use sql::statements::create::Partitions;
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, METRIC_ENGINE_NAME,
-    PHYSICAL_TABLE_METADATA_KEY,
+    PHYSICAL_TABLE_METADATA_KEY, is_metric_engine_internal_column,
 };
-use table::metadata::TableInfoRef;
+use table::metadata::{TableInfo, TableInfoRef};
 use table::requests::{METRIC_PARTITION_COLUMNS, METRIC_TABLE_PARTITIONS_KEY};
 
-use crate::error::{InvalidPartitionSnafu, InvalidSqlSnafu, Result};
+use crate::error::{InvalidPartitionSnafu, InvalidSqlSnafu, NotSupportedSnafu, Result};
 
 const PHYSICAL_TABLE_REQUIRED: &str = "metric_table_partitions requires a physical metric table";
 
@@ -50,6 +50,22 @@ pub(crate) fn validate_logical_create(expr: &CreateTableExpr) -> Result<()> {
             err_msg: PHYSICAL_TABLE_REQUIRED
         }
     );
+    Ok(())
+}
+
+/// LIKE copies only visible columns, so explicit rules cannot reference hidden keys.
+pub(crate) fn validate_create_like(table: &TableInfo, partitions: &Partitions) -> Result<()> {
+    if table.meta.engine == METRIC_ENGINE_NAME && table.is_physical_table() {
+        ensure!(
+            !partitions
+                .column_list
+                .iter()
+                .any(|column| is_metric_engine_internal_column(&column.value)),
+            NotSupportedSnafu {
+                feat: "CREATE TABLE LIKE for physical metric tables with custom partitions on internal columns"
+            }
+        );
+    }
     Ok(())
 }
 

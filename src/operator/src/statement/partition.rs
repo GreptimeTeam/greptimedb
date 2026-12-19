@@ -25,12 +25,12 @@ use partition::expr::PartitionExpr;
 use partition::manager::PartitionInfoWithVersion;
 use partition::multi_dim::MultiDimPartitionRule;
 use session::context::QueryContextRef;
-use snafu::ResultExt;
+use snafu::{OptionExt, ResultExt};
 use sql::statements::create::Partitions;
 use table::metadata::{TableInfo, TableInfoRef};
 
-pub(crate) use self::metric::{catalog_columns, validate_logical_create};
-use crate::error::{ColumnDataTypeSnafu, InvalidPartitionSnafu, Result};
+pub(crate) use self::metric::{catalog_columns, validate_create_like, validate_logical_create};
+use crate::error::{ColumnDataTypeSnafu, ColumnNotFoundSnafu, InvalidPartitionSnafu, Result};
 use crate::statement::ddl::{
     convert_one_expr, create_table_info, validate_new_table_partition_columns,
 };
@@ -54,8 +54,6 @@ pub fn parse_partitions(
     partitions: Option<Partitions>,
     query_ctx: &QueryContextRef,
 ) -> Result<(Vec<PartitionExpr>, Vec<String>)> {
-    // If partitions are not defined by user, use the timestamp column (which has to be existed) as
-    // the partition column, and create only one partition.
     let partition_columns = find_partition_columns(&partitions)?;
     let partition_exprs =
         find_partition_entries(create_table, &partitions, &partition_columns, query_ctx)?;
@@ -133,8 +131,7 @@ fn find_partition_entries(
                 .column_defs
                 .iter()
                 .find(|c| &c.name == pc)
-                // unwrap is safe here because we have checked that partition columns are defined
-                .unwrap();
+                .context(ColumnNotFoundSnafu { msg: pc })?;
             let column_name = &column.name;
             let data_type =
                 ColumnDataTypeWrapper::try_new(column.data_type, column.datatype_extension.clone())

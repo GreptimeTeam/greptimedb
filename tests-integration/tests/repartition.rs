@@ -510,6 +510,45 @@ async fn test_metric_table_partitions() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_metric_table_partitions_like_after_split() {
+    let (cluster, _home) = repartition_cluster("metric_partitions_like").await;
+    let instance = cluster.fe_instance();
+    let ctx = QueryContext::arc();
+    for sql in [
+        "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
+         ENGINE=metric WITH (physical_metric_table='true', metric_table_partitions='2')",
+        "ALTER TABLE phy SPLIT PARTITION (iceberg_hash(__table_id) >= 0) INTO (
+            iceberg_hash(__table_id) >= 0 AND iceberg_hash(__table_id) < 123,
+            iceberg_hash(__table_id) >= 123
+         )",
+    ] {
+        run_sql(instance, sql, ctx.clone()).await.unwrap();
+    }
+
+    let ddl = query_output(instance, "SHOW CREATE TABLE phy").await;
+    assert!(!ddl.contains("metric_table_partitions"), "{ddl}");
+    assert!(ddl.contains("__table_id") && ddl.contains("123"), "{ddl}");
+    let err = run_sql(instance, "CREATE TABLE after_split LIKE phy", ctx.clone())
+        .await
+        .unwrap_err();
+    let root = root_source(&err).unwrap_or(&err);
+    assert!(
+        root.to_string().contains("Not supported: CREATE TABLE LIKE for physical metric tables with custom partitions on internal columns"),
+        "{root}"
+    );
+
+    // Visible tag partitions can still be copied through the ordinary LIKE path.
+    for sql in [
+        "CREATE TABLE tagged (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY)
+         PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+         ENGINE=metric WITH (physical_metric_table='true')",
+        "CREATE TABLE tagged_copy LIKE tagged",
+    ] {
+        run_sql(instance, sql, ctx.clone()).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_repartition_physical_metric_without_logical_table() {
     common_telemetry::init_default_ut_logging();
     let (store_config, _guard) = get_test_store_config(&StorageType::File);
