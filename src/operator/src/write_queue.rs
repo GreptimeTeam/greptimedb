@@ -14,18 +14,48 @@
 
 //! Foundation of the process-local write retry queue.
 //!
-//! This module contains only the layers that do not depend on record,
-//! completion or admission ownership:
+//! The queue is built in layers, each depending only on the layers below it:
 //!
 //! - `ledger` tracks the retained-memory budget and hands out charge guards.
 //! - `state` models the one-way queue lifecycle transitions.
 //! - `settlement` defines the terminal replay settlement and the evidence used
 //!   to derive it.
+//! - `completion` publishes a record's terminal settlement once and lets
+//!   observers wait for it.
 //!
-//! The dependency direction is one-way: the record, completion and admission
-//! layers depend on these primitives; the primitives never depend on them.
-//! This foundation provides no queue store, replay runtime, worker, transport
+//! The dependency direction is one-way: `completion` depends on `ledger` and
+//! `settlement`; the lower layers never depend on the layers above them. This
+//! foundation provides no queue store, replay runtime, worker, transport
 //! submission or frontend integration, and the queue is not operational yet.
+//!
+//! # Completion
+//!
+//! The completion entry publishes a record's terminal settlement exactly once
+//! and makes it observable to every waiter. A completion handle only observes
+//! settlement: waiting never settles, cancels or changes the record.
+//!
+//! A settlement is classified by the `settled_at` instant recorded when it was
+//! published, not by the time a waiter resumes execution. It is observed as
+//! [`CompletionWait::Settled`](completion::CompletionWait::Settled) only when
+//! `settled_at < completion_deadline`; an instant at or after that deadline, or
+//! a deadline that expires with no settlement, yields
+//! [`CompletionWait::Timeout`](completion::CompletionWait::Timeout). Each
+//! waiter, and each wait call on the same handle, classifies the same
+//! settlement independently against its own completion deadline. The
+//! completion deadline is independent of the record's retry deadline.
+//!
+//! A wait wakes to re-check the entry's settlement state; the notification is
+//! not the settlement result. Timing out or cancelling a wait only ends that
+//! wait operation and leaves the entry's settlement state unchanged for other
+//! or later waiters.
+//!
+//! The completion entry owns the completion charge and the record-slot charge
+//! passed when it is created, and releases them when its last owner is
+//! dropped. A retained [`CompletionHandle`](completion::CompletionHandle) keeps
+//! both accounted after the record itself is settled.
+//!
+//! Record admission, budget reservation and the admitted record's drop
+//! fallback belong to the admission layer, which is not part of this change.
 //!
 //! # Memory accounting
 //!
@@ -83,10 +113,8 @@
 //! - `ReplayNotSent`: no replay was submitted and no submission uncertainty
 //!   remains unresolved.
 //!
-//! The later record/completion layer is responsible for publishing exactly
-//! one settlement per record and making that settlement observable to every
-//! waiter. When several facts hold at once, the earliest variant in this
-//! order is the settlement.
+//! When several facts hold at once, the earliest variant in this order is the
+//! settlement.
 //!
 //! [`SettlementEvidence`](settlement::SettlementEvidence) stores the
 //! terminal-result evidence used by this precedence in four typed fields;
@@ -117,6 +145,7 @@
 //! The settlement owner's drop fallback and its limitations belong to the
 //! admission layer, which is not part of this foundation.
 
+mod completion;
 mod ledger;
 mod settlement;
 mod state;
