@@ -28,7 +28,7 @@ use arrow_flight::{
 use async_trait::async_trait;
 use bytes::{self, Bytes};
 use common_error::ext::ErrorExt;
-use common_grpc::flight::do_put::{DoPutMetadata, DoPutResponse};
+use common_grpc::flight::do_put::DoPutMetadata;
 use common_grpc::flight::{
     FLOW_EXTENSIONS_METADATA_KEY, FlightDecoder, FlightMessage, SNAPSHOT_SEQS_METADATA_KEY,
 };
@@ -48,8 +48,6 @@ use session::context::{Channel, QueryContextRef};
 use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use table::requests::AUTO_CREATE_TABLE_KEY;
 use table::table_name::TableName;
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::error::{InvalidParameterSnafu, InvalidQuerySnafu, Result, ToJsonSnafu};
@@ -248,11 +246,6 @@ impl FlightCraft for GreptimeRequestHandler {
         .await
     }
 
-    /// Writes the record batches of the stream and returns an initial ack followed by one
-    /// response per batch.
-    ///
-    /// Responses queue until the client reads them, so a client that writes the whole
-    /// stream before reading any response does not stall the handler.
     async fn do_put(
         &self,
         request: Request<Streaming<FlightData>>,
@@ -271,8 +264,6 @@ impl FlightCraft for GreptimeRequestHandler {
         }
         context_auth::check_auth(self.user_provider.clone(), &headers, query_ctx.clone()).await?;
 
-        let (tx, rx) = mpsc::unbounded_channel::<TonicResult<DoPutResponse>>();
-
         let stream = PutRecordBatchRequestStream::new(
             stream,
             query_ctx.current_catalog().to_string(),
@@ -280,11 +271,8 @@ impl FlightCraft for GreptimeRequestHandler {
             limiter,
         )
         .await?;
-        // Ack immediately when stream is created successfully (in Init state)
-        let _ = tx.send(Ok(DoPutResponse::new(0, 0, 0.0)));
-        self.put_record_batches(stream, tx, query_ctx).await;
-
-        let response = UnboundedReceiverStream::new(rx)
+        let response = self
+            .put_record_batches(stream, query_ctx)
             .and_then(|response| {
                 future::ready({
                     serde_json::to_vec(&response)

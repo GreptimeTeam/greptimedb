@@ -3579,8 +3579,7 @@ mod tests {
         let mut responses = instance.handle_put_record_batch_stream(requests, QueryContext::arc());
         responses.next().await.unwrap().unwrap();
 
-        // Not polling the stream again is what a DoPut handler blocked on a full response
-        // channel does. The finished batch must not keep holding quota meanwhile.
+        // The stream is not polled again until the client reads this response.
         assert_eq!(limiter.used_bytes(), 0);
     }
 
