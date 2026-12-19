@@ -31,6 +31,6 @@ pub use self::file::{FileId, FileRef, FileRefsManifest, GcReport, IndexVersion, 
 pub use self::projection::NestedPath;
 pub use self::requests::{
     ColumnStatFlags, MetadataAggrHint, ScanReadPolicy, ScanRequest, StatAggrKind,
-    TimeSeriesDistribution, TimeSeriesRowSelector,
+    TimeSeriesDistribution, TimeSeriesRowSelector, TimeTopK,
 };
 pub use self::types::{SequenceNumber, SequenceRange};

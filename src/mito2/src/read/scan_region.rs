@@ -103,7 +103,7 @@ use crate::sst::index::inverted_index::applier::InvertedIndexApplierRef;
 use crate::sst::index::inverted_index::applier::builder::InvertedIndexApplierBuilder;
 use crate::sst::parquet::Json2RewriteTargets;
 use crate::sst::parquet::file_range::PreFilterMode;
-use crate::sst::parquet::reader::ReaderMetrics;
+use crate::sst::parquet::reader::{ReaderMetrics, TimeTopKSelection};
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 
 const QUERY_IGNORE_FILE_NOT_FOUND_ENV: &str = "GREPTIME_QUERY_IGNORE_FILE_NOT_FOUND";
@@ -756,6 +756,18 @@ impl ScanRegion {
             input.term_selection =
                 TermSelectionPlan::new(&input, Arc::new(decision), reader).map(Box::new);
         }
+        if self.experimental_metadata_aggr
+            && input.term_selection.is_none()
+            && input.statistics_split.is_none()
+            && !input.requires_narthex_preparation()
+            && let Some(topk) = aggr::TimeTopKRows::new(&input, &self.request)
+        {
+            // Cached ranges hold every row of their sources.
+            if let Some(analysis) = &mut input.scan_analysis {
+                analysis.fingerprint = None;
+            }
+            input.time_topk = Some(Arc::new(topk));
+        }
         Ok(input)
     }
 
@@ -1141,6 +1153,8 @@ pub struct ScanInput {
     pub(crate) term_selection: Option<Box<TermSelectionPlan>>,
     /// The part of a term selection this input reads, if any.
     pub(crate) term_role: Option<aggr::TermRole>,
+    /// Rows of files that a time-index Top-K of the scan narrows.
+    pub(crate) time_topk: Option<Arc<aggr::TimeTopKRows>>,
     /// Pinned series-index snapshot and its storage, when configured.
     /// Whether to ignore range indexes while retaining series-index candidate discovery.
     /// Region SST access layer.
@@ -1257,6 +1271,7 @@ impl ScanInput {
             statistics_split: None,
             term_selection: None,
             term_role: None,
+            time_topk: None,
             access_layer: self.access_layer.clone(),
             mapper: self.mapper.clone(),
             read_cols: self.read_cols.clone(),
@@ -1309,6 +1324,7 @@ impl ScanInput {
                 statistics_split: None,
                 term_selection: None,
                 term_role: None,
+                time_topk: None,
                 access_layer,
                 read_cols: mapper.read_columns().clone(),
                 mapper: Arc::new(mapper),
@@ -1917,6 +1933,16 @@ impl ScanInput {
                 None
             }
         };
+        let time_topk = match (&self.time_topk, &exact_rows) {
+            (Some(topk), None) if !self.compaction => {
+                topk.rows(file).await.map(|rows| TimeTopKSelection {
+                    rows,
+                    fetch: topk.fetch,
+                    descending: topk.descending,
+                })
+            }
+            _ => None,
+        };
         let may_build_selective_row_selection = predicate.is_some();
         let postpone_time_index_filter = time_range_covers_file(self.implied_time_range(), file);
         let reader = self
@@ -1945,6 +1971,7 @@ impl ScanInput {
                 (self.skip_fixed_columns && !self.compaction).then(|| self.mapper.clone()),
             )
             .exact_rows(exact_rows)
+            .time_topk(time_topk)
             .build_reader_input(reader_metrics)
             .await;
         let read_input = match res {

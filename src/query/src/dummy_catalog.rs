@@ -45,6 +45,7 @@ use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::RegionEngineRef;
 use store_api::storage::{
     MetadataAggrHint, RegionId, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector,
+    TimeTopK,
 };
 use table::TableRef;
 use table::metadata::{TableId, TableInfoRef};
@@ -398,6 +399,15 @@ impl DummyTableProvider {
 
     pub(crate) fn with_select_term_rows(&self) {
         self.scan_request.lock().unwrap().select_term_rows = true;
+    }
+
+    /// Whether this Mito scan may still be told about a time-index Top-K.
+    pub(crate) fn needs_time_topk(&self) -> bool {
+        self.engine.name() == "mito" && self.scan_request.lock().unwrap().time_topk.is_none()
+    }
+
+    pub(crate) fn with_time_topk(&self, topk: TimeTopK) {
+        self.scan_request.lock().unwrap().time_topk = Some(topk);
     }
 
     fn aggregates_from_mito(&self) -> bool {

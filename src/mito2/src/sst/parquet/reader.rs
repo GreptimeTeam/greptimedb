@@ -31,7 +31,9 @@ use datafusion::physical_plan::expressions::DynamicFilterPhysicalExpr;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_expr::utils::expr_to_columns;
 use datafusion_expr::{Expr, Volatility};
-use datatypes::arrow::array::ArrayRef;
+use datatypes::arrow::array::{ArrayRef, AsArray};
+use datatypes::arrow::compute::cast;
+use datatypes::arrow::datatypes::{DataType as ArrowDataType, Int64Type};
 use datatypes::arrow::datatypes::{Field, Schema as ArrowSchema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::data_type::ConcreteDataType;
@@ -46,7 +48,7 @@ use parquet::arrow::{ProjectionMask, parquet_to_arrow_schema};
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use parquet::file::properties::DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT;
 use partition::expr::PartitionExpr;
-use snafu::{OptionExt, ResultExt};
+use snafu::{OptionExt, ResultExt, ensure};
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
 use store_api::region_request::PathType;
@@ -59,8 +61,8 @@ use crate::cache::{
     prepare_sst_meta,
 };
 use crate::error::{
-    ParquetToArrowSchemaSnafu, ReadDataPartSnafu, Result, SerializePartitionExprSnafu,
-    UnexpectedSnafu,
+    ComputeArrowSnafu, ParquetToArrowSchemaSnafu, ReadDataPartSnafu, Result,
+    SerializePartitionExprSnafu, UnexpectedSnafu,
 };
 use crate::metrics::{READ_ROWS_TOTAL, READ_STAGE_ELAPSED};
 use crate::read::compat::read_format_matches_mapper;
@@ -236,6 +238,47 @@ fn exact_row_selection(
     RowGroupSelection::from_row_ranges(ranges, max_len)
 }
 
+/// The rows of a file a sort over the time index keeping the first `fetch`
+/// rows needs: in each row group, the proven `rows` whose time index is not
+/// strictly worse than the `fetch`-th best of them.
+#[derive(Clone)]
+pub(crate) struct TimeTopKSelection {
+    /// Offsets in the file of rows that satisfy every filter of the scan.
+    pub(crate) rows: Arc<RoaringBitmap>,
+    pub(crate) fetch: usize,
+    pub(crate) descending: bool,
+}
+
+/// A [TimeTopKSelection] with the root column of the time index.
+struct TimeTopKRead {
+    selection: TimeTopKSelection,
+    time_index: usize,
+}
+
+/// Returns the offsets in a row group of `len` rows starting at file offset
+/// `start` that `row_selection` selects and `rows` holds. Rows past the end of
+/// a shorter selection aren't selected.
+fn selected_proven_offsets(
+    row_selection: Option<&RowSelection>,
+    rows: &RoaringBitmap,
+    start: u64,
+    len: usize,
+) -> Vec<usize> {
+    let is_proven = |offset: usize| rows.contains((start + offset as u64) as u32);
+    let Some(row_selection) = row_selection else {
+        return (0..len).filter(|&offset| is_proven(offset)).collect();
+    };
+    let mut offsets = Vec::new();
+    let mut position = 0;
+    for selector in row_selection.iter() {
+        if !selector.skip {
+            offsets.extend((position..position + selector.row_count).filter(|&o| is_proven(o)));
+        }
+        position += selector.row_count;
+    }
+    offsets
+}
+
 /// Parquet SST reader builder.
 pub struct ParquetReaderBuilder {
     /// Index snapshot and store used to determine range-index availability.
@@ -283,6 +326,7 @@ pub struct ParquetReaderBuilder {
     fixed_columns_mapper: Option<Arc<FlatProjectionMapper>>,
     /// Rows of the file known to match filters the predicate no longer carries.
     exact_rows: Option<Arc<RoaringBitmap>>,
+    time_topk: Option<TimeTopKSelection>,
 }
 
 impl ParquetReaderBuilder {
@@ -322,6 +366,7 @@ impl ParquetReaderBuilder {
             batch_size: DEFAULT_READ_BATCH_SIZE,
             fixed_columns_mapper: None,
             exact_rows: None,
+            time_topk: None,
         }
     }
 
@@ -330,6 +375,13 @@ impl ParquetReaderBuilder {
     #[must_use]
     pub(crate) fn exact_rows(mut self, rows: Option<Arc<RoaringBitmap>>) -> Self {
         self.exact_rows = rows;
+        self
+    }
+
+    /// Reads, of each row group, only the rows `topk` keeps.
+    #[must_use]
+    pub(crate) fn time_topk(mut self, topk: Option<TimeTopKSelection>) -> Self {
+        self.time_topk = topk;
         self
     }
 
@@ -637,8 +689,10 @@ impl ParquetReaderBuilder {
             &parquet_meta,
         );
 
+        // Narrowing to the Top-K rows skips pages only with the page index.
         if deferred
             && (filter_plan.prefilter_builder.is_some()
+                || self.time_topk.is_some()
                 || has_row_level_selection(&selection, &parquet_meta))
         {
             let (sst_meta, page_index_cache_miss) = self
@@ -719,6 +773,18 @@ impl ParquetReaderBuilder {
             })
             .collect::<Result<HashMap<_, _>>>()?;
 
+        let time_topk = self.time_topk.clone().and_then(|selection| {
+            let name = &read_format
+                .metadata()
+                .time_index_column()
+                .column_schema
+                .name;
+            let time_index = arrow_metadata.schema().index_of(name).ok()?;
+            Some(TimeTopKRead {
+                selection,
+                time_index,
+            })
+        });
         let reader_builder = RowGroupReaderBuilder {
             memory_tracker: self.memory_tracker.clone(),
             file_handle: self.file_handle.clone(),
@@ -733,6 +799,7 @@ impl ParquetReaderBuilder {
             has_nested_projection,
             cache_strategy: self.cache_strategy.clone(),
             prefilter_builder: filter_plan.prefilter_builder,
+            time_topk,
             batch_size: self.batch_size,
         };
 
@@ -1817,6 +1884,7 @@ pub(crate) struct RowGroupReaderBuilder {
     cache_strategy: CacheStrategy,
     /// Pre-built prefilter state. `None` if prefiltering is not applicable.
     prefilter_builder: Option<PrefilterContextBuilder>,
+    time_topk: Option<TimeTopKRead>,
     /// Hint for rows in a decoded batch.
     batch_size: usize,
     /// Optional shared quota for projected row-group decoding.
@@ -1883,8 +1951,11 @@ impl RowGroupReaderBuilder {
     /// added here.
     pub(crate) async fn build(
         &self,
-        build_ctx: RowGroupBuildContext<'_>,
+        mut build_ctx: RowGroupBuildContext<'_>,
     ) -> Result<ProjectedRecordBatchStream> {
+        if let Some(topk) = &self.time_topk {
+            build_ctx.row_selection = self.select_time_topk(topk, &build_ctx).await?;
+        }
         let prefilter_ctx = self
             .prefilter_builder
             .as_ref()
@@ -1963,6 +2034,10 @@ impl RowGroupReaderBuilder {
         mut row_selection: Option<RowSelection>,
         max_len: u64,
     ) -> Option<PrefetchedRanges> {
+        // Reading ahead would fetch the rows the Top-K selection drops.
+        if self.time_topk.is_some() {
+            return None;
+        }
         let projection = match &self.prefilter_builder {
             Some(builder) => {
                 let prefilter_ctx = builder.build(row_group_idx);
@@ -2019,6 +2094,109 @@ impl RowGroupReaderBuilder {
         )
         .with_file_size(self.file_handle.meta_ref().file_size);
         Some(PrefetchedRanges::new(fetcher, ranges, charge, reservation))
+    }
+
+    /// Narrows the selection of a row group to the proven rows a sort over
+    /// the time index can keep. A proven row strictly worse than the
+    /// `fetch`-th best proven row of the selection is beaten by `fetch` rows
+    /// that satisfy every filter, so it can't be among the first `fetch`.
+    /// Ties are kept for the other sort keys.
+    async fn select_time_topk(
+        &self,
+        topk: &TimeTopKRead,
+        build_ctx: &RowGroupBuildContext<'_>,
+    ) -> Result<Option<RowSelection>> {
+        let selection = &topk.selection;
+        let row_group_idx = build_ctx.row_group_idx;
+        let start: u64 = (0..row_group_idx)
+            .map(|index| self.parquet_meta.row_group(index).num_rows() as u64)
+            .sum();
+        let len = self.parquet_meta.row_group(row_group_idx).num_rows() as u64;
+        // The bitmap holds offsets below 2^32 only.
+        if len == 0 || start + len > u64::from(u32::MAX) + 1 {
+            return Ok(build_ctx.row_selection.clone());
+        }
+        let offsets = selected_proven_offsets(
+            build_ctx.row_selection.as_ref(),
+            &selection.rows,
+            start,
+            len as usize,
+        );
+        let count = offsets.len();
+        if count <= selection.fetch {
+            return Ok(build_ctx.row_selection.clone());
+        }
+        let select = |offsets: &mut dyn Iterator<Item = usize>| {
+            let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+            for offset in offsets {
+                match ranges.last_mut() {
+                    Some(range) if range.end == offset => range.end += 1,
+                    _ => ranges.push(offset..offset + 1),
+                }
+            }
+            RowSelection::from_consecutive_ranges(ranges.into_iter(), len as usize)
+        };
+        let candidates = select(&mut offsets.iter().copied());
+        let mask = ProjectionMask::roots(
+            self.parquet_meta.file_metadata().schema_descr(),
+            [topk.time_index],
+        );
+        let mut stream = self
+            .build_with_projection(
+                row_group_idx,
+                Some(candidates.clone()),
+                mask,
+                build_ctx.fetch_metrics,
+                None,
+            )
+            .await?;
+        let mut times = Vec::with_capacity(count);
+        while let Some(batch) = stream.next().await {
+            let batch = batch?;
+            let column = cast(batch.column(0), &ArrowDataType::Int64).context(ComputeArrowSnafu)?;
+            ensure!(
+                column.null_count() == 0,
+                UnexpectedSnafu {
+                    reason: format!("Null time index in {}", self.file_path),
+                }
+            );
+            times.extend_from_slice(column.as_primitive::<Int64Type>().values());
+        }
+        ensure!(
+            times.len() == count,
+            UnexpectedSnafu {
+                reason: format!(
+                    "Read {} time index values of {count} selected rows in {}",
+                    times.len(),
+                    self.file_path
+                ),
+            }
+        );
+        let mut order = times.clone();
+        let threshold = if selection.descending {
+            *order
+                .select_nth_unstable_by(selection.fetch - 1, |a, b| b.cmp(a))
+                .1
+        } else {
+            *order.select_nth_unstable(selection.fetch - 1).1
+        };
+        let kept = select(
+            &mut offsets
+                .iter()
+                .zip(&times)
+                .filter(|(_, time)| {
+                    if selection.descending {
+                        **time >= threshold
+                    } else {
+                        **time <= threshold
+                    }
+                })
+                .map(|(offset, _)| *offset),
+        );
+        if let Some(metrics) = build_ctx.fetch_metrics {
+            metrics.data.lock().unwrap().time_topk_filtered_rows += count - kept.row_count();
+        }
+        Ok(Some(kept))
     }
 
     /// Builds a parquet record batch stream with a custom projection mask.
@@ -3382,6 +3560,7 @@ mod tests {
                 has_nested_projection: false,
                 cache_strategy,
                 prefilter_builder: filter_plan.prefilter_builder,
+                time_topk: None,
                 batch_size: DEFAULT_READ_BATCH_SIZE,
             },
             metadata,
@@ -4969,6 +5148,28 @@ mod tests {
         parquet::file::metadata::ParquetMetaDataReader::new()
             .parse_and_finish(&bytes::Bytes::from(bytes))
             .unwrap()
+    }
+
+    #[test]
+    fn test_selected_proven_offsets_stay_in_selection() {
+        use parquet::arrow::arrow_reader::RowSelector;
+
+        let rows: RoaringBitmap = [10, 11, 13, 15, 17].into_iter().collect();
+        // Row group of 8 rows at file offset 10; the selection ends at row 6,
+        // before proven row 7.
+        let selection = RowSelection::from(vec![
+            RowSelector::select(2),
+            RowSelector::skip(2),
+            RowSelector::select(2),
+        ]);
+        assert_eq!(
+            vec![0, 1, 5],
+            selected_proven_offsets(Some(&selection), &rows, 10, 8)
+        );
+        assert_eq!(
+            vec![0, 1, 3, 5, 7],
+            selected_proven_offsets(None, &rows, 10, 8)
+        );
     }
 
     #[test]

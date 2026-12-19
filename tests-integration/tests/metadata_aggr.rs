@@ -954,3 +954,154 @@ async fn check_fulltext_term_selection(frontend: &Instance) {
     .await;
     assert!(plan.contains("SeriesScan:"), "{plan}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fulltext_time_topk_standalone() {
+    common_telemetry::init_default_ut_logging();
+    let standalone = GreptimeDbStandaloneBuilder::new("fulltext_time_topk")
+        .with_mito_config(term_count_config())
+        .build()
+        .await;
+    check_fulltext_time_topk(standalone.fe_instance(), true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fulltext_time_topk_distributed() {
+    common_telemetry::init_default_ut_logging();
+    let cluster = GreptimeDbClusterBuilder::new("fulltext_time_topk_dist")
+        .await
+        .with_datanodes(2)
+        .with_mito_config(term_count_config())
+        .build(false)
+        .await;
+    check_fulltext_time_topk(cluster.fe_instance(), false).await;
+}
+
+/// A sort keeping the first rows by time over `matches_term` filters must
+/// return the rows of the same table without an index. `check_rows` also
+/// checks which queries leave proven file rows unread.
+async fn check_fulltext_time_topk(frontend: &Instance, check_rows: bool) {
+    let patterns = ["error disk", "error", "ok", "Error retry"];
+    for (table, index) in [
+        ("ft_topk", "FULLTEXT INDEX WITH (backend = 'inverted')"),
+        ("ft_topk_truth", ""),
+    ] {
+        execute_sql(
+            frontend,
+            &format!(
+                "CREATE TABLE {table} (
+                    host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, msg STRING {index}
+                ) PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+                ENGINE=mito WITH (append_mode = 'true')"
+            ),
+        )
+        .await;
+        // Two files whose rows tie on ts across hosts.
+        for base in [0, 40] {
+            let values: Vec<_> = (0..40)
+                .flat_map(|i| {
+                    let ts = (base + i + 1) * 1000;
+                    [
+                        format!("('a', {ts}, '{}')", patterns[i % 4]),
+                        format!("('z', {ts}, '{}')", patterns[(i + 1) % 4]),
+                    ]
+                })
+                .collect();
+            execute_sql(
+                frontend,
+                &format!("INSERT INTO {table} VALUES {}", values.join(",")),
+            )
+            .await;
+            execute_sql(frontend, &format!("ADMIN FLUSH_TABLE('{table}')")).await;
+        }
+        // In one file with both hosts 'a' and 'b': the newest `error` row has
+        // `disk`, and the two newest `error` rows are of host 'b'.
+        execute_sql(
+            frontend,
+            &format!(
+                "INSERT INTO {table} VALUES
+                    ('b', 98000, 'error disk'), ('b', 97000, 'error'), ('b', 96500, 'error'),
+                    ('a', 96000, 'error'), ('a', 94000, 'error'), ('b', 93000, 'Error')"
+            ),
+        )
+        .await;
+        execute_sql(frontend, &format!("ADMIN FLUSH_TABLE('{table}')")).await;
+        execute_sql(
+            frontend,
+            &format!("INSERT INTO {table} VALUES ('a', 200000, 'error disk newest')"),
+        )
+        .await;
+    }
+
+    let term = "matches_term(lower(msg), 'error')";
+    // (where clause, order and limit, whether the file reads are narrowed).
+    // `None` where dynamic filters may skip the narrowed files: the result
+    // rows are all in the memtable or in files that aren't narrowed.
+    for (filter, order, narrowed) in [
+        (term.to_string(), "ts DESC, host LIMIT 3", Some(true)),
+        (term.to_string(), "ts ASC, host LIMIT 3", Some(true)),
+        // Region scans get no fetch with an offset.
+        (
+            term.to_string(),
+            "ts DESC, host LIMIT 3 OFFSET 2",
+            Some(false),
+        ),
+        (term.to_string(), "ts DESC, host LIMIT 1", None),
+        (
+            "matches(msg, 'error -disk')".to_string(),
+            "ts DESC, host LIMIT 1",
+            Some(true),
+        ),
+        // The file with host 'b' isn't narrowed.
+        (format!("{term} AND host = 'a'"), "ts DESC LIMIT 2", None),
+        (
+            format!("{term} AND ts >= 50000"),
+            "ts DESC, host LIMIT 3",
+            Some(true),
+        ),
+        // Files cut by the time range keep every matching row.
+        (
+            format!("{term} AND ts >= 50000 AND ts < 60000"),
+            "ts DESC, host LIMIT 3",
+            Some(false),
+        ),
+        (term.to_string(), "host, ts DESC LIMIT 3", Some(false)),
+        (
+            format!("{term} AND length(msg) > 5"),
+            "ts DESC, host LIMIT 3",
+            Some(false),
+        ),
+    ] {
+        let rows = |table: &str| {
+            format!("SELECT host, ts, msg FROM {table} WHERE {filter} ORDER BY {order}")
+        };
+        let truth = execute_sql(frontend, &rows("ft_topk_truth"))
+            .await
+            .data
+            .pretty_print()
+            .await;
+        let sql = rows("ft_topk");
+        let output = execute_sql(frontend, &sql).await.data.pretty_print().await;
+        assert_eq!(output, truth, "{sql}");
+        let Some(narrowed) = narrowed.filter(|_| check_rows) else {
+            continue;
+        };
+        let plan = execute_sql(frontend, &format!("EXPLAIN ANALYZE VERBOSE {sql}"))
+            .await
+            .data
+            .pretty_print()
+            .await;
+        let skipped: usize = plan
+            .split("\"time_topk_filtered_rows\":")
+            .skip(1)
+            .map(|rest| {
+                rest.split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap()
+            })
+            .sum();
+        assert_eq!(skipped > 0, narrowed, "{sql}: {plan}");
+    }
+}

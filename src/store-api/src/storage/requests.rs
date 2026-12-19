@@ -153,6 +153,13 @@ impl MetadataAggrHint {
     }
 }
 
+/// The first `fetch` rows by the time index, in one direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeTopK {
+    pub fetch: usize,
+    pub descending: bool,
+}
+
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct ScanRequest {
     /// Requests bounded asynchronous statistics preparation for metadata
@@ -162,6 +169,10 @@ pub struct ScanRequest {
     /// the `matches_term` filters, a separate scan of only the matching rows
     /// without the filtered text column. Unsupported scans ignore it.
     pub select_term_rows: bool,
+    /// Asks the engine, when the caller keeps only these first rows by the time
+    /// index of the filtered scan, to skip reading the other columns of rows
+    /// that can't be among them. Unsupported scans ignore it.
+    pub time_topk: Option<TimeTopK>,
     /// Optional projection information for the scan. `None` reads all root
     /// columns.
     pub projection: Option<Vec<usize>>,

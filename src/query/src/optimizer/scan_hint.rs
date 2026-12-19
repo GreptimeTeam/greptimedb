@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use api::v1::SemanticType;
 use arrow_schema::SortOptions;
@@ -22,7 +22,7 @@ use common_function::aggrs::aggr_wrapper::{
 use common_recordbatch::OrderOption;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use datafusion::datasource::DefaultTableSource;
-use datafusion_common::tree_node::{Transformed, TreeNodeRewriter};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
 use datafusion_common::{Column, Result};
 use datafusion_expr::expr::{NullTreatment, Sort};
 use datafusion_expr::{Expr, LogicalPlan, utils};
@@ -35,6 +35,7 @@ use promql::extension_plan::{
 use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
 use store_api::storage::{
     ColumnStatFlags, MetadataAggrHint, StatAggrKind, TimeSeriesDistribution, TimeSeriesRowSelector,
+    TimeTopK,
 };
 
 use crate::dummy_catalog::DummyTableProvider;
@@ -314,6 +315,104 @@ impl ScanHintRule {
         Ok(Transformed::yes(
             plan.with_new_exprs(plan.expressions(), vec![input])?,
         ))
+    }
+
+    /// Tells the engine the first `fetch` rows by time index a sort keeps of
+    /// a `matches_term` filter over the scan (see [`scan_under_term_filter`]),
+    /// so it can skip reading the other columns of rows that can't be among
+    /// them. The engine takes the scan's filters as the whole predicate, so
+    /// every conjunct of the filter must be one the scan received.
+    fn set_time_topk_hint(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        let LogicalPlan::Sort(sort) = &plan else {
+            return Ok(Transformed::no(plan));
+        };
+        // Limit pushdown already folds an offset into the fetch.
+        let (Some(fetch), Some(first)) = (sort.fetch.filter(|fetch| *fetch > 0), sort.expr.first())
+        else {
+            return Ok(Transformed::no(plan));
+        };
+        let Expr::Column(key) = &first.expr else {
+            return Ok(Transformed::no(plan));
+        };
+        // Plain columns keep their names, so the key names a scan column.
+        let input = match sort.input.as_ref() {
+            LogicalPlan::Projection(projection)
+                if projection
+                    .expr
+                    .iter()
+                    .all(|expr| matches!(expr, Expr::Column(_))) =>
+            {
+                &projection.input
+            }
+            _ => &sort.input,
+        };
+        let LogicalPlan::Filter(filter) = input.as_ref() else {
+            return Ok(Transformed::no(plan));
+        };
+        let Some(scan) = scan_under_term_filter(input).filter(|scan| scan.fetch.is_none()) else {
+            return Ok(Transformed::no(plan));
+        };
+        let Some(provider) = scan
+            .source
+            .downcast_ref::<DefaultTableSource>()
+            .and_then(|source| source.table_provider.downcast_ref::<DummyTableProvider>())
+            .filter(|provider| provider.needs_time_topk())
+        else {
+            return Ok(Transformed::no(plan));
+        };
+        if key.name
+            != provider
+                .region_metadata()
+                .time_index_column()
+                .column_schema
+                .name
+        {
+            return Ok(Transformed::no(plan));
+        }
+        // Common subexpression elimination may alias `lower(column)` below
+        // the filter.
+        let aliases: HashMap<String, Expr> = match filter.input.as_ref() {
+            LogicalPlan::Projection(projection) => projection
+                .expr
+                .iter()
+                .filter_map(|expr| match expr {
+                    Expr::Alias(alias) => Some((alias.name.clone(), alias.expr.as_ref().clone())),
+                    _ => None,
+                })
+                .collect(),
+            _ => HashMap::new(),
+        };
+        let pushed: Vec<&Expr> = scan
+            .filters
+            .iter()
+            .flat_map(|expr| utils::split_conjunction(expr))
+            .collect();
+        for leaf in utils::split_conjunction(&filter.predicate) {
+            let leaf = leaf
+                .clone()
+                .transform(|expr| match &expr {
+                    Expr::Column(column) => match aliases.get(&column.name) {
+                        Some(aliased) => Ok(Transformed::yes(aliased.clone())),
+                        None => Ok(Transformed::no(expr)),
+                    },
+                    _ => Ok(Transformed::no(expr)),
+                })?
+                .data;
+            if !pushed.contains(&&leaf) {
+                return Ok(Transformed::no(plan));
+            }
+        }
+        let provider = provider.clone_for_scan();
+        provider.with_time_topk(TimeTopK {
+            fetch,
+            descending: !first.asc,
+        });
+        let mut scan = scan.clone();
+        scan.source = std::sync::Arc::new(DefaultTableSource::new(std::sync::Arc::new(provider)));
+        Ok(Transformed::yes(replace_scan(
+            &plan,
+            LogicalPlan::TableScan(scan),
+        )?))
     }
 
     fn set_hints(
@@ -611,12 +710,13 @@ impl TreeNodeRewriter for ScanHintRewriter {
             }
         }
 
-        let counted = ScanHintRule::set_metadata_aggr_hint(node)?;
+        let topk = ScanHintRule::set_time_topk_hint(node)?;
+        let counted = ScanHintRule::set_metadata_aggr_hint(topk.data)?;
         let selected = ScanHintRule::set_select_term_rows_hint(counted.data)?;
         let hinted = ScanHintRule::set_hints(selected.data, self, fused_series_input)?;
         Ok(Transformed::new(
             hinted.data,
-            counted.transformed || selected.transformed || hinted.transformed,
+            topk.transformed || counted.transformed || selected.transformed || hinted.transformed,
             hinted.tnr,
         ))
     }

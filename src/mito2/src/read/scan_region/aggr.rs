@@ -17,7 +17,7 @@
 
 pub mod overlap;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use common_telemetry::{debug, warn};
@@ -310,6 +310,61 @@ impl TermDecision {
         })
         .await
         .clone()
+    }
+}
+
+/// The proven rows of the files a time-index Top-K over term filters may
+/// narrow. A file qualifies only if each of its rows satisfies the scan's
+/// filters other than the terms, so every proven row satisfies them all.
+pub(crate) struct TimeTopKRows {
+    decision: TermDecision,
+    files: HashSet<FileId>,
+    pub(crate) fetch: usize,
+    pub(crate) descending: bool,
+}
+
+impl TimeTopKRows {
+    pub(crate) fn new(input: &ScanInput, request: &ScanRequest) -> Option<Self> {
+        let topk = request.time_topk?;
+        if topk.fetch == 0 || !request_preserves_rows(request) {
+            return None;
+        }
+        let filters = AggrFilters::new(input.region_metadata(), &request.filters)?;
+        let decision = TermDecision::new(input, request)?;
+        let files: HashSet<_> = decision
+            .files()
+            .iter()
+            .filter(|file| {
+                let (start, end) = file.time_range();
+                start <= end
+                    && input
+                        .time_range
+                        .as_ref()
+                        .is_none_or(|range| range.contains(&start) && range.contains(&end))
+                    && input.file_time_bounds_fit(file)
+                    && (input.region_partition_expr.is_none()
+                        || input.should_skip_region_partition(file))
+                    && filters.covers(file)
+            })
+            .map(|file| file.file_id().file_id())
+            .collect();
+        if files.is_empty() {
+            return None;
+        }
+        Some(Self {
+            decision,
+            files,
+            fetch: topk.fetch,
+            descending: topk.descending,
+        })
+    }
+
+    /// Returns the proven rows of `file`, or `None` if it isn't narrowed.
+    pub(crate) async fn rows(&self, file: &FileHandle) -> Option<Arc<RoaringBitmap>> {
+        if !self.files.contains(&file.file_id().file_id()) {
+            return None;
+        }
+        self.decision.rows(file).await
     }
 }
 
