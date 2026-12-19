@@ -563,24 +563,17 @@ impl RegionScanExec {
         let Some(selection) = self.scanner.lock().unwrap().take_term_selection() else {
             return Ok(None);
         };
-        let request = || ScanRequest {
-            distribution: self.distribution,
-            ..Default::default()
+        // Neither part keeps this scan's series layout or ordering.
+        let part = |scanner| {
+            let mut part = Self::new(
+                scanner,
+                ScanRequest::default(),
+                self.query_memory_tracker.clone(),
+            )?;
+            part.explain_verbose = self.explain_verbose;
+            Ok::<_, DataFusionError>(part)
         };
-        let mut proven = Self::new(
-            selection.proven,
-            request(),
-            self.query_memory_tracker.clone(),
-        )?;
-        proven.explain_verbose = self.explain_verbose;
-        let mut residual = Self::new(
-            selection.residual,
-            request(),
-            self.query_memory_tracker.clone(),
-        )?;
-        residual.output_ordering = self.output_ordering.clone();
-        residual.explain_verbose = self.explain_verbose;
-        Ok(Some((proven, residual)))
+        Ok(Some((part(selection.proven)?, part(selection.residual)?)))
     }
 
     /// Adds dynamic filters directly to the underlying region scanner predicate.

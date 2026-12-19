@@ -446,11 +446,6 @@ impl ScanHintRule {
             });
         }
         adapter.with_ordering_hint(&opts);
-        // A per-series scan reads every row of the text column; selecting term
-        // rows from postings splits the scan, which a series layout can't.
-        if adapter.selects_term_rows() {
-            return;
-        }
 
         let region_metadata = adapter.region_metadata();
         let time_index_name = region_metadata

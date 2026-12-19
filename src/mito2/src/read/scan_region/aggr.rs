@@ -37,12 +37,13 @@ use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::{ColumnMetadata, RegionMetadata};
 use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
 use store_api::region_engine::{ExactColumnStats, ExactValueStat, MetadataAggrStats};
-use store_api::storage::{ColumnId, ColumnStatFlags, MetadataAggrHint, ScanRequest};
+use store_api::storage::{ColumnId, ColumnStatFlags, FileId, MetadataAggrHint, ScanRequest};
 
 use crate::cache::CachedSstMeta;
 use crate::read::scan_region::aggr::overlap::{Extent, find_overlaps};
 use crate::read::scan_region::{ScanInput, request_preserves_rows};
 use crate::sst::file::FileHandle;
+use crate::sst::index::fulltext_index::applier::FulltextIndexApplierRef;
 use crate::sst::parquet::metadata::{
     extract_primary_key_range, extract_time_range, has_deduped_sst_marker, has_only_puts,
 };
@@ -226,68 +227,110 @@ async fn count_term_rows(
     Some(())
 }
 
-/// Rows of each file that its native postings prove to match the request's
-/// term filters, and the files they can't prove. Memtables are left out:
-/// they always stay with the residual scan.
-pub(crate) struct TermRows {
-    pub(crate) proven: Vec<(usize, RoaringBitmap)>,
-    pub(crate) remaining_file_indices: Vec<usize>,
+/// Which files' native postings prove the rows matching a scan's term
+/// filters, decided once, when a part of the split scan first reads a file.
+/// Selecting those rows per file keeps the scan's row multiset only without
+/// deduplication across files. Other filters must be ones the scan applies
+/// exactly by itself.
+pub(crate) struct TermDecision {
+    applier: FulltextIndexApplierRef,
+    column_id: ColumnId,
+    positives: Vec<String>,
+    negatives: Vec<String>,
+    /// Files with a fulltext index; the others are never proven.
+    files: Vec<FileHandle>,
+    concurrency: usize,
+    rows: tokio::sync::OnceCell<HashMap<FileId, Arc<RoaringBitmap>>>,
 }
 
-/// Splits the files of an append-mode scan by whether their postings prove
-/// the rows matching the request's term filters. Selecting those rows per
-/// file keeps the scan's row multiset only without deduplication across
-/// files. Other filters must be ones the scan applies exactly by itself.
-pub(crate) async fn term_rows(input: &ScanInput, request: &ScanRequest) -> Option<TermRows> {
-    if !input.append_mode {
-        return None;
-    }
-    let metadata = input.region_metadata();
-    let terms = AggrFilters::new(metadata, &request.filters)?.terms?;
-    let column_id = metadata.column_by_name(&terms.column)?.column_id;
-    let applier = input.fulltext_index_appliers.iter().flatten().next()?;
-    let positives: Vec<_> = terms.positives.iter().map(String::as_str).collect();
-    let negatives: Vec<_> = terms.negatives.iter().map(String::as_str).collect();
-    let rows: Vec<_> = futures::stream::iter(0..input.files.len())
-        .map(|index| {
-            let file = &input.files[index];
-            let rows = if file.meta_ref().fulltext_index_available() {
-                let file_id = file.file_id();
-                let rows = applier.exact_term_rows(
-                    file.index_id(),
-                    Some(file.meta_ref().index_file_size()),
-                    file.num_rows(),
-                    column_id,
-                    &positives,
-                    &negatives,
-                );
-                async move {
-                    rows.await.unwrap_or_else(|err| {
-                        warn!(err; "Failed to read term postings of {file_id}");
-                        None
-                    })
-                }
-                .boxed()
-            } else {
-                futures::future::ready(None).boxed()
-            };
-            rows.map(move |rows| (index, rows))
-        })
-        .buffered(input.max_concurrent_scan_files.max(1))
-        .collect()
-        .await;
-    let mut proven = Vec::new();
-    let mut remaining_file_indices = Vec::new();
-    for (index, file_rows) in rows {
-        match file_rows {
-            Some(file_rows) => proven.push((index, file_rows)),
-            None => remaining_file_indices.push(index),
+impl TermDecision {
+    pub(crate) fn new(input: &ScanInput, request: &ScanRequest) -> Option<Self> {
+        if !input.append_mode {
+            return None;
         }
+        let metadata = input.region_metadata();
+        let terms = AggrFilters::new(metadata, &request.filters)?.terms?;
+        let files: Vec<_> = input
+            .files
+            .iter()
+            .filter(|file| file.meta_ref().fulltext_index_available())
+            .cloned()
+            .collect();
+        if files.is_empty() {
+            return None;
+        }
+        Some(Self {
+            applier: input
+                .fulltext_index_appliers
+                .iter()
+                .flatten()
+                .next()?
+                .clone(),
+            column_id: metadata.column_by_name(&terms.column)?.column_id,
+            positives: terms.positives,
+            negatives: terms.negatives,
+            files,
+            concurrency: input.max_concurrent_scan_files.max(1),
+            rows: tokio::sync::OnceCell::new(),
+        })
     }
-    Some(TermRows {
-        proven,
-        remaining_file_indices,
-    })
+
+    pub(crate) fn files(&self) -> &[FileHandle] {
+        &self.files
+    }
+
+    /// Returns the rows of each proven file. A file whose postings can't be
+    /// read is left to the residual part.
+    pub(crate) async fn rows(&self) -> &HashMap<FileId, Arc<RoaringBitmap>> {
+        self.rows
+            .get_or_init(|| async {
+                let reads: Vec<_> = self
+                    .files
+                    .iter()
+                    .map(|file| {
+                        let file = file.clone();
+                        let applier = self.applier.clone();
+                        let column_id = self.column_id;
+                        let positives = self.positives.clone();
+                        let negatives = self.negatives.clone();
+                        async move {
+                            let positives: Vec<_> = positives.iter().map(String::as_str).collect();
+                            let negatives: Vec<_> = negatives.iter().map(String::as_str).collect();
+                            let rows = applier
+                                .exact_term_rows(
+                                    file.index_id(),
+                                    Some(file.meta_ref().index_file_size()),
+                                    file.num_rows(),
+                                    column_id,
+                                    &positives,
+                                    &negatives,
+                                )
+                                .await
+                                .unwrap_or_else(|err| {
+                                    warn!(err; "Failed to read term postings of {}", file.file_id());
+                                    None
+                                });
+                            rows.map(|rows| (file.file_id().file_id(), Arc::new(rows)))
+                        }
+                        .boxed()
+                    })
+                    .collect();
+                futures::stream::iter(reads)
+                    .buffered(self.concurrency)
+                    .filter_map(futures::future::ready)
+                    .collect()
+                    .await
+            })
+            .await
+    }
+}
+
+/// The part of a term selection a scan input reads.
+pub(crate) enum TermRole {
+    /// Reads only the proven rows of proven files.
+    Proven(Arc<TermDecision>),
+    /// Reads every source except the proven files.
+    Residual(Arc<TermDecision>),
 }
 
 /// Returns the column of the term filters whose rows `request` asks to select.

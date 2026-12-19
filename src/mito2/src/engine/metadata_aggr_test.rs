@@ -4008,19 +4008,20 @@ async fn test_metadata_aggr_counts_term_postings() {
     .await
     .unwrap();
     let selection = input.term_selection.unwrap();
-    assert!(selection.remaining_file_indices.is_empty());
     assert_eq!(selection.proven.files.len(), 3);
+    assert!(selection.proven.memtables.is_empty());
+    assert_eq!(selection.residual.files.len(), 3);
     assert!(
         !selection.proven.read_cols.column_ids().contains(&text_id),
         "{:?}",
         selection.proven.read_cols.column_ids()
     );
     assert!(input.read_cols.column_ids().contains(&text_id));
-    let proven_rows: u64 = selection
-        .proven
-        .exact_term_rows
-        .values()
-        .map(|rows| rows.len())
-        .sum();
+    let Some(crate::read::scan_region::aggr::TermRole::Proven(decision)) =
+        &selection.proven.term_role
+    else {
+        unreachable!()
+    };
+    let proven_rows: u64 = decision.rows().await.values().map(|rows| rows.len()).sum();
     assert_eq!(proven_rows, 6);
 }

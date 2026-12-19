@@ -14,12 +14,12 @@
 
 //! Scans a region according to the scan request.
 
-mod aggr;
+pub(crate) mod aggr;
 pub(crate) use aggr::StatisticsSplitPlan;
 #[cfg(any(test, feature = "test", feature = "testing"))]
 pub use aggr::overlap as metadata_aggr_overlap;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::{Arc, LazyLock, OnceLock};
@@ -51,7 +51,6 @@ use datatypes::value::timestamp_to_scalar_value;
 use futures::{FutureExt, StreamExt};
 use mito_codec::row_converter::{SortField, build_primary_key_codec_with_fields};
 use partition::expr::PartitionExpr;
-use roaring::RoaringBitmap;
 use serde_json::{Value as JsonValue, json};
 use smallvec::SmallVec;
 use snafu::{OptionExt, ResultExt, ensure};
@@ -61,7 +60,7 @@ use store_api::region_engine::{
     TimeRangeFingerprint, TimeRangeRows,
 };
 use store_api::storage::{
-    ColumnId, FileId, RegionId, ScanReadPolicy, ScanRequest, SequenceNumber, SequenceRange,
+    ColumnId, RegionId, ScanReadPolicy, ScanRequest, SequenceNumber, SequenceRange,
     TimeSeriesDistribution, TimeSeriesRowSelector,
 };
 use table::predicate::{
@@ -546,7 +545,7 @@ impl ScanRegion {
             mapper
         };
         let proven_reader = match aggr::term_column(metadata, &self.request) {
-            Some(column_id) if self.experimental_metadata_aggr && allow_partial => {
+            Some(column_id) if self.experimental_metadata_aggr && !self.use_unordered_scan() => {
                 self.proven_reader(column_id)?
             }
             _ => None,
@@ -751,10 +750,11 @@ impl ScanRegion {
         }
         if let Some(reader) = proven_reader
             && input.statistics_split.is_none()
-            && let Some(rows) = aggr::term_rows(&input, &self.request).boxed().await
-            && !rows.proven.is_empty()
+            && !input.requires_narthex_preparation()
+            && let Some(decision) = aggr::TermDecision::new(&input, &self.request)
         {
-            input.term_selection = TermSelectionPlan::new(&input, rows, reader).map(Box::new);
+            input.term_selection =
+                TermSelectionPlan::new(&input, Arc::new(decision), reader).map(Box::new);
         }
         Ok(input)
     }
@@ -1085,12 +1085,13 @@ fn time_range_covers_file(time_range: Option<&TimestampRange>, file: &FileHandle
 
 /// A scan of the rows matching term filters split into the files whose
 /// postings prove those rows, read without the filtered column, and the rest.
+/// Which files are proven is decided once when either part first reads a
+/// file, so the parts read disjoint files whose union is every source.
 pub(crate) struct TermSelectionPlan {
-    /// Input of the proven files only, carrying their rows.
+    /// Input of the files that may be proven.
     pub(crate) proven: ScanInput,
-    /// Indexes into the scan's files left to the residual scan with the
-    /// memtables.
-    pub(crate) remaining_file_indices: Vec<usize>,
+    /// Input of every source, skipping the files that turn out proven.
+    pub(crate) residual: ScanInput,
 }
 
 /// How the files of a [TermSelectionPlan] whose rows postings prove are read.
@@ -1101,30 +1102,29 @@ pub(crate) struct ProvenReader {
 }
 
 impl TermSelectionPlan {
-    fn new(input: &ScanInput, rows: aggr::TermRows, reader: ProvenReader) -> Option<Self> {
-        let files = rows
-            .proven
-            .iter()
-            .map(|(index, _)| input.files[*index].clone())
-            .collect();
-        let mut proven = input.with_sources(files, Vec::new())?;
-        proven.exact_term_rows = rows
-            .proven
-            .into_iter()
-            .map(|(index, rows)| (input.files[index].file_id().file_id(), Arc::new(rows)))
-            .collect();
+    fn new(
+        input: &ScanInput,
+        decision: Arc<aggr::TermDecision>,
+        reader: ProvenReader,
+    ) -> Option<Self> {
+        let mut proven = input.with_sources(decision.files().to_vec(), Vec::new())?;
         proven.region_partition_expr = reader.predicate.region_partition_expr().cloned();
         proven.predicate = reader.predicate;
         proven.read_cols = reader.read_cols;
         proven.mapper = reader.mapper;
-        // Cached ranges hold the rows of the full predicate and projection.
-        if let Some(analysis) = &mut proven.scan_analysis {
-            analysis.fingerprint = None;
+        proven.term_role = Some(aggr::TermRole::Proven(decision.clone()));
+        let mut residual = input.with_sources(input.files.clone(), input.memtables.clone())?;
+        residual.term_role = Some(aggr::TermRole::Residual(decision));
+        // Cached ranges hold every row of their sources, but each part
+        // yields only some of them.
+        // The union of the parts keeps no series layout.
+        for part in [&mut proven, &mut residual] {
+            if let Some(analysis) = &mut part.scan_analysis {
+                analysis.fingerprint = None;
+            }
+            part.distribution = None;
         }
-        Some(Self {
-            proven,
-            remaining_file_indices: rows.remaining_file_indices,
-        })
+        Some(Self { proven, residual })
     }
 }
 
@@ -1139,9 +1139,8 @@ pub struct ScanInput {
     /// Proven and residual inputs of a scan selecting the rows of term
     /// filters, taken by the scanner.
     pub(crate) term_selection: Option<Box<TermSelectionPlan>>,
-    /// Rows of each file that its postings prove to match the term filters
-    /// this input no longer carries. Readers keep only these rows.
-    pub(crate) exact_term_rows: HashMap<FileId, Arc<RoaringBitmap>>,
+    /// The part of a term selection this input reads, if any.
+    pub(crate) term_role: Option<aggr::TermRole>,
     /// Pinned series-index snapshot and its storage, when configured.
     /// Whether to ignore range indexes while retaining series-index candidate discovery.
     /// Region SST access layer.
@@ -1257,7 +1256,7 @@ impl ScanInput {
             row_preserving_request: self.row_preserving_request,
             statistics_split: None,
             term_selection: None,
-            exact_term_rows: HashMap::new(),
+            term_role: None,
             access_layer: self.access_layer.clone(),
             mapper: self.mapper.clone(),
             read_cols: self.read_cols.clone(),
@@ -1309,7 +1308,7 @@ impl ScanInput {
                 row_preserving_request: true,
                 statistics_split: None,
                 term_selection: None,
-                exact_term_rows: HashMap::new(),
+                term_role: None,
                 access_layer,
                 read_cols: mapper.read_columns().clone(),
                 mapper: Arc::new(mapper),
@@ -1905,6 +1904,25 @@ impl ScanInput {
         predicate: Option<Predicate>,
         reader_metrics: &mut ReaderMetrics,
     ) -> Result<FileRangeBuilder> {
+        let exact_rows = match &self.term_role {
+            None => None,
+            Some(aggr::TermRole::Proven(decision)) => {
+                match decision.rows().await.get(&file.file_id().file_id()) {
+                    Some(rows) => Some(rows.clone()),
+                    None => return Ok(FileRangeBuilder::default()),
+                }
+            }
+            Some(aggr::TermRole::Residual(decision)) => {
+                if decision
+                    .rows()
+                    .await
+                    .contains_key(&file.file_id().file_id())
+                {
+                    return Ok(FileRangeBuilder::default());
+                }
+                None
+            }
+        };
         let may_build_selective_row_selection = predicate.is_some();
         let postpone_time_index_filter = time_range_covers_file(self.implied_time_range(), file);
         let reader = self
@@ -1932,7 +1950,7 @@ impl ScanInput {
             .skip_fixed_columns(
                 (self.skip_fixed_columns && !self.compaction).then(|| self.mapper.clone()),
             )
-            .exact_rows(self.exact_term_rows.get(&file.file_id().file_id()).cloned())
+            .exact_rows(exact_rows)
             .build_reader_input(reader_metrics)
             .await;
         let read_input = match res {

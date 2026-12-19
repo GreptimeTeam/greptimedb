@@ -126,17 +126,33 @@ impl SeqScan {
     }
 
     /// Copies the settings a part of this scan keeps.
-    fn as_part(&self, mut part: Self) -> RegionScannerRef {
+    fn as_part(&self, part: Self) -> RegionScannerRef {
+        Self::part_of(&self.properties, part)
+    }
+
+    /// Returns `part` as a scan of some sources of a scan with `properties`.
+    pub(crate) fn part_of(properties: &ScannerProperties, mut part: Self) -> RegionScannerRef {
         part.properties = part
             .properties
             .with_total_rows_is_exact(false)
             .with_metadata_aggr_stats(None);
         part.properties
-            .set_logical_region(self.properties.is_logical_region());
-        if let Some(region_id) = self.properties.query_load_region_id() {
+            .set_logical_region(properties.is_logical_region());
+        if let Some(region_id) = properties.query_load_region_id() {
             part.properties.set_query_load_region_id(region_id);
         }
         Box::new(part)
+    }
+
+    /// Splits a scan by the term selection prepared for it.
+    pub(crate) fn term_selection(
+        properties: &ScannerProperties,
+        plan: TermSelectionPlan,
+    ) -> TermSelection {
+        TermSelection {
+            proven: Self::part_of(properties, Self::new(plan.proven)),
+            residual: Self::part_of(properties, Self::new(plan.residual)),
+        }
     }
 
     /// Keeps the original deduplication groups when removing exact files.
@@ -740,14 +756,8 @@ impl RegionScanner for SeqScan {
         if self.properties.distinguish_partition_range {
             return None;
         }
-        let residual =
-            self.residual_scanner(&self.term_selection.as_ref()?.remaining_file_indices)?;
         let plan = self.term_selection.take()?;
-        // The proven input holds files only, so its ranges are built afresh.
-        let proven = self.as_part(Self::with_stream_ctx(StreamContext::seq_scan_ctx(
-            plan.proven,
-        )));
-        Some(TermSelection { proven, residual })
+        Some(Self::term_selection(&self.properties, *plan))
     }
 
     fn properties(&self) -> &ScannerProperties {

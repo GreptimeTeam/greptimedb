@@ -396,10 +396,6 @@ impl DummyTableProvider {
         self.engine.name() == "mito" && !self.scan_request.lock().unwrap().select_term_rows
     }
 
-    pub(crate) fn selects_term_rows(&self) -> bool {
-        self.scan_request.lock().unwrap().select_term_rows
-    }
-
     pub(crate) fn with_select_term_rows(&self) {
         self.scan_request.lock().unwrap().select_term_rows = true;
     }
