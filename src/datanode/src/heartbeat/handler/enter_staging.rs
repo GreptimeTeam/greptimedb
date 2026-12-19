@@ -162,12 +162,12 @@ mod tests {
         mock_region_server.register_test_region(region_id, mock_engine);
         let kv_backend = Arc::new(MemoryKvBackend::new());
         let handler_context = HandlerContext::new_for_test(mock_region_server, kv_backend);
-        // The instruction carries no requirement: the handler must set it.
-        let instruction: EnterStagingRegion = serde_json::from_value(serde_json::json!({
-            "region_id": region_id.as_u64(),
-            "partition_expr": "",
-        }))
-        .unwrap();
+        let instruction = EnterStagingRegion {
+            region_id,
+            partition_directive: InstructionStagingPartitionDirective::UpdatePartitionExpr(
+                "".to_string(),
+            ),
+        };
         EnterStagingRegionsHandler
             .handle(&handler_context, vec![instruction])
             .await

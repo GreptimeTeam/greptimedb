@@ -45,9 +45,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         };
 
-        // Repartition staging (merge and split) requires object storage so a
-        // later drop cannot delete files the surviving manifest still names.
-        // File storage fails the same check split already applies at allocation.
         if let Err(e) = ensure_object_store_requirements(
             region_id,
             region.access_layer.object_store(),
