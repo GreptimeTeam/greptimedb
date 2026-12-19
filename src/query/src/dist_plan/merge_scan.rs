@@ -996,6 +996,9 @@ impl MergeScanExec {
             &captured_remote_dyn_filters,
         );
         // The query's own bound on region reads in flight; see [`RegionReadLimiter`].
+        let region_identity = context
+            .session_config()
+            .get_extension::<promql::extension_plan::RawRegionIdentity>();
         let region_read_limiter = context
             .session_config()
             .get_extension::<RegionReadLimiter>();
@@ -1187,6 +1190,9 @@ impl MergeScanExec {
                     "advertised remote stream",
                 )
                 .inspect_err(|_| record_merge_scan_schema_error())?;
+                if raw_source && let Some(identity) = &region_identity {
+                    identity.observe(SeriesIdentityEncoding::from_schema(&advertised_schema))?;
+                }
                 let do_get_cost = select_target_cost + do_get_start.elapsed();
 
                 if let Some(remote_dyn_filter_registry_lease) =
@@ -4967,13 +4973,14 @@ mod tests {
         schema: &Arc<ArrowSchema>,
         identity: impl Into<datatypes::series::raw::SeriesIdentity>,
         time: i64,
+        name: &str,
     ) -> DfRecordBatch {
         use datatypes::series::SeriesLabels;
         let raw = raw_test_series_schema();
         let chunk = RawSeriesChunk::try_new(
             &raw,
             identity,
-            Some(SeriesLabels::try_new(Some(Arc::from("metric")), vec![]).unwrap()),
+            Some(SeriesLabels::try_new(Some(Arc::from(name)), vec![]).unwrap()),
             RawTimestamps::try_new(ScalarBuffer::from(vec![time])).unwrap(),
             SeriesFields::try_from_vec(vec![
                 Samples::from_float(Float64Array::from(vec![1.0])),
@@ -5019,7 +5026,7 @@ mod tests {
                 .as_arrow()
                 .clone(),
         );
-        let batch = |time| metric_fragment(&remote_schema, Buffer::from(vec![1u8]), time);
+        let batch = |time| metric_fragment(&remote_schema, Buffer::from(vec![1u8]), time, "metric");
         let input = Arc::new(DataSourceExec::new(Arc::new(
             MemorySourceConfig::try_new(
                 &[vec![batch(10)], vec![batch(20)]],
@@ -5046,6 +5053,11 @@ mod tests {
 
     #[tokio::test]
     async fn merge_scan_groups_metric_fragments_across_regions() {
+        check_metric_fragments("metric").await;
+        check_metric_fragments("collision").await;
+    }
+
+    async fn check_metric_fragments(remote_name: &str) {
         use arrow::ipc::reader::StreamReader;
         use arrow::ipc::writer::StreamWriter;
         use datafusion_expr::Extension;
@@ -5061,13 +5073,14 @@ mod tests {
             table_id: 42,
             tsid: 7,
         };
-        let fragment = |time| metric_fragment(&advertised, SeriesIdentity::Metric(id), time);
+        let fragment =
+            |time, name: &str| metric_fragment(&advertised, SeriesIdentity::Metric(id), time, name);
         // Keep one region in memory and cross the Arrow IPC boundary for the other.
-        let local = fragment(10);
+        let local = fragment(10, "metric");
         let mut bytes = Vec::new();
         {
             let mut writer = StreamWriter::try_new(&mut bytes, &advertised).unwrap();
-            writer.write(&fragment(20)).unwrap();
+            writer.write(&fragment(20, remote_name)).unwrap();
             writer.finish().unwrap();
         }
         let remote = StreamReader::try_new(bytes.as_slice(), None)
@@ -5105,7 +5118,27 @@ mod tests {
             datafusion::physical_plan::collect(Arc::new(router), Arc::new(TaskContext::default()))
                 .await
                 .unwrap();
-        assert_single_chain(&batches);
+        if remote_name == "metric" {
+            assert_single_chain(&batches);
+        } else {
+            let raw = raw_test_series_schema();
+            let chunks = batches
+                .iter()
+                .flat_map(|batch| {
+                    frame::unpack_raw_series_frame(&raw, FrameLabelMode::Explicit, None, batch)
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(chunks.len(), 1);
+            let chunk = &chunks[0];
+            assert!(chunk.is_last);
+            assert_eq!(chunk.time.len(), 1);
+            let name = chunk.metric.as_ref().unwrap().name().unwrap();
+            assert!(matches!(
+                (name, chunk.time.timestamp(0)),
+                ("metric", Some(10)) | ("collision", Some(20))
+            ));
+        }
     }
 
     #[tokio::test]

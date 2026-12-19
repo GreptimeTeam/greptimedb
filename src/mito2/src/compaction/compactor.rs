@@ -885,16 +885,6 @@ impl DefaultSstMerger {
                         .iter()
                         .all(|input| existing.contains(&input.file_id()))
                 });
-        let partition_expr = if builder.narthex_format {
-            partition_expr.and_then(|rule| {
-                crate::read::series_scan::prepared::sample_partition_rule(
-                    &rule,
-                    &context.region_metadata,
-                )
-            })
-        } else {
-            partition_expr
-        };
         let index_build_inputs = Some(IndexBuildInputs {
             output_rows: None,
             plan: context.index_plan.clone(),

@@ -419,7 +419,7 @@ impl ColumnarSamplesFormat {
         prefix: &str,
         file_id: FileId,
     ) -> Result<Box<dyn FormatWriter<Output = (u64, NarthexSamplesMeta)>>> {
-        Ok(Box::new(writer::SamplesWriter::legacy(
+        Ok(Box::new(writer::SamplesWriter::new(
             self.clone(),
             metadata,
             store,
@@ -468,11 +468,42 @@ async fn build(
     meta: RegionMetadataRef,
     batches: &[RecordBatch],
 ) -> FileHandle {
+    build_samples(format, store, meta, batches, false).await
+}
+
+async fn build_legacy(
+    format: &ColumnarSamplesFormat,
+    store: &ObjectStore,
+    meta: RegionMetadataRef,
+    batches: &[RecordBatch],
+) -> FileHandle {
+    build_samples(format, store, meta, batches, true).await
+}
+
+async fn build_samples(
+    format: &ColumnarSamplesFormat,
+    store: &ObjectStore,
+    meta: RegionMetadataRef,
+    batches: &[RecordBatch],
+    legacy: bool,
+) -> FileHandle {
     let file_id = FileId::random();
     let prefix = location::narthex_samples_dir(REGION_DIR, file_id);
-    let mut writer = format
-        .writer(meta.clone(), store.clone(), &prefix, file_id)
-        .unwrap();
+    let new = if legacy {
+        writer::SamplesWriter::legacy
+    } else {
+        writer::SamplesWriter::new
+    };
+    let mut writer = Box::new(
+        new(
+            format.clone(),
+            meta.clone(),
+            store.clone(),
+            &prefix,
+            file_id,
+        )
+        .unwrap(),
+    );
     for batch in batches {
         writer.write(batch).await.unwrap();
     }
@@ -709,6 +740,7 @@ async fn manifest(store: &ObjectStore, handle: &FileHandle) -> Manifest {
 }
 fn request(names: &[&str]) -> SamplesReadRequest {
     SamplesReadRequest {
+        selection: SampleSelection::LegacyKeys,
         projection: names.iter().map(|n| n.to_string()).collect(),
         ..Default::default()
     }
@@ -963,7 +995,7 @@ async fn shuffled_float_sst_and_bulk_round_trip() {
         rows.iter().map(|row| row.5).collect::<Vec<_>>()
     );
 
-    let handle = build(&format, &store, m, &[input]).await;
+    let handle = build_legacy(&format, &store, m, &[input]).await;
     let (mut manifest, group, page, _) = root_page(&store, &handle).await;
     let Page::Leaf(mut blocks) = page else {
         panic!("expected leaf");
@@ -1332,7 +1364,7 @@ async fn long_keys_round_trip() {
     let label = "x".repeat(8 * 1024);
     let key = new_sparse_primary_key(&[label.as_str(), "z"], &meta, 1, 7);
     assert!(key.len() > 8 * 1024, "{}", key.len());
-    let handle = build(
+    let handle = build_legacy(
         &format,
         &store,
         meta.clone(),
@@ -1375,7 +1407,7 @@ async fn long_keys_round_trip() {
     );
 }
 
-/// ID selection returns both legacy keys even when timestamps restart.
+/// ID selection returns both legacy runs even when timestamps restart.
 #[rstest::rstest]
 #[case::grouped(false)]
 #[case::ipc(true)]
@@ -1390,7 +1422,7 @@ async fn id_selection_reads_all_legacy_runs_with_the_same_id(#[case] ipc_pages: 
     let first = new_sparse_primary_key(&["host-020078", "z"], &meta, 1, 7);
     let partner = new_sparse_primary_key(&["host-029838", "z"], &meta, 1, 7);
     for dictionary in [false, true] {
-        let handle = build(
+        let handle = build_legacy(
             &format,
             &store,
             meta.clone(),
@@ -1447,7 +1479,7 @@ async fn key_only_discovery_matches_the_unprojected_scan(#[case] ipc_pages: bool
         &[100, 200, 100, 200, 100],
         true,
     );
-    let handle = build(&format, &store, meta.clone(), &[batch]).await;
+    let handle = build_legacy(&format, &store, meta.clone(), &[batch]).await;
     let reader = format.reader(store, handle).await.unwrap();
     for (table_id, expected_count) in [(None, 3), (Some(1), 2), (Some(2), 1), (Some(3), 0)] {
         let mut expected = reader
@@ -1473,73 +1505,26 @@ async fn key_only_discovery_matches_the_unprojected_scan(#[case] ipc_pages: bool
     }
 }
 
-/// The silent-loss variant: timestamps keep increasing across the collision, so the
-/// old writer accepted it and both series' samples landed under one identity.
+/// Legacy files retain the distinct sparse keys even when their TSIDs collide.
+#[rstest::rstest]
+#[case::one_batch(8, 8)]
+#[case::split(2, 1)]
 #[tokio::test]
-async fn colliding_tsids_with_increasing_timestamps_are_retained() {
+async fn legacy_collisions_keep_distinct_keys(#[case] count: usize, #[case] batch_size: usize) {
     let store = store();
     let meta = metadata();
     let format = ColumnarSamplesFormat::default();
-    let first = new_sparse_primary_key(&["host-020078", "z"], &meta, 1, 7);
-    let partner = new_sparse_primary_key(&["host-029838", "z"], &meta, 1, 7);
-    for dictionary in [false, true] {
-        let handle = build(
-            &format,
-            &store,
-            meta.clone(),
-            &[
-                keyed_batch(
-                    &meta,
-                    &[first.clone(), first.clone()],
-                    &[100, 200],
-                    dictionary,
-                ),
-                keyed_batch(
-                    &meta,
-                    &[partner.clone(), partner.clone()],
-                    &[300, 400],
-                    dictionary,
-                ),
-            ],
-        )
-        .await;
-        let reader = format.reader(store.clone(), handle).await.unwrap();
-        let out = reader
-            .read(full_request())
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-        assert_eq!(out[0].key().bytes(), first);
-        assert_eq!(out[1].key().bytes(), partner);
-        assert_eq!(
-            collect_rows(&out),
-            [100, 200, 300, 400].map(|ts| (1, 7, ts, 1, 0, Some(0)))
-        );
-    }
-}
-
-/// Many distinct keys under one forced tsid, through both primary-key inputs.
-#[tokio::test]
-async fn many_distinct_keys_under_one_tsid_are_retained() {
-    let store = store();
-    let meta = metadata();
-    let format = ColumnarSamplesFormat::default();
-    let keys: Vec<_> = (0..8)
-        .map(|index| {
-            let label = format!("host-{index:06}");
-            new_sparse_primary_key(&[label.as_str(), "z"], &meta, 1, 5)
-        })
+    let keys: Vec<_> = (0..count)
+        .map(|i| new_sparse_primary_key(&[&format!("host-{i}"), "z"], &meta, 1, 5))
         .collect();
-    let times: Vec<_> = (0..8).map(|index| 100 + index as i64).collect();
+    let times: Vec<_> = (0..count).map(|i| 100 + i as i64).collect();
     for dictionary in [false, true] {
-        let handle = build(
-            &format,
-            &store,
-            meta.clone(),
-            &[keyed_batch(&meta, &keys, &times, dictionary)],
-        )
-        .await;
+        let batches = keys
+            .chunks(batch_size)
+            .zip(times.chunks(batch_size))
+            .map(|(k, t)| keyed_batch(&meta, k, t, dictionary))
+            .collect::<Vec<_>>();
+        let handle = build_legacy(&format, &store, meta.clone(), &batches).await;
         let reader = format.reader(store.clone(), handle).await.unwrap();
         let all = reader
             .read(full_request())
@@ -1547,10 +1532,17 @@ async fn many_distinct_keys_under_one_tsid_are_retained() {
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
-        assert_eq!(collect_rows(&all).len(), keys.len());
+        assert_eq!(all.len(), keys.len());
         for (batch, key) in all.iter().zip(&keys) {
             assert_eq!(batch.key().bytes(), key);
         }
+        assert_eq!(
+            collect_rows(&all)
+                .iter()
+                .map(|row| row.2)
+                .collect::<Vec<_>>(),
+            times
+        );
     }
 }
 
@@ -1583,28 +1575,6 @@ async fn out_of_order_series_are_refused() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("not sorted by primary key"), "{error}");
-    writer.abort().await.unwrap();
-    // Timestamps are still monotonic inside one exact series.
-    let file_id = FileId::random();
-    let prefix = format!("{}/samples/{file_id}/", meta.region_id.as_u64());
-    let mut writer = format
-        .writer(meta.clone(), store.clone(), &prefix, file_id)
-        .unwrap();
-    writer
-        .write(&keyed_batch(
-            &meta,
-            std::slice::from_ref(&second),
-            &[200],
-            false,
-        ))
-        .await
-        .unwrap();
-    let error = writer
-        .write(&keyed_batch(&meta, &[second], &[100], false))
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("sample input is not sorted"), "{error}");
     writer.abort().await.unwrap();
 }
 
@@ -1842,7 +1812,7 @@ async fn legacy_group_pruning_preserves_colliding_keys_and_skips_unselected_rang
     let other = exact(&meta, &["a", "d"], 1, 8);
     let keys = [&selected, &selected, &partner, &other].map(|key| key.bytes().to_vec());
     let batch = keyed_batch(&meta, &keys, &[10, 50, 50, 50], true);
-    let handle = build(&format, &store, meta, &[batch]).await;
+    let handle = build_legacy(&format, &store, meta, &[batch]).await;
     let manifest = manifest(&store, &handle).await;
     assert_eq!(1, manifest.files.len());
     let path = sample_part_path(&handle, 0);
@@ -2137,7 +2107,7 @@ async fn malformed_framing_and_payload_corruption() {
     let store = store();
     let m = metadata();
     let format = ColumnarSamplesFormat::default();
-    let handle = build(
+    let handle = build_legacy(
         &format,
         &store,
         m.clone(),
@@ -2291,7 +2261,7 @@ async fn unknown_field_codec_can_only_be_skipped() {
     let store = store();
     let m = metadata();
     let format = ColumnarSamplesFormat::default();
-    let handle = build(
+    let handle = build_legacy(
         &format,
         &store,
         m.clone(),
@@ -2621,7 +2591,7 @@ async fn local_narthex_pair_uses_admission_sequence_for_reads_and_compaction(#[c
 async fn legacy_narthex_sample_tail_keeps_physical_sequences() {
     let meta = metadata();
     let store = store();
-    let file = build(
+    let file = build_legacy(
         &ColumnarSamplesFormat::default(),
         &store,
         meta.clone(),
@@ -3159,7 +3129,7 @@ async fn keys_are_kept_out_of_metadata_pages() {
     let keys = (0..3)
         .map(|tsid| new_sparse_primary_key(&[label.as_str(), "z"], &meta, 1, tsid))
         .collect::<Vec<_>>();
-    let handle = build(
+    let handle = build_legacy(
         &format,
         &store,
         meta.clone(),
@@ -3286,7 +3256,7 @@ async fn exact_key_is_emitted_once_per_batch() {
     let label = "x".repeat(1024);
     let keys = vec![new_sparse_primary_key(&[label.as_str(), "z"], &m, 1, 7); 8192];
     let times = (0..8192_i64).collect::<Vec<_>>();
-    let handle = build(
+    let handle = build_legacy(
         &format,
         &store,
         m.clone(),
@@ -3331,7 +3301,7 @@ async fn exact_key_output_reservation_covers_the_retained_array() {
     let keys = vec![new_sparse_primary_key(&[label.as_str(), "z"], &m, 1, 7); rows];
     let key_len = keys[0].len();
     let times = (0..rows as i64).collect::<Vec<_>>();
-    let handle = build(
+    let handle = build_legacy(
         &format,
         &store,
         m.clone(),
@@ -3647,7 +3617,7 @@ async fn narthex_prepared_discovery_empty_projection_skips_payload() {
     let rows = (1..=2)
         .flat_map(|id| (0..10).map(move |time| (1, id, time, 1, 1, Some(1.0f64.to_bits()))))
         .collect::<Vec<_>>();
-    let handle = build(
+    let handle = build_legacy(
         &ColumnarSamplesFormat::default(),
         &store,
         metadata.clone(),
@@ -3673,7 +3643,7 @@ async fn narthex_prepared_discovery_empty_projection_skips_payload() {
         .await
         .unwrap();
     let discovered = reader
-        .read(SamplesReadRequest::default())
+        .read(request(&[]))
         .unwrap()
         .try_collect::<Vec<_>>()
         .await
@@ -4050,7 +4020,7 @@ async fn samples_preserve_opaque_label_suffix() {
     let mut key = new_sparse_primary_key(&["host", "z"], &meta, 1, 7);
     key.truncate(23);
     let input = keyed_batch(&meta, std::slice::from_ref(&key), &[100], false);
-    let handle = build(&format, &store, meta, &[input]).await;
+    let handle = build_legacy(&format, &store, meta, &[input]).await;
     let batches = format
         .reader(store, handle)
         .await
@@ -4089,7 +4059,7 @@ async fn ipc_pages_round_trip_with_series_spanning_parts() {
         .unwrap();
     assert_eq!(collect_rows(&batches), rows);
     let request = SamplesReadRequest {
-        selection: SampleSelection::from_sorted_ids([batches[0].key().id()]),
+        selection: select_ids(1, [7]),
         start: Some(1023),
         end: Some(1025),
         ..full_request()
@@ -4132,7 +4102,7 @@ async fn ipc_id_selection_interns_one_prefix_per_series() {
     let b = new_sparse_primary_key(&["b", "x"], &meta, 1, u64::MAX);
     let c = new_sparse_primary_key(&["c", "x"], &meta, 2, 0);
     let input = keyed_batch(&meta, &[a.clone(), a, b, c], &[0, 1, 2, 3], true);
-    let handle = build(&format, &store, meta.clone(), &[input]).await;
+    let handle = build_legacy(&format, &store, meta.clone(), &[input]).await;
     let ids = [
         MetricSeriesId {
             table_id: 1,

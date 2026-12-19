@@ -3674,7 +3674,6 @@ async fn test_narthex_series_incomplete_coverage_preserves_input() {
 #[case::tag("api", vec![60_000, 120_000, 180_000], true)]
 #[case::peer("peer", vec![120_000], true)]
 #[case::import_only("peer", vec![120_000], false)]
-#[case::empty("absent", vec![], true)]
 #[tokio::test]
 async fn test_narthex_rebuild_inherited_series(
     #[case] tag: &str,
@@ -3722,13 +3721,6 @@ async fn test_narthex_rebuild_inherited_series(
     let rule = col("tag_0").eq(Value::String(tag.into()));
     install_series_partition(&region, &rule).await;
 
-    let parent = *region
-        .version()
-        .ssts
-        .series_indexes()
-        .keys()
-        .next()
-        .unwrap();
     assert_eq!(scan_timestamps(&engine, id).await, expected);
     engine
         .handle_request(id, build_series_index_request())
@@ -3737,39 +3729,32 @@ async fn test_narthex_rebuild_inherited_series(
     assert_eq!(scan_timestamps(&engine, id).await, expected);
     let version = region.version();
     let indexes = version.ssts.series_indexes();
-    if expected.is_empty() {
-        // The fixture changes the rule in place. Samples still belong to
-        // this region, so a scan needs the parent index to prove emptiness.
-        assert_eq!(indexes.len(), 1);
-        assert!(indexes.contains_key(&parent));
+    assert_eq!(indexes.len(), 1);
+    let file = indexes.values().next().unwrap();
+    assert_eq!(file.meta_ref().partition_expr.as_deref(), Some(&rule));
+    let rows =
+        crate::sst::narthex::open_series(&region.access_layer, None, file, &version.metadata)
+            .await
+            .unwrap()
+            .read_full_keys(file.time_range())
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 1);
+    let (actual, count, min, max) = &rows[0];
+    let expected_key = if tag == "peer" { &peer } else { &key };
+    assert_eq!(actual.bytes(), expected_key.as_slice());
+    assert_eq!(*count, expected.len() as u64);
+    let ms = Timestamp::new_millisecond;
+    assert_eq!(
+        (*min, *max),
+        (ms(expected[0]), ms(*expected.last().unwrap()))
+    );
+    assert_eq!(file.time_range(), (*min, *max));
+    if series_updates {
+        assert_sketch_rows(&region.access_layer, file.index_id(), expected.len()).await;
     } else {
-        assert_eq!(indexes.len(), 1);
-        let file = indexes.values().next().unwrap();
-        assert_eq!(file.meta_ref().partition_expr.as_deref(), Some(&rule));
-        let rows =
-            crate::sst::narthex::open_series(&region.access_layer, None, file, &version.metadata)
-                .await
-                .unwrap()
-                .read_full_keys(file.time_range())
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap();
-        assert_eq!(rows.len(), 1);
-        let (actual, count, min, max) = &rows[0];
-        let expected_key = if tag == "peer" { &peer } else { &key };
-        assert_eq!(actual.bytes(), expected_key.as_slice());
-        assert_eq!(*count, expected.len() as u64);
-        let ms = Timestamp::new_millisecond;
-        assert_eq!(
-            (*min, *max),
-            (ms(expected[0]), ms(*expected.last().unwrap()))
-        );
-        assert_eq!(file.time_range(), (*min, *max));
-        if series_updates {
-            assert_sketch_rows(&region.access_layer, file.index_id(), expected.len()).await;
-        } else {
-            assert!(!file.meta_ref().exists_index());
-        }
+        assert!(!file.meta_ref().exists_index());
     }
     engine.stop().await.unwrap();
 }

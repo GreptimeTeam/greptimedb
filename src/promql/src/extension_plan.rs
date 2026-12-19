@@ -64,7 +64,9 @@ pub use series_execution::{
     HandedSeriesChunk, SendableSeriesStream, SeriesCharge, SeriesChunk, SeriesExecutionPlan,
     checked_series_stream, series_execution_plan,
 };
-pub use series_repartition::{IdentityCompletion, SeriesRepartitionExec, SeriesRouting};
+pub use series_repartition::{
+    IdentityCompletion, RawRegionIdentity, SeriesRepartitionExec, SeriesRouting,
+};
 pub use union_distinct_on::{UnionDistinctOn, UnionDistinctOnExec, UnionDistinctOnStream};
 
 pub type Millisecond = <TimestampMillisecondType as ArrowPrimitiveType>::Native;

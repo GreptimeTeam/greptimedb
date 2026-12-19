@@ -167,8 +167,6 @@ pub(crate) async fn open_sources(
         let failed = failed_ranges.iter().any(|index| overlaps(index, &range));
         // A child can retain shared samples after index maintenance drops all
         // series in this range. An unreadable index cannot establish that.
-        // Locally compacted files may also have a weaker rule than the region.
-        // They still require an index even when their rules differ.
         if !covered
             && !failed
             && reader.reader.id_layout()
@@ -268,15 +266,10 @@ impl SamplesFormatReader for NarthexSamplesReader {
         &self,
         request: SamplesReadRequest,
     ) -> Result<BoxStream<'static, Result<SamplesBatch>>> {
-        let stream = self.read_for_merge(request, false)?;
-        Ok(Box::pin(stream.and_then(|samples| async move {
-            match samples {
-                MergeSamples::Batch(batch) => Ok(batch),
-                MergeSamples::FloatPut { .. } | MergeSamples::Key(_) => {
-                    Err(invalid("expected Arrow samples"))
-                }
-            }
-        })))
+        Ok(Box::pin(
+            self.read_for_merge(request, false)?
+                .map(|result| result.and_then(MergeSamples::into_batch)),
+        ))
     }
 
     fn read_series_keys(

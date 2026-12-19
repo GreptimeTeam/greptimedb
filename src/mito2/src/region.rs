@@ -2459,6 +2459,7 @@ impl ManifestContext {
         truncated: Option<crate::wal::EntryId>,
         metadata: &RegionMetadataRef,
         inputs: &[FileHandle],
+        expired_through: Option<common_time::Timestamp>,
     ) -> Result<()> {
         let mut manager = self.manifest_manager.write().await;
         let manifest = manager.manifest();
@@ -2471,6 +2472,16 @@ impl ManifestContext {
                 && manifest.metadata == *metadata,
             RegionBusySnafu { region_id }
         );
+        // A concurrent import can lower the sample bound after TTL selection.
+        if let Some(end) = expired_through {
+            ensure!(
+                manifest
+                    .files
+                    .values()
+                    .all(|sample| sample.time_range.0 > end),
+                RegionBusySnafu { region_id }
+            );
+        }
         for input in inputs {
             ensure!(
                 manifest
@@ -4512,6 +4523,7 @@ mod tests {
                 None,
                 &metadata,
                 &[input],
+                None,
             )
             .await
             .unwrap();
@@ -4558,6 +4570,7 @@ mod tests {
                 None,
                 &metadata,
                 &[input],
+                None,
             )
             .await
             .unwrap_err();
@@ -4603,6 +4616,7 @@ mod tests {
                 None,
                 &metadata,
                 &[stale_input],
+                None,
             )
             .await
             .unwrap_err();

@@ -43,7 +43,7 @@ use crate::request::{
     WorkerRequestWithTime,
 };
 use crate::series_index::is_sparse_metric_metadata;
-use crate::sst::file::{FileHandle, FileMeta, RegionFileId, overlaps};
+use crate::sst::file::{FileHandle, FileMeta, RegionFileId};
 use crate::sst::index::IndexBuildType;
 use crate::sst::index::handler::PlanContext;
 use crate::sst::index::registry::IndexRegistryRef;
@@ -481,28 +481,7 @@ impl SeriesIndexTask {
                 }
                 additions.push(file.into());
             }
-            Ok(None) => {
-                indexer.abort().await;
-                // A local sample file can retain a weaker partition rule after
-                // compaction. Keep the parent labels as evidence that applying
-                // the current rule yields no series. Only foreign samples can
-                // infer an empty partition from missing coverage.
-                if region
-                    .version()
-                    .ssts
-                    .levels()
-                    .iter()
-                    .flat_map(|level| level.files())
-                    .any(|sample| {
-                        sample.region_id() == region_id
-                            && inputs
-                                .iter()
-                                .any(|index| overlaps(&index.time_range(), &sample.time_range()))
-                    })
-                {
-                    return Ok(());
-                }
-            }
+            Ok(None) => indexer.abort().await,
             Err(error) => {
                 indexer.abort().await;
                 if let Some(rank) = rank {
@@ -519,7 +498,7 @@ impl SeriesIndexTask {
             series_indexes_to_remove: inputs.iter().map(FileHandle::file_id).collect(),
             ..Default::default()
         };
-        self.publish(region, truncated, &metadata, edit, &inputs)
+        self.publish(region, truncated, &metadata, edit, &inputs, None)
             .await?;
         self.state.wake(region_id);
         Ok(())
@@ -544,11 +523,23 @@ impl SeriesIndexTask {
         }
         let now = Timestamp::new_millisecond(self.time_provider.current_time_millis());
         let version = region.version();
+        // Sample and index compactions run independently. Even expired samples
+        // need their labels until their removal is visible in the manifest.
+        let oldest = version
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files())
+            .map(|file| file.time_range().0)
+            .min();
         let expired: Vec<_> = version
             .ssts
             .series_indexes()
             .values()
-            .filter(|file| file.is_expired(&now, &ttl))
+            .filter(|file| {
+                oldest.is_none_or(|start| file.time_range().1 < start)
+                    && file.is_expired(&now, &ttl)
+            })
             .cloned()
             .collect();
         if expired.is_empty() {
@@ -561,8 +552,15 @@ impl SeriesIndexTask {
             series_indexes_to_remove: expired.iter().map(FileHandle::file_id).collect(),
             ..Default::default()
         };
-        self.publish(region, truncated, &metadata, edit, &expired)
-            .await
+        self.publish(
+            region,
+            truncated,
+            &metadata,
+            edit,
+            &expired,
+            expired.iter().map(|f| f.time_range().1).max(),
+        )
+        .await
     }
 
     async fn publish(
@@ -572,6 +570,7 @@ impl SeriesIndexTask {
         metadata: &RegionMetadataRef,
         mut edit: RegionEdit,
         inputs: &[FileHandle],
+        expired_through: Option<Timestamp>,
     ) -> Result<()> {
         region.manifest_ctx.intern_edit_partition_exprs(&mut edit);
         let handles: Vec<_> = edit
@@ -593,7 +592,7 @@ impl SeriesIndexTask {
         let (tx, rx) = oneshot::channel();
         let result = region
             .manifest_ctx
-            .publish_series_indexes(&edit, truncated, metadata, inputs)
+            .publish_series_indexes(&edit, truncated, metadata, inputs, expired_through)
             .await;
         if let Err(error) = &result
             && (matches!(error, Error::RegionBusy { .. })
@@ -686,8 +685,14 @@ mod tests {
     use store_api::region_engine::RegionEngine;
     use store_api::region_request::RegionRequest;
 
-    async fn flush_sample(engine: &MitoEngine, region: &MitoRegionRef, tag: &str, timestamp: i64) {
-        let key = new_sparse_primary_key(&[tag], &region.metadata(), 42, 7);
+    async fn flush_sample(
+        engine: &MitoEngine,
+        region: &MitoRegionRef,
+        tag: &str,
+        tsid: u64,
+        timestamp: i64,
+    ) {
+        let key = new_sparse_primary_key(&[tag], &region.metadata(), 42, tsid);
         engine
             .handle_request(
                 region.region_id,
@@ -918,7 +923,7 @@ mod tests {
             .await
             .unwrap();
         let region = engine.get_region(id).unwrap();
-        flush_sample(&engine, &region, "old", now).await;
+        flush_sample(&engine, &region, "old", 7, now).await;
         let old = region
             .version()
             .ssts
@@ -927,11 +932,62 @@ mod tests {
             .next()
             .unwrap()
             .clone();
-        flush_sample(&engine, &region, "new", now + 3 * hour_ms).await;
+        flush_sample(&engine, &region, "new", 8, now + 3 * hour_ms).await;
         let path = old
             .meta_ref()
             .file_path(region.access_layer.table_dir(), region.path_type());
         clock.set_now(now + 2 * hour_ms);
+        {
+            use crate::read::scan_region::ScanRegion;
+            let scanner = engine.scanner(id, Default::default()).await.unwrap();
+            let rows =
+                common_recordbatch::RecordBatches::try_collect(scanner.scan().await.unwrap())
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|batch| batch.num_rows())
+                    .sum::<usize>();
+            assert_eq!(rows, 2);
+        }
+        // An expired index whose endpoint equals the oldest sample is still needed.
+        let sample = region
+            .version()
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files())
+            .find(|file| file.time_range() == old.time_range())
+            .unwrap()
+            .meta_ref()
+            .clone();
+        let edit = RegionEdit {
+            series_indexes_to_remove: vec![old.file_id()],
+            ..Default::default()
+        };
+        let version = region.version();
+        let err = region
+            .manifest_ctx
+            .publish_series_indexes(
+                &edit,
+                version.truncated_entry_id,
+                &version.metadata,
+                std::slice::from_ref(&old),
+                Some(old.time_range().1),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::RegionBusy { .. }));
+        drop(version);
+        engine
+            .edit_region(
+                id,
+                RegionEdit {
+                    files_to_remove: vec![sample],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         crate::engine::object_store_wal_test::wait_until(|| {
             !region
                 .version()

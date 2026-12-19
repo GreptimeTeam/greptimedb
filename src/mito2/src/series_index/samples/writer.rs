@@ -38,6 +38,7 @@ use crate::error::{ComputeArrowSnafu, Result, SerdeJsonSnafu};
 use crate::series_index::artifact_writer::Outputs;
 use crate::series_index::columnar::writer::{ColumnarWriter, timestamp_values};
 use crate::series_index::format::FormatWriter;
+#[cfg(test)]
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::bulk::NarthexBulkPart;
 use crate::series_index::samples::histogram::ChunkBound;
@@ -239,6 +240,7 @@ pub(crate) struct SamplesWriter {
     scratch: BlockScratch,
     descriptor: DescriptorScratch,
     /// Canonical sparse key of the series that owns `rows` and `last`.
+    #[cfg(test)]
     series_key: Option<ExactSeriesKey>,
     rows: Vec<Row>,
     /// Field values of `rows`, one entry per manifest field.
@@ -372,6 +374,7 @@ impl SamplesWriter {
             output_buffer: SampleBuffer::default(),
             scratch: BlockScratch::default(),
             descriptor: DescriptorScratch::default(),
+            #[cfg(test)]
             series_key: None,
             rows: Vec::new(),
             fields: pending_fields,
@@ -506,10 +509,8 @@ impl SamplesWriter {
             &datatypes::arrow::array::BooleanArray::from(keep),
         )
         .context(ComputeArrowSnafu)?;
-        common_telemetry::warn!(
-            skipped = batch.num_rows() - filtered.num_rows(),
-            "Skipped out-of-order Narthex samples sharing a series ID"
-        );
+        crate::metrics::NARTHEX_OUT_OF_ORDER_SAMPLES_SKIPPED
+            .inc_by((batch.num_rows() - filtered.num_rows()) as u64);
         Ok(Cow::Owned(filtered))
     }
 
@@ -683,24 +684,31 @@ impl SamplesWriter {
                 let seq = sequence.value(i);
                 let op = operations.value(i);
                 require(op <= 1, "unknown sample operation")?;
-                let by_id = self.manifest.schema.layout.by_id();
-                let key = if by_id { &[][..] } else { ids.bytes(i)? };
-                let new_series = if by_id {
-                    self.last.is_none_or(|(previous, _, _)| id != previous)
-                } else {
+                let previous = self.last.map(|(previous, _, _)| previous);
+                let new_series = previous != Some(id);
+                #[cfg(test)]
+                let legacy = !self.manifest.schema.layout.by_id();
+                #[cfg(test)]
+                let new_series = if legacy {
+                    let key = ids.bytes(i)?;
                     self.series_key
                         .as_ref()
                         .is_none_or(|current| current.bytes() != key)
+                } else {
+                    new_series
                 };
                 self.num_series += u64::from(new_series);
                 if let Some((previous, last_time, last_seq)) = self.last {
                     if new_series {
-                        let ordered = if by_id {
-                            previous < id
-                        } else {
+                        let ordered = previous < id;
+                        #[cfg(test)]
+                        let ordered = if legacy {
+                            let key = ids.bytes(i)?;
                             self.series_key
                                 .as_ref()
                                 .is_some_and(|prior| prior.bytes() < key)
+                        } else {
+                            ordered
                         };
                         require(ordered, "sample input is not sorted by primary key")?;
                         self.flush_block().await?;
@@ -715,8 +723,9 @@ impl SamplesWriter {
                 if let Destination::Memory { series, .. } = &mut self.outputs {
                     series.push(id, if new_series { ids.bytes(i)? } else { &[] }, time)?;
                 }
-                if !by_id && new_series {
-                    self.series_key = ExactSeriesKey::from_prevalidated_sparse_key(key);
+                #[cfg(test)]
+                if legacy && new_series {
+                    self.series_key = ExactSeriesKey::from_prevalidated_sparse_key(ids.bytes(i)?);
                 }
                 let mut bounds = self.histogram_bounds(&fields, i);
                 if self.rows.len() == self.options.block_rows
@@ -783,6 +792,9 @@ impl SamplesWriter {
         if self.rows.is_empty() {
             return Ok(());
         }
+        #[cfg(not(test))]
+        let key_len = 0;
+        #[cfg(test)]
         let key_len = self.series_key.as_ref().map_or(0, |key| key.bytes().len());
         let mut block = encode_block(
             &self.rows,
@@ -843,6 +855,8 @@ impl SamplesWriter {
         self.output_buffer
             .write(&mut self.outputs, &self.scratch.encoded)
             .await?;
+
+        #[cfg(test)]
         if !self.manifest.schema.layout.by_id() {
             if !new_series && let Some(previous) = self.leaves.last().and_then(|leaf| leaf.last()) {
                 block.key = previous.key;
@@ -900,6 +914,9 @@ impl SamplesWriter {
         let logical_key_end = payload_end
             .checked_add(self.keys.len() as u64)
             .ok_or_else(|| invalid("sample key offset overflow"))?;
+        #[cfg(not(test))]
+        let frames = Vec::new();
+        #[cfg(test)]
         let frames = if self.manifest.schema.layout.by_id() {
             Vec::new()
         } else {

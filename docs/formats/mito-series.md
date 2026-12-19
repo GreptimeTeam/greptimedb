@@ -19,10 +19,25 @@ bytes and file UUIDs and publishes copied samples and indexes together.
 The caller must wait for deletion to finish before copying a retired UUID back
 into the destination region.
 
-Flush publishes samples and their series files together. Sample compaction and
-series-file merging rewrite their own files independently. Prepared scans
-assume live series files contain all live series IDs and read the union of
-series files whose time bounds overlap the assigned sample SSTs.
+### Series index coverage
+
+Since v1.4.0-beta.1, regular and bulk flushes publish samples and their series
+indexes in the same manifest edit. Sample compaction and series index merging
+then rewrite their files independently. A sample file can depend on several
+series indexes, and one index can serve several sample files.
+
+For every series a scan can return, the region's pinned version must provide
+labels for its `(table_id, tsid)` in the union of series indexes that overlap
+the selected sample files. Time overlap identifies candidate indexes. It
+cannot establish that they contain every required ID.
+
+Series index maintenance merges or rebuilds existing indexes. It cannot
+reconstruct missing labels from ID-only samples. An expired index can retire only
+when its maximum timestamp is strictly earlier than the oldest visible sample
+SST's start. This includes shared SSTs and expired SSTs awaiting removal.
+Maintenance rechecks the bound under the manifest lock. When no sample SSTs
+remain, the normal TTL applies.
+
 If an applicable index is missing or unreadable, legacy samples can supply
 labels from their sparse key frames. ID-only samples require the series index.
 Sample reads determine row visibility.

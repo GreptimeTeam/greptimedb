@@ -95,9 +95,9 @@ impl SamplesReadRequest {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) enum SampleSelection {
-    /// Return full keys where available for legacy discovery and index repair.
-    #[default]
+    /// Return full keys where available for legacy label discovery.
     LegacyKeys,
+    #[default]
     AllIds,
     SelectedIds(Arc<[MetricSeriesId]>),
 }
@@ -121,15 +121,14 @@ impl SampleSelection {
     }
 }
 
-/// A single series carries its identity once. Flat pages use a binary dictionary
-/// of sparse ID prefixes, or full keys for legacy exact-key reads.
+/// A single series carries its identity once. Flat pages use a dictionary of sparse ID prefixes.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SamplesBatch {
     Metric {
         batch: RecordBatch,
         id: MetricSeriesId,
     },
-    /// Legacy samples used by series-index repair and key discovery.
+    /// Sparse keys from raw memtables or legacy label discovery.
     Series {
         batch: RecordBatch,
         key: ExactSeriesKey,
@@ -326,6 +325,15 @@ pub(crate) enum MergeSamples {
     },
 }
 
+impl MergeSamples {
+    pub(crate) fn into_batch(self) -> Result<SamplesBatch> {
+        match self {
+            Self::Batch(batch) => Ok(batch),
+            Self::FloatPut { .. } | Self::Key(_) => Err(invalid("expected Arrow samples")),
+        }
+    }
+}
+
 pub(crate) trait SamplesFormatReader: Send + Sync {
     fn supports_page_batches(&self) -> bool {
         false
@@ -342,6 +350,7 @@ pub(crate) trait SamplesFormatReader: Send + Sync {
         memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
     ) -> Result<BoxStream<'static, Result<ExactSeriesKey>>> {
         let stream = self.read(SamplesReadRequest {
+            selection: SampleSelection::LegacyKeys,
             table_id,
             memory_pool,
             ..Default::default()

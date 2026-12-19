@@ -412,20 +412,11 @@ impl CompactionScheduler {
             .pick(&compaction_region)
             .await
         };
-        let mut picker_output = match picked {
+        let picker_output = match picked {
             Ok(Some(output)) => output,
             Ok(None) => return CompactionPlanningResult::NoPlan(history),
             Err(err) => return CompactionPlanningResult::Error(Arc::new(err)),
         };
-
-        if let Err(err) =
-            crate::compaction::narthex::retain_covered(&compaction_region, &mut picker_output).await
-        {
-            return CompactionPlanningResult::Error(Arc::new(err));
-        }
-        if picker_output.outputs.is_empty() && picker_output.expired_ssts.is_empty() {
-            return CompactionPlanningResult::NoPlan(history);
-        }
 
         CompactionPlanningResult::Prepared(PreparedCompaction {
             pick_history: history,

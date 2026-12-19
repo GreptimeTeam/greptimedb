@@ -5407,6 +5407,7 @@ async fn dropping_unpolled_route_future_ends_outputs_and_cancels_peer() {
         receivers.push(Some(receiver));
     }
     let shared = Arc::new(SharedExecution {
+        region_identity: Default::default(),
         read: InputRead::Frames,
         running: Mutex::new(Running {
             receivers,
@@ -5522,6 +5523,7 @@ async fn unpolled_route_drop_preserves_an_already_elected_failure() {
             receivers.push(Some(receiver));
         }
         Arc::new(SharedExecution {
+            region_identity: Default::default(),
             read: InputRead::Frames,
             running: Mutex::new(Running {
                 receivers,
@@ -5688,6 +5690,7 @@ async fn sibling_failure_aborts_budget_yielded_route_and_releases_prefix() {
     let inputs = Inputs::new(Arc::clone(&ending), 2, Weak::<SharedExecution>::new());
     let (sender, receiver) = mpsc::unbounded_channel();
     let shared = Arc::new(SharedExecution {
+        region_identity: Default::default(),
         read: InputRead::Frames,
         running: Mutex::new(Running {
             receivers: vec![Some(receiver)],
@@ -7449,6 +7452,39 @@ async fn raw_identity_groups_by_primary_key_not_labels() {
         .collect();
     assert_eq!(chunks.len(), 2, "one chunk is emitted per primary key");
     assert_eq!(keys, [b"k1".to_vec(), b"k2".to_vec()].into_iter().collect());
+}
+
+#[test]
+fn colliding_metric_fragments_keep_first_labels_and_count_rows() {
+    let a = raw_chunk("k", Some(raw_metric("a")), &[1], vec![Some(1.0)], true);
+    let b = raw_chunk(
+        "k",
+        Some(raw_metric("b")),
+        &[1, 2, 3],
+        vec![Some(2.0); 3],
+        true,
+    );
+    let c = raw_chunk("k", Some(raw_metric("a")), &[4], vec![Some(4.0)], true);
+    for (mut chunks, expected, count) in [
+        (vec![a.clone(), b.clone(), c.clone()], "a", 3),
+        (vec![b.clone(), a.clone(), c.clone()], "b", 2),
+        (vec![a.clone(), c], "a", 0),
+    ] {
+        let labels = chunks[0].metric.clone().unwrap();
+        assert_eq!(
+            retain_matching_labels(&mut chunks, &labels, true).unwrap(),
+            count
+        );
+        assert_eq!(chunks.len(), if expected == "a" { 2 } else { 1 });
+        assert!(
+            chunks
+                .iter()
+                .all(|chunk| chunk.metric == Some(raw_metric(expected)))
+        );
+    }
+    let mut missing = vec![a, b];
+    missing[1].metric = None;
+    assert!(retain_matching_labels(&mut missing, &raw_metric("a"), true).is_err());
 }
 
 #[tokio::test]

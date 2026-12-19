@@ -1288,7 +1288,6 @@ pub(crate) async fn compact_samples(
             metadata.partition_expr.as_deref(),
             file.meta_ref().partition_expr.as_deref(),
         )?
-        .and_then(|rule| sample_partition_rule(&rule, metadata))
         .map(|rule| SamplePartitionFilter::try_new(&rule, metadata))
         .transpose()?;
         let reader = narthex::open_samples(context, file).await?;
@@ -1567,41 +1566,6 @@ fn sample_projection(
         })
         .map(|(_, field)| field.name().clone())
         .collect()
-}
-
-/// Queries evaluate the full rule using labels from the series index. Compaction
-/// only reads samples, so drop ordinary tag predicates and publish only the
-/// constraints we enforce. An unavailable OR branch can match any row.
-pub(crate) fn sample_partition_rule(
-    rule: &partition::expr::PartitionExpr,
-    metadata: &store_api::metadata::RegionMetadata,
-) -> Option<partition::expr::PartitionExpr> {
-    use partition::expr::{Operand, PartitionExpr, RestrictedOp};
-    if matches!(rule.op, RestrictedOp::And | RestrictedOp::Or)
-        && let (Operand::Expr(left), Operand::Expr(right)) = (&*rule.lhs, &*rule.rhs)
-    {
-        let left = sample_partition_rule(left, metadata);
-        let right = sample_partition_rule(right, metadata);
-        return match (left, right) {
-            (Some(l), Some(r)) => Some(PartitionExpr::new(
-                Operand::Expr(l),
-                rule.op.clone(),
-                Operand::Expr(r),
-            )),
-            (l, r) if rule.op == RestrictedOp::And => l.or(r),
-            _ => None,
-        };
-    }
-    let mut names = HashSet::new();
-    rule.collect_column_names(&mut names);
-    let needs_labels = names.iter().any(|name| {
-        metadata.column_by_name(name).is_some_and(|c| {
-            c.semantic_type == SemanticType::Tag
-                && c.column_id != ReservedColumnId::table_id()
-                && c.column_id != ReservedColumnId::tsid()
-        })
-    });
-    (!needs_labels).then(|| rule.clone())
 }
 
 /// Returns a partition rule only when metrics rows need filtering for this owner.

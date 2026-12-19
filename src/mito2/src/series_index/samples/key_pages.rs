@@ -21,6 +21,7 @@ pub(super) const PAGE_BYTES: usize = 64 * 1024;
 
 /// A u32 stored length per frame precedes the concatenated frames.
 /// Equal stored and logical lengths identify raw frames.
+#[cfg(test)]
 pub(super) fn encode(keys: &[u8], compressor: &mut zstd::bulk::Compressor<'_>) -> Result<Vec<u8>> {
     let count = keys.len().div_ceil(PAGE_BYTES);
     let mut bytes = vec![0; count * 4];

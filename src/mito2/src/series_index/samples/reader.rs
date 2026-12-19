@@ -511,16 +511,10 @@ impl SamplesFormatReader for SamplesReader {
         &self,
         request: SamplesReadRequest,
     ) -> Result<BoxStream<'static, Result<SamplesBatch>>> {
-        Ok(Box::pin(self.read_for_merge(request, false)?.and_then(
-            |output| async move {
-                match output {
-                    MergeSamples::Batch(batch) => Ok(batch),
-                    MergeSamples::FloatPut { .. } | MergeSamples::Key(_) => {
-                        Err(invalid("expected Arrow samples"))
-                    }
-                }
-            },
-        )))
+        Ok(Box::pin(
+            self.read_for_merge(request, false)?
+                .map(|result| result.and_then(MergeSamples::into_batch)),
+        ))
     }
 
     fn read_for_merge(
@@ -538,6 +532,7 @@ impl SamplesFormatReader for SamplesReader {
     ) -> Result<BoxStream<'static, Result<ExactSeriesKey>>> {
         let stream = self.read_selected::<true>(
             SamplesReadRequest {
+                selection: crate::series_index::format::SampleSelection::LegacyKeys,
                 table_id,
                 memory_pool,
                 ..Default::default()

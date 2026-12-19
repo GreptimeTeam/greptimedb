@@ -20,8 +20,8 @@ use std::time::Instant;
 use bytes::Bytes;
 use datafusion::execution::memory_pool::MemoryReservation;
 use datatypes::arrow::array::{
-    Array, ArrayBuilder, ArrayRef, BinaryArray, BinaryBuilder, DictionaryArray, RecordBatch,
-    RecordBatchOptions, UInt32Array, UInt64Array,
+    Array, ArrayBuilder, ArrayRef, BinaryBuilder, DictionaryArray, RecordBatch, RecordBatchOptions,
+    UInt32Array, UInt64Array,
 };
 use datatypes::arrow::buffer::Buffer;
 use datatypes::arrow::compute::take;
@@ -43,14 +43,17 @@ use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::metadata::{self, Bounds, Group, PageReference};
 use crate::series_index::samples::reader::reserve_scan;
 use crate::series_index::samples::{
-    Manifest, MetricSeriesId, codec, encode_metric_prefix, invalid, require, series_id,
+    Manifest, MetricSeriesId, codec, encode_metric_prefix, invalid, require,
 };
 
 pub(super) const PAGE_ROWS: usize = 1024;
+#[cfg(test)]
 const KEY_BYTES: usize = 64 * 1024;
+#[cfg(test)]
 const KEY_COUNT: usize = 128;
 const TARGET_SAMPLE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SAMPLE_BYTES: usize = 128 * 1024 * 1024;
+#[cfg(test)]
 const MAX_KEY_AREA_BYTES: usize = 64 * 1024 * 1024;
 
 fn failure(error: impl std::fmt::Display) -> crate::error::Error {
@@ -102,13 +105,16 @@ pub(super) struct Encoder {
     options: IpcWriteOptions,
     ipc: IpcWriteContext,
     dictionaries: DictionaryTracker,
+    #[cfg(test)]
     key_compressor: zstd::bulk::Compressor<'static>,
     directory_compressor: zstd::bulk::Compressor<'static>,
     raw: Vec<u8>,
     stored: Vec<u8>,
     key_area: Vec<u8>,
+    #[cfg(test)]
     previous_key: Vec<u8>,
     previous_id: Option<MetricSeriesId>,
+    #[cfg(test)]
     pub(super) by_id: bool,
     #[cfg(test)]
     pub(crate) sample_bytes_limit: usize,
@@ -129,13 +135,16 @@ impl Encoder {
             options: IpcWriteOptions::default(),
             ipc: IpcWriteContext::default(),
             dictionaries: DictionaryTracker::new(false),
+            #[cfg(test)]
             key_compressor: zstd::bulk::Compressor::new(1).map_err(failure)?,
             directory_compressor: zstd::bulk::Compressor::new(1).map_err(failure)?,
             raw: Vec::new(),
             stored: Vec::new(),
             key_area: Vec::new(),
+            #[cfg(test)]
             previous_key: Vec::new(),
             previous_id: None,
+            #[cfg(test)]
             by_id: true,
             #[cfg(test)]
             sample_bytes_limit: MAX_SAMPLE_BYTES,
@@ -158,10 +167,12 @@ impl Encoder {
         first: usize,
         start: u64,
     ) -> Result<Option<EncodedPage>> {
-        let dictionary = keys.as_any().downcast_ref::<DictionaryArray<UInt32Type>>();
+        #[cfg(test)]
+        let by_id = self.by_id;
+        #[cfg(not(test))]
+        let by_id = true;
         let mut runs = Vec::<Run>::new();
-        let mut keys_in_page = Vec::<(&[u8], u16)>::new();
-        if self.by_id {
+        if by_id {
             let ids = super::SampleIds::new(keys)?;
             let mut row = first;
             while row < first + samples.num_rows() {
@@ -178,41 +189,6 @@ impl Encoder {
             }
             require(
                 self.previous_id.is_none_or(|id| id <= runs[0].id),
-                "unsorted IPC page boundary",
-            )?;
-        } else {
-            let binary = if let Some(dictionary) = dictionary {
-                dictionary.values().as_any().downcast_ref::<BinaryArray>()
-            } else {
-                keys.as_any().downcast_ref::<BinaryArray>()
-            }
-            .ok_or_else(|| invalid("unsupported IPC key array"))?;
-            let mut prior_index = None;
-            for row in first..first + samples.num_rows() {
-                require(keys.is_valid(row), "null IPC sample key")?;
-                let index = dictionary.map_or(row, |dict| dict.keys().value(row) as usize);
-                let end = (row - first + 1) as u16;
-                if dictionary.is_some() && prior_index == Some(index) {
-                    keys_in_page.last_mut().unwrap().1 = end;
-                    continue;
-                }
-                require(
-                    index < binary.len() && binary.is_valid(index),
-                    "invalid IPC key dictionary entry",
-                )?;
-                let key = binary.value(index);
-                match keys_in_page.last_mut() {
-                    Some((last, count)) if *last == key => *count = end,
-                    Some((last, _)) => {
-                        require(*last < key, "unsorted IPC page keys")?;
-                        keys_in_page.push((key, end));
-                    }
-                    None => keys_in_page.push((key, end)),
-                }
-                prior_index = Some(index);
-            }
-            require(
-                self.previous_key.as_slice() <= keys_in_page[0].0,
                 "unsorted IPC page boundary",
             )?;
         }
@@ -237,47 +213,18 @@ impl Encoder {
         }
         let payload_end = start + size as u64;
         self.key_area.clear();
-        let mut chunks = Vec::new();
-        runs.reserve(keys_in_page.len());
-        let mut offset = 0;
-        while offset < keys_in_page.len() {
-            self.raw.clear();
-            let first = offset;
-            while let Some(&(key, end)) = keys_in_page.get(offset) {
-                require(
-                    key.len() <= MAX_SPARSE_KEY_BYTES,
-                    "IPC key exceeds byte limit",
-                )?;
-                if first != offset
-                    && (offset - first == KEY_COUNT || self.raw.len() + key.len() + 4 > KEY_BYTES)
-                {
-                    break;
-                }
-                self.raw.extend((key.len() as u32).to_le_bytes());
-                self.raw.extend_from_slice(key);
-                runs.push(Run {
-                    id: series_id(key)?,
-                    end,
-                });
-                offset += 1;
-            }
-            self.stored.clear();
-            self.stored
-                .reserve(zstd::zstd_safe::compress_bound(self.raw.len()));
-            self.key_compressor
-                .compress_to_buffer(&self.raw, &mut self.stored)
-                .map_err(failure)?;
-            chunks.push(Chunk {
-                first: first as u16,
-                offset: self.key_area.len() as u64,
-                stored: self.stored.len() as u32,
-                decoded: self.raw.len() as u32,
-            });
-            if self.key_area.len() + self.stored.len() > MAX_KEY_AREA_BYTES {
+        #[cfg(not(test))]
+        let chunks: Vec<Chunk> = Vec::new();
+        #[cfg(test)]
+        let chunks = if by_id {
+            Vec::new()
+        } else {
+            let Some(chunks) = self.legacy_chunks(keys, first, samples.num_rows(), &mut runs)?
+            else {
                 return Ok(None);
-            }
-            self.key_area.extend_from_slice(&self.stored);
-        }
+            };
+            chunks
+        };
         let key_end = payload_end + self.key_area.len() as u64;
         self.raw.clear();
         self.raw.extend((runs.len() as u16).to_le_bytes());
@@ -316,12 +263,8 @@ impl Encoder {
         };
         // A page split can cut a run in two. Count its ID only on the first page.
         let new_series = runs.len() as u64 - u64::from(self.previous_id == Some(bounds.first));
-        if self.by_id {
+        if by_id {
             self.previous_id = Some(bounds.last);
-        } else {
-            self.previous_key.clear();
-            self.previous_key
-                .extend_from_slice(keys_in_page.last().unwrap().0);
         }
         Ok(Some(EncodedPage {
             new_series,
@@ -341,6 +284,77 @@ impl Encoder {
             runs,
         }))
     }
+    /// Construct full-key runs only for historical IPC fixtures.
+    #[cfg(test)]
+    fn legacy_chunks(
+        &mut self,
+        keys: &dyn Array,
+        first: usize,
+        rows: usize,
+        runs: &mut Vec<Run>,
+    ) -> Result<Option<Vec<Chunk>>> {
+        let ids = super::SampleIds::new(keys)?;
+        let mut keys_in_page = Vec::<(&[u8], u16)>::new();
+        for row in first..first + rows {
+            let key = ids.bytes(row)?;
+            let end = (row - first + 1) as u16;
+            match keys_in_page.last_mut() {
+                Some((last, count)) if *last == key => *count = end,
+                Some((last, _)) if *last > key => return Err(invalid("unsorted IPC page keys")),
+                _ => keys_in_page.push((key, end)),
+            }
+        }
+        require(
+            self.previous_key.as_slice() <= keys_in_page[0].0,
+            "unsorted IPC page boundary",
+        )?;
+        let mut chunks = Vec::new();
+        runs.reserve(keys_in_page.len());
+        let mut offset = 0;
+        while offset < keys_in_page.len() {
+            self.raw.clear();
+            let first = offset;
+            while let Some(&(key, end)) = keys_in_page.get(offset) {
+                require(
+                    key.len() <= MAX_SPARSE_KEY_BYTES,
+                    "IPC key exceeds byte limit",
+                )?;
+                if first != offset
+                    && (offset - first == KEY_COUNT || self.raw.len() + key.len() + 4 > KEY_BYTES)
+                {
+                    break;
+                }
+                self.raw.extend((key.len() as u32).to_le_bytes());
+                self.raw.extend_from_slice(key);
+                runs.push(Run {
+                    id: super::series_id(key)?,
+                    end,
+                });
+                offset += 1;
+            }
+            self.stored.clear();
+            self.stored
+                .reserve(zstd::zstd_safe::compress_bound(self.raw.len()));
+            self.key_compressor
+                .compress_to_buffer(&self.raw, &mut self.stored)
+                .map_err(failure)?;
+            chunks.push(Chunk {
+                first: first as u16,
+                offset: self.key_area.len() as u64,
+                stored: self.stored.len() as u32,
+                decoded: self.raw.len() as u32,
+            });
+            if self.key_area.len() + self.stored.len() > MAX_KEY_AREA_BYTES {
+                return Ok(None);
+            }
+            self.key_area.extend_from_slice(&self.stored);
+        }
+        self.previous_key.clear();
+        self.previous_key
+            .extend_from_slice(keys_in_page.last().unwrap().0);
+        Ok(Some(chunks))
+    }
+
     pub(super) fn recycle_key_area(&mut self, bytes: Vec<u8>) {
         self.key_area = bytes;
     }
@@ -419,7 +433,8 @@ impl Decoder {
         } else {
             group.payload_end
         };
-        let by_id = group.payload_end == group.key_end || request.selection.by_id();
+        let by_id =
+            request.page_batches || group.payload_end == group.key_end || request.selection.by_id();
         let full_scan = ids.is_none() && request.table_id.is_none();
         // Cap extra key bytes independently of the full-scan window. Coalesce a small
         // group if several selected IDs would use its chunks.
@@ -738,13 +753,7 @@ impl Decoder {
             let count = high - low;
             let offset = usize::from(start) + low;
             if let Some(keys) = &mut keys {
-                if let Some((key, _)) = legacy {
-                    require(
-                        keys.values_slice().len() + key.len() <= i32::MAX as usize,
-                        "IPC page key dictionary exceeds Arrow binary limit",
-                    )?;
-                    keys.append_value(key);
-                } else if previous_id != Some(run.id) {
+                if previous_id != Some(run.id) {
                     // Legacy pages can have adjacent runs with different tags for the same ID.
                     keys.append_value(encode_metric_prefix(run.id));
                     previous_id = Some(run.id);
