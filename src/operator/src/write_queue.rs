@@ -39,17 +39,22 @@
 //!
 //! The completion entry publishes a record's terminal settlement exactly once
 //! and makes it observable to every waiter. A completion handle only observes
-//! settlement: waiting never settles, cancels or changes the record, and a
-//! deadline that expires before publication reports a timeout without altering
-//! the entry.
+//! settlement: waiting never settles, cancels or changes the record.
 //!
-//! A settlement published strictly before a waiter's completion deadline is
-//! observed as [`CompletionWait::Settled`](completion::CompletionWait::Settled).
-//! A settlement published at or after that deadline, or a deadline that
-//! expires with no settlement, yields
-//! [`CompletionWait::Timeout`](completion::CompletionWait::Timeout). The
-//! deadline classifies settlement publication time and is independent of the
-//! record's retry deadline.
+//! A settlement is classified by the `settled_at` instant recorded when it was
+//! published, not by the time a waiter resumes execution. It is observed as
+//! [`CompletionWait::Settled`](completion::CompletionWait::Settled) only when
+//! `settled_at < completion_deadline`; an instant at or after that deadline, or
+//! a deadline that expires with no settlement, yields
+//! [`CompletionWait::Timeout`](completion::CompletionWait::Timeout). Each
+//! waiter, and each wait call on the same handle, classifies the same
+//! settlement independently against its own completion deadline. The
+//! completion deadline is independent of the record's retry deadline.
+//!
+//! A wait wakes to re-check the entry's settlement state; the notification is
+//! not the settlement result. Timing out or cancelling a wait only ends that
+//! wait operation and leaves the entry's settlement state unchanged for other
+//! or later waiters.
 //!
 //! The completion entry owns the completion charge and the record-slot charge
 //! passed when it is created, and releases them when its last owner is

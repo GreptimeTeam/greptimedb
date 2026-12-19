@@ -26,12 +26,16 @@ use crate::write_queue::settlement::FinalSettlement;
 pub(crate) struct AlreadySettled;
 
 /// The result of waiting for a record settlement.
+///
+/// The [completion contract](crate::write_queue#completion) defines how a
+/// settlement is classified against a wait's completion deadline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use = "the completion result must be handled"]
 pub(crate) enum CompletionWait {
-    /// The terminal settlement published before this wait's completion deadline.
+    /// This wait observed a terminal settlement published before its completion
+    /// deadline.
     Settled(FinalSettlement),
-    /// This wait timed out.
+    /// This wait ended without observing a timely settlement.
     Timeout,
 }
 
@@ -68,10 +72,8 @@ pub(crate) struct CompletionEntry {
 
 /// The single terminal settlement observed by all waiters for one entry.
 ///
-/// The time at which the settlement was published decides whether it counts as
-/// observed before a waiter's deadline; the time at which a waiter happens to
-/// be scheduled does not. The instant is sampled while the entry's state lock
-/// is held, so it is the logical linearization point of the settlement.
+/// The instant is sampled while the entry's state lock is held, so it is the
+/// logical linearization point of the settlement.
 #[derive(Debug, Clone, Copy)]
 struct CompletionState {
     settlement: FinalSettlement,
@@ -207,8 +209,9 @@ impl CompletionHandle {
     /// Waits for the record's terminal settlement without publishing or changing
     /// it.
     ///
-    /// The `completion_deadline` parameter and returned [`CompletionWait`] follow
-    /// the [completion contract](crate::write_queue#completion).
+    /// `completion_deadline` is this wait's completion deadline, and the
+    /// returned [`CompletionWait`] follows the
+    /// [completion contract](crate::write_queue#completion).
     ///
     /// Both the notification and the timer arm re-check the entry, so whichever
     /// arm wakes first cannot discard an already published settlement.
@@ -368,7 +371,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_waiters_with_different_deadlines_classify_the_same_settlement_independently() {
+    async fn test_wait_calls_with_different_deadlines_classify_the_same_settlement_independently() {
         let budget = MemoryBudget::new(u64::MAX, 4);
         let (entry, handle) = completion_entry(&budget);
         let base = Instant::now();
@@ -504,21 +507,34 @@ mod tests {
         // `notified`. The publisher settles only after that check and releases
         // the waiter only after the notification has been sent. Blocking
         // channels release the other side on panic instead of deadlocking the
-        // test like a barrier. The publisher's receive timeout is only a
-        // failure guard when the hook never runs; it does not order the normal
-        // path.
+        // test like a barrier. Both receive timeouts only guard failure paths,
+        // such as the hook not running or the publisher failing; they do not
+        // order the normal path.
         let (observed_tx, observed_rx) = std::sync::mpsc::channel();
         let (settled_tx, settled_rx) = std::sync::mpsc::channel();
+        // Record hook errors instead of panicking inside `poll_wait`, so the
+        // test still joins the publisher and propagates its panic, if any.
+        let hook_result = Arc::new(Mutex::new(None::<Result<(), String>>));
+        let hook_result_writer = Arc::clone(&hook_result);
         entry.set_after_observe_hook(move || {
-            observed_tx.send(()).expect("publisher is waiting");
-            settled_rx.recv().expect("publisher settled");
+            let result = observed_tx
+                .send(())
+                .map_err(|_| "publisher stopped before receiving the observation".to_owned())
+                .and_then(|()| {
+                    settled_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .map_err(|err| {
+                            format!("publisher did not publish the settlement notification: {err}")
+                        })
+                });
+            *hook_result_writer.lock() = Some(result);
         });
 
         let publisher_entry = Arc::clone(&entry);
         let publisher = std::thread::spawn(move || {
             observed_rx
                 .recv_timeout(Duration::from_secs(5))
-                .expect("waiter observed unsettled");
+                .expect("waiter reported an unsettled observation");
             publisher_entry
                 .settle(FinalSettlement::Applied)
                 .expect("entry is unpublished");
@@ -533,11 +549,16 @@ mod tests {
         // while the waiter was paused is not lost: the first poll observes the
         // settlement instead of parking until the deadline.
         let result = poll_wait(wait.as_mut(), &waker);
+        publisher.join().expect("publisher thread failed");
+        hook_result
+            .lock()
+            .take()
+            .expect("after-observe hook did not run")
+            .expect("publisher did not publish the settlement notification");
         assert_eq!(
             result,
             Poll::Ready(CompletionWait::Settled(FinalSettlement::Applied))
         );
-        publisher.join().expect("publisher thread joined");
     }
 
     #[tokio::test]
