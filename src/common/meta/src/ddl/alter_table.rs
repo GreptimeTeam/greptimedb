@@ -453,7 +453,7 @@ impl AlterTableProcedure {
         let metadata_only_alter = flow == AlterTableFlow::MetadataOnly;
 
         // Gets the table info from the cache or builds it.
-        let  new_info = match &self.new_table_info {
+        let new_info = match &self.new_table_info {
             Some(cached) => cached.clone(),
             // Recovery can reach this branch after the old metasrv already
             // altered the regions. The check ran in `on_prepare` for new
@@ -462,11 +462,11 @@ impl AlterTableProcedure {
             None => AlterTableExecutor::build_new_table_info(
                 &table_info_value.table_info,
                 self.data.task.alter_table.clone(),
-               )
-                .inspect_err(|e| {
-                    // We already check the table info in the prepare step so this should not happen.
-                    error!(e; "Unable to build info for table {} in update metadata step, table_id: {}", table_ref, table_id);
-                })?,
+            )
+            .inspect_err(|e| {
+                // We already check the table info in the prepare step so this should not happen.
+                error!(e; "Unable to build info for table {} in update metadata step, table_id: {}", table_ref, table_id);
+            })?,
         };
 
         // Safety: region distribution is set in `submit_alter_region_requests`.

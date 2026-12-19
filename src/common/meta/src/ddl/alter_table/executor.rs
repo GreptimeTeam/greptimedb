@@ -100,12 +100,8 @@ impl AlterTableExecutor {
         Ok(())
     }
 
-    /// Builds new table info without revalidating the sparse tag-default rule.
-    ///
-    /// Used when resuming a persisted `UpdateMetadata` state: the check ran in
-    /// `on_prepare` before the state was persisted, and re-running it could
-    /// reject a catalog update after the regions were already altered. New
-    /// procedures must use `validate_and_build_new_table_info` instead.
+    /// Builds new table info without the sparse tag-default check. New procedures
+    /// must use `validate_and_build_new_table_info` instead.
     pub(crate) fn build_new_table_info(
         table_info: &TableInfo,
         alter_table_expr: AlterTableExpr,
@@ -333,7 +329,7 @@ pub(crate) fn make_alter_region_request(
 /// to the existing table info. For add column operations, it increments the
 /// `next_column_id` by the number of columns being added, which may result in gaps
 /// in the column id sequence. The caller is responsible for validating the
-/// request; recovery paths deliberately skip that validation.
+/// request.
 fn build_new_table_info_from_request(
     table_info: &TableInfo,
     request: AlterTableRequest,

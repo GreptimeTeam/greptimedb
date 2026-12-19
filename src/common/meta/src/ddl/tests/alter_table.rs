@@ -178,8 +178,6 @@ async fn test_on_prepare_rejects_sparse_tag_default() {
     )
     .unwrap();
 
-    // The procedure lock is held when `on_prepare` runs, so the check sees the
-    // table info as it exists at lock time.
     let error = procedure.on_prepare().await.unwrap_err();
     match error {
         Error::Table { source, .. } => {
