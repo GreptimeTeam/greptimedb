@@ -526,6 +526,11 @@ lazy_static! {
         "index apply memory usage",
     )
     .unwrap();
+    /// Rows rejected by the ID-only sample writer's ordering check.
+    pub static ref NARTHEX_OUT_OF_ORDER_SAMPLES_SKIPPED: IntCounter = register_int_counter!(
+        "greptime_mito_narthex_out_of_order_samples_skipped_total",
+        "Narthex samples skipped for timestamp or sequence order violations",
+    ).unwrap();
     /// Timer of index creation.
     pub static ref INDEX_CREATE_ELAPSED: HistogramVec = register_histogram_vec!(
         "greptime_index_create_elapsed",

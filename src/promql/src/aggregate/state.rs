@@ -1182,46 +1182,6 @@ fn add_compensated(this: (f64, f64), other: (f64, f64)) -> (f64, f64) {
     kahan_inc(other.1, value, compensation)
 }
 
-/// Merges `count_values` results of several partitions: series with one label set (value label
-/// included) add their counts per point and field.
-#[cfg(test)]
-pub(crate) fn merge_count_values(
-    schema: &Arc<SeriesSchema>,
-    partials: impl IntoIterator<Item = Series>,
-) -> Result<Vec<Series>> {
-    use std::collections::hash_map::Entry;
-
-    use datatypes::series::samples::SampleRef;
-
-    use crate::aggregate::{Counts, count_series};
-    use crate::map::validate_float_series;
-
-    let width = schema.fields.len();
-    let mut group_index: HashMap<LabelKey, usize> = HashMap::new();
-    let mut groups: Counts = Vec::new();
-    for series in partials {
-        validate_float_series(schema, &series)?;
-        let index = match group_index.entry(label_key(&series.metric)) {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => {
-                groups.push((series.metric.clone(), BTreeMap::new()));
-                *entry.insert(groups.len() - 1)
-            }
-        };
-        for (field_index, field) in series.fields.iter().enumerate() {
-            for ((point, _), sample) in series.time.positions().zip(field.iter()) {
-                if let SampleRef::Float(count) = sample {
-                    groups[index]
-                        .1
-                        .entry(point)
-                        .or_insert_with(|| vec![0.0; width])[field_index] += count;
-                }
-            }
-        }
-    }
-    count_series(schema, groups)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

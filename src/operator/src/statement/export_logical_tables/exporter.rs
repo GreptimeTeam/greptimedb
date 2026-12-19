@@ -2824,13 +2824,11 @@ mod tests {
             let reader = ParquetRecordBatchReaderBuilder::try_new(bytes.to_bytes()).unwrap();
             let row_groups = reader.metadata().row_groups();
             assert!((1..=2).contains(&row_groups.len()), "{}", row_groups.len());
-            // The dictionary of the values outgrows its page, so later pages are plain.
+            // Distinct values have no dictionary.
             let values = table.schema.index_of("value").unwrap();
             let encodings = row_groups[0].column(values).page_encoding_stats_mask();
             let encodings = encodings.unwrap();
-            assert!(
-                encodings.is_set(Encoding::RLE_DICTIONARY) && encodings.is_set(Encoding::PLAIN)
-            );
+            assert!(encodings.is_only(Encoding::BYTE_STREAM_SPLIT));
         }
     }
 

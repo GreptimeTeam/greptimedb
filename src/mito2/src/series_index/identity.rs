@@ -15,7 +15,7 @@
 //! Sparse keys at the raw ingestion and legacy sample boundaries.
 //!
 //! Prepared Narthex scans compare [`MetricSeriesId`] and resolve labels from
-//! series columns. Legacy repair can still require byte-exact keys.
+//! series columns. Raw memtables still require byte-exact keys.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -31,7 +31,7 @@ use store_api::storage::ColumnId;
 use crate::error::{DecodeSnafu, Result};
 use crate::series_index::MetricSeriesId;
 
-/// Legacy sample key for repair and discovery when a series index is unavailable.
+/// Sparse key used for memtable discovery and legacy sample decoding.
 ///
 /// The key is the SST's own encoding of
 /// `(table_id, tsid, label column-id/value pairs sorted by name, non-null only)`,

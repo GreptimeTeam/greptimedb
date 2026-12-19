@@ -39,7 +39,7 @@ use crate::series_index::format::{
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::reader::SamplesReader;
-use crate::sst::file::{FileTimeRange, overlaps};
+use crate::sst::file::overlaps;
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME as TABLE_ID_COLUMN,
     DATA_SCHEMA_TSID_COLUMN_NAME as TSID_COLUMN,
@@ -78,30 +78,6 @@ pub(crate) fn file_indices(
     Ok(files)
 }
 
-impl SeriesDiscovery {
-    pub(crate) fn fallback_to_samples(
-        &mut self,
-        failed_range: FileTimeRange,
-        samples: &[PreparedSamplesSource],
-        metadata: &RegionMetadataRef,
-        pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-    ) -> Result<()> {
-        // Several broken indexes can intersect the same samples file.
-        for (_, i) in self
-            .covered_samples
-            .extract_if(.., |(range, _)| overlaps(&failed_range, range))
-        {
-            let reader = NarthexSeriesReader::new(
-                metadata.clone(),
-                samples[i].reader.clone(),
-                pool.clone(),
-            )?;
-            self.readers.push_back((Box::new(reader), None));
-        }
-        Ok(())
-    }
-}
-
 pub(crate) async fn open_sources(
     context: &StreamContext,
     ranges: &[PartitionRange],
@@ -109,9 +85,7 @@ pub(crate) async fn open_sources(
 ) -> Result<(Vec<PreparedSamplesSource>, SeriesDiscovery)> {
     let mut samples = Vec::new();
     let mut series = SeriesDiscovery::default();
-    let indices = file_indices(context, ranges)?;
-    let mut opened_ranges = Vec::new();
-    let mut failed_ranges = Vec::new();
+    let mut indices = file_indices(context, ranges)?;
     for file in &context.input.narthex_series_indexes {
         let index_range = file.time_range();
         if !indices
@@ -120,81 +94,32 @@ pub(crate) async fn open_sources(
         {
             continue;
         }
-        let opened = async {
-            let mut reader = crate::series_index::columnar::reader::ColumnarReader::open_cached(
-                context.input.access_layer.object_store().clone(),
-                file.clone(),
-                &context
-                    .input
-                    .access_layer
-                    .build_region_dir(file.region_id()),
-                context.input.cache_strategy.columnar_metadata(),
-            )
-            .await?;
-            reader.adapt_tags(context.input.region_metadata())?;
-            Ok::<_, crate::error::Error>(reader)
-        }
-        .await;
-        match opened {
-            Ok(reader) => {
-                opened_ranges.push(index_range);
-                series
-                    .readers
-                    .push_back((Box::new(reader), Some(index_range)));
-            }
-            Err(error) => {
-                common_telemetry::warn!(
-                    ?error,
-                    index = ?file.file_id(),
-                    "Failed to open series index, discovering keys from samples"
-                );
-                failed_ranges.push(index_range);
-            }
-        }
+        let mut reader = crate::series_index::columnar::reader::ColumnarReader::open_cached(
+            context.input.access_layer.object_store().clone(),
+            file.clone(),
+            &context
+                .input
+                .access_layer
+                .build_region_dir(file.region_id()),
+            context.input.cache_strategy.columnar_metadata(),
+        )
+        .await?;
+        reader.adapt_tags(context.input.region_metadata())?;
+        series.push_back((Box::new(reader), Some(index_range)));
+    }
+    // Only the index discovers persisted series. An empty partition rebuild
+    // can leave sample files behind, even when the region ID was reused.
+    if series.is_empty() {
+        indices.clear();
     }
     const MAX_CONCURRENT_SAMPLE_OPENS: usize = 4;
     // Consume readers in input order to preserve source order during the merge.
     let mut opened = stream::iter(indices)
-        .map(|i| async move {
-            let file = &context.input.files[i];
-            let reader = open_samples(context, file).await?;
-            Ok::<_, crate::error::Error>((file, reader))
-        })
+        .map(|i| open_samples(context, &context.input.files[i]))
         .buffered(MAX_CONCURRENT_SAMPLE_OPENS);
-    while let Some((file, reader)) = opened.try_next().await? {
-        let range = file.time_range();
-        let covered = opened_ranges.iter().any(|index| overlaps(index, &range));
-        let failed = failed_ranges.iter().any(|index| overlaps(index, &range));
-        // A child can retain shared samples after index maintenance drops all
-        // series in this range. An unreadable index cannot establish that.
-        // Locally compacted files may also have a weaker rule than the region.
-        // They still require an index even when their rules differ.
-        if !covered
-            && !failed
-            && reader.reader.id_layout()
-            && file.region_id() != context.input.region_metadata().region_id
-            && let Some(rule) = context.input.predicate_group().region_partition_expr()
-            && file.meta_ref().partition_expr.as_deref() != Some(rule)
-        {
-            continue;
-        }
-        let reader: Arc<dyn SamplesFormatReader> = Arc::new(reader);
-        if !covered || failed {
-            series.readers.push_back((
-                Box::new(NarthexSeriesReader::new(
-                    context.input.region_metadata().clone(),
-                    reader.clone(),
-                    pool.clone(),
-                )?),
-                None,
-            ));
-        } else {
-            series
-                .covered_samples
-                .push((file.time_range(), samples.len()));
-        }
+    while let Some(reader) = opened.try_next().await? {
         samples.push(PreparedSamplesSource {
-            reader,
+            reader: Arc::new(reader),
             clips_time_range: true,
         });
     }
@@ -209,18 +134,17 @@ pub(crate) async fn open_sources(
                     Some(crate::memtable::EncodedData::Narthex(part)) => Some(part),
                     _ => None,
                 };
-                let reader: Arc<dyn SamplesFormatReader> = Arc::new(NarthexMemtableReader {
+                let reader = Arc::new(NarthexMemtableReader {
                     range,
-                    encoded: encoded.clone(),
+                    encoded,
                     schema: context.input.mapper.input_arrow_schema(false),
                 });
-                let mut discovery = NarthexSeriesReader::new(
+                let discovery = MemtableSeriesReader::new(
                     context.input.region_metadata().clone(),
                     reader.clone(),
                     pool.clone(),
                 )?;
-                discovery.encoded = encoded;
-                series.readers.push_back((Box::new(discovery), None));
+                series.push_back((Box::new(discovery), None));
                 samples.push(PreparedSamplesSource {
                     reader,
                     clips_time_range: false,
@@ -268,23 +192,10 @@ impl SamplesFormatReader for NarthexSamplesReader {
         &self,
         request: SamplesReadRequest,
     ) -> Result<BoxStream<'static, Result<SamplesBatch>>> {
-        let stream = self.read_for_merge(request, false)?;
-        Ok(Box::pin(stream.and_then(|samples| async move {
-            match samples {
-                MergeSamples::Batch(batch) => Ok(batch),
-                MergeSamples::FloatPut { .. } | MergeSamples::Key(_) => {
-                    Err(invalid("expected Arrow samples"))
-                }
-            }
-        })))
-    }
-
-    fn read_series_keys(
-        &self,
-        table_id: Option<u32>,
-        memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
-    ) -> Result<BoxStream<'static, Result<ExactSeriesKey>>> {
-        self.reader.read_series_keys(table_id, memory_pool)
+        Ok(Box::pin(
+            self.read_for_merge(request, false)?
+                .map(|result| result.and_then(MergeSamples::into_batch)),
+        ))
     }
 
     fn read_for_merge(
@@ -310,28 +221,24 @@ impl SamplesFormatReader for NarthexSamplesReader {
                 MergeSamples::FloatPut { block, .. } => {
                     block.sequence = PutSequence::Constant(sequence)
                 }
-                MergeSamples::Key(_) => return Err(invalid("unexpected discovery key")),
             }
             Ok(samples)
         })))
     }
 }
 
-/// Legacy sample metadata and raw memtables still contain sparse keys. Empty
-/// projection discovers keys without reading sample payloads. Actual sample reads enforce
-/// time/sequence visibility, so discovery may conservatively retain empty series.
-struct NarthexSeriesReader {
-    encoded: Option<crate::series_index::samples::bulk::NarthexBulkPart>,
+/// Discovers labels in raw and encoded memtables before flush publishes a series index.
+struct MemtableSeriesReader {
     metadata: RegionMetadataRef,
     pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     schema: SchemaRef,
-    samples: Arc<dyn SamplesFormatReader>,
+    samples: Arc<NarthexMemtableReader>,
 }
 
-impl NarthexSeriesReader {
+impl MemtableSeriesReader {
     fn new(
         metadata: RegionMetadataRef,
-        samples: Arc<dyn SamplesFormatReader>,
+        samples: Arc<NarthexMemtableReader>,
         pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     ) -> Result<Self> {
         let tags = metadata
@@ -356,7 +263,6 @@ impl NarthexSeriesReader {
         Ok(Self {
             metadata,
             schema,
-            encoded: None,
             samples,
             pool,
         })
@@ -370,14 +276,14 @@ fn projection_indices(schema: &Schema, names: &[String]) -> Result<Vec<usize>> {
         .collect()
 }
 
-impl FormatReader for NarthexSeriesReader {
+impl FormatReader for MemtableSeriesReader {
     fn schema(&self) -> SchemaRef {
         self.schema.clone()
     }
 
     fn read(&self, request: SeriesReadRequest) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         let schema = self.schema.clone();
-        if let Some(part) = &self.encoded {
+        if let Some(part) = &self.samples.encoded {
             let part = part.clone();
             return Ok(Box::pin(async_stream::try_stream! {
                 let projection = projection_indices(&schema, &request.projection)?;
@@ -533,6 +439,27 @@ struct NarthexMemtableReader {
     encoded: Option<crate::series_index::samples::bulk::NarthexBulkPart>,
     range: crate::memtable::MemtableRange,
     schema: SchemaRef,
+}
+
+impl NarthexMemtableReader {
+    /// Reads candidate series keys without applying sample row visibility.
+    fn read_series_keys(
+        &self,
+        table_id: Option<u32>,
+        memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
+    ) -> Result<BoxStream<'static, Result<ExactSeriesKey>>> {
+        let stream = self.read(SamplesReadRequest {
+            selection: crate::series_index::format::SampleSelection::LegacyKeys,
+            table_id,
+            memory_pool,
+            ..Default::default()
+        })?;
+        Ok(Box::pin(stream.and_then(|batch| async move {
+            batch
+                .into_key()
+                .ok_or_else(|| invalid("expected a series discovery key"))
+        })))
+    }
 }
 
 impl SamplesFormatReader for NarthexMemtableReader {

@@ -129,16 +129,6 @@ impl Display for SpanLinks {
     }
 }
 
-impl SpanLinks {
-    pub fn get_ref(&self) -> &Vec<SpanLink> {
-        &self.0
-    }
-
-    pub fn get_mut(&mut self) -> &mut Vec<SpanLink> {
-        &mut self.0
-    }
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct SpanEvent {
     pub name: String,
@@ -189,16 +179,6 @@ impl From<SpanEvents> for jsonb::Value<'static> {
 impl Display for SpanEvents {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", serde_json::to_string(self).unwrap_or_default())
-    }
-}
-
-impl SpanEvents {
-    pub fn get_ref(&self) -> &Vec<SpanEvent> {
-        &self.0
-    }
-
-    pub fn get_mut(&mut self) -> &mut Vec<SpanEvent> {
-        &mut self.0
     }
 }
 

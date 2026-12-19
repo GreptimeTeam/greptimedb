@@ -243,20 +243,6 @@ pub type SendableSeriesStream =
 /// implementor still publishes its frames, packed from what it hands over here, so a plan with a
 /// foreign operator in the middle keeps working and is merely slower.
 pub trait SeriesExecutionPlan: ExecutionPlan {
-    /// This plan as [`Any`], so a plan reached through this trait can still be asked which
-    /// concrete operator it is.
-    ///
-    /// The obvious spelling of that question - `downcast_ref::<dyn SeriesExecutionPlan>()` on a
-    /// `&dyn Any` - cannot be written, and not because of anything this trait does:
-    /// [`Any::downcast_ref`] requires `T: Sized` and compares the type id of a concrete type, so a
-    /// trait object is not a target it accepts. The standard answer is the one here: the trait
-    /// exposes its object as `dyn Any` and the caller names the concrete type it wants, which is
-    /// sized by construction. This is the same shape [`ExecutionPlan`] uses for its own downcasts,
-    /// and it is a method on the trait rather than a `where Self: Sized` helper because it has to
-    /// be callable on the trait object - the caller is a consumer holding
-    /// `&dyn SeriesExecutionPlan`, which is exactly the value that is not sized.
-    fn as_any(&self) -> &dyn Any;
-
     /// One partition's output as internal series, not as a `RecordBatch`.
     ///
     /// The stream carries each chunk with what it is charged to
@@ -283,10 +269,10 @@ pub trait SeriesExecutionPlan: ExecutionPlan {
 /// [`Any::downcast_ref`] wants `T: Sized` and compares the type id of a concrete type, so a trait
 /// object can never be its target and the call would not compile anywhere. The check therefore
 /// names the concrete implementors it accepts, one `downcast_ref` per operator, which is why the
-/// trait exposes [`SeriesExecutionPlan::as_any`] and why the question below starts from `dyn Any`
-/// rather than from `dyn ExecutionPlan`: this DataFusion's [`ExecutionPlan`] declares no `as_any`,
-/// but it is [`Any`], so the view is one upcast away. The decision stays in this one function: a
-/// new implementor is added here, and until it is, a consumer reads that plan as frames.
+/// question below starts from `dyn Any` rather than from `dyn ExecutionPlan`: this DataFusion's
+/// [`ExecutionPlan`] declares no `as_any`, but it is [`Any`], so the view is one upcast away.
+/// The decision stays in this one function: a new implementor is added here, and until it is, a
+/// consumer reads that plan as frames.
 pub fn series_execution_plan(plan: &dyn ExecutionPlan) -> Option<&dyn SeriesExecutionPlan> {
     let plan: &dyn Any = plan;
     if let Some(source) = plan.downcast_ref::<RawSeriesSourceExec>() {

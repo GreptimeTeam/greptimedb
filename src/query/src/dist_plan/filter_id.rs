@@ -14,8 +14,6 @@
 
 use std::fmt::{Display, Formatter};
 use std::hash::{DefaultHasher, Hasher};
-use std::num::ParseIntError;
-use std::str::FromStr;
 use std::sync::Arc;
 
 use datafusion_common::{DataFusionError, Result};
@@ -31,23 +29,11 @@ impl FilterFingerprint {
     pub fn new(value: u64) -> Self {
         Self(value)
     }
-
-    pub fn get(self) -> u64 {
-        self.0
-    }
 }
 
 impl Display for FilterFingerprint {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:016x}", self.0)
-    }
-}
-
-impl FromStr for FilterFingerprint {
-    type Err = ParseIntError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(Self(u64::from_str_radix(s, 16)?))
     }
 }
 
@@ -61,23 +47,11 @@ impl RemoteDynFilterProducerId {
     pub fn new(value: u64) -> Self {
         Self(value)
     }
-
-    pub fn get(self) -> u64 {
-        self.0
-    }
 }
 
 impl Display for RemoteDynFilterProducerId {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:016x}", self.0)
-    }
-}
-
-impl FromStr for RemoteDynFilterProducerId {
-    type Err = ParseIntError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(Self(u64::from_str_radix(s, 16)?))
     }
 }
 
@@ -111,10 +85,6 @@ impl FilterId {
     pub fn remote_dyn_filter_producer_id(&self) -> RemoteDynFilterProducerId {
         self.remote_dyn_filter_producer_id
     }
-
-    pub fn children_fingerprint(&self) -> FilterFingerprint {
-        self.children_fingerprint
-    }
 }
 
 impl Display for FilterId {
@@ -124,47 +94,6 @@ impl Display for FilterId {
             "{}:{}:{}",
             self.remote_dyn_filter_producer_id, self.producer_ordinal, self.children_fingerprint
         )
-    }
-}
-
-impl FromStr for FilterId {
-    type Err = ParseFilterIdError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let mut parts = s.split(':');
-        let remote_dyn_filter_producer_id = parts
-            .next()
-            .ok_or(ParseFilterIdError)?
-            .parse::<RemoteDynFilterProducerId>()
-            .map_err(|_| ParseFilterIdError)?;
-        let producer_local_ordinal = parts
-            .next()
-            .ok_or(ParseFilterIdError)?
-            .parse::<u32>()
-            .map_err(|_| ParseFilterIdError)?;
-        let children_fingerprint = parts
-            .next()
-            .ok_or(ParseFilterIdError)?
-            .parse::<FilterFingerprint>()
-            .map_err(|_| ParseFilterIdError)?;
-        if parts.next().is_some() {
-            return Err(ParseFilterIdError);
-        }
-
-        Ok(Self::new(
-            remote_dyn_filter_producer_id,
-            producer_local_ordinal,
-            children_fingerprint,
-        ))
-    }
-}
-
-#[derive(Debug)]
-pub struct ParseFilterIdError;
-
-impl Display for ParseFilterIdError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "invalid filter id")
     }
 }
 
@@ -223,7 +152,7 @@ mod tests {
     }
 
     #[test]
-    fn filter_id_round_trips_through_string() {
+    fn filter_id_displays_its_parts() {
         let filter_id = FilterId::new(
             RemoteDynFilterProducerId::new(42),
             3,
@@ -232,19 +161,6 @@ mod tests {
         let encoded = filter_id.to_string();
 
         assert_eq!(encoded, "000000000000002a:3:0000000000000abc");
-        assert_eq!(encoded.parse::<FilterId>().unwrap(), filter_id);
-    }
-
-    #[test]
-    fn filter_id_rejects_malformed_strings() {
-        assert!("".parse::<FilterId>().is_err());
-        assert!("0000000000000001:3".parse::<FilterId>().is_err());
-        assert!("0000000000000001:3:zzzz".parse::<FilterId>().is_err());
-        assert!(
-            "0000000000000001:3:0000000000000abc:extra"
-                .parse::<FilterId>()
-                .is_err()
-        );
     }
 
     #[test]
@@ -303,12 +219,7 @@ mod tests {
         let second = build_remote_dyn_filter_id(remote_dyn_filter_producer_id, 1, &[]).unwrap();
 
         assert_eq!(first, second);
-        assert_eq!(
-            first.remote_dyn_filter_producer_id(),
-            remote_dyn_filter_producer_id
-        );
-        assert_eq!(first.producer_ordinal(), 1);
-        assert_eq!(first.children_fingerprint(), second.children_fingerprint());
+        assert!(first.to_string().starts_with("000000000000002a:1:"));
     }
 
     #[test]

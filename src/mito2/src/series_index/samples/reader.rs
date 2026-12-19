@@ -57,6 +57,7 @@ use crate::series_index::samples::{
 };
 use crate::sst::file::{FileFormat, FileHandle, NarthexSamplePartMeta, NarthexSamplesMeta};
 use crate::sst::location;
+use crate::sst::parquet::helper::MERGE_GAP;
 
 pub(crate) struct SamplesDescriptor {
     use_file_sequence: bool,
@@ -288,10 +289,6 @@ pub(crate) struct SamplesReader {
     prefix: Arc<str>,
 }
 impl SamplesReader {
-    pub(crate) fn id_layout(&self) -> bool {
-        self.manifest.schema.layout.by_id()
-    }
-
     /// A foreign file belongs to a different sequence domain. A local file's sequence is
     /// normally only an upper bound; substitute it only when the producer opted in.
     pub(crate) fn sequence_override(&self, target: RegionId) -> Option<SequenceNumber> {
@@ -511,16 +508,10 @@ impl SamplesFormatReader for SamplesReader {
         &self,
         request: SamplesReadRequest,
     ) -> Result<BoxStream<'static, Result<SamplesBatch>>> {
-        Ok(Box::pin(self.read_for_merge(request, false)?.and_then(
-            |output| async move {
-                match output {
-                    MergeSamples::Batch(batch) => Ok(batch),
-                    MergeSamples::FloatPut { .. } | MergeSamples::Key(_) => {
-                        Err(invalid("expected Arrow samples"))
-                    }
-                }
-            },
-        )))
+        Ok(Box::pin(
+            self.read_for_merge(request, false)?
+                .map(|result| result.and_then(MergeSamples::into_batch)),
+        ))
     }
 
     fn read_for_merge(
@@ -528,45 +519,7 @@ impl SamplesFormatReader for SamplesReader {
         request: SamplesReadRequest,
         allow_float_put: bool,
     ) -> Result<BoxStream<'static, Result<MergeSamples>>> {
-        self.read_selected::<false>(request, allow_float_put)
-    }
-
-    fn read_series_keys(
-        &self,
-        table_id: Option<u32>,
-        memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
-    ) -> Result<BoxStream<'static, Result<ExactSeriesKey>>> {
-        let stream = self.read_selected::<true>(
-            SamplesReadRequest {
-                table_id,
-                memory_pool,
-                ..Default::default()
-            },
-            false,
-        )?;
-        Ok(Box::pin(stream.and_then(|item| async move {
-            match item {
-                MergeSamples::Key(key) => Ok(key),
-                MergeSamples::Batch(batch) => batch
-                    .into_key()
-                    .ok_or_else(|| invalid("expected a series discovery key")),
-                MergeSamples::FloatPut { .. } => Err(invalid("expected a series discovery key")),
-            }
-        })))
-    }
-}
-
-impl SamplesReader {
-    fn read_selected<const KEYS_ONLY: bool>(
-        &self,
-        request: SamplesReadRequest,
-        allow_float_put: bool,
-    ) -> Result<BoxStream<'static, Result<MergeSamples>>> {
-        let id_layout = self.id_layout();
-        require(
-            !KEYS_ONLY || !id_layout,
-            "Narthex series index unavailable for ID-only samples",
-        )?;
+        let id_layout = self.manifest.schema.layout.by_id();
         let by_id = id_layout || request.selection.by_id();
         let schema = self.schema();
         let mut projection = Vec::new();
@@ -648,7 +601,6 @@ impl SamplesReader {
                         ).await?
                     };
                     // A full sample scan can stream adjacent groups with one bounded read.
-                    // Keys-only discovery leaves samples on disk and uses group-local ranges.
                     let read_ahead = complete
                         && projection.iter().any(|&column| column >= 2);
                     let mut window = None;
@@ -710,6 +662,7 @@ impl SamplesReader {
             if empty { return; }
             let ids = request.selection.ids();
             let payload_projection = PayloadProjection::new(&projection, &manifest.schema.fields);
+            let max_gap = prefetch_gap(&request, &manifest);
             let samples = samples_meta(&handle)?;
             // The stream reuses its output and read buffers. Only the synchronous decoder
             // uses the current worker's Zstd context, so waiting for I/O never pins it.
@@ -825,10 +778,6 @@ impl SamplesReader {
                                 payload_position = column.payload.end()?;
                             }
                             let key_id = (block.key.offset, block.key.length);
-                            let same_reference = KEYS_ONLY
-                                && loaded_key.as_ref().is_some_and(|prior| {
-                                    prior.group() == group_id && prior.key() == block.key
-                                });
                             let selected = match &table_span {
                                 Some(span) => span.contains(&block_index)
                                     && overlaps_time(block.min, block.max, &request),
@@ -887,23 +836,11 @@ impl SamplesReader {
                                 }
                                 loaded_key = Some(order);
                             }
-                            if KEYS_ONLY {
-                                // Keep the same descriptor validation without reading row payloads.
-                                previous = Some(order);
-                                adjacent = true;
-                                if selected && !same_reference {
-                                    let key = group_keys
-                                        .get(&key_id)
-                                        .ok_or_else(|| invalid("missing sample key"))?;
-                                    yield MergeSamples::Key(key.as_ref().clone());
-                                }
-                                continue;
-                            }
                             let batch = if selected {
                                 if block_index >= prefetched.end {
                                     // Release the previous window before reserving the next one.
                                     drop(std::mem::take(&mut prefetched));
-                                    prefetched = prefetch_blocks(&payload, blocks, block_index, &payload_projection, &request, ids, group.areas(), &mut metrics).await?;
+                                    prefetched = prefetch_blocks(&payload, blocks, block_index, &payload_projection, &request, ids, group.areas(), max_gap, &mut metrics).await?;
                                 }
                                 *metrics.counts.entry("blocks").or_default() += 1;
                                 *metrics.counts.entry("decoded_rows").or_default() += u64::from(block.rows);
@@ -1032,10 +969,16 @@ impl GroupKeyReader {
             .ok_or_else(|| invalid("invalid key frame directory size"))?;
         reserve_scan(pool, (count as usize + 1) * 8 + bytes as usize)?;
         let range = group.payload_end..group.payload_end + bytes;
-        let directory = fetch_ranges(reader, std::slice::from_ref(&range), pool, metrics)
-            .await?
-            .pop()
-            .ok_or_else(|| invalid("missing sample key directory"))?;
+        let directory = fetch_ranges(
+            reader,
+            std::slice::from_ref(&range),
+            MAX_READ_GAP,
+            pool,
+            metrics,
+        )
+        .await?
+        .pop()
+        .ok_or_else(|| invalid("missing sample key directory"))?;
         let offsets =
             super::key_pages::offsets(&directory, logical, group.payload_end..group.key_end)?;
         if let Some(pool) = pool {
@@ -1086,18 +1029,29 @@ impl GroupKeyReader {
                 let stored = (range.end - range.start) as usize;
                 reserve_scan(pool, decoded)?;
                 let page = if stored == decoded {
-                    fetch_ranges(reader, std::slice::from_ref(&range), pool, metrics)
-                        .await?
-                        .pop()
-                        .ok_or_else(|| invalid("missing sample key frame"))?
+                    fetch_ranges(
+                        reader,
+                        std::slice::from_ref(&range),
+                        MAX_READ_GAP,
+                        pool,
+                        metrics,
+                    )
+                    .await?
+                    .pop()
+                    .ok_or_else(|| invalid("missing sample key frame"))?
                 } else {
                     let load = async {
                         reserve_scan(pool, stored)?;
-                        let bytes =
-                            fetch_ranges(reader, std::slice::from_ref(&range), pool, metrics)
-                                .await?
-                                .pop()
-                                .ok_or_else(|| invalid("missing sample key frame"))?;
+                        let bytes = fetch_ranges(
+                            reader,
+                            std::slice::from_ref(&range),
+                            MAX_READ_GAP,
+                            pool,
+                            metrics,
+                        )
+                        .await?
+                        .pop()
+                        .ok_or_else(|| invalid("missing sample key frame"))?;
                         let raw = zstd::bulk::decompress(&bytes, decoded)
                             .map_err(|e| invalid(format!("sample key decompression: {e}")))?;
                         require(raw.len() == decoded, "invalid decoded key frame length")?;
@@ -1155,7 +1109,7 @@ impl GroupKeyReader {
 }
 
 /// Leaf decoding validates ordering by table and series ID.
-fn leaf_table_span(blocks: &[Block], table_id: u32) -> std::ops::Range<usize> {
+fn leaf_table_span(blocks: &[Block], table_id: u32) -> Range<usize> {
     let start = blocks.partition_point(|block| block.id.table_id < table_id);
     let end = start + blocks[start..].partition_point(|block| block.id.table_id == table_id);
     start..end
@@ -1288,9 +1242,9 @@ pub(crate) fn scratches_built() -> usize {
 #[derive(Default)]
 struct ReadScratch {
     /// Stored ranges of the columns this block decodes.
-    ranges: Vec<std::ops::Range<u64>>,
+    ranges: Vec<Range<u64>>,
     /// [`Self::ranges`] after bounded gap coalescing.
-    merged: Vec<std::ops::Range<u64>>,
+    merged: Vec<Range<u64>>,
     /// This block's payload slices, keyed by their stored offset.
     buffers: HashMap<u64, bytes::Bytes>,
     /// Projection indices in physical order.
@@ -1445,7 +1399,7 @@ async fn read_block(
             stored += column.payload.stored as usize;
             decoded += column.payload.decoded as usize;
         }
-        merge_read_ranges_into(&scratch.ranges, &mut scratch.merged);
+        merge_read_ranges_into(&scratch.ranges, &mut scratch.merged, MAX_READ_GAP);
         let merged = scratch
             .merged
             .iter()
@@ -1799,7 +1753,7 @@ async fn fetch_columns(
         .iter()
         .map(|column| Ok(column.payload.offset..column.payload.end()?))
         .collect::<Result<Vec<_>>>()?;
-    let fetched = fetch_ranges(reader, &ranges, reservation, metrics).await?;
+    let fetched = fetch_ranges(reader, &ranges, MAX_READ_GAP, reservation, metrics).await?;
     for (column, bytes) in columns.iter().zip(fetched) {
         buffers.insert(column.payload.offset, bytes);
     }
@@ -1809,7 +1763,8 @@ async fn fetch_columns(
 /// Fetches nearby ranges in bounded merged reads.
 async fn fetch_ranges(
     reader: &PartArea,
-    ranges: &[std::ops::Range<u64>],
+    ranges: &[Range<u64>],
+    max_gap: u64,
     reservation: Option<&MemoryReservation>,
     metrics: &mut ColumnarReadMetrics,
 ) -> Result<Vec<bytes::Bytes>> {
@@ -1820,7 +1775,7 @@ async fn fetch_ranges(
         return Ok(Vec::new());
     }
 
-    // Count vector fetch calls on both paths. OpenDAL handles physical range coalescing.
+    // The page cache aligns its own reads. Only the direct path merges ranges here.
     let started = Instant::now();
     let cached = if let Some(reservation) = reservation {
         // Charge aligned I/O to the existing key, block, or read-ahead consumer.
@@ -1857,7 +1812,7 @@ async fn fetch_ranges(
 
     // Merging is bounded by [`MAX_READ_BYTES`], and a requested range never exceeds that, so
     // every range lies inside exactly one merged read.
-    let merged = merge_read_ranges(ranges);
+    let merged = merge_read_ranges(ranges, max_gap);
     *metrics.counts.entry("payload_reads").or_default() += 1;
     let fetched = reader
         .reader
@@ -1898,29 +1853,50 @@ async fn fetch_ranges(
 const MAX_READ_GAP: u64 = 4 * 1024;
 const MAX_READ_BYTES: u64 = 256 * 1024;
 
+/// A full scan can skip a value column between every pair of timestamp blocks.
+/// Full-scan read-ahead shares Parquet's `MERGE_GAP` with the series reader
+/// to amortize remote reads across skipped chunks. The window still caps bytes
+/// fetched. Filtered scans and single-block retries keep the smaller gap.
+fn prefetch_gap(request: &SamplesReadRequest, manifest: &Manifest) -> u64 {
+    if request.selection.ids().is_some() || request.table_id.is_some() {
+        return MAX_READ_GAP;
+    }
+    if (request.start.is_some() || request.end.is_some())
+        && manifest.files.iter().any(|part| {
+            request
+                .start
+                .is_some_and(|start| start > part.min_timestamp)
+                || request.end.is_some_and(|end| end <= part.max_timestamp)
+        })
+    {
+        return MAX_READ_GAP;
+    }
+    MERGE_GAP as u64
+}
+
 /// Allows bounded over-read to amortize filesystem and scheduling costs.
-fn can_merge_ranges(previous: &std::ops::Range<u64>, next: &std::ops::Range<u64>) -> bool {
+fn can_merge_ranges(previous: &Range<u64>, next: &Range<u64>, max_gap: u64) -> bool {
     next.start
         .checked_sub(previous.end)
-        .is_some_and(|gap| gap <= MAX_READ_GAP)
+        .is_some_and(|gap| gap <= max_gap)
         && next
             .end
             .checked_sub(previous.start)
             .is_some_and(|bytes| bytes <= MAX_READ_BYTES)
 }
 
-fn merge_read_ranges(ranges: &[std::ops::Range<u64>]) -> Vec<std::ops::Range<u64>> {
+fn merge_read_ranges(ranges: &[Range<u64>], max_gap: u64) -> Vec<Range<u64>> {
     let mut merged = Vec::new();
-    merge_read_ranges_into(ranges, &mut merged);
+    merge_read_ranges_into(ranges, &mut merged, max_gap);
     merged
 }
 
 /// [`merge_read_ranges`] into a caller-owned buffer, so a stream coalesces into one allocation.
-fn merge_read_ranges_into(ranges: &[std::ops::Range<u64>], merged: &mut Vec<std::ops::Range<u64>>) {
+fn merge_read_ranges_into(ranges: &[Range<u64>], merged: &mut Vec<Range<u64>>, max_gap: u64) {
     merged.clear();
     for range in ranges {
         if let Some(previous) = merged.last_mut()
-            && can_merge_ranges(previous, range)
+            && can_merge_ranges(previous, range, max_gap)
         {
             previous.end = range.end;
         } else {
@@ -1936,9 +1912,9 @@ struct CoalescedReadSize {
 }
 
 impl CoalescedReadSize {
-    fn push(&mut self, range: Range<u64>) {
+    fn push(&mut self, range: Range<u64>, max_gap: u64) {
         if let Some(previous) = self.last.as_mut()
-            && can_merge_ranges(previous, &range)
+            && can_merge_ranges(previous, &range, max_gap)
         {
             self.bytes += (range.end - previous.end) as usize;
             previous.end = range.end;
@@ -2043,6 +2019,7 @@ async fn prefetch_blocks(
     request: &SamplesReadRequest,
     ids: Option<&[MetricSeriesId]>,
     areas: Areas,
+    max_gap: u64,
     metrics: &mut ColumnarReadMetrics,
 ) -> Result<PrefetchedBlocks> {
     const MAX_BLOCKS: usize = 128;
@@ -2072,8 +2049,8 @@ async fn prefetch_blocks(
                 .payload
                 .validate(areas.payload_start, areas.payload_end, false)?;
             let range = column.payload.offset..column.payload.end()?;
-            next_size.push(range.clone());
-            block_size.push(range.clone());
+            next_size.push(range.clone(), max_gap);
+            block_size.push(range.clone(), MAX_READ_GAP);
             ranges.push(range);
             stored += column.payload.stored as usize;
             decoded += column.payload.decoded as usize;
@@ -2123,7 +2100,7 @@ async fn prefetch_blocks(
     let fetched = if ranges.is_empty() {
         Vec::new()
     } else {
-        fetch_ranges(reader, &ranges, reservation.as_ref(), metrics).await?
+        fetch_ranges(reader, &ranges, max_gap, reservation.as_ref(), metrics).await?
     };
     let buffers = ranges
         .into_iter()
@@ -2251,16 +2228,17 @@ mod tests {
 
     #[test]
     fn coalesces_bounded_gaps_and_caps_reads() {
-        assert_eq!(vec![0..24], merge_read_ranges(&[0..4, 4..8, 8..12, 20..24]));
-        assert!(merge_read_ranges(&[]).is_empty());
-        assert_eq!(vec![0..8], merge_read_ranges(&[0..4, 5..8]));
-        assert_eq!(
-            vec![0..4, 8192..8200],
-            merge_read_ranges(&[0..4, 8192..8200])
-        );
+        let merge = |ranges: &[Range<u64>]| merge_read_ranges(ranges, MAX_READ_GAP);
+        assert_eq!(vec![0..24], merge(&[0..4, 4..8, 8..12, 20..24]));
+        assert!(merge(&[]).is_empty());
+        assert_eq!(vec![0..8], merge(&[0..4, 5..8]));
+        assert_eq!(vec![0..4, 8192..8200], merge(&[0..4, 8192..8200]));
         assert_eq!(
             vec![0..MAX_READ_BYTES, MAX_READ_BYTES..MAX_READ_BYTES + 1],
-            merge_read_ranges(&[0..MAX_READ_BYTES, MAX_READ_BYTES..MAX_READ_BYTES + 1])
+            merge_read_ranges(
+                &[0..MAX_READ_BYTES, MAX_READ_BYTES..MAX_READ_BYTES + 1],
+                MERGE_GAP as u64
+            )
         );
     }
 
@@ -2269,8 +2247,8 @@ mod tests {
         let ranges = [0..4, 4..8, 100..104];
         // A buffer left full by a previous block must not leak into the next result.
         let mut merged = vec![0..1, 20..24, 60..64];
-        merge_read_ranges_into(&ranges, &mut merged);
-        assert_eq!(merge_read_ranges(&ranges), merged);
+        merge_read_ranges_into(&ranges, &mut merged, MAX_READ_GAP);
+        assert_eq!(merge_read_ranges(&ranges, MAX_READ_GAP), merged);
     }
 
     #[test]
