@@ -75,6 +75,8 @@ SHOW CREATE TABLE test;
 
 SHOW INDEX FROM test;
 
+SELECT column_name, greptime_index_type FROM information_schema.statistics WHERE table_schema = 'public' AND table_name = 'test' AND index_name = 'FULLTEXT_INDEX_message';
+
 -- Invalid options
 
 ALTER TABLE test MODIFY COLUMN message SET FULLTEXT INDEX WITH(analyzer = 'Chinglish', case_sensitive = 'false');

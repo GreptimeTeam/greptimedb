@@ -36,12 +36,12 @@ WHERE table_id = (SELECT table_id FROM information_schema.tables WHERE table_nam
 GROUP BY index_type
 ORDER BY index_type;
 
-+------------------+-------+
-| index_type       | blobs |
-+------------------+-------+
-| fulltext_native  | 1     |
-| fulltext_tantivy | 1     |
-+------------------+-------+
++-------------------+-------+
+| index_type        | blobs |
++-------------------+-------+
+| fulltext_inverted | 1     |
+| fulltext_tantivy  | 1     |
++-------------------+-------+
 
 -- The old SST is scanned without pruning; the new one is pruned by its native index.
 SELECT ts, msg FROM t_fulltext_native_upgrade WHERE matches_term(lower(msg), 'error') ORDER BY ts;
@@ -85,11 +85,11 @@ WHERE table_id = (SELECT table_id FROM information_schema.tables WHERE table_nam
 GROUP BY index_type
 ORDER BY index_type;
 
-+-----------------+-------+
-| index_type      | blobs |
-+-----------------+-------+
-| fulltext_native | 1     |
-+-----------------+-------+
++-------------------+-------+
+| index_type        | blobs |
++-------------------+-------+
+| fulltext_inverted | 1     |
++-------------------+-------+
 
 SELECT ts, msg FROM t_fulltext_native_upgrade WHERE matches_term(lower(msg), 'error') ORDER BY ts;
 
