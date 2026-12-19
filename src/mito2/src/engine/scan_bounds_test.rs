@@ -660,7 +660,7 @@ async fn test_rfc_11016_sparse_fieldless_legacy_and_stale_manifest_rows() {
             .edit_region(
                 legacy_region,
                 RegionEdit {
-                    files_to_add: vec![legacy_file_meta],
+                    files_to_add: vec![legacy_file_meta.into()],
                     ..Default::default()
                 },
             )
