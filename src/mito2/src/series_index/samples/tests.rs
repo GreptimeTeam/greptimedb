@@ -2931,6 +2931,91 @@ async fn boundary_blocks_fetch_remaining_columns_only_for_selected_rows() {
 }
 
 #[tokio::test]
+async fn projected_prefetch_merges_across_values_only_for_full_scans() {
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    let store = store();
+    let m = metadata();
+    let format = ColumnarSamplesFormat::default();
+    // Incompressible values separate consecutive timestamp chunks by more
+    // than the selective read gap.
+    let mut rng = StdRng::seed_from_u64(42);
+    let mut rows = Vec::new();
+    for id in 0..4 {
+        for ts in 0..1024 {
+            rows.push((1, id, ts, 1, 1, Some(rng.random())));
+        }
+    }
+    let handle = build(&format, &store, m.clone(), &[batch(&m, &rows, true)]).await;
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let reader = format
+        .reader(
+            store.layer(
+                MockLayerBuilder::default()
+                    .reader_factory(Arc::new(move |path, _, inner| {
+                        Box::new(RecordingRead {
+                            inner,
+                            path: path.into(),
+                            reads: observed.clone(),
+                        })
+                    }))
+                    .build()
+                    .unwrap(),
+            ),
+            handle,
+        )
+        .await
+        .unwrap();
+
+    let all = request(&["ts"]);
+    let mut bounded = all.clone();
+    bounded.start = Some(0);
+    bounded.end = Some(1024);
+    let mut partial = bounded.clone();
+    partial.end = Some(1023);
+    let mut table = all.clone();
+    table.table_id = Some(1);
+    let mut selected = all.clone();
+    selected.selection = select_ids(1, [0, 3]);
+    let first_read_size = async |req, series: usize, points: i64| {
+        reads.lock().unwrap().clear();
+        let batches = reader
+            .read(req)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), series);
+        for batch in batches {
+            let (times, _) =
+                datatypes::timestamp::timestamp_array_to_primitive(batch.column(0)).unwrap();
+            assert!(times.values().iter().copied().eq(0..points));
+        }
+        let reads = reads.lock().unwrap();
+        let first = reads
+            .iter()
+            .find(|(_, range)| range.offset() == HEADER_SIZE)
+            .unwrap();
+        first.1.size().unwrap()
+    };
+
+    // A selective read stops after the first timestamp chunk. A full
+    // scan reaches the next block in that same physical read.
+    let selective_size = first_read_size(table, 4, 1024).await;
+    for (req, series, points, coalesced) in [
+        (selected, 2, 1024, false),
+        (partial, 4, 1023, false),
+        (all, 4, 1024, true),
+        (bounded, 4, 1024, true),
+    ] {
+        let size = first_read_size(req, series, points).await;
+        assert_eq!(size > selective_size, coalesced);
+    }
+}
+
+#[tokio::test]
 async fn series_read_windows_are_bounded_and_gap_rows_are_not_returned() {
     let store = store();
     let m = metadata();
