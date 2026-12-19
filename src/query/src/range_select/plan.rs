@@ -31,18 +31,19 @@ use datafusion::common::Result as DataFusionResult;
 use datafusion::error::Result as DfResult;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
+use datafusion::physical_plan::aggregates::group_values::{GroupValues, new_group_values};
+use datafusion::physical_plan::aggregates::order::GroupOrdering;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, RecordBatchStream,
     SendableRecordBatchStream, apply_expression_roots,
 };
-use datafusion_common::hash_utils::{RandomState, create_hashes};
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{DFSchema, DFSchemaRef, DataFusionError, ScalarValue};
 use datafusion_expr::utils::{COUNT_STAR_EXPANSION, exprlist_to_fields};
 use datafusion_expr::{
-    Accumulator, Expr, ExprSchemable, LogicalPlan, UserDefinedLogicalNodeCore, lit,
+    Accumulator, EmitTo, Expr, ExprSchemable, LogicalPlan, UserDefinedLogicalNodeCore, lit,
 };
 use datafusion_physical_expr::aggregate::{AggregateExprBuilder, AggregateFunctionExpr};
 use datafusion_physical_expr::{
@@ -50,13 +51,13 @@ use datafusion_physical_expr::{
     create_physical_expr, create_physical_sort_expr,
 };
 use datatypes::arrow::array::{
-    Array, ArrayRef, AsArray, TimestampMillisecondArray, TimestampMillisecondBuilder, UInt32Builder,
+    Array, ArrayBuilder, ArrayRef, AsArray, TimestampMillisecondArray, TimestampMillisecondBuilder,
+    UInt32Array, UInt32Builder, UInt64Builder,
 };
 use datatypes::arrow::datatypes::{
     ArrowPrimitiveType, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
 };
 use datatypes::arrow::record_batch::RecordBatch;
-use datatypes::arrow::row::{OwnedRow, RowConverter, SortField};
 use futures::{Stream, ready};
 use futures_util::StreamExt;
 use snafu::ensure;
@@ -873,27 +874,19 @@ impl ExecutionPlan for RangeSelectExec {
                 "time index column not found".into(),
             ))?
             .0;
-        let row_converter = RowConverter::new(
-            self.by_schema
-                .fields()
-                .iter()
-                .map(|f| SortField::new(f.data_type().clone()))
-                .collect(),
-        )?;
         Ok(Box::pin(RangeSelectStream {
             batch_size,
             schema: self.schema.clone(),
             range_exec: self.range_exec.clone(),
             input,
-            random_state: RandomState::default(),
+            group_values: new_group_values(self.by_schema.clone(), &GroupOrdering::None)?,
             time_index,
             align: self.align,
             align_to: self.align_to,
             by: self.by.clone(),
-            series_map: HashMap::new(),
+            series: Vec::new(),
             exec_state: ExecutionState::ReadingInput,
-            num_not_null_rows: 0,
-            row_converter,
+            num_windows: 0,
             modify_map: HashMap::new(),
             metric: baseline_metric,
             schema_project: self.schema_project.clone(),
@@ -925,18 +918,14 @@ struct RangeSelectStream {
     align_to: i64,
     by: Vec<Arc<dyn PhysicalExpr>>,
     exec_state: ExecutionState,
-    /// Converter for the by values
-    row_converter: RowConverter,
-    random_state: RandomState,
-    /// key: time series's hash value
-    /// value: time series's state on different align_ts
-    series_map: HashMap<u64, SeriesState>,
-    /// key: `(hash of by rows, align_ts)`
-    /// value: `[row_ids]`
-    /// It is used to record the data that needs to be aggregated in each time slot during the data update process
-    modify_map: HashMap<(u64, Millisecond), Vec<u32>>,
-    /// The number of rows of not null rows in the final output
-    num_not_null_rows: usize,
+    /// Assigns stable IDs to complete BY tuples across batches, including hash collisions.
+    group_values: Box<dyn GroupValues>,
+    /// Accumulators indexed by the dense group IDs from `group_values`.
+    series: Vec<SeriesState>,
+    /// Input row indices for each (group ID, aligned timestamp) in the current batch.
+    modify_map: HashMap<(usize, Millisecond), Vec<u32>>,
+    /// Number of populated windows before gap filling.
+    num_windows: usize,
     metric: BaselineMetrics,
     schema_project: Option<Vec<usize>>,
     schema_before_project: SchemaRef,
@@ -944,31 +933,20 @@ struct RangeSelectStream {
     output_batch_offset: usize,
 }
 
-#[derive(Debug)]
-struct SeriesState {
-    /// by values written by `RowWriter`
-    row: OwnedRow,
-    /// key: align_ts
-    /// value: a vector, each element is a range_fn follow the order of `range_exec`
-    align_ts_accumulator: BTreeMap<Millisecond, Vec<Box<dyn Accumulator>>>,
-}
+/// Accumulators for a series, ordered by window start and then by range expression.
+type SeriesState = BTreeMap<Millisecond, Vec<Box<dyn Accumulator>>>;
 
-/// Use `align_to` as time origin.
-/// According to `align` as time interval, produces aligned time.
-/// Combining the parameters related to the range query,
-/// determine for each `Accumulator` `(hash, align_ts)` define,
-/// which rows of data will be applied to it.
+/// Assign each input row to the aligned windows of its group.
 fn produce_align_time(
     align_to: i64,
     range: Millisecond,
     align: Millisecond,
     ts_column: &TimestampMillisecondArray,
-    by_columns_hash: &[u64],
-    modify_map: &mut HashMap<(u64, Millisecond), Vec<u32>>,
+    group_rows: impl Iterator<Item = (usize, usize)>,
+    modify_map: &mut HashMap<(usize, Millisecond), Vec<u32>>,
 ) {
     modify_map.clear();
-    // make modify_map for range_fn[i]
-    for (row, hash) in by_columns_hash.iter().enumerate() {
+    for (row, group_id) in group_rows {
         let ts = ts_column.value(row);
         let diff = ts - align_to;
         // `div_euclid` equals `div_floor` for positive divisors (`align`).
@@ -976,7 +954,7 @@ fn produce_align_time(
         let mut align_ts = ith_slot * align + align_to;
         while align_ts <= ts && ts < align_ts + range {
             modify_map
-                .entry((*hash, align_ts))
+                .entry((group_id, align_ts))
                 .or_default()
                 .push(row as u32);
             align_ts -= align;
@@ -1008,13 +986,25 @@ impl RangeSelectStream {
             .collect::<DfResult<Vec<_>>>()
     }
 
+    /// Only intern keys that contribute to a window. All expressions share the
+    /// same alignment, so the widest range covers every contributing row.
+    fn rows_in_windows(&self, timestamps: &TimestampMillisecondArray) -> Option<UInt32Array> {
+        let widest = self.range_exec.iter().map(|r| r.range).max()?;
+        if widest >= self.align {
+            return None;
+        }
+
+        let mut rows = UInt32Builder::new();
+        for (row, &ts) in timestamps.values().iter().enumerate() {
+            if (ts - self.align_to).rem_euclid(self.align) < widest {
+                rows.append_value(row as u32);
+            }
+        }
+        (rows.len() != timestamps.len()).then(|| rows.finish())
+    }
+
     fn update_range_context(&mut self, batch: RecordBatch) -> DfResult<()> {
         let _timer = self.metric.elapsed_compute().timer();
-        let num_rows = batch.num_rows();
-        let by_arrays = self.evaluate_many(&batch, &self.by)?;
-        let mut hashes = vec![0; num_rows];
-        create_hashes(&by_arrays, &self.random_state, &mut hashes)?;
-        let by_rows = self.row_converter.convert_columns(&by_arrays)?;
         let ts_column = batch.column(self.time_index);
         // `compute::cast` divides toward zero, so a pre-1970 value with a sub-millisecond part
         // moves up by 1ms, and one in the last millisecond before a slot start lands in the next
@@ -1044,80 +1034,76 @@ impl RangeSelectStream {
                     "Time index Column downcast to TimestampMillisecondArray failed".into(),
                 )
             })?;
-        for i in 0..self.range_exec.len() {
-            let args = self.evaluate_many(&batch, &self.range_exec[i].expressions())?;
-            // use self.modify_map record (hash, align_ts) => [row_nums]
+        let selected = self.rows_in_windows(ts_column_ref);
+        let mut by_arrays = self.evaluate_many(&batch, &self.by)?;
+        if let Some(rows) = &selected {
+            if rows.is_empty() {
+                return Ok(());
+            }
+            by_arrays = take_arrays(&by_arrays, rows, None)?;
+        }
+        let mut group_ids = Vec::new();
+        self.group_values.intern(&by_arrays, &mut group_ids)?;
+        self.series
+            .resize_with(self.group_values.len(), SeriesState::default);
+
+        for (i, range) in self.range_exec.iter().enumerate() {
+            let args = self.evaluate_many(&batch, &range.expressions())?;
+            let group_rows = group_ids.iter().enumerate().map(|(i, &id)| {
+                (
+                    selected.as_ref().map_or(i, |rows| rows.value(i) as usize),
+                    id,
+                )
+            });
             produce_align_time(
                 self.align_to,
-                self.range_exec[i].range,
+                range.range,
                 self.align,
                 ts_column_ref,
-                &hashes,
+                group_rows,
                 &mut self.modify_map,
             );
-            // build modify_rows/modify_index/offsets for batch update
-            let mut modify_rows = UInt32Builder::with_capacity(0);
-            // (hash, align_ts, row_num)
-            // row_num use to find a by value
-            // So we just need to record the row_num of a modify row randomly, because they all have the same by value
-            let mut modify_index = Vec::with_capacity(self.modify_map.len());
-            let mut offsets = vec![0];
-            let mut offset_so_far = 0;
-            for ((hash, ts), modify) in &self.modify_map {
-                modify_rows.append_slice(modify);
-                offset_so_far += modify.len();
-                offsets.push(offset_so_far);
-                modify_index.push((*hash, *ts, modify[0]));
+            let mut modify_rows = UInt32Builder::new();
+            let mut windows = Vec::with_capacity(self.modify_map.len());
+            for (&(group_id, ts), rows) in &self.modify_map {
+                windows.push((group_id, ts, modify_rows.len(), rows.len()));
+                modify_rows.append_slice(rows);
             }
-            let modify_rows = modify_rows.finish();
-            let args = take_arrays(&args, &modify_rows, None)?;
-            modify_index.iter().zip(offsets.windows(2)).try_for_each(
-                |((hash, ts, row), offset)| {
-                    let (offset, length) = (offset[0], offset[1] - offset[0]);
-                    let sliced_arrays: Vec<ArrayRef> = args
-                        .iter()
-                        .map(|array| array.slice(offset, length))
-                        .collect();
-                    let accumulators_map =
-                        self.series_map.entry(*hash).or_insert_with(|| SeriesState {
-                            row: by_rows.row(*row as usize).owned(),
-                            align_ts_accumulator: BTreeMap::new(),
-                        });
-                    match accumulators_map.align_ts_accumulator.entry(*ts) {
-                        Entry::Occupied(mut e) => {
-                            let accumulators = e.get_mut();
-                            accumulators[i].update_batch(&sliced_arrays)
-                        }
-                        Entry::Vacant(e) => {
-                            self.num_not_null_rows += 1;
-                            let mut accumulators = self
-                                .range_exec
-                                .iter()
-                                .map(|range| range.expr.create_accumulator())
-                                .collect::<DfResult<Vec<_>>>()?;
-                            let result = accumulators[i].update_batch(&sliced_arrays);
-                            e.insert(accumulators);
-                            result
-                        }
+            let args = take_arrays(&args, &modify_rows.finish(), None)?;
+            for (group_id, ts, offset, length) in windows {
+                let sliced_arrays: Vec<_> = args
+                    .iter()
+                    .map(|array| array.slice(offset, length))
+                    .collect();
+                let accumulators = match self.series[group_id].entry(ts) {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => {
+                        let accumulators = self
+                            .range_exec
+                            .iter()
+                            .map(|range| range.expr.create_accumulator())
+                            .collect::<DfResult<Vec<_>>>()?;
+                        self.num_windows += 1;
+                        e.insert(accumulators)
                     }
-                },
-            )?;
+                };
+                accumulators[i].update_batch(&sliced_arrays)?;
+            }
         }
         Ok(())
     }
 
     fn generate_output(&mut self) -> DfResult<RecordBatch> {
         let _timer = self.metric.elapsed_compute().timer();
-        if self.series_map.is_empty() {
+        if self.num_windows == 0 {
             return Ok(RecordBatch::new_empty(self.schema.clone()));
         }
         // 1 for time index column
         let mut columns: Vec<Arc<dyn Array>> =
             Vec::with_capacity(1 + self.range_exec.len() + self.by.len());
-        let mut ts_builder = TimestampMillisecondBuilder::with_capacity(self.num_not_null_rows);
-        let mut all_scalar =
-            vec![Vec::with_capacity(self.num_not_null_rows); self.range_exec.len()];
-        let mut by_rows = Vec::with_capacity(self.num_not_null_rows);
+        let mut ts_builder = TimestampMillisecondBuilder::with_capacity(self.num_windows);
+        let mut all_scalar = vec![Vec::with_capacity(self.num_windows); self.range_exec.len()];
+        let mut output_groups = UInt64Builder::with_capacity(self.num_windows);
         let mut start_index = 0;
         // If any range expr need fill, we need fill both the missing align_ts and null value.
         let need_fill_output = self.range_exec.iter().any(|range| range.fill.is_some());
@@ -1127,20 +1113,14 @@ impl RangeSelectStream {
             .iter()
             .map(|e| e.expr.create_accumulator()?.evaluate())
             .collect::<DfResult<Vec<_>>>()?;
-        for SeriesState {
-            row,
-            align_ts_accumulator,
-        } in self.series_map.values_mut()
-        {
-            // skip empty time series
-            if align_ts_accumulator.is_empty() {
-                continue;
-            }
-            // find the first and last align_ts
-            let begin_ts = *align_ts_accumulator.first_key_value().unwrap().0;
-            let end_ts = *align_ts_accumulator.last_key_value().unwrap().0;
+        for (group_id, align_ts_accumulator) in self.series.iter_mut().enumerate() {
             let align_ts = if need_fill_output {
-                // we need to fill empty align_ts which not data in that solt
+                let (Some((&begin_ts, _)), Some((&end_ts, _))) = (
+                    align_ts_accumulator.first_key_value(),
+                    align_ts_accumulator.last_key_value(),
+                ) else {
+                    continue;
+                };
                 (begin_ts..=end_ts).step_by(self.align as usize).collect()
             } else {
                 align_ts_accumulator.keys().copied().collect::<Vec<_>>()
@@ -1175,7 +1155,7 @@ impl RangeSelectStream {
                     fill.apply_fill_strategy(&align_ts, time_series_data)?;
                 }
             }
-            by_rows.resize(by_rows.len() + align_ts.len(), row.row());
+            output_groups.append_value_n(group_id as u64, align_ts.len());
             start_index += align_ts.len();
         }
         for column_scalar in all_scalar {
@@ -1188,16 +1168,8 @@ impl RangeSelectStream {
             self.schema_before_project.field(columns.len()).data_type(),
         )?;
         columns.push(ts_column);
-        // RowConverter decodes dictionary sort fields to their value arrays. Re-encode them so
-        // the physical batch continues to match the logical output schema.
-        for by_column in self.row_converter.convert_rows(by_rows)? {
-            let output_type = self.schema_before_project.field(columns.len()).data_type();
-            if by_column.data_type() == output_type {
-                columns.push(by_column);
-            } else {
-                columns.push(compute::cast(by_column.as_ref(), output_type)?);
-            }
-        }
+        let by_columns = self.group_values.emit(EmitTo::All)?;
+        columns.extend(take_arrays(&by_columns, &output_groups.finish(), None)?);
         let output = RecordBatch::try_new(self.schema_before_project.clone(), columns)?;
         let project_output = if let Some(project) = &self.schema_project {
             output.project(project)?
@@ -1564,6 +1536,77 @@ mod test {
             .to_string();
 
         assert_eq!(result_literal, expected);
+    }
+
+    #[tokio::test]
+    async fn range_keeps_swapped_tags_separate_across_batches() {
+        use datafusion::execution::config::SessionConfig;
+        use datafusion::functions_aggregate::expr_fn::sum;
+        use datafusion_expr::col;
+
+        // With a shared first tag, swapping the last two strings produces the same
+        // DataFusion hash. Each route must keep its own accumulator across batches.
+        let batch = |ts: [i64; 2], src: &str, dst: &str, values: [i64; 2]| {
+            let tags = |a: &str, b: &str| Arc::new(StringArray::from(vec![a, b])) as ArrayRef;
+            let ts = Arc::new(TimestampMillisecondArray::from(ts.to_vec()));
+            RecordBatch::try_from_iter([
+                ("ts", ts as ArrayRef),
+                ("host", tags("api", "api")),
+                ("src", tags(src, dst)),
+                ("dst", tags(dst, src)),
+                ("v", Arc::new(Int64Array::from(values.to_vec())) as ArrayRef),
+            ])
+            .unwrap()
+        };
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+        let input = ctx
+            .read_batches([
+                batch([1000; 2], "us", "eu", [10, 90]),
+                batch([2000; 2], "eu", "us", [3, 7]),
+                // Only the second row falls in the first ten seconds of the minute.
+                batch([30_000, 3000], "eu", "us", [100, 1]),
+            ])
+            .unwrap();
+        let logical = Arc::new(input.logical_plan().clone());
+        let range = RangeSelect::try_new(
+            logical.clone(),
+            vec![RangeFn {
+                name: "total".to_string(),
+                data_type: DataType::Int64,
+                expr: sum(col("v")),
+                range: Duration::from_secs(10),
+                fill: None,
+                need_cast: false,
+            }],
+            Duration::from_secs(60),
+            0,
+            col("ts"),
+            vec![col("host"), col("src"), col("dst")],
+            &[col("src"), col("dst"), col("total")],
+        )
+        .unwrap();
+        let plan = range
+            .to_execution_plan(
+                &logical,
+                input.create_physical_plan().await.unwrap(),
+                &ctx.state(),
+                &PhysicalPlanningContext::default(),
+            )
+            .unwrap();
+        let result = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .unwrap();
+        datafusion::assert_batches_sorted_eq!(
+            [
+                "+-----+-----+-------+",
+                "| src | dst | total |",
+                "+-----+-----+-------+",
+                "| eu  | us  | 93    |",
+                "| us  | eu  | 18    |",
+                "+-----+-----+-------+",
+            ],
+            &result
+        );
     }
 
     #[tokio::test]
