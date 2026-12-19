@@ -1999,35 +1999,33 @@ async fn authoritative_fixture(merge_mode: &str) -> (TestEnv, MitoEngine, MitoRe
     (env, engine, region)
 }
 
-/// A time-partitioned region keeps only its own rows, though a file shared after repartition
-/// holds rows of both partitions and series rows carry no time index to filter on. Key columns
-/// a mixed rule references take the series' values, `__table_id` included.
+fn before_first_minute() -> partition::expr::PartitionExpr {
+    partition::expr::col("ts").lt(Value::Timestamp(common_time::Timestamp::new_millisecond(
+        60_000,
+    )))
+}
+
+/// Queries can resolve tags from the series index. Sample compaction can only
+/// reapply rules on IDs and sample columns to an inherited file.
 #[rstest::rstest]
-#[case::time(None, false)]
-#[case::tag_and_time(Some(partition::expr::col("tag_0").eq(Value::from("a"))), true)]
-#[case::tsid_and_time(Some(
-    partition::expr::col(DATA_SCHEMA_TSID_COLUMN_NAME).eq(Value::UInt64(7))
-), false)]
-#[case::table_id_and_time(Some(
-    partition::expr::col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).eq(Value::UInt32(10))
-), false)]
+#[case::time(before_first_minute(), 1, false)]
+#[case::tag(partition::expr::col("tag_0").eq(Value::from("a")), 2, true)]
+#[case::tag_and_time(partition::expr::col("tag_0").eq(Value::from("a")).and(before_first_minute()), 1, true)]
+#[case::tsid_and_time(
+    partition::expr::col(DATA_SCHEMA_TSID_COLUMN_NAME).eq(Value::UInt64(7)).and(before_first_minute()), 1, false)]
+#[case::table_id_and_time(
+    partition::expr::col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).eq(Value::UInt32(10)).and(before_first_minute()), 1, false)]
 #[tokio::test]
-async fn authoritative_time_partition_filters_sample_rows(
-    #[case] key_rule: Option<partition::expr::PartitionExpr>,
+async fn authoritative_partition_filters_inherited_samples(
+    #[case] rule: partition::expr::PartitionExpr,
+    #[case] expected_rows: usize,
     #[case] needs_labels: bool,
 ) {
-    let time_rule = partition::expr::col("ts").lt(Value::Timestamp(
-        common_time::Timestamp::new_millisecond(60_000),
-    ));
-    let rule = match key_rule {
-        Some(key_rule) => key_rule.and(time_rule),
-        None => time_rule,
-    };
     let (_env, engine, region) = authoritative_fixture("last_row").await;
-    // 61_000 belongs to the other partition, as rows of a shared file do.
     for timestamp in [1000, 61_000] {
         write(&engine, &region, 7, timestamp, Some(7.0)).await;
     }
+    write_with_tags(&engine, &region, 8, 62_000, Some(8.0), &["b", "x"]).await;
     flush_region(&engine, region.region_id, None).await;
 
     // Simulate repartition after flush. The file must retain its old scope.
@@ -2044,7 +2042,7 @@ async fn authoritative_time_partition_filters_sample_rows(
         .unwrap();
     assert_eq!(
         batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
-        1
+        expected_rows
     );
 
     let before = region.version();
@@ -2091,7 +2089,7 @@ async fn authoritative_time_partition_filters_sample_rows(
             file.meta_ref().num_rows
         })
         .sum::<u64>();
-    assert_eq!(rows, 1);
+    assert_eq!(rows, expected_rows as u64);
     engine.stop().await.unwrap();
 }
 
