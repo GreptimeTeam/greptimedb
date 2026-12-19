@@ -27,6 +27,8 @@ mod batch_catchup_test;
 #[cfg(test)]
 mod batch_open_test;
 #[cfg(test)]
+mod bound_edit_toctou_test;
+#[cfg(test)]
 mod bulk_insert_validation_test;
 #[cfg(test)]
 mod bump_committed_sequence_test;
