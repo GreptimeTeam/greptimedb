@@ -148,17 +148,19 @@ TQL EXPLAIN (0, 10, '5s') host_micro{host="host1"};
 +---------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------+
 | logical_plan  | FusedSeries                                                                                                                                                 |
 |               | native_tree=[                                                                                                                                               |
+|               | Input: evaluated samples source=0, contiguous                                                                                                               |
+|               | ]                                                                                                                                                           |
+|               |   MergeScan [is_placeholder=false, remote_input=[                                                                                                           |
+|               | FusedSeries: (output: series_frame)                                                                                                                         |
+|               | native_tree=[                                                                                                                                               |
 |               | Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows                                                                                            |
 |               |   Input: raw samples source=0, contiguous                                                                                                                   |
 |               | ]                                                                                                                                                           |
-|               |   MergeScan [is_placeholder=false, remote_input=[                                                                                                           |
-|               | RawSeriesSource: metric=host_micro, tags=[host], fields=[val]                                                                                               |
 |               |   TableScan: host_micro, partial_filters=[host = Utf8("host1"), ts > TimestampMicrosecond(-300000000, None) AND ts <= TimestampMicrosecond(10000000, None)] |
 |               | ]]                                                                                                                                                          |
 | physical_plan | FusedSeriesExec                                                                                                                                             |
 |               | native_tree=[                                                                                                                                               |
-|               | Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows                                                                                            |
-|               |   Input: raw samples source=0, contiguous                                                                                                                   |
+|               | Input: evaluated samples source=0, contiguous                                                                                                               |
 |               | ]                                                                                                                                                           |
 |               |   SeriesRepartitionExec: REDACTED
 |               |     MergeScanExec: REDACTED
@@ -179,17 +181,19 @@ TQL EXPLAIN (0, 10, '5s') host_nano{host="host1"};
 +---------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------+
 | logical_plan  | FusedSeries                                                                                                                                                    |
 |               | native_tree=[                                                                                                                                                  |
+|               | Input: evaluated samples source=0, contiguous                                                                                                                  |
+|               | ]                                                                                                                                                              |
+|               |   MergeScan [is_placeholder=false, remote_input=[                                                                                                              |
+|               | FusedSeries: (output: series_frame)                                                                                                                            |
+|               | native_tree=[                                                                                                                                                  |
 |               | Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows                                                                                               |
 |               |   Input: raw samples source=0, contiguous                                                                                                                      |
 |               | ]                                                                                                                                                              |
-|               |   MergeScan [is_placeholder=false, remote_input=[                                                                                                              |
-|               | RawSeriesSource: metric=host_nano, tags=[host], fields=[val]                                                                                                   |
 |               |   TableScan: host_nano, partial_filters=[host = Utf8("host1"), ts > TimestampNanosecond(-300000000000, None) AND ts <= TimestampNanosecond(10000000000, None)] |
 |               | ]]                                                                                                                                                             |
 | physical_plan | FusedSeriesExec                                                                                                                                                |
 |               | native_tree=[                                                                                                                                                  |
-|               | Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows                                                                                               |
-|               |   Input: raw samples source=0, contiguous                                                                                                                      |
+|               | Input: evaluated samples source=0, contiguous                                                                                                                  |
 |               | ]                                                                                                                                                              |
 |               |   SeriesRepartitionExec: REDACTED
 |               |     MergeScanExec: REDACTED
@@ -225,7 +229,7 @@ TQL EXPLAIN (0, 10, '5s') avg_over_time(host_micro{host="host1"}[5s]);
 |               | native_tree=[                                                                                                                                             |
 |               | Input: evaluated samples source=0, contiguous                                                                                                             |
 |               | ]                                                                                                                                                         |
-|               |   CooperativeExec                                                                                                                                         |
+|               |   SeriesRepartitionExec: REDACTED
 |               |     MergeScanExec: REDACTED
 |               |                                                                                                                                                           |
 +---------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------+
@@ -258,7 +262,7 @@ TQL EXPLAIN (0, 10, '5s') avg_over_time(host_nano{host="host1"}[5s]);
 |               | native_tree=[                                                                                                                                                |
 |               | Input: evaluated samples source=0, contiguous                                                                                                                |
 |               | ]                                                                                                                                                            |
-|               |   CooperativeExec                                                                                                                                            |
+|               |   SeriesRepartitionExec: REDACTED
 |               |     MergeScanExec: REDACTED
 |               |                                                                                                                                                              |
 +---------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------+

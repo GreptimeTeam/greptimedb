@@ -59,18 +59,20 @@ SELECT * FROM tql;
 |               |   Projection: ts AS ts, metric AS val                                                                                       |
 |               |     FusedSeries                                                                                                             |
 |               | native_tree=[                                                                                                               |
+|               | Input: evaluated samples source=0, contiguous                                                                               |
+|               | ]                                                                                                                           |
+|               |       MergeScan [is_placeholder=false, remote_input=[                                                                       |
+|               | FusedSeries: (output: series_frame)                                                                                         |
+|               | native_tree=[                                                                                                               |
 |               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                           |
 |               |   Input: raw samples source=0, contiguous                                                                                   |
 |               | ]                                                                                                                           |
-|               |       MergeScan [is_placeholder=false, remote_input=[                                                                       |
-|               | RawSeriesSource: metric=metric, tags=[], fields=[val]                                                                       |
 |               |   TableScan: metric, partial_filters=[ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)] |
 |               | ]]                                                                                                                          |
 | physical_plan | ProjectionExec: expr=[ts@0 as ts, metric@1 as val]                                                                          |
 |               |   FusedSeriesExec                                                                                                           |
 |               | native_tree=[                                                                                                               |
-|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                           |
-|               |   Input: raw samples source=0, contiguous                                                                                   |
+|               | Input: evaluated samples source=0, contiguous                                                                               |
 |               | ]                                                                                                                           |
 |               |     SeriesRepartitionExec: outputs=4, input_partitions=1                                                                    |
 |               |       MergeScanExec: REDACTED
@@ -107,18 +109,20 @@ SELECT * FROM tql;
 |               |   Projection: ts AS the_timestamp, metric AS the_value                                                                      |
 |               |     FusedSeries                                                                                                             |
 |               | native_tree=[                                                                                                               |
+|               | Input: evaluated samples source=0, contiguous                                                                               |
+|               | ]                                                                                                                           |
+|               |       MergeScan [is_placeholder=false, remote_input=[                                                                       |
+|               | FusedSeries: (output: series_frame)                                                                                         |
+|               | native_tree=[                                                                                                               |
 |               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                           |
 |               |   Input: raw samples source=0, contiguous                                                                                   |
 |               | ]                                                                                                                           |
-|               |       MergeScan [is_placeholder=false, remote_input=[                                                                       |
-|               | RawSeriesSource: metric=metric, tags=[], fields=[val]                                                                       |
 |               |   TableScan: metric, partial_filters=[ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)] |
 |               | ]]                                                                                                                          |
 | physical_plan | ProjectionExec: expr=[ts@0 as the_timestamp, metric@1 as the_value]                                                         |
 |               |   FusedSeriesExec                                                                                                           |
 |               | native_tree=[                                                                                                               |
-|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                           |
-|               |   Input: raw samples source=0, contiguous                                                                                   |
+|               | Input: evaluated samples source=0, contiguous                                                                               |
 |               | ]                                                                                                                           |
 |               |     SeriesRepartitionExec: outputs=4, input_partitions=1                                                                    |
 |               |       MergeScanExec: REDACTED
@@ -139,18 +143,20 @@ EXPLAIN WITH tql AS (
 |               |   Projection: ts AS ts, metric AS val                                                                                       |
 |               |     FusedSeries                                                                                                             |
 |               | native_tree=[                                                                                                               |
+|               | Input: evaluated samples source=0, contiguous                                                                               |
+|               | ]                                                                                                                           |
+|               |       MergeScan [is_placeholder=false, remote_input=[                                                                       |
+|               | FusedSeries: (output: series_frame)                                                                                         |
+|               | native_tree=[                                                                                                               |
 |               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                           |
 |               |   Input: raw samples source=0, contiguous                                                                                   |
 |               | ]                                                                                                                           |
-|               |       MergeScan [is_placeholder=false, remote_input=[                                                                       |
-|               | RawSeriesSource: metric=metric, tags=[], fields=[val]                                                                       |
 |               |   TableScan: metric, partial_filters=[ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)] |
 |               | ]]                                                                                                                          |
 | physical_plan | ProjectionExec: expr=[ts@0 as ts, metric@1 as val]                                                                          |
 |               |   FusedSeriesExec                                                                                                           |
 |               | native_tree=[                                                                                                               |
-|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                           |
-|               |   Input: raw samples source=0, contiguous                                                                                   |
+|               | Input: evaluated samples source=0, contiguous                                                                               |
 |               | ]                                                                                                                           |
 |               |     SeriesRepartitionExec: outputs=4, input_partitions=1                                                                    |
 |               |       MergeScanExec: REDACTED
@@ -188,11 +194,14 @@ SELECT count(*) FROM filtered;
 |               |             Projection: ts, metric                                                                                          |
 |               |               FusedSeries                                                                                                   |
 |               | native_tree=[                                                                                                               |
+|               | Input: evaluated samples source=0, contiguous                                                                               |
+|               | ]                                                                                                                           |
+|               |                 MergeScan [is_placeholder=false, remote_input=[                                                             |
+|               | FusedSeries: (output: series_frame)                                                                                         |
+|               | native_tree=[                                                                                                               |
 |               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                           |
 |               |   Input: raw samples source=0, contiguous                                                                                   |
 |               | ]                                                                                                                           |
-|               |                 MergeScan [is_placeholder=false, remote_input=[                                                             |
-|               | RawSeriesSource: metric=metric, tags=[], fields=[val]                                                                       |
 |               |   TableScan: metric, partial_filters=[ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)] |
 |               | ]]                                                                                                                          |
 | physical_plan | ProjectionExec: expr=[count(Int64(1))@0 as count(*)]                                                                        |
@@ -203,8 +212,7 @@ SELECT count(*) FROM filtered;
 |               |           ProjectionExec: expr=[ts@0 as ts, metric@1 as metric]                                                             |
 |               |             FusedSeriesExec                                                                                                 |
 |               | native_tree=[                                                                                                               |
-|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                           |
-|               |   Input: raw samples source=0, contiguous                                                                                   |
+|               | Input: evaluated samples source=0, contiguous                                                                               |
 |               | ]                                                                                                                           |
 |               |               SeriesRepartitionExec: outputs=4, input_partitions=1                                                          |
 |               |                 MergeScanExec: REDACTED
@@ -257,12 +265,12 @@ SELECT sum(val) FROM filtered;
 |               |     AggregateExec: mode=Partial, gby=[], aggr=[sum(filtered.val)]                                                          |
 |               |       ProjectionExec: expr=[rate(metric[20s])@0 as val]                                                                    |
 |               |         FilterExec: rate(metric[20s])@0 > 0                                                                                |
-|               |           RepartitionExec: REDACTED
-|               |             ProjectionExec: expr=[rate(metric[20s])@1 as rate(metric[20s])]                                                |
-|               |               FusedSeriesExec                                                                                              |
+|               |           ProjectionExec: expr=[rate(metric[20s])@1 as rate(metric[20s])]                                                  |
+|               |             FusedSeriesExec                                                                                                |
 |               | native_tree=[                                                                                                              |
 |               | Input: evaluated samples source=0, contiguous                                                                              |
 |               | ]                                                                                                                          |
+|               |               SeriesRepartitionExec: outputs=4, input_partitions=1                                                         |
 |               |                 MergeScanExec: REDACTED
 |               |                                                                                                                            |
 +---------------+----------------------------------------------------------------------------------------------------------------------------+
@@ -350,11 +358,14 @@ SELECT count(*) as host1_points FROM host_metrics;
 |               |       Projection: ts AS ts                                                                                                                        |
 |               |         FusedSeries                                                                                                                               |
 |               | native_tree=[                                                                                                                                     |
+|               | Input: evaluated samples source=0, contiguous                                                                                                     |
+|               | ]                                                                                                                                                 |
+|               |           MergeScan [is_placeholder=false, remote_input=[                                                                                         |
+|               | FusedSeries: (output: series_frame)                                                                                                               |
+|               | native_tree=[                                                                                                                                     |
 |               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                 |
 |               |   Input: raw samples source=0, contiguous                                                                                                         |
 |               | ]                                                                                                                                                 |
-|               |           MergeScan [is_placeholder=false, remote_input=[                                                                                         |
-|               | RawSeriesSource: metric=labels, tags=[host], fields=[cpu]                                                                                         |
 |               |   TableScan: labels, partial_filters=[host = Utf8("host1"), ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)] |
 |               | ]]                                                                                                                                                |
 | physical_plan | ProjectionExec: expr=[count(Int64(1))@0 as host1_points]                                                                                          |
@@ -364,8 +375,7 @@ SELECT count(*) as host1_points FROM host_metrics;
 |               |         ProjectionExec: expr=[ts@0 as ts]                                                                                                         |
 |               |           FusedSeriesExec                                                                                                                         |
 |               | native_tree=[                                                                                                                                     |
-|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                 |
-|               |   Input: raw samples source=0, contiguous                                                                                                         |
+|               | Input: evaluated samples source=0, contiguous                                                                                                     |
 |               | ]                                                                                                                                                 |
 |               |             SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                  |
 |               |               MergeScanExec: REDACTED
@@ -402,18 +412,20 @@ SELECT host_metrics.ts, host_metrics.host FROM host_metrics;
 |               |   Projection: ts AS ts, CAST(host AS Dictionary(UInt32, Utf8)) AS host                                                                            |
 |               |     FusedSeries                                                                                                                                   |
 |               | native_tree=[                                                                                                                                     |
+|               | Input: evaluated samples source=0, contiguous                                                                                                     |
+|               | ]                                                                                                                                                 |
+|               |       MergeScan [is_placeholder=false, remote_input=[                                                                                             |
+|               | FusedSeries: (output: series_frame)                                                                                                               |
+|               | native_tree=[                                                                                                                                     |
 |               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                 |
 |               |   Input: raw samples source=0, contiguous                                                                                                         |
 |               | ]                                                                                                                                                 |
-|               |       MergeScan [is_placeholder=false, remote_input=[                                                                                             |
-|               | RawSeriesSource: metric=labels, tags=[host], fields=[cpu]                                                                                         |
 |               |   TableScan: labels, partial_filters=[host = Utf8("host1"), ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)] |
 |               | ]]                                                                                                                                                |
 | physical_plan | ProjectionExec: expr=[ts@0 as ts, CAST(host@2 AS Dictionary(UInt32, Utf8)) as host]                                                               |
 |               |   FusedSeriesExec                                                                                                                                 |
 |               | native_tree=[                                                                                                                                     |
-|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                 |
-|               |   Input: raw samples source=0, contiguous                                                                                                         |
+|               | Input: evaluated samples source=0, contiguous                                                                                                     |
 |               | ]                                                                                                                                                 |
 |               |     SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                          |
 |               |       MergeScanExec: REDACTED
@@ -465,11 +477,14 @@ LIMIT 3;
 |               |             Projection: ts, metric AS val                                                                                                         |
 |               |               FusedSeries                                                                                                                         |
 |               | native_tree=[                                                                                                                                     |
+|               | Input: evaluated samples source=0, contiguous                                                                                                     |
+|               | ]                                                                                                                                                 |
+|               |                 MergeScan [is_placeholder=false, remote_input=[                                                                                   |
+|               | FusedSeries: (output: series_frame)                                                                                                               |
+|               | native_tree=[                                                                                                                                     |
 |               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                 |
 |               |   Input: raw samples source=0, contiguous                                                                                                         |
 |               | ]                                                                                                                                                 |
-|               |                 MergeScan [is_placeholder=false, remote_input=[                                                                                   |
-|               | RawSeriesSource: metric=metric, tags=[], fields=[val]                                                                                             |
 |               |   TableScan: metric, partial_filters=[ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)]                       |
 |               | ]]                                                                                                                                                |
 |               |         SubqueryAlias: l                                                                                                                          |
@@ -477,11 +492,14 @@ LIMIT 3;
 |               |             Projection: ts, labels{host="host2"} AS cpu                                                                                           |
 |               |               FusedSeries                                                                                                                         |
 |               | native_tree=[                                                                                                                                     |
+|               | Input: evaluated samples source=0, contiguous                                                                                                     |
+|               | ]                                                                                                                                                 |
+|               |                 MergeScan [is_placeholder=false, remote_input=[                                                                                   |
+|               | FusedSeries: (output: series_frame)                                                                                                               |
+|               | native_tree=[                                                                                                                                     |
 |               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                 |
 |               |   Input: raw samples source=0, contiguous                                                                                                         |
 |               | ]                                                                                                                                                 |
-|               |                 MergeScan [is_placeholder=false, remote_input=[                                                                                   |
-|               | RawSeriesSource: metric=labels, tags=[host], fields=[cpu]                                                                                         |
 |               |   TableScan: labels, partial_filters=[host = Utf8("host2"), ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)] |
 |               | ]]                                                                                                                                                |
 | physical_plan | ProjectionExec: expr=[metric_val@0 as metric_val, label_val@1 as label_val]                                                                       |
@@ -493,8 +511,7 @@ LIMIT 3;
 |               |             ProjectionExec: expr=[ts@0 as ts, metric@1 as val]                                                                                    |
 |               |               FusedSeriesExec                                                                                                                     |
 |               | native_tree=[                                                                                                                                     |
-|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                 |
-|               |   Input: raw samples source=0, contiguous                                                                                                         |
+|               | Input: evaluated samples source=0, contiguous                                                                                                     |
 |               | ]                                                                                                                                                 |
 |               |                 SeriesRepartitionExec: outputs=4, input_partitions=1                                                                              |
 |               |                   MergeScanExec: REDACTED
@@ -502,8 +519,7 @@ LIMIT 3;
 |               |             ProjectionExec: expr=[ts@0 as ts, labels{host="host2"}@1 as cpu]                                                                      |
 |               |               FusedSeriesExec                                                                                                                     |
 |               | native_tree=[                                                                                                                                     |
-|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                 |
-|               |   Input: raw samples source=0, contiguous                                                                                                         |
+|               | Input: evaluated samples source=0, contiguous                                                                                                     |
 |               | ]                                                                                                                                                 |
 |               |                 SeriesRepartitionExec: outputs=4, input_partitions=1                                                                              |
 |               |                   MergeScanExec: REDACTED
@@ -538,6 +554,11 @@ SELECT min(val) as min_computed, max(val) as max_computed FROM computed;
 |               |       Projection: metric * 2 + 1 AS val                                                                                     |
 |               |         FusedSeries                                                                                                         |
 |               | native_tree=[                                                                                                               |
+|               | Input: evaluated samples source=0, contiguous                                                                               |
+|               | ]                                                                                                                           |
+|               |           MergeScan [is_placeholder=false, remote_input=[                                                                   |
+|               | FusedSeries: (output: series_frame)                                                                                         |
+|               | native_tree=[                                                                                                               |
 |               | Binary: + ignoring [] one-to-one                                                                                            |
 |               |   Binary: * ignoring [] one-to-one                                                                                          |
 |               |     Instant: lookback 300000ms offset 0 on grid 0/10000x5                                                                   |
@@ -545,8 +566,6 @@ SELECT min(val) as min_computed, max(val) as max_computed FROM computed;
 |               |     Scalar: 2                                                                                                               |
 |               |   Scalar: 1                                                                                                                 |
 |               | ]                                                                                                                           |
-|               |           MergeScan [is_placeholder=false, remote_input=[                                                                   |
-|               | RawSeriesSource: metric=metric, tags=[], fields=[val]                                                                       |
 |               |   TableScan: metric, partial_filters=[ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)] |
 |               | ]]                                                                                                                          |
 | physical_plan | ProjectionExec: expr=[min(computed.val)@0 as min_computed, max(computed.val)@1 as max_computed]                             |
@@ -556,12 +575,7 @@ SELECT min(val) as min_computed, max(val) as max_computed FROM computed;
 |               |         ProjectionExec: expr=[metric * 2 + 1@1 as val]                                                                      |
 |               |           FusedSeriesExec                                                                                                   |
 |               | native_tree=[                                                                                                               |
-|               | Binary: + ignoring [] one-to-one                                                                                            |
-|               |   Binary: * ignoring [] one-to-one                                                                                          |
-|               |     Instant: lookback 300000ms offset 0 on grid 0/10000x5                                                                   |
-|               |       Input: raw samples source=0, contiguous                                                                               |
-|               |     Scalar: 2                                                                                                               |
-|               |   Scalar: 1                                                                                                                 |
+|               | Input: evaluated samples source=0, contiguous                                                                               |
 |               | ]                                                                                                                           |
 |               |             SeriesRepartitionExec: outputs=4, input_partitions=1                                                            |
 |               |               MergeScanExec: REDACTED
@@ -611,11 +625,14 @@ ORDER BY ts;
 |               |         Projection: ts, metric AS val                                                                                                                                                                                                                                                                                                                                       |
 |               |           FusedSeries                                                                                                                                                                                                                                                                                                                                                       |
 |               | native_tree=[                                                                                                                                                                                                                                                                                                                                                               |
+|               | Input: evaluated samples source=0, contiguous                                                                                                                                                                                                                                                                                                                               |
+|               | ]                                                                                                                                                                                                                                                                                                                                                                           |
+|               |             MergeScan [is_placeholder=false, remote_input=[                                                                                                                                                                                                                                                                                                                 |
+|               | FusedSeries: (output: series_frame)                                                                                                                                                                                                                                                                                                                                         |
+|               | native_tree=[                                                                                                                                                                                                                                                                                                                                                               |
 |               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                                                                                                                                                                                                                                           |
 |               |   Input: raw samples source=0, contiguous                                                                                                                                                                                                                                                                                                                                   |
 |               | ]                                                                                                                                                                                                                                                                                                                                                                           |
-|               |             MergeScan [is_placeholder=false, remote_input=[                                                                                                                                                                                                                                                                                                                 |
-|               | RawSeriesSource: metric=metric, tags=[], fields=[val]                                                                                                                                                                                                                                                                                                                       |
 |               |   TableScan: metric, partial_filters=[ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)]                                                                                                                                                                                                                                                 |
 |               | ]]                                                                                                                                                                                                                                                                                                                                                                          |
 | physical_plan | ProjectionExec: expr=[ts@0 as ts, val@1 as val, lag(tql_base.val,Int64(1)) ORDER BY [tql_base.ts ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 as prev_value]                                                                                                                                                                                         |
@@ -625,8 +642,7 @@ ORDER BY ts;
 |               |         ProjectionExec: expr=[ts@0 as ts, metric@1 as val]                                                                                                                                                                                                                                                                                                                  |
 |               |           FusedSeriesExec                                                                                                                                                                                                                                                                                                                                                   |
 |               | native_tree=[                                                                                                                                                                                                                                                                                                                                                               |
-|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                                                                                                                                                                                                                                           |
-|               |   Input: raw samples source=0, contiguous                                                                                                                                                                                                                                                                                                                                   |
+|               | Input: evaluated samples source=0, contiguous                                                                                                                                                                                                                                                                                                                               |
 |               | ]                                                                                                                                                                                                                                                                                                                                                                           |
 |               |             SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                                                                                                                                                                                                                                            |
 |               |               MergeScanExec: REDACTED
@@ -672,11 +688,14 @@ HAVING count(*) > 1;
 |               |         Projection: ts                                                                                                                                                                    |
 |               |           FusedSeries                                                                                                                                                                     |
 |               | native_tree=[                                                                                                                                                                             |
+|               | Input: evaluated samples source=0, contiguous                                                                                                                                             |
+|               | ]                                                                                                                                                                                         |
+|               |             MergeScan [is_placeholder=false, remote_input=[                                                                                                                               |
+|               | FusedSeries: (output: series_frame)                                                                                                                                                       |
+|               | native_tree=[                                                                                                                                                                             |
 |               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                                                         |
 |               |   Input: raw samples source=0, contiguous                                                                                                                                                 |
 |               | ]                                                                                                                                                                                         |
-|               |             MergeScan [is_placeholder=false, remote_input=[                                                                                                                               |
-|               | RawSeriesSource: metric=labels, tags=[host], fields=[cpu]                                                                                                                                 |
 |               |   TableScan: labels, partial_filters=[ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)]                                                               |
 |               | ]]                                                                                                                                                                                        |
 | physical_plan | ProjectionExec: expr=[date_trunc(Utf8("minute"),tql_grouped.ts)@0 as minute, count(Int64(1))@1 as point_count]                                                                            |
@@ -687,8 +706,7 @@ HAVING count(*) > 1;
 |               |           ProjectionExec: expr=[ts@0 as ts]                                                                                                                                               |
 |               |             FusedSeriesExec                                                                                                                                                               |
 |               | native_tree=[                                                                                                                                                                             |
-|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                                                         |
-|               |   Input: raw samples source=0, contiguous                                                                                                                                                 |
+|               | Input: evaluated samples source=0, contiguous                                                                                                                                             |
 |               | ]                                                                                                                                                                                         |
 |               |               SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                                                        |
 |               |                 MergeScanExec: REDACTED
@@ -737,11 +755,14 @@ SELECT 'host2' as source, ts, cpu FROM host2_data;
 |               |       Projection: ts, labels{host="host1"} AS cpu                                                                                                 |
 |               |         FusedSeries                                                                                                                               |
 |               | native_tree=[                                                                                                                                     |
+|               | Input: evaluated samples source=0, contiguous                                                                                                     |
+|               | ]                                                                                                                                                 |
+|               |           MergeScan [is_placeholder=false, remote_input=[                                                                                         |
+|               | FusedSeries: (output: series_frame)                                                                                                               |
+|               | native_tree=[                                                                                                                                     |
 |               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                 |
 |               |   Input: raw samples source=0, contiguous                                                                                                         |
 |               | ]                                                                                                                                                 |
-|               |           MergeScan [is_placeholder=false, remote_input=[                                                                                         |
-|               | RawSeriesSource: metric=labels, tags=[host], fields=[cpu]                                                                                         |
 |               |   TableScan: labels, partial_filters=[host = Utf8("host1"), ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)] |
 |               | ]]                                                                                                                                                |
 |               |   Projection: Utf8("host2") AS source, host2_data.ts, host2_data.cpu                                                                              |
@@ -749,27 +770,28 @@ SELECT 'host2' as source, ts, cpu FROM host2_data;
 |               |       Projection: ts, labels{host="host2"} AS cpu                                                                                                 |
 |               |         FusedSeries                                                                                                                               |
 |               | native_tree=[                                                                                                                                     |
+|               | Input: evaluated samples source=0, contiguous                                                                                                     |
+|               | ]                                                                                                                                                 |
+|               |           MergeScan [is_placeholder=false, remote_input=[                                                                                         |
+|               | FusedSeries: (output: series_frame)                                                                                                               |
+|               | native_tree=[                                                                                                                                     |
 |               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                 |
 |               |   Input: raw samples source=0, contiguous                                                                                                         |
 |               | ]                                                                                                                                                 |
-|               |           MergeScan [is_placeholder=false, remote_input=[                                                                                         |
-|               | RawSeriesSource: metric=labels, tags=[host], fields=[cpu]                                                                                         |
 |               |   TableScan: labels, partial_filters=[host = Utf8("host2"), ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)] |
 |               | ]]                                                                                                                                                |
 | physical_plan | UnionExec                                                                                                                                         |
 |               |   ProjectionExec: expr=[host1 as source, ts@0 as ts, labels{host="host1"}@1 as cpu]                                                               |
 |               |     FusedSeriesExec                                                                                                                               |
 |               | native_tree=[                                                                                                                                     |
-|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                 |
-|               |   Input: raw samples source=0, contiguous                                                                                                         |
+|               | Input: evaluated samples source=0, contiguous                                                                                                     |
 |               | ]                                                                                                                                                 |
 |               |       SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                        |
 |               |         MergeScanExec: REDACTED
 |               |   ProjectionExec: expr=[host2 as source, ts@0 as ts, labels{host="host2"}@1 as cpu]                                                               |
 |               |     FusedSeriesExec                                                                                                                               |
 |               | native_tree=[                                                                                                                                     |
-|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                 |
-|               |   Input: raw samples source=0, contiguous                                                                                                         |
+|               | Input: evaluated samples source=0, contiguous                                                                                                     |
 |               | ]                                                                                                                                                 |
 |               |       SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                        |
 |               |         MergeScanExec: REDACTED
@@ -824,11 +846,14 @@ SELECT count(*) as high_values FROM final;
 |               |                   Projection: ts, metric                                                                                    |
 |               |                     FusedSeries                                                                                             |
 |               | native_tree=[                                                                                                               |
+|               | Input: evaluated samples source=0, contiguous                                                                               |
+|               | ]                                                                                                                           |
+|               |                       MergeScan [is_placeholder=false, remote_input=[                                                       |
+|               | FusedSeries: (output: series_frame)                                                                                         |
+|               | native_tree=[                                                                                                               |
 |               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                           |
 |               |   Input: raw samples source=0, contiguous                                                                                   |
 |               | ]                                                                                                                           |
-|               |                       MergeScan [is_placeholder=false, remote_input=[                                                       |
-|               | RawSeriesSource: metric=metric, tags=[], fields=[val]                                                                       |
 |               |   TableScan: metric, partial_filters=[ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)] |
 |               | ]]                                                                                                                          |
 | physical_plan | ProjectionExec: expr=[count(Int64(1))@0 as high_values]                                                                     |
@@ -839,8 +864,7 @@ SELECT count(*) as high_values FROM final;
 |               |           ProjectionExec: expr=[ts@0 as ts, metric@1 as metric]                                                             |
 |               |             FusedSeriesExec                                                                                                 |
 |               | native_tree=[                                                                                                               |
-|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                           |
-|               |   Input: raw samples source=0, contiguous                                                                                   |
+|               | Input: evaluated samples source=0, contiguous                                                                               |
 |               | ]                                                                                                                           |
 |               |               SeriesRepartitionExec: outputs=4, input_partitions=1                                                          |
 |               |                 MergeScanExec: REDACTED
@@ -872,18 +896,20 @@ SELECT * FROM time_shifted;
 |               |   Projection: ts AS ts, metric offset 50s AS val                                                                             |
 |               |     FusedSeries                                                                                                              |
 |               | native_tree=[                                                                                                                |
+|               | Input: evaluated samples source=0, contiguous                                                                                |
+|               | ]                                                                                                                            |
+|               |       MergeScan [is_placeholder=false, remote_input=[                                                                        |
+|               | FusedSeries: (output: series_frame)                                                                                          |
+|               | native_tree=[                                                                                                                |
 |               | Instant: lookback 300000ms offset 50000 on grid 0/10000x5 stored rows                                                        |
 |               |   Input: raw samples source=0, contiguous                                                                                    |
 |               | ]                                                                                                                            |
-|               |       MergeScan [is_placeholder=false, remote_input=[                                                                        |
-|               | RawSeriesSource: metric=metric, tags=[], fields=[val]                                                                        |
 |               |   TableScan: metric, partial_filters=[ts > TimestampMillisecond(-350000, None) AND ts <= TimestampMillisecond(-10000, None)] |
 |               | ]]                                                                                                                           |
 | physical_plan | ProjectionExec: expr=[ts@0 as ts, metric offset 50s@1 as val]                                                                |
 |               |   FusedSeriesExec                                                                                                            |
 |               | native_tree=[                                                                                                                |
-|               | Instant: lookback 300000ms offset 50000 on grid 0/10000x5 stored rows                                                        |
-|               |   Input: raw samples source=0, contiguous                                                                                    |
+|               | Input: evaluated samples source=0, contiguous                                                                                |
 |               | ]                                                                                                                            |
 |               |     SeriesRepartitionExec: outputs=4, input_partitions=1                                                                     |
 |               |       MergeScanExec: REDACTED
@@ -963,11 +989,11 @@ LIMIT 5;
 |               |       HashJoinExec: mode=Partitioned, join_type=Inner, on=[(date_trunc(Utf8("second"),t.ts)@2, date_trunc(Utf8("second"),l.ts)@2)], projection=[ts@0, cpu@1, host@4] |
 |               |         RepartitionExec: REDACTED
 |               |           ProjectionExec: expr=[ts@0 as ts, CAST(host@2 AS Dictionary(UInt32, Utf8)) as cpu, date_trunc(second, ts@0) as date_trunc(Utf8("second"),t.ts)]            |
-|               |             RepartitionExec: REDACTED
-|               |               FusedSeriesExec                                                                                                                                        |
+|               |             FusedSeriesExec                                                                                                                                          |
 |               | native_tree=[                                                                                                                                                        |
 |               | Input: evaluated samples source=0, contiguous                                                                                                                        |
 |               | ]                                                                                                                                                                    |
+|               |               SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                                   |
 |               |                 MergeScanExec: REDACTED
 |               |         RepartitionExec: REDACTED
 |               |           ProjectionExec: expr=[ts@0 as ts, host@1 as host, date_trunc(second, ts@0) as date_trunc(Utf8("second"),l.ts)]                                             |
@@ -1048,14 +1074,13 @@ LIMIT 5;
 |               |     ProjectionExec: expr=[ts@0 as ts, cpu@1 as avg_value, host@2 as host]                                                                                            |
 |               |       HashJoinExec: mode=Partitioned, join_type=Inner, on=[(date_trunc(Utf8("second"),t.ts)@2, date_trunc(Utf8("second"),l.ts)@2)], projection=[ts@1, cpu@0, host@4] |
 |               |         RepartitionExec: REDACTED
-|               |           ProjectionExec: expr=[cpu@0 as cpu, ts@1 as ts, date_trunc(second, ts@1) as date_trunc(Utf8("second"),t.ts)]                                               |
-|               |             RepartitionExec: REDACTED
-|               |               ProjectionExec: expr=[avg_over_time(labels[30s])@1 as cpu, ts@0 as ts]                                                                                 |
-|               |                 FusedSeriesExec                                                                                                                                      |
+|               |           ProjectionExec: expr=[avg_over_time(labels[30s])@1 as cpu, ts@0 as ts, date_trunc(second, ts@0) as date_trunc(Utf8("second"),t.ts)]                        |
+|               |             FusedSeriesExec                                                                                                                                          |
 |               | native_tree=[                                                                                                                                                        |
 |               | Input: evaluated samples source=0, contiguous                                                                                                                        |
 |               | ]                                                                                                                                                                    |
-|               |                   MergeScanExec: REDACTED
+|               |               SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                                   |
+|               |                 MergeScanExec: REDACTED
 |               |         RepartitionExec: REDACTED
 |               |           ProjectionExec: expr=[ts@0 as ts, host@1 as host, date_trunc(second, ts@0) as date_trunc(Utf8("second"),l.ts)]                                             |
 |               |             RepartitionExec: REDACTED
@@ -1125,11 +1150,14 @@ SELECT count(*) FROM tql_lookback;
 |               |       Projection: ts AS ts                                                                                                 |
 |               |         FusedSeries                                                                                                        |
 |               | native_tree=[                                                                                                              |
+|               | Input: evaluated samples source=0, contiguous                                                                              |
+|               | ]                                                                                                                          |
+|               |           MergeScan [is_placeholder=false, remote_input=[                                                                  |
+|               | FusedSeries: (output: series_frame)                                                                                        |
+|               | native_tree=[                                                                                                              |
 |               | Instant: lookback 15000ms offset 0 on grid 0/10000x5 stored rows                                                           |
 |               |   Input: raw samples source=0, contiguous                                                                                  |
 |               | ]                                                                                                                          |
-|               |           MergeScan [is_placeholder=false, remote_input=[                                                                  |
-|               | RawSeriesSource: metric=metric, tags=[], fields=[val]                                                                      |
 |               |   TableScan: metric, partial_filters=[ts > TimestampMillisecond(-15000, None) AND ts <= TimestampMillisecond(40000, None)] |
 |               | ]]                                                                                                                         |
 | physical_plan | ProjectionExec: expr=[count(Int64(1))@0 as count(*)]                                                                       |
@@ -1139,8 +1167,7 @@ SELECT count(*) FROM tql_lookback;
 |               |         ProjectionExec: expr=[ts@0 as ts]                                                                                  |
 |               |           FusedSeriesExec                                                                                                  |
 |               | native_tree=[                                                                                                              |
-|               | Instant: lookback 15000ms offset 0 on grid 0/10000x5 stored rows                                                           |
-|               |   Input: raw samples source=0, contiguous                                                                                  |
+|               | Input: evaluated samples source=0, contiguous                                                                              |
 |               | ]                                                                                                                          |
 |               |             SeriesRepartitionExec: outputs=4, input_partitions=1                                                           |
 |               |               MergeScanExec: REDACTED

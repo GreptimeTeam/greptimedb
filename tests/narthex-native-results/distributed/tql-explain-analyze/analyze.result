@@ -23,14 +23,17 @@ TQL ANALYZE (0, 10, '5s') test;
 +-+-+-+
 | 0_| 0_|_FusedSeriesExec REDACTED
 |_|_|_native_tree=[_|
-|_|_|_Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows, REDACTED
-|_|_|_Input: raw samples source=0, contiguous, REDACTED
+|_|_|_Input: evaluated samples source=0, contiguous, REDACTED
 |_|_|_]_|
 |_|_|_SeriesRepartitionExec REDACTED
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
 | 1_| 0_|_SeriesRepartitionExec REDACTED
-|_|_|_RawSeriesSourceExec REDACTED
+|_|_|_FusedSeriesExec: (output: series_frame) REDACTED
+|_|_|_native_tree=[_|
+|_|_|_Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows, REDACTED
+|_|_|_Input: raw samples source=0, contiguous, REDACTED
+|_|_|_]_|
 |_|_|_CooperativeExec REDACTED
 |_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 REDACTED
 |_|_|_|
@@ -54,14 +57,17 @@ TQL ANALYZE (0, 10, '1s', '2s') test;
 +-+-+-+
 | 0_| 0_|_FusedSeriesExec REDACTED
 |_|_|_native_tree=[_|
-|_|_|_Instant: lookback 2000ms offset 0 on grid 0/1000x11 stored rows, REDACTED
-|_|_|_Input: raw samples source=0, contiguous, REDACTED
+|_|_|_Input: evaluated samples source=0, contiguous, REDACTED
 |_|_|_]_|
 |_|_|_SeriesRepartitionExec REDACTED
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
 | 1_| 0_|_SeriesRepartitionExec REDACTED
-|_|_|_RawSeriesSourceExec REDACTED
+|_|_|_FusedSeriesExec: (output: series_frame) REDACTED
+|_|_|_native_tree=[_|
+|_|_|_Instant: lookback 2000ms offset 0 on grid 0/1000x11 stored rows, REDACTED
+|_|_|_Input: raw samples source=0, contiguous, REDACTED
+|_|_|_]_|
 |_|_|_CooperativeExec REDACTED
 |_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 REDACTED
 |_|_|_|
@@ -84,14 +90,17 @@ TQL ANALYZE ('1970-01-01T00:00:00'::timestamp, '1970-01-01T00:00:00'::timestamp 
 +-+-+-+
 | 0_| 0_|_FusedSeriesExec REDACTED
 |_|_|_native_tree=[_|
-|_|_|_Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows, REDACTED
-|_|_|_Input: raw samples source=0, contiguous, REDACTED
+|_|_|_Input: evaluated samples source=0, contiguous, REDACTED
 |_|_|_]_|
 |_|_|_SeriesRepartitionExec REDACTED
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
 | 1_| 0_|_SeriesRepartitionExec REDACTED
-|_|_|_RawSeriesSourceExec REDACTED
+|_|_|_FusedSeriesExec: (output: series_frame) REDACTED
+|_|_|_native_tree=[_|
+|_|_|_Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows, REDACTED
+|_|_|_Input: raw samples source=0, contiguous, REDACTED
+|_|_|_]_|
 |_|_|_CooperativeExec REDACTED
 |_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 REDACTED
 |_|_|_|
@@ -117,14 +126,17 @@ TQL ANALYZE VERBOSE (0, 10, '5s') test;
 +-+-+-+
 | 0_| 0_|_FusedSeriesExec REDACTED
 |_|_|_native_tree=[_|
-|_|_|_Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows, REDACTED
-|_|_|_Input: raw samples source=0, contiguous, REDACTED
+|_|_|_Input: evaluated samples source=0, contiguous, REDACTED
 |_|_|_]_|
 |_|_|_SeriesRepartitionExec REDACTED
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
 | 1_| 0_|_SeriesRepartitionExec REDACTED
-|_|_|_RawSeriesSourceExec REDACTED
+|_|_|_FusedSeriesExec: (output: series_frame) REDACTED
+|_|_|_native_tree=[_|
+|_|_|_Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows, REDACTED
+|_|_|_Input: raw samples source=0, contiguous, REDACTED
+|_|_|_]_|
 |_|_|_CooperativeExec REDACTED
 |_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 REDACTED
 |_|_|_|
@@ -155,19 +167,26 @@ TQL ANALYZE (0, 10, '5s') test;
 +-+-+-+
 | 0_| 0_|_FusedSeriesExec REDACTED
 |_|_|_native_tree=[_|
-|_|_|_Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
-|_|_|_Input: raw samples source=0, contiguous_|
+|_|_|_Input: evaluated samples source=0, contiguous_|
 |_|_|_]_|
 |_|_|_SeriesRepartitionExec REDACTED
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
 | 1_| 0_|_SeriesRepartitionExec REDACTED
-|_|_|_RawSeriesSourceExec REDACTED
+|_|_|_FusedSeriesExec: (output: series_frame) REDACTED
+|_|_|_native_tree=[_|
+|_|_|_Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
+|_|_|_Input: raw samples source=0, contiguous_|
+|_|_|_]_|
 |_|_|_CooperativeExec REDACTED
 |_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 REDACTED
 |_|_|_|
 | 1_| 1_|_SeriesRepartitionExec REDACTED
-|_|_|_RawSeriesSourceExec REDACTED
+|_|_|_FusedSeriesExec: (output: series_frame) REDACTED
+|_|_|_native_tree=[_|
+|_|_|_Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
+|_|_|_Input: raw samples source=0, contiguous_|
+|_|_|_]_|
 |_|_|_CooperativeExec REDACTED
 |_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 REDACTED
 |_|_|_|
@@ -191,7 +210,7 @@ TQL ANALYZE (0, 10, '5s') rate(test[10s]);
 |_|_|_native_tree=[_|
 |_|_|_Input: evaluated samples source=0, contiguous_|
 |_|_|_]_|
-|_|_|_CooperativeExec REDACTED
+|_|_|_SeriesRepartitionExec REDACTED
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
 | 1_| 0_|_SeriesRepartitionExec REDACTED

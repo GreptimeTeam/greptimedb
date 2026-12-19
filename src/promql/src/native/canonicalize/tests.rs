@@ -382,7 +382,7 @@ fn a_fresh_destination_needs_no_collection() {
 }
 
 #[test]
-fn a_rewrite_after_ungrouped_topk_one_needs_no_collection() {
+fn a_rewrite_after_ungrouped_topk_one_is_collected() {
     let out = grid(0, 1000, 2);
     let renamed = map_ops(
         vector_over(selected(&out), topk(1.0)),
@@ -391,8 +391,8 @@ fn a_rewrite_after_ungrouped_topk_one_needs_no_collection() {
         ))],
     );
     let tree = passed(renamed, &scan_tags());
-    assert_eq!(0, merges(&tree));
-    assert!(matches!(tree.root().expr, NativeExpr::Map { .. }));
+    assert_eq!(1, merges(&tree));
+    assert!(matches!(tree.root().expr, NativeExpr::Merge { .. }));
 }
 
 #[test]

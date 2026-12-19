@@ -70,6 +70,7 @@ pub(crate) use promql::native::segment::{
     independent_scan_pair, is_empty_discovered_input, is_sourced_plan, pointwise_operand,
 };
 use promql::raw_time::RawTimeUnit;
+use promql::vector_match::Cardinality;
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher, Matchers};
 use promql_parser::parser::value::ValueType;
 use promql_parser::parser::{
@@ -1929,44 +1930,41 @@ impl PromPlanner {
                 .await?;
         // The compiler assigns a distinct source index to each selector occurrence. Fetch
         // the routing fact once per table, before folding the tree from those occurrences.
-        let placement = if spans_regions
-            && !partial_candidate
-            && !canonical_merge
-            && statement_kind == Some(FieldKind::Float)
-        {
-            let mut routes = vec![SelectorRoute::default(); prepared.len()];
-            let mut tables = HashMap::new();
-            for (input, (scan, _, metric, _, _, _, split, keys)) in
-                compiled.inputs.iter().zip(&prepared)
-            {
-                let LogicalPlan::TableScan(table) = scan else {
-                    continue;
-                };
-                if *split || metric.is_none() {
-                    continue;
+        let placement =
+            if spans_regions && !partial_candidate && statement_kind == Some(FieldKind::Float) {
+                let mut routes = vec![SelectorRoute::default(); prepared.len()];
+                let mut tables = HashMap::new();
+                for (input, (scan, _, metric, _, _, _, split, keys)) in
+                    compiled.inputs.iter().zip(&prepared)
+                {
+                    let LogicalPlan::TableScan(table) = scan else {
+                        continue;
+                    };
+                    if *split || metric.is_none() {
+                        continue;
+                    }
+                    let proved = if let Some(proved) = tables.get(&table.table_name) {
+                        *proved
+                    } else {
+                        let proved = self
+                            .routes_keep_series_in_one_region(scan, query_engine_state)
+                            .await?;
+                        tables.insert(table.table_name.clone(), proved);
+                        proved
+                    };
+                    routes[input.source_index] = SelectorRoute {
+                        whole_series: proved,
+                        keys: *keys,
+                    };
                 }
-                let proved = if let Some(proved) = tables.get(&table.table_name) {
-                    *proved
+                if routes.iter().any(|route| route.whole_series) {
+                    regional_placement(&tree, &routes).context(DataFusionPlanningSnafu)?
                 } else {
-                    let proved = self
-                        .routes_keep_series_in_one_region(scan, query_engine_state)
-                        .await?;
-                    tables.insert(table.table_name.clone(), proved);
-                    proved
-                };
-                routes[input.source_index] = SelectorRoute {
-                    whole_series: proved,
-                    keys: *keys,
-                };
-            }
-            if routes.iter().any(|route| route.whole_series) {
-                regional_placement(&tree, &routes).context(DataFusionPlanningSnafu)?
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            };
         let window_on_regions = single_bare_scan
             && !required_placement
             && placement.as_ref().is_some_and(RegionalPlacement::at_root);
@@ -2082,32 +2080,6 @@ impl PromPlanner {
         // or a segment above it, so it checks itself the same way before that choice.
         if (multi_input || per_source_inputs) && !native_tree_supported(&tree) {
             return Ok(declined("runtime_refuses_the_tree"));
-        }
-        // A root canonical merge keeps the scan width: each partition merges its pieces and a
-        // canonical router collects each label set across partitions.
-        if selectors.len() == 1
-            && matches!(&tree.root().expr, NativeExpr::Merge { input } if pointwise_operand(input) && canonical_local_prefix(input) && !contains_global_consumer(input))
-            && let Some((plan, _)) = canonical_boundary_stages(
-                Arc::from(expression.as_str()),
-                &tree,
-                &children,
-                &source_tags,
-                &time,
-                &tags,
-                &metric,
-                format,
-                root_kind,
-                fused_output_tags,
-                expression_field_names,
-            )
-        {
-            return Ok(Some(native_planned(
-                plan,
-                frame_metadata,
-                root_kind,
-                time,
-                grid,
-            )));
         }
         if isolated_candidate_scan
             && let Some((candidate_tree, final_tree)) =
@@ -2286,6 +2258,79 @@ impl PromPlanner {
             .flatten();
         let placed_operands = frontend.is_some();
         let tree = frontend.unwrap_or(tree);
+        // A root canonical merge keeps the scan width: each partition merges its pieces and a
+        // canonical router collects each label set across partitions. A proven prefix already
+        // runs in the regions, so the merge reads their evaluated frames and only an unproven
+        // route falls back to the raw sources.
+        fn evaluated_pointwise_operand(node: &NativeNode) -> bool {
+            match &node.expr {
+                NativeExpr::Input(_) => node
+                    .output
+                    .samples()
+                    .is_some_and(|schema| schema.eval_grid.is_some()),
+                NativeExpr::Instant { input, .. } | NativeExpr::Window { input, .. } => {
+                    evaluated_pointwise_operand(input)
+                }
+                NativeExpr::Map { input, .. } | NativeExpr::Timestamp { input } => {
+                    evaluated_pointwise_operand(input)
+                }
+                NativeExpr::ParameterizedMap {
+                    input, parameters, ..
+                } if parameters.iter().all(NativeNode::is_data_free) => {
+                    evaluated_pointwise_operand(input)
+                }
+                NativeExpr::Binary {
+                    left,
+                    right,
+                    matching,
+                } if matching.cardinality == Cardinality::OneToOne => {
+                    match (&left.output, &right.output) {
+                        (NativeType::Scalar(_), NativeType::Samples(_)) if left.is_data_free() => {
+                            evaluated_pointwise_operand(right)
+                        }
+                        (NativeType::Samples(_), NativeType::Scalar(_)) if right.is_data_free() => {
+                            evaluated_pointwise_operand(left)
+                        }
+                        _ => false,
+                    }
+                }
+                _ => false,
+            }
+        }
+        let placed_prefix = matches!(&tree.root().expr, NativeExpr::Merge { input }
+            if evaluated_pointwise_operand(input));
+        let boundary_tags = if placed_prefix {
+            fused_output_tags(tree.root(), &source_tags).unwrap_or_else(|| tags.clone())
+        } else {
+            tags.clone()
+        };
+        if selectors.len() == 1
+            && matches!(&tree.root().expr, NativeExpr::Merge { input }
+                if (pointwise_operand(input) || placed_prefix)
+                    && canonical_local_prefix(input)
+                    && !contains_global_consumer(input))
+            && let Some((plan, _)) = canonical_boundary_stages(
+                Arc::from(expression.as_str()),
+                &tree,
+                &children,
+                &source_tags,
+                &time,
+                &boundary_tags,
+                &metric,
+                format,
+                root_kind,
+                fused_output_tags,
+                expression_field_names,
+            )
+        {
+            return Ok(Some(native_planned(
+                plan,
+                frame_metadata,
+                root_kind,
+                time,
+                grid,
+            )));
+        }
         if required_placement
             || matches!(locality, InputLocality::SinglePartition)
             || placed_operands

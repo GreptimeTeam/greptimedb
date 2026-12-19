@@ -903,8 +903,15 @@ impl FusedSeries {
                     }
                     return Ok((input, label_source, ordering));
                 }
+                let width = target_partitions.unwrap_or(count).max(1);
                 let required = if normalize {
                     1
+                } else if matching_partitions.is_none() && count < width {
+                    // Evaluated frames from a proven regional prefix arrive at the region count's
+                    // width. Route them by canonical label set up to the width this execution was
+                    // asked for, so the node keeps the session's width instead of the region
+                    // count's.
+                    width
                 } else {
                     matching_partitions.unwrap_or(count)
                 };
@@ -923,6 +930,14 @@ impl FusedSeries {
                         .filter(|routing| {
                             required > 1 && !routes_as(input.as_ref(), required, routing)
                         })
+                } else if (window_sources.contains(&index)
+                    && !(count == 1 && actual_ordering == SeriesOrdering::Contiguous)
+                    && input.downcast_ref::<SeriesRepartitionExec>().is_none())
+                    || ((matching_policy.is_none() || self.canonical_producer) && required != count)
+                {
+                    Some(SeriesRouting::CanonicalLabels)
+                } else {
+                    None
                 };
                 Ok(match routing {
                     Some(routing) => (

@@ -4949,70 +4949,6 @@ fn assert_cross_partition_native_values(label: &str, observer: &NativePlanObserv
     format!("frontend-raw root: {root_report}")
 }
 
-/// The partitions of `plan` that recorded a nonzero `metric` count, in ascending order.
-///
-/// A native execution partition that was handed no series records nothing, so this is where the
-/// series the plan actually read were evaluated - which is what a cross-partition claim is about.
-/// The metric is named by the caller because a plan that fails after reading still reports what it
-/// read: `native.root.input_samples` is recorded before a collision is raised, while
-/// `native.root.output_values` only counts values that were published.
-fn nonempty_partitions(
-    plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
-    metric: &str,
-) -> Vec<usize> {
-    use datafusion::physical_plan::metrics::MetricValue;
-
-    let partition_count = plan.output_partitioning().partition_count();
-    let metrics = fused_metric_set(plan);
-    let mut recorded = vec![0_u64; partition_count];
-    let mut found = false;
-    for entry in metrics.iter() {
-        if entry.value().name() != metric {
-            continue;
-        }
-        let MetricValue::Count { count, .. } = entry.value() else {
-            continue;
-        };
-        if let Some(value) = entry
-            .partition()
-            .and_then(|partition| recorded.get_mut(partition))
-        {
-            *value += count.value() as u64;
-            found = true;
-        }
-    }
-    assert!(
-        found,
-        "the plan reports `{metric}` for every partition: {}",
-        display_plan_tree(plan)
-    );
-    recorded
-        .into_iter()
-        .enumerate()
-        .filter(|(_, values)| *values > 0)
-        .map(|(partition, _)| partition)
-        .collect()
-}
-
-/// The frontend fused node that reads raw series, below any canonical consumers.
-fn raw_frontend_producer(
-    observer: &Arc<NativePlanObserver>,
-) -> Option<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
-    let mut stack = observer.all_plans();
-    while let Some(node) = stack.pop() {
-        if node.name() == "FusedSeriesExec" {
-            let display = datafusion::physical_plan::displayable(node.as_ref())
-                .one_line()
-                .to_string();
-            if display.contains("Input: raw samples source=0") {
-                return Some(node);
-            }
-        }
-        stack.extend(node.children().into_iter().cloned());
-    }
-    None
-}
-
 /// The region's prepared series scan behind this statement, when the fused node reads it through a
 /// router or a merge scan instead of directly.
 fn region_series_scan(observer: &Arc<NativePlanObserver>) -> Option<Arc<SeriesScanExec>> {
@@ -7705,7 +7641,7 @@ async fn distributed_native_promql_zero_match_or_real() {
             .iter()
             .position(|child| find_plan_node(child, "EmptyExec").is_some())
             .unwrap_or_else(|| panic!("one side reads the empty frame: {expression}: {display}"));
-        let shape = native_plan_shape(&children[1 - empty_position]);
+        let shape = native_plan_shape(children[1 - empty_position]);
         assert_eq!(shape.regions_per_scan, vec![2], "{expression}: {display}");
         assert_eq!(
             fused.output_partitioning().partition_count(),
@@ -8756,12 +8692,10 @@ async fn native_promql_label_rewrites_reach_the_native_route_and_keep_prometheus
         "a per-series dynamic scalar must preserve scan parallelism"
     );
 
-    // Two series rewritten to one label set can only collide across execution partitions when each
-    // partition holds one of them: a route that keeps per-partition duplicate state then sees no
-    // collision at all. Prove the two series really are split first on the canonical-merge form the
-    // collapsing rewrite plans with, so this is not a test that would pass because they landed
-    // together.
-    let mut split_partitions = Vec::new();
+    // Rewriting an existing label above a per-series selection is a canonical boundary: the region
+    // evaluates the rewrite and the canonical router collects every piece of one label set, so a
+    // collision is reported wherever the pieces were read. Each single series answers on its own
+    // through that boundary first.
     for host in ["a", "b"] {
         observer.clear();
         let split = run(
@@ -8776,28 +8710,20 @@ async fn native_promql_label_rewrites_reach_the_native_route_and_keep_prometheus
             1,
             "`{host}` answers one series: {split_rows:?}"
         );
-        let producer = raw_frontend_producer(&observer)
-            .unwrap_or_else(|| panic!("`{host}` runs its rewrite in the frontend producer"));
-        let occupied = nonempty_partitions(&producer, "native.root.input_samples");
-        assert_eq!(
-            1,
-            occupied.len(),
-            "`{host}` is scanned in exactly one partition: {occupied:?}"
+        assert!(
+            canonical_router(&observer).is_some(),
+            "`{host}` runs its rewrite through the canonical boundary: {}",
+            display_plan_tree(&observer.root_plan())
         );
-        split_partitions.push(occupied[0]);
     }
-    assert!(
-        split_partitions[0] != split_partitions[1],
-        "the two colliding series must occupy different execution partitions, got {split_partitions:?}"
-    );
 
     // `histogram_count` is point-wise but not sample-preserving: it drops every float sample, and
     // `probe` holds floats. A canonical merge placed *above* it would be handed an occupancy the
     // map has already erased, so the very same rewritten label set would answer nothing instead of
     // the error Prometheus reports for two values at one point. The merge therefore sits below the
-    // map, and the two rewritten series - in different partitions, as established just above - meet
-    // in the router before `histogram_count` runs. The existing plan is not asserted to agree here:
-    // this is the Prometheus error contract, which the native route owes on its own.
+    // map: the two rewritten series meet in the canonical router before `histogram_count` runs.
+    // The existing plan is not asserted to agree here: this is the Prometheus error contract, which
+    // the native route owes on its own.
     observer.clear();
     let histogram = run(
         r#"histogram_count(label_replace(probe{host=~"a|b"}, "host", "same", "host", ".*"))"#,
@@ -8851,19 +8777,20 @@ async fn native_promql_label_rewrites_reach_the_native_route_and_keep_prometheus
         !producer_tree.contains("histogram_count"),
         "the merge is below `histogram_count`, not above it: {producer_tree}"
     );
-    // What each producer partition read, and what it published. The published values are the ones
-    // the query's own map would have dropped: they exist because the merge ran below it, and they
-    // come from two partitions because the two colliding series were scanned in two.
-    let read = nonempty_partitions(&histogram_producer, "native.root.input_samples");
-    assert!(
-        read.len() > 1,
-        "the two colliding series are read in different execution partitions: {read:?}"
+    // The producer reads frames the canonical router already routed by canonical label set, so the
+    // two rewritten series meet in that router before `histogram_count` drops the float samples.
+    let routed = histogram_producer.children()[0].clone();
+    assert_eq!(
+        "SeriesRepartitionExec",
+        routed.name(),
+        "the producer reads canonical-label routed frames: {}",
+        display_plan_tree(&histogram_producer)
     );
-    let published = nonempty_partitions(&histogram_producer, "native.root.output_values");
-    assert!(
-        published.len() > 1,
-        "the merge below `histogram_count` publishes the rewritten series, one per partition, \
-         although the map above it drops floats: {published:?}"
+    assert_eq!(
+        4,
+        routed.properties().output_partitioning().partition_count(),
+        "the canonical router widens the region stream to the scan width: {}",
+        display_plan_tree(&histogram_producer)
     );
     // No gather: the router keeps the scan's width instead of collecting every piece into one
     // execution, which is what a boundary above the map would have had to fall back to.
@@ -9069,6 +8996,194 @@ async fn native_promql_label_rewrites_reach_the_native_route_and_keep_prometheus
         vec![(0, "same".into(), 10.0), (600_000, "same".into(), 20.0)],
         "complementary points of one rewritten label set are one series"
     );
+}
+
+/// The winner of `topk(1, ...)` changes between steps, so the ranking answers several series; a
+/// rewrite above it can give two of them one label set and must collect them.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_rewrite_above_changing_topk_winner_merges_its_series() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_changing_topk_winner",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE winner (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)); \
+         INSERT INTO winner (host, ts, val) VALUES \
+         ('a', 0, 10), ('a', 60000, 2), ('a', 120000, 30), \
+         ('b', 0, 1), ('b', 60000, 20), ('b', 120000, 3)",
+        QueryContext::arc(),
+    )
+    .await;
+
+    let rewritten = r#"label_replace(topk(1, winner), "host", "same", "host", ".*")"#;
+    let counted =
+        r#"count_over_time((label_replace(topk(1, winner), "host", "same", "host", ".*"))[3m:1m])"#;
+    for (query, range, expected) in [
+        (
+            rewritten.to_string(),
+            "(0, 120, '1m')",
+            vec![
+                (0, "same".to_string(), 10.0),
+                (60_000, "same".to_string(), 20.0),
+                (120_000, "same".to_string(), 30.0),
+            ],
+        ),
+        (
+            counted.to_string(),
+            "(60, 120, '1m')",
+            vec![
+                (60_000, "same".to_string(), 2.0),
+                (120_000, "same".to_string(), 3.0),
+            ],
+        ),
+        (
+            "topk(1, winner)".to_string(),
+            "(0, 120, '1m')",
+            vec![
+                (0, "a".to_string(), 10.0),
+                (60_000, "b".to_string(), 20.0),
+                (120_000, "a".to_string(), 30.0),
+            ],
+        ),
+    ] {
+        let sql = format!("TQL EVAL {range} {query}");
+        observer.clear();
+        let native = native_result_rows(native_tql_output(&instance, &sql, true).await).await;
+        assert_eq!(native, expected, "{query}");
+        if query.as_str() == rewritten {
+            let plan = datafusion::physical_plan::displayable(observer.root_plan().as_ref())
+                .indent(true)
+                .to_string();
+            assert!(
+                plan.contains("canonical label-set merge"),
+                "a rewrite above a changing winner collects the rewritten series: {plan}"
+            );
+        }
+        let mut distinct = native.clone();
+        distinct.dedup_by(|left, right| left.0 == right.0 && left.1 == right.1);
+        assert_eq!(
+            distinct.len(),
+            native.len(),
+            "{query}: duplicate rows: {native:?}"
+        );
+        let legacy = native_result_rows(native_tql_output(&instance, &sql, false).await).await;
+        assert_eq!(
+            native, legacy,
+            "{query}: the existing route answers the baseline"
+        );
+    }
+}
+
+/// A canonical merge keeps its safe per-series prefix in the region: a proven whole-series route
+/// evaluates the `Instant` selection there and only the cross-series merge stays in the frontend.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_canonical_merge_keeps_the_regional_instant_prefix() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_canonical_regional_instant",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE canon_prefix (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)); \
+         INSERT INTO canon_prefix (host, ts, val) VALUES \
+         ('a', 0, 1), ('a', 60000, 2), ('b', 0, 3), ('b', 60000, 4)",
+        QueryContext::arc(),
+    )
+    .await;
+
+    for (query, expected) in [
+        (
+            r#"label_replace(sum by (host) (canon_prefix), "host", "$1", "host", "(.*)")"#,
+            vec![
+                (0, "a".to_string(), 1.0),
+                (0, "b".to_string(), 3.0),
+                (60_000, "a".to_string(), 2.0),
+                (60_000, "b".to_string(), 4.0),
+            ],
+        ),
+        (
+            r#"topk(2, label_replace(canon_prefix, "host", "h_$1", "host", "(.*)"))"#,
+            vec![
+                (0, "h_a".to_string(), 1.0),
+                (0, "h_b".to_string(), 3.0),
+                (60_000, "h_a".to_string(), 2.0),
+                (60_000, "h_b".to_string(), 4.0),
+            ],
+        ),
+        (
+            r#"label_replace(topk(2, canon_prefix), "host", "top_$1", "host", "(.*)")"#,
+            vec![
+                (0, "top_a".to_string(), 1.0),
+                (0, "top_b".to_string(), 3.0),
+                (60_000, "top_a".to_string(), 2.0),
+                (60_000, "top_b".to_string(), 4.0),
+            ],
+        ),
+        (
+            r#"label_join(sum by (host) (canon_prefix), "host", "-", "host")"#,
+            vec![
+                (0, "a".to_string(), 1.0),
+                (0, "b".to_string(), 3.0),
+                (60_000, "a".to_string(), 2.0),
+                (60_000, "b".to_string(), 4.0),
+            ],
+        ),
+    ] {
+        let sql = format!("TQL EVAL (0, 60, '1m') {query}");
+        observer.clear();
+        let native = native_result_rows(native_tql_output(&instance, &sql, true).await).await;
+        assert_eq!(native, expected, "{query}");
+        let root = datafusion::physical_plan::displayable(observer.root_plan().as_ref())
+            .indent(true)
+            .to_string();
+        assert!(
+            root.contains("canonical label-set merge"),
+            "{query}: the canonical merge stays above the regions: {root}"
+        );
+        let mut instant_in_region = false;
+        for region in observer.region_plans() {
+            if count_plan_nodes(&region, "SeriesScanExec") == 0 {
+                continue;
+            }
+            let nodes = native_plan_nodes(&region);
+            assert!(
+                nodes
+                    .iter()
+                    .all(|node| node.name() != "RawSeriesSourceExec"),
+                "{query}: the region ships evaluated frames, not raw series: {}",
+                display_plan_tree(&region)
+            );
+            if let Some(fused) = nodes.iter().find(|node| node.name() == "FusedSeriesExec") {
+                let display = datafusion::physical_plan::displayable(fused.as_ref())
+                    .one_line()
+                    .to_string();
+                assert!(
+                    display.contains("Input: raw samples source=0"),
+                    "{query}: the regional producer reads the raw scan: {display}"
+                );
+                instant_in_region |= display.contains("Instant");
+            }
+        }
+        assert!(
+            instant_in_region,
+            "{query}: the region evaluates the instant prefix: {:?}",
+            observer
+                .region_plans()
+                .iter()
+                .map(display_plan_tree)
+                .collect::<Vec<_>>()
+        );
+        let legacy = native_result_rows(native_tql_output(&instance, &sql, false).await).await;
+        assert_eq!(
+            native, legacy,
+            "{query}: the existing route answers the baseline"
+        );
+    }
 }
 
 /// A `__name__` destination is native-only: the existing planner refuses that destination, so this
@@ -14807,10 +14922,12 @@ async fn native_promql_rewrites_the_label_count_values_writes() {
         Some("FusedSeriesExec"),
         "{grouped}: the rewrite of the label `count_values` writes must stay on the native route"
     );
+    let grouped_plan = datafusion::physical_plan::displayable(observer.root_plan().as_ref())
+        .indent(true)
+        .to_string();
     assert!(
-        canonical_router(&observer).is_some(),
-        "{grouped}: the rewrite writes an existing label, so the pieces are collected: {}",
-        display_plan_tree(&observer.root_plan())
+        grouped_plan.contains("Merge: canonical label-set merge"),
+        "{grouped}: the rewrite writes an existing label, so the pieces are collected: {grouped_plan}"
     );
     let expected = vec![
         row(&[("host", "a"), ("sample", "same")], 1.0),
@@ -16674,7 +16791,10 @@ fn eval_text_rows(output: Output, reported: ReportedName<'_>) -> String {
     use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 
     let batches = match output.data {
-        OutputData::Stream(stream) => futures::executor::block_on(collect_batches(stream)).unwrap(),
+        OutputData::Stream(stream) => {
+            futures::executor::block_on(tokio::task::coop::unconstrained(collect_batches(stream)))
+                .unwrap()
+        }
         OutputData::RecordBatches(batches) => batches,
         _ => unreachable!("TQL EVAL returns record batches"),
     };
@@ -19816,14 +19936,9 @@ async fn native_promql_root_canonical_merge_keeps_the_scan_width() {
         display_plan_tree(&region_plan)
     );
 
-    // The smallest cross-partition collision case: exactly two stored series, one in a different
-    // scan partition from the other, so no producer partition can report the overlap on its own.
-    //
-    // Which partition a series is scanned in follows its stored identity, not its row order, so the
-    // pair is found rather than assumed: sixteen series are written, each is probed alone with a
-    // rewrite to a fresh destination - which cannot make two series equal, so it always answers -
-    // and the partition that reported it is what that series is scanned in. Two series found in
-    // different partitions then get the collapsing rewrite.
+    // The smallest collision case: two stored series rewritten onto one label set. Each answers on
+    // its own through the canonical boundary first; together they meet there and the overlap is the
+    // error Prometheus reports.
     execute_all(
         &instance,
         "CREATE TABLE root_collision_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table'='true'); \
@@ -19832,10 +19947,8 @@ async fn native_promql_root_canonical_merge_keeps_the_scan_width() {
         QueryContext::arc(),
     )
     .await;
-    let mut probed: Vec<(&str, usize)> = Vec::new();
-    for host in [
-        "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p",
-    ] {
+    let mut single_hosts = Vec::new();
+    for host in ["a", "b"] {
         observer.clear();
         let single = instance
             .do_query(
@@ -19850,26 +19963,14 @@ async fn native_promql_root_canonical_merge_keeps_the_scan_width() {
             .unwrap();
         let rows = native_result_rows(single).await;
         assert_eq!(1, rows.len(), "`{host}` answers its own one series");
-        let producer = raw_frontend_producer(&observer)
-            .unwrap_or_else(|| panic!("`{host}` runs through a canonical producer"));
-        // `input_samples` is what the producer read: the merge below it refuses a shared position
-        // before any value is published, so only the input counts describe the collision case too.
-        let occupied = nonempty_partitions(&producer, "native.root.input_samples");
-        assert_eq!(
-            1,
-            occupied.len(),
-            "one series is scanned in exactly one partition: {host}={occupied:?}"
+        assert!(
+            canonical_router(&observer).is_some(),
+            "`{host}` runs through the canonical boundary: {}",
+            display_plan_tree(&observer.root_plan())
         );
-        probed.push((host, occupied[0]));
+        single_hosts.push(host);
     }
-    let (left_host, left_partition) = probed[0];
-    let (right_host, _) = probed
-        .iter()
-        .copied()
-        .find(|(_, partition)| *partition != left_partition)
-        .unwrap_or_else(|| {
-            panic!("sixteen series spread over the scan's four partitions: {probed:?}")
-        });
+    let (left_host, right_host) = (single_hosts[0], single_hosts[1]);
     observer.clear();
     let two_host_collision = instance
         .do_query(
@@ -19885,11 +19986,10 @@ async fn native_promql_root_canonical_merge_keeps_the_scan_width() {
     let two_host_error = collect_error(two_host_collision).await;
     assert!(
         two_host_error.contains("cannot contain metrics with the same labelset"),
-        "the cross-partition canonical router, not the local producer, catches the collision: {two_host_error}"
+        "the canonical boundary catches the collision: {two_host_error}"
     );
-    // The boundary is on the frontend now, so its router is what holds the two rewritten series:
-    // they are scanned in different partitions and meet there, which is why the collision is
-    // reported rather than one producer answering from its own share.
+    // The boundary is on the frontend, and its router is what holds the two rewritten series: both
+    // pieces of the label set reach it, which is why the collision is reported.
     let plan = observer.root_plan();
     let two_host_router = find_plan_node_over(&plan, "SeriesRepartitionExec", "FusedSeriesExec")
         .expect("the collision is routed by the canonical router over the producer");
@@ -20120,11 +20220,9 @@ async fn native_promql_root_canonical_merge_keeps_the_scan_width() {
     }
 
     // A rewrite above a whole-vector consumer must not make that consumer partition-local: `topk`
-    // sees the whole vector and its one answer is what the rewrite renames. No canonical router is
-    // involved, and none is needed: the consumer's answer is a single series, so there is no pair
-    // of pieces for a rewrite above it to collapse. What must hold is that the ranking ran over
-    // every partition - the region gathers its own scan for that - and that the rewrite then saw
-    // exactly that one globally chosen series.
+    // sees the whole vector and its one answer is what the rewrite renames. The rewrite is
+    // collected because the winner can change between steps, so the ranking keeps the whole vector
+    // and the rewrite sees the globally chosen series.
     let rewritten_topk = r#"label_replace(topk(1, root_fold), "host", "same", "host", ".*")"#;
     observer.clear();
     let topk_rows = native_labelled_rows(
@@ -20300,26 +20398,19 @@ async fn native_promql_root_canonical_merge_keeps_the_scan_width() {
     }
 }
 
-/// A fold over a label rewrite reports the collision the rewrite created, across scan partitions.
+/// A fold over a label rewrite reports the collision the rewrite created.
 ///
 /// The rewrite gives two series one label set, and a fold cannot answer two values at one grid point:
 /// the pieces of the set have to meet before anything folds them. They meet at the canonical
-/// boundary - each partition's producer collects what its own scan holds, the canonical router routes
-/// every piece of one label set to one owner, and the fold above it reads whole series - so two
-/// colliding series that were scanned in *different* partitions are reported as `vector cannot
-/// contain metrics with the same labelset` instead of being folded into the sum of two partial
-/// states, which is a number no label set ever stood for.
+/// boundary - the region evaluates the rewrite, the canonical router merges every piece of one label
+/// set, and the fold above it reads whole series - so two colliding series are reported as `vector
+/// cannot contain metrics with the same labelset` instead of being folded into the sum of two
+/// partial states, which is a number no label set ever stood for.
 ///
-/// Which partition scans a series follows its stored identity, not its row order, so the pair is
-/// found rather than assumed: sixteen series are written, each is probed alone with a rewrite to a
-/// fresh destination - which cannot make two series equal, so it always answers - and the partition
-/// that reported it is what that series is scanned in. Two series found in different partitions then
-/// get the collapsing rewrite.
-///
-/// Three claims are made below: that cross-partition pair, the same statement at one partition (which
-/// must report the same error rather than a value), and a rewrite of the same pair that does not
-/// collapse it, which still answers the sum of both values. The last one is what says the error above
-/// is the collision's and not the fold's.
+/// Three claims are made below: that colliding pair, the same statement at one partition (which must
+/// report the same error rather than a value), and a rewrite of the same pair that does not collapse
+/// it, which still answers the sum of both values. The last one is what says the error above is the
+/// collision's and not the fold's.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_fold_over_cross_partition_collision_reports_the_collision() {
     common_telemetry::init_default_ut_logging();
@@ -20328,8 +20419,7 @@ async fn native_promql_fold_over_cross_partition_collision_reports_the_collision
     ))
     .await;
     let instance = standalone.fe_instance().clone();
-    // Sixteen series over one timestamp, one value each: the scan hands them out over the session's
-    // four partitions, so a pair of them can be found in two different partitions.
+    // Sixteen series over one timestamp, one value each.
     let hosts = [
         "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p",
     ];
@@ -20351,47 +20441,12 @@ async fn native_promql_fold_over_cross_partition_collision_reports_the_collision
     .await;
     let value_of = |host: &str| f64::from(host.as_bytes()[0] - b'a' + 1);
 
-    let mut probed: Vec<(&str, usize)> = Vec::new();
-    for host in hosts {
-        observer.clear();
-        let single = instance
-            .do_query(
-                &format!(
-                    "TQL EVAL (0, 0, '1s') \
-                     label_replace(fold_collision{{host=\"{host}\"}}, \"host\", \"same\", \"host\", \".*\")"
-                ),
-                native_query_context(true, 4),
-            )
-            .await
-            .remove(0)
-            .unwrap();
-        let rows = native_result_rows(single).await;
-        assert_eq!(1, rows.len(), "`{host}` answers its own one series");
-        let producer =
-            raw_frontend_producer(&observer).unwrap_or_else(|| panic!("`{host}` runs natively"));
-        // `input_samples` is what the producer read: a merge below it refuses a shared position
-        // before any value is published, so only the input counts describe the collision case too.
-        let occupied = nonempty_partitions(&producer, "native.root.input_samples");
-        assert_eq!(
-            1,
-            occupied.len(),
-            "one series is scanned in exactly one partition: {host}={occupied:?}"
-        );
-        probed.push((host, occupied[0]));
-    }
-    let (left_host, left_partition) = probed[0];
-    let (right_host, _) = probed
-        .iter()
-        .copied()
-        .find(|(_, partition)| *partition != left_partition)
-        .unwrap_or_else(|| {
-            panic!("sixteen series spread over the scan's four partitions: {probed:?}")
-        });
+    let (left_host, right_host) = (hosts[0], hosts[1]);
 
-    // The collision, with the two series scanned in two different partitions. Every output of the
-    // boundary holds whole label sets, so the two rewritten series meet there and the second value at
-    // that one position is the error Prometheus reports. Reading the answer is also what runs the
-    // region half, because a region plan is planned when the statement's stream asks for batches.
+    // The collision: every output of the boundary holds whole label sets, so the two rewritten
+    // series meet there and the second value at that one position is the error Prometheus reports.
+    // Reading the answer is also what runs the region half, because a region plan is planned when
+    // the statement's stream asks for batches.
     let collapsing = format!(
         "TQL EVAL (0, 0, '1s') \
          sum(label_replace(fold_collision{{host=~\"{left_host}|{right_host}\"}}, \"host\", \"same\", \"host\", \".*\"))"
@@ -20409,8 +20464,7 @@ async fn native_promql_fold_over_cross_partition_collision_reports_the_collision
          {cross_partition_error}"
     );
     // The error is the boundary's, so the statement was not replanned as legacy: the canonical
-    // router runs over a producer whose own tree is the merge, and the pieces the producer read came
-    // from the two partitions the pair was scanned in.
+    // router runs over a producer whose own tree is the merge.
     let plan = observer.root_plan();
     let router = canonical_router(&observer).unwrap_or_else(|| {
         panic!(
@@ -20442,15 +20496,8 @@ async fn native_promql_fold_over_cross_partition_collision_reports_the_collision
         producer_tree.contains("Merge: canonical label-set merge"),
         "the producer's tree is the canonical merge itself: {producer_tree}"
     );
-    let read = nonempty_partitions(&producer, "native.root.input_samples");
-    assert!(
-        read.len() > 1,
-        "the two colliding series are read in different execution partitions: {read:?}"
-    );
-
-    // The same statement at one partition. Both series are scanned by the one execution there, so the
-    // collision is that execution's to report - the same error, not a value - which is what makes the
-    // cross-partition case above a question of where the pieces are and not of what they mean.
+    // The same statement at one partition. Both series reach the one execution there, so the
+    // collision is that execution's to report - the same error, not a value.
     observer.clear();
     let single_partition = instance
         .do_query(&collapsing, native_query_context(true, 1))

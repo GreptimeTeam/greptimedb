@@ -17,17 +17,19 @@ TQL EXPLAIN (0, 10, '5s') test;
 +---------------+-------------------------------------------------------------------------------------------------------------------------+
 | logical_plan  | FusedSeries                                                                                                             |
 |               | native_tree=[                                                                                                           |
+|               | Input: evaluated samples source=0, contiguous                                                                           |
+|               | ]                                                                                                                       |
+|               |   MergeScan [is_placeholder=false, remote_input=[                                                                       |
+|               | FusedSeries: (output: series_frame)                                                                                     |
+|               | native_tree=[                                                                                                           |
 |               | Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows                                                        |
 |               |   Input: raw samples source=0, contiguous                                                                               |
 |               | ]                                                                                                                       |
-|               |   MergeScan [is_placeholder=false, remote_input=[                                                                       |
-|               | RawSeriesSource: metric=test, tags=[k], fields=[i]                                                                      |
 |               |   TableScan: test, partial_filters=[j > TimestampMillisecond(-300000, None) AND j <= TimestampMillisecond(10000, None)] |
 |               | ]]                                                                                                                      |
 | physical_plan | FusedSeriesExec                                                                                                         |
 |               | native_tree=[                                                                                                           |
-|               | Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows                                                        |
-|               |   Input: raw samples source=0, contiguous                                                                               |
+|               | Input: evaluated samples source=0, contiguous                                                                           |
 |               | ]                                                                                                                       |
 |               |   SeriesRepartitionExec: outputs=4, input_partitions=1                                                                  |
 |               |     MergeScanExec: REDACTED
@@ -45,17 +47,19 @@ TQL EXPLAIN (0, 10, '1s', '2s') test;
 +---------------+-----------------------------------------------------------------------------------------------------------------------+
 | logical_plan  | FusedSeries                                                                                                           |
 |               | native_tree=[                                                                                                         |
+|               | Input: evaluated samples source=0, contiguous                                                                         |
+|               | ]                                                                                                                     |
+|               |   MergeScan [is_placeholder=false, remote_input=[                                                                     |
+|               | FusedSeries: (output: series_frame)                                                                                   |
+|               | native_tree=[                                                                                                         |
 |               | Instant: lookback 2000ms offset 0 on grid 0/1000x11 stored rows                                                       |
 |               |   Input: raw samples source=0, contiguous                                                                             |
 |               | ]                                                                                                                     |
-|               |   MergeScan [is_placeholder=false, remote_input=[                                                                     |
-|               | RawSeriesSource: metric=test, tags=[k], fields=[i]                                                                    |
 |               |   TableScan: test, partial_filters=[j > TimestampMillisecond(-2000, None) AND j <= TimestampMillisecond(10000, None)] |
 |               | ]]                                                                                                                    |
 | physical_plan | FusedSeriesExec                                                                                                       |
 |               | native_tree=[                                                                                                         |
-|               | Instant: lookback 2000ms offset 0 on grid 0/1000x11 stored rows                                                       |
-|               |   Input: raw samples source=0, contiguous                                                                             |
+|               | Input: evaluated samples source=0, contiguous                                                                         |
 |               | ]                                                                                                                     |
 |               |   SeriesRepartitionExec: outputs=4, input_partitions=1                                                                |
 |               |     MergeScanExec: REDACTED
@@ -72,17 +76,19 @@ TQL EXPLAIN ('1970-01-01T00:00:00'::timestamp, '1970-01-01T00:00:00'::timestamp 
 +---------------+-------------------------------------------------------------------------------------------------------------------------+
 | logical_plan  | FusedSeries                                                                                                             |
 |               | native_tree=[                                                                                                           |
+|               | Input: evaluated samples source=0, contiguous                                                                           |
+|               | ]                                                                                                                       |
+|               |   MergeScan [is_placeholder=false, remote_input=[                                                                       |
+|               | FusedSeries: (output: series_frame)                                                                                     |
+|               | native_tree=[                                                                                                           |
 |               | Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows                                                        |
 |               |   Input: raw samples source=0, contiguous                                                                               |
 |               | ]                                                                                                                       |
-|               |   MergeScan [is_placeholder=false, remote_input=[                                                                       |
-|               | RawSeriesSource: metric=test, tags=[k], fields=[i]                                                                      |
 |               |   TableScan: test, partial_filters=[j > TimestampMillisecond(-300000, None) AND j <= TimestampMillisecond(10000, None)] |
 |               | ]]                                                                                                                      |
 | physical_plan | FusedSeriesExec                                                                                                         |
 |               | native_tree=[                                                                                                           |
-|               | Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows                                                        |
-|               |   Input: raw samples source=0, contiguous                                                                               |
+|               | Input: evaluated samples source=0, contiguous                                                                           |
 |               | ]                                                                                                                       |
 |               |   SeriesRepartitionExec: outputs=4, input_partitions=1                                                                  |
 |               |     MergeScanExec: REDACTED
@@ -105,10 +111,13 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test;
 +-+-+
 | initial_logical_plan_| FusedSeries_|
 |_| native_tree=[_|
+|_| Input: evaluated samples source=0, contiguous_|
+|_| ]_|
+|_|_FusedSeries: (output: series_frame)_|
+|_| native_tree=[_|
 |_| Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
 |_|_Input: raw samples source=0, contiguous_|
 |_| ]_|
-|_|_RawSeriesSource: metric=test, tags=[k], fields=[i]_|
 |_|_TableScan: test, partial_filters=[j > TimestampMillisecond(-300000, None) AND j <= TimestampMillisecond(10000, None)]_|
 | logical_plan after apply_function_rewrites_| SAME TEXT AS ABOVE_|
 | logical_plan after count_wildcard_to_time_index_rule_| SAME TEXT AS ABOVE_|
@@ -119,11 +128,14 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test;
 | logical_plan after ConstNormalizationRule_| SAME TEXT AS ABOVE_|
 | logical_plan after DistPlannerAnalyzer_| FusedSeries_|
 |_| native_tree=[_|
+|_| Input: evaluated samples source=0, contiguous_|
+|_| ]_|
+|_|_MergeScan [is_placeholder=false, remote_input=[_|
+|_| FusedSeries: (output: series_frame)_|
+|_| native_tree=[_|
 |_| Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
 |_|_Input: raw samples source=0, contiguous_|
 |_| ]_|
-|_|_MergeScan [is_placeholder=false, remote_input=[_|
-|_| RawSeriesSource: metric=test, tags=[k], fields=[i]_|
 |_|_TableScan: test, partial_filters=[j > TimestampMillisecond(-300000, None) AND j <= TimestampMillisecond(10000, None)]_|
 |_| ]]_|
 | logical_plan after JsonSchemaConcretizeRule_| SAME TEXT AS ABOVE_|
@@ -162,33 +174,33 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test;
 | logical_plan after factorized_join_agg_rewrite_| SAME TEXT AS ABOVE_|
 | logical_plan_| FusedSeries_|
 |_| native_tree=[_|
+|_| Input: evaluated samples source=0, contiguous_|
+|_| ]_|
+|_|_MergeScan [is_placeholder=false, remote_input=[_|
+|_| FusedSeries: (output: series_frame)_|
+|_| native_tree=[_|
 |_| Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
 |_|_Input: raw samples source=0, contiguous_|
 |_| ]_|
-|_|_MergeScan [is_placeholder=false, remote_input=[_|
-|_| RawSeriesSource: metric=test, tags=[k], fields=[i]_|
 |_|_TableScan: test, partial_filters=[j > TimestampMillisecond(-300000, None) AND j <= TimestampMillisecond(10000, None)]_|
 |_| ]]_|
 | initial_physical_plan_| FusedSeriesExec_|
 |_| native_tree=[_|
-|_| Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
-|_|_Input: raw samples source=0, contiguous_|
+|_| Input: evaluated samples source=0, contiguous_|
 |_| ]_|
 |_|_SeriesRepartitionExec: REDACTED
 |_|_MergeScanExec: REDACTED
 |_|_|
 | initial_physical_plan_with_stats_| FusedSeriesExec_|
 |_| native_tree=[_|
-|_| Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
-|_|_Input: raw samples source=0, contiguous_|
+|_| Input: evaluated samples source=0, contiguous_|
 |_| ], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:)]]_|
 |_|_SeriesRepartitionExec: REDACTED
 |_|_MergeScanExec: REDACTED
 |_|_|
 | initial_physical_plan_with_schema_| FusedSeriesExec_|
 |_| native_tree=[_|
-|_| Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
-|_|_Input: raw samples source=0, contiguous_|
+|_| Input: evaluated samples source=0, contiguous_|
 |_| ], schema=[j:Timestamp(ms), test:Float64;N, k:Utf8;N, __name__:Utf8;N]_|
 |_|_SeriesRepartitionExec: REDACTED
 |_|_MergeScanExec: REDACTED
@@ -196,8 +208,7 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test;
 | physical_plan after OutputRequirements_| OutputRequirementExec: order_by=[], dist_by=Unspecified_|
 |_|_FusedSeriesExec_|
 |_| native_tree=[_|
-|_| Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
-|_|_Input: raw samples source=0, contiguous_|
+|_| Input: evaluated samples source=0, contiguous_|
 |_| ]_|
 |_|_SeriesRepartitionExec: REDACTED
 |_|_MergeScanExec: REDACTED
@@ -217,8 +228,7 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test;
 | physical_plan after ProjectionPushdown_| SAME TEXT AS ABOVE_|
 | physical_plan after OutputRequirements_| FusedSeriesExec_|
 |_| native_tree=[_|
-|_| Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
-|_|_Input: raw samples source=0, contiguous_|
+|_| Input: evaluated samples source=0, contiguous_|
 |_| ]_|
 |_|_SeriesRepartitionExec: REDACTED
 |_|_MergeScanExec: REDACTED
@@ -243,24 +253,21 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test;
 | physical_plan after SanityCheckPlan_| SAME TEXT AS ABOVE_|
 | physical_plan_| FusedSeriesExec_|
 |_| native_tree=[_|
-|_| Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
-|_|_Input: raw samples source=0, contiguous_|
+|_| Input: evaluated samples source=0, contiguous_|
 |_| ]_|
 |_|_SeriesRepartitionExec: REDACTED
 |_|_MergeScanExec: REDACTED
 |_|_|
 | physical_plan_with_stats_| FusedSeriesExec_|
 |_| native_tree=[_|
-|_| Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
-|_|_Input: raw samples source=0, contiguous_|
+|_| Input: evaluated samples source=0, contiguous_|
 |_| ], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:)]]_|
 |_|_SeriesRepartitionExec: REDACTED
 |_|_MergeScanExec: REDACTED
 |_|_|
 | physical_plan_with_schema_| FusedSeriesExec_|
 |_| native_tree=[_|
-|_| Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
-|_|_Input: raw samples source=0, contiguous_|
+|_| Input: evaluated samples source=0, contiguous_|
 |_| ], schema=[j:Timestamp(ms), test:Float64;N, k:Utf8;N, __name__:Utf8;N]_|
 |_|_SeriesRepartitionExec: REDACTED
 |_|_MergeScanExec: REDACTED
@@ -298,17 +305,19 @@ TQL EXPLAIN (0, 10, '5s') test_nano;
 +---------------+----------------------------------------------------------------------------------------------------------------------------------------+
 | logical_plan  | FusedSeries                                                                                                                            |
 |               | native_tree=[                                                                                                                          |
+|               | Input: evaluated samples source=0, contiguous                                                                                          |
+|               | ]                                                                                                                                      |
+|               |   MergeScan [is_placeholder=false, remote_input=[                                                                                      |
+|               | FusedSeries: (output: series_frame)                                                                                                    |
+|               | native_tree=[                                                                                                                          |
 |               | Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows                                                                       |
 |               |   Input: raw samples source=0, contiguous                                                                                              |
 |               | ]                                                                                                                                      |
-|               |   MergeScan [is_placeholder=false, remote_input=[                                                                                      |
-|               | RawSeriesSource: metric=test_nano, tags=[k], fields=[i]                                                                                |
 |               |   TableScan: test_nano, partial_filters=[j > TimestampNanosecond(-300000000000, None) AND j <= TimestampNanosecond(10000000000, None)] |
 |               | ]]                                                                                                                                     |
 | physical_plan | FusedSeriesExec                                                                                                                        |
 |               | native_tree=[                                                                                                                          |
-|               | Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows                                                                       |
-|               |   Input: raw samples source=0, contiguous                                                                                              |
+|               | Input: evaluated samples source=0, contiguous                                                                                          |
 |               | ]                                                                                                                                      |
 |               |   SeriesRepartitionExec: REDACTED
 |               |     MergeScanExec: REDACTED
@@ -330,10 +339,13 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test_nano;
 +-+-+
 | initial_logical_plan_| FusedSeries_|
 |_| native_tree=[_|
+|_| Input: evaluated samples source=0, contiguous_|
+|_| ]_|
+|_|_FusedSeries: (output: series_frame)_|
+|_| native_tree=[_|
 |_| Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
 |_|_Input: raw samples source=0, contiguous_|
 |_| ]_|
-|_|_RawSeriesSource: metric=test_nano, tags=[k], fields=[i]_|
 |_|_TableScan: test_nano, partial_filters=[j > TimestampNanosecond(-300000000000, None) AND j <= TimestampNanosecond(10000000000, None)]_|
 | logical_plan after apply_function_rewrites_| SAME TEXT AS ABOVE_|
 | logical_plan after count_wildcard_to_time_index_rule_| SAME TEXT AS ABOVE_|
@@ -344,11 +356,14 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test_nano;
 | logical_plan after ConstNormalizationRule_| SAME TEXT AS ABOVE_|
 | logical_plan after DistPlannerAnalyzer_| FusedSeries_|
 |_| native_tree=[_|
+|_| Input: evaluated samples source=0, contiguous_|
+|_| ]_|
+|_|_MergeScan [is_placeholder=false, remote_input=[_|
+|_| FusedSeries: (output: series_frame)_|
+|_| native_tree=[_|
 |_| Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
 |_|_Input: raw samples source=0, contiguous_|
 |_| ]_|
-|_|_MergeScan [is_placeholder=false, remote_input=[_|
-|_| RawSeriesSource: metric=test_nano, tags=[k], fields=[i]_|
 |_|_TableScan: test_nano, partial_filters=[j > TimestampNanosecond(-300000000000, None) AND j <= TimestampNanosecond(10000000000, None)]_|
 |_| ]]_|
 | logical_plan after JsonSchemaConcretizeRule_| SAME TEXT AS ABOVE_|
@@ -387,33 +402,33 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test_nano;
 | logical_plan after factorized_join_agg_rewrite_| SAME TEXT AS ABOVE_|
 | logical_plan_| FusedSeries_|
 |_| native_tree=[_|
+|_| Input: evaluated samples source=0, contiguous_|
+|_| ]_|
+|_|_MergeScan [is_placeholder=false, remote_input=[_|
+|_| FusedSeries: (output: series_frame)_|
+|_| native_tree=[_|
 |_| Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
 |_|_Input: raw samples source=0, contiguous_|
 |_| ]_|
-|_|_MergeScan [is_placeholder=false, remote_input=[_|
-|_| RawSeriesSource: metric=test_nano, tags=[k], fields=[i]_|
 |_|_TableScan: test_nano, partial_filters=[j > TimestampNanosecond(-300000000000, None) AND j <= TimestampNanosecond(10000000000, None)]_|
 |_| ]]_|
 | initial_physical_plan_| FusedSeriesExec_|
 |_| native_tree=[_|
-|_| Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
-|_|_Input: raw samples source=0, contiguous_|
+|_| Input: evaluated samples source=0, contiguous_|
 |_| ]_|
 |_|_SeriesRepartitionExec: REDACTED
 |_|_MergeScanExec: REDACTED
 |_|_|
 | initial_physical_plan_with_stats_| FusedSeriesExec_|
 |_| native_tree=[_|
-|_| Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
-|_|_Input: raw samples source=0, contiguous_|
+|_| Input: evaluated samples source=0, contiguous_|
 |_| ], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:)]]_|
 |_|_SeriesRepartitionExec: REDACTED
 |_|_MergeScanExec: REDACTED
 |_|_|
 | initial_physical_plan_with_schema_| FusedSeriesExec_|
 |_| native_tree=[_|
-|_| Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
-|_|_Input: raw samples source=0, contiguous_|
+|_| Input: evaluated samples source=0, contiguous_|
 |_| ], schema=[j:Timestamp(ms), test_nano:Float64;N, k:Utf8;N, __name__:Utf8;N]_|
 |_|_SeriesRepartitionExec: REDACTED
 |_|_MergeScanExec: REDACTED
@@ -421,8 +436,7 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test_nano;
 | physical_plan after OutputRequirements_| OutputRequirementExec: order_by=[], dist_by=Unspecified_|
 |_|_FusedSeriesExec_|
 |_| native_tree=[_|
-|_| Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
-|_|_Input: raw samples source=0, contiguous_|
+|_| Input: evaluated samples source=0, contiguous_|
 |_| ]_|
 |_|_SeriesRepartitionExec: REDACTED
 |_|_MergeScanExec: REDACTED
@@ -442,8 +456,7 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test_nano;
 | physical_plan after ProjectionPushdown_| SAME TEXT AS ABOVE_|
 | physical_plan after OutputRequirements_| FusedSeriesExec_|
 |_| native_tree=[_|
-|_| Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
-|_|_Input: raw samples source=0, contiguous_|
+|_| Input: evaluated samples source=0, contiguous_|
 |_| ]_|
 |_|_SeriesRepartitionExec: REDACTED
 |_|_MergeScanExec: REDACTED
@@ -468,24 +481,21 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test_nano;
 | physical_plan after SanityCheckPlan_| SAME TEXT AS ABOVE_|
 | physical_plan_| FusedSeriesExec_|
 |_| native_tree=[_|
-|_| Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
-|_|_Input: raw samples source=0, contiguous_|
+|_| Input: evaluated samples source=0, contiguous_|
 |_| ]_|
 |_|_SeriesRepartitionExec: REDACTED
 |_|_MergeScanExec: REDACTED
 |_|_|
 | physical_plan_with_stats_| FusedSeriesExec_|
 |_| native_tree=[_|
-|_| Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
-|_|_Input: raw samples source=0, contiguous_|
+|_| Input: evaluated samples source=0, contiguous_|
 |_| ], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:)]]_|
 |_|_SeriesRepartitionExec: REDACTED
 |_|_MergeScanExec: REDACTED
 |_|_|
 | physical_plan_with_schema_| FusedSeriesExec_|
 |_| native_tree=[_|
-|_| Instant: lookback 300000ms offset 0 on grid 0/5000x3 stored rows_|
-|_|_Input: raw samples source=0, contiguous_|
+|_| Input: evaluated samples source=0, contiguous_|
 |_| ], schema=[j:Timestamp(ms), test_nano:Float64;N, k:Utf8;N, __name__:Utf8;N]_|
 |_|_SeriesRepartitionExec: REDACTED
 |_|_MergeScanExec: REDACTED
