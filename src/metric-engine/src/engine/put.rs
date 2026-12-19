@@ -288,22 +288,23 @@ impl MetricEngineInner {
             Self::align_requests_to_schema(requests, &merged_schema)?;
 
         // Batch-modify all rows (add __table_id and __tsid columns)
+        let tsid_hash = self.data_region_tsid_hash(data_region_id)?;
         let final_rows = {
             let state = self.state.read().unwrap();
-            let physical_columns = state
+            let physical_region = state
                 .physical_region_states()
                 .get(&data_region_id)
                 .with_context(|| PhysicalRegionNotFoundSnafu {
                     region_id: data_region_id,
-                })?
-                .physical_columns();
+                })?;
 
             let iter = RowsIter::new(
                 Rows {
                     schema: merged_schema,
                     rows: merged_rows,
                 },
-                physical_columns,
+                physical_region.physical_columns(),
+                tsid_hash,
             );
 
             self.row_modifier.modify_rows(
@@ -550,6 +551,7 @@ impl MetricEngineInner {
     /// - Check each column's datatype and semantic type match the physical region's schema
     /// - Check the time index column is present
     /// - Check every tag and field column belongs to the logical region
+    /// - Check each row has one value per request column
     /// - When `check_fields` is true, check every logical field column is present.
     ///   Set this to `false` for delete requests, which legitimately carry only
     ///   the primary key + timestamp.
@@ -637,6 +639,20 @@ impl MetricEngineInner {
                 reason: format!("missing required time index column {ts_name}"),
             }
         );
+
+        let column_count = rows.schema.len();
+        for (row_index, row) in rows.rows.iter().enumerate() {
+            let value_count = row.values.len();
+            ensure!(
+                value_count == column_count,
+                InvalidRequestSnafu {
+                    region_id: logical_region_id,
+                    reason: format!(
+                        "row {row_index} has {value_count} values but schema has {column_count} columns"
+                    ),
+                }
+            );
+        }
 
         let logical_columns = self
             .load_logical_columns(physical_region_id, logical_region_id)
@@ -779,16 +795,16 @@ impl MetricEngineInner {
         encoding: PrimaryKeyEncoding,
     ) -> Result<()> {
         let input = std::mem::take(rows);
+        let tsid_hash = self.data_region_tsid_hash(physical_region_id)?;
         let iter = {
             let state = self.state.read().unwrap();
-            let physical_columns = state
+            let physical_region = state
                 .physical_region_states()
                 .get(&physical_region_id)
                 .with_context(|| PhysicalRegionNotFoundSnafu {
                     region_id: physical_region_id,
-                })?
-                .physical_columns();
-            RowsIter::new(input, physical_columns)
+                })?;
+            RowsIter::new(input, physical_region.physical_columns(), tsid_hash)
         };
         let output =
             self.row_modifier
@@ -2101,6 +2117,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.affected_rows, 3);
+    }
+
+    #[tokio::test]
+    async fn test_verify_rows_rejects_row_width_mismatch() {
+        let env = TestEnv::new().await;
+        env.init_metric_region().await;
+
+        let schema = test_util::row_schema_with_tags(&["job"]);
+        let mut rows = test_util::build_rows(1, 2);
+        rows[1].values.truncate(1);
+
+        let err = env
+            .metric()
+            .handle_request(
+                env.default_logical_region_id(),
+                RegionRequest::Put(RegionPutRequest {
+                    skip_wal: false,
+                    rows: Rows { schema, rows },
+                    hint: None,
+                    partition_expr_version: None,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert!(
+            err.to_string()
+                .contains("row 1 has 1 values but schema has 3 columns")
+        );
     }
 
     /// Regression test for issue #7990: the metric engine must reject a row

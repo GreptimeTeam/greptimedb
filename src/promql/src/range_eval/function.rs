@@ -201,7 +201,12 @@ impl RangeFunction {
             Self::StdvarOverTime => Box::new(|window| Some(variance(window.values))),
             Self::QuantileOverTime(q) => {
                 let mut scratch = Vec::new();
-                Box::new(move |window| Some(quantile(q, window.values, &mut scratch)))
+                Box::new(move |window| {
+                    // A fold that reads its φ per grid point carries it on the window; a constant
+                    // fold, and every other fold, uses the bound value.
+                    let q = window.parameter.unwrap_or(q);
+                    Some(quantile(q, window.values, &mut scratch))
+                })
             }
             Self::Resets => {
                 Box::new(|window| Some(count_edges(window.values, EdgeKind::Resets) as f64))
@@ -447,6 +452,7 @@ fn extrapolated_rate<const IS_COUNTER: bool, const IS_RATE: bool>(
         counter_resets,
         eval_ts,
         range_ms,
+        ..
     } = window;
     let end = values.len().checked_sub(1).filter(|n| *n > 0)?;
     extrapolated_rate_of(

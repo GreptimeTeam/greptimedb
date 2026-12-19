@@ -779,14 +779,16 @@ impl RegionScanner for SeriesScan {
             .map(|preparation| preparation.schema))
     }
 
+    fn raw_series_identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        if self.mode == SeriesScanMode::Prepared {
+            datatypes::series::frame::SeriesIdentityEncoding::MetricId
+        } else {
+            Default::default()
+        }
+    }
+
     fn raw_series_has_explicit_labels(&self, labels: &RawLabelSource) -> Result<bool, BoxedError> {
-        let Some(mut raw) = self.prepare_raw_scan(labels)? else {
-            return Ok(false);
-        };
-        Ok(self.mode == SeriesScanMode::Prepared
-            && prepared::sample_merge_schema(&self.stream_ctx, &mut raw)
-                .map_err(BoxedError::new)?
-                .is_some())
+        Ok(self.mode == SeriesScanMode::Prepared && self.prepare_raw_scan(labels)?.is_some())
     }
 
     fn scan_series_partition(
@@ -810,12 +812,6 @@ impl RegionScanner for SeriesScan {
                     .build(),
                 ));
             }
-            // Preflight needs the declaration before the stream is polled, while preparation
-            // needs the original field indices and predicates to derive its own merge schema.
-            let explicit_labels =
-                prepared::sample_merge_schema(&self.stream_ctx, &mut preparation.clone())
-                    .map_err(BoxedError::new)?
-                    .is_some();
             let schema = preparation.schema.clone();
             let preparation = self
                 .check_scan_limit()
@@ -835,7 +831,6 @@ impl RegionScanner for SeriesScan {
                 schema,
                 labels,
                 SeriesOrdering::KeyThenTime,
-                explicit_labels,
                 Box::pin(stream),
             )));
         }
@@ -917,14 +912,17 @@ impl RegionScanner for SeriesScan {
         if self.stream_ctx.input.requires_narthex_preparation() {
             return vec![false; filter_exprs.len()];
         }
-        self.properties.clear_exact_num_rows();
         let matched = self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs);
-        // The added filters change the predicate group the preflight inspects.
-        self.clear_preflight_cache();
+        if matched.iter().copied().any(std::convert::identity) {
+            self.properties.mask_for_dyn_filters();
+            // The added filters change the predicate group the preflight inspects.
+            self.clear_preflight_cache();
+        }
         matched
     }
 
     fn reset_state(&mut self) {
+        self.properties.clear_dyn_filters_mask();
         self.prepared = Arc::new(prepared::Preparation::default());
         self.clear_preflight_cache();
         self.stream_ctx.input.predicate.clear_dyn_filters();

@@ -26,6 +26,7 @@ use table::metadata::{TableInfo, TableMeta, TableType};
 
 use crate::ddl::create_table::CreateTableProcedure;
 use crate::ddl::create_view::CreateViewProcedure;
+use crate::ddl::test_util::create_default_schema;
 use crate::ddl::test_util::datanode_handler::NaiveDatanodeHandler;
 use crate::ddl::tests::create_table::test_create_table_task;
 use crate::error::Error;
@@ -94,9 +95,24 @@ pub(crate) fn test_create_view_task(name: &str) -> CreateViewTask {
 }
 
 #[tokio::test]
+async fn test_on_prepare_rejects_missing_schema() {
+    for if_not_exists in [false, true] {
+        let context = new_ddl_context(Arc::new(MockDatanodeManager::new(())));
+        let mut task = test_create_view_task("foo");
+        task.create_view.create_if_not_exists = if_not_exists;
+        let mut procedure = CreateViewProcedure::new(task, context);
+        assert_matches!(
+            procedure.on_prepare().await,
+            Err(Error::SchemaNotFound { .. })
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_on_prepare_view_exists_err() {
     let node_manager = Arc::new(MockDatanodeManager::new(()));
     let ddl_context = new_ddl_context(node_manager);
+    create_default_schema(&ddl_context).await;
     let task = test_create_view_task("foo");
     assert!(!task.create_view.create_if_not_exists);
     // Puts a value to table name key.
@@ -122,6 +138,7 @@ async fn test_on_prepare_view_exists_err() {
 async fn test_on_prepare_with_create_if_view_exists() {
     let node_manager = Arc::new(MockDatanodeManager::new(()));
     let ddl_context = new_ddl_context(node_manager);
+    create_default_schema(&ddl_context).await;
     let mut task = test_create_view_task("foo");
     task.create_view.create_if_not_exists = true;
     task.view_info.ident.table_id = 1024;
@@ -149,6 +166,7 @@ async fn test_on_prepare_with_create_if_view_exists() {
 async fn test_on_prepare_without_create_if_table_exists() {
     let node_manager = Arc::new(MockDatanodeManager::new(()));
     let ddl_context = new_ddl_context(node_manager);
+    create_default_schema(&ddl_context).await;
     let mut task = test_create_view_task("foo");
     task.create_view.create_if_not_exists = true;
     let mut procedure = CreateViewProcedure::new(task, ddl_context);
@@ -168,6 +186,7 @@ async fn test_on_create_metadata() {
     common_telemetry::init_default_ut_logging();
     let node_manager = Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler));
     let ddl_context = new_ddl_context(node_manager);
+    create_default_schema(&ddl_context).await;
     let task = test_create_view_task("foo");
     assert!(!task.create_view.create_if_not_exists);
     let mut procedure = CreateViewProcedure::new(task, ddl_context);
@@ -188,6 +207,7 @@ async fn test_replace_view_metadata() {
     common_telemetry::init_default_ut_logging();
     let node_manager = Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler));
     let ddl_context = new_ddl_context(node_manager.clone());
+    create_default_schema(&ddl_context).await;
     let task = test_create_view_task("foo");
     assert!(!task.create_view.create_if_not_exists);
     let mut procedure = CreateViewProcedure::new(task.clone(), ddl_context.clone());
@@ -258,6 +278,7 @@ async fn test_replace_table() {
     common_telemetry::init_default_ut_logging();
     let node_manager = Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler));
     let ddl_context = new_ddl_context(node_manager.clone());
+    create_default_schema(&ddl_context).await;
 
     {
         // Create a `foo` table.

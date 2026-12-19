@@ -47,6 +47,16 @@ of one request to several regions (one message per worker) → worker loop
 writes SSTs via `access_layer.rs` and appends a `RegionEdit` to the manifest
 (`manifest/manager.rs`).
 
+The worker keeps a submitted batch in flight (`InFlightWrites` in `worker/handle_write.rs`) until
+its WAL append completes, then writes the memtables in submission order and answers the waiters.
+Every region state or schema change the worker makes drains the writes in flight first
+(`drain_writes`). Of the worker's own changes, only a memtable freeze may happen while a write is in
+flight, so a write applies to the region's current mutable memtable. Ending staging runs outside the
+worker and may change the partition expression meanwhile, but not the columns. The Leader lease may
+expire while a write is in flight; applying the write checks it. Until it is applied, a write's
+estimated size counts toward the engine's rejection limit, its region's stall and rejection limits
+and, for a staging region, the staging limit.
+
 When reconstructing primary key bytes, follow the writer's ordering. Mito encodes
 raw tags in declared primary key order. Metric-engine sparse keys encode table ID
 and TSID first, then non-null labels in label-name order.
@@ -141,12 +151,24 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
 
 - Narthex L0 flush publishes samples and their series indexes in one edit. Sample compaction and series merging rewrite separate files. Keep the samples and series format specs focused on persisted layout, field semantics, and compatibility. Narthex index selection and scheduling policy lives in `series_index/task.rs`.
 
+- Flat batches end with the time index, `__primary_key`, `__sequence`, and
+  `__op_type`, and readers find them by position (`sst/parquet/flat_format.rs`).
+  An unordered scan's SST batches leave them out when the scan is not
+  `scan_batch`, has no series row selector or `sequence_range`, and doesn't read
+  the time index (`ScanRegion::unordered_scan`), and the file is flat with dense
+  primary keys and needs no `FlatCompatBatch`
+  (`ParquetReaderBuilder::build_reader_input_inner`).
+  `FlatReadFormat::has_fixed_columns` tells which; memtable batches always keep
+  them. A reader added on that path must check it before reading a fixed column.
 - Parquet row groups have uniform row counts except for the final group
   (`sst/parquet/row_selection.rs`). Memory-pressure flushing must not create
   arbitrary partial groups: readers and index row IDs rely on this layout.
 - Encoded Narthex bulk parts already contain the final samples manifest and part
   objects. Their file ID is embedded in the manifest. A direct flush retry reuses that ID,
   so cleanup for a rejected upload must finish before the retry.
+- Narthex producers choose `use_file_sequence` once per file, not from row values.
+  Local reads use the admission sequence only if every part opts in and row
+  sequences aren't preserved.
 - Append-mode Narthex raw-series reads apply LastRow dedup after merging;
   non-append reads use the configured merge mode, and batch reads retain append
   semantics. Physical COPY follows Parquet's
@@ -154,6 +176,8 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   The region worker owns COPY locks; task guards hold them through publication and
   installation so retries cannot race failure cleanup, including across region reopen.
   The last active or queued task removes its lock entry, including on cancellation.
+- Regions that share a `WalEntryDistributor` get no WAL entry until each has called `read` or
+  dropped its `WalEntryReceiver`, so nothing before that call may wait for another of them.
 - Sequence numbers are strictly increasing per region; dedup and snapshot reads
   depend on this. Do not change assignment lightly.
 - Manifest version is monotonic — never reset or skip it. Staging takes no version:
@@ -248,6 +272,14 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
 - Explicit truncate (`worker/handle_truncate.rs`): `All` removes all data;
   `ByTimeRanges` removes fully contained files. Stale compaction results must
   not reinstate truncated inputs.
+- Compaction fails closed on an unreadable input. Reading a missing SST as an
+  empty range and then removing it would lose its rows, so `compaction/reader.rs`
+  propagates every input read error, and a unit publishes only after all of its
+  outputs merged. A whole-plan `merge_ssts` returns an error instead of the
+  outputs that did succeed, since slices may share an input SST. Compaction
+  honors `GREPTIME_QUERY_IGNORE_FILE_NOT_FOUND` (`read/scan_region.rs`), the
+  emergency switch the query path introduced: enabling it skips a missing input
+  and accepts that the published edit drops that input's rows.
 - Manifest and runtime file views share immutable `FileMetaRef` values. The engine-local
   metadata interner compares complete metadata before sharing; file identity alone is insufficient.
   Partition expressions are shared by table and complete expression content, so historical

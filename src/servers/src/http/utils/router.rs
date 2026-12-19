@@ -16,22 +16,49 @@ use std::sync::{Arc, Mutex};
 
 use axum::Router;
 
-/// A thread-safe wrapper for an Axum [`Router`] that allows for dynamic configuration.
+use crate::http::authorize::bind_v1_schema_scope;
+
+pub(crate) fn scope_v1_routes(router: Router) -> Router {
+    router.layer(axum::middleware::from_fn(bind_v1_schema_scope))
+}
+
+/// Shared registration of schema- and catalog-scoped routes.
 #[derive(Default, Clone)]
-pub struct RouterConfigurator(Arc<Mutex<Router>>);
+pub struct RouterConfigurator {
+    schema_scoped: Arc<Mutex<Router>>,
+    catalog_scoped: Arc<Mutex<Router>>,
+}
 
 impl RouterConfigurator {
-    /// Returns a clone of the current [`Router`].
-    pub fn router(&self) -> Router {
-        self.0.lock().unwrap().clone()
+    /// Returns the schema routes before admission middleware is applied.
+    pub fn schema_scoped_router(&self) -> Router {
+        self.schema_scoped.lock().unwrap().clone()
     }
 
-    /// Applies a configuration function to the current [`Router`].
-    ///
-    /// The provided closure receives the current router (cloned) and should return a new [`Router`].
-    /// The internal router is then replaced with the result.
+    /// Returns the routes that handle their own resource authorization.
+    pub fn catalog_scoped_router(&self) -> Router {
+        self.catalog_scoped.lock().unwrap().clone()
+    }
+
+    /// Preserves both scopes for standalone use. Do not pass this router to
+    /// [`HttpServerBuilder::with_extra_router`](crate::http::HttpServerBuilder::with_extra_router).
+    /// That would apply schema admission twice to schema routes and incorrectly
+    /// apply it to catalog routes. When building an `HttpServer`, always use
+    /// [`HttpServerBuilder::with_router_configurator`](crate::http::HttpServerBuilder::with_router_configurator).
+    pub fn router(&self) -> Router {
+        scope_v1_routes(self.schema_scoped_router()).merge(self.catalog_scoped_router())
+    }
+
+    /// Authenticated `/v1/*` routes require schema admission by default.
+    /// Routes outside `/v1` are unaffected.
     pub fn configure(&self, f: impl FnOnce(Router) -> Router) {
-        let mut router = self.0.lock().unwrap();
+        let mut router = self.schema_scoped.lock().unwrap();
+        *router = f(router.clone());
+    }
+
+    /// These routes skip schema admission and must authorize their own resources.
+    pub fn configure_catalog_scoped(&self, f: impl FnOnce(Router) -> Router) {
+        let mut router = self.catalog_scoped.lock().unwrap();
         *router = f(router.clone());
     }
 }

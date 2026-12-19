@@ -50,7 +50,6 @@ use crate::error::{
     MultipleFieldColumnSnafu, NoFieldColumnSnafu, ParseRegionIdSnafu, PhysicalRegionNotFoundSnafu,
     Result, SerializeColumnMetadataSnafu, UnexpectedRequestSnafu,
 };
-use crate::metrics::PHYSICAL_REGION_COUNT;
 use crate::utils::{
     self, append_manifest_info, encode_manifest_info_to_extensions, to_data_region_id,
     to_metadata_region_id,
@@ -98,9 +97,13 @@ impl MetricEngineInner {
                     .await?;
                 append_manifest_info(&self.mito, physical_region_id, &mut manifest_infos);
                 encode_manifest_info_to_extensions(&manifest_infos, extension_return_value)?;
+                self.metadata_region
+                    .wait_durable([physical_region_id])
+                    .await?;
             } else {
                 let grouped_requests =
                     group_create_logical_region_requests_by_physical_region_id(requests)?;
+                let physical_region_ids = grouped_requests.keys().copied().collect::<Vec<_>>();
                 let mut manifest_infos = Vec::with_capacity(grouped_requests.len());
                 for (physical_region_id, requests) in grouped_requests {
                     self.create_logical_regions(
@@ -112,6 +115,9 @@ impl MetricEngineInner {
                     append_manifest_info(&self.mito, physical_region_id, &mut manifest_infos);
                 }
                 encode_manifest_info_to_extensions(&manifest_infos, extension_return_value)?;
+                self.metadata_region
+                    .wait_durable(physical_region_ids)
+                    .await?;
             }
         } else {
             return MissingRegionOptionSnafu {}.fail();
@@ -186,7 +192,6 @@ impl MetricEngineInner {
         info!(
             "Created physical metric region {region_id}, primary key encoding={primary_key_encoding}, physical_region_options={physical_region_options:?}"
         );
-        PHYSICAL_REGION_COUNT.inc();
 
         // remember this table
         self.state.write().unwrap().add_physical_region(

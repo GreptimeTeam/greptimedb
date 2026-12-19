@@ -292,7 +292,7 @@ impl SstReplaceCommand {
             })?;
 
         let edit = RegionEdit {
-            files_to_add: vec![new_file],
+            files_to_add: vec![new_file.into()],
             files_to_remove: vec![old_file.as_ref().clone()],
             ..Default::default()
         };
@@ -600,7 +600,7 @@ mod tests {
                 .handle_query(
                     region_id,
                     ScanRequest {
-                        metadata_aggr_hint: true,
+                        metadata_aggr_hint: Some(store_api::storage::MetadataAggrHint::row_count()),
                         ..request
                     },
                 )

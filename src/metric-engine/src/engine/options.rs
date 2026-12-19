@@ -24,7 +24,9 @@ use store_api::metric_engine_consts::{
     METRIC_ENGINE_INDEX_SKIPPING_INDEX_GRANULARITY_OPTION_DEFAULT, METRIC_ENGINE_INDEX_TYPE_OPTION,
     PRIMARY_KEY_ENCODING,
 };
-use store_api::mito_engine_options::{COMPACTION_TYPE, COMPACTION_TYPE_TWCS, TWCS_TIME_WINDOW};
+use store_api::mito_engine_options::{
+    COMPACTION_TYPE, COMPACTION_TYPE_TWCS, SST_FORMAT_KEY, TWCS_TIME_WINDOW,
+};
 
 /// Prefix for legacy `memtable.partition_tree.*` option keys. These keys are
 /// silently dropped by the metric engine; the partition tree memtable is gone.
@@ -77,11 +79,11 @@ pub fn set_data_region_options(options: &mut HashMap<String, String>) {
     // Bulk memtables support both flat Parquet and Narthex samples. Preserve
     // explicit Narthex storage while keeping the existing Parquet default.
     options.insert("memtable.type".to_string(), "bulk".to_string());
-    let sst_format = match options.get("sst_format").map(String::as_str) {
+    let sst_format = match options.get(SST_FORMAT_KEY).map(String::as_str) {
         Some("narthex") => "narthex",
         _ => "flat",
     };
-    options.insert("sst_format".to_string(), sst_format.to_string());
+    options.insert(SST_FORMAT_KEY.to_string(), sst_format.to_string());
 
     // Decide the top-level primary key encoding: caller-supplied top-level key wins,
     // then extracted legacy value, then the `sparse` default.

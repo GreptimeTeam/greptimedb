@@ -35,13 +35,20 @@ pub(super) fn load_plan(generator: &PathBuf, case_path: &PathBuf) -> Result<Valu
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
-pub(super) fn normalize_scenario(scenario: Scenario) -> Result<(Vec<Table>, Vec<Query>)> {
+/// The scenario as the runner needs it: its tables, its queries, and whether the run waits for
+/// the region statistics of those tables before it measures.
+pub(super) fn normalize_scenario(scenario: Scenario) -> Result<(Vec<Table>, Vec<Query>, bool)> {
     match scenario {
         Scenario::DirectReadableSst {
             tables,
             layout,
             queries,
-        } => Ok((validate_direct_tables(tables, layout)?, queries)),
+            require_region_statistics,
+        } => Ok((
+            validate_direct_tables(tables, layout)?,
+            queries,
+            require_region_statistics,
+        )),
         Scenario::PromRemoteWriteThenQuery {
             remote_write,
             queries,
@@ -58,6 +65,7 @@ pub(super) fn normalize_scenario(scenario: Scenario) -> Result<(Vec<Table>, Vec<
                 validate_show_create_engine: false,
             }],
             queries,
+            false,
         )),
         Scenario::OtlpTraceLoad { .. } => {
             Err("measure requires a query scenario, not otlp_trace_load".into())

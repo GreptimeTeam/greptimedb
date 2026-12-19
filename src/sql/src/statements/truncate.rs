@@ -110,12 +110,7 @@ impl Display for TruncateTable {
                     .join(", ")
             )?;
         }
-        if !self.options.is_empty() {
-            f.write_str(" WITH (")?;
-            self.options.write_sql(f, ", ", "", false)?;
-            f.write_str(")")?;
-        }
-        Ok(())
+        self.options.write_with_clause(f)
     }
 }
 

@@ -22,7 +22,9 @@ use async_trait::async_trait;
 use axum::Extension;
 use axum::body::Bytes;
 use axum::extract::{Query, State};
-use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode, header};
+#[cfg(test)]
+use axum::http::header;
+use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum_extra::TypedHeader;
 use common_catalog::consts::DEFAULT_SCHEMA_NAME;
@@ -49,21 +51,19 @@ use table::requests::{
 use crate::batcher::logical_table::LogicalTablePendingRowsBatcher;
 use crate::error::{self, InternalSnafu, PipelineSnafu, Result};
 use crate::http::extractor::PipelineInfo;
-use crate::http::header::{
-    CONTENT_TYPE_PROTOBUF_STR, GREPTIME_DB_HEADER_METRICS, write_cost_header_map,
-};
+use crate::http::header::{CONTENT_TYPE_PROTOBUF_STR, write_cost_header_map};
 use crate::http::memory_limit::BodyMemoryAccounting;
 use crate::prom_remote_write::decode::PromSeriesProcessor;
-use crate::prom_remote_write::v2::decode_remote_write_v2;
 use crate::prom_remote_write::validation::PromValidationMode;
 use crate::prom_remote_write::{
     self, REMOTE_WRITE_V1_VERSION, REMOTE_WRITE_V2_VERSION, decode_remote_write_request,
+    decode_remote_write_v2,
 };
 use crate::prom_store::{MAX_DECOMPRESSED_REQUEST_SIZE, snappy_decompress_limited};
 use crate::query_handler::{PipelineHandlerRef, PromStoreProtocolHandlerRef, PromStoreResponse};
 use crate::request_memory_limiter::ServerMemoryLimiter;
 
-pub const PHYSICAL_TABLE_PARAM: &str = "physical_table";
+pub use servers_api::http::prom_store::PHYSICAL_TABLE_PARAM;
 pub const DEFAULT_ENCODING: &str = "snappy";
 pub const VM_ENCODING: &str = "zstd";
 pub const VM_PROTO_VERSION: &str = "1";
@@ -317,7 +317,7 @@ async fn ingest_remote_write_v1_inner(
     // references the buffer, so it need not span the write — the same goes for
     // the decode guards charged against the aggregate memory quota.
     let exemplars = std::mem::take(&mut decoded.exemplars);
-    let req = if processor.use_pipeline {
+    let req = if processor.use_pipeline() {
         drop(decoded);
         processor.exec_pipeline().await.map_err(no_progress)?
     } else {
@@ -1107,25 +1107,6 @@ fn unsupported_remote_write_v2_encoding_response(
         ),
     )
         .into_response())
-}
-
-impl IntoResponse for PromStoreResponse {
-    fn into_response(self) -> axum::response::Response {
-        let mut header_map = HeaderMap::new();
-        header_map.insert(&header::CONTENT_TYPE, self.content_type);
-        header_map.insert(&header::CONTENT_ENCODING, self.content_encoding);
-
-        let metrics = if self.resp_metrics.is_empty() {
-            None
-        } else {
-            serde_json::to_string(&self.resp_metrics).ok()
-        };
-        if let Some(m) = metrics.and_then(|m| HeaderValue::from_str(&m).ok()) {
-            header_map.insert(&GREPTIME_DB_HEADER_METRICS, m);
-        }
-
-        (header_map, self.body).into_response()
-    }
 }
 
 #[axum_macros::debug_handler]

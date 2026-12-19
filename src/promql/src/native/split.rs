@@ -250,6 +250,11 @@ pub(crate) fn split(
         }
         // Always a `quantile`, whose state is its group's samples however its argument is read.
         NativeExpr::ParameterizedAggregate { .. } => Err(declined("a `quantile` aggregate")),
+        // The fold reads a parameter bound on the statement's grid, which a split state does not
+        // answer.
+        NativeExpr::ParameterizedWindow { .. } => Err(declined(
+            "a window folding a per-point parameter above an aggregate",
+        )),
         // A merge in the prefix would see one partition's pieces only, so colliding series in
         // different partitions would be folded instead of reported as
         // `vector cannot contain metrics with the same labelset`. The merge must stay a boundary

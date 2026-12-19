@@ -1,0 +1,83 @@
+-- A five-value tag `IN` stays one scan filter (no `FilterExec` above the stage 1 scan),
+-- never matches a `NULL` tag, and sees those `NULL`s on both sides of the flush.
+CREATE TABLE in_list_tag (
+  host STRING,
+  ts TIMESTAMP(9) TIME INDEX,
+  v INTEGER,
+  PRIMARY KEY (host)
+);
+
+Affected Rows: 0
+
+INSERT INTO in_list_tag (host, ts, v) VALUES
+    ('host1', 0, 1),
+    ('host2', 1000000000, 2),
+    ('host9', 2000000000, 3),
+    (NULL, 3000000000, 4);
+
+Affected Rows: 4
+
+ADMIN flush_table('in_list_tag');
+
++----------------------------------+
+| ADMIN flush_table('in_list_tag') |
++----------------------------------+
+| 0                                |
++----------------------------------+
+
+INSERT INTO in_list_tag (host, ts, v) VALUES
+    ('host3', 0, 5),
+    ('host10', 1000000000, 6),
+    (NULL, 2000000000, 7);
+
+Affected Rows: 3
+
+SELECT host, v FROM in_list_tag
+WHERE host IN ('host1', 'host2', 'host3', 'host4', 'host5')
+ORDER BY v;
+
++-------+---+
+| host  | v |
++-------+---+
+| host1 | 1 |
+| host2 | 2 |
+| host3 | 5 |
++-------+---+
+
+SELECT host, v FROM in_list_tag
+WHERE host IS NULL
+ORDER BY v;
+
++------+---+
+| host | v |
++------+---+
+|      | 4 |
+|      | 7 |
++------+---+
+
+-- SQLNESS REPLACE (metrics.*) REDACTED
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE region=\d+\(\d+,\s+\d+\) region=REDACTED
+-- SQLNESS REPLACE \\?"(dyn_filters|time_range|file_summary|max_part_range)\\?":.* "$1":REDACTED
+EXPLAIN ANALYZE SELECT host, v FROM in_list_tag
+WHERE host IN ('host1', 'host2', 'host3', 'host4', 'host5');
+
++-+-+-+
+| stage | node | plan_|
++-+-+-+
+| 0_| 0_|_CooperativeExec REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_CooperativeExec REDACTED
+|_|_|_SeqScan: region=REDACTED, "partition_count":{"count":1, "mem_ranges":1, "files":1, "file_ranges":1}, "projection": ["host", "v"], "filters": ["host IN ([Dictionary(UInt32, Utf8(\"host1\")), Dictionary(UInt32, Utf8(\"host2\")), Dictionary(UInt32, Utf8(\"host3\")), Dictionary(UInt32, Utf8(\"host4\")), Dictionary(UInt32, Utf8(\"host5\"))])"], "time_range":REDACTED
+|_|_|_|
+|_|_| Total rows: 3_|
++-+-+-+
+
+DROP TABLE in_list_tag;
+
+Affected Rows: 0
+
