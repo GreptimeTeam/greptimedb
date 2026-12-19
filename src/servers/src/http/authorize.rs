@@ -629,17 +629,23 @@ fn extract_bucket_from_query(query: &str) -> Option<&str> {
 }
 
 /// Decodes names and values like InfluxDB's Go `url.ParseQuery`, where `+` is a space.
+/// A pair that does not decode to UTF-8 is skipped rather than lossily replaced.
 fn extract_influxdb_user_from_query(query: &str) -> (Option<String>, Option<String>) {
+    let decode = |s: &str| urlencoding::decode(&s.replace('+', " ")).map(|s| s.into_owned());
     let mut username = None;
     let mut password = None;
 
-    for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+    for pair in query.split('&') {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let (Ok(name), Ok(value)) = (decode(name), decode(value)) else {
+            continue;
+        };
         if value.is_empty() {
             continue;
         }
-        match name.as_ref() {
-            "u" => username = Some(value.into_owned()),
-            "p" => password = Some(value.into_owned()),
+        match name.as_str() {
+            "u" => username = Some(value),
+            "p" => password = Some(value),
             _ => {}
         }
     }
@@ -1244,6 +1250,7 @@ pub(crate) mod tests {
             ("%75=greptime&%70=secret", "greptime", "secret"),
             // `+` is a space in a query string; a literal plus must be sent as `%2B`.
             ("u=grep+time&p=se%2Bcret", "grep time", "se+cret"),
+            ("u=alice&p=%EF%BF%BD", "alice", "\u{FFFD}"),
         ] {
             let req = Request::builder()
                 .uri(format!("http://127.0.0.1/v1/influxdb/write?{query}"))
@@ -1252,6 +1259,19 @@ pub(crate) mod tests {
             let (username, password) = get_influxdb_credentials(&req).unwrap().unwrap();
             assert_eq!(username, expected_username, "{query}");
             assert_eq!(password.expose_secret(), expected_password, "{query}");
+        }
+
+        // Invalid UTF-8 is not a credential, not a replacement character.
+        for query in ["u=alice&p=%FF", "u=%FF&p=secret"] {
+            let req = Request::builder()
+                .uri(format!("http://127.0.0.1/v1/influxdb/write?{query}"))
+                .body(())
+                .unwrap();
+            assert_matches!(
+                get_influxdb_credentials(&req),
+                Err(error::Error::InvalidParameter { .. }),
+                "{query}"
+            );
         }
     }
 

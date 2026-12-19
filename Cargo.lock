@@ -14173,7 +14173,6 @@ dependencies = [
  "tower 0.5.2",
  "tower-http 0.6.11",
  "tracing",
- "url",
  "urlencoding",
  "uuid",
  "vrl",
