@@ -1,31 +1,26 @@
-# Narthex samples format
+# Narthex samples
 
-`NarthexSamples` stores timestamps, sequences, operation types, and nullable
-Float64 or native histogram fields. The [series index](mito-series.md) stores
-the series IDs and tags. Both files use the pair `(table_id, tsid)` as identity.
+`NarthexSamples` stores timestamps, sequences, operations and nullable
+Float64 or native histogram values for each `(table_id, tsid)`. Scans use
+the [series index](mito-series.md#persisted-series-discovery) to discover
+persisted series across all layouts, including legacy files with sparse keys.
 
 ## SST objects
 
-```text
-Region manifest
-└─ narthex_samples
-   └─ parts[part_id] = { file_size, tail_size }
+The manifest lists `file_size` and `tail_size` for each `narthex_samples`
+part in ordinal order. Copies preserve the file UUID and bytes.
 
+```text
 <region_dir>/<file_id>/part-<part_id>.samples
-┌───────────────────────┬──────────────────────────────────────────────────┐
-│ header | groups …     │ fixed-width group directory | JSON | trailer    │
-└───────────────────────┴──────────────────────────────────────────────────┘
-                        ↑                   tail_size bytes                ↑
-                        file_size - tail_size                              EOF
+[header][groups …][group directory][JSON descriptor][trailer]
+                  └──────────── tail_size bytes ────────────┘
 ```
 
-- **Header** contains `GTSAMPLE` followed by eight reserved zero bytes.
-- **JSON descriptor** contains the layout, immutable file UUID, schema, and
-  one part summary used for validation and pruning.
-- **Trailer** is 24 bytes containing `NXSAMPLE`, the directory length as
-  a little-endian u64, and the JSON length as a little-endian u64.
-- **Group directory** uses 108 bytes per entry. The first group starts after
-  the header. Each following group starts at the end of the previous root page.
+The header is `GTSAMPLE` followed by eight zero bytes. Groups run from the
+header's end through the last root page, with no gaps. The reader fetches
+`[file_size - tail_size, file_size)` in one read. The 24-byte trailer contains
+`NXSAMPLE`, directory length (u64) and JSON length (u64). Each directory
+entry occupies 108 bytes.
 
 | Group entry | Bytes |
 | --- | ---: |
@@ -35,11 +30,12 @@ Region manifest
 | Payload end, stored key end, logical key end | 8 each |
 | Row count, block or run count | 8 each |
 
-The reader fetches `[file_size - tail_size, file_size)` in one range read per
-part. The three tail sections supply the schema, layout, and pruning bounds.
-Part copies preserve the immutable file ID and byte contents.
-
 ## JSON descriptor
+
+Each part describes its schema, layout and inclusive bounds. Readers check
+the UUID and part ordinal against the manifest and the series bounds against
+the directory endpoints. Timestamp bounds allow pruning without scanning
+the directory.
 
 ```json
 {
@@ -57,10 +53,8 @@ Part copies preserve the immutable file ID and byte contents.
 }
 ```
 
-The region manifest supplies the file kind, expected UUID, part order, and
-sizes. The reader checks the descriptor UUID and ordinal against that
-inventory. The schema supplies the physical column IDs, names, timestamp unit,
-and value types. Value fields are nullable. The layout selects the payload and directory format.
+Each SST uses one layout. Current writers use the two ID-only layouts.
+Older binaries reject their names.
 
 | Layout | Series identity location | Sparse key frames |
 | --- | --- | --- |
@@ -69,28 +63,19 @@ and value types. Value fields are nullable. The layout selects the payload and d
 | `series_blocks` (legacy) | Block descriptor | Present |
 | `arrow_ipc` (legacy) | IPC run directory | Present |
 
-The part's inclusive series bounds are checked against the
-directory endpoints. Inclusive timestamp bounds permit pruning without scanning
-the directory. The directory carries row and block or run counts.
+### Sequence visibility
 
-All four layouts support an optional top-level JSON boolean `use_file_sequence`.
-The producer chooses once per file whether the destination's admission sequence
-applies to every row. The writer repeats this choice in every part, independent
-of physical `__sequence` values. The default is `false`, encoded by omitting the
-field as in legacy descriptors.
+All layouts accept the optional JSON boolean `use_file_sequence`. Writers
+set it consistently across parts, independently of physical `__sequence`
+values. Omission means false.
 
-For a locally owned file, readers substitute the file's admission sequence only
-when it is present, `preserve_row_sequence` is false, and **every part** declares
-`use_file_sequence: true`. Foreign files still use the destination's
-admission sequence when present, regardless of the flag. Substitution precedes
-snapshot filtering and merging, including compaction.
+Readers apply the following rules before snapshot filtering and merging,
+including compaction. Without an admission sequence, keep the row sequence.
 
-Prepared scans select samples by ID in all four layouts. Only the
-[series index](mito-series.md#persisted-series-discovery) supplies persisted
-series and labels. Legacy key frames do not participate in discovery. An
-absent index contributes no series. A listed index that the scan cannot
-read causes an error. Copy or restore the indexes with their sample SSTs.
-Older binaries reject the new layout names.
+| File owner | When to substitute the admission sequence |
+| --- | --- |
+| Local region | Every part sets `use_file_sequence` and `preserve_row_sequence` is false |
+| Another region | Always |
 
 ## Group layouts
 
@@ -111,26 +96,21 @@ arrow_ipc_id
 For both ID-only layouts, the group directory stores the same offset for
 `payload_end`, `key_end`, and `logical_key_end`.
 
-The streaming writer computes the average rows per series over a prefix
-of up to 4,096 sorted rows, including retained versions and deletes. It uses
-Arrow IPC at an average of at most eight rows per series and series blocks above
-that. Each SST uses one layout. Direct flush uploads already encoded series blocks.
+The streaming writer samples up to 4,096 sorted rows, including retained
+versions and deletes. It chooses Arrow IPC for at most eight rows per series
+on average and series blocks otherwise. Direct flush uploads pre-encoded
+series blocks.
 
 ### Series blocks
 
-```text
-root ─┬─ leaf ─┬─ block → series ID + column payload references
-      │        └─ block → series ID + column payload references
-      └─ leaf ─── block → series ID + column payload references
-```
+Each block holds one series in timestamp order, with higher sequences first
+at equal timestamps. A single leaf is its own root. Otherwise an internal
+root stores child bounds and references.
 
-Each block covers one series. Rows are ordered by increasing
-timestamp and decreasing sequence at the same timestamp. Leaf pages store
-block descriptors. An internal root stores child bounds and references.
-A one-leaf group uses that leaf as its root. A block descriptor records
-the table ID (u32), TSID (u64), time bounds, ordinal,
-row count, and column descriptors. Each column descriptor records the
-role, column ID, payload reference, and null count.
+| Descriptor | Fields in order |
+| --- | --- |
+| Block in a leaf | Table ID (u32), TSID (u64), time bounds, ordinal, row count, column descriptors |
+| Column | Role, column ID, payload reference, null count |
 
 Legacy `series_blocks` descriptors include a key offset (u64) and length (u32)
 immediately after the TSID. The key frames lie between the column payloads and
@@ -153,29 +133,25 @@ per row, ordered from the least to the most significant byte.
 
 ### Arrow IPC pages
 
-The uncompressed Arrow batch contains the timestamp, sequence, operation, and
-value columns. A serialized batch may occupy up to 128 MiB. The directory
-uses Zstd with raw fallback. The frame count is zero for `arrow_ipc_id`.
+The uncompressed batch contains timestamp, sequence, operation and value
+columns. Its serialized size is limited to 128 MiB. The run directory uses
+Zstd or raw bytes. Point lookups binary-search the group directory and runs,
+skipping legacy key frames.
 
+The u16 after the run count is the key frame count, zero for `arrow_ipc_id`.
 Legacy `arrow_ipc` stores up to 64 MiB of Zstd key frames before the directory.
-Each frame contains length-prefixed sparse keys (u32 length, up to 16 MiB per key).
-The frame count after the run count gives the number of frame records following
-the runs.
+Each sparse key has a u32 length and at most 16 MiB of data. Frame records
+follow the runs.
 
 | Directory record | Fields in byte order |
 | --- | --- |
 | Run | Table ID u32, TSID u64, cumulative row end u16 |
 | Key frame | First run u16, offset from payload end u64, stored length u32, decoded length u32 |
 
-A point lookup binary-searches the group directory and series runs, then
-reads the selected samples. It can skip the legacy key frames.
-
 ## Payload references
 
-```text
-[offset: u64 | stored length: u32 | decoded length: u32
- | encoding: u16 | compression: u16 | reserved: u32]
-```
+Each 24-byte reference uses the [series index field layout](mito-series.md#payload-reference).
+The samples format has its own encoding IDs.
 
 Offsets are absolute unless explicitly described as relative. Integers are
 little-endian. Compression ID 0 means raw and ID 1 means Zstd. The storage
