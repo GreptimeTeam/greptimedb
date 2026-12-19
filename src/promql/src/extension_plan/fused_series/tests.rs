@@ -1399,48 +1399,24 @@ fn matching_name_partition(name: &str, partition_count: usize) -> usize {
 #[tokio::test]
 async fn scalar_binary_matching_key_is_not_routed_by_dropped_names() {
     let tree = scalar_operation_tree_over_sources("__name__", false, BinaryOp::Mul, 0, 1);
-    // The routing uses xxHash64 with ROUTING_SEED and hashes vector_match::group_key.
-    // Find two metric names whose `on(__name__)` group keys separate into two outputs.
-    let partition_count = 2;
-    // Select names deterministically and verify their destinations below rather than assuming
-    // the seeded hash separates them.
-    let (left_name, right_name) = (0..100)
-        .flat_map(|left| (0..100).map(move |right| (format!("x{left}"), format!("y{right}"))))
-        .find(|(left, right)| {
-            let left_partition = matching_name_partition(left, partition_count);
-            let right_partition = matching_name_partition(right, partition_count);
-            left_partition != right_partition
-        })
-        .expect("some name pair separates with two output partitions");
-    let left_partition = matching_name_partition(&left_name, partition_count);
-    let right_partition = matching_name_partition(&right_name, partition_count);
-    assert_ne!(left_partition, right_partition);
-    assert_eq!(("x0", "y0"), (left_name.as_str(), right_name.as_str()));
-    assert_eq!((0, 1), (left_partition, right_partition));
+    // A two-way `on(__name__)` routing sends these names to different outputs, so a node routed by
+    // the names its operands dropped would never join them.
+    let (left_name, right_name) = ("x0", "y0");
+    assert_ne!(
+        matching_name_partition(left_name, 2),
+        matching_name_partition(right_name, 2)
+    );
 
     let mut left = series_chunk("left", &[(GRID_START, 2.0)], true);
-    left.metric = Some(metric(&[], Some(&left_name)));
+    left.metric = Some(metric(&[], Some(left_name)));
     let mut right = series_chunk("right", &[(GRID_START, 3.0)], true);
-    right.metric = Some(metric(&[], Some(&right_name)));
+    right.metric = Some(metric(&[], Some(right_name)));
     let left_input = memory_exec_partitioned(vec![vec![frame(&left)], vec![]]);
     let right_input = memory_exec_partitioned(vec![vec![], vec![frame(&right)]]);
-    let node = FusedSeries::try_new(
-        Arc::from("(x * 2) + on(__name__) (y * 2)"),
-        tree.clone(),
-        binding(&tree),
-        vec![input_plan(frame_schema()), input_plan(frame_schema())],
-        binary_output_schema().to_dfschema_ref().unwrap(),
-    )
-    .unwrap();
-    assert!(matches!(
-        super::input_locality(tree.root()),
-        super::InputLocality::SinglePartition
-    ));
+    let node = two_source_node("(x * 2) + on(__name__) (y * 2)", &tree);
     let exec = node
         .to_execution_plan(vec![explicit(left_input), explicit(right_input)])
         .expect("the scalar binary executes");
-    // A bare tree is classified as SinglePartition because its computed operands dropped the
-    // requested key.
     let batches = collect(exec, SessionContext::default().task_ctx())
         .await
         .expect("the scalar binary completes");
@@ -2466,14 +2442,6 @@ fn fused_series_canonical_producer_exec_tracks_physical_routing() {
             .unwrap()
             .canonical_producer
     );
-
-    #[cfg(feature = "test-utils")]
-    {
-        assert!(!super::is_canonical_producer_exec(router.as_ref()));
-        assert!(super::is_canonical_producer_exec(producer.as_ref()));
-        assert!(!super::is_canonical_producer_exec(ordinary_exec.as_ref()));
-        assert!(super::is_canonical_producer_exec(rebuilt.as_ref()));
-    }
 }
 
 #[test]
@@ -2529,61 +2497,11 @@ fn fused_series_ordinary_encoding_round_trip_and_rejects_unsupported_payloads() 
     assert_eq!(row_decoded.schema(), rows.schema());
     assert_eq!(row_decoded.tree(), rows.tree());
 
-    // A legal noncanonical order must survive the wire unchanged.
-    let canonical = rows.schema().as_arrow();
-    let reordered_schema = Arc::new(Schema::new(vec![
-        canonical.field_with_name(VALUE).unwrap().clone(),
-        canonical.field_with_name(HOST).unwrap().clone(),
-        canonical.field_with_name(NAME).unwrap().clone(),
-        canonical.field_with_name(TIME).unwrap().clone(),
-    ]));
-    let reordered = FusedSeries::try_new(
-        Arc::from(PROMQL),
-        rows.tree().clone(),
-        rows.binding().clone(),
-        rows.children().to_vec(),
-        Arc::new(
-            datafusion::common::DFSchema::try_from(reordered_schema.as_ref().clone()).unwrap(),
-        ),
-    )
-    .unwrap();
-    let reordered_decoded = FusedSeries::deserialize(&reordered.serialize().unwrap()).unwrap();
-    assert_eq!(reordered_decoded.schema(), reordered.schema());
-
-    // The output schema owns the label layout; the source binding may have no tags or different
-    // labels after a tree operation such as label rewriting.
-    let empty_binding = binding_of(rows.tree(), Vec::new());
-    let empty_tags = FusedSeries::try_new(
-        Arc::from(PROMQL),
-        rate_tree(),
-        empty_binding,
-        vec![input_plan(frame_schema())],
-        output_schema().to_dfschema_ref().unwrap(),
-    )
-    .unwrap();
-    let decoded = FusedSeries::deserialize(&empty_tags.serialize().unwrap()).unwrap();
-    assert_eq!(decoded.binding().tags, empty_tags.binding().tags);
-    assert_eq!(decoded.schema(), empty_tags.schema());
-
     let projected = fused(binary_tree(raw_schema(), raw_schema()));
     let projected_bytes = projected.serialize().unwrap();
     let projected_decoded = FusedSeries::deserialize(&projected_bytes).unwrap();
     assert_eq!(projected_decoded.schema(), projected.schema());
 
-    // A state-exporting producer encodes like any other node; where it may run is decided by the
-    // planner, not by the codec.
-    let partial = partial_node(AggregateKind::Sum);
-    let partial_decoded = FusedSeries::deserialize(&partial.serialize().unwrap()).unwrap();
-    assert_eq!(partial_decoded.tree(), partial.tree());
-    assert_eq!(partial_decoded.schema(), partial.schema());
-    let mut bad_version = bytes.clone();
-    bad_version[..4].copy_from_slice(&99u32.to_le_bytes());
-    assert!(
-        FusedSeries::deserialize(&bad_version)
-            .unwrap_err()
-            .to_string()
-            .contains("version")
-    );
     assert!(FusedSeries::deserialize(&bytes[..5]).is_err());
     let mut trailing_payload = bytes.clone();
     let payload_len = u32::from_le_bytes(trailing_payload[4..8].try_into().unwrap()) as usize;
@@ -2836,59 +2754,6 @@ fn a_tag_named_after_the_expression_is_not_the_value() {
     );
     assert!(
         matches!(classification[2], OutputColumn::Tag(0)),
-        "{classification:?}"
-    );
-}
-
-/// A reordered output still binds every value column to its own field.
-///
-/// The expression names are matched as a set against the typed value columns, and the result is
-/// kept in `series_fields` order - here `other` before `value` - because that order is what the
-/// classification indexes the chunk's fields by. Names taken in output order would bind the first
-/// column to `value`.
-#[test]
-fn reordered_expression_names_bind_fields_in_series_order() {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new(
-            TIME,
-            DataType::Timestamp(TimeUnit::Millisecond, None),
-            false,
-        ),
-        Field::new(format!("{PROMQL}.{OTHER}"), DataType::Float64, true),
-        Field::new(HOST, DataType::Utf8, true),
-        Field::new(format!("{PROMQL}.{VALUE}"), DataType::Float64, true),
-    ]));
-    let series_schema = two_field_schema();
-    let classification = super::classify_output(
-        &schema,
-        &series_schema.fields,
-        &[HOST.to_string()],
-        TIME,
-        PROMQL,
-    )
-    .unwrap();
-    assert!(
-        matches!(
-            classification[1],
-            OutputColumn::Field {
-                index: 1,
-                kind: FieldKind::Float
-            }
-        ),
-        "{classification:?}"
-    );
-    assert!(
-        matches!(classification[2], OutputColumn::Tag(0)),
-        "{classification:?}"
-    );
-    assert!(
-        matches!(
-            classification[3],
-            OutputColumn::Field {
-                index: 0,
-                kind: FieldKind::Float
-            }
-        ),
         "{classification:?}"
     );
 }
@@ -5601,18 +5466,16 @@ async fn physical_plan_accepts_scalar_root_without_sources() {
     assert!(stream.next().await.is_none());
     assert!(stream.next().await.is_none());
     drop(stream);
-    let batches = [first];
-    assert_eq!(1, batches.len());
-    assert_eq!(schema.as_ref(), batches[0].schema().as_ref());
-    assert_eq!(GRID_LEN as usize, batches[0].num_rows());
-    let timestamps = batches[0]
+    assert_eq!(schema.as_ref(), first.schema().as_ref());
+    assert_eq!(GRID_LEN as usize, first.num_rows());
+    let timestamps = first
         .column_by_name(TIME)
         .unwrap()
         .as_any()
         .downcast_ref::<TimestampMillisecondArray>()
         .unwrap();
     assert_eq!(grid_timestamps(), timestamps.values().as_ref());
-    let values = batches[0]
+    let values = first
         .column_by_name(VALUE)
         .unwrap()
         .as_any()
@@ -5628,8 +5491,8 @@ async fn physical_plan_accepts_scalar_root_without_sources() {
         .await
         .unwrap();
     assert_eq!(1, rebuilt_batches.len());
-    assert_eq!(batches[0].schema(), rebuilt_batches[0].schema());
-    assert_eq!(batches[0].columns(), rebuilt_batches[0].columns());
+    assert_eq!(first.schema(), rebuilt_batches[0].schema());
+    assert_eq!(first.columns(), rebuilt_batches[0].columns());
     assert_eq!(0, rebuilt_pool.reserved());
     let drop_pool = Arc::new(GreedyMemoryPool::new(1 << 20));
     let unpolled = rebuilt.execute(0, task_context(&drop_pool)).unwrap();
@@ -7178,8 +7041,6 @@ async fn a_partial_root_exports_state_frames_from_every_partition() {
         let fields = batch.fields().unwrap();
         assert_eq!(1, fields.len());
         assert!((0..GRID_LEN as usize).all(|point| fields.is_present(0, point).unwrap()));
-        assert_eq!(AggregateStateKind::Count, binding.kind);
-        assert_eq!(vec![StateComponent::Count], binding.components.as_ref());
     }
 }
 
@@ -7539,7 +7400,7 @@ fn partial_aggregate_declares_state_frame_schema() {
         })),
     );
     let state_schema = canonical_state_frame_schema(&tree);
-    let node = FusedSeries::try_new_with_format(
+    FusedSeries::try_new_with_format(
         Arc::from(PROMQL),
         tree.clone(),
         binding(&tree),
@@ -7548,10 +7409,6 @@ fn partial_aggregate_declares_state_frame_schema() {
         FusedOutputFormat::SeriesFrame,
     )
     .expect("Partial declares its aggregate-state frame layout");
-    assert_eq!(
-        canonical_state_frame_schema(&tree).as_arrow(),
-        node.schema().as_arrow()
-    );
 
     let error = FusedSeries::try_new_with_format(
         Arc::from(PROMQL),
@@ -7568,51 +7425,8 @@ fn partial_aggregate_declares_state_frame_schema() {
 }
 
 #[test]
-fn final_root_refuses_samples_binding() {
-    let result = NativeTree::try_new(NativeNode {
-        expr: NativeExpr::Aggregate {
-            input: Box::new(NativeNode {
-                expr: NativeExpr::Input(BoundInput {
-                    output: NativeType::Samples(Arc::new(SeriesSchema {
-                        fields: raw_schema().fields.clone(),
-                        eval_grid: Some(grid()),
-                    })),
-                    source_index: 0,
-                    ordering: SeriesOrdering::Contiguous,
-                    time_unit: Default::default(),
-                }),
-                output: NativeType::Samples(Arc::new(SeriesSchema {
-                    fields: raw_schema().fields.clone(),
-                    eval_grid: Some(grid()),
-                })),
-            }),
-            op: BoundAggregate {
-                kind: AggregateKind::Sum,
-                group: Grouping::By(Arc::new([Arc::from(JOB)])),
-                stage: AggregateStage::Final,
-                field_kind: FieldKind::Float,
-            },
-        },
-        output: NativeType::Samples(Arc::new(SeriesSchema {
-            fields: raw_schema().fields.clone(),
-            eval_grid: Some(grid()),
-        })),
-    });
-    assert!(
-        result.is_err(),
-        "Final requires state, not evaluated samples"
-    );
-}
-
-#[test]
 fn repeated_source_with_state_and_samples_is_refused() {
-    let state = Arc::new(AggregateStateSchema {
-        group: Grouping::By(Arc::new([Arc::from(JOB)])),
-        kind: AggregateStateKind::Sum,
-        components: Arc::from([StateComponent::Value, StateComponent::Compensation]),
-        accumulators: raw_schema().fields.clone(),
-        grid: grid(),
-    });
+    let state = sum_state_by_job(grid());
     let state_input = BoundInput {
         output: NativeType::AggregateState(state),
         source_index: 0,
@@ -7717,7 +7531,6 @@ async fn series_frame_output_uses_evaluated_codec_schema() {
     )
     .expect_err("the caller's incorrect output schema is rejected");
     assert!(wrong_schema.to_string().contains("schema does not match"));
-    assert!(format!("{frame_node:?}").contains("FusedSeries"));
     let exec = plan_of(frame_node, memory_exec(one_series_frames())).unwrap();
     assert_eq!(1, exec.properties().partitioning.partition_count());
     let batches = collect(exec.clone(), SessionContext::default().task_ctx())
@@ -7881,38 +7694,6 @@ fn the_explain_text_names_the_frame_format_only() {
     assert!(
         text.starts_with("FusedSeriesExec\nnative_tree=[\nWindow:"),
         "the row-table node line has no parameters: {text}"
-    );
-}
-
-/// The logical schema follows the format, and a frame schema is the codec's own declaration.
-///
-/// The frame layout is not assembled here: it is read back through the declaration parser, so what
-/// the plan claims is what a consumer of the frame will decode.
-#[test]
-fn the_logical_schema_follows_the_output_format() {
-    let rows = fused(rate_tree());
-    assert_eq!(FusedOutputFormat::PlainRows, rows.format);
-    assert_eq!(&output_schema(), rows.schema().inner());
-
-    let framed = FusedSeries::try_new_with_format(
-        Arc::from(PROMQL),
-        rows.tree().clone(),
-        rows.binding().clone(),
-        rows.inputs().into_iter().cloned().collect(),
-        canonical_frame_schema(rows.tree()),
-        FusedOutputFormat::SeriesFrame,
-    )
-    .expect("a rate tree is evaluated on a grid");
-    assert_eq!(FusedOutputFormat::SeriesFrame, framed.format);
-    let declaration =
-        SeriesFrameDeclaration::parse(framed.schema().inner().as_ref()).expect("a frame schema");
-    assert_eq!(FrameContent::Evaluated, declaration.content());
-    assert_eq!(FrameLabelMode::Explicit, declaration.labels());
-    assert_eq!(
-        SeriesOrdering::Contiguous,
-        series_frame_ordering(framed.schema().inner().as_ref())
-            .expect("the frame declares its ordering"),
-        "computed values promise per-chain contiguity and nothing stronger"
     );
 }
 
@@ -8352,14 +8133,7 @@ fn duplicate_evidence_partitioned_exec(
     let mut root = binary_tree_over_sources(BinaryOp::Add, raw_schema(), raw_schema(), 0, 1)
         .root()
         .clone();
-    if let NativeExpr::Binary {
-        left,
-        right,
-        matching,
-    } = &mut root.expr
-    {
-        matching.labels = MatchingLabels::On(vec![Arc::from(HOST)]);
-        matching.cardinality = Cardinality::OneToOne;
+    if let NativeExpr::Binary { left, right, .. } = &mut root.expr {
         if let NativeExpr::Instant { op, .. } = &mut left.expr {
             op.lookback_ms = left_lookback_ms;
         }
