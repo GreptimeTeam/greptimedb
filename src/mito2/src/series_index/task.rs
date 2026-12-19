@@ -289,6 +289,7 @@ pub(crate) fn spawn_series_index_tasks(
             ready_triggers: HashMap::new(),
             attempts: HashMap::new(),
             active_by_region: HashMap::new(),
+            pending_manual: HashMap::new(),
             drivers: FuturesUnordered::new(),
             dispatch_semaphore,
             next_attempt_id: 1,
@@ -323,6 +324,9 @@ struct SeriesIndexTask {
     ready_triggers: HashMap<RegionId, MaintenanceTrigger>,
     attempts: HashMap<u64, AttemptRecord>,
     active_by_region: HashMap<RegionId, u64>,
+    /// Manual requests waiting for this region's in-flight attempt, in arrival order.
+    /// Each entry gets its own pass, as the inline maintenance loop gave each one.
+    pending_manual: HashMap<RegionId, VecDeque<oneshot::Sender<Result<()>>>>,
     drivers: FuturesUnordered<JoinHandle<DriverCompletion>>,
     dispatch_semaphore: Arc<Semaphore>,
     next_attempt_id: u64,
@@ -733,9 +737,11 @@ impl SeriesIndexTask {
             };
             let Some(region) = self.resources.regions.get_region(region_id) else {
                 self.failed_merge.remove(&region_id);
+                self.fail_pending_manual(region_id, RegionNotFoundSnafu { region_id }.build());
                 continue;
             };
-            if self.is_suppressed(&region) {
+            // A manual request is explicit, so it runs even after a failed attempt.
+            if trigger != MaintenanceTrigger::Manual && self.is_suppressed(&region) {
                 continue;
             }
             if let Some(attempt_id) = self.active_by_region.get(&region_id).copied() {
@@ -774,6 +780,21 @@ impl SeriesIndexTask {
                     && !region.manifest_ctx.awaits_leader_lease()
             };
             if !eligible {
+                // A queued manual request cannot wait for a region that may never become
+                // eligible again, so report why it cannot start.
+                let blocked = match self.validate_manual_region(&region) {
+                    Ok(()) => match region.version().ensure_no_pending_tails() {
+                        Ok(()) => RegionStateSnafu {
+                            region_id,
+                            state: region.state(),
+                            expect: RegionRoleState::Leader(RegionLeaderState::Writable),
+                        }
+                        .build(),
+                        Err(error) => error,
+                    },
+                    Err(error) => error,
+                };
+                self.fail_pending_manual(region_id, blocked);
                 continue;
             }
             let dispatch_permit = match permit.take() {
@@ -792,15 +813,19 @@ impl SeriesIndexTask {
                 Ok(Some(selected)) => selected,
                 Ok(None) => {
                     drop(dispatch_permit);
+                    // A pass with nothing to merge succeeds, as it did inline.
+                    self.complete_pending_manual(region_id);
                     continue;
                 }
                 Err(error) => {
                     drop(dispatch_permit);
                     warn!(error; "Failed to compact series indexes in region {region_id}");
+                    self.fail_pending_manual(region_id, error);
                     continue;
                 }
             };
-            self.spawn_attempt(region, selected, trigger, dispatch_permit, None);
+            let manual = self.next_pending_manual(region_id);
+            self.spawn_attempt(region, selected, trigger, dispatch_permit, manual);
         }
     }
 
@@ -881,34 +906,52 @@ impl SeriesIndexTask {
             );
             return;
         }
-        if self.active_by_region.contains_key(&region_id) {
-            let _ = sender.send(RegionBusySnafu { region_id }.fail());
-            return;
-        }
-        let Ok(dispatch_permit) = self.dispatch_semaphore.clone().try_acquire_owned() else {
-            let _ = sender.send(RegionBusySnafu { region_id }.fail());
+        // A manual request waits for the region's in-flight attempt and then runs its
+        // own pass. Maintenance used to run inline, so a caller never saw a busy region.
+        self.pending_manual
+            .entry(region_id)
+            .or_default()
+            .push_back(sender);
+        self.enqueue_ready(region_id, MaintenanceTrigger::Manual);
+        self.try_schedule_ready(None);
+    }
+
+    /// Removes and answers every manual request queued for `region_id`.
+    fn fail_pending_manual(&mut self, region_id: RegionId, error: Error) {
+        let Some(senders) = self.pending_manual.remove(&region_id) else {
             return;
         };
-        let after = self.take_failed_merge(&region);
-        let selected =
-            match select_merge(&self.resources, &region, MaintenanceTrigger::Manual, after) {
-                Ok(Some(selected)) => selected,
-                Ok(None) => {
-                    let _ = sender.send(Ok(()));
-                    return;
+        let reason = error.to_string();
+        let mut first = Some(error);
+        for sender in senders {
+            let error = first.take().unwrap_or_else(|| {
+                InvalidRequestSnafu {
+                    region_id,
+                    reason: reason.clone(),
                 }
-                Err(error) => {
-                    let _ = sender.send(Err(error));
-                    return;
-                }
-            };
-        self.spawn_attempt(
-            region,
-            selected,
-            MaintenanceTrigger::Manual,
-            dispatch_permit,
-            Some(sender),
-        );
+                .build()
+            });
+            let _ = sender.send(Err(error));
+        }
+    }
+
+    /// Answers every manual request queued for `region_id` with success.
+    fn complete_pending_manual(&mut self, region_id: RegionId) {
+        if let Some(senders) = self.pending_manual.remove(&region_id) {
+            for sender in senders {
+                let _ = sender.send(Ok(()));
+            }
+        }
+    }
+
+    /// Takes the oldest queued manual request for the attempt about to start.
+    fn next_pending_manual(&mut self, region_id: RegionId) -> Option<oneshot::Sender<Result<()>>> {
+        let queue = self.pending_manual.get_mut(&region_id)?;
+        let sender = queue.pop_front();
+        if queue.is_empty() {
+            self.pending_manual.remove(&region_id);
+        }
+        sender
     }
 
     fn handle_completion(&mut self, completion: DriverCompletion) {
@@ -970,7 +1013,24 @@ impl SeriesIndexTask {
                 }
             }
         }
+        if self.resources.state.is_running()
+            && !current_same
+            && self.pending_manual.contains_key(&region_id)
+        {
+            self.fail_pending_manual(
+                region_id,
+                InvalidRequestSnafu {
+                    region_id,
+                    reason: "region was replaced during series-index maintenance",
+                }
+                .build(),
+            );
+        }
         if !is_active || stale_publish {
+            // A newer attempt owns the region; its completion carries these requests.
+            if self.pending_manual.contains_key(&region_id) && self.resources.state.is_running() {
+                self.enqueue_ready(region_id, MaintenanceTrigger::Manual);
+            }
             return;
         }
         match kind {
@@ -1009,6 +1069,9 @@ impl SeriesIndexTask {
                     self.enqueue_ready(region_id, record.trigger);
                 }
             }
+        }
+        if self.pending_manual.contains_key(&region_id) && self.resources.state.is_running() {
+            self.enqueue_ready(region_id, MaintenanceTrigger::Manual);
         }
     }
 
@@ -1172,6 +1235,11 @@ impl SeriesIndexTask {
         }
         for (_, record) in self.attempts.drain() {
             if let Some(sender) = record.manual {
+                let _ = sender.send(WorkerStoppedSnafu { id: worker_id }.fail());
+            }
+        }
+        for (_, senders) in self.pending_manual.drain() {
+            for sender in senders {
                 let _ = sender.send(WorkerStoppedSnafu { id: worker_id }.fail());
             }
         }
@@ -1813,6 +1881,7 @@ mod tests {
             ready_triggers: HashMap::new(),
             attempts: HashMap::new(),
             active_by_region: HashMap::new(),
+            pending_manual: HashMap::new(),
             drivers: FuturesUnordered::new(),
             dispatch_semaphore: Arc::new(Semaphore::new(1)),
             next_attempt_id: 1,
@@ -2595,7 +2664,6 @@ mod tests {
     }
 
     enum TestErrorKind {
-        RegionBusy,
         RemoteCompaction,
         InvalidRequest,
         Other(String),
@@ -2604,7 +2672,6 @@ mod tests {
     fn classify_error(error: BoxedError) -> TestErrorKind {
         let inner = error.into_inner();
         match inner.as_any().downcast_ref::<Error>() {
-            Some(Error::RegionBusy { .. }) => TestErrorKind::RegionBusy,
             Some(Error::RemoteCompaction { .. }) => TestErrorKind::RemoteCompaction,
             Some(Error::InvalidRequest { .. }) => TestErrorKind::InvalidRequest,
             other => TestErrorKind::Other(format!("{other:?}")),
@@ -2711,7 +2778,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_rejected_remote_submission_falls_back_and_manual_is_busy() {
+    async fn test_manual_request_waits_for_in_flight_remote_merge() {
         let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel();
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
         let plugins = remote_plugins(Arc::new(HoldingMerger {
@@ -2740,19 +2807,26 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(job.merge_input.inputs.len(), MERGE_FAN_IN);
-        let manual = engine
-            .handle_request(region_id, build_series_index_request())
-            .await;
-        assert!(matches!(
-            manual.map_err(classify_error),
-            Err(TestErrorKind::RegionBusy)
-        ));
+        // The manual request waits for the pinned attempt instead of failing while
+        // maintenance runs, as it did when maintenance ran inline.
+        let manual = engine.handle_request(region_id, build_series_index_request());
+        tokio::pin!(manual);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut manual)
+                .await
+                .is_err(),
+            "manual request must wait for the in-flight merge"
+        );
 
         result_tx
             .send(Err(SeriesIndexMergeError::Submission {
                 kind: SubmissionFailure::Rejected,
                 reason: "rejected by test".to_string(),
             }))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), manual)
+            .await
+            .expect("manual request must finish after the merge")
             .unwrap();
         wait_for_index_count(&region, 1).await;
         let merged = region
@@ -2796,29 +2870,17 @@ mod tests {
             for timestamp in [1_000, 2_000, 3_000, 4_000] {
                 flush_sample(&engine, &region, "x", 7, timestamp).await;
             }
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                match engine
-                    .handle_request(region_id, build_series_index_request())
-                    .await
-                    .map_err(classify_error)
-                {
-                    Err(TestErrorKind::RegionBusy) => {
-                        assert!(Instant::now() < deadline);
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                    Err(TestErrorKind::RemoteCompaction) => break,
-                    other => panic!(
-                        "unexpected manual result: {}",
-                        match other {
-                            Ok(_) => "ok".to_string(),
-                            Err(TestErrorKind::RegionBusy) => "busy".to_string(),
-                            Err(TestErrorKind::RemoteCompaction) => "remote".to_string(),
-                            Err(TestErrorKind::InvalidRequest) => "invalid".to_string(),
-                            Err(TestErrorKind::Other(reason)) => reason,
-                        }
-                    ),
+            match engine
+                .handle_request(region_id, build_series_index_request())
+                .await
+                .map_err(classify_error)
+            {
+                Err(TestErrorKind::RemoteCompaction) => {}
+                Ok(_) => panic!("manual maintenance must report the remote failure"),
+                Err(TestErrorKind::InvalidRequest) => {
+                    panic!("manual maintenance must report a remote failure")
                 }
+                Err(TestErrorKind::Other(reason)) => panic!("unexpected manual result: {reason}"),
             }
             assert_eq!(region.version().ssts.series_indexes().len(), 4);
             assert!(calls.load(AtomicOrdering::SeqCst) >= 2);
@@ -2854,29 +2916,17 @@ mod tests {
         for timestamp in [1_000, 2_000, 3_000, 4_000] {
             flush_sample(&engine, &region, "x", 7, timestamp).await;
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            match engine
-                .handle_request(region_id, build_series_index_request())
-                .await
-                .map_err(classify_error)
-            {
-                Err(TestErrorKind::RegionBusy) => {
-                    assert!(Instant::now() < deadline);
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                Err(TestErrorKind::InvalidRequest) => break,
-                other => panic!(
-                    "unexpected manual result: {}",
-                    match other {
-                        Ok(_) => "ok".to_string(),
-                        Err(TestErrorKind::RegionBusy) => "busy".to_string(),
-                        Err(TestErrorKind::RemoteCompaction) => "remote".to_string(),
-                        Err(TestErrorKind::InvalidRequest) => "invalid".to_string(),
-                        Err(TestErrorKind::Other(reason)) => reason,
-                    }
-                ),
+        match engine
+            .handle_request(region_id, build_series_index_request())
+            .await
+            .map_err(classify_error)
+        {
+            Err(TestErrorKind::InvalidRequest) => {}
+            Ok(_) => panic!("a short GC window must reject the merge"),
+            Err(TestErrorKind::RemoteCompaction) => {
+                panic!("a short GC window must reject before submission")
             }
+            Err(TestErrorKind::Other(reason)) => panic!("unexpected manual result: {reason}"),
         }
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
         assert_eq!(region.version().ssts.series_indexes().len(), 4);
@@ -3008,29 +3058,17 @@ mod tests {
         assert_eq!(region.version().ssts.series_indexes().len(), 4);
         drop(guard);
 
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            match engine
-                .handle_request(region_id, build_series_index_request())
-                .await
-                .map_err(classify_error)
-            {
-                Err(TestErrorKind::RegionBusy) => {
-                    assert!(Instant::now() < deadline);
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                Err(TestErrorKind::RemoteCompaction) => break,
-                other => panic!(
-                    "unexpected manual result after rejected publish: {}",
-                    match other {
-                        Ok(_) => "ok".to_string(),
-                        Err(TestErrorKind::RegionBusy) => "busy".to_string(),
-                        Err(TestErrorKind::RemoteCompaction) => "remote".to_string(),
-                        Err(TestErrorKind::InvalidRequest) => "invalid".to_string(),
-                        Err(TestErrorKind::Other(reason)) => reason,
-                    }
-                ),
+        match engine
+            .handle_request(region_id, build_series_index_request())
+            .await
+            .map_err(classify_error)
+        {
+            Err(TestErrorKind::RemoteCompaction) => {}
+            Ok(_) => panic!("manual maintenance must report the remote failure"),
+            Err(TestErrorKind::InvalidRequest) => {
+                panic!("manual maintenance must report a remote failure")
             }
+            Err(TestErrorKind::Other(reason)) => panic!("unexpected manual result: {reason}"),
         }
         assert_eq!(region.version().ssts.series_indexes().len(), 4);
         engine.stop().await.unwrap();
