@@ -64,10 +64,14 @@ nodes also need a physical planner reachable from
 `DfQueryPlanner::create_physical_plan`, assembled in
 `src/query/src/query_engine/state.rs`.
 
-A `FusedSeries` over more than one table stays on the frontend over one merge
-scan per selector, each carrying a `RawSeriesSource` that answers explicit-label raw frames.
-The frame schema is compared exactly at the merge scan, so its declaration and
-the region's output change together.
+A `FusedSeries` over more than one table runs a per-series window in the region
+when each selector's route proves its series stay complete in one region: the region
+evaluates the window and ships evaluated frames through its merge scan. Shapes that
+need a whole-vector view, and a prefix that drops empty label values over a nullable
+key, stay on the frontend. A canonical merge keeps its proven per-series prefix in
+the region and reads the evaluated frames; an unproven route reads `RawSeriesSource`
+raw frames. The frame schema is compared exactly at the merge scan, so its
+declaration and the region's output change together.
 
 A `RawSeriesSource` over a metric-engine physical table merges stored series
 that share a label set (`SeriesRouting::RawLabelSet`). The flag is not

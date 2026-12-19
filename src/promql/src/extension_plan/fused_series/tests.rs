@@ -535,6 +535,39 @@ fn instant_of(source_index: usize, grid: &Arc<EvalGrid>) -> NativeNode {
     }
 }
 
+/// `abs(x)` over the instant selection of source 0: a math map that drops empty label values.
+fn math_map_tree() -> NativeTree {
+    let input = instant_of(0, &grid());
+    let output = input.output.clone();
+    NativeTree::try_new(NativeNode {
+        expr: NativeExpr::Map {
+            input: Box::new(input),
+            op: BoundMap {
+                ops: Arc::from([MapOp::Math(crate::map::MathOp::Abs)]),
+            },
+        },
+        output,
+    })
+    .expect("a math map over one source is a legal tree")
+}
+
+/// `timestamp(x)` over the instant selection of source 0, which drops empty label values.
+fn timestamp_tree() -> NativeTree {
+    let mut root = NativeTree::try_new(instant_of(0, &grid()))
+        .unwrap()
+        .root()
+        .clone();
+    let NativeExpr::Instant { op, .. } = &mut root.expr else {
+        unreachable!("the fixture is an instant selection");
+    };
+    op.value = InstantValue::Timestamp;
+    root.output = NativeType::Samples(Arc::new(SeriesSchema {
+        fields: Arc::from([FieldSpec { name: VALUE.into() }]),
+        eval_grid: Some(grid()),
+    }));
+    NativeTree::try_new(root).expect("a timestamp selection is a legal tree")
+}
+
 /// `raw_schema`'s fields on `grid`: one value per grid point.
 fn evaluated_of(schema: &SeriesSchema, grid: &Arc<EvalGrid>) -> NativeType {
     NativeType::Samples(Arc::new(SeriesSchema {
@@ -1169,7 +1202,7 @@ fn partition_disjoint_refuses_a_key_bound_by_a_metadata_label() {
 }
 
 #[test]
-fn partition_disjoint_refuses_a_nullable_key_a_name_drop_normalizes() {
+fn partition_disjoint_keeps_a_nullable_key_window_and_refuses_a_normalizing_drop() {
     // One stored series carries `host = NULL` and another `host = ''`: two different storage keys,
     // which decode to an absent label and to an empty one. A kernel that drops the metric name drops
     // the empty value with it, so both series leave it under one label set - and a node that claims
@@ -1183,6 +1216,11 @@ fn partition_disjoint_refuses_a_nullable_key_a_name_drop_normalizes() {
         "a nullable key column can hold `NULL` in one series and `''` in another, which a \
          name-dropping kernel hands over as no label at all in either case"
     );
+    assert!(
+        labels.metadata_labels_keep_keys_apart,
+        "a window removes only metadata labels and keeps the empty value, so the nullable key \
+         still tells `NULL` from `''`"
+    );
 
     let source = nullable_tag_scan(2);
     assert_eq!(
@@ -1190,22 +1228,30 @@ fn partition_disjoint_refuses_a_nullable_key_a_name_drop_normalizes() {
         2,
         "the regression is about two partitions, each holding one of the two series"
     );
-    assert!(
-        !super::preserves_partition_identity(
-            window_tree_of(RangeFunction::Rate).root(),
-            Some(&labels)
-        ),
-        "rate drops the empty value with the name, so the two stored series meet under one label set"
-    );
     for tree in [
         window_tree_of(RangeFunction::Rate),
         window_tree_of(RangeFunction::Increase),
+    ] {
+        assert!(
+            super::preserves_partition_identity(tree.root(), Some(&labels)),
+            "{tree}: a window drops only metadata labels, so the nullable key keeps the series \
+             distinct"
+        );
+        assert!(
+            partition_disjoint_over(tree, Arc::clone(&source), binding.clone()),
+            "a window that drops the metric name still owns each identity in one partition when \
+             the key is nullable"
+        );
+    }
+    for tree in [
         scalar_broadcast_tree(BinaryOp::Mul, false),
+        math_map_tree(),
+        timestamp_tree(),
     ] {
         assert!(
             !partition_disjoint_over(tree, Arc::clone(&source), binding.clone()),
-            "a nullable key proves nothing a name-dropping kernel could rely on, so the node keeps \
-             the merging path instead of claiming disjoint identities"
+            "a kernel that drops empty label values folds `NULL` and `''` into one identity, so \
+             the node keeps the merging path instead of claiming disjoint identities"
         );
     }
 
@@ -4738,6 +4784,65 @@ fn scalar_logical_node_has_no_children_and_refuses_a_child() {
     );
 }
 
+/// Physical source kinds follow each bound source index, not the order a walk visits them.
+#[test]
+fn physical_source_kinds_follow_source_index_not_traversal_order() {
+    let mut left = window_tree_of(RangeFunction::LastOverTime).root().clone();
+    let NativeExpr::Window { input, .. } = &mut left.expr else {
+        unreachable!("the fixture is a window");
+    };
+    let NativeExpr::Input(bound) = &mut input.expr else {
+        unreachable!("the window reads one raw input");
+    };
+    bound.source_index = 1;
+    // The walk meets source 1 first, then source 0; the two kinds differ so a resize that fills
+    // the earlier slot with the visited kind would mislabel source 0.
+    let right = NativeNode {
+        expr: NativeExpr::Input(BoundInput {
+            source_index: 0,
+            output: left.output.clone(),
+            ordering: SeriesOrdering::Contiguous,
+            time_unit: Default::default(),
+        }),
+        output: left.output.clone(),
+    };
+    let tree = NativeTree::try_new(NativeNode {
+        expr: NativeExpr::Binary {
+            left: Box::new(left.clone()),
+            right: Box::new(right),
+            matching: BinaryMatching {
+                op: BinaryOp::Add,
+                return_bool: false,
+                labels: MatchingLabels::On(vec![Arc::from(HOST)]),
+                cardinality: Cardinality::OneToOne,
+                fill: FillValues::default(),
+            },
+        },
+        output: left.output,
+    })
+    .expect("a match over a raw window and an evaluated input is a legal tree");
+    let visited = tree
+        .root()
+        .inputs()
+        .iter()
+        .map(|input| input.source_index)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        vec![1, 0],
+        visited,
+        "the walk visits source 1 before source 0"
+    );
+
+    let (_, kinds, root_kind) =
+        super::validate_physical_tree(&tree).expect("both source kinds are valid");
+    assert_eq!(
+        vec![super::FusedInputKind::Evaluated, super::FusedInputKind::Raw],
+        kinds,
+        "source 0 is evaluated and source 1 is raw"
+    );
+    assert_eq!(super::FusedInputKind::Evaluated, root_kind);
+}
+
 /// Logical children stay in source-index order through optimizer replacement.
 #[test]
 fn logical_children_and_inputs_roundtrip_in_source_order() {
@@ -6359,6 +6464,179 @@ async fn repeated_source_runs_once_per_partition_with_ordered_operands() {
             .iter()
             .map(|call| call.load(Ordering::SeqCst))
             .collect::<Vec<_>>()
+    );
+}
+
+/// One evaluated frame partition holding one series at `host`.
+async fn evaluated_partition_batches(schema: &Arc<SeriesSchema>, host: &str) -> Vec<RecordBatch> {
+    let time = TimeAxis::from_grid_spans(
+        schema.eval_grid.clone().unwrap(),
+        vec![GridSpan::new(0, GRID_LEN as usize)],
+    )
+    .unwrap();
+    let series = Series {
+        metric: metric(&[(HOST, host)], Some(METRIC)),
+        time,
+        fields: SeriesFields::one(Samples::from_float(Float64Array::from(vec![
+            1.0;
+            GRID_LEN
+                as usize
+        ]))),
+    };
+    pack_evaluated_series(
+        Box::pin(futures::stream::iter(vec![Ok((series, true))])),
+        Arc::clone(schema),
+    )
+    .unwrap()
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap()
+}
+
+/// A rows consumer forwards its producers' frames without routing them to a wider execution.
+///
+/// The rows consumer holds only an `Input`, so reading one output partition must read only that
+/// producer partition: a canonical router with the merging contract would wait for every other
+/// producer partition before publishing its label sets. Per-series work above the same input
+/// keeps its widening router, and that router still merges its inputs.
+#[tokio::test]
+async fn rows_consumer_keeps_producer_width_while_per_series_work_routes() {
+    let grid = grid();
+    let evaluated = Arc::new(SeriesSchema {
+        fields: raw_schema().fields.clone(),
+        eval_grid: Some(Arc::clone(&grid)),
+    });
+    let frame_schema = series_frame_schema(&evaluated, FrameLabelMode::Explicit, None).unwrap();
+    let mut partitions = Vec::new();
+    for host in ["web-0", "web-1"] {
+        partitions.push(evaluated_partition_batches(&evaluated, host).await);
+    }
+
+    let raw = NativeType::Samples(Arc::clone(&evaluated));
+    let input_node = NativeNode {
+        expr: NativeExpr::Input(BoundInput {
+            output: raw.clone(),
+            source_index: 0,
+            ordering: SeriesOrdering::Contiguous,
+            time_unit: Default::default(),
+        }),
+        output: raw,
+    };
+    let rows_tree = NativeTree::try_new(input_node).unwrap();
+    let rows_node = FusedSeries::try_new(
+        Arc::from("x"),
+        rows_tree.clone(),
+        binding(&rows_tree),
+        vec![input_plan(
+            canonical_frame_schema(&rows_tree).inner().clone(),
+        )],
+        output_schema().to_dfschema_ref().unwrap(),
+    )
+    .unwrap();
+
+    let calls = Arc::new(vec![AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let counted = Arc::new(CountedExec {
+        input: memory_exec_partitioned_with(frame_schema.clone(), partitions.clone()),
+        calls: Arc::clone(&calls),
+    });
+    let rows_exec = rows_node
+        .to_execution_plan_with_parallelism(vec![explicit(counted)], 4)
+        .unwrap();
+    assert_eq!(
+        2,
+        rows_exec
+            .properties()
+            .output_partitioning()
+            .partition_count(),
+        "the rows consumer keeps the producer width instead of widening to target_partitions"
+    );
+    assert!(
+        rows_exec.children()[0]
+            .downcast_ref::<SeriesRepartitionExec>()
+            .is_none(),
+        "a pure Input/rows consumer adds no canonical router"
+    );
+
+    let pool = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let context = task_context(&pool);
+    let batches = rows_exec
+        .execute(0, Arc::clone(&context))
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert!(
+        !batches.is_empty(),
+        "the rows consumer answers its partition"
+    );
+    assert_eq!(1, calls[0].load(Ordering::SeqCst));
+    assert_eq!(
+        0,
+        calls[1].load(Ordering::SeqCst),
+        "the rows consumer reads only its own producer partition instead of waiting for all regions"
+    );
+    drop(batches);
+    drop(rows_exec);
+    assert_eq!(0, pool.reserved(), "the rows consumer holds no buffers");
+
+    // Per-series work above the same evaluated input still spreads to the requested width, and
+    // its router keeps the merging contract.
+    let work_tree = summed_window_tree();
+    let work_node = FusedSeries::try_new(
+        Arc::from("sum_over_time(x[5m])"),
+        work_tree.clone(),
+        binding(&work_tree),
+        vec![input_plan(
+            canonical_frame_schema(&work_tree).inner().clone(),
+        )],
+        output_schema().to_dfschema_ref().unwrap(),
+    )
+    .unwrap();
+    let work_calls = Arc::new(vec![AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let work_counted = Arc::new(CountedExec {
+        input: memory_exec_partitioned_with(frame_schema, partitions),
+        calls: Arc::clone(&work_calls),
+    });
+    let work_exec = work_node
+        .to_execution_plan_with_parallelism(vec![explicit(work_counted)], 4)
+        .unwrap();
+    assert_eq!(
+        4,
+        work_exec
+            .properties()
+            .output_partitioning()
+            .partition_count(),
+        "per-series work spreads over the execution's target width"
+    );
+    let router = work_exec.children()[0]
+        .downcast_ref::<SeriesRepartitionExec>()
+        .expect("per-series work routes its evaluated input");
+    assert_eq!(4, router.outputs());
+    assert_eq!(router.routing_policy(), &SeriesRouting::CanonicalLabels);
+    assert_eq!(
+        crate::extension_plan::IdentityCompletion::MergeInputs,
+        router.identity_completion(),
+        "a per-series producer still merges its inputs across partitions"
+    );
+
+    // A per-series raw producer keeps the same merging route to the target width.
+    let raw_exec = fused(rate_tree())
+        .to_execution_plan_with_parallelism(
+            vec![explicit(memory_exec_partitioned(vec![
+                vec![frame(&series_chunk("web-0", &series_samples(1.0), true))],
+                vec![frame(&series_chunk("web-1", &series_samples(2.0), true))],
+            ]))],
+            4,
+        )
+        .unwrap();
+    let raw_router = raw_exec.children()[0]
+        .downcast_ref::<SeriesRepartitionExec>()
+        .expect("per-series raw work routes its raw input");
+    assert_eq!(4, raw_router.outputs());
+    assert_eq!(raw_router.routing_policy(), &SeriesRouting::RawPrimaryKey);
+    assert_eq!(
+        crate::extension_plan::IdentityCompletion::MergeInputs,
+        raw_router.identity_completion()
     );
 }
 
@@ -9754,6 +10032,31 @@ async fn a_real_three_owner_repartition_between_two_real_fuseds_merges_every_pie
                 frame(&piece_chunk(PLAIN, &EARLY_PIECE_MS)),
             ],
         ];
+
+        // The aliased label set's two pieces have to leave different producer partitions: that
+        // split is what the router's cross-partition merge exists for.
+        let produced = owner_chunks(&aliasing_producer(partitions.clone())).await;
+        assert_eq!(2, produced.len(), "A answers one partition per scan partition");
+        let mut producers = produced
+            .iter()
+            .enumerate()
+            .filter(|(_, chunks)| {
+                chunks
+                    .iter()
+                    .any(|(series, _)| series.metric.get(HOST) == Some(ALIASED))
+            })
+            .map(|(partition, _)| partition)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            2,
+            producers.len(),
+            "both producer partitions hand over a piece of the aliased label set"
+        );
+        producers.sort_unstable();
+        assert_ne!(
+            producers[0], producers[1],
+            "the aliased pieces have to come from different producer partitions"
+        );
 
         // First the router's own stage, and what it hands over.
         let a = aliasing_producer(partitions.clone());

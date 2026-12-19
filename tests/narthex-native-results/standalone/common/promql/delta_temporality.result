@@ -62,14 +62,17 @@ TQL ANALYZE (180, 180, '1m') rate(delta_temporality[3m]);
 +-+-+-+
 | 0_| 0_|_FusedSeriesExec REDACTED
 |_|_|_native_tree=[_|
-|_|_|_Window: rate [180000ms] offset 0 anchor - on grid 180000/60000x1, REDACTED
-|_|_|_Input: raw samples source=0, contiguous, REDACTED
+|_|_|_Input: evaluated samples source=0, contiguous, REDACTED
 |_|_|_]_|
 |_|_|_SeriesRepartitionExec REDACTED
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
 | 1_| 0_|_SeriesRepartitionExec REDACTED
-|_|_|_RawSeriesSourceExec REDACTED
+|_|_|_FusedSeriesExec: (output: series_frame) REDACTED
+|_|_|_native_tree=[_|
+|_|_|_Window: rate [180000ms] offset 0 anchor - on grid 180000/60000x1, REDACTED
+|_|_|_Input: raw samples source=0, contiguous, REDACTED
+|_|_|_]_|
 |_|_|_CooperativeExec REDACTED
 |_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 REDACTED
 |_|_|_|

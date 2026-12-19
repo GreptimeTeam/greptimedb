@@ -59,8 +59,7 @@ use meter_core::data::ReadItem;
 use meter_macros::read_meter;
 use partition::expr::PartitionExpr;
 use partition::manager::PartitionRuleManagerRef;
-use promql::extension_plan::{FusedOutputFormat, FusedSeries, RawSeriesSource};
-use promql::native::plan::{NativeType, isolated_candidate_ranking};
+use promql::extension_plan::{FusedSeries, RawSeriesSource};
 use session::context::{
     FLIGHT_METRICS_HEARTBEAT_INTERVAL, QueryContextRef,
     SUPPORT_FLIGHT_METRICS_BEFORE_BATCH_EXTENSION_KEY,
@@ -74,6 +73,7 @@ use tokio::time::Instant;
 use tracing::{Instrument, Span};
 
 use crate::dist_plan::analyzer::utils::patch_batch_timezone;
+use crate::dist_plan::commutativity::raw_series_scan;
 use crate::dist_plan::dyn_filter_bridge::{
     CapturedDynFilter, capture_remote_dyn_filters_for_pushdown,
     query_context_with_refreshed_initial_dyn_filter_regs,
@@ -101,12 +101,20 @@ pub(crate) fn requires_whole_series_routes(plan: &LogicalPlan) -> Result<bool> {
             .as_any()
             .downcast_ref::<FusedSeries>()
             .is_some_and(|fused| {
-                matches!(
-                    fused.tree().root().output,
-                    NativeType::AggregateState(_)
-                ) || (fused.format() == FusedOutputFormat::SeriesFrame
-                    && matches!(fused.children(), [LogicalPlan::TableScan(_)])
-                    && isolated_candidate_ranking(fused.tree().root()))
+                if fused.is_canonical_producer() {
+                    return false;
+                }
+                let children = fused.children();
+                match children {
+                    [] => false,
+                    [child] => {
+                        matches!(child, LogicalPlan::TableScan(_))
+                            || raw_series_scan(child).is_some()
+                    }
+                    children => children
+                        .iter()
+                        .all(|child| matches!(child, LogicalPlan::TableScan(_))),
+                }
             })))
     })
 }
@@ -888,10 +896,9 @@ impl MergeScanExec {
 
     /// Redeclares only a direct raw source when its selected regions may split a key.
     ///
-    /// Refuses a region plan that exports native aggregate state or ranks isolated candidates
-    /// over such regions: the native planner places it on a route proof taken at logical
-    /// planning, and if the routes changed since, nothing above the regions can regroup a series
-    /// split across them.
+    /// Refuses a region plan that needs whole-series routes when they may split a series: the
+    /// native planner takes its route proof at logical planning, and nothing above the regions
+    /// can regroup a series split since.
     pub(crate) fn with_raw_series_disjoint(mut self, disjoint: bool) -> Result<Self> {
         if !disjoint && requires_whole_series_routes(&self.plan)? {
             return Err(routes_changed_error(&self.table));
@@ -5157,6 +5164,40 @@ mod tests {
                 ("metric", Some(10)) | ("collision", Some(20))
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn stale_route_rejects_adapted_whole_series_fused_plan() {
+        use crate::dist_plan::commutativity::tests::{
+            fused_series_plan, raw_source_plan, table_scan_plan,
+        };
+
+        let plan = fused_series_plan(raw_source_plan(table_scan_plan(), false));
+        assert!(
+            requires_whole_series_routes(&plan).unwrap(),
+            "physical planning recognizes the adapted scan without a frontend flag"
+        );
+
+        let session_state = SessionStateBuilder::new().build();
+        let schema = plan.schema().as_arrow().clone();
+        let exec = MergeScanExec::new(
+            &session_state,
+            TableName::new("catalog", "schema", "some_metric"),
+            vec![RegionId::new(1024, 1), RegionId::new(1024, 2)],
+            plan,
+            &schema,
+            Arc::new(TestRegionQueryHandler::default()),
+            QueryContext::arc(),
+            2,
+            None,
+            false,
+        )
+        .unwrap();
+        let error = exec
+            .with_raw_series_disjoint(false)
+            .expect_err("a split route must not run the adapted whole-series plan");
+        let error = crate::error::Error::from(error);
+        assert_eq!(error.status_code(), StatusCode::RequestOutdated);
     }
 
     #[tokio::test]

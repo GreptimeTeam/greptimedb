@@ -2173,10 +2173,10 @@ async fn assert_raw_scan_fused_formats(observer: &NativeFusedObserver, frontend:
 
     observer.clear();
     let (_, row_schema, _) = promql_output(frontend, "native_demo", Some(true), "0", "2").await;
-    let origin = observer.take("native_demo");
+    let origin = observer.take_statement("native_demo");
     let children = origin.children();
     assert_eq!(children.len(), 1, "the fused origin has exactly one child");
-    // The fused node's child is the router over the statement's dispatched raw read, so the raw
+    // The fused node reads the statement's dispatched raw read through its one child, so the raw
     // scan is the one the region planned: it is observed on its own rather than nested here.
     let scan_plan = observer.take_scan("native_demo");
     let scan = scan_plan

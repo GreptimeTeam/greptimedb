@@ -882,9 +882,14 @@ impl FusedSeries {
                     let count = input.properties().partitioning.partition_count();
                     // A per-series tree reads each raw series on its own, so its width is a choice:
                     // route the raw frames by their stored key up to the width this execution was
-                    // asked for, and each series still lands on exactly one owner.
+                    // asked for, and each series still lands on exactly one owner. A tree that only
+                    // reads its input has no work to spread, so it keeps the producers' width.
                     let width = target_partitions.unwrap_or(count).max(1);
-                    if !normalize && count < width && matching_policy.is_none() {
+                    if !normalize
+                        && count < width
+                        && matching_policy.is_none()
+                        && has_per_series_work(self.tree.root())
+                    {
                         return routed_frames(input, width, SeriesRouting::RawPrimaryKey);
                     }
                     if normalize && count != 1 {
@@ -903,8 +908,19 @@ impl FusedSeries {
                     }
                     return Ok((input, label_source, ordering));
                 }
+                let width = target_partitions.unwrap_or(count).max(1);
                 let required = if normalize {
                     1
+                } else if matching_partitions.is_none()
+                    && count < width
+                    && has_per_series_work(self.tree.root())
+                {
+                    // Evaluated frames from a proven regional prefix arrive at the region count's
+                    // width. Per-series work above them routes them by canonical label set up to
+                    // the width this execution was asked for, so the node keeps the session's
+                    // width instead of the region count's. A tree that only reads its input - the
+                    // rows consumer - forwards the frames at the producers' width.
+                    width
                 } else {
                     matching_partitions.unwrap_or(count)
                 };
@@ -912,17 +928,22 @@ impl FusedSeries {
                     // One partition is what a global tree needs; a router over one already there
                     // would change nothing.
                     (count != required).then_some(SeriesRouting::CanonicalLabels)
-                } else {
+                } else if let Some(routing) = matching_policy
+                    .as_ref()
+                    .map(|policy| SeriesRouting::Matching(policy.clone()))
+                    .filter(|routing| required > 1 && !routes_as(input.as_ref(), required, routing))
+                {
                     // Either there is no router yet or the one there routes by another key. The
                     // second case re-routes what the first produced: a router's output is plain
                     // partitions, so another one above it is a legitimate shuffle rather than a
                     // no-op, and refusing the query would be worse than paying for the move.
-                    matching_policy
-                        .as_ref()
-                        .map(|policy| SeriesRouting::Matching(policy.clone()))
-                        .filter(|routing| {
-                            required > 1 && !routes_as(input.as_ref(), required, routing)
-                        })
+                    Some(routing)
+                } else if (matching_policy.is_none() || self.canonical_producer)
+                    && required != count
+                {
+                    Some(SeriesRouting::CanonicalLabels)
+                } else {
+                    None
                 };
                 Ok(match routing {
                     Some(routing) => (
@@ -1451,6 +1472,14 @@ fn matching_site(node: &NativeNode) -> Option<(&NativeNode, &NativeNode, &Matchi
     }
 }
 
+/// Whether `node` runs per-series work above its input, which a wider execution can spread.
+///
+/// A tree that is only an [`NativeExpr::Input`] forwards what its producers handed over and has
+/// nothing to fan out, so the rows consumer keeps their width instead of routing them.
+fn has_per_series_work(node: &NativeNode) -> bool {
+    !matches!(node.expr, NativeExpr::Input(_))
+}
+
 /// The locality a node over `root` runs at.
 ///
 /// A canonical producer's root merge reads across series in general; only the caller that built
@@ -1742,6 +1771,7 @@ fn validate_physical_tree(
         if source_kinds.len() <= input.source_index {
             source_kinds.resize(input.source_index + 1, kind);
         }
+        source_kinds[input.source_index] = kind;
     }
     let root_kind = match &tree.root().output {
         NativeType::Scalar(_) => FusedInputKind::Evaluated,
@@ -2119,6 +2149,9 @@ struct StoredSeriesLabels {
     /// Whether the primary key keeps telling two stored series apart once a name-dropping kernel
     /// has normalized their labels; see [`keys_survive_metadata_drop`] for the rule itself.
     keys_survive_metadata_drop: bool,
+    /// Whether dropping only metadata labels keeps stored series apart: empty tag values survive
+    /// that drop, so a nullable key column still tells `NULL` from `''`.
+    metadata_labels_keep_keys_apart: bool,
 }
 
 /// Whether the storage key of a scan keeps telling its stored series apart once a name-dropping
@@ -2146,6 +2179,23 @@ pub fn keys_survive_metadata_drop<'a, 'b>(
             .all(|column| !metadata(&column.name) && !column.is_nullable())
 }
 
+/// Whether a drop that removes only the metadata labels keeps stored series apart.
+///
+/// Range windows remove `__name__`, `__type__` and `__unit__` and leave every ordinary tag value,
+/// empty values included, so a nullable key column holding `NULL` in one series and `''` in
+/// another stays distinct. A kernel that drops empty label values as well needs
+/// [`keys_survive_metadata_drop`].
+pub fn metadata_labels_keep_keys_apart<'a, 'b>(
+    logical_tags: impl IntoIterator<Item = &'a str>,
+    key_columns: impl IntoIterator<Item = &'b ColumnSchema>,
+) -> bool {
+    let metadata = |name: &str| METADATA_LABELS.contains(&name);
+    logical_tags.into_iter().all(|tag| !metadata(tag))
+        && key_columns
+            .into_iter()
+            .all(|column| !metadata(&column.name))
+}
+
 impl StoredSeriesLabels {
     /// The labels `label_source` proves about every stored series it reads.
     fn of(label_source: &RawLabelSource) -> Option<Self> {
@@ -2165,6 +2215,12 @@ impl StoredSeriesLabels {
                 .map(|tag| Arc::clone(&tag.name))
                 .collect(),
             keys_survive_metadata_drop: keys_survive_metadata_drop(
+                logical_tags.iter().map(|tag| tag.name.as_ref()),
+                physical_metadata
+                    .primary_key_columns()
+                    .map(|column| &column.column_schema),
+            ),
+            metadata_labels_keep_keys_apart: metadata_labels_keep_keys_apart(
                 logical_tags.iter().map(|tag| tag.name.as_ref()),
                 physical_metadata
                     .primary_key_columns()
@@ -2190,17 +2246,20 @@ impl StoredSeriesLabels {
 /// selection of an info sample and a filtering comparison hand that series over under the labels it
 /// read.
 ///
-/// `labels` states what the scan below the tree proves about those labels. A node that drops the
-/// metric name - a range function such as `rate`, `timestamp`, a math or histogram map, a
-/// parameterized map, and an arithmetic or `bool` scalar broadcast - drops the name a single-metric
-/// scan binds for every series, so it keeps two series apart exactly when
-/// [`keys_survive_metadata_drop`] holds for the scan.
+/// `labels` states what the scan below the tree proves about those labels. A range window such as
+/// `rate` drops only the metadata labels and keeps empty tag values, so it keeps two series apart
+/// exactly when [`metadata_labels_keep_keys_apart`] holds for the scan. `timestamp`, a math or
+/// histogram map, a parameterized map, and an arithmetic or `bool` scalar broadcast drop empty
+/// tag values with the name, so they need [`keys_survive_metadata_drop`] to hold for the scan.
 ///
 /// Everything else answers one series per group or set it names, or pairs several inputs, so an
 /// identity above it is not an identity of what it read.
 fn preserves_partition_identity(node: &NativeNode, labels: Option<&StoredSeriesLabels>) -> bool {
     let metadata_drop_keeps_series_apart =
         || labels.is_some_and(|labels| labels.keys_survive_metadata_drop);
+    // A window removes metadata labels only, leaving empty tag values in place.
+    let metadata_labels_keep_series_apart =
+        || labels.is_some_and(|labels| labels.metadata_labels_keep_keys_apart);
     match &node.expr {
         NativeExpr::Input(_) => true,
         NativeExpr::Instant { input, op } => {
@@ -2211,7 +2270,7 @@ fn preserves_partition_identity(node: &NativeNode, labels: Option<&StoredSeriesL
                 && preserves_partition_identity(input, labels)
         }
         NativeExpr::Window { input, op } => {
-            (!op.function.drops_metric_name() || metadata_drop_keeps_series_apart())
+            (!op.function.drops_metric_name() || metadata_labels_keep_series_apart())
                 && preserves_partition_identity(input, labels)
         }
         NativeExpr::Timestamp { input } => {

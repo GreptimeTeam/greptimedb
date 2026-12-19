@@ -1233,6 +1233,16 @@ pub fn duplicates_canonical_labels(
     source_tags: &[Vec<String>],
     source_metrics: &[Option<Arc<str>>],
 ) -> bool {
+    stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+        duplicates_canonical_labels_within_stack(node, source_tags, source_metrics)
+    })
+}
+
+fn duplicates_canonical_labels_within_stack(
+    node: &NativeNode,
+    source_tags: &[Vec<String>],
+    source_metrics: &[Option<Arc<str>>],
+) -> bool {
     match &node.expr {
         NativeExpr::Input(_)
         | NativeExpr::Scalar(_)

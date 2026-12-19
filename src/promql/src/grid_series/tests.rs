@@ -264,6 +264,68 @@ fn merge_combines_disjoint_fields_at_one_point() {
 }
 
 #[test]
+fn merge_keeps_all_missing_rows_that_carry_a_timestamp() {
+    let schema = grid_schema(2, 4);
+    let stored = |rows: &[(usize, [Option<f64>; 2])]| {
+        let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
+        for &(position, row) in rows {
+            let row = row.map(|value| value.map(GridSample::Float));
+            builder.push_stored_row(position, &row).unwrap();
+        }
+        builder
+            .finish(metric(0))
+            .unwrap()
+            .expect("the rows were retained")
+    };
+    // Stored rows and matrix rows keep a row no field fills, so the merge must keep its timestamp
+    // even when every field is missing.
+    let merged = merge_same_labelset(
+        &schema,
+        vec![
+            stored(&[(0, [None, None]), (2, [Some(1.0), None])]),
+            stored(&[(1, [None, None]), (3, [None, Some(2.0)])]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(1, merged.len());
+    assert_eq!(merged[0].time.len(), 4, "the two null rows were dropped");
+    assert_eq!(
+        merged[0]
+            .time
+            .positions()
+            .map(|(position, _)| position)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2, 3]
+    );
+    assert_eq!(
+        merged[0]
+            .fields
+            .get(0)
+            .unwrap()
+            .iter()
+            .map(|sample| match sample {
+                SampleRef::Float(value) => Some(value),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        vec![None, None, Some(1.0), None]
+    );
+    assert_eq!(
+        merged[0]
+            .fields
+            .get(1)
+            .unwrap()
+            .iter()
+            .map(|sample| match sample {
+                SampleRef::Float(value) => Some(value),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        vec![None, None, None, Some(2.0)]
+    );
+}
+
+#[test]
 fn merge_keeps_histograms_and_rejects_any_doubled_field() {
     #[derive(Clone, Copy)]
     enum Value {

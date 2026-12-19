@@ -26,6 +26,7 @@
 //! scan.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -51,7 +52,7 @@ use futures::future::BoxFuture;
 use promql::extension_plan::{
     FieldKind, FusedOutputFormat, FusedSeries, FusedSeriesBinding, FusedSeriesExec, InputLocality,
     RawSeriesSource, RowSeriesSource, input_locality, keys_survive_metadata_drop,
-    matching_operands_drop_key,
+    matching_operands_drop_key, metadata_labels_keep_keys_apart,
 };
 use promql::native::plan::{
     BoundInput, InstantValue, NativeExpr, NativeNode, NativeTree, NativeType,
@@ -59,15 +60,17 @@ use promql::native::plan::{
     uniform_field_kind,
 };
 use promql::native::segment::{
-    self, NATIVE_ORDERING, canonical_boundary_stages, canonical_local_prefix,
-    contains_canonical_merge, contains_global_consumer, region_local_segment, segment_tree,
-    with_row_name_column,
+    self, KeyDropSafety, NATIVE_ORDERING, RegionalPlacement, SelectorRoute,
+    canonical_boundary_stages, canonical_local_prefix, contains_canonical_merge,
+    contains_global_consumer, evaluated_frame_stages, region_local_segment, regional_placement,
+    segment_tree, with_row_name_column,
 };
 // Re-exported for the dist planner's commutativity check, `crate::planner` and tests.
 pub(crate) use promql::native::segment::{
-    independent_scan_pair, is_empty_discovered_input, pointwise_operand,
+    independent_scan_pair, is_empty_discovered_input, is_sourced_plan, pointwise_operand,
 };
 use promql::raw_time::RawTimeUnit;
+use promql::vector_match::Cardinality;
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher, Matchers};
 use promql_parser::parser::value::ValueType;
 use promql_parser::parser::{
@@ -180,9 +183,9 @@ type PreparedInput = (
     bool,
     // `split_series`: a partition column is not a tag, so one series can span regions.
     bool,
-    // `keys_survive`: every primary-key column always decodes a value (no `NULL` vs `''`
-    // ambiguity after a metadata drop); see `keys_survive_metadata_drop`.
-    bool,
+    // `keys`: what the primary-key columns prove about identity after a metadata drop; see
+    // `KeyDropSafety`.
+    KeyDropSafety,
 );
 
 /// A fully placed native operand and the evaluated layout its frame carries.
@@ -442,6 +445,13 @@ impl PromPlanner {
                 .iter()
                 .map(|index| &table_meta.schema.column_schemas()[*index]),
         );
+        let metadata_labels_keep_keys_apart = metadata_labels_keep_keys_apart(
+            tags.iter().map(String::as_str),
+            table_meta
+                .primary_key_indices
+                .iter()
+                .map(|index| &table_meta.schema.column_schemas()[*index]),
+        );
         // Checked here because a physical-planning refusal is an error, not a fallback. A
         // file-engine table reads through a `RowSeriesSource`, which sorts its rows into series; a
         // metric-engine selector needs its verified logical rewrite or names the physical table.
@@ -542,7 +552,13 @@ impl PromPlanner {
         }
         // A row source reads every key column as a label value with no null, so two rows that differ
         // only by `NULL` against `''` are already one series there.
-        let keys_survive = keys_survive || reads_rows;
+        let keys = if keys_survive || reads_rows {
+            KeyDropSafety::Injective
+        } else if metadata_labels_keep_keys_apart {
+            KeyDropSafety::MetadataLabelsOnly
+        } else {
+            KeyDropSafety::Unproven
+        };
         Ok(Some((
             input,
             series_schema,
@@ -551,7 +567,7 @@ impl PromPlanner {
             tags,
             partitioned,
             split_series,
-            keys_survive,
+            keys,
         )))
     }
 
@@ -1346,7 +1362,7 @@ impl PromPlanner {
                     let mut selector_metadata: Option<DiscoveredSelectorMetadata> = None;
                     let mut discovered_partitioned = false;
                     let mut discovered_split_series = false;
-                    let mut discovered_keys_survive = true;
+                    let mut discovered_keys = KeyDropSafety::Injective;
                     for table in metrics {
                         self.ctx.table_name = Some(table.table_info().name.clone());
                         if self.setup_context().await?.is_some() {
@@ -1360,7 +1376,7 @@ impl PromPlanner {
                             mut tags,
                             partitioned,
                             split_series,
-                            keys_survive,
+                            keys,
                         )) = self
                             .prepare_one_scan(
                                 matchers.clone(),
@@ -1376,7 +1392,7 @@ impl PromPlanner {
                         };
                         discovered_partitioned |= partitioned;
                         discovered_split_series |= split_series;
-                        discovered_keys_survive &= keys_survive;
+                        discovered_keys = discovered_keys.combine(keys);
                         let Some(metric) = metric else {
                             return Ok(declined("discovered_selector_names_no_metric"));
                         };
@@ -1454,7 +1470,7 @@ impl PromPlanner {
                         tags,
                         discovered_partitioned,
                         discovered_split_series,
-                        discovered_keys_survive,
+                        discovered_keys,
                     ));
                     continue;
                 }
@@ -1851,7 +1867,9 @@ impl PromPlanner {
             .iter()
             .map(|(_, _, metric, _, _, _, _, _)| metric.clone())
             .collect::<Vec<_>>();
-        let keys_survive = prepared.iter().all(|input| input.7);
+        let keys_survive = prepared
+            .iter()
+            .all(|input| input.7 == KeyDropSafety::Injective);
         let any_partitioned = prepared.iter().any(|input| input.5);
         // Inserts a `NativeExpr::Merge` where a label rewrite can give two series one label set.
         let tree = match promql::native::canonicalize::merge_label_rewrites(
@@ -1886,29 +1904,87 @@ impl PromPlanner {
         // selector too.
         let spans_regions = query_engine_state.with_dist_planner();
         let canonical_merge = contains_canonical_merge(root);
-        // The exception: a splittable aggregate over one bare scan keeps it bare, so the dist
-        // analyzer runs the `Partial` on the regions, which ship aggregate state instead of raw
-        // samples, and the `Final` merges the states above them. A `Partial` cannot reconcile a
-        // series split across regions, so the routes must prove none is; the table metadata
-        // cannot, as a logical metric table may miss physical partition columns. Histogram
-        // inputs stay above too: the infos a `Partial` records on skipped histogram samples go to
-        // the collector of the process that runs it.
-        let partial_on_regions = spans_regions
+        // A single bare scan can stay bare when the routes prove no series spans regions: the
+        // table metadata cannot, as a logical metric table may miss physical partition columns.
+        let single_bare_scan = spans_regions
             && !cross_table
             && selectors.len() == 1
-            && statement_kind != Some(FieldKind::Histogram)
             && !canonical_merge
-            && required_placement
             && !prepared
                 .iter()
                 .any(|(scan, ..)| is_sourced_plan(scan) || is_empty_discovered_input(scan))
-            && native_tree_supported(&tree)
-            && matches!(FusedSeries::split_aggregate(&tree, &time), Ok(Some(_)))
+            && native_tree_supported(&tree);
+        // The exception: a splittable aggregate over one bare scan keeps it bare, so the dist
+        // analyzer runs the `Partial` on the regions, which ship aggregate state instead of raw
+        // samples, and the `Final` merges the states above them. A `Partial` cannot reconcile a
+        // series split across regions, so the routes must prove none is. Histogram inputs stay
+        // above too: the infos a `Partial` records on skipped histogram samples go to the
+        // collector of the process that runs it.
+        let partial_candidate = single_bare_scan
+            && statement_kind != Some(FieldKind::Histogram)
+            && required_placement
+            && matches!(FusedSeries::split_aggregate(&tree, &time), Ok(Some(_)));
+        let partial_on_regions = partial_candidate
             && self
                 .routes_keep_series_in_one_region(&prepared[0].0, query_engine_state)
                 .await?;
+        // The compiler assigns a distinct source index to each selector occurrence. Fetch
+        // the routing fact once per table, before folding the tree from those occurrences.
+        // A histogram window or broadcast records annotations (range warnings, dropped histogram
+        // infos) in the process that runs it, so only a histogram tree whose per-series prefix is an
+        // instant selection is placed regionally.
+        let histogram_instant_only = statement_kind != Some(FieldKind::Histogram)
+            || !tree.root().any(&|node| {
+                matches!(
+                    &node.expr,
+                    NativeExpr::Window { .. } | NativeExpr::ParameterizedWindow { .. }
+                ) || (matches!(&node.expr, NativeExpr::Binary { .. }) && !node.is_data_free())
+            });
+        let placement = if spans_regions
+            && !partial_candidate
+            && histogram_instant_only
+            && matches!(
+                statement_kind,
+                Some(FieldKind::Float | FieldKind::Histogram)
+            ) {
+            let mut routes = vec![SelectorRoute::default(); prepared.len()];
+            let mut tables = HashMap::new();
+            for (input, (scan, _, metric, _, _, _, split, keys)) in
+                compiled.inputs.iter().zip(&prepared)
+            {
+                let LogicalPlan::TableScan(table) = scan else {
+                    continue;
+                };
+                if *split || metric.is_none() {
+                    continue;
+                }
+                let proved = if let Some(proved) = tables.get(&table.table_name) {
+                    *proved
+                } else {
+                    let proved = self
+                        .routes_keep_series_in_one_region(scan, query_engine_state)
+                        .await?;
+                    tables.insert(table.table_name.clone(), proved);
+                    proved
+                };
+                routes[input.source_index] = SelectorRoute {
+                    whole_series: proved,
+                    keys: *keys,
+                };
+            }
+            if routes.iter().any(|route| route.whole_series) {
+                regional_placement(&tree, &routes).context(DataFusionPlanningSnafu)?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let window_on_regions = single_bare_scan
+            && !required_placement
+            && placement.as_ref().is_some_and(RegionalPlacement::at_root);
         let per_source_inputs = cross_table
-            || (spans_regions && !partial_on_regions)
+            || (spans_regions && !partial_on_regions && !window_on_regions)
             || (any_partitioned && canonical_merge)
             || (multi_input
                 && (any_partitioned
@@ -2019,32 +2095,6 @@ impl PromPlanner {
         // or a segment above it, so it checks itself the same way before that choice.
         if (multi_input || per_source_inputs) && !native_tree_supported(&tree) {
             return Ok(declined("runtime_refuses_the_tree"));
-        }
-        // A root canonical merge keeps the scan width: each partition merges its pieces and a
-        // canonical router collects each label set across partitions.
-        if selectors.len() == 1
-            && matches!(&tree.root().expr, NativeExpr::Merge { input } if pointwise_operand(input) && canonical_local_prefix(input) && !contains_global_consumer(input))
-            && let Some((plan, _)) = canonical_boundary_stages(
-                Arc::from(expression.as_str()),
-                &tree,
-                &children,
-                &source_tags,
-                &time,
-                &tags,
-                &metric,
-                format,
-                root_kind,
-                fused_output_tags,
-                expression_field_names,
-            )
-        {
-            return Ok(Some(native_planned(
-                plan,
-                frame_metadata,
-                root_kind,
-                time,
-                grid,
-            )));
         }
         if isolated_candidate_scan
             && let Some((candidate_tree, final_tree)) =
@@ -2175,14 +2225,18 @@ impl PromPlanner {
         }
         let output_tags = match &tree.root().output {
             NativeType::Scalar(_) => Vec::new(),
-            NativeType::Samples(_) => match fused_output_tags(tree.root(), &source_tags) {
-                Some(output_tags) => with_row_name_column(tree.root(), output_tags),
-                None => return Ok(declined("root_has_no_output_labels")),
+            NativeType::Samples(_) => match &frame_metadata {
+                Some((_, tags)) => tags.clone(),
+                None => match fused_output_tags(tree.root(), &source_tags) {
+                    Some(output_tags) => output_tags,
+                    None => return Ok(declined("root_has_no_output_labels")),
+                },
             },
             NativeType::AggregateState(_) => {
                 return Ok(declined("aggregate_state_is_not_a_statement_answer"));
             }
         };
+        let row_tags = with_row_name_column(tree.root(), output_tags.clone());
         let Some(root_fields) = native_root_fields(tree.root()) else {
             return Ok(declined("root_has_no_value_columns"));
         };
@@ -2195,14 +2249,108 @@ impl PromPlanner {
             let value_names = expression_field_names(&expression, &root_fields);
             if value_names
                 .iter()
-                .any(|name| output_tags.iter().any(|tag| tag == name))
+                .any(|name| row_tags.iter().any(|tag| tag == name))
             {
                 return Ok(declined("value_column_collides_with_a_tag"));
             }
-            free_time_index(&time, &value_names, &output_tags)
+            free_time_index(&time, &value_names, &row_tags)
         };
 
-        if required_placement || matches!(locality, InputLocality::SinglePartition) {
+        let mut children = children;
+        let mut source_tags = source_tags;
+        let frontend = placement
+            .map(|placement| {
+                placement.into_frontend(
+                    &mut children,
+                    &mut source_tags,
+                    &per_source,
+                    &grid,
+                    fused_output_tags,
+                )
+            })
+            .transpose()
+            .context(DataFusionPlanningSnafu)?
+            .flatten();
+        let placed_operands = frontend.is_some();
+        let tree = frontend.unwrap_or(tree);
+        // A root canonical merge keeps the scan width: each partition merges its pieces and a
+        // canonical router collects each label set across partitions. The per-series input of a
+        // proven prefix runs in the regions, so the merge reads their evaluated frames; a label
+        // rewrite stays in the frontend above those frames, and only an unproven route falls back
+        // to the raw sources.
+        fn evaluated_pointwise_operand(node: &NativeNode) -> bool {
+            match &node.expr {
+                NativeExpr::Input(_) => node
+                    .output
+                    .samples()
+                    .is_some_and(|schema| schema.eval_grid.is_some()),
+                NativeExpr::Instant { input, .. } | NativeExpr::Window { input, .. } => {
+                    evaluated_pointwise_operand(input)
+                }
+                NativeExpr::Map { input, .. } | NativeExpr::Timestamp { input } => {
+                    evaluated_pointwise_operand(input)
+                }
+                NativeExpr::ParameterizedMap {
+                    input, parameters, ..
+                } if parameters.iter().all(NativeNode::is_data_free) => {
+                    evaluated_pointwise_operand(input)
+                }
+                NativeExpr::Binary {
+                    left,
+                    right,
+                    matching,
+                } if matching.cardinality == Cardinality::OneToOne => {
+                    match (&left.output, &right.output) {
+                        (NativeType::Scalar(_), NativeType::Samples(_)) if left.is_data_free() => {
+                            evaluated_pointwise_operand(right)
+                        }
+                        (NativeType::Samples(_), NativeType::Scalar(_)) if right.is_data_free() => {
+                            evaluated_pointwise_operand(left)
+                        }
+                        _ => false,
+                    }
+                }
+                _ => false,
+            }
+        }
+        let placed_prefix = matches!(&tree.root().expr, NativeExpr::Merge { input }
+            if evaluated_pointwise_operand(input));
+        let boundary_tags = if placed_prefix {
+            fused_output_tags(tree.root(), &source_tags).unwrap_or_else(|| tags.clone())
+        } else {
+            tags.clone()
+        };
+        if selectors.len() == 1
+            && matches!(&tree.root().expr, NativeExpr::Merge { input }
+                if (pointwise_operand(input) || placed_prefix)
+                    && canonical_local_prefix(input)
+                    && !contains_global_consumer(input))
+            && let Some((plan, _)) = canonical_boundary_stages(
+                Arc::from(expression.as_str()),
+                &tree,
+                &children,
+                &source_tags,
+                &time,
+                &boundary_tags,
+                &metric,
+                format,
+                root_kind,
+                fused_output_tags,
+                expression_field_names,
+            )
+        {
+            return Ok(Some(native_planned(
+                plan,
+                frame_metadata,
+                root_kind,
+                time,
+                grid,
+            )));
+        }
+        if required_placement
+            || matches!(locality, InputLocality::SinglePartition)
+            || placed_operands
+        {
             let segment_metric = if cross_table { None } else { metric.clone() };
             let plan = segment_tree(
                 Arc::from(expression.as_str()),
@@ -2216,11 +2364,11 @@ impl PromPlanner {
                 &tags,
                 &segment_metric,
                 format,
-                contains_canonical_merge(root),
+                canonical_merge,
                 root_kind,
                 // Cuts keep the raw source when a region holds only a fragment of a series, so a
                 // window never evaluates over one region's share.
-                any_split_series || (per_source_inputs && any_partitioned),
+                any_split_series || (per_source_inputs && (spans_regions || any_partitioned)),
                 fused_output_tags,
                 expression_field_names,
                 PromPlanner::segmented_root_schema,
@@ -2243,7 +2391,7 @@ impl PromPlanner {
         let output_schema = match format {
             FusedOutputFormat::PlainRows => {
                 let Some(schema) =
-                    fused_output_schema(&expression, &root_fields, &output_tags, &time, root_kind)?
+                    fused_output_schema(&expression, &root_fields, &row_tags, &time, root_kind)?
                 else {
                     return Ok(declined("output_column_names_collide"));
                 };
@@ -2257,6 +2405,39 @@ impl PromPlanner {
                 )
             }
         };
+        if window_on_regions {
+            let [child] = children.as_slice() else {
+                return Err(DataFusionError::Internal(
+                    "a regional window over one bare scan reads one child".to_string(),
+                ))
+                .context(DataFusionPlanningSnafu);
+            };
+            let plan = evaluated_frame_stages(
+                Arc::from(expression.as_str()),
+                tree,
+                child.clone(),
+                FusedSeriesBinding {
+                    grid: Arc::clone(&grid),
+                    time_index: time.clone(),
+                    tags,
+                    metric_name: metric,
+                },
+                format,
+                output_schema,
+                &output_tags,
+            )
+            .context(DataFusionPlanningSnafu)?;
+            let Some(plan) = plan else {
+                return Ok(declined("evaluated_frame_stages_unavailable"));
+            };
+            return Ok(Some(native_planned(
+                plan,
+                frame_metadata,
+                root_kind,
+                time,
+                grid,
+            )));
+        }
         // `RawSeriesSource` children carry their own metric and labels.
         let (tags, metric) = if per_source_inputs {
             (Vec::new(), None)
@@ -2356,7 +2537,7 @@ impl PromPlanner {
 /// planner may later re-lay it out to match a set-operation sibling.
 fn empty_discovered_input(time_index: String, schema: Arc<SeriesSchema>) -> Result<PreparedInput> {
     let input = empty_discovered_frame(&schema)?;
-    // No table, so not partitioned, and no key metadata proves `keys_survive`.
+    // No table, so not partitioned, and no key metadata proves a drop safe.
     Ok((
         input,
         schema,
@@ -2365,7 +2546,7 @@ fn empty_discovered_input(time_index: String, schema: Arc<SeriesSchema>) -> Resu
         Vec::new(),
         false,
         false,
-        false,
+        KeyDropSafety::Unproven,
     ))
 }
 
@@ -2511,18 +2692,6 @@ fn reads_presence(expr: &PromExpr) -> bool {
     let mut presence = Presence::default();
     let _ = promql_parser::util::walk_expr(&mut presence, expr);
     presence.0
-}
-
-/// Whether a prepared selector is already a discovered [`RawSeriesSource`], a `Union` of them, or
-/// a file-engine [`RowSeriesSource`], which must not be wrapped in another source.
-fn is_sourced_plan(plan: &LogicalPlan) -> bool {
-    matches!(plan, LogicalPlan::Union(_))
-        || matches!(
-            plan,
-            LogicalPlan::Extension(extension)
-                if extension.node.as_any().is::<RawSeriesSource>()
-                    || extension.node.as_any().is::<RowSeriesSource>()
-        )
 }
 
 /// Reads every tag as its text with `NULL` as `''`, since Prometheus treats an empty label as
@@ -4016,6 +4185,26 @@ mod tests {
         assert!(!segment.cut.is_empty());
         assert_eq!(segment.cut.len(), 1);
         assert_eq!(vec![0], input_sources(&segment.cut[0]));
+    }
+
+    #[test]
+    fn regional_placement_turns_proven_instant_prefixes_into_evaluated_cuts() {
+        use promql::native::segment::{KeyDropSafety, SelectorRoute, regional_placement};
+
+        for query in ["quantile(0.9, x)", "sum(topk(1, x))"] {
+            let tree = compiled_test_tree(query);
+            let routes = [SelectorRoute {
+                whole_series: true,
+                keys: KeyDropSafety::Injective,
+            }];
+            let placement = regional_placement(&tree, &routes)
+                .unwrap()
+                .unwrap_or_else(|| panic!("`{query}` has a proven instant prefix"));
+            assert!(
+                !placement.at_root(),
+                "`{query}` cuts its instant prefix as a regional producer and gathers above it"
+            );
+        }
     }
 
     #[test]

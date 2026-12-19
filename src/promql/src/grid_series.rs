@@ -653,17 +653,10 @@ pub fn merge_same_labelset(schema: &Arc<SeriesSchema>, series: Vec<Series>) -> R
         }
         rows.clear();
         for (member_slot, fragment) in fragments.iter().enumerate() {
-            let mut readers: Vec<FieldReader<'_>> =
-                fragment.fields.iter().map(FieldReader::new).collect();
+            // A position a fragment carries is a row of the series whether or not any field holds a
+            // value: stored rows and matrix rows report all-null rows with a timestamp.
             for (position, row) in fragment.time.positions() {
-                let mut present = false;
-                for reader in &mut readers {
-                    let (segment, offset) = reader.locate(row)?;
-                    present |= !matches!(segment.sample(offset), SampleRef::Missing);
-                }
-                if present {
-                    rows.push((position, member_slot, row));
-                }
+                rows.push((position, member_slot, row));
             }
         }
         // Within one member, rows stay ascending, so its `FieldReader`s only move forward.
