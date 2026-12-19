@@ -15,10 +15,9 @@
 //! What the guard has to answer: the operators that can hand chunks over, and nothing else.
 //!
 //! The consumer's fast path is only as safe as this answer, so the cases that keep it structural
-//! are the ones that must say no: a region scan answering frames, a router over a content this
-//! crate does not produce, and a wrapper that forwards whatever its input produces. Every content a
-//! router does produce - raw, evaluated, aggregate state - is answered for, because every one of
-//! them is a value this crate holds.
+//! are the ones that must say no: a region scan answering frames, and a wrapper that forwards
+//! whatever its input produces. Every content a router produces - raw, evaluated, aggregate state -
+//! is answered for, because every one of them is a value this crate holds.
 
 use std::any::Any;
 use std::sync::Arc;

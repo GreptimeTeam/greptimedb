@@ -1622,7 +1622,7 @@ pub(crate) mod tests {
         assert_eq!(vec![expected], published);
     }
 
-    /// A child that is not a raw frame is refused while the plan is built, as it always was.
+    /// A child that is not a raw frame is refused while the plan is built.
     #[test]
     fn a_non_raw_child_is_refused_before_the_plan_runs() {
         let evaluated = Arc::new(SeriesSchema {

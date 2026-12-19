@@ -1089,9 +1089,7 @@ async fn aggregate_state_slice_wrappers_remain_charged_until_terminal_cleanup() 
     let slice_wrappers = state_slice_wrapper_bytes(batch.schema().as_ref()).unwrap();
     // Hand-count the declared shape: 23 sliced array nodes; list values are not collected.
     // There are 17 struct-child refs and six root-column refs.
-    use datafusion::arrow::array::{
-        ArrayRef, BinaryArray, BooleanArray, ListArray, StringArray, StructArray,
-    };
+    use datafusion::arrow::array::{ArrayRef, BinaryArray, BooleanArray, StringArray};
     let node_bytes = std::mem::size_of::<StructArray>() * 2
         + std::mem::size_of::<ListArray>() * 18
         + std::mem::size_of::<BinaryArray>()
@@ -2606,11 +2604,11 @@ async fn complete_disjoint_memory_does_not_grow_with_published_identity_history(
 
     // Retaining every published key would hold at least the 2,000 host values of 1,019 bytes, over
     // 1.9 MiB. The 4 MiB pool admits that, so the bound below is what catches it.
-    let old_history_lower_bound = IDENTITIES * (LABEL_VALUE_LEN - 5);
-    assert!(old_history_lower_bound > MEMORY_BUDGET / 4);
+    let retained_keys_lower_bound = IDENTITIES * (LABEL_VALUE_LEN - 5);
+    assert!(retained_keys_lower_bound > MEMORY_BUDGET / 4);
     assert!(
-        old_history_lower_bound < MEMORY_BUDGET,
-        "budget also admits the historical charge"
+        retained_keys_lower_bound < MEMORY_BUDGET,
+        "the budget admits every retained key"
     );
     assert!(
         pool.reserved() < MEMORY_BUDGET / 4,
@@ -5805,17 +5803,13 @@ async fn internal_stream_releases_each_chunk_charge_only_when_polled() {
 
 #[tokio::test]
 async fn public_repartition_interleaved_histogram_tables_stay_linear() {
-    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-
     for table_count in [1usize, 2] {
         let metric = labels("interleaved-histograms");
         let mut inputs = Vec::new();
-        let mut hist_positions = Vec::new();
         for table in 0..table_count {
             let positions = (0..128 / table_count)
                 .map(|index| index * 2 * table_count + table * 2)
                 .collect::<Vec<_>>();
-            hist_positions.extend(positions.iter().copied());
             inputs.push(vec![Step::chunk(sparse_histogram_rows_chunk(
                 metric.clone(),
                 positions,
@@ -5968,7 +5962,7 @@ async fn histogram_chain_slices_fit_a_budget_below_the_full_table_charge() {
         (independent_slice_lower_bound..=independent_slice_upper_bound).contains(&slice_bytes),
         "measured slice charge {slice_bytes} is outside the independent bounds {independent_slice_lower_bound}..={independent_slice_upper_bound}"
     );
-    let old_charge = full_table_bytes * 256;
+    let per_slice_table_charge = full_table_bytes * 256;
     // Every one of the chunks stands for its series descriptor at least, and that is the only base
     // this budget is built from: one descriptor and one bounded slice charge per physical slice,
     // plus independent per-row/per-fragment bookkeeping workspace. The budget stays below billing
@@ -5976,9 +5970,9 @@ async fn histogram_chain_slices_fit_a_budget_below_the_full_table_charge() {
     let base_floor = 256 * std::mem::size_of::<Series>();
     let budget = base_floor + independent_slice_upper_bound + 512 * 1024;
     assert!(
-        budget < base_floor + old_charge,
+        budget < base_floor + per_slice_table_charge,
         "slice budget {budget} is below duplicated full-table charge {}",
-        base_floor + old_charge
+        base_floor + per_slice_table_charge
     );
     assert!(
         budget > base_floor + independent_slice_lower_bound,
@@ -6347,8 +6341,6 @@ async fn raw_chain_pool_refusal_releases_partial_reservation() {
 
 #[tokio::test]
 async fn raw_matching_routing_groups_by_match_key() {
-    use crate::vector_match::MatchingLabels;
-
     let with_zone = |zone: &str| {
         SeriesLabels::try_new(
             Some(Arc::from("m")),
