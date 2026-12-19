@@ -45,10 +45,10 @@ use datatypes::series::time::{GridSpan, TimeAxis};
 
 use crate::functions::kahan_inc;
 use crate::go_format::format_float_f;
-use crate::grid_series::{GridSeriesBuilder, METADATA_LABELS, external};
+use crate::grid_series::{GridSeriesBuilder, external, merge_same_labelset};
 use crate::histogram_eval::float_histogram::FloatHistogram;
 use crate::histogram_eval::histogram_string;
-use crate::map::{rebuild_labels, validate_grid_series, validate_scalar};
+use crate::map::{drop_metric_name, rebuild_labels, validate_grid_series, validate_scalar};
 use crate::range_eval::quantile;
 
 /// Float aggregations without a parameter.
@@ -268,7 +268,7 @@ impl FloatAggregator {
         } else {
             Grouping::Without(&labels)
         };
-        let metric = grouping.apply(&series.metric)?;
+        let metric = grouping.key(&series.metric)?;
         let key = label_key(&metric);
         let key_retained = key
             .capacity()
@@ -415,7 +415,9 @@ impl FloatAggregator {
         budget: impl FnMut(usize) -> Result<()>,
     ) -> Result<Vec<Series>> {
         let state = self.state_bytes();
-        finish_groups_budgeted(self.schema, self.op, self.groups, state, budget)
+        let schema = Arc::clone(&self.schema);
+        let output = finish_groups_budgeted(self.schema, self.op, self.groups, state, budget)?;
+        grouping_labels(!self.by, &schema, output)
     }
 }
 
@@ -756,7 +758,7 @@ pub fn aggregate_quantile(
     let mut group_index = HashMap::new();
     let mut groups: Vec<(SeriesLabels, Vec<&Series>)> = Vec::new();
     for series in input {
-        let metric = grouping.apply(&series.metric)?;
+        let metric = grouping.key(&series.metric)?;
         let index = *group_index.entry(label_key(&metric)).or_insert_with(|| {
             groups.push((metric, Vec::new()));
             groups.len() - 1
@@ -825,7 +827,7 @@ pub fn aggregate_quantile(
         }
         output.extend(builder.finish(metric)?);
     }
-    Ok(output)
+    grouping_labels(matches!(grouping, Grouping::Without(_)), schema, output)
 }
 
 /// The schema checks of [`count_values`], shared with native runtime construction.
@@ -903,7 +905,7 @@ pub fn count_values(
                         };
                         let mut metric = series.metric.clone();
                         metric.set(label, Arc::from(text)).map_err(external)?;
-                        let metric = grouping.apply(&metric)?;
+                        let metric = grouping.key(&metric)?;
                         let index = *group_index.entry(label_key(&metric)).or_insert_with(|| {
                             groups.push((metric, BTreeMap::new()));
                             groups.len() - 1
@@ -918,7 +920,11 @@ pub fn count_values(
             }
         }
     }
-    count_series(schema, groups)
+    grouping_labels(
+        matches!(grouping, Grouping::Without(_)),
+        schema,
+        count_series(schema, groups)?,
+    )
 }
 
 /// Counts per point and field for each label set; a count of 0 means no sample.
@@ -988,10 +994,11 @@ impl Grouping<'_> {
         Ok(())
     }
 
-    /// Prometheus `generateGroupingLabels`; empty values are dropped as absent labels. `without`
-    /// drops `__name__`, `__type__` and `__unit__` (`schema.Metadata{}.SetToLabels`, Prometheus
-    /// v0.317.0); `by` keeps whichever of them it names.
-    fn apply(self, input: &SeriesLabels) -> Result<SeriesLabels> {
+    /// The group `input` belongs to, labelled by Prometheus `generateGroupingKey`; empty values
+    /// are dropped as absent labels. `without` drops `__name__` and keeps `__type__` and `__unit__`
+    /// unless it lists them; [`grouping_labels`] drops them from the result. `by` keeps whichever
+    /// of them it names.
+    fn key(self, input: &SeriesLabels) -> Result<SeriesLabels> {
         match self {
             Self::By(labels) => {
                 let name = if labels.contains(&"__name__") {
@@ -1001,10 +1008,40 @@ impl Grouping<'_> {
                 };
                 rebuild_labels(input, name, |label| labels.contains(&label))
             }
-            Self::Without(labels) => rebuild_labels(input, None, |label| {
-                !labels.contains(&label) && !METADATA_LABELS.contains(&label)
-            }),
+            Self::Without(labels) => rebuild_labels(input, None, |label| !labels.contains(&label)),
         }
+    }
+}
+
+/// Prometheus `generateGroupingLabels` over results labelled by their group key ([`Grouping::key`]):
+/// `without` also drops `__type__` and `__unit__` (`schema.Metadata{}.SetToLabels`, Prometheus
+/// v0.317.0). Groups apart only by those labels then share a label set. Prometheus returns them as
+/// duplicate series, or with delayed name removal merges them (`mergeSeriesWithSameLabelset`);
+/// native merges them that way, as [`merge_same_labelset`], failing at a point both hold.
+fn grouping_labels(
+    without: bool,
+    schema: &Arc<SeriesSchema>,
+    mut output: Vec<Series>,
+) -> Result<Vec<Series>> {
+    if !without {
+        return Ok(output);
+    }
+    let mut dropped = false;
+    for series in &mut output {
+        if series
+            .metric
+            .tags()
+            .iter()
+            .any(|label| matches!(label.name.as_ref(), "__type__" | "__unit__"))
+        {
+            series.metric = drop_metric_name(&series.metric)?;
+            dropped = true;
+        }
+    }
+    if dropped {
+        merge_same_labelset(schema, output)
+    } else {
+        Ok(output)
     }
 }
 

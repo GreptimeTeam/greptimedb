@@ -207,6 +207,14 @@ fn scan_push(
 /// before [`NativeExecutor::finish`] has to answer with nothing; a pull that answered earlier would
 /// mean a node computed over half a vector.
 fn run(compiled: &CompiledTree, pushes: Vec<(usize, RawSeriesChunk)>) -> Vec<EvaluatedChunk> {
+    try_run(compiled, pushes).expect("every series closed")
+}
+
+/// [`run`], returning the error the execution ends with instead of panicking on it.
+fn try_run(
+    compiled: &CompiledTree,
+    pushes: Vec<(usize, RawSeriesChunk)>,
+) -> datafusion::error::Result<Vec<EvaluatedChunk>> {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
     let state = NativeExecutionState::try_new(&compiled.tree, Arc::clone(&pool), None)
         .expect("the runtime executes this tree");
@@ -231,10 +239,10 @@ fn run(compiled: &CompiledTree, pushes: Vec<(usize, RawSeriesChunk)>) -> Vec<Eva
             "binary output arrived before both inputs ended: {pulled:?}"
         );
     }
-    let chunks = executor.finish().expect("every series closed");
+    let chunks = executor.finish()?;
     assert_eq!(executor.state().reserved_bytes(), 0, "nothing held");
     assert_eq!(pool.reserved(), 0, "a finished execution reserves nothing");
-    chunks
+    Ok(chunks)
 }
 
 /// The label set a chunk's series is filed under, rendered with the metric name first.
@@ -1009,4 +1017,41 @@ fn a_without_aggregate_matches_a_histogram_function_result() {
         output,
         BTreeMap::from([("{job=\"x\"}".to_string(), every_point(2.0))]),
     );
+}
+
+/// Prometheus keys `sum without(instance)` as `generateGroupingKey` does, so series that differ in
+/// `__unit__` stay in separate groups even though both groups' results drop it. Seconds and bytes
+/// are never summed: the two results collide at every point, which fails the statement.
+#[test]
+fn a_without_aggregate_does_not_sum_series_of_different_units() {
+    for query in [
+        "sum without(instance) (c)",
+        "count_values without(instance) (\"value\", c)",
+    ] {
+        let compiled = compile(query);
+        let push = |instance: &str, unit: &str| {
+            let input = &compiled.inputs[0];
+            (
+                0,
+                raw_chunk(
+                    input.schema.as_ref(),
+                    instance,
+                    metric(
+                        "c",
+                        &[("__unit__", unit), ("instance", instance), ("job", "x")],
+                    ),
+                    &[(0, 2.0)],
+                ),
+            )
+        };
+        let error = try_run(&compiled, vec![push("a", "seconds"), push("b", "bytes")])
+            .err()
+            .unwrap_or_else(|| panic!("`{query}` answered two groups under one label set"));
+        assert!(
+            error
+                .to_string()
+                .contains("vector cannot contain metrics with the same labelset"),
+            "`{query}`: {error}"
+        );
+    }
 }

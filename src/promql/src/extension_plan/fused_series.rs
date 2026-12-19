@@ -1539,7 +1539,8 @@ pub fn input_locality(root: &NativeNode) -> InputLocality {
 
 /// The owner count and routing policy required by a Final aggregate and its suffix.
 ///
-/// State rows already carry the cut's full group labels. Histogram suffixes need a coarser key:
+/// State rows already carry the cut's full group labels. A `without` Final drops `__type__` and
+/// `__unit__` from its results, so its rows route without them. Histogram suffixes need a coarser key:
 /// every bound of one histogram and every histogram whose metadata-free outputs collide must
 /// meet, while the Final kernel still folds separately by the original group labels.
 ///
@@ -1632,7 +1633,19 @@ fn state_routing(root: &NativeNode) -> Option<(StateGroup, SeriesRouting)> {
             Grouping::By(labels) if labels.is_empty() => StateGroup::Single,
             _ => StateGroup::Grouped,
         };
-        Some((owners, SeriesRouting::CanonicalLabels))
+        let routing = match group {
+            // The Final keeps groups apart by these labels and then drops them, so groups whose
+            // results share a label set must meet on one owner to be merged or refused there.
+            Grouping::Without(_) => SeriesRouting::CanonicalLabelsExcept(
+                ["__type__", "__unit__"]
+                    .into_iter()
+                    .map(Arc::from)
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+            Grouping::By(_) => SeriesRouting::CanonicalLabels,
+        };
+        Some((owners, routing))
     }
 }
 

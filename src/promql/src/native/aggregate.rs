@@ -186,7 +186,9 @@ impl AggregateRuntime {
             })
         });
         if op.stage == AggregateStage::Final {
-            let merger = FloatMerger::try_new(&schema, kind)?;
+            let names = op.group.names();
+            let merger = FloatMerger::try_new(&schema, kind, op.group.kernel(&names))?;
+            drop(names);
             buffer.resize(merger.state_bytes())?;
             return Ok(Self {
                 op,
