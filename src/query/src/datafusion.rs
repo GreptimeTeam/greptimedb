@@ -254,16 +254,6 @@ impl DatafusionQueryEngine {
         Self { state, plugins }
     }
 
-    /// Crate-visible view of the per-query engine context, for tests that
-    /// assert configuration propagation through the real query path.
-    #[cfg(test)]
-    pub(crate) fn engine_context_for_tests(
-        &self,
-        query_ctx: QueryContextRef,
-    ) -> QueryEngineContext {
-        self.engine_context(query_ctx).unwrap()
-    }
-
     /// Rewrites a join of two distributed inputs into a materialized broadcast join when the
     /// statistics of the query favor a broadcast build side.
     ///
@@ -1280,11 +1270,6 @@ impl DatafusionQueryEngine {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let _timer = metrics::OPTIMIZE_PHYSICAL_ELAPSED.start_timer();
 
-        // TODO(ruihang): `self.create_physical_plan()` already optimize the plan, check
-        // if we need to optimize it again here.
-        // let state = ctx.state();
-        // let config = state.config_options();
-
         // skip optimize AnalyzeExec plan
         let optimized_plan = if let Some(analyze_plan) = plan.downcast_ref::<AnalyzeExec>() {
             let format = if let Some(format) = ctx.query_ctx().explain_format()
@@ -1303,22 +1288,8 @@ impl DatafusionQueryEngine {
                 analyze_plan.verbose(),
                 format,
             ))
-            // let mut new_plan = analyze_plan.input().clone();
-            // for optimizer in state.physical_optimizers() {
-            //     new_plan = optimizer
-            //         .optimize(new_plan, config)
-            //         .context(DataFusionSnafu)?;
-            // }
-            // Arc::new(DistAnalyzeExec::new(new_plan))
         } else {
             plan
-            // let mut new_plan = plan;
-            // for optimizer in state.physical_optimizers() {
-            //     new_plan = optimizer
-            //         .optimize(new_plan, config)
-            //         .context(DataFusionSnafu)?;
-            // }
-            // new_plan
         };
 
         Ok(optimized_plan)
@@ -3535,7 +3506,7 @@ mod tests {
         with_dist_planner: bool,
     ) -> QueryEngineRef {
         let catalog_manager = dist_join_catalog_manager(routes, reports, calls).await;
-        QueryEngineFactory::new_with_plugins(
+        QueryEngineFactory::try_new_with_plugins(
             catalog_manager.clone(),
             Some(catalog_manager.partition_manager()),
             None,
@@ -3546,6 +3517,7 @@ mod tests {
             Plugins::new(),
             QueryOptions::default(),
         )
+        .unwrap()
         .query_engine()
     }
 

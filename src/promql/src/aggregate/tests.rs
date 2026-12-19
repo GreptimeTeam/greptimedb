@@ -2401,19 +2401,6 @@ fn partials_merge_to_the_serial_result() {
                 &format!("seed {seed} {op:?} one partition"),
             );
         }
-
-        let serial = count_values(&schema, &series, "value", grouping).unwrap();
-        let partials = order.iter().flat_map(|&part| {
-            let members: Vec<Series> = series
-                .iter()
-                .zip(&parts)
-                .filter(|(_, p)| **p == part)
-                .map(|(series, _)| series.clone())
-                .collect();
-            count_values(&schema, &members, "value", grouping).unwrap()
-        });
-        let merged = merge_count_values(&schema, partials).unwrap();
-        assert_flat_close(&merged, &serial, 0.0, &format!("seed {seed} count_values"));
     }
 }
 

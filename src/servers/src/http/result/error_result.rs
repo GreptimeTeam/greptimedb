@@ -62,10 +62,6 @@ impl ErrorResponse {
         self
     }
 
-    pub fn execution_time_ms(&self) -> u64 {
-        self.execution_time_ms
-    }
-
     pub fn code(&self) -> u32 {
         self.code
     }
