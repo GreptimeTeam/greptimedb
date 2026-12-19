@@ -32,7 +32,7 @@ use tokio::time::Instant;
 
 use crate::compaction::find_dynamic_options;
 use crate::error::{
-    BuildIndexAsyncSnafu, Error, InvalidRequestSnafu, RegionBusySnafu, Result, UnexpectedSnafu,
+    BuildIndexAsyncSnafu, InvalidRequestSnafu, RegionBusySnafu, Result, UnexpectedSnafu,
     WorkerStoppedSnafu,
 };
 use crate::manifest::action::RegionEdit;
@@ -208,6 +208,23 @@ fn index_bucket(file: &FileHandle) -> Option<i64> {
 struct MergeRank {
     total_bytes: u128,
     file_ids: [FileId; MERGE_FAN_IN],
+}
+
+/// Sample and index compactions run independently. Expired samples still
+/// need their labels until their removal is visible in the manifest.
+fn pick_expired_indexes<'a>(
+    samples: impl Iterator<Item = &'a FileHandle>,
+    indexes: impl Iterator<Item = &'a FileHandle>,
+    now: Timestamp,
+    ttl: TimeToLive,
+) -> Vec<FileHandle> {
+    let oldest = samples.map(|file| file.time_range().0).min();
+    indexes
+        .filter(|file| {
+            oldest.is_none_or(|start| file.time_range().1 < start) && file.is_expired(&now, &ttl)
+        })
+        .cloned()
+        .collect()
 }
 
 /// Picks the lowest-ranked mergeable window, wrapping around after a failed rank.
@@ -498,7 +515,7 @@ impl SeriesIndexTask {
             series_indexes_to_remove: inputs.iter().map(FileHandle::file_id).collect(),
             ..Default::default()
         };
-        self.publish(region, truncated, &metadata, edit, &inputs, None)
+        self.publish(region, truncated, &metadata, edit, &inputs)
             .await?;
         self.state.wake(region_id);
         Ok(())
@@ -523,25 +540,12 @@ impl SeriesIndexTask {
         }
         let now = Timestamp::new_millisecond(self.time_provider.current_time_millis());
         let version = region.version();
-        // Sample and index compactions run independently. Even expired samples
-        // need their labels until their removal is visible in the manifest.
-        let oldest = version
-            .ssts
-            .levels()
-            .iter()
-            .flat_map(|level| level.files())
-            .map(|file| file.time_range().0)
-            .min();
-        let expired: Vec<_> = version
-            .ssts
-            .series_indexes()
-            .values()
-            .filter(|file| {
-                oldest.is_none_or(|start| file.time_range().1 < start)
-                    && file.is_expired(&now, &ttl)
-            })
-            .cloned()
-            .collect();
+        let expired = pick_expired_indexes(
+            version.ssts.levels().iter().flat_map(|level| level.files()),
+            version.ssts.series_indexes().values(),
+            now,
+            ttl,
+        );
         if expired.is_empty() {
             return Ok(());
         }
@@ -552,15 +556,8 @@ impl SeriesIndexTask {
             series_indexes_to_remove: expired.iter().map(FileHandle::file_id).collect(),
             ..Default::default()
         };
-        self.publish(
-            region,
-            truncated,
-            &metadata,
-            edit,
-            &expired,
-            expired.iter().map(|f| f.time_range().1).max(),
-        )
-        .await
+        self.publish(region, truncated, &metadata, edit, &expired)
+            .await
     }
 
     async fn publish(
@@ -570,7 +567,6 @@ impl SeriesIndexTask {
         metadata: &RegionMetadataRef,
         mut edit: RegionEdit,
         inputs: &[FileHandle],
-        expired_through: Option<Timestamp>,
     ) -> Result<()> {
         region.manifest_ctx.intern_edit_partition_exprs(&mut edit);
         let handles: Vec<_> = edit
@@ -592,11 +588,10 @@ impl SeriesIndexTask {
         let (tx, rx) = oneshot::channel();
         let result = region
             .manifest_ctx
-            .publish_series_indexes(&edit, truncated, metadata, inputs, expired_through)
+            .publish_series_indexes(&edit, truncated, metadata, inputs)
             .await;
         if let Err(error) = &result
-            && (matches!(error, Error::RegionBusy { .. })
-                || !error.may_have_persisted_manifest_update())
+            && !error.may_have_persisted_manifest_update()
         {
             for handle in handles {
                 handle.mark_deleted();
@@ -765,19 +760,48 @@ mod tests {
         );
     }
 
+    fn timed_file(id: u8, first: i64, last: i64) -> FileHandle {
+        let meta = FileMeta {
+            file_id: FileId::from_bytes([id; 16]),
+            file_size: 1024,
+            time_range: (Timestamp::new_second(first), Timestamp::new_second(last)),
+            ..Default::default()
+        };
+        FileHandle::new(meta, crate::test_util::new_noop_file_purger())
+    }
+
+    #[test]
+    fn index_expiration_respects_compacted_sample_range() {
+        let indexes = [
+            timed_file(1, 1, 2),
+            timed_file(2, 3, 4),
+            timed_file(3, 8, 9),
+        ];
+        let expired = |samples: &[FileHandle]| {
+            pick_expired_indexes(
+                samples.iter(),
+                indexes.iter(),
+                Timestamp::new_second(10),
+                Duration::from_secs(5).into(),
+            )
+            .into_iter()
+            .map(|file| file.file_id())
+            .collect::<Vec<_>>()
+        };
+        // Compaction spans expired and live points. An equal endpoint overlaps.
+        assert_eq!(
+            expired(&[timed_file(4, 8, 9), timed_file(5, 4, 8)]),
+            vec![indexes[0].file_id()]
+        );
+        assert_eq!(
+            expired(&[]),
+            vec![indexes[0].file_id(), indexes[1].file_id()]
+        );
+    }
+
     #[test]
     fn test_pick_index_merge_rotates_between_buckets() {
-        use common_time::Timestamp;
-
-        let file = |id, first, last| {
-            let meta = crate::sst::file::FileMeta {
-                file_id: FileId::from_bytes([id; 16]),
-                file_size: 1024,
-                time_range: (Timestamp::new_second(first), Timestamp::new_second(last)),
-                ..Default::default()
-            };
-            FileHandle::new(meta, crate::test_util::new_noop_file_purger())
-        };
+        let file = timed_file;
         let bucket = INDEX_BUCKET_SECONDS;
         let mixed = [
             file(1, -1, -1),
@@ -959,24 +983,6 @@ mod tests {
             .unwrap()
             .meta_ref()
             .clone();
-        let edit = RegionEdit {
-            series_indexes_to_remove: vec![old.file_id()],
-            ..Default::default()
-        };
-        let version = region.version();
-        let err = region
-            .manifest_ctx
-            .publish_series_indexes(
-                &edit,
-                version.truncated_entry_id,
-                &version.metadata,
-                std::slice::from_ref(&old),
-                Some(old.time_range().1),
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(err, Error::RegionBusy { .. }));
-        drop(version);
         engine
             .edit_region(
                 id,

@@ -1415,6 +1415,18 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display(
+        "Series index publication rejected for region {}: {}",
+        region_id,
+        reason
+    ))]
+    SeriesIndexPublicationRejected {
+        region_id: RegionId,
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Region {} is busy", region_id))]
     RegionBusy {
         region_id: RegionId,
@@ -1699,6 +1711,7 @@ impl Error {
             | Error::RegionStopped { .. }
             | Error::RegionLeaseExpired { .. }
             | Error::RegionLeaseNotReceived { .. }
+            | Error::SeriesIndexPublicationRejected { .. }
             | Error::EndStagingPending { .. }
             | Error::CatchupAbandoned { .. }
             | Error::SerdeJson { .. }
@@ -1893,7 +1906,9 @@ impl ErrorExt for Error {
             | StatsNotPresent { .. }
             | InvalidPrimaryKeyRange { .. }
             | DecodePrimaryKeyRange { .. } => StatusCode::Internal,
-            RegionBusy { .. } | EndStagingPending { .. } => StatusCode::RegionBusy,
+            SeriesIndexPublicationRejected { .. }
+            | RegionBusy { .. }
+            | EndStagingPending { .. } => StatusCode::RegionBusy,
             GetSchemaMetadata { source, .. } => source.status_code(),
             Timeout { .. } | CatchupAbandoned { .. } => StatusCode::Cancelled,
 
@@ -1967,6 +1982,7 @@ impl ErrorExt for Error {
             | RegionState { .. }
             | UpdateManifest { .. }
             | RegionStopped { .. }
+            | SeriesIndexPublicationRejected { .. }
             | RegionBusy { .. }
             | RegionPendingTails { .. }
             | ReplayNodeWal { .. }

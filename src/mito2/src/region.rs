@@ -60,7 +60,8 @@ use crate::error::{
     CatchupAbandonedSnafu, EndStagingSnafu, Error, FlushableRegionStateSnafu,
     InvalidPartitionExprSnafu, PartitionExprVersionMismatchSnafu, RegionBusySnafu,
     RegionLeaseExpiredSnafu, RegionLeaseNotReceivedSnafu, RegionNotFoundSnafu, RegionStateSnafu,
-    RegionStoppedSnafu, RegionTruncatedSnafu, Result, UnexpectedSnafu, UpdateManifestSnafu,
+    RegionStoppedSnafu, RegionTruncatedSnafu, Result, SeriesIndexPublicationRejectedSnafu,
+    UnexpectedSnafu, UpdateManifestSnafu,
 };
 use crate::lease::{Deadline, NodeLease, lease_nanos};
 use crate::manifest::action::{
@@ -2459,29 +2460,45 @@ impl ManifestContext {
         truncated: Option<crate::wal::EntryId>,
         metadata: &RegionMetadataRef,
         inputs: &[FileHandle],
-        expired_through: Option<common_time::Timestamp>,
     ) -> Result<()> {
         let mut manager = self.manifest_manager.write().await;
         let manifest = manager.manifest();
         let region_id = manifest.metadata.region_id;
         ensure!(
-            !manager.is_stopped()
-                && self.state.load().can_run_series_index_maintenance()
-                && manifest.truncated_entry_id == truncated
-                && manifest.pending_tails.is_empty()
-                && manifest.metadata == *metadata,
-            RegionBusySnafu { region_id }
+            !manager.is_stopped(),
+            SeriesIndexPublicationRejectedSnafu {
+                region_id,
+                reason: "manifest manager stopped"
+            }
         );
-        // A concurrent import can lower the sample bound after TTL selection.
-        if let Some(end) = expired_through {
-            ensure!(
-                manifest
-                    .files
-                    .values()
-                    .all(|sample| sample.time_range.0 > end),
-                RegionBusySnafu { region_id }
-            );
-        }
+        ensure!(
+            self.state.load().can_run_series_index_maintenance(),
+            SeriesIndexPublicationRejectedSnafu {
+                region_id,
+                reason: "region state blocks maintenance"
+            }
+        );
+        ensure!(
+            manifest.truncated_entry_id == truncated,
+            SeriesIndexPublicationRejectedSnafu {
+                region_id,
+                reason: "region truncation changed"
+            }
+        );
+        ensure!(
+            manifest.pending_tails.is_empty(),
+            SeriesIndexPublicationRejectedSnafu {
+                region_id,
+                reason: "pending WAL tails"
+            }
+        );
+        ensure!(
+            manifest.metadata == *metadata,
+            SeriesIndexPublicationRejectedSnafu {
+                region_id,
+                reason: "region metadata changed"
+            }
+        );
         for input in inputs {
             ensure!(
                 manifest
@@ -2489,7 +2506,10 @@ impl ManifestContext {
                     .get(&input.file_id().file_id())
                     .map(AsRef::as_ref)
                     == Some(input.meta_ref()),
-                RegionBusySnafu { region_id }
+                SeriesIndexPublicationRejectedSnafu {
+                    region_id,
+                    reason: format!("input index {:?} is missing or changed", input.file_id())
+                }
             );
         }
         let actions = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
@@ -4523,7 +4543,6 @@ mod tests {
                 None,
                 &metadata,
                 &[input],
-                None,
             )
             .await
             .unwrap();
@@ -4570,12 +4589,14 @@ mod tests {
                 None,
                 &metadata,
                 &[input],
-                None,
             )
             .await
             .unwrap_err();
 
-        assert!(matches!(error, Error::RegionBusy { .. }));
+        assert!(!error.may_have_persisted_manifest_update());
+        assert!(
+            matches!(error, Error::SeriesIndexPublicationRejected { reason, .. } if reason.contains("region state blocks maintenance"))
+        );
         let manifest = region.manifest_ctx.manifest().await;
         assert!(manifest.series_indexes.contains_key(&input_meta.file_id));
         assert!(!manifest.series_indexes.contains_key(&output.file_id));
@@ -4616,12 +4637,14 @@ mod tests {
                 None,
                 &metadata,
                 &[stale_input],
-                None,
             )
             .await
             .unwrap_err();
 
-        assert!(matches!(error, Error::RegionBusy { .. }));
+        assert!(!error.may_have_persisted_manifest_update());
+        assert!(
+            matches!(error, Error::SeriesIndexPublicationRejected { reason, .. } if reason.contains("input index"))
+        );
         let manifest = region.manifest_ctx.manifest().await;
         assert!(manifest.series_indexes.contains_key(&input_meta.file_id));
         assert!(!manifest.series_indexes.contains_key(&output.file_id));
