@@ -3498,7 +3498,7 @@ async fn a_runtime_error_after_rows_releases_the_input() {
     // The first series' rows were handed out before the error, and the input is gone although the
     // terminated stream is still alive here.
     assert!(
-        !answered.is_empty(),
+        answered.iter().any(|batch| batch.num_rows() > 0),
         "the first series is answered before the error"
     );
     assert!(
@@ -4024,13 +4024,21 @@ fn info_and_parameterized_tree() -> NativeTree {
     let clamped = NativeNode {
         expr: NativeExpr::ParameterizedMap {
             input: Box::new(instant_selecting(2, &grid, 0, InstantValue::Sample)),
-            op: ParameterizedOp::ClampMin,
-            parameters: vec![NativeNode {
-                expr: NativeExpr::ScalarOf {
-                    input: Box::new(instant_selecting(3, &grid, 0, InstantValue::Sample)),
+            op: ParameterizedOp::Clamp,
+            parameters: vec![
+                NativeNode {
+                    expr: NativeExpr::ScalarOf {
+                        input: Box::new(instant_selecting(3, &grid, 0, InstantValue::Sample)),
+                    },
+                    output: NativeType::Scalar(Arc::clone(&grid)),
                 },
-                output: NativeType::Scalar(Arc::clone(&grid)),
-            }],
+                NativeNode {
+                    expr: NativeExpr::ScalarOf {
+                        input: Box::new(instant_selecting(3, &grid, 0, InstantValue::Sample)),
+                    },
+                    output: NativeType::Scalar(Arc::clone(&grid)),
+                },
+            ],
         },
         output: evaluated.clone(),
     };
@@ -4169,6 +4177,7 @@ async fn every_node_of_an_executed_tree_reaches_its_own_figures() {
         "root.right",
         "root.right.input",
         "root.right.parameter0",
+        "root.right.parameter1",
     ] {
         assert!(
             paths.contains(path),
@@ -5574,7 +5583,10 @@ async fn an_upstream_error_after_rows_is_reported() {
         error.to_string().contains("the source failed"),
         "reported another error: {error}"
     );
-    assert!(!answered.is_empty(), "the closed series is answered first");
+    assert!(
+        answered.iter().any(|batch| batch.num_rows() > 0),
+        "the closed series is answered first"
+    );
     // Still alive here: the release is the stream's, not the drop of a temporary.
     assert!(
         dropped.load(Ordering::SeqCst),
@@ -6831,6 +6843,8 @@ async fn a_partial_root_exports_state_frames_from_every_partition() {
         assert_eq!(GRID_LEN as usize, batch.time().len());
         let fields = batch.fields().unwrap();
         assert_eq!(1, fields.len());
+        assert_eq!(AggregateStateKind::Count, fields.kind());
+        assert_eq!(&[StateComponent::Count], fields.components());
         assert!((0..GRID_LEN as usize).all(|point| fields.is_present(0, point).unwrap()));
     }
 }
@@ -9261,8 +9275,9 @@ async fn assert_same_rows_per_owner(
 /// The router is read on its own first, so that what it hands over is checked where it decides it:
 /// an identity's pieces are merged *into one canonical chain* before they are published, so each
 /// label set leaves as one run of rows closed by its last row - a frame encodes a merged series as
-/// one row per dense sample segment, so that run can be several rows - and the Fused above has nothing left to collect. Then the whole composition runs on the same
-/// fixtures with all three owners read at once, which is the partitioned shape it exists for, and
+/// one row per dense sample segment, so that run can be several rows - and the Fused above has
+/// nothing left to collect. Then the whole composition runs on the same fixtures with all three
+/// owners read at once, which is the partitioned shape it exists for, and
 /// with the reads of `A` counted: three owners over two upstream partitions have to be one read of
 /// each partition, fanned out, rather than a re-read per owner or a gather.
 #[tokio::test]
