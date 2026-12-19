@@ -15,7 +15,7 @@
 use std::sync::{Arc, LazyLock};
 
 use bytes::Bytes;
-use catalog::CatalogManagerRef;
+use catalog_api::CatalogManagerRef;
 use common_error::ext::BoxedError;
 use common_function::function::FunctionContext;
 use common_function::function_registry::FUNCTION_REGISTRY;
@@ -151,7 +151,7 @@ impl SubstraitConsumer for MergeScanSubstraitConsumer<'_> {
                 .await;
         };
         let catalog_list: Arc<dyn CatalogProviderList> = Arc::new(
-            catalog::table_source::dummy_catalog::DummyCatalogList::new_with_query_ctx(
+            catalog_api::table_source::dummy_catalog::DummyCatalogList::new_with_query_ctx(
                 manager.clone(),
                 query_ctx,
             ),

@@ -4,6 +4,7 @@ members = [
     "src/auth",
     "src/cache",
     "src/catalog",
+    "src/catalog-api",
     "src/cli",
     "src/client",
     "src/cmd",
@@ -334,6 +335,7 @@ api = { path = "src/api" }
 auth = { path = "src/auth" }
 cache = { path = "src/cache" }
 catalog = { path = "src/catalog" }
+catalog-api = { path = "src/catalog-api" }
 catio = { git = "https://github.com/GreptimeTeam/catio.git", rev = "c75be64e7a58f620f6340c24b5b8d76f131af6aa" }
 cli = { path = "src/cli" }
 client = { path = "src/client" }

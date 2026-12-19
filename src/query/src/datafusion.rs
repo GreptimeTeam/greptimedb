@@ -518,7 +518,7 @@ impl DatafusionQueryEngine {
         /// and `null_equality` only when the decoded join has keys at all: without keys the flag
         /// of the decoded join carries nothing, and the region derives it from the `filter`.
         async fn remote_join_round_trips(plan: &LogicalPlan, ctx: &QueryEngineContext) -> bool {
-            use catalog::table_source::dummy_catalog::DummyCatalogList;
+            use catalog_api::table_source::dummy_catalog::DummyCatalogList;
             use common_query::logical_plan::SubstraitPlanDecoder;
             use datafusion::catalog::CatalogProviderList;
 
