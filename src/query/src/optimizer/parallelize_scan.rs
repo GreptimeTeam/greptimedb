@@ -177,7 +177,7 @@ fn assign_partition_ranges_by_time(
     } else {
         ranges.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
     }
-    deal_ranges(ranges, expected_partition_num)
+    assign_ranges_to_partitions(ranges, expected_partition_num)
 }
 
 /// Assigns ranges in key order, so that all partitions move through the keys together
@@ -187,12 +187,12 @@ fn assign_partition_ranges_by_key(
     expected_partition_num: usize,
 ) -> Vec<Vec<PartitionRange>> {
     ranges.sort_by_key(|range| range.identifier);
-    deal_ranges(ranges, expected_partition_num)
+    assign_ranges_to_partitions(ranges, expected_partition_num)
 }
 
 /// Deals ranges in order, each to the partition with the fewest rows so far, then the
 /// fewest ranges.
-fn deal_ranges(
+fn assign_ranges_to_partitions(
     ranges: Vec<PartitionRange>,
     expected_partition_num: usize,
 ) -> Vec<Vec<PartitionRange>> {
