@@ -49,8 +49,10 @@
 //! this layer. The future capture layer must map typed first-round evidence
 //! and original request ownership into [`RecordInit`]. The future admission
 //! layer must start the retry window, assign an entry id, validate planning
-//! identity, bill the exclusive estimate plus the request-handle allowance, and
-//! fail closed for [`RecordCharge::Unmeasurable`]. Future replay and transport
+//! identity by rejecting a [`PlanMeta`] whose `table.table_id` differs from the
+//! record's [`Record::region_id`] table id (the table metadata version is not
+//! compared), bill the exclusive estimate plus the request-handle allowance,
+//! and fail closed for [`RecordCharge::Unmeasurable`]. Future replay and transport
 //! integration must keep a clone of `Arc<RetainedRequest>` alive for the whole
 //! asynchronous operation, publish terminal settlement through the queue's
 //! settlement owner, and keep a retained handle alive while any record can
