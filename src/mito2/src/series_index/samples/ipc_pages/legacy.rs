@@ -16,8 +16,8 @@
 
 use mito_codec::row_converter::sparse::MAX_SPARSE_KEY_BYTES;
 
-use super::{PageRuns, Run, failure, write_runs};
 use crate::error::Result;
+use crate::series_index::samples::ipc_pages::{PageRuns, Run, failure, write_runs};
 use crate::series_index::samples::{SampleIds, invalid, require, series_id};
 
 const KEY_BYTES: usize = 64 * 1024;
