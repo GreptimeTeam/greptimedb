@@ -33,7 +33,7 @@ use datatypes::value::Value;
 use derive_builder::Builder;
 use serde::{Deserialize, Deserializer, Serialize};
 use snafu::{OptionExt, ResultExt, ensure};
-use store_api::metric_engine_consts::PRIMARY_KEY_ENCODING;
+use store_api::metric_engine_consts::{METRIC_ENGINE_NAME, PRIMARY_KEY_ENCODING};
 use store_api::mito_engine_options::{
     APPEND_MODE_KEY, AUTO_FLUSH_INTERVAL_KEY, COMPACTION_EXPERIMENTAL_OUTPUT_PARALLELISM,
     COMPACTION_TYPE, COMPACTION_TYPE_TWCS, MAX_ROW_GROUP_ROW_COUNT, MERGE_MODE_KEY,
@@ -46,10 +46,10 @@ use store_api::storage::{ColumnDescriptor, ColumnDescriptorBuilder, ColumnId};
 use crate::error::{self, Result};
 use crate::requests::{
     AddColumnRequest, AlterKind, AnnotationContext, AnnotationFamily, AnnotationValidationError,
-    ModifyColumnTypeRequest, REPARTITION_COLUMN_HINT_KEY, REPARTITION_PARTITION_NUM_HINT_KEY,
-    SetDefaultRequest, SetIndexOption, SetJsonSettingsRequest, TableOptions, UnsetIndexOption,
-    has_stable_string_form, parse_entity_columns, parse_entity_option_key,
-    validate_and_normalize_annotation, validate_annotation_keys,
+    METRIC_PARTITION_COLUMNS, ModifyColumnTypeRequest, REPARTITION_COLUMN_HINT_KEY,
+    REPARTITION_PARTITION_NUM_HINT_KEY, SetDefaultRequest, SetIndexOption, SetJsonSettingsRequest,
+    TableOptions, UnsetIndexOption, has_stable_string_form, parse_entity_columns,
+    parse_entity_option_key, validate_and_normalize_annotation, validate_annotation_keys,
 };
 use crate::table_reference::TableReference;
 
@@ -1510,6 +1510,18 @@ impl TableInfo {
     /// Returns true when the table is the metric engine's physical table.
     pub fn is_physical_table(&self) -> bool {
         self.meta.options.is_physical_table()
+    }
+
+    /// Whether a physical metric table declares the ordered identity keys.
+    /// The current routing expressions can reference only a subset of them.
+    pub fn has_metric_partition_keys(&self) -> bool {
+        self.meta.engine == METRIC_ENGINE_NAME
+            && self.is_physical_table()
+            && self
+                .meta
+                .partition_column_names()
+                .map(String::as_str)
+                .eq(METRIC_PARTITION_COLUMNS)
     }
 
     /// Ordinary Mito tables accept sparse keys directly. The metric engine encodes its own keys.
