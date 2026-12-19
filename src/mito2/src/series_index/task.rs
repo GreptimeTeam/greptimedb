@@ -47,7 +47,7 @@ use crate::sst::file::{FileHandle, FileMeta, FileTimeRange, RegionFileId, overla
 use crate::sst::index::IndexBuildType;
 use crate::sst::index::handler::PlanContext;
 use crate::sst::index::registry::IndexRegistryRef;
-use crate::sst::narthex;
+use crate::sst::narthex::{self, SeriesIndexMode};
 use crate::time_provider::TimeProviderRef;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -286,8 +286,8 @@ fn pick_group<'a>(
         .map(|(rank, inputs)| (rank, std::array::from_fn(|i| inputs[i].1)))
 }
 
-/// A sample file can span several independent index ranges. Replace the entire
-/// connected component of the stale index so no retained index counts the same rows.
+/// Rebuilds the entire connected component of the stale index so no retained
+/// index counts the same rows when a sample file spans multiple index ranges.
 fn rebuild_range<'a>(
     files: impl Iterator<Item = &'a FileHandle>,
     stale: &FileHandle,
@@ -397,7 +397,7 @@ impl SeriesIndexTask {
     }
 
     /// Flush wakes never read samples. Periodic and manual maintenance give
-    /// missing coverage priority so continuous flushes cannot starve a repair.
+    /// missing coverage priority so continuous flushes cannot starve a rebuild.
     async fn merge_indexes(
         &mut self,
         region: &MitoRegionRef,
@@ -427,7 +427,7 @@ impl SeriesIndexTask {
                 .plan_series_indexes(&metadata, &index_options, IndexBuildType::Compact);
         plan.check_success()
             .context(BuildIndexAsyncSnafu { region_id })?;
-        let current = |file: &FileMeta, samples: bool| {
+        let current = |file: &FileMeta, replay: bool| {
             let context = PlanContext {
                 metadata: &metadata,
                 index_options: &index_options,
@@ -436,7 +436,7 @@ impl SeriesIndexTask {
             };
             file.partition_expr == scope
                 && plan.planned().iter().all(|p| {
-                    !(p.supports_series_updates() || (samples && p.supports_sample_updates()))
+                    !(p.supports_series_updates() || (replay && p.supports_sample_updates()))
                         || p.is_current(file, &context)
                 })
         };
@@ -481,22 +481,22 @@ impl SeriesIndexTask {
         drop(ssts);
         let id = RegionFileId::new(region_id, FileId::random());
         let layer = &region.access_layer;
-        let sources = rebuild.is_none().then(|| {
-            if inputs.iter().all(|file| {
-                let meta = file.meta_ref();
-                meta.partition_expr == scope && meta.exists_index()
-            }) {
-                inputs.as_slice()
-            } else {
-                &[]
-            }
-        });
+        let mode = if rebuild.is_some() {
+            SeriesIndexMode::ReplaySamples
+        } else if inputs.iter().all(|file| {
+            let meta = file.meta_ref();
+            meta.partition_expr == scope && meta.exists_index()
+        }) {
+            SeriesIndexMode::ReuseSidecars(&inputs)
+        } else {
+            SeriesIndexMode::WeightedKeysOnly
+        };
         let mut indexer = narthex::series_indexer(
             layer,
             metadata.clone(),
             index_options.clone(),
             plan.clone(),
-            sources,
+            mode,
             id,
         )
         .await;
@@ -512,7 +512,7 @@ impl SeriesIndexTask {
                     narthex::SeriesRebuild {
                         range: *range,
                         plan: &plan,
-                        sources: samples,
+                        samples,
                     },
                     &mut indexer,
                 )

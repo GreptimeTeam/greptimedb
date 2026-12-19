@@ -3636,7 +3636,7 @@ async fn test_narthex_replay_clips_compacted_samples_to_missing_coverage() {
     use crate::test_util::{build_series_index_request, sparse_metric_put};
 
     let mut env = TestEnv::new().await;
-    let (mut request, plugins, enabled) = narthex_sketch_setup(false, true);
+    let (mut request, plugins, build_on_flush) = narthex_sketch_setup(false, true);
     request.options.remove("memtable.bulk.encode_row_threshold");
     request
         .options
@@ -3652,7 +3652,7 @@ async fn test_narthex_replay_clips_compacted_samples_to_missing_coverage() {
     let region = engine.get_region(id).unwrap();
     let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
     for (indexed, times) in [(false, [10, 30]), (true, [20, 40]), (true, [41, 50])] {
-        enabled.store(indexed, Ordering::Relaxed);
+        build_on_flush.store(indexed, Ordering::Relaxed);
         for ts in times {
             engine
                 .handle_request(id, sparse_metric_put(key.clone(), ts, Some(1.0)))

@@ -2448,8 +2448,8 @@ impl ManifestContext {
         Ok(())
     }
 
-    /// Validates the pinned inputs and publishes a maintenance edit under one lock.
-    /// Publishes merged or expired series indexes. Normal edits may run concurrently:
+    /// Validates both pinned series indexes and sample files before publishing the edit.
+    /// Normal edits may run concurrently:
     /// the checks below and the commit share the manifest write lock, so a publication
     /// whose inputs are still current commits regardless of an `Editing` state left by
     /// an unrelated edit. Staged edits publish to a different manifest and are rejected.

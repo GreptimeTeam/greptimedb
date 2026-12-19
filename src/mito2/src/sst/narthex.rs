@@ -191,23 +191,33 @@ pub(crate) async fn build_part_indexes(
     Ok(indexer.finish().await)
 }
 
-/// `None` replays samples. An empty series input slice can only supply weighted
-/// keys, while a nonempty slice allows reuse of the input sidecars.
+/// How a series maintenance task supplies index updates.
+pub(crate) enum SeriesIndexMode<'a> {
+    ReplaySamples,
+    WeightedKeysOnly,
+    ReuseSidecars(&'a [FileHandle]),
+}
+
+/// Builds the indexer for the selected series maintenance mode.
 pub(crate) async fn series_indexer(
     layer: &AccessLayer,
     metadata: RegionMetadataRef,
     index_options: crate::region::options::IndexOptions,
     mut plan: IndexBuildPlan,
-    sources: Option<&[FileHandle]>,
+    mode: SeriesIndexMode<'_>,
     output: RegionFileId,
 ) -> Indexer {
-    if let Some([]) = sources {
-        plan.retain_series_updates();
-    }
+    let sources: &[FileHandle] = match mode {
+        SeriesIndexMode::ReplaySamples => &[],
+        SeriesIndexMode::WeightedKeysOnly => {
+            plan.retain_series_updates();
+            &[]
+        }
+        SeriesIndexMode::ReuseSidecars(inputs) => inputs,
+    };
     if plan.is_empty() {
         return Indexer::default();
     }
-    let sources = sources.unwrap_or_default();
     let inputs = IndexBuildInputs {
         plan: Arc::new(plan),
         inputs: Arc::from(sources),
@@ -654,7 +664,7 @@ pub(crate) async fn write_bulk_series(
 }
 
 /// Time bounds of the retained rows of one series block.
-fn batch_time_bounds(time: &ArrayRef) -> Result<FileTimeRange> {
+fn time_bounds(time: &ArrayRef) -> Result<FileTimeRange> {
     let (values, unit) = timestamp_values(time)?;
     let min = datatypes::arrow::compute::min(&values)
         .ok_or_else(|| invalid("empty samples series block"))?;
@@ -677,11 +687,11 @@ async fn open_samples(
     .await
 }
 
-/// The inclusive repair range and the pinned samples that overlap it.
+/// The inclusive rebuild range and the pinned samples that overlap it.
 pub(crate) struct SeriesRebuild<'a> {
     pub(crate) range: FileTimeRange,
     pub(crate) plan: &'a IndexBuildPlan,
-    pub(crate) sources: &'a [FileHandle],
+    pub(crate) samples: &'a [FileHandle],
 }
 
 /// Rebuilds the series file and its sidecars from the same retained sample rows.
@@ -696,11 +706,11 @@ pub(crate) async fn rebuild_series(
     let SeriesRebuild {
         range,
         plan,
-        sources,
+        samples,
     } = rebuild;
     let scope = crate::region::parse_partition_expr(metadata.partition_expr.as_deref())?;
     let rule = scope.as_ref().filter(|rule| {
-        sources
+        samples
             .iter()
             .any(|source| source.meta_ref().partition_expr.as_deref() != Some(*rule))
     });
@@ -775,11 +785,11 @@ pub(crate) async fn rebuild_series(
     .await?;
     let mut retained: Option<FileTimeRange> = None;
     let write_result: Result<()> = async {
-        // A repair can span many more files than a regular merge. Prime one
-        // reader at a time and put only its key and aggregate in the heap.
-        let mut streams = Vec::with_capacity(sources.len());
+        // A rebuild can span many more files than a regular merge. It primes one
+        // reader at a time and keeps only its key and aggregate in the heap.
+        let mut streams = Vec::with_capacity(samples.len());
         let mut heads = BinaryHeap::new();
-        for (position, source) in sources.iter().enumerate() {
+        for (position, source) in samples.iter().enumerate() {
             let reader = open_samples(layer, cache, source).await?;
             let filter = filter
                 .as_ref()
@@ -925,7 +935,7 @@ impl<'a> ReplayStream<'a> {
                 flat = filtered;
             }
             let time = flat_format::time_index_column_index(flat.num_columns());
-            let (min, max) = batch_time_bounds(flat.column(time))?;
+            let (min, max) = time_bounds(flat.column(time))?;
             indexer.update_flat(&flat).await;
             return Ok(Some((key, flat.num_rows() as u64, min, max)));
         }
@@ -1055,7 +1065,7 @@ pub(crate) async fn merge_series(
                         .map(|block| {
                             let block = block?;
                             let rows = block.num_rows() as u64;
-                            let (min, max) = batch_time_bounds(block.column(0))?;
+                            let (min, max) = time_bounds(block.column(0))?;
                             let key = block
                                 .into_key()
                                 .ok_or_else(|| invalid("expected a series maintenance key"))?;
