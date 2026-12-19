@@ -571,6 +571,7 @@ impl MetricEngineInner {
             .options
             .remove(store_api::metric_engine_consts::METRIC_INTERNAL_KLL_KEY)
             .is_some()
+            && self.supports_kll
         {
             for column in &mut data_region_request.column_metadatas[first_internal..] {
                 column
@@ -686,6 +687,8 @@ pub(crate) fn region_options_for_metadata_region(
 
 #[cfg(test)]
 mod test {
+    use std::sync::Arc;
+
     use common_meta::ddl::test_util::assert_column_name_and_id;
     use common_meta::ddl::utils::{parse_column_metadatas, parse_manifest_infos_from_extensions};
     use common_query::native_histogram::native_histogram_value_type;
@@ -1039,8 +1042,8 @@ mod test {
 
         // set up
         let env = TestEnv::new().await;
-        let engine = MetricEngine::try_new(env.mito(), EngineConfig::default()).unwrap();
-        let engine_inner = engine.inner;
+        let mut engine = MetricEngine::try_new(env.mito(), EngineConfig::default()).unwrap();
+        let engine_inner = Arc::get_mut(&mut engine.inner).unwrap();
 
         // check create data region request
         let data_region_request = engine_inner
@@ -1071,6 +1074,16 @@ mod test {
             request
                 .options
                 .insert(METRIC_INTERNAL_KLL_KEY.into(), String::new());
+            // The enterprise feature alone does not install a sketch writer.
+            let data = engine_inner
+                .create_request_for_data_region(&request)
+                .unwrap();
+            assert!(!data.options.contains_key(METRIC_INTERNAL_KLL_KEY));
+            for col in &data.column_metadatas[2..] {
+                assert_eq!(None, col.column_schema.kll_options().unwrap());
+            }
+
+            engine_inner.supports_kll = true;
             let data = engine_inner
                 .create_request_for_data_region(&request)
                 .unwrap();
