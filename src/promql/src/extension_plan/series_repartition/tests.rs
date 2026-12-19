@@ -76,11 +76,18 @@ fn grid() -> Arc<EvalGrid> {
 
 /// A frame schema of one field on [`grid`].
 fn schema() -> Arc<SeriesSchema> {
+    schema_on(GRID_LEN)
+}
+
+/// A frame schema of one field on the grid of `len` points.
+fn schema_on(len: u64) -> Arc<SeriesSchema> {
     Arc::new(SeriesSchema {
         fields: Arc::from([FieldSpec {
             name: Arc::from("value"),
         }]),
-        eval_grid: Some(grid()),
+        eval_grid: Some(Arc::new(
+            EvalGrid::try_new(GridSpec::try_new(GRID_START, GRID_STEP, len).unwrap()).unwrap(),
+        )),
     })
 }
 
@@ -110,16 +117,7 @@ fn histogram_rows_chunk_with_sum(
     rows: usize,
     sum: f64,
 ) -> (Series, bool) {
-    histogram_rows_chunk_with_schema(&schema(), metric, position, rows, sum)
-}
-
-fn histogram_rows_chunk_with_schema(
-    schema: &Arc<SeriesSchema>,
-    metric: SeriesLabels,
-    position: usize,
-    rows: usize,
-    sum: f64,
-) -> (Series, bool) {
+    let schema = &schema();
     let mut builder = HistogramBatchBuilder::new();
     let mut indices = Vec::with_capacity(rows);
     let offsets = [0];
@@ -203,16 +201,7 @@ fn sliced_chunks(metric: SeriesLabels) -> [(Series, bool); 2] {
 async fn public_frame_retains_large_series_charge_until_remainder_is_dropped() {
     const FRAGMENTS: usize = 257;
     let metric = labels("frame-remainder");
-    let eval_grid = Arc::new(
-        EvalGrid::try_new(GridSpec::try_new(GRID_START, GRID_STEP, FRAGMENTS as u64).unwrap())
-            .unwrap(),
-    );
-    let series_schema = Arc::new(SeriesSchema {
-        fields: Arc::from([FieldSpec {
-            name: Arc::from("value"),
-        }]),
-        eval_grid: Some(eval_grid),
-    });
+    let series_schema = schema_on(FRAGMENTS as u64);
     let steps: Vec<Step> = (0..FRAGMENTS)
         .map(|position| {
             let time = TimeAxis::from_grid_spans(
@@ -326,16 +315,7 @@ async fn public_frame_retains_large_series_charge_until_remainder_is_dropped() {
 async fn a_handed_chunk_holds_its_charge_until_it_is_dropped() {
     const FRAGMENTS: usize = 257;
     let metric = labels("handed");
-    let eval_grid = Arc::new(
-        EvalGrid::try_new(GridSpec::try_new(GRID_START, GRID_STEP, FRAGMENTS as u64).unwrap())
-            .unwrap(),
-    );
-    let series_schema = Arc::new(SeriesSchema {
-        fields: Arc::from([FieldSpec {
-            name: Arc::from("value"),
-        }]),
-        eval_grid: Some(eval_grid),
-    });
+    let series_schema = schema_on(FRAGMENTS as u64);
     let steps: Vec<Step> = (0..FRAGMENTS)
         .map(|position| {
             let time = TimeAxis::from_grid_spans(
@@ -639,23 +619,6 @@ fn host_decode() -> LabelDecodeSpec {
     }
 }
 
-/// The dense key bytes of `{host="<host>"}`.
-fn key_bytes(host: &str) -> Buffer {
-    let mut bytes = Vec::new();
-    use mito_codec::row_converter::{DensePrimaryKeyCodec, PrimaryKeyCodec, SortField};
-
-    DensePrimaryKeyCodec::with_fields(vec![(
-        1,
-        SortField::new(ConcreteDataType::string_datatype()),
-    )])
-    .encode_values(
-        &[(1, datatypes::prelude::Value::String(host.into()))],
-        &mut bytes,
-    )
-    .expect("a dense key of one string");
-    Buffer::from(bytes)
-}
-
 /// One chunk of the dense key of `{host="<host>"}`, carrying no labels of its own.
 fn keyed_raw_chunk(
     host: &str,
@@ -666,7 +629,7 @@ fn keyed_raw_chunk(
     let fields = vec![Samples::from_float(Float64Array::from(values))];
     RawSeriesChunk::try_new(
         &raw_schema(),
-        key_bytes(host),
+        crate::extension_plan::raw_series_source::tests::key_of(host),
         None,
         RawTimestamps::try_new(ScalarBuffer::from(times.to_vec())).expect("ascending timestamps"),
         SeriesFields::try_from_vec(fields).expect("one sample per timestamp per field"),
@@ -918,7 +881,7 @@ async fn raw_primary_key_still_groups_a_key_labelled_input_by_its_key() {
         RawPartition::new(vec![keyed_raw_chunk("a", &[1], vec![Some(1.0)], true)]),
         RawPartition::new(vec![keyed_raw_chunk("a", &[2], vec![Some(3.0)], true)]),
     ]);
-    let plan = Arc::new(raw_node(child, 2));
+    let plan = raw_node(child, 2);
     let context = task_context(&Arc::new(GreedyMemoryPool::new(8 << 20)));
     let outputs = drain_raw_all(&plan, &context).await;
     let mut owners = Vec::new();
@@ -987,52 +950,48 @@ fn canonical_labels_except_routes_histogram_buckets_and_metadata_together() {
     }));
 }
 
-#[tokio::test]
-async fn aggregate_state_router_slices_and_preserves_group_validity() {
-    use futures::TryStreamExt;
-
+/// One `Group` state batch of `metric`, with one closed row at each of `positions`.
+async fn group_state_batch(
+    metric: &str,
+    positions: impl IntoIterator<Item = usize>,
+) -> RecordBatch {
     let series = schema();
-    let wire = Arc::new(
-        AggregateStateSchema::try_new(AggregateStateKind::Group, Vec::new())
-            .expect("Group has no components"),
-    );
-    // Two producers both contribute to the same group, including the same grid point. Routing
-    // must preserve both partial-state rows rather than treating a repeated point as a duplicate.
-    let mut batches = [vec![0, 1], vec![0, 2]]
+    let rows = positions
         .into_iter()
-        .map(|positions| {
-            let states = positions
-                .into_iter()
-                .map(|position| {
-                    Ok((
-                        StateSeries {
-                            metric: labels("same"),
-                            time: TimeAxis::from_grid_spans(
-                                series.eval_grid.clone().unwrap(),
-                                vec![GridSpan::new(position, 1)],
-                            )
-                            .unwrap(),
-                            states: vec![vec![None]],
-                        },
-                        true,
-                    ))
-                })
-                .collect::<Vec<_>>();
-            let mut frames = common_query::series_frame::pack_aggregate_state(
-                Box::pin(futures::stream::iter(states)),
-                Arc::clone(&wire),
-                Arc::clone(&series),
+        .map(|position| {
+            let time = TimeAxis::from_grid_spans(
+                series.eval_grid.clone().unwrap(),
+                vec![GridSpan::new(position, 1)],
             )
             .unwrap();
-            futures::executor::block_on(futures::future::poll_fn(|cx| {
-                match frames.as_mut().poll_next(cx) {
-                    Poll::Ready(batch) => Poll::Ready(batch.expect("state batch is emitted")),
-                    Poll::Pending => Poll::Pending,
-                }
-            }))
-            .unwrap()
+            let state = StateSeries {
+                metric: labels(metric),
+                time,
+                states: vec![vec![None]],
+            };
+            Ok((state, true))
         })
         .collect::<Vec<_>>();
+    common_query::series_frame::pack_aggregate_state(
+        Box::pin(futures::stream::iter(rows)),
+        Arc::new(AggregateStateSchema::try_new(AggregateStateKind::Group, Vec::new()).unwrap()),
+        series,
+    )
+    .unwrap()
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap()
+    .remove(0)
+}
+
+#[tokio::test]
+async fn aggregate_state_router_slices_and_preserves_group_validity() {
+    // Two producers both contribute to the same group, including the same grid point. Routing
+    // must preserve both partial-state rows rather than treating a repeated point as a duplicate.
+    let mut batches = vec![
+        group_state_batch("same", [0, 1]).await,
+        group_state_batch("same", [0, 2]).await,
+    ];
     let child_schema = batches[0].schema();
     let child = MemorySourceConfig::try_new_exec(
         &[vec![batches.remove(0)], vec![batches.remove(0)]],
@@ -1414,33 +1373,7 @@ async fn chained_state_routers_share_parent_charge_for_multi_point_groups() {
 
 #[tokio::test]
 async fn aggregate_state_router_holds_charge_for_batch_handoff_until_eof() {
-    let series = schema();
-    let wire = Arc::new(
-        AggregateStateSchema::try_new(AggregateStateKind::Group, Vec::new())
-            .expect("Group has no components"),
-    );
-    let state = StateSeries {
-        metric: labels("handoff"),
-        time: TimeAxis::from_grid_spans(
-            series.eval_grid.clone().unwrap(),
-            vec![GridSpan::new(0, 1)],
-        )
-        .unwrap(),
-        states: vec![vec![None]],
-    };
-    let mut frames = common_query::series_frame::pack_aggregate_state(
-        Box::pin(futures::stream::iter(vec![Ok((state, true))])),
-        Arc::clone(&wire),
-        Arc::clone(&series),
-    )
-    .unwrap();
-    let batch = futures::executor::block_on(futures::future::poll_fn(|cx| {
-        match frames.as_mut().poll_next(cx) {
-            Poll::Ready(batch) => Poll::Ready(batch.expect("state batch is emitted")),
-            Poll::Pending => Poll::Pending,
-        }
-    }))
-    .unwrap();
+    let batch = group_state_batch("handoff", [0]).await;
     let child_schema = batch.schema();
     let child = MemorySourceConfig::try_new_exec(&[vec![batch]], child_schema, None).unwrap();
     let plan = Arc::new(SeriesRepartitionExec::try_new(child, 1).unwrap());
@@ -1486,14 +1419,10 @@ async fn aggregate_state_router_cancelled_consumer_releases_queued_charge() {
     let output = plan.execute(0, context).unwrap();
     wait_until("state producer queues its state", || pool.reserved() > 0).await;
     drop(output);
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while pool.reserved() != 0 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+    wait_until("cancellation releases all queued charges", || {
+        pool.reserved() == 0
     })
-    .await
-    .expect("cancellation releases all queued charges");
-    assert_eq!(0, pool.reserved(), "cancelled consumer holds nothing");
+    .await;
 }
 
 /// A router that reads its child's chunks keeps the child's charge on the groups it hands over.
@@ -1616,48 +1545,11 @@ async fn a_chunk_fed_state_router_holds_the_parent_batch_until_its_row_is_droppe
 /// never a duplicate collapsed into one.
 #[tokio::test]
 async fn a_duplicated_state_input_survives_the_chunk_path_as_it_does_the_frame_path() {
-    let series = schema();
-    let wire = Arc::new(
-        AggregateStateSchema::try_new(AggregateStateKind::Group, Vec::new())
-            .expect("Group has no components"),
-    );
     // Two producers both contribute to the same group, including the same grid point.
-    let mut batches = [vec![0, 1], vec![0, 2]]
-        .into_iter()
-        .map(|positions| {
-            let states = positions
-                .into_iter()
-                .map(|position| {
-                    Ok((
-                        StateSeries {
-                            metric: labels("same"),
-                            time: TimeAxis::from_grid_spans(
-                                series.eval_grid.clone().unwrap(),
-                                vec![GridSpan::new(position, 1)],
-                            )
-                            .unwrap(),
-                            states: vec![vec![None]],
-                        },
-                        true,
-                    ))
-                })
-                .collect::<Vec<_>>();
-            let frames = common_query::series_frame::pack_aggregate_state(
-                Box::pin(futures::stream::iter(states)),
-                Arc::clone(&wire),
-                Arc::clone(&series),
-            )
-            .unwrap();
-            let mut frames = frames;
-            futures::executor::block_on(futures::future::poll_fn(|cx| {
-                match frames.as_mut().poll_next(cx) {
-                    Poll::Ready(batch) => Poll::Ready(batch.expect("state batch is emitted")),
-                    Poll::Pending => Poll::Pending,
-                }
-            }))
-            .unwrap()
-        })
-        .collect::<Vec<_>>();
+    let mut batches = vec![
+        group_state_batch("same", [0, 1]).await,
+        group_state_batch("same", [0, 2]).await,
+    ];
     let child_schema = batches[0].schema();
     let source: Arc<dyn ExecutionPlan> = MemorySourceConfig::try_new_exec(
         &[vec![batches.remove(0)], vec![batches.remove(0)]],
@@ -2220,11 +2112,7 @@ async fn an_unread_owner_does_not_stall_routing_and_outputs_publish_incrementall
     assert_eq!(other, moving_chunk.0.metric);
     assert!(moving_chunk.1);
     assert!(
-        futures::future::poll_fn(|cx| match moving_stream.as_mut().poll_next(cx) {
-            Poll::Pending => Poll::Ready(true),
-            Poll::Ready(_) => Poll::Ready(false),
-        })
-        .await,
+        futures::poll!(moving_stream.next()).is_pending(),
         "no second identity is ready before the gate"
     );
     assert!(
@@ -2317,11 +2205,7 @@ async fn exact_full_frame_releases_completed_identity_while_other_chains_stay_op
         .expect("the frame succeeds");
     assert_eq!(256, first.num_rows());
     assert!(
-        futures::future::poll_fn(|cx| match frames.as_mut().poll_next(cx) {
-            Poll::Pending => Poll::Ready(true),
-            Poll::Ready(_) => Poll::Ready(false),
-        })
-        .await,
+        futures::poll!(frames.next()).is_pending(),
         "with B/C still open, the next poll waits rather than requiring a later frame"
     );
     assert!(
@@ -2368,33 +2252,15 @@ async fn absent_identity_waits_for_normal_eof_before_publishing_other_input_chai
     let context = SessionContext::default().task_ctx();
     let mut stream = output(&plan, 0, &context);
     assert!(
-        futures::future::poll_fn(|cx| match stream.as_mut().poll_next(cx) {
-            Poll::Pending => Poll::Ready(true),
-            Poll::Ready(_) => Poll::Ready(false),
-        })
-        .await,
+        futures::poll!(stream.next()).is_pending(),
         "A is not ready while input 1 has contributed only another identity and remains open"
     );
     input_one.open();
-    let mut chunks = Vec::new();
-    loop {
-        let next = tokio::time::timeout(Duration::from_secs(10), async {
-            futures::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await
-        })
-        .await
-        .expect("input 1 EOF releases A while input 0 remains gated");
-        match next {
-            Some(Ok(chunk)) => {
-                let done = chunk.1;
-                chunks.push(chunk);
-                if done {
-                    break;
-                }
-            }
-            Some(Err(error)) => panic!("A fails: {error}"),
-            None => panic!("output ended while input 0 remains open"),
-        }
-    }
+    let chunks = until_closed(
+        &mut stream,
+        "input 1 EOF releases A while input 0 remains gated",
+    )
+    .await;
     assert_output_contract(&chunks, &[(metric, vec![0, 1])]);
     assert!(!input_zero.is_open(), "input 0 remains independently gated");
     input_zero.open();
@@ -2455,42 +2321,11 @@ async fn completed_identity_is_published_before_inputs_finish() {
     .await;
     let reserved_before_a = pool.reserved();
 
-    let mut received = Vec::new();
-    let first = tokio::time::timeout(Duration::from_secs(10), async {
-        futures::future::poll_fn(|cx| match stream.as_mut().poll_next(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Some(Ok(chunk))) => Poll::Ready(Ok(chunk)),
-            Poll::Ready(Some(Err(error))) => Poll::Ready(Err(error)),
-            Poll::Ready(None) => Poll::Ready(Err(boxed(DataFusionError::Execution(
-                "output ended before the gated inputs".into(),
-            )))),
-        })
-        .await
-    })
-    .await
-    .expect("completed identity is delivered while inputs are gated")
-    .expect("output succeeds");
-    received.push(first);
-    while !received
-        .last()
-        .is_some_and(|(series, is_last)| series.metric == metric && *is_last)
-    {
-        let next = tokio::time::timeout(Duration::from_secs(10), async {
-            futures::future::poll_fn(|cx| match stream.as_mut().poll_next(cx) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(Some(Ok(chunk))) => Poll::Ready(Ok(chunk)),
-                Poll::Ready(Some(Err(error))) => Poll::Ready(Err(error)),
-                Poll::Ready(None) => Poll::Ready(Err(boxed(DataFusionError::Execution(
-                    "output ended before the gated inputs".into(),
-                )))),
-            })
-            .await
-        })
-        .await
-        .expect("completed identity continues to arrive")
-        .expect("output succeeds");
-        received.push(next);
-    }
+    let mut received = until_closed(
+        &mut stream,
+        "the completed identity is delivered while inputs are gated",
+    )
+    .await;
     assert_output_contract(&received, &[(metric.clone(), vec![0, 1, 10, 11, 20, 21])]);
     assert!(!switch.is_open(), "later identities are still blocked");
     assert!(
@@ -2674,11 +2509,7 @@ async fn merge_inputs_waits_for_gated_input_before_publishing_identity() {
     let context = SessionContext::default().task_ctx();
     let mut stream = output(&plan, 0, &context);
     assert!(
-        futures::future::poll_fn(|cx| match stream.as_mut().poll_next(cx) {
-            Poll::Pending => Poll::Ready(true),
-            Poll::Ready(_) => Poll::Ready(false),
-        })
-        .await,
+        futures::poll!(stream.next()).is_pending(),
         "default mode is pending while the second input is gated"
     );
     gate.open();
@@ -2802,15 +2633,8 @@ async fn complete_disjoint_memory_does_not_grow_with_published_identity_history(
 #[tokio::test]
 async fn single_fragment_large_identity_fits_finite_payload_budget() {
     let metric = labels("single-fragment-large");
-    let long_grid = Arc::new(
-        EvalGrid::try_new(GridSpec::try_new(GRID_START, GRID_STEP, 1_000).unwrap()).unwrap(),
-    );
-    let long_schema = Arc::new(SeriesSchema {
-        fields: Arc::from([FieldSpec {
-            name: Arc::from("value"),
-        }]),
-        eval_grid: Some(Arc::clone(&long_grid)),
-    });
+    let long_schema = schema_on(1_000);
+    let long_grid = long_schema.eval_grid.clone().unwrap();
     let time = TimeAxis::from_grid_spans(long_grid, vec![GridSpan::new(0, 1_000)])
         .expect("one run on the long grid");
     let fields = SeriesFields::one(Samples::from_float(Float64Array::from(
@@ -2879,11 +2703,7 @@ async fn eof_before_first_identity_contribution_makes_group_ready() {
     let context = SessionContext::default().task_ctx();
     let mut stream = output(&plan, 0, &context);
     assert!(
-        futures::future::poll_fn(|cx| match stream.as_mut().poll_next(cx) {
-            Poll::Pending => Poll::Ready(true),
-            Poll::Ready(_) => Poll::Ready(false),
-        })
-        .await,
+        futures::poll!(stream.next()).is_pending(),
         "output waits for the not-yet-arrived identity"
     );
     switch.open();
@@ -2912,36 +2732,17 @@ async fn dropping_the_execution_releases_what_the_producer_reserved() {
         .expect("the first output starts the read");
 
     // The producer reads ahead into the queue, and what it holds is charged to the pool.
-    let held = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let reserved = pool.reserved();
-            if reserved > 0 {
-                return reserved;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+    wait_until("the producer charges what it queues", || {
+        pool.reserved() > 0
     })
-    .await
-    .expect("the producer charges what it queues");
-    assert!(
-        held > 0,
-        "the queued chain has a nonzero reservation: {held}"
-    );
+    .await;
 
     drop(stream);
     drop(plan);
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while pool.reserved() != 0 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+    wait_until("the dropped execution releases what it held", || {
+        pool.reserved() == 0
     })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "the dropped execution still holds {} bytes",
-            pool.reserved()
-        )
-    });
+    .await;
 }
 
 /// With one output every chunk arrives, chains whole, with nothing filtered out.
@@ -3154,6 +2955,25 @@ async fn wait_until(what: &str, done: impl Fn() -> bool) {
     .unwrap_or_else(|_| panic!("timed out waiting until {what}"));
 }
 
+/// The internal stream of one output merging `inputs` contiguous inputs.
+fn internal_stream(
+    receiver: mpsc::UnboundedReceiver<Queued>,
+    lease: OutputLease,
+    pool: Arc<dyn MemoryPool>,
+    inputs: usize,
+) -> RepartitionStream {
+    RepartitionStream::new(
+        receiver,
+        lease,
+        schema(),
+        &pool,
+        inputs,
+        SeriesOrdering::Contiguous,
+        super::IdentityCompletion::MergeInputs,
+        false,
+    )
+}
+
 /// The read a node started, for a test that has to look at the task behind the outputs.
 fn execution(plan: &Arc<SeriesRepartitionExec>) -> Arc<SharedExecution> {
     let state = plan.shared.lock().unwrap();
@@ -3166,24 +2986,33 @@ fn producer_stopped(execution: &SharedExecution) -> bool {
 }
 
 /// The error `stream` reports after the batches it delivers before it, or `None` if it ends.
-async fn terminal_error(stream: &mut SendableRecordBatchStream) -> Option<DataFusionError> {
-    loop {
-        match std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-            None => return None,
-            Some(Ok(_)) => {}
-            Some(Err(error)) => return Some(error),
+async fn terminal_error<T, E>(
+    stream: &mut (impl Stream<Item = Result<T, E>> + Unpin),
+) -> Option<E> {
+    while let Some(item) = stream.next().await {
+        if let Err(error) = item {
+            return Some(error);
         }
     }
+    None
 }
 
-async fn evaluated_terminal_error(
+/// What `stream` hands over up to and including the first chunk that closes a chain.
+async fn until_closed(
     stream: &mut SendableEvaluatedSeriesStream,
-) -> Option<BoxedError> {
+    what: &str,
+) -> Vec<(Series, bool)> {
+    let mut chunks = Vec::new();
     loop {
-        match std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-            None => return None,
-            Some(Ok(_)) => {}
-            Some(Err(error)) => return Some(error),
+        let chunk = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting until {what}"))
+            .unwrap_or_else(|| panic!("the output ended before {what}"))
+            .unwrap_or_else(|error| panic!("the output failed before {what}: {error}"));
+        let closed = chunk.1;
+        chunks.push(chunk);
+        if closed {
+            return chunks;
         }
     }
 }
@@ -3343,23 +3172,14 @@ async fn eof_readies_two_groups_but_poll_merges_one_at_a_time() {
     let shared = SharedExecution::start(
         &child,
         Routing::new(1),
-        Arc::clone(&schema()),
+        schema(),
         None,
         &context,
         InputRead::Frames,
     )
     .unwrap();
     let (receiver, lease) = SharedExecution::claim(&shared, 0).expect("claim output");
-    let mut stream = RepartitionStream::new(
-        receiver,
-        lease,
-        Arc::clone(&schema()),
-        &(Arc::clone(&pool) as Arc<dyn MemoryPool>),
-        1,
-        SeriesOrdering::Contiguous,
-        super::IdentityCompletion::MergeInputs,
-        false,
-    );
+    let mut stream = internal_stream(receiver, lease, pool.clone(), 1);
     wait_until("both identities and EOF are queued", || {
         producer_stopped(&shared)
     })
@@ -3473,7 +3293,7 @@ async fn a_child_failure_is_terminal_on_every_output() {
         .collect::<Vec<_>>();
 
     for (partition, stream) in streams.iter_mut().enumerate() {
-        let error = tokio::time::timeout(Duration::from_secs(10), evaluated_terminal_error(stream))
+        let error = tokio::time::timeout(Duration::from_secs(10), terminal_error(stream))
             .await
             .unwrap_or_else(|_| panic!("output partition {partition} never ended"))
             .unwrap_or_else(|| {
@@ -3600,19 +3420,11 @@ async fn an_unclaimed_output_keeps_the_producer_of_a_claimed_one_running() {
     .expect("the output declares an evaluated frame");
     let execution = execution(&concrete_plan);
 
-    let mut first_chunks = Vec::new();
-    loop {
-        let item = tokio::time::timeout(Duration::from_secs(10), first.next())
-            .await
-            .expect("completed identity is emitted while sibling chain is gated")
-            .expect("output remains open until all inputs finish")
-            .expect("output succeeds");
-        let done = item.1;
-        first_chunks.push(item);
-        if done {
-            break;
-        }
-    }
+    let first_chunks = until_closed(
+        &mut first,
+        "the completed identity is emitted while its sibling chain is gated",
+    )
+    .await;
     assert_output_contract(&first_chunks, &[(shared.clone(), vec![0, 1])]);
     assert!(!switch.is_open(), "sibling input remains gated");
     assert!(
@@ -3789,11 +3601,7 @@ async fn owner_merges_a_late_earlier_position_into_one_close() {
     let context = SessionContext::default().task_ctx();
     let mut stream = output(&plan, 0, &context);
     assert!(
-        futures::future::poll_fn(|cx| match stream.as_mut().poll_next(cx) {
-            Poll::Pending => Poll::Ready(true),
-            Poll::Ready(_) => Poll::Ready(false),
-        })
-        .await,
+        futures::poll!(stream.next()).is_pending(),
         "the identity waits while input 1 has not reached its final chain"
     );
     switch.open();
@@ -3879,32 +3687,15 @@ async fn error_after_early_public_chain_is_reported_once_and_releases_pool() {
     );
     let plan = node(child, 2);
     let mut stream = output(&plan, 0, &context);
-    let mut emitted = Vec::new();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match futures::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-                Some(Ok(chunk)) => {
-                    let done = chunk.1;
-                    emitted.push(chunk);
-                    if done {
-                        break;
-                    }
-                }
-                Some(Err(error)) => panic!("A failed before publication: {error}"),
-                None => panic!("A ended before publication"),
-            }
-        }
-    })
-    .await
-    .expect("A is published before the late failure");
+    let emitted = until_closed(&mut stream, "A is published before the late failure").await;
     assert_output_contract(&emitted, &[(metric, vec![0, 1])]);
     switch.open();
-    let error = evaluated_terminal_error(&mut stream)
+    let error = terminal_error(&mut stream)
         .await
         .expect("late failure is reported");
     assert!(error.to_string().contains("late gated failure"));
     assert!(
-        evaluated_terminal_error(&mut stream).await.is_none(),
+        terminal_error(&mut stream).await.is_none(),
         "failure is reported once"
     );
     assert_eq!(0, pool.reserved(), "failure releases all retained charges");
@@ -4196,26 +3987,14 @@ async fn two_sources_keep_their_chains_whole_on_one_output() {
     let other = output(&plan, 1, &context);
 
     // The owner publishes the other identity even while the first input's chain remains open.
-    let mut chunks = Vec::new();
-    loop {
-        let chunk = tokio::time::timeout(Duration::from_secs(10), routed.next())
-            .await
-            .expect("closed identity emits before gated input completes")
-            .expect("closed identity is present")
-            .expect("owner succeeds");
-        assert_eq!(closed, chunk.0.metric);
-        let done = chunk.1;
-        chunks.push(chunk);
-        if done {
-            break;
-        }
-    }
+    let mut chunks = until_closed(
+        &mut routed,
+        "the closed identity emits before the gated input completes",
+    )
+    .await;
+    assert!(chunks.iter().all(|(series, _)| series.metric == closed));
     assert!(
-        futures::future::poll_fn(|cx| match routed.as_mut().poll_next(cx) {
-            Poll::Pending => Poll::Ready(true),
-            Poll::Ready(_) => Poll::Ready(false),
-        })
-        .await,
+        futures::poll!(routed.next()).is_pending(),
         "held identity cannot emit before its chain closes"
     );
     switch.open();
@@ -4337,30 +4116,17 @@ async fn an_open_chain_on_one_output_does_not_hold_the_other_output_back() {
     let mut free_stream = output(&plan, free_output, &context);
 
     // All contributors to the free identity close it before the separate held chain gates.
-    let mut free_chunks = Vec::new();
-    loop {
-        let chunk = tokio::time::timeout(Duration::from_secs(10), free_stream.next())
-            .await
-            .expect("completed free identity emits before gate opens")
-            .expect("free identity is present")
-            .expect("free owner succeeds");
-        assert_eq!(free, chunk.0.metric);
-        let done = chunk.1;
-        free_chunks.push(chunk);
-        if done {
-            break;
-        }
-    }
+    let free_chunks = until_closed(
+        &mut free_stream,
+        "the completed free identity emits before the gate opens",
+    )
+    .await;
     assert_output_contract(
         &free_chunks,
         &[(free.clone(), vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])],
     );
     assert!(
-        futures::future::poll_fn(|cx| match held_stream.as_mut().poll_next(cx) {
-            Poll::Pending => Poll::Ready(true),
-            Poll::Ready(_) => Poll::Ready(false),
-        })
-        .await,
+        futures::poll!(held_stream.next()).is_pending(),
         "the gated chain cannot complete before the switch opens"
     );
     switch.open();
@@ -4910,13 +4676,11 @@ async fn a_task_attached_after_the_failure_is_aborted_and_not_counted() {
             .is_none(),
         "the task of a cancelled read is aborted rather than stored as one to wait for"
     );
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while inputs.live() != 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the attached route task's ReportIfUnreported guard counts it out on abort");
+    wait_until(
+        "the attached route task's ReportIfUnreported guard counts it out on abort",
+        || inputs.live() == 0,
+    )
+    .await;
 }
 
 /// A read that finished records `Finished`, and every output ends cleanly.
@@ -4980,7 +4744,7 @@ async fn a_recorded_failure_reaches_every_output_once() {
     let shared = SharedExecution::start(
         &child,
         Routing::new(2),
-        Arc::clone(&schema()),
+        schema(),
         None,
         &context,
         InputRead::Frames,
@@ -4990,16 +4754,7 @@ async fn a_recorded_failure_reaches_every_output_once() {
     for partition in 0..2 {
         let (receiver, lease) = SharedExecution::claim(&shared, partition).expect("output claim");
         streams.push(Box::pin(EvaluatedOutputStream {
-            inner: Some(Box::pin(RepartitionStream::new(
-                receiver,
-                lease,
-                Arc::clone(&schema()),
-                &(Arc::clone(&pool) as Arc<dyn MemoryPool>),
-                2,
-                SeriesOrdering::Contiguous,
-                super::IdentityCompletion::MergeInputs,
-                false,
-            ))),
+            inner: Some(Box::pin(internal_stream(receiver, lease, pool.clone(), 2))),
         }) as SendableEvaluatedSeriesStream);
     }
     let execution = shared;
@@ -5220,23 +4975,14 @@ async fn dropping_unpolled_route_future_ends_outputs_and_cancels_peer() {
         }),
         ending,
     });
-    let series_schema = Arc::clone(&schema());
+    let series_schema = schema();
     let mut streams = (0..2)
         .map(|partition| {
             let (receiver, lease) =
                 SharedExecution::claim(&shared, partition).expect("output claim");
             let frames = pack_evaluated_series(
                 Box::pin(EvaluatedOutputStream {
-                    inner: Some(Box::pin(RepartitionStream::new(
-                        receiver,
-                        lease,
-                        Arc::clone(&schema()),
-                        &(Arc::clone(&pool) as Arc<dyn MemoryPool>),
-                        2,
-                        SeriesOrdering::Contiguous,
-                        super::IdentityCompletion::MergeInputs,
-                        false,
-                    ))),
+                    inner: Some(Box::pin(internal_stream(receiver, lease, pool.clone(), 2))),
                 }),
                 Arc::clone(&series_schema),
             )
@@ -5340,18 +5086,9 @@ async fn unpolled_route_drop_preserves_an_already_elected_failure() {
         let (receiver, lease) = SharedExecution::claim(&shared, partition).expect("output claim");
         let frames = pack_evaluated_series(
             Box::pin(EvaluatedOutputStream {
-                inner: Some(Box::pin(RepartitionStream::new(
-                    receiver,
-                    lease,
-                    Arc::clone(&schema()),
-                    &(Arc::clone(&pool) as Arc<dyn MemoryPool>),
-                    2,
-                    SeriesOrdering::Contiguous,
-                    super::IdentityCompletion::MergeInputs,
-                    false,
-                ))),
+                inner: Some(Box::pin(internal_stream(receiver, lease, pool.clone(), 2))),
             }),
-            Arc::clone(&schema()),
+            schema(),
         )
         .expect("output frame builds");
         streams.push(unpack_evaluated_series(frames, None).expect("evaluated output decodes"));
@@ -5395,15 +5132,8 @@ async fn ready_chain_yields_after_a_charged_prefix_and_drop_releases_it() {
     const TOTAL: usize = 16_384;
     let count = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&count);
-    let long_grid = Arc::new(
-        EvalGrid::try_new(GridSpec::try_new(GRID_START, GRID_STEP, TOTAL as u64).unwrap()).unwrap(),
-    );
-    let long_schema = Arc::new(SeriesSchema {
-        fields: Arc::from([FieldSpec {
-            name: Arc::from("value"),
-        }]),
-        eval_grid: Some(Arc::clone(&long_grid)),
-    });
+    let long_schema = schema_on(TOTAL as u64);
+    let long_grid = long_schema.eval_grid.clone().unwrap();
     let source = futures::stream::poll_fn(move |_| {
         let position = seen.fetch_add(1, Ordering::SeqCst);
         Poll::Ready((position < TOTAL).then(|| {
@@ -5462,15 +5192,8 @@ async fn sibling_failure_aborts_budget_yielded_route_and_releases_prefix() {
     let dropped = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&count);
     let guard = DropCounter(Arc::clone(&dropped));
-    let long_grid = Arc::new(
-        EvalGrid::try_new(GridSpec::try_new(GRID_START, GRID_STEP, TOTAL as u64).unwrap()).unwrap(),
-    );
-    let long_schema = Arc::new(SeriesSchema {
-        fields: Arc::from([FieldSpec {
-            name: Arc::from("value"),
-        }]),
-        eval_grid: Some(Arc::clone(&long_grid)),
-    });
+    let long_schema = schema_on(TOTAL as u64);
+    let long_grid = long_schema.eval_grid.clone().unwrap();
     let source = futures::stream::poll_fn(move |_| {
         let _ = &guard;
         let position = seen.fetch_add(1, Ordering::SeqCst);
@@ -5503,16 +5226,7 @@ async fn sibling_failure_aborts_budget_yielded_route_and_releases_prefix() {
     });
     let (receiver, lease) = SharedExecution::claim(&shared, 0).expect("claim output");
     let mut output: SendableEvaluatedSeriesStream = Box::pin(EvaluatedOutputStream {
-        inner: Some(Box::pin(RepartitionStream::new(
-            receiver,
-            lease,
-            Arc::clone(&schema()),
-            &(Arc::clone(&pool) as Arc<dyn MemoryPool>),
-            1,
-            SeriesOrdering::Contiguous,
-            super::IdentityCompletion::MergeInputs,
-            false,
-        ))),
+        inner: Some(Box::pin(internal_stream(receiver, lease, pool.clone(), 1))),
     });
     let future = route_partition(
         RoutedInput::Evaluated(source),
@@ -6036,23 +5750,14 @@ async fn internal_stream_releases_each_chunk_charge_only_when_polled() {
     let shared = SharedExecution::start(
         &child,
         Routing::new(1),
-        Arc::clone(&schema()),
+        schema(),
         None,
         &context,
         InputRead::Frames,
     )
     .unwrap();
     let (receiver, lease) = SharedExecution::claim(&shared, 0).expect("claim output");
-    let mut stream = RepartitionStream::new(
-        receiver,
-        lease,
-        Arc::clone(&schema()),
-        &(Arc::clone(&pool) as Arc<dyn MemoryPool>),
-        1,
-        SeriesOrdering::Contiguous,
-        super::IdentityCompletion::MergeInputs,
-        false,
-    );
+    let mut stream = internal_stream(receiver, lease, pool.clone(), 1);
     wait_until("internal producer finishes", || producer_stopped(&shared)).await;
     // Queue, EOF, and identity-group metadata are charged alongside the retained chunks, so the
     // figure is the payload plus that control state -- never less than the samples, and never the
@@ -6284,23 +5989,14 @@ async fn histogram_chain_slices_fit_a_budget_below_the_full_table_charge() {
     let shared = SharedExecution::start(
         &child,
         Routing::new(1),
-        Arc::clone(&schema()),
+        schema(),
         None,
         &context,
         InputRead::Frames,
     )
     .unwrap();
     let (receiver, lease) = SharedExecution::claim(&shared, 0).expect("claim output");
-    let mut output = RepartitionStream::new(
-        receiver,
-        lease,
-        Arc::clone(&schema()),
-        &(Arc::clone(&pool) as Arc<dyn MemoryPool>),
-        1,
-        SeriesOrdering::Contiguous,
-        super::IdentityCompletion::MergeInputs,
-        false,
-    );
+    let mut output = internal_stream(receiver, lease, pool.clone(), 1);
     wait_until("histogram producer queues the whole chain", || {
         producer_stopped(&shared)
     })
@@ -6606,13 +6302,11 @@ async fn dropping_a_raw_open_chain_cancels_and_releases_its_reservation() {
     let stream = unpack_raw_series(frames, Some(raw_schema())).unwrap();
     wait_until("raw open chain is reserved", || pool.reserved() > 0).await;
     drop(stream);
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !producer_stopped(&execution(&plan)) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("dropping the raw stream cancels the open-chain read");
+    wait_until(
+        "dropping the raw stream cancels the open-chain read",
+        || producer_stopped(&execution(&plan)),
+    )
+    .await;
     assert_eq!(0, pool.reserved());
 }
 
@@ -7404,7 +7098,7 @@ async fn the_child_is_read_the_way_the_consumer_reads_this_node() {
                 StateSeries {
                     metric: labels("handed-state"),
                     time: TimeAxis::from_grid_spans(
-                        Arc::clone(&series.eval_grid.clone().unwrap()),
+                        series.eval_grid.clone().unwrap(),
                         vec![GridSpan::new(position, 1)],
                     )
                     .unwrap(),

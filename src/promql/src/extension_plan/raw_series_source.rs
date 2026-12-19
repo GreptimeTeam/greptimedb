@@ -1166,7 +1166,7 @@ pub(crate) mod tests {
     }
 
     /// The dense key bytes of `{host=host}`.
-    fn key_of(host: &str) -> Buffer {
+    pub(crate) fn key_of(host: &str) -> Buffer {
         let mut bytes = Vec::new();
         DensePrimaryKeyCodec::with_fields(vec![(
             1,
