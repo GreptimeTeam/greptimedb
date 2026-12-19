@@ -475,6 +475,31 @@ impl FulltextIndexApplier {
         positives: &[&str],
         negatives: &[&str],
     ) -> Result<Option<u64>> {
+        Ok(self
+            .exact_term_rows(
+                file_id,
+                file_size_hint,
+                file_rows,
+                column_id,
+                positives,
+                negatives,
+            )
+            .await?
+            .map(|rows| rows.len()))
+    }
+
+    /// Returns the rows of the file whose lowered text holds every positive
+    /// term and no negative one, or `None` when the file's postings can't
+    /// prove them.
+    pub async fn exact_term_rows(
+        &self,
+        file_id: RegionIndexId,
+        file_size_hint: Option<u64>,
+        file_rows: usize,
+        column_id: ColumnId,
+        positives: &[&str],
+        negatives: &[&str],
+    ) -> Result<Option<RoaringBitmap>> {
         let target = IndexTarget::ColumnId(column_id);
         let Some(source) = self
             .native_source(file_id, file_size_hint, &target, None)
@@ -482,8 +507,8 @@ impl FulltextIndexApplier {
         else {
             return Ok(None);
         };
-        match Self::native_term_count(&source, file_rows, positives, negatives).await {
-            Ok(count) => Ok(count),
+        match Self::native_term_rows(&source, file_rows, positives, negatives).await {
+            Ok(rows) => Ok(rows),
             Err(err) if is_invalid_native_index(&err) => {
                 warn!(err; "Ignore the invalid native fulltext index of {target:?} in {file_id}");
                 Ok(None)
@@ -492,12 +517,12 @@ impl FulltextIndexApplier {
         }
     }
 
-    async fn native_term_count(
+    async fn native_term_rows(
         source: &impl RangeReader,
         file_rows: usize,
         positives: &[&str],
         negatives: &[&str],
-    ) -> IndexResult<Option<u64>> {
+    ) -> IndexResult<Option<RoaringBitmap>> {
         let reader = NativeIndexReader::open(source, file_rows).await?;
         // A case-sensitive file holds the original tokens; `lower(column)`
         // would need every case variant of each term.
@@ -512,7 +537,7 @@ impl FulltextIndexApplier {
                 None => hits,
             };
             if hits.is_empty() {
-                return Ok(Some(0));
+                return Ok(Some(hits));
             }
             rows = Some(hits);
         }
@@ -526,7 +551,7 @@ impl FulltextIndexApplier {
                 break;
             }
         }
-        Ok(Some(rows.len()))
+        Ok(Some(rows))
     }
 
     /// Opens the target's native blob, through the page cache when one is set.
@@ -1063,7 +1088,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_native_term_count() {
+    async fn test_native_term_rows() {
         let rows = [
             "ERROR disk full",
             "error: terror",
@@ -1081,22 +1106,26 @@ mod tests {
         };
         let lowered = blob(false);
         let count = async |positives: &[&str], negatives: &[&str]| {
-            FulltextIndexApplier::native_term_count(&lowered, rows.len(), positives, negatives)
+            FulltextIndexApplier::native_term_rows(&lowered, rows.len(), positives, negatives)
                 .await
                 .unwrap()
+                .map(|rows| rows.iter().collect::<Vec<_>>())
         };
-        assert_eq!(count(&["error"], &[]).await, Some(4));
-        assert_eq!(count(&["error", "disk"], &[]).await, Some(2));
-        assert_eq!(count(&["error"], &["disk"]).await, Some(2));
-        assert_eq!(count(&["error"], &["retry", "full"]).await, Some(2));
-        assert_eq!(count(&["error", "warn"], &[]).await, Some(0));
-        assert_eq!(count(&["missing"], &["error"]).await, Some(0));
+        assert_eq!(count(&["error"], &[]).await, Some(vec![0, 1, 2, 5]));
+        assert_eq!(count(&["error", "disk"], &[]).await, Some(vec![0, 5]));
+        assert_eq!(count(&["error"], &["disk"]).await, Some(vec![1, 2]));
+        assert_eq!(
+            count(&["error"], &["retry", "full"]).await,
+            Some(vec![1, 2])
+        );
+        assert_eq!(count(&["error", "warn"], &[]).await, Some(vec![]));
+        assert_eq!(count(&["missing"], &["error"]).await, Some(vec![]));
         // The complement of a posting would also hold rows without text.
         assert_eq!(count(&[], &["error"]).await, None);
 
         let sensitive = blob(true);
         assert_eq!(
-            FulltextIndexApplier::native_term_count(&sensitive, rows.len(), &["error"], &[])
+            FulltextIndexApplier::native_term_rows(&sensitive, rows.len(), &["error"], &[])
                 .await
                 .unwrap(),
             None

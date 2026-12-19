@@ -14,7 +14,7 @@
 
 //! Scans a region according to the scan request.
 
-mod aggr;
+pub(crate) mod aggr;
 pub(crate) use aggr::StatisticsSplitPlan;
 #[cfg(any(test, feature = "test", feature = "testing"))]
 pub use aggr::overlap as metadata_aggr_overlap;
@@ -103,7 +103,7 @@ use crate::sst::index::inverted_index::applier::InvertedIndexApplierRef;
 use crate::sst::index::inverted_index::applier::builder::InvertedIndexApplierBuilder;
 use crate::sst::parquet::Json2RewriteTargets;
 use crate::sst::parquet::file_range::PreFilterMode;
-use crate::sst::parquet::reader::ReaderMetrics;
+use crate::sst::parquet::reader::{ReaderMetrics, TimeTopKSelection};
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 
 const QUERY_IGNORE_FILE_NOT_FOUND_ENV: &str = "GREPTIME_QUERY_IGNORE_FILE_NOT_FOUND";
@@ -505,7 +505,8 @@ impl ScanRegion {
         self.version.options.append_mode
             && self.request.series_row_selector.is_none()
             && !(self.experimental_metadata_aggr
-                && aggr::counts_term_rows(&self.version.metadata, &self.request))
+                && (aggr::term_column(&self.version.metadata, &self.request).is_some()
+                    || aggr::counts_term_rows(&self.version.metadata, &self.request)))
             && (self.request.distribution.is_none()
                 || self.request.distribution == Some(TimeSeriesDistribution::TimeWindowed))
     }
@@ -518,7 +519,7 @@ impl ScanRegion {
 
     /// Creates a scan input.
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id()))]
-    async fn scan_input(mut self) -> Result<ScanInput> {
+    pub(crate) async fn scan_input(mut self) -> Result<ScanInput> {
         // Only SeqScan consumes a split. Other scanners can still use a
         // full count when every source is covered.
         let allow_partial = !self.use_unordered_scan() && !self.use_series_scan();
@@ -542,6 +543,12 @@ impl ScanRegion {
             mapper.with_pk_dictionary_encoding()
         } else {
             mapper
+        };
+        let proven_reader = match aggr::term_column(metadata, &self.request) {
+            Some(column_id) if self.experimental_metadata_aggr && !self.use_unordered_scan() => {
+                self.proven_reader(column_id)?
+            }
+            _ => None,
         };
 
         let (files, sequence_range) =
@@ -741,7 +748,61 @@ impl ScanRegion {
                 None => {}
             }
         }
+        if let Some(reader) = proven_reader
+            && input.statistics_split.is_none()
+            && !input.requires_narthex_preparation()
+            && let Some(decision) = aggr::TermDecision::new(&input, &self.request)
+        {
+            input.term_selection =
+                TermSelectionPlan::new(&input, Arc::new(decision), reader).map(Box::new);
+        }
+        if self.experimental_metadata_aggr
+            && input.term_selection.is_none()
+            && input.statistics_split.is_none()
+            && !input.requires_narthex_preparation()
+            && let Some(topk) = aggr::TimeTopKRows::new(&input, &self.request)
+        {
+            // Cached ranges hold every row of their sources.
+            if let Some(analysis) = &mut input.scan_analysis {
+                analysis.fingerprint = None;
+            }
+            input.time_topk = Some(Arc::new(topk));
+        }
         Ok(input)
+    }
+
+    /// Builds how the files whose postings prove the rows of the term filters
+    /// on `column_id` are read: without the term filters and without that
+    /// column.
+    fn proven_reader(&self, column_id: ColumnId) -> Result<Option<ProvenReader>> {
+        let metadata = &self.version.metadata;
+        let Some(column_index) = metadata.column_index_by_id(column_id) else {
+            return Ok(None);
+        };
+        let projection: Vec<usize> = self
+            .request
+            .projection
+            .clone()
+            .unwrap_or_else(|| (0..metadata.column_metadatas.len()).collect())
+            .into_iter()
+            .filter(|index| *index != column_index)
+            .collect();
+        let filters = aggr::without_term_filters(&self.request.filters);
+        let predicate = PredicateGroup::new(metadata, &filters)?;
+        let read_col_ids = self.build_read_col_ids(Some(&projection), &predicate)?;
+        let read_cols = self.build_read_columns(&read_col_ids)?;
+        let mapper =
+            FlatProjectionMapper::new_with_read_columns(metadata, projection, read_cols.clone())?;
+        let mapper = if self.request.preserve_pk_dictionary_encoding {
+            mapper.with_pk_dictionary_encoding()
+        } else {
+            mapper
+        };
+        Ok(Some(ProvenReader {
+            predicate,
+            read_cols,
+            mapper: Arc::new(mapper),
+        }))
     }
 
     /// Builds the deduplicated root column ids required by the projection and
@@ -1034,6 +1095,51 @@ fn time_range_covers_file(time_range: Option<&TimestampRange>, file: &FileHandle
     time_range.contains(&start) && time_range.contains(&end)
 }
 
+/// A scan of the rows matching term filters split into the files whose
+/// postings prove those rows, read without the filtered column, and the rest.
+/// Which files are proven is decided once when either part first reads a
+/// file, so the parts read disjoint files whose union is every source.
+pub(crate) struct TermSelectionPlan {
+    /// Input of the files that may be proven.
+    pub(crate) proven: ScanInput,
+    /// Input of every source, skipping the files that turn out proven.
+    pub(crate) residual: ScanInput,
+}
+
+/// How the files of a [TermSelectionPlan] whose rows postings prove are read.
+pub(crate) struct ProvenReader {
+    predicate: PredicateGroup,
+    read_cols: ReadColumns,
+    mapper: Arc<FlatProjectionMapper>,
+}
+
+impl TermSelectionPlan {
+    fn new(
+        input: &ScanInput,
+        decision: Arc<aggr::TermDecision>,
+        reader: ProvenReader,
+    ) -> Option<Self> {
+        let mut proven = input.with_sources(decision.files().to_vec(), Vec::new())?;
+        proven.region_partition_expr = reader.predicate.region_partition_expr().cloned();
+        proven.predicate = reader.predicate;
+        proven.read_cols = reader.read_cols;
+        proven.mapper = reader.mapper;
+        proven.term_role = Some(aggr::TermRole::Proven(decision.clone()));
+        let mut residual = input.with_sources(input.files.clone(), input.memtables.clone())?;
+        residual.term_role = Some(aggr::TermRole::Residual(decision));
+        // Cached ranges hold every row of their sources, but each part
+        // yields only some of them.
+        // Neither part is a series scan, so neither keeps the distribution.
+        for part in [&mut proven, &mut residual] {
+            if let Some(analysis) = &mut part.scan_analysis {
+                analysis.fingerprint = None;
+            }
+            part.distribution = None;
+        }
+        Some(Self { proven, residual })
+    }
+}
+
 /// Common input for different scanners.
 pub struct ScanInput {
     /// Statistics proven against this read view and the complete static predicate.
@@ -1042,6 +1148,13 @@ pub struct ScanInput {
     row_preserving_request: bool,
     /// Exact and residual sources of a hinted metadata aggregate, taken by the scanner.
     pub(crate) statistics_split: Option<StatisticsSplitPlan>,
+    /// Proven and residual inputs of a scan selecting the rows of term
+    /// filters, taken by the scanner.
+    pub(crate) term_selection: Option<Box<TermSelectionPlan>>,
+    /// The part of a term selection this input reads, if any.
+    pub(crate) term_role: Option<aggr::TermRole>,
+    /// Rows of files that a time-index Top-K of the scan narrows.
+    pub(crate) time_topk: Option<Arc<aggr::TimeTopKRows>>,
     /// Pinned series-index snapshot and its storage, when configured.
     /// Whether to ignore range indexes while retaining series-index candidate discovery.
     /// Region SST access layer.
@@ -1156,6 +1269,9 @@ impl ScanInput {
             metadata_aggr_stats: None,
             row_preserving_request: self.row_preserving_request,
             statistics_split: None,
+            term_selection: None,
+            term_role: None,
+            time_topk: None,
             access_layer: self.access_layer.clone(),
             mapper: self.mapper.clone(),
             read_cols: self.read_cols.clone(),
@@ -1206,6 +1322,9 @@ impl ScanInput {
                 metadata_aggr_stats: None,
                 row_preserving_request: true,
                 statistics_split: None,
+                term_selection: None,
+                term_role: None,
+                time_topk: None,
                 access_layer,
                 read_cols: mapper.read_columns().clone(),
                 mapper: Arc::new(mapper),
@@ -1801,6 +1920,34 @@ impl ScanInput {
         predicate: Option<Predicate>,
         reader_metrics: &mut ReaderMetrics,
     ) -> Result<FileRangeBuilder> {
+        let exact_rows = match &self.term_role {
+            None => None,
+            Some(aggr::TermRole::Proven(decision)) => match decision.rows(file).await {
+                Some(rows) => Some(rows),
+                None => return Ok(FileRangeBuilder::default()),
+            },
+            Some(aggr::TermRole::Residual(decision)) => {
+                if decision.rows(file).await.is_some() {
+                    return Ok(FileRangeBuilder::default());
+                }
+                None
+            }
+        };
+        let time_topk = match (&self.time_topk, &exact_rows) {
+            (Some(topk), None) if !self.compaction => {
+                // A file with at most `fetch` proven rows has nothing to narrow,
+                // so it keeps read-ahead and the lazy page index.
+                topk.rows(file)
+                    .await
+                    .filter(|rows| rows.len() > topk.fetch as u64)
+                    .map(|rows| TimeTopKSelection {
+                        rows,
+                        fetch: topk.fetch,
+                        descending: topk.descending,
+                    })
+            }
+            _ => None,
+        };
         let may_build_selective_row_selection = predicate.is_some();
         let postpone_time_index_filter = time_range_covers_file(self.implied_time_range(), file);
         let reader = self
@@ -1828,6 +1975,8 @@ impl ScanInput {
             .skip_fixed_columns(
                 (self.skip_fixed_columns && !self.compaction).then(|| self.mapper.clone()),
             )
+            .exact_rows(exact_rows)
+            .time_topk(time_topk)
             .build_reader_input(reader_metrics)
             .await;
         let read_input = match res {

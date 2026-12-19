@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod partial_stat_aggr;
+mod term_selection;
 
 use std::collections::{BinaryHeap, HashSet};
 use std::pin::Pin;
@@ -81,6 +82,7 @@ use store_api::storage::{ColumnId, ScanRequest, TimeSeriesDistribution};
 use crate::table::metrics::StreamMetrics;
 
 pub use partial_stat_aggr::{PartialStatAggrExec, PartialStatAggrRule};
+pub use term_selection::TermSelectionRule;
 
 /// The name of [`RegionScanExec`] plan node.
 pub const REGION_SCAN_EXEC_NAME: &str = "RegionScanExec";
@@ -548,6 +550,31 @@ impl RegionScanExec {
         residual.output_ordering = self.output_ordering.clone();
         residual.explain_verbose = self.explain_verbose;
         Ok(Some((split.stats, residual)))
+    }
+
+    /// Takes the term selection the scanner prepared. Returns a scan of the
+    /// proven rows without the filtered column and a scan of the other rows
+    /// with the original filters, neither with this scan's distribution or
+    /// ordering. Returns `None` if there is no selection, or if the scan was
+    /// partitioned or received dynamic filters.
+    pub fn take_term_selection(&self) -> DfResult<Option<(Self, Self)>> {
+        if self.is_partition_set || !self.pushed_dyn_filters.lock().unwrap().is_empty() {
+            return Ok(None);
+        }
+        let Some(selection) = self.scanner.lock().unwrap().take_term_selection() else {
+            return Ok(None);
+        };
+        // Neither part keeps this scan's series layout or ordering.
+        let part = |scanner| {
+            let mut part = Self::new(
+                scanner,
+                ScanRequest::default(),
+                self.query_memory_tracker.clone(),
+            )?;
+            part.explain_verbose = self.explain_verbose;
+            Ok::<_, DataFusionError>(part)
+        };
+        Ok(Some((part(selection.proven)?, part(selection.residual)?)))
     }
 
     /// Adds dynamic filters directly to the underlying region scanner predicate.

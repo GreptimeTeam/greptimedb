@@ -17,7 +17,7 @@
 
 pub mod overlap;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use common_telemetry::{debug, warn};
@@ -32,16 +32,18 @@ use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use mito_codec::row_converter::{PrimaryKeyCodec, build_primary_key_codec};
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
+use roaring::RoaringBitmap;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::{ColumnMetadata, RegionMetadata};
 use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
 use store_api::region_engine::{ExactColumnStats, ExactValueStat, MetadataAggrStats};
-use store_api::storage::{ColumnId, ColumnStatFlags, MetadataAggrHint, ScanRequest};
+use store_api::storage::{ColumnId, ColumnStatFlags, FileId, MetadataAggrHint, ScanRequest};
 
 use crate::cache::CachedSstMeta;
 use crate::read::scan_region::aggr::overlap::{Extent, find_overlaps};
 use crate::read::scan_region::{ScanInput, request_preserves_rows};
 use crate::sst::file::FileHandle;
+use crate::sst::index::fulltext_index::applier::FulltextIndexApplierRef;
 use crate::sst::parquet::metadata::{
     extract_primary_key_range, extract_time_range, has_deduped_sst_marker, has_only_puts,
 };
@@ -223,6 +225,188 @@ async fn count_term_rows(
     classification.exact_rows = exact_rows;
     classification.remaining.sort_unstable();
     Some(())
+}
+
+/// Which files' native postings prove the rows matching a scan's term
+/// filters. Each file is decided once, when a part of the split scan first
+/// reads it, and both parts follow that decision. Selecting the rows per file
+/// keeps the scan's row multiset only without deduplication across files.
+/// Other filters must be ones the scan applies exactly by itself.
+pub(crate) struct TermDecision {
+    applier: FulltextIndexApplierRef,
+    column_id: ColumnId,
+    positives: Vec<String>,
+    negatives: Vec<String>,
+    /// Files with a fulltext index; the others are never proven.
+    files: Vec<FileHandle>,
+    rows: HashMap<FileId, tokio::sync::OnceCell<Option<Arc<RoaringBitmap>>>>,
+}
+
+impl TermDecision {
+    pub(crate) fn new(input: &ScanInput, request: &ScanRequest) -> Option<Self> {
+        if !input.append_mode {
+            return None;
+        }
+        let metadata = input.region_metadata();
+        let terms = AggrFilters::new(metadata, &request.filters)?.terms?;
+        let files: Vec<_> = input
+            .files
+            .iter()
+            .filter(|file| file.meta_ref().fulltext_index_available())
+            .cloned()
+            .collect();
+        if files.is_empty() {
+            return None;
+        }
+        Some(Self {
+            applier: input
+                .fulltext_index_appliers
+                .iter()
+                .flatten()
+                .next()?
+                .clone(),
+            column_id: metadata.column_by_name(&terms.column)?.column_id,
+            positives: terms.positives,
+            negatives: terms.negatives,
+            rows: files
+                .iter()
+                .map(|file| (file.file_id().file_id(), tokio::sync::OnceCell::new()))
+                .collect(),
+            files,
+        })
+    }
+
+    pub(crate) fn files(&self) -> &[FileHandle] {
+        &self.files
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decided_files(&self) -> usize {
+        self.rows.values().filter(|cell| cell.initialized()).count()
+    }
+
+    /// Returns the proven rows of `file`, or `None` if the residual part
+    /// reads it, including when its postings can't be read.
+    pub(crate) async fn rows(&self, file: &FileHandle) -> Option<Arc<RoaringBitmap>> {
+        let cell = self.rows.get(&file.file_id().file_id())?;
+        cell.get_or_init(|| async {
+            let positives: Vec<_> = self.positives.iter().map(String::as_str).collect();
+            let negatives: Vec<_> = self.negatives.iter().map(String::as_str).collect();
+            self.applier
+                .exact_term_rows(
+                    file.index_id(),
+                    Some(file.meta_ref().index_file_size()),
+                    file.num_rows(),
+                    self.column_id,
+                    &positives,
+                    &negatives,
+                )
+                .await
+                .unwrap_or_else(|err| {
+                    warn!(err; "Failed to read term postings of {}", file.file_id());
+                    None
+                })
+                .map(Arc::new)
+        })
+        .await
+        .clone()
+    }
+}
+
+/// Whether every row of `file` satisfies the scan's time range, partition
+/// and the non-term `filters`.
+fn rows_satisfy_filters(input: &ScanInput, filters: &AggrFilters, file: &FileHandle) -> bool {
+    let (start, end) = file.time_range();
+    input
+        .time_range
+        .as_ref()
+        .is_none_or(|range| range.contains(&start) && range.contains(&end))
+        && input.file_time_bounds_fit(file)
+        && (input.region_partition_expr.is_none() || input.should_skip_region_partition(file))
+        && filters.covers(file)
+}
+
+/// The proven rows of the files a time-index Top-K over term filters may
+/// narrow. A file qualifies only if each of its rows satisfies the scan's
+/// filters other than the terms, so every proven row satisfies them all.
+pub(crate) struct TimeTopKRows {
+    decision: TermDecision,
+    files: HashSet<FileId>,
+    pub(crate) fetch: usize,
+    pub(crate) descending: bool,
+}
+
+impl TimeTopKRows {
+    pub(crate) fn new(input: &ScanInput, request: &ScanRequest) -> Option<Self> {
+        let topk = request.time_topk?;
+        if topk.fetch == 0 || !request_preserves_rows(request) {
+            return None;
+        }
+        let filters = AggrFilters::new(input.region_metadata(), &request.filters)?;
+        let decision = TermDecision::new(input, request)?;
+        let files: HashSet<_> = decision
+            .files()
+            .iter()
+            .filter(|file| {
+                let (start, end) = file.time_range();
+                start <= end && rows_satisfy_filters(input, &filters, file)
+            })
+            .map(|file| file.file_id().file_id())
+            .collect();
+        if files.is_empty() {
+            return None;
+        }
+        Some(Self {
+            decision,
+            files,
+            fetch: topk.fetch,
+            descending: topk.descending,
+        })
+    }
+
+    /// Returns the proven rows of `file`, or `None` if it isn't narrowed.
+    pub(crate) async fn rows(&self, file: &FileHandle) -> Option<Arc<RoaringBitmap>> {
+        if !self.files.contains(&file.file_id().file_id()) {
+            return None;
+        }
+        self.decision.rows(file).await
+    }
+}
+
+/// The part of a term selection a scan input reads.
+pub(crate) enum TermRole {
+    /// Reads only the proven rows of proven files.
+    Proven(Arc<TermDecision>),
+    /// Reads every source except the proven files.
+    Residual(Arc<TermDecision>),
+}
+
+/// Returns the column of the term filters whose rows `request` asks to select.
+pub(crate) fn term_column(metadata: &RegionMetadata, request: &ScanRequest) -> Option<ColumnId> {
+    // A row selector or limit applies to each branch on its own.
+    if !request.select_term_rows
+        || request.series_row_selector.is_some()
+        || request.limit.is_some()
+        || request.sst_min_sequence.is_some()
+    {
+        return None;
+    }
+    let terms = AggrFilters::new(metadata, &request.filters)?.terms?;
+    Some(metadata.column_by_name(&terms.column)?.column_id)
+}
+
+/// Returns the conjuncts of `filters` other than the term filters that
+/// postings answer.
+pub(crate) fn without_term_filters(filters: &[Expr]) -> Vec<Expr> {
+    let mut conjuncts = Vec::new();
+    for expr in filters {
+        split_and(expr, &mut conjuncts);
+    }
+    conjuncts
+        .into_iter()
+        .filter(|expr| term_leaf(expr).is_none())
+        .cloned()
+        .collect()
 }
 
 /// Whether `request` asks for a row count that term postings can answer.
@@ -532,14 +716,10 @@ fn classify(
         if !range.intersects(&TimestampRange::new_inclusive(Some(start), Some(end))) {
             continue;
         }
-        let candidate = range.contains(&start)
-            && range.contains(&end)
-            // Zero is unknown in legacy manifests.
-            && file.num_rows() > 0
+        // Zero is unknown in legacy manifests.
+        let candidate = file.num_rows() > 0
             && (input.append_mode || file.num_rows() == 1 || file.dedup_marker_trusted())
-            && input.file_time_bounds_fit(file)
-            && (input.region_partition_expr.is_none() || input.should_skip_region_partition(file))
-            && filters.covers(file);
+            && rows_satisfy_filters(input, &filters, file);
         if !candidate && !allow_partial {
             return None;
         }
