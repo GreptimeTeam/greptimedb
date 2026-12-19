@@ -128,7 +128,9 @@ use crate::error::{
 use crate::expr_helper::{self, RepartitionRequest, RepartitionSource};
 use crate::statement::StatementExecutor;
 pub use crate::statement::partition::parse_partitions;
-use crate::statement::partition::{create_partitions_stmt, prepare_table_partitions};
+use crate::statement::partition::{
+    catalog_columns, create_partitions_stmt, prepare_table_partitions, validate_logical_create,
+};
 use crate::utils::{to_executor_context, to_executor_context_with_origin_frontend};
 
 /// Options shared by SQL DDL submission paths.
@@ -479,6 +481,7 @@ impl StatementExecutor {
         ctx: &QueryContextRef,
     ) -> Result<()> {
         ensure_table_definition_writable(&expr.schema_name, &expr.table_name)?;
+        validate_logical_create(expr)?;
         if let Some(partitions) = partitions
             && !partitions.exprs.is_empty()
         {
@@ -522,23 +525,17 @@ impl StatementExecutor {
             .map(|v| v.into_inner());
 
         let quote_style = ctx.quote_style();
-        let mut create_stmt =
-            create_table_stmt(&table_ref.table_info(), schema_options, quote_style)
-                .context(error::ParseQuerySnafu)?;
+        let mut table_info = table_ref.table_info();
+        let partitions = create_partitions_stmt(&mut table_info, &partition_info.partitions)?
+            .filter(|p| !p.column_list.is_empty())
+            .map(|mut p| {
+                p.set_quote(quote_style);
+                p
+            });
+        let mut create_stmt = create_table_stmt(&table_info, schema_options, quote_style)
+            .context(error::ParseQuerySnafu)?;
         create_stmt.name = stmt.table_name;
         create_stmt.if_not_exists = stmt.if_not_exists;
-
-        let table_info = table_ref.table_info();
-        let partitions = create_partitions_stmt(&table_info, &partition_info.partitions)?.and_then(
-            |mut partitions| {
-                if !partitions.column_list.is_empty() {
-                    partitions.set_quote(quote_style);
-                    Some(partitions)
-                } else {
-                    None
-                }
-            },
-        );
 
         let create_expr = &mut expr_helper::create_to_expr(&create_stmt, &ctx)?;
         self.create_table_inner(create_expr, partitions, ctx, TriggerReason::Manual)
@@ -2849,9 +2846,15 @@ pub fn create_table_info(
     }
 
     let next_column_id = column_schemas.len() as u32;
+    if let Some(columns) = catalog_columns(create_table, &partition_columns) {
+        for column in columns {
+            column_name_to_index_map.insert(column.name.clone(), column_schemas.len());
+            column_schemas.push(column);
+        }
+    }
     let schema = Arc::new(Schema::try_new(column_schemas).context(ConvertSchemaSnafu)?);
 
-    let primary_key_indices = create_table
+    let mut primary_key_indices = create_table
         .primary_keys
         .iter()
         .map(|name| {
@@ -2871,6 +2874,8 @@ pub fn create_table_info(
                 .context(ColumnNotFoundSnafu { msg: col_name })
         })
         .collect::<Result<Vec<_>>>()?;
+
+    primary_key_indices.extend(create_table.column_defs.len()..schema.column_schemas().len());
 
     let mut table_options = TableOptions::try_from_iter(&create_table.table_options)
         .context(UnrecognizedTableOptionSnafu)?;
@@ -3324,7 +3329,8 @@ mod test {
     use sql::parser::{ParseOptions, ParserContext};
     use sql::statements::statement::Statement;
     use sqlparser::parser::Parser;
-    use table::requests::REPARTITION_COLUMN_HINT_KEY;
+    use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
+    use table::requests::{METRIC_TABLE_PARTITIONS_KEY, REPARTITION_COLUMN_HINT_KEY};
 
     use super::*;
     use crate::expr_helper;
@@ -4358,6 +4364,50 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
             }
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn test_metric_table_partitions() {
+        let ctx = QueryContext::arc();
+        let create = |value: &str| {
+            create_expr_from_sql(&format!(
+                "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
+             ENGINE=metric WITH (physical_metric_table='true', metric_table_partitions='{value}')"
+            ))
+        };
+        let mut expr = create("2");
+        let (rules, info) = prepare_table_partitions(&mut expr, None, &ctx).unwrap();
+        let hash = Operand::IcebergHash(IcebergHash::new(DATA_SCHEMA_TABLE_ID_COLUMN_NAME));
+        assert_eq!(
+            rules,
+            [
+                hash.clone().lt(Value::Int32(0)),
+                hash.gt_eq(Value::Int32(0))
+            ]
+        );
+        assert_eq!(info.meta.partition_key_indices, [2, 3]);
+        assert_eq!(expr.column_defs.len(), 2);
+        assert!(!expr.table_options.contains_key(METRIC_TABLE_PARTITIONS_KEY));
+        assert!(
+            !info
+                .meta
+                .options
+                .extra_options
+                .contains_key(METRIC_TABLE_PARTITIONS_KEY)
+        );
+
+        for value in ["-1", "abc", "0", "1", "1025"] {
+            assert!(prepare_table_partitions(&mut create(value), None, &ctx).is_err());
+        }
+        let explicit = Partitions {
+            column_list: vec![Ident::new("ts")],
+            exprs: vec![],
+        };
+        assert!(prepare_table_partitions(&mut create("2"), Some(explicit), &ctx).is_err());
+        let mut ordinary = create_expr_from_sql(
+            "CREATE TABLE t (ts TIMESTAMP TIME INDEX) WITH (metric_table_partitions='4')",
+        );
+        assert!(prepare_table_partitions(&mut ordinary, None, &ctx).is_err());
     }
 
     #[test]

@@ -487,7 +487,7 @@ fn into_hashed_scalar(
 
 /// Returns the `n - 1` equal-width breakpoints of `buckets` over `INT32`,
 /// following `bi = i32::MIN + floor(i * 2^32 / n)`.
-fn equal_split_breakpoints(name: &str, buckets: i64) -> datafusion_common::Result<Vec<i32>> {
+pub fn equal_split_breakpoints(name: &str, buckets: i64) -> datafusion_common::Result<Vec<i32>> {
     if !(2..=MAX_BUCKETS).contains(&buckets) {
         return Err(DataFusionError::Execution(format!(
             "{name} expects a bucket count in [2, {MAX_BUCKETS}], got {buckets}"
