@@ -34,29 +34,18 @@ pub(crate) struct AlreadySettled;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use = "the completion result must be handled"]
 pub(crate) enum CompletionWait {
-    /// A terminal settlement was published before the completion deadline.
-    ///
-    /// The actual outcome must be read from the contained settlement. A
-    /// [`FinalSettlement::Applied`] result means the replay was confirmed
-    /// applied. [`FinalSettlement::IssueUnknown`] does not mean the write was
-    /// definitely not applied. [`FinalSettlement::ReplayNotSent`] means the
-    /// queue submitted no replay; it does not mean the first-round attempt was
-    /// unsubmitted or not applied.
+    /// The terminal settlement published before this wait's completion deadline.
     Settled(FinalSettlement),
-    /// The completion deadline passed without a settlement published before it.
-    /// The record is not cancelled or settled by this result.
+    /// This wait timed out.
     Timeout,
 }
 
 /// Keeps one observer attached to a record's completion state.
 ///
-/// Settlement is published once by the queue owner; a handle only observes it.
-/// It never cancels or settles the record. The handle is not `Clone`: multiple
-/// concurrent waiters share one handle by reference, or through an `Arc`.
-///
-/// The handle retains the completion entry, which owns the completion charge
-/// and the record-slot charge. It does not retain the record or its payload
-/// charge.
+/// A handle only observes settlement and never publishes, cancels or changes the
+/// record. It is not `Clone`: multiple concurrent waiters share one handle by
+/// reference, or through an `Arc`. The handle retains the entry through
+/// `Arc<CompletionEntry>`; it does not retain the record or its payload charge.
 pub(crate) struct CompletionHandle {
     entry: Arc<CompletionEntry>,
 }
@@ -64,9 +53,8 @@ pub(crate) struct CompletionHandle {
 /// The completion state shared by the queue owner and every observer of one
 /// record.
 ///
-/// Settlement is published once; waiters only observe it. The entry owns both
-/// the completion charge and the record-slot charge, so they are released
-/// together when the last owner of the entry is dropped.
+/// The entry owns the completion charge and the record-slot charge and releases
+/// them when its last owner is dropped.
 pub(crate) struct CompletionEntry {
     state: Mutex<Option<CompletionState>>,
     notify: Notify,
@@ -188,25 +176,14 @@ impl CompletionHandle {
         Self { entry }
     }
 
-    /// Waits for the record's settlement without cancelling the record.
+    /// Waits for the record's terminal settlement without publishing or changing
+    /// it.
     ///
-    /// `completion_deadline` is judged by settlement publication time, not by
-    /// RPC response arrival. A terminal [`FinalSettlement`] becomes visible to
-    /// waiters only once it is published in the record's completion entry; an
-    /// RPC response that returned earlier does not complete this wait. Only a
-    /// settlement published strictly before `completion_deadline` counts as
-    /// timely.
-    ///
-    /// This deadline is independent of the record's retry deadline. The retry
-    /// deadline only gates authorization of new replay attempts: crossing it
-    /// does not cancel the record, invalidate an already-authorized RPC, or
-    /// stop this wait. This deadline only classifies observation of the
-    /// terminal settlement.
+    /// The `completion_deadline` parameter and returned [`CompletionWait`] follow
+    /// the [completion contract](crate::write_queue#completion).
     ///
     /// Both the notification and the timer arm re-check the entry, so whichever
     /// arm wakes first cannot discard an already published settlement.
-    /// [`CompletionWait::Timeout`] does not cancel or settle the record; a
-    /// later wait can still observe its settlement.
     pub(crate) async fn wait(&self, completion_deadline: Instant) -> CompletionWait {
         loop {
             let notified = self.entry.notify.notified();
@@ -240,9 +217,9 @@ mod tests {
     use super::*;
     use crate::write_queue::ledger::{MemoryBudget, ReservedComponents};
 
-    struct CountingWaker(AtomicBool);
+    struct WakeFlag(AtomicBool);
 
-    impl Wake for CountingWaker {
+    impl Wake for WakeFlag {
         fn wake(self: Arc<Self>) {
             self.0.store(true, Ordering::SeqCst);
         }
@@ -429,7 +406,7 @@ mod tests {
         // Far enough ahead that the first poll cannot see an already-passed
         // deadline, and short enough to keep the test fast.
         let deadline = Instant::now() + Duration::from_secs(1);
-        let wake_flag = Arc::new(CountingWaker(AtomicBool::new(false)));
+        let wake_flag = Arc::new(WakeFlag(AtomicBool::new(false)));
         let waker = Waker::from(Arc::clone(&wake_flag));
 
         // Nothing is settled and the deadline is still in the future, so the
@@ -470,7 +447,7 @@ mod tests {
         let budget = MemoryBudget::new(u64::MAX, 4);
         let (entry, handle) = completion_entry(&budget);
         let deadline = Instant::now() + Duration::from_secs(60);
-        let wake_flag = Arc::new(CountingWaker(AtomicBool::new(false)));
+        let wake_flag = Arc::new(WakeFlag(AtomicBool::new(false)));
         let waker = Waker::from(Arc::clone(&wake_flag));
 
         let mut wait = Box::pin(handle.wait(deadline));
@@ -492,7 +469,7 @@ mod tests {
         let budget = MemoryBudget::new(u64::MAX, 4);
         let (entry, handle) = completion_entry(&budget);
         let deadline = Instant::now() + Duration::from_secs(60);
-        let wake_flag = Arc::new(CountingWaker(AtomicBool::new(false)));
+        let wake_flag = Arc::new(WakeFlag(AtomicBool::new(false)));
         let waker = Waker::from(Arc::clone(&wake_flag));
 
         let mut wait = Box::pin(handle.wait(deadline));
@@ -519,8 +496,8 @@ mod tests {
         let second_handle = CompletionHandle::new(Arc::clone(&entry));
         let deadline = Instant::now() + Duration::from_secs(60);
 
-        let first_flag = Arc::new(CountingWaker(AtomicBool::new(false)));
-        let second_flag = Arc::new(CountingWaker(AtomicBool::new(false)));
+        let first_flag = Arc::new(WakeFlag(AtomicBool::new(false)));
+        let second_flag = Arc::new(WakeFlag(AtomicBool::new(false)));
         let first_waker = Waker::from(Arc::clone(&first_flag));
         let second_waker = Waker::from(Arc::clone(&second_flag));
 
@@ -563,7 +540,7 @@ mod tests {
         let budget = MemoryBudget::new(u64::MAX, 4);
         let (entry, handle) = completion_entry(&budget);
         let deadline = Instant::now() + Duration::from_secs(60);
-        let wake_flag = Arc::new(CountingWaker(AtomicBool::new(false)));
+        let wake_flag = Arc::new(WakeFlag(AtomicBool::new(false)));
         let waker = Waker::from(Arc::clone(&wake_flag));
 
         let mut wait = Box::pin(handle.wait(deadline));
