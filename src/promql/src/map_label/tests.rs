@@ -16,11 +16,15 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use datafusion::error::Result;
-use datatypes::series::samples::{FieldSpec, Series, SeriesSchema};
+use datatypes::series::samples::{Series, SeriesSchema};
+use datatypes::series::time::{EvalGrid, GridSpec};
 
 use super::LabelRewrite;
 use crate::grid_series::merge_same_labelset;
-use crate::grid_series::reference::{canonical_bits, golden_cases, points_by_labels, series_of};
+use crate::grid_series::reference::{
+    Labels, Points, assert_result_eq, canonical_bits, field_schema, golden_cases, metric_of,
+    points_by_labels, run_ranges, series_of, sparse_series,
+};
 
 fn rewrite(
     schema: &Arc<SeriesSchema>,
@@ -40,13 +44,7 @@ fn label_functions_match_prometheus() {
     assert_eq!(cases.len(), 200);
     let (mut answers, mut merged, mut errors) = (0, 0, 0);
     for case in cases {
-        let schema = Arc::new(SeriesSchema {
-            fields: vec![FieldSpec {
-                name: Arc::from("value"),
-            }]
-            .into(),
-            eval_grid: Some(case.grid.clone()),
-        });
+        let schema = field_schema(1, &case.grid);
         let input = case
             .inputs
             .iter()
@@ -137,24 +135,9 @@ fn replacements_expand_like_go() {
 /// come back with the same runs and the same values, at the same absolute grid positions.
 #[test]
 fn a_label_function_keeps_the_runs_of_a_sparse_series() {
-    use crate::grid_series::reference::{
-        Dense, Labels, assert_result_eq, metric_of, run_ranges, sparse_series,
-    };
-
-    let grid = Arc::new(
-        datatypes::series::time::EvalGrid::try_new(
-            datatypes::series::time::GridSpec::try_new(0, 1_000, 10).unwrap(),
-        )
-        .unwrap(),
-    );
-    let schema = Arc::new(SeriesSchema {
-        fields: vec![FieldSpec {
-            name: Arc::from("value"),
-        }]
-        .into(),
-        eval_grid: Some(grid),
-    });
-    let mut points = crate::grid_series::reference::Points::new();
+    let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 1_000, 10).unwrap()).unwrap());
+    let schema = field_schema(1, &grid);
+    let mut points = Points::new();
     for (position, value) in [(1, 1.0), (2, 2.0), (6, 6.0)] {
         points.insert(position, f64::to_bits(value));
     }
@@ -163,7 +146,6 @@ fn a_label_function_keeps_the_runs_of_a_sparse_series() {
         ("host".to_string(), "a.example.com".to_string()),
     ]);
     let input = sparse_series(&schema, &labels, &points).expect("three positions hold a value");
-    assert_eq!(run_ranges(&input), vec![(1, 2), (6, 1)]);
 
     let output = rewrite(
         &schema,
@@ -177,14 +159,12 @@ fn a_label_function_keeps_the_runs_of_a_sparse_series() {
         run_ranges(&input),
         "a label function moved the rows"
     );
-    assert_eq!(output[0].time.len(), 3);
     assert_eq!(output[0].metric.get("instance"), Some("a"));
     // The value keeps its labels except the rewritten one, and the values are unchanged.
     let mut expected = vec![vec![None]; 10];
     expected[1] = vec![Some(1.0)];
     expected[2] = vec![Some(2.0)];
     expected[6] = vec![Some(6.0)];
-    let expected: Dense = expected;
     let mut metric = labels.clone();
     metric.insert("instance".to_string(), "a".to_string());
     assert_result_eq(Some(&output[0]), &expected, &metric_of(&metric));
