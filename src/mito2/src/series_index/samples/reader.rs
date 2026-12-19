@@ -1858,7 +1858,7 @@ const MAX_READ_BYTES: u64 = 256 * 1024;
 /// to amortize remote reads across skipped chunks. The window still caps bytes
 /// fetched. Filtered scans and single-block retries keep the smaller gap.
 fn prefetch_gap(request: &SamplesReadRequest, manifest: &Manifest) -> u64 {
-    if request.keys.is_some() || request.table_id.is_some() {
+    if request.selection.ids().is_some() || request.table_id.is_some() {
         return MAX_READ_GAP;
     }
     if (request.start.is_some() || request.end.is_some())

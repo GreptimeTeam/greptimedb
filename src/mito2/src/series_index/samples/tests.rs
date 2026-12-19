@@ -2977,13 +2977,8 @@ async fn projected_prefetch_merges_across_values_only_for_full_scans() {
     partial.end = Some(1023);
     let mut table = all.clone();
     table.table_id = Some(1);
-    let mut keys = all.clone();
-    keys.keys = Some(Arc::new(
-        [0, 3]
-            .into_iter()
-            .map(|id| exact(&m, &["a", "b"], 1, id))
-            .collect(),
-    ));
+    let mut selected = all.clone();
+    selected.selection = select_ids(1, [0, 3]);
     let first_read_size = async |req, series: usize, points: i64| {
         reads.lock().unwrap().clear();
         let batches = reader
@@ -3010,7 +3005,7 @@ async fn projected_prefetch_merges_across_values_only_for_full_scans() {
     // scan reaches the next block in that same physical read.
     let selective_size = first_read_size(table, 4, 1024).await;
     for (req, series, points, coalesced) in [
-        (keys, 2, 1024, false),
+        (selected, 2, 1024, false),
         (partial, 4, 1023, false),
         (all, 4, 1024, true),
         (bounded, 4, 1024, true),
