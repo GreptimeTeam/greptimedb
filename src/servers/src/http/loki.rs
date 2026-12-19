@@ -314,7 +314,7 @@ struct LokiJsonParser {
 
 struct JsonStreamParser {
     stream_index: usize,
-    lines: std::iter::Enumerate<std::vec::IntoIter<VrlValue>>,
+    lines: std::vec::IntoIter<(usize, VrlValue)>,
     labels: BTreeMap<String, String>,
 }
 
@@ -385,24 +385,26 @@ fn parse_json_stream(stream_index: usize, stream: VrlValue) -> Result<JsonStream
             VrlValue::Float(value) => value.to_string(),
             VrlValue::Boolean(value) => value.to_string(),
             VrlValue::Null => "null".to_string(),
-            VrlValue::Object(_) | VrlValue::Array(_) => {
+            // serde_json never yields other value kinds (e.g. Timestamp or Regex).
+            _ => {
                 return invalid_loki_payload(format!(
                     "stream {stream_index} label `{key}` value is an object or array"
-                ));
-            }
-            value => {
-                return invalid_loki_payload(format!(
-                    "stream {stream_index} label `{key}` value has unsupported type {}",
-                    value.kind_str()
                 ));
             }
         };
         labels.insert(key, value);
     }
 
+    // Loki skips null entries inside `values`; keep the original line indices.
+    let lines = lines
+        .into_iter()
+        .enumerate()
+        .filter(|(_, line)| !matches!(line, VrlValue::Null))
+        .collect::<Vec<_>>();
+
     Ok(JsonStreamParser {
         stream_index,
-        lines: lines.into_iter().enumerate(),
+        lines: lines.into_iter(),
         labels,
     })
 }
@@ -418,11 +420,6 @@ fn parse_json_line(
             "stream {stream_index} line {line_index} is not an array"
         ));
     };
-    if line.len() < 2 {
-        return invalid_loki_payload(format!(
-            "stream {stream_index} line {line_index} has fewer than two elements"
-        ));
-    }
     let mut line: VecDeque<VrlValue> = line.into();
 
     let Some(ts_value) = line.pop_front() else {
@@ -1277,7 +1274,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_json_parser_treats_missing_or_null_values_as_empty() {
-        let cases: [(&str, &[u8]); 2] = [
+        let cases: [(&str, &[u8]); 3] = [
             (
                 "missing values",
                 br#"{"streams":[{"stream":{"job":"empty"}},{"stream":{"job":"api"},"values":[["1700000000000000000","valid"]]}]}"#,
@@ -1285,6 +1282,10 @@ mod tests {
             (
                 "null values",
                 br#"{"streams":[{"stream":{"job":"empty"},"values":null},{"stream":{"job":"api"},"values":[["1700000000000000000","valid"]]}]}"#,
+            ),
+            (
+                "null entries inside values",
+                br#"{"streams":[{"stream":{"job":"api"},"values":[null,["1700000000000000000","valid"]]}]}"#,
             ),
         ];
 

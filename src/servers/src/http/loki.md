@@ -39,7 +39,8 @@ protobuf entries    -> LokiMiddleItem<Vec<LabelPairAdapter>>
 Malformed inner streams or entries reject the push request with an invalid-argument
 error naming the bad stream and line or entry. The parsers yield `Result` items
 lazily, so conversion stops at the first malformed item before dispatch. A missing
-or null JSON `values` field carries no lines and produces an empty stream. JSON
+or null JSON `values` field carries no lines and produces an empty stream, and
+null entries inside `values` are skipped like in Loki. JSON
 number, boolean, and null label values are stored as their scalar text, while
 object and array label values reject the request. A present structured-metadata
 element must be an object. Invalid top-level payloads, unsupported content types,
