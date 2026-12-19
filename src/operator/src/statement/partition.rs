@@ -14,6 +14,8 @@
 
 //! Partition rules shared by CREATE TABLE, CREATE TABLE LIKE and SHOW CREATE TABLE.
 
+mod metric;
+
 use std::collections::HashMap;
 
 use api::helper::ColumnDataTypeWrapper;
@@ -26,8 +28,9 @@ use session::context::QueryContextRef;
 use snafu::{ResultExt, ensure};
 use sql::statements::create::Partitions;
 use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
-use table::metadata::TableInfo;
+use table::metadata::{TableInfo, TableInfoRef};
 
+pub(crate) use self::metric::{catalog_columns, validate_logical_create};
 use crate::error::{
     ColumnDataTypeSnafu, InvalidPartitionColumnsSnafu, InvalidPartitionSnafu, Result,
 };
@@ -40,6 +43,9 @@ pub(crate) fn prepare_table_partitions(
     partitions: Option<Partitions>,
     ctx: &QueryContextRef,
 ) -> Result<(Vec<PartitionExpr>, TableInfo)> {
+    if let Some(metric) = metric::expand(create, partitions.as_ref())? {
+        return Ok((metric.expressions, create_table_info(create, metric.keys)?));
+    }
     let (exprs, columns) = parse_partitions(create, partitions, ctx)?;
     validate_new_table_partition_columns(create, &columns)?;
     let table_info = create_table_info(create, columns)?;
@@ -78,10 +84,14 @@ pub fn parse_partitions(
 }
 
 pub(crate) fn create_partitions_stmt(
-    table_info: &TableInfo,
+    table_info: &mut TableInfoRef,
     partitions: &[PartitionInfoWithVersion],
 ) -> Result<Option<Partitions>> {
     if partitions.is_empty() {
+        return Ok(None);
+    }
+
+    if metric::restore_shorthand(table_info, partitions) {
         return Ok(None);
     }
 

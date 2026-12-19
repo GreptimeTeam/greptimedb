@@ -179,7 +179,7 @@ impl StatementExecutor {
                 table_name: &table_name.table_name,
             })?;
 
-        let partitions = create_partitions_stmt(&table_info, &partition_info.partitions)?;
+        let partitions = create_partitions_stmt(&mut table_info, &partition_info.partitions)?;
 
         query::sql::show_create_table(table_info, schema_options, partitions, query_ctx)
             .context(ExecuteStatementSnafu)
