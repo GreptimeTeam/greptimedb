@@ -211,8 +211,8 @@ fn map_kernels_match_prometheus() {
         ("cmp", 34),
         ("arith_series", 35),
         ("cmp_series", 33),
-        ("scalar_arith", 10),
-        ("scalar_cmp", 7),
+        ("scalar_arith", 28),
+        ("scalar_cmp", 24),
     ] {
         let count = matched.get(kind).copied().unwrap_or_default();
         assert!(count >= floor, "{kind}: {count} < {floor}");
