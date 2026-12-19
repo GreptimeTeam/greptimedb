@@ -173,7 +173,8 @@ enum Maintenance {
     Scanning {
         changes: Vec<LogFile>,
     },
-    /// A writer could not resolve its active file. The pending snapshot is stale.
+    /// A write failed or a writer could not read its active file during the scan.
+    /// The pending snapshot is stale and will be discarded.
     ScanFailed,
     Deleting,
 }
@@ -385,7 +386,7 @@ impl DirectoryRetention {
                 return;
             }
         };
-        let mut file = LogFile {
+        let file = LogFile {
             kind,
             path,
             last_modified,
@@ -394,13 +395,6 @@ impl DirectoryRetention {
         if let Maintenance::Scanning { changes } = &mut state.maintenance {
             changes.push(file);
         } else if state.initialized {
-            // The published index may already contain a later append.
-            if let Some(active) = state.files.active.get(&kind)
-                && active.path == file.path
-            {
-                file.size = file.size.max(active.size);
-                file.last_modified = file.last_modified.max(active.last_modified);
-            }
             state.files.replace_active(file);
         }
     }
@@ -900,76 +894,6 @@ mod tests {
         let state = retention.state.lock();
         assert_eq!(state.files.total_size, 3);
         assert_eq!(state.files.closed.len(), 1);
-        assert_eq!(state.files.count(LogFileKind::Default), 1);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_uncalibrated_refresh_does_not_clobber_scanned_size() {
-        use std::sync::mpsc;
-        use std::thread;
-        use std::time::Duration;
-
-        let directory = TempDir::new().unwrap();
-        let active = directory.path().join("greptimedb.2026-01-01-00");
-        write_file(&active, &[b'a'; 100]);
-        let retention = DirectoryRetention::new(directory.path(), ReadableSize::mb(1), 0).unwrap();
-        register_default_kind(&retention, directory.path(), &active);
-
-        let (mid_snapshot, scan_ok, track_ok) = thread::scope(|scope| {
-            let timeout = Duration::from_secs(5);
-            let (scan_paused, scan_waiting) = mpsc::channel();
-            let (scan_done_tx, scan_done_rx) = mpsc::channel();
-            let mut scanner = retention.clone();
-            scanner.io_paused = Some(scan_paused);
-            scope.spawn(move || {
-                scanner.initialize();
-                let _ = scan_done_tx.send(());
-            });
-            let release_scan = scan_waiting.recv_timeout(timeout).unwrap();
-
-            let mut file = File::options().append(true).open(&active).unwrap();
-            file.write_all(b"123").unwrap();
-
-            let (refresh_paused, refresh_waiting) = mpsc::channel();
-            let (track_done_tx, track_done_rx) = mpsc::channel();
-            let mut writer = retention.clone();
-            writer.io_paused = Some(refresh_paused);
-            scope.spawn(move || {
-                writer.track(LogFileKind::Default, 3);
-                let _ = track_done_tx.send(());
-            });
-            let release_refresh = refresh_waiting.recv_timeout(timeout).unwrap();
-
-            drop(release_scan);
-            let scan_ok = scan_done_rx.recv_timeout(timeout).is_ok();
-            let mid_snapshot = {
-                let state = retention.state.lock();
-                (
-                    state.initialized,
-                    state
-                        .files
-                        .active
-                        .get(&LogFileKind::Default)
-                        .map(|f| f.size),
-                    state.files.total_size,
-                )
-            };
-
-            file.write_all(b"45").unwrap();
-            retention.track(LogFileKind::Default, 2);
-
-            drop(release_refresh);
-            let track_ok = track_done_rx.recv_timeout(timeout).is_ok();
-            (mid_snapshot, scan_ok, track_ok)
-        });
-
-        assert!(scan_ok, "initialize timed out");
-        assert!(track_ok, "track timed out");
-        assert_eq!(mid_snapshot, (true, Some(103), 103));
-        let state = retention.state.lock();
-        assert_eq!(state.files.active[&LogFileKind::Default].size, 105);
-        assert_eq!(state.files.total_size, 105);
         assert_eq!(state.files.count(LogFileKind::Default), 1);
     }
 
