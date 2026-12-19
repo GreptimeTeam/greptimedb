@@ -82,6 +82,7 @@ use crate::memtable::{MemtableRange, RangesOptions};
 use crate::metrics::READ_SST_COUNT;
 use crate::read::compat::{self, FlatCompatBatch};
 use crate::read::flat_projection::FlatProjectionMapper;
+use crate::read::key_order::KeyOrderedRanges;
 use crate::read::range::{FileRangeBuilder, MemRangeBuilder, RangeMeta, RowGroupIndex};
 use crate::read::range_cache::{ScanRequestFingerprint, implied_time_range_from_exprs};
 use crate::read::read_columns::ReadColumns;
@@ -460,7 +461,12 @@ impl ScanRegion {
     /// Scan sequentially.
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id()))]
     pub(crate) async fn seq_scan(self) -> Result<SeqScan> {
+        let by_key = self.request.read_policy == ScanReadPolicy::BulkOnce
+            && self.request.distribution.is_none();
         let input = self.scan_input().await?;
+        if by_key && let Some(order) = KeyOrderedRanges::try_new(&input).await? {
+            return Ok(SeqScan::with_key_ordered_ranges(input, order));
+        }
         Ok(SeqScan::new(input))
     }
 

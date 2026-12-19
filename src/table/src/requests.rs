@@ -33,8 +33,8 @@ use serde::{Deserialize, Serialize};
 pub use store_api::metric_engine_consts::LOGICAL_TABLE_METADATA_KEY;
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
-    MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING, PHYSICAL_TABLE_METADATA_KEY,
-    PRIMARY_KEY_ENCODING, is_metric_engine_option_key,
+    MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING, METRIC_INTERNAL_KLL_KEY,
+    PHYSICAL_TABLE_METADATA_KEY, PRIMARY_KEY_ENCODING, is_metric_engine_option_key,
 };
 #[cfg(feature = "enterprise")]
 pub use store_api::mito_engine_options::SketchWindow;
@@ -52,8 +52,8 @@ pub use store_api::region_request::{SetIndexOption, UnsetIndexOption};
 use store_api::region_request::{SetRegionOption, UnsetRegionOption};
 
 use crate::error::{
-    ConflictingTableOptionsSnafu, ParseTableOptionSnafu, PhysicalTableOptionSnafu, Result,
-    UnsupportedSnafu,
+    ConflictingTableOptionsSnafu, ParseTableOptionSnafu, PhysicalTableOptionSnafu,
+    ReservedTableOptionSnafu, Result, UnsupportedSnafu,
 };
 use crate::metadata::{TableId, TableVersion};
 
@@ -257,8 +257,17 @@ pub fn validate_database_option_value(
     }
 }
 
+/// Region request markers that must never be accepted as table options.
+fn is_reserved_table_option(key: &str) -> bool {
+    matches!(key, METRIC_INTERNAL_KLL_KEY)
+}
+
 /// Returns true if the `key` is a valid key for any engine or storage.
 pub fn validate_table_option(key: &str) -> bool {
+    if is_reserved_table_option(key) {
+        return false;
+    }
+
     if is_supported_in_s3(key) {
         return true;
     }
@@ -338,6 +347,12 @@ impl TableOptions {
             .into_iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
+
+        // Direct gRPC CREATE bypasses the SQL allowlist. Keep accepting unknown
+        // extension options, but never forward internal markers from clients.
+        if let Some(key) = kvs.keys().find(|key| is_reserved_table_option(key)) {
+            return ReservedTableOptionSnafu { key }.fail();
+        }
 
         if kvs.contains_key(SKETCH_TIME_WINDOW) && !validate_table_option(SKETCH_TIME_WINDOW) {
             return UnsupportedSnafu {
@@ -1171,6 +1186,18 @@ mod tests {
         assert!(validate_database_option(INGEST_ROWS_RATE_LIMIT_KEY));
         assert!(validate_database_option("ingest_rows_rate_limit"));
         assert!(!validate_database_option("foo"));
+    }
+
+    #[test]
+    fn test_reserved_table_options() {
+        assert!(!validate_table_option(METRIC_INTERNAL_KLL_KEY));
+        let err = TableOptions::try_from_iter([(METRIC_INTERNAL_KLL_KEY, "")]).unwrap_err();
+        assert!(
+            matches!(err, crate::error::Error::ReservedTableOption { key, .. } if key == METRIC_INTERNAL_KLL_KEY)
+        );
+
+        let options = TableOptions::try_from_iter([("extension.key", "value")]).unwrap();
+        assert_eq!(options.extra_options["extension.key"], "value");
     }
 
     #[test]

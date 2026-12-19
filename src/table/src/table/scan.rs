@@ -74,7 +74,8 @@ use store_api::metric_engine_consts::{
 };
 use store_api::region_engine::{
     BoundTag, ExactValueStat, MetadataAggrStats, PartitionRange, PrepareRequest, QueryScanContext,
-    RawLabelSource, RawSeriesStream, RegionScannerRef, SendableRawSeriesStream, TimeRangeRows,
+    RawLabelSource, RawSeriesStream, RegionScannerRef, SendableRawSeriesStream, TableScanProgress,
+    TimeRangeRows,
 };
 use store_api::storage::{ColumnId, ScanRequest, TimeSeriesDistribution};
 
@@ -367,6 +368,12 @@ impl RegionScanExec {
     pub fn get_uncollapsed_partition_ranges(&self) -> Vec<Vec<PartitionRange>> {
         let scanner = self.scanner.lock().unwrap();
         scanner.properties().partitions.clone()
+    }
+
+    /// Returns the progress of the scan if its ranges are numbered in key order.
+    pub fn table_progress(&self) -> Option<Arc<TableScanProgress>> {
+        let scanner = self.scanner.lock().unwrap();
+        scanner.properties().table_progress().cloned()
     }
 
     pub fn is_partition_set(&self) -> bool {

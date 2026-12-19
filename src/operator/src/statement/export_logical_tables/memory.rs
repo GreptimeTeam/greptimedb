@@ -562,6 +562,8 @@ struct ByteBudget {
     used: AtomicUsize,
     /// Serves waiting requests in order. Only its holder waits for `released`.
     queue: Mutex<()>,
+    /// Requests that are trying to get bytes or wait for them.
+    waiting: AtomicUsize,
     released: Notify,
 }
 
@@ -571,6 +573,7 @@ impl ByteBudget {
             capacity,
             used: AtomicUsize::new(0),
             queue: Mutex::new(()),
+            waiting: AtomicUsize::new(0),
             released: Notify::new(),
         })
     }
@@ -589,9 +592,17 @@ impl ByteBudget {
                 )
             }
         );
+        let mut charge = ByteCharge::empty(self);
+        // Callers spill when this has to wait, so it must not wait for its turn while
+        // there are free bytes that no other request needs. It counts as waiting before it
+        // tries, so that later requests queue for bytes that are released in between.
+        let (_waiting, is_first) = WaitingGuard::new(&self.waiting);
+        if is_first && charge.try_resize(bytes) {
+            check_cancelled(token)?;
+            return Ok(charge);
+        }
         let acquire = async {
             let _turn = self.queue.lock().await;
-            let mut charge = ByteCharge::empty(self);
             while !charge.try_resize(bytes) {
                 self.released.notified().await;
             }
@@ -634,6 +645,23 @@ impl ByteBudget {
     #[cfg(test)]
     fn in_use(&self) -> usize {
         self.used.load(Ordering::Acquire)
+    }
+}
+
+/// Counts a request until it ends or is cancelled.
+struct WaitingGuard<'a>(&'a AtomicUsize);
+
+impl<'a> WaitingGuard<'a> {
+    /// Also returns whether no other request is counted.
+    fn new(requests: &'a AtomicUsize) -> (Self, bool) {
+        let others = requests.fetch_add(1, Ordering::AcqRel);
+        (Self(requests), others == 0)
+    }
+}
+
+impl Drop for WaitingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -1106,6 +1134,62 @@ mod tests {
         let second = tokio::time::timeout(TIMEOUT, next).await.unwrap().unwrap();
         assert_eq!(memory.in_use().0, size);
         drop(second);
+        assert_eq!(memory.in_use().0, 0);
+    }
+
+    #[tokio::test]
+    async fn batches_wait_only_for_memory() {
+        let token = CancellationToken::new();
+        let size = batch_memory_size(&scan_batch(100));
+        let memory = memory(4 * size, 0, 1);
+        // Another export is being served.
+        let turn = memory.batches.queue.lock().await;
+        let first = futures::poll!(Box::pin(memory.admit_batch(size, &token)));
+        assert!(matches!(first, std::task::Poll::Ready(Ok(_))));
+        drop(turn);
+
+        // A small request must not overtake one that has too little memory.
+        let cancelled = CancellationToken::new();
+        let mut large = Box::pin(memory.admit_batch(4 * size, &cancelled));
+        assert!(futures::poll!(&mut large).is_pending());
+        let mut small = Box::pin(memory.admit_batch(size, &token));
+        assert!(futures::poll!(&mut small).is_pending());
+        cancelled.cancel();
+        assert!(large.await.is_err());
+        let small = tokio::time::timeout(TIMEOUT, small).await.unwrap().unwrap();
+        // The cancelled request does not keep later ones from being served at once.
+        let turn = memory.batches.queue.lock().await;
+        let next = futures::poll!(Box::pin(memory.admit_batch(size, &token)));
+        assert!(matches!(next, std::task::Poll::Ready(Ok(_))));
+        // A request that is counted but not in the queue yet keeps later ones from it.
+        let (waiting, _) = WaitingGuard::new(&memory.batches.waiting);
+        let mut late = Box::pin(memory.admit_batch(size, &token));
+        assert!(futures::poll!(&mut late).is_pending());
+        drop((waiting, late, turn, next, small, first));
+        assert_eq!(memory.in_use().0, 0);
+    }
+
+    #[tokio::test]
+    async fn batches_are_admitted_in_order() {
+        let token = CancellationToken::new();
+        let size = batch_memory_size(&scan_batch(100));
+        let memory = memory(4 * size, 0, 1);
+        let all = memory.admit_batch(4 * size, &token).await.unwrap();
+        let mut first = Box::pin(memory.admit_batch(size, &token));
+        assert!(futures::poll!(&mut first).is_pending());
+        let mut second = Box::pin(memory.admit_batch(3 * size, &token));
+        assert!(futures::poll!(&mut second).is_pending());
+        drop(all);
+        let first = first.await.unwrap();
+        // The second request has not seen the free bytes yet.
+        let mut late = Box::pin(memory.admit_batch(size, &token));
+        assert!(futures::poll!(&mut late).is_pending());
+        let second = tokio::time::timeout(TIMEOUT, second)
+            .await
+            .unwrap()
+            .unwrap();
+        drop((first, second));
+        drop(tokio::time::timeout(TIMEOUT, late).await.unwrap().unwrap());
         assert_eq!(memory.in_use().0, 0);
     }
 

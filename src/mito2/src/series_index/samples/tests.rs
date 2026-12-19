@@ -2931,6 +2931,91 @@ async fn boundary_blocks_fetch_remaining_columns_only_for_selected_rows() {
 }
 
 #[tokio::test]
+async fn projected_prefetch_merges_across_values_only_for_full_scans() {
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    let store = store();
+    let m = metadata();
+    let format = ColumnarSamplesFormat::default();
+    // Incompressible values separate consecutive timestamp chunks by more
+    // than the selective read gap.
+    let mut rng = StdRng::seed_from_u64(42);
+    let mut rows = Vec::new();
+    for id in 0..4 {
+        for ts in 0..1024 {
+            rows.push((1, id, ts, 1, 1, Some(rng.random())));
+        }
+    }
+    let handle = build(&format, &store, m.clone(), &[batch(&m, &rows, true)]).await;
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let reader = format
+        .reader(
+            store.layer(
+                MockLayerBuilder::default()
+                    .reader_factory(Arc::new(move |path, _, inner| {
+                        Box::new(RecordingRead {
+                            inner,
+                            path: path.into(),
+                            reads: observed.clone(),
+                        })
+                    }))
+                    .build()
+                    .unwrap(),
+            ),
+            handle,
+        )
+        .await
+        .unwrap();
+
+    let all = request(&["ts"]);
+    let mut bounded = all.clone();
+    bounded.start = Some(0);
+    bounded.end = Some(1024);
+    let mut partial = bounded.clone();
+    partial.end = Some(1023);
+    let mut table = all.clone();
+    table.table_id = Some(1);
+    let mut selected = all.clone();
+    selected.selection = select_ids(1, [0, 3]);
+    let first_read_size = async |req, series: usize, points: i64| {
+        reads.lock().unwrap().clear();
+        let batches = reader
+            .read(req)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), series);
+        for batch in batches {
+            let (times, _) =
+                datatypes::timestamp::timestamp_array_to_primitive(batch.column(0)).unwrap();
+            assert!(times.values().iter().copied().eq(0..points));
+        }
+        let reads = reads.lock().unwrap();
+        let first = reads
+            .iter()
+            .find(|(_, range)| range.offset() == HEADER_SIZE)
+            .unwrap();
+        first.1.size().unwrap()
+    };
+
+    // A selective read stops after the first timestamp chunk. A full
+    // scan reaches the next block in that same physical read.
+    let selective_size = first_read_size(table, 4, 1024).await;
+    for (req, series, points, coalesced) in [
+        (selected, 2, 1024, false),
+        (partial, 4, 1023, false),
+        (all, 4, 1024, true),
+        (bounded, 4, 1024, true),
+    ] {
+        let size = first_read_size(req, series, points).await;
+        assert_eq!(size > selective_size, coalesced);
+    }
+}
+
+#[tokio::test]
 async fn series_read_windows_are_bounded_and_gap_rows_are_not_returned() {
     let store = store();
     let m = metadata();
@@ -4321,4 +4406,79 @@ async fn collision_filter_applies_before_pair_statistics() {
     assert_eq!(samples.time_range.1.value(), 200);
     assert_eq!(samples.time_range, index.time_range);
     assert_eq!(index.num_series, 1);
+}
+
+#[tokio::test]
+async fn independent_windows_share_labels_across_sample_layouts() {
+    use crate::access_layer::{self, NarthexSeriesWriter};
+    use crate::test_util::{
+        TestEnv, sparse_metric_create_request, sst_util::new_flat_source_from_record_batches,
+    };
+    use common_recordbatch::RecordBatches;
+    use common_time::Timestamp;
+    use store_api::{
+        region_engine::RegionEngine, region_request::RegionRequest, storage::ScanRequest,
+    };
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(Default::default()).await;
+    let id = RegionId::new(1024, 0);
+    engine
+        .handle_request(
+            id,
+            RegionRequest::Create(sparse_metric_create_request("narthex")),
+        )
+        .await
+        .unwrap();
+    let region = engine.find_region(id).unwrap();
+    let meta = region.metadata();
+    let layer = &region.access_layer;
+    let dir = layer.build_region_dir(id);
+    let key = new_sparse_primary_key(&["api"], &meta, 42, 7);
+    let mut files = vec![];
+    for (base, n) in [(0, 2usize), (7200000, 240)] {
+        let batch = sample_batch(
+            &meta,
+            &vec![key.clone(); n],
+            (base..base + n as i64).collect(),
+            vec![0; n],
+            vec![api::v1::OpType::Put as u8; n],
+            vec![Some(3.0); n],
+            true,
+        );
+        let source = new_flat_source_from_record_batches(vec![batch]);
+        files.push(
+            access_layer::write_narthex_samples(layer.object_store(), &dir, meta.clone(), source)
+                .await
+                .unwrap(),
+        );
+    }
+    let mut writer = NarthexSeriesWriter::new(layer.object_store(), &dir, meta.clone())
+        .await
+        .unwrap();
+    writer
+        .append(
+            &key,
+            242,
+            Timestamp::new_millisecond(0),
+            Timestamp::new_millisecond(7200239),
+        )
+        .await
+        .unwrap();
+    let index = writer.finish().await.unwrap();
+    engine
+        .ingest_narthex_group(id, files, index, meta.partition_expr_version)
+        .await
+        .unwrap();
+    let rows = RecordBatches::try_collect(
+        engine
+            .scan_to_stream(id, ScanRequest::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let count: usize = rows.iter().map(|b| b.df_record_batch().num_rows()).sum();
+    assert_eq!(242, count);
+    engine.stop().await.unwrap();
 }

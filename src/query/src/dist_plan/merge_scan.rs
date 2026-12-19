@@ -65,8 +65,9 @@ use session::context::{
     FLIGHT_METRICS_HEARTBEAT_INTERVAL, QueryContextRef,
     SUPPORT_FLIGHT_METRICS_BEFORE_BATCH_EXTENSION_KEY,
 };
+use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
 use store_api::metrics::{REGION_QUERY_CPU_TIME, REGION_QUERY_SCANNED_BYTES};
-use store_api::storage::{RegionId, RegionNumber, TableId};
+use store_api::storage::{RegionId, RegionNumber, ScanReadPolicy, TableId};
 use table::table_name::TableName;
 use tokio::sync::OnceCell;
 use tokio::time;
@@ -85,9 +86,16 @@ use crate::dist_plan::{
     RemoteDynFilterProducerId, RemoteDynFilterRegistryLease, Subscriber,
 };
 use crate::metrics::{MERGE_SCAN_ERRORS_TOTAL, MERGE_SCAN_POLL_ELAPSED, MERGE_SCAN_REGIONS};
-use crate::options::{FlowQueryExtensions, remote_dyn_filter_pushdown_enabled_from_extensions};
+use crate::options::{
+    FlowQueryExtensions, remote_dyn_filter_pushdown_enabled_from_extensions, scan_read_policy,
+};
 use crate::query_engine::{DefaultSerializer, QueryEngineState};
 use crate::region_query::{RegionQueryHandlerRef, RegionReadLimiter};
+use crate::table_progress::RegionTableProgress;
+
+/// Regions that a bulk scan may read at once to pass the tables together. Each one takes
+/// memory for the batches it has read ahead.
+const MAX_REGIONS_READ_BY_TABLE: usize = 64;
 
 fn query_engine_state_from_task_context(context: &TaskContext) -> Option<Arc<QueryEngineState>> {
     context.session_config().get_extension()
@@ -774,6 +782,9 @@ pub struct MergeScanExec {
     broadcast: Option<MergeScanBroadcast>,
     /// The route layout this stage selected its regions from.
     route_layout: Option<RouteLayout>,
+    /// Which tables each region has passed, if the stage reads a physical metric table in
+    /// table order.
+    table_progress: Option<Arc<RegionTableProgress>>,
 }
 
 impl std::fmt::Debug for MergeScanExec {
@@ -803,7 +814,25 @@ impl MergeScanExec {
     ) -> Result<Self> {
         let remote_schema = Arc::new(arrow_schema.clone());
         let arrow_schema = Arc::new(arrow_schema.clone());
+        // A bulk scan of a physical metric table reads all regions at once, so that they
+        // pass each table together.
+        let reads_by_table = scan_read_policy(&query_ctx) == ScanReadPolicy::BulkOnce
+            && regions.len() <= MAX_REGIONS_READ_BY_TABLE
+            && arrow_schema
+                .column_with_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                .is_some();
+        let target_partition = if reads_by_table {
+            target_partition.max(regions.len())
+        } else {
+            target_partition
+        };
         let output_partition_count = Self::output_partition_count(regions.len(), target_partition);
+        let table_progress = reads_by_table.then(|| {
+            Arc::new(RegionTableProgress::new(
+                regions.len(),
+                output_partition_count,
+            ))
+        });
 
         // States the output ordering of the plan.
         //
@@ -865,6 +894,7 @@ impl MergeScanExec {
             enable_per_region_metrics,
             broadcast: None,
             route_layout: None,
+            table_progress,
         })
     }
 
@@ -923,6 +953,11 @@ impl MergeScanExec {
         Ok(self)
     }
 
+    /// Returns which tables each region has passed, if the stage reads in table order.
+    pub(crate) fn table_progress(&self) -> Option<Arc<RegionTableProgress>> {
+        self.table_progress.clone()
+    }
+
     /// Conservative row-count upper bound for all selected regions.
     ///
     /// This is not an expected cardinality: DataFusion receives it as an
@@ -970,6 +1005,7 @@ impl MergeScanExec {
         let broadcast = self.broadcast.clone();
         let table = self.table.clone();
         let route_layout = self.route_layout.clone();
+        let table_progress = self.table_progress.clone();
         let engine_state = query_engine_state_from_task_context(context.as_ref());
         let target_partition =
             Self::output_partition_count(self.regions.len(), self.target_partition);
@@ -1054,11 +1090,12 @@ impl MergeScanExec {
                 None => (plan, None),
             };
 
-            for region_id in regions
+            for (region_index, region_id) in regions
                 .iter()
+                .copied()
+                .enumerate()
                 .skip(partition)
                 .step_by(target_partition)
-                .copied()
             {
                 let region_span = tracing_context.attach(tracing::info_span!(
                     parent: &Span::current(),
@@ -1210,6 +1247,9 @@ impl MergeScanExec {
                         stream.next().instrument(region_span.clone()).await
                     };
                     let Some(batch) = batch else {
+                        if let Some(progress) = &table_progress {
+                            progress.advance(region_index, u32::MAX);
+                        }
                         // The remote Flight stream publishes its terminal metrics
                         // immediately after EOF. Capture them before leaving the
                         // loop so the final verbose snapshot is not lost.
@@ -1250,6 +1290,11 @@ impl MergeScanExec {
                     timer.mark_first_consume();
 
                     if let Some(metrics) = stream.metrics() {
+                        if let Some(progress) = &table_progress
+                            && let Some(watermark) = metrics.table_watermark
+                        {
+                            progress.advance(region_index, watermark);
+                        }
                         let mut sub_stage_metrics = sub_stage_metrics_moved.lock().unwrap();
                         sub_stage_metrics.insert(region_id, metrics);
                     }
@@ -1943,7 +1988,7 @@ mod tests {
     use crate::dist_plan::DynFilterRegistryManager;
     use crate::dist_plan::materialize_exec::test_support::CountingBuild;
     use crate::dist_plan::materialized_input::find_slot;
-    use crate::options::QueryOptions;
+    use crate::options::{QueryOptions, with_bulk_once_scans};
     use crate::query_engine::{QueryEngineContext, QueryEngineState};
     use crate::region_query::RegionQueryHandler;
 
@@ -1999,6 +2044,45 @@ mod tests {
             false,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn bulk_scans_of_metric_tables_read_all_regions_at_once() {
+        let query_ctx = QueryContext::arc();
+        let bulk_once = with_bulk_once_scans(&query_ctx);
+        let table_id = DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
+        for (query_ctx, column, regions, partitions, by_table) in [
+            (&bulk_once, table_id, 64, 64, true),
+            // More regions are read a few at a time, and report no progress.
+            (&bulk_once, table_id, 65, 4, false),
+            (&bulk_once, "host", 16, 4, false),
+            (&query_ctx, table_id, 16, 4, false),
+        ] {
+            let plan = LogicalPlanBuilder::empty(true)
+                .project(vec![lit(1u32).alias(column)])
+                .unwrap()
+                .build()
+                .unwrap();
+            let schema = plan.schema().as_arrow().clone();
+            let exec = MergeScanExec::new(
+                &SessionStateBuilder::new().build(),
+                TableName::new("catalog", "schema", "table"),
+                (0..regions).map(|i| RegionId::new(1024, i)).collect(),
+                plan,
+                &schema,
+                Arc::new(TestRegionQueryHandler::default()),
+                query_ctx.clone(),
+                4,
+                None,
+                false,
+            )
+            .unwrap();
+            let count = exec.properties().output_partitioning().partition_count();
+            assert_eq!(
+                (count, exec.table_progress().is_some()),
+                (partitions, by_table)
+            );
+        }
     }
 
     fn merge_scan_statistics(exec: &MergeScanExec) -> Arc<Statistics> {
