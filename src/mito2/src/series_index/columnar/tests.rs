@@ -1569,7 +1569,6 @@ async fn cancelled_narthex_append_prevents_finish() {
 
 #[tokio::test]
 async fn cancelled_finish_aborts_live_writer() {
-    use object_store::layers::mock::MockLayerBuilder;
     let store = store();
     let meta = metadata();
     let entry = entry();
