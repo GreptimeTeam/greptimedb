@@ -161,7 +161,8 @@ pub fn fused_output_tags(node: &NativeNode, source_tags: &[Vec<String>]) -> Opti
                     Grouping::Without(names) => tags
                         .into_iter()
                         .filter(|tag| {
-                            tag != METRIC_NAME && !names.iter().any(|name| name.as_ref() == tag)
+                            !PROMQL_METADATA_LABELS.contains(&tag.as_str())
+                                && !names.iter().any(|name| name.as_ref() == tag)
                         })
                         .collect(),
                 })
@@ -327,8 +328,9 @@ pub fn fused_output_tags(node: &NativeNode, source_tags: &[Vec<String>]) -> Opti
     }
 }
 
-/// `without(...)` also drops the metric name, as Prometheus does. A named scan reports `__name__`
-/// only among the runtime labels, so `by (__name__)` keeps it there and publishes no column for it.
+/// `without(...)` also drops the metric name, `__type__` and `__unit__`, as Prometheus
+/// `generateGroupingLabels` does. A named scan reports `__name__` only among the runtime labels, so
+/// `by (__name__)` keeps it there and publishes no column for it.
 fn grouped_output_tags(
     input: &NativeNode,
     op: &BoundAggregate,
@@ -343,7 +345,8 @@ fn grouped_output_tags(
         Grouping::Without(dropped) => input_tags
             .into_iter()
             .filter(|tag| {
-                tag != METRIC_NAME && !dropped.iter().any(|name| name.as_ref() == tag.as_str())
+                !PROMQL_METADATA_LABELS.contains(&tag.as_str())
+                    && !dropped.iter().any(|name| name.as_ref() == tag.as_str())
             })
             .collect(),
     })

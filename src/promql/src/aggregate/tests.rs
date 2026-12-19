@@ -1507,8 +1507,9 @@ fn groups_keep_first_seen_order_for_nested_aggregation() {
 }
 
 #[test]
-fn grouping_keeps_type_and_unit_labels() {
-    // Unlike math and arithmetic, Prometheus `generateGroupingLabels` drops only the name.
+fn without_drops_type_and_unit_labels_and_by_keeps_named_ones() {
+    // Prometheus v0.317 `generateGroupingLabels`: `without` drops `__type__` and `__unit__` with
+    // the name; `by` keeps the ones it names.
     let schema = schema(&["value"]);
     let series = [input(
         &schema,
@@ -1525,14 +1526,8 @@ fn grouping_keeps_type_and_unit_labels() {
             .clone()
     };
     assert_eq!(
-        labels(Grouping::Without(&["job"])),
-        SeriesLabels::try_new(
-            None,
-            metric("a", &[("__type__", "gauge"), ("__unit__", "seconds")])
-                .tags()
-                .to_vec()
-        )
-        .unwrap()
+        labels(Grouping::Without(&["instance"])),
+        SeriesLabels::try_new(None, metric("a", &[("job", "x")]).tags().to_vec()).unwrap()
     );
     assert_eq!(
         labels(Grouping::By(&["__unit__"])),
