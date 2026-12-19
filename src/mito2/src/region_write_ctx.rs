@@ -403,9 +403,10 @@ impl RegionWriteCtx {
 
         // JSON2 columns take their type from the rows, so each write converts them on its own.
         let columns = &self.version.metadata.column_metadatas;
-        let can_share = !columns
-            .iter()
-            .any(|column| column.column_schema.data_type.is_json2());
+        let can_share = writes.len() > MAX_SEPARATE_WRITES
+            && !columns
+                .iter()
+                .any(|column| column.column_schema.data_type.is_json2());
         // Returns the rows of a mutation that may share its part.
         let small_rows = |data: &WriteData| match data {
             WriteData::Mutation(kvs) if can_share => {
@@ -418,8 +419,7 @@ impl RegionWriteCtx {
             .filter_map(|(_, _, data)| small_rows(data))
             .sum();
         let shared_rows = shared_part_rows(num_small_rows);
-        // Parts of fewer rows are too small for their memtables once they are split.
-        let any_partition = shared_rows >= 2 * UNORDERED_PART_THRESHOLD;
+        let any_partition = writes.len() > MAX_WRITES_PER_PARTITION;
 
         let installer = Arc::new(PartInstaller::default());
         let mut tasks = Vec::new();
@@ -445,7 +445,6 @@ impl RegionWriteCtx {
                         let can_take = |data: &WriteData| match data {
                             WriteData::Mutation(kvs) if small_rows(data).is_some() => {
                                 any_partition
-                                    || kvs.num_rows() < MIN_SHARED_ROWS
                                     || mutable.partitions().in_same_partition([&mutations[0], kvs])
                             }
                             _ => false,
@@ -639,6 +638,11 @@ impl RegionWriteCtx {
     }
 }
 
+/// Up to this many writes are prepared faster if each has its own task.
+const MAX_SEPARATE_WRITES: usize = 4;
+/// Up to this many writes only share parts within a time partition: a part with rows of several
+/// partitions takes longer to split than its mutations take in tasks of their own.
+const MAX_WRITES_PER_PARTITION: usize = 16;
 /// Small mutations share about this many parts, if these get enough rows.
 const TARGET_SHARED_PARTS: usize = 8;
 /// More parts with fewer rows than this cost more than they save.
@@ -2051,20 +2055,24 @@ mod tests {
 
         // The first two writes fill a part.
         let mut region = ProbedRegion::with_field(Probe::default(), string_field());
-        for (timestamp, bytes) in [(0, 5 << 20), (0, 5 << 20), (DAY, 1)] {
-            region.push_strings(timestamp, 1, bytes);
+        for _ in 0..2 {
+            region.push_strings(0, 1, 5 << 20);
         }
-        assert_eq!(vec![Some(16); 3], region.write().await);
+        for _ in 2..MAX_WRITES_PER_PARTITION + 1 {
+            region.push_rows(vec![string_row(DAY, 1, 1)]);
+        }
+        assert_eq!([Some(16); 2], region.write().await[..2]);
         assert_eq!(expected((33, DAY)), region.probe.log());
 
         // The last write fails, so each one is prepared on its own.
         let mut region = ProbedRegion::new(Probe::default());
-        for timestamp in [0, DAY, 0] {
+        for i in 0..=MAX_WRITES_PER_PARTITION {
+            let timestamp = if i == 1 { DAY } else { 0 };
             region.push(Via::Wal, &[timestamp], Some(1.0));
         }
         region.break_last_mutation();
-        assert_eq!(vec![Some(1), Some(1), None], region.write().await);
-        assert_eq!(expected((2, DAY)), region.probe.log());
+        assert_eq!(Some(&None), region.write().await.last());
+        assert_eq!(expected((2, DAY)), region.probe.log()[..6]);
     }
 
     #[tokio::test]
@@ -2115,46 +2123,41 @@ mod tests {
         );
     }
 
-    /// Otherwise the memtables would get parts that they have to sort again.
     #[tokio::test]
-    async fn test_small_batch_shares_parts_within_a_partition() {
+    async fn test_few_writes_share_parts_within_a_partition() {
         let mut region = ProbedRegion::new(Probe::default());
-        let both_days: Vec<_> = (0..1000).map(|i| i % 2 * DAY).collect();
-        let (first_day, second_day) = ([0; 1000], [DAY; 1000]);
-        for timestamps in [
-            &first_day,
-            &second_day,
-            &second_day,
-            &both_days[..],
-            &both_days,
-        ] {
+        for timestamps in [&[0, 0], &[DAY, DAY], &[DAY, DAY], &[0, DAY], &[0, DAY]] {
             region.push(Via::Wal, timestamps, Some(1.0));
         }
-        // Few rows share a part in any case.
-        region.push(Via::Wal, &[DAY], Some(1.0));
-        let expected = [vec![Some(1000); 5], vec![Some(1)]].concat();
-        assert_eq!(expected, region.write().await);
+        assert_eq!(vec![Some(2); 5], region.write().await);
         let mut installed = region.probe.installed();
         installed.sort_unstable();
-        let mut expected = vec![(1, 0), (1001, DAY)];
-        expected.extend([3001, 4001].iter().flat_map(|id| [(*id, 0), (*id, DAY)]));
+        let mut expected = vec![(1, 0), (3, DAY)];
+        expected.extend([7, 9].iter().flat_map(|id| [(*id, 0), (*id, DAY)]));
         assert_eq!(expected, installed);
+
+        let mut region = ProbedRegion::new(Probe::default());
+        for _ in 0..MAX_SEPARATE_WRITES {
+            region.push(Via::Wal, &[0], Some(1.0));
+        }
+        assert_eq!(vec![Some(1); MAX_SEPARATE_WRITES], region.write().await);
+        assert_eq!(MAX_SEPARATE_WRITES, region.probe.installed().len());
     }
 
     #[tokio::test]
     async fn test_shared_part_spans_distant_timestamps() {
         let mut region = ProbedRegion::new(Probe::default());
-        for day in [0, 90, 0, 90] {
+        for day in [0, 90].repeat(8) {
             region.push(Via::Wal, &[day * DAY; 100], Some(1.0));
         }
         // This timestamp has no valid time partition.
         region.push(Via::Wal, &[i64::MAX], Some(1.0));
-        let mut expected = vec![Some(100); 4];
+        let mut expected = vec![Some(100); 16];
         expected.push(None);
         assert_eq!(expected, region.write().await);
         let memtables = region.ctx.version.memtables.list_memtables();
         let num_rows: Vec<_> = memtables.iter().map(|m| m.stats().num_rows).collect();
-        assert_eq!(vec![200, 200], num_rows);
+        assert_eq!(vec![800, 800], num_rows);
     }
 
     /// The keys count twice: they are stored as a column and in their encoded form.
@@ -2167,22 +2170,22 @@ mod tests {
         #[case] data_bytes: usize,
     ) {
         let mut region = ProbedRegion::with_field(Probe::default(), string_field());
-        for _ in 0..3 {
+        for _ in 0..5 {
             region.push_strings(0, key_bytes, data_bytes);
         }
-        assert_eq!(vec![Some(16); 3], region.write().await);
-        assert_eq!(vec![(1, 0), (33, 0)], region.probe.installed());
+        assert_eq!(vec![Some(16); 5], region.write().await);
+        assert_eq!(vec![(1, 0), (33, 0), (65, 0)], region.probe.installed());
     }
 
     /// The writes have too few bytes to fill a part while it is converted.
     #[tokio::test]
     async fn test_shared_part_has_about_1_mib() {
         let mut region = ProbedRegion::with_field(Probe::default(), string_field());
-        for _ in 0..3 {
+        for _ in 0..5 {
             region.push_rows(vec![string_row(0, 1, 600 << 10)]);
         }
-        assert_eq!(vec![Some(1); 3], region.write().await);
-        assert_eq!(vec![(1, 0), (3, 0)], region.probe.installed());
+        assert_eq!(vec![Some(1); 5], region.write().await);
+        assert_eq!(vec![(1, 0), (3, 0), (5, 0)], region.probe.installed());
     }
 
     /// The first write to install waits until both have their memtables.
@@ -2200,7 +2203,10 @@ mod tests {
             let rows = [1, 9 << 20].map(|bytes| string_row(timestamp, 1, bytes));
             region.push_rows(rows.into());
         }
-        assert_eq!(vec![Some(2); 2], region.write().await);
+        for _ in 2..MAX_WRITES_PER_PARTITION + 1 {
+            region.push_rows(vec![string_row(0, 1, 1)]);
+        }
+        assert_eq!([Some(2); 2], region.write().await[..2]);
     }
 
     #[tokio::test]
@@ -2209,12 +2215,14 @@ mod tests {
         let mut data = ColumnSchema::new("data", json_type, true);
         data.with_extension_type(&Json2ExtensionType::new(Arc::default()));
         let mut region = ProbedRegion::with_field(Probe::default(), data);
-        for value in [json!({"id": 1}), json!({"id": "one"})] {
-            let data = ValueData::JsonValue(encode_json_value(JsonValue::from(value)));
+        for i in 0..6 {
+            let id = if i % 2 == 0 { json!(1) } else { json!("one") };
+            let value = JsonValue::from(json!({"id": id}));
+            let data = ValueData::JsonValue(encode_json_value(value));
             region.push_rows(vec![("a".to_string(), 0, data)]);
         }
-        assert_eq!(vec![Some(1); 2], region.write().await);
-        assert_eq!(vec![(1, 0), (2, 0)], region.probe.installed());
+        assert_eq!(vec![Some(1); 6], region.write().await);
+        assert_eq!(6, region.probe.installed().len());
     }
 
     #[tokio::test]
