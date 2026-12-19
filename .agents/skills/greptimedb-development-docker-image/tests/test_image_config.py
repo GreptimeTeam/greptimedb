@@ -59,10 +59,33 @@ class ImageConfigTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "IMAGE_PLATFORM"):
             collect_context.resolve_platform(None, "linux/386", arm)
 
+    @mock.patch.object(collect_context, "cargo_metadata")
+    def test_default_platform_follows_selected_engine(self, metadata):
+        amd, arm = "linux/amd64", "linux/arm64"
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "Cargo.toml").touch()
+            metadata.return_value = {"packages": [], "workspace_root": directory, "target_directory": directory}
+            for engine, docker_platform, expected in [
+                ("auto", None, arm),
+                ("auto", amd, amd),
+                ("podman", amd, arm),
+            ]:
+                with self.subTest(engine=engine, docker_platform=docker_platform):
+                    statuses = {
+                        "docker": {"available": docker_platform is not None, "server_platform": docker_platform},
+                        "podman": {"available": True, "server_platform": arm},
+                    }
+                    with mock.patch.object(sys, "argv", ["collector", "--source", directory, "--engine", engine]):
+                        args = collect_context.parse_arguments()
+                    with mock.patch.object(collect_context, "engine_status", side_effect=statuses.__getitem__):
+                        result = collect_context.collect_report(args)["expected_binary"]
+                    self.assertEqual(result["requested_platform"], expected)
+
     @mock.patch.object(collect_context, "engine_status", return_value={"available": True, "server_platform": "linux/arm64"})
     @mock.patch.object(collect_context, "cargo_metadata")
     def test_collector_resolves_binary_for_build_host(self, metadata, _engine_status):
         amd, arm = "linux/amd64", "linux/arm64"
+        musl = "x86_64-unknown-linux-musl"
         x86, aarch64 = "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory).resolve()
@@ -70,6 +93,7 @@ class ImageConfigTest(unittest.TestCase):
             metadata.return_value = {"packages": [], "workspace_root": directory, "target_directory": directory}
             for system, arch, platform, override, expected in [
                 ("Darwin", "arm64", amd, None, x86),
+                ("Darwin", "arm64", amd, musl, musl),
                 ("Darwin", "arm64", arm, None, aarch64),
                 ("Linux", "x86_64", amd, None, None),
                 ("Linux", "aarch64", arm, None, None),

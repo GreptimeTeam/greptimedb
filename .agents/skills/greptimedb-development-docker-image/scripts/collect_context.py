@@ -174,8 +174,9 @@ def collect_report(args: argparse.Namespace) -> dict[str, object]:
     docker = engine_status("docker")
     podman = engine_status("podman")
     engine = args.engine if args.engine != "auto" else "docker" if docker["available"] else "podman"
+    selected_engine = docker if engine == "docker" else podman
     image_platform = resolve_platform(
-        args.platform, env_values.get("IMAGE_PLATFORM"), cast(Optional[str], docker["server_platform"])
+        args.platform, env_values.get("IMAGE_PLATFORM"), cast(Optional[str], selected_engine["server_platform"])
     )
     rust_target = args.target
     if not rust_target and (host_os != "Linux" or native_platform(host_architecture) != image_platform):

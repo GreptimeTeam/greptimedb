@@ -33,7 +33,7 @@ Collect or discover the following before any build or push:
 | Source repository | Treat the directory in which this skill is invoked as the default workspace. Include it as an editable field in the batch configuration; do not ask a separate confirmation. Do not assume open-source versus Enterprise. |
 | Edition and binary | Default to `greptime`; use the binary name the user requests for Enterprise builds. The copied Docker-context filename must always be `greptime`. |
 | Cargo profile and binary source | Include this in the batch configuration. Default to rebuilding `nightly`; reuse an existing binary only after the user explicitly accepts that its freshness is unverified. |
-| Target platform | Use the user's explicit platform, then the workspace's optional `IMAGE_PLATFORM`, then Docker's server platform. Default to `linux/amd64` if the server platform is unavailable or unsupported. |
+| Target platform | Use the user's explicit platform, then the workspace's optional `IMAGE_PLATFORM`, then the selected container engine's server platform. Default to `linux/amd64` if the server platform is unavailable or unsupported. |
 | Build mode | Ask whether the user wants a locally loadable debug image or a registry push. |
 | Registry/repository | Read `IMAGE_REGISTRY` and `IMAGE_REPOSITORY` only from the selected workspace's `.env` and prefill them in the batch configuration. Example: `registry.example.com/team` + `greptimedb-dev`. |
 | Tag | Read `IMAGE_TAG` only from the selected workspace's `.env` and prefill it in the batch configuration. When the tag exists in the selected registry, preselect an incremented version. |
@@ -123,8 +123,7 @@ Use its report to identify:
   `--bin` exists;
 - the resolved Cargo target directory, expected profile output path, and whether
   that binary already exists; and
-- macOS/Linux host architecture plus Docker's server platform when Docker is
-  available.
+- macOS/Linux host architecture and the server platform of the selected engine.
 
 If the user changes the platform, rerun the collector with the selected
 `--platform` before previewing the binary. Pass `--target` only for an explicit
@@ -186,8 +185,8 @@ IMAGE_PLATFORM=linux/amd64
 ```
 
 `IMAGE_PLATFORM` is an optional read-only preference. Leave it unset to follow
-Docker's server. A one-off platform selection does not change it. The three
-managed values below are the registry, repository and tag.
+the selected engine's server platform. A one-off selection does not change
+it. Only the registry, repository and tag are managed below.
 
 1. Read `.env` if it exists. Ignore blank lines and `#` comments.
 2. Show the discovered registry, repository, and proposed tag to the user.
@@ -231,7 +230,7 @@ python3 <skill-dir>/scripts/update_image_env.py \
 
 ### 1. Inspect the host and container tooling
 
-Run these checks and report the selected path:
+For Docker, run these checks and report the selected path:
 
 ```bash
 uname -s
@@ -241,9 +240,10 @@ docker buildx version
 docker buildx inspect --bootstrap
 ```
 
-For a native-platform build, Podman can be used if Docker is unavailable. For
-any non-native request, require Docker Buildx. Do not silently fall back to a
-native build when the requested image platform differs.
+For Podman, check the server platform with
+`podman info --format '{{.Host.Os}}/{{.Host.Arch}}'`. Only native builds
+are supported with Podman. For a different platform, require Docker Buildx.
+Do not silently fall back to a native build when the requested image platform differs.
 
 If the requested target is unavailable, stop and ask the user to configure a
 Buildx builder and cross-compilation toolchain externally. Do not automate
@@ -256,12 +256,10 @@ Use the selected package, binary, profile and features with
 `--target` with the collector's `expected_binary.rust_target` when set.
 Omit it for a native Linux build. Use `expected_binary.path` for packaging.
 
-On macOS, Cargo needs a Linux target even when the Mac and Docker server
-share the same CPU architecture. For `linux/amd64`, follow the
-[macOS GNU cross-compilation guide](references/macos-cross-compile.md)
-for setup, the helper invocation and jemalloc troubleshooting. For
-`linux/arm64`, use an AArch64 Linux toolchain with
-`--target aarch64-unknown-linux-gnu`.
+On macOS, Cargo needs a Linux target even when the Mac and container engine
+share the same CPU architecture. For both `linux/amd64` and `linux/arm64`, see
+the [macOS GNU cross-compilation guide](references/macos-cross-compile.md)
+for setup, the helper invocation and jemalloc troubleshooting.
 
 Do not use a binary compiled for the host architecture in an image intended for
 another architecture. Determine the binary path from the Cargo target and
@@ -356,6 +354,6 @@ whether the image was loaded locally or pushed.
   overwrite a tag without confirmation.
 - Do not delete existing images, builders, binaries, or `.env` entries as part
   of this workflow.
-- Stop and explain if Docker's server is unavailable, Buildx cannot support the
+- Stop and explain if the selected engine is unavailable, Buildx cannot support the
   requested platform, or the copied binary architecture does not match the
   image platform.
