@@ -740,7 +740,8 @@ impl MitoEngine {
             .await
     }
 
-    /// Atomically ingest disjoint time windows under a single series index.
+    /// Atomically ingest sample files under a single series index.
+    /// The index time range must contain every sample range and may be wider.
     /// The caller supplies exact index coverage and retries with the same file IDs.
     /// As with paired ingestion, the worker skips visible samples by ID. If all
     /// samples are visible, the current series indexes are left unchanged.
@@ -752,38 +753,56 @@ impl MitoEngine {
         partition_expr_version: u64,
     ) -> Result<()> {
         use crate::sst::file::FileFormat;
-        let mut ids = HashSet::new();
+
+        let invalid = |reason: String| InvalidRequestSnafu { region_id, reason };
         ensure!(
-            matches!(index.format, FileFormat::NarthexSeriesIndex(_))
-                && index.num_rows == index.num_series
-                && samples.first().map(|f| f.time_range.0) == Some(index.time_range.0)
-                && samples.last().map(|f| f.time_range.1) == Some(index.time_range.1)
-                && samples
-                    .windows(2)
-                    .all(|w| w[0].time_range.1 < w[1].time_range.0)
-                && samples
-                    .iter()
-                    .all(|f| matches!(f.format, FileFormat::NarthexSamples(_))
-                        && f.num_series <= index.num_series)
-                && index.num_series
-                    <= samples
-                        .iter()
-                        .map(|f| f.num_series)
-                        .fold(0u64, u64::saturating_add)
-                && samples
-                    .iter()
-                    .chain([&index])
-                    .all(|f| f.region_id == region_id
-                        && ids.insert(f.file_id)
-                        && f.time_range.0 <= f.time_range.1
-                        && f.file_size > 0
-                        && f.num_series > 0
-                        && f.num_rows >= f.num_series),
-            InvalidRequestSnafu {
-                region_id,
-                reason: "invalid Narthex group ownership, IDs, counts or bounds"
-            }
+            !samples.is_empty(),
+            invalid("Narthex group has no sample files".into())
         );
+        ensure!(
+            matches!(index.format, FileFormat::NarthexSeriesIndex(_)),
+            invalid(format!(
+                "File {} is not a Narthex series index",
+                index.file_id
+            ))
+        );
+
+        let mut ids = HashSet::with_capacity(samples.len() + 1);
+        for file in std::iter::once(&index).chain(&samples) {
+            let id = file.file_id;
+            ensure!(
+                file.region_id == region_id,
+                invalid(format!("File {id} belongs to region {}", file.region_id))
+            );
+            ensure!(
+                ids.insert(id),
+                invalid(format!("Duplicate file ID {id} in Narthex group"))
+            );
+            ensure!(
+                file.time_range.0 <= file.time_range.1,
+                invalid(format!(
+                    "File {id} has reversed time range {:?}",
+                    file.time_range
+                ))
+            );
+        }
+        for sample in &samples {
+            ensure!(
+                matches!(sample.format, FileFormat::NarthexSamples(_)),
+                invalid(format!(
+                    "File {} is not a Narthex sample file",
+                    sample.file_id
+                ))
+            );
+            ensure!(
+                index.time_range.0 <= sample.time_range.0
+                    && sample.time_range.1 <= index.time_range.1,
+                invalid(format!(
+                    "Sample file {} range {:?} falls outside index {} range {:?}",
+                    sample.file_id, sample.time_range, index.file_id, index.time_range
+                ))
+            );
+        }
         let edit = RegionEdit {
             files_to_add: samples.into_iter().map(Into::into).collect(),
             series_indexes_to_add: vec![index.into()],

@@ -2802,18 +2802,19 @@ async fn narthex_group_retry_keeps_manifest_version() {
     let mut index: FileMeta =
         serde_json::from_value(edit["series_indexes_to_add"][0].clone()).unwrap();
     sample.region_id = id;
-    sample.num_series = 1;
+    // Counts can be unknown and sample extrema can fall inside the index window.
+    sample.num_series = 0;
     sample.num_rows = 2;
     index.region_id = id;
     index.num_series = 1;
-    index.num_rows = 1;
+    index.num_rows = 0;
     let ts = Timestamp::new_millisecond;
     const WINDOW: i64 = 2 * 60 * 60 * 1000;
     index.time_range = (ts(0), ts(60 * WINDOW - 1));
     let mut files: Vec<_> = (0..60)
         .map(|i| FileMeta {
             file_id: FileId::random(),
-            time_range: (ts(i * WINDOW), ts((i + 1) * WINDOW - 1)),
+            time_range: (ts(i * WINDOW + 1), ts((i + 1) * WINDOW - 2)),
             ..sample.clone()
         })
         .collect();
@@ -2829,15 +2830,22 @@ async fn narthex_group_retry_keeps_manifest_version() {
         .ingest_narthex_group(id, files.clone(), index.clone(), 0)
         .await
         .unwrap();
+    let mut narrow = index.clone();
+    narrow.time_range.1 = ts(60 * WINDOW - 3);
+    let err = engine
+        .ingest_narthex_group(id, files.clone(), narrow, 0)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("falls outside index"));
+
     // The group must reject duplicate descriptors before ordinary ingest
     // can silently filter them by ID.
     files[1].file_id = files[0].file_id;
-    assert!(
-        engine
-            .ingest_narthex_group(id, files, index, 0)
-            .await
-            .is_err()
-    );
+    let err = engine
+        .ingest_narthex_group(id, files, index, 0)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Duplicate file ID"));
     assert_eq!(
         first.manifest_version,
         region.manifest_ctx.manifest().await.manifest_version
