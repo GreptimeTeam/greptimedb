@@ -1930,41 +1930,56 @@ impl PromPlanner {
                 .await?;
         // The compiler assigns a distinct source index to each selector occurrence. Fetch
         // the routing fact once per table, before folding the tree from those occurrences.
-        let placement =
-            if spans_regions && !partial_candidate && statement_kind == Some(FieldKind::Float) {
-                let mut routes = vec![SelectorRoute::default(); prepared.len()];
-                let mut tables = HashMap::new();
-                for (input, (scan, _, metric, _, _, _, split, keys)) in
-                    compiled.inputs.iter().zip(&prepared)
-                {
-                    let LogicalPlan::TableScan(table) = scan else {
-                        continue;
-                    };
-                    if *split || metric.is_none() {
-                        continue;
-                    }
-                    let proved = if let Some(proved) = tables.get(&table.table_name) {
-                        *proved
-                    } else {
-                        let proved = self
-                            .routes_keep_series_in_one_region(scan, query_engine_state)
-                            .await?;
-                        tables.insert(table.table_name.clone(), proved);
-                        proved
-                    };
-                    routes[input.source_index] = SelectorRoute {
-                        whole_series: proved,
-                        keys: *keys,
-                    };
+        // A histogram window or broadcast records annotations (range warnings, dropped histogram
+        // infos) in the process that runs it, so only a histogram tree whose per-series prefix is an
+        // instant selection is placed regionally.
+        let histogram_instant_only = statement_kind != Some(FieldKind::Histogram)
+            || !tree.root().any(&|node| {
+                matches!(
+                    &node.expr,
+                    NativeExpr::Window { .. } | NativeExpr::ParameterizedWindow { .. }
+                ) || (matches!(&node.expr, NativeExpr::Binary { .. }) && !node.is_data_free())
+            });
+        let placement = if spans_regions
+            && !partial_candidate
+            && histogram_instant_only
+            && matches!(
+                statement_kind,
+                Some(FieldKind::Float | FieldKind::Histogram)
+            ) {
+            let mut routes = vec![SelectorRoute::default(); prepared.len()];
+            let mut tables = HashMap::new();
+            for (input, (scan, _, metric, _, _, _, split, keys)) in
+                compiled.inputs.iter().zip(&prepared)
+            {
+                let LogicalPlan::TableScan(table) = scan else {
+                    continue;
+                };
+                if *split || metric.is_none() {
+                    continue;
                 }
-                if routes.iter().any(|route| route.whole_series) {
-                    regional_placement(&tree, &routes).context(DataFusionPlanningSnafu)?
+                let proved = if let Some(proved) = tables.get(&table.table_name) {
+                    *proved
                 } else {
-                    None
-                }
+                    let proved = self
+                        .routes_keep_series_in_one_region(scan, query_engine_state)
+                        .await?;
+                    tables.insert(table.table_name.clone(), proved);
+                    proved
+                };
+                routes[input.source_index] = SelectorRoute {
+                    whole_series: proved,
+                    keys: *keys,
+                };
+            }
+            if routes.iter().any(|route| route.whole_series) {
+                regional_placement(&tree, &routes).context(DataFusionPlanningSnafu)?
             } else {
                 None
-            };
+            }
+        } else {
+            None
+        };
         let window_on_regions = single_bare_scan
             && !required_placement
             && placement.as_ref().is_some_and(RegionalPlacement::at_root);
@@ -2259,9 +2274,10 @@ impl PromPlanner {
         let placed_operands = frontend.is_some();
         let tree = frontend.unwrap_or(tree);
         // A root canonical merge keeps the scan width: each partition merges its pieces and a
-        // canonical router collects each label set across partitions. A proven prefix already
-        // runs in the regions, so the merge reads their evaluated frames and only an unproven
-        // route falls back to the raw sources.
+        // canonical router collects each label set across partitions. The per-series input of a
+        // proven prefix runs in the regions, so the merge reads their evaluated frames; a label
+        // rewrite stays in the frontend above those frames, and only an unproven route falls back
+        // to the raw sources.
         fn evaluated_pointwise_operand(node: &NativeNode) -> bool {
             match &node.expr {
                 NativeExpr::Input(_) => node

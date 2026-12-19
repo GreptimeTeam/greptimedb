@@ -6467,6 +6467,179 @@ async fn repeated_source_runs_once_per_partition_with_ordered_operands() {
     );
 }
 
+/// One evaluated frame partition holding one series at `host`.
+async fn evaluated_partition_batches(schema: &Arc<SeriesSchema>, host: &str) -> Vec<RecordBatch> {
+    let time = TimeAxis::from_grid_spans(
+        schema.eval_grid.clone().unwrap(),
+        vec![GridSpan::new(0, GRID_LEN as usize)],
+    )
+    .unwrap();
+    let series = Series {
+        metric: metric(&[(HOST, host)], Some(METRIC)),
+        time,
+        fields: SeriesFields::one(Samples::from_float(Float64Array::from(vec![
+            1.0;
+            GRID_LEN
+                as usize
+        ]))),
+    };
+    pack_evaluated_series(
+        Box::pin(futures::stream::iter(vec![Ok((series, true))])),
+        Arc::clone(schema),
+    )
+    .unwrap()
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap()
+}
+
+/// A rows consumer forwards its producers' frames without routing them to a wider execution.
+///
+/// The rows consumer holds only an `Input`, so reading one output partition must read only that
+/// producer partition: a canonical router with the merging contract would wait for every other
+/// producer partition before publishing its label sets. Per-series work above the same input
+/// keeps its widening router, and that router still merges its inputs.
+#[tokio::test]
+async fn rows_consumer_keeps_producer_width_while_per_series_work_routes() {
+    let grid = grid();
+    let evaluated = Arc::new(SeriesSchema {
+        fields: raw_schema().fields.clone(),
+        eval_grid: Some(Arc::clone(&grid)),
+    });
+    let frame_schema = series_frame_schema(&evaluated, FrameLabelMode::Explicit, None).unwrap();
+    let mut partitions = Vec::new();
+    for host in ["web-0", "web-1"] {
+        partitions.push(evaluated_partition_batches(&evaluated, host).await);
+    }
+
+    let raw = NativeType::Samples(Arc::clone(&evaluated));
+    let input_node = NativeNode {
+        expr: NativeExpr::Input(BoundInput {
+            output: raw.clone(),
+            source_index: 0,
+            ordering: SeriesOrdering::Contiguous,
+            time_unit: Default::default(),
+        }),
+        output: raw,
+    };
+    let rows_tree = NativeTree::try_new(input_node).unwrap();
+    let rows_node = FusedSeries::try_new(
+        Arc::from("x"),
+        rows_tree.clone(),
+        binding(&rows_tree),
+        vec![input_plan(
+            canonical_frame_schema(&rows_tree).inner().clone(),
+        )],
+        output_schema().to_dfschema_ref().unwrap(),
+    )
+    .unwrap();
+
+    let calls = Arc::new(vec![AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let counted = Arc::new(CountedExec {
+        input: memory_exec_partitioned_with(frame_schema.clone(), partitions.clone()),
+        calls: Arc::clone(&calls),
+    });
+    let rows_exec = rows_node
+        .to_execution_plan_with_parallelism(vec![explicit(counted)], 4)
+        .unwrap();
+    assert_eq!(
+        2,
+        rows_exec
+            .properties()
+            .output_partitioning()
+            .partition_count(),
+        "the rows consumer keeps the producer width instead of widening to target_partitions"
+    );
+    assert!(
+        rows_exec.children()[0]
+            .downcast_ref::<SeriesRepartitionExec>()
+            .is_none(),
+        "a pure Input/rows consumer adds no canonical router"
+    );
+
+    let pool = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let context = task_context(&pool);
+    let batches = rows_exec
+        .execute(0, Arc::clone(&context))
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert!(
+        !batches.is_empty(),
+        "the rows consumer answers its partition"
+    );
+    assert_eq!(1, calls[0].load(Ordering::SeqCst));
+    assert_eq!(
+        0,
+        calls[1].load(Ordering::SeqCst),
+        "the rows consumer reads only its own producer partition instead of waiting for all regions"
+    );
+    drop(batches);
+    drop(rows_exec);
+    assert_eq!(0, pool.reserved(), "the rows consumer holds no buffers");
+
+    // Per-series work above the same evaluated input still spreads to the requested width, and
+    // its router keeps the merging contract.
+    let work_tree = summed_window_tree();
+    let work_node = FusedSeries::try_new(
+        Arc::from("sum_over_time(x[5m])"),
+        work_tree.clone(),
+        binding(&work_tree),
+        vec![input_plan(
+            canonical_frame_schema(&work_tree).inner().clone(),
+        )],
+        output_schema().to_dfschema_ref().unwrap(),
+    )
+    .unwrap();
+    let work_calls = Arc::new(vec![AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let work_counted = Arc::new(CountedExec {
+        input: memory_exec_partitioned_with(frame_schema, partitions),
+        calls: Arc::clone(&work_calls),
+    });
+    let work_exec = work_node
+        .to_execution_plan_with_parallelism(vec![explicit(work_counted)], 4)
+        .unwrap();
+    assert_eq!(
+        4,
+        work_exec
+            .properties()
+            .output_partitioning()
+            .partition_count(),
+        "per-series work spreads over the execution's target width"
+    );
+    let router = work_exec.children()[0]
+        .downcast_ref::<SeriesRepartitionExec>()
+        .expect("per-series work routes its evaluated input");
+    assert_eq!(4, router.outputs());
+    assert_eq!(router.routing_policy(), &SeriesRouting::CanonicalLabels);
+    assert_eq!(
+        crate::extension_plan::IdentityCompletion::MergeInputs,
+        router.identity_completion(),
+        "a per-series producer still merges its inputs across partitions"
+    );
+
+    // A per-series raw producer keeps the same merging route to the target width.
+    let raw_exec = fused(rate_tree())
+        .to_execution_plan_with_parallelism(
+            vec![explicit(memory_exec_partitioned(vec![
+                vec![frame(&series_chunk("web-0", &series_samples(1.0), true))],
+                vec![frame(&series_chunk("web-1", &series_samples(2.0), true))],
+            ]))],
+            4,
+        )
+        .unwrap();
+    let raw_router = raw_exec.children()[0]
+        .downcast_ref::<SeriesRepartitionExec>()
+        .expect("per-series raw work routes its raw input");
+    assert_eq!(4, raw_router.outputs());
+    assert_eq!(raw_router.routing_policy(), &SeriesRouting::RawPrimaryKey);
+    assert_eq!(
+        crate::extension_plan::IdentityCompletion::MergeInputs,
+        raw_router.identity_completion()
+    );
+}
+
 /// The optimizer inserts no exchange between a two-partition scan and this node.
 ///
 /// Checked against the real rule rather than the declared requirements: `EnsureRequirements` treats
@@ -9859,6 +10032,31 @@ async fn a_real_three_owner_repartition_between_two_real_fuseds_merges_every_pie
                 frame(&piece_chunk(PLAIN, &EARLY_PIECE_MS)),
             ],
         ];
+
+        // The aliased label set's two pieces have to leave different producer partitions: that
+        // split is what the router's cross-partition merge exists for.
+        let produced = owner_chunks(&aliasing_producer(partitions.clone())).await;
+        assert_eq!(2, produced.len(), "A answers one partition per scan partition");
+        let mut producers = produced
+            .iter()
+            .enumerate()
+            .filter(|(_, chunks)| {
+                chunks
+                    .iter()
+                    .any(|(series, _)| series.metric.get(HOST) == Some(ALIASED))
+            })
+            .map(|(partition, _)| partition)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            2,
+            producers.len(),
+            "both producer partitions hand over a piece of the aliased label set"
+        );
+        producers.sort_unstable();
+        assert_ne!(
+            producers[0], producers[1],
+            "the aliased pieces have to come from different producer partitions"
+        );
 
         // First the router's own stage, and what it hands over.
         let a = aliasing_producer(partitions.clone());
