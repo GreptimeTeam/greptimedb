@@ -44,9 +44,9 @@ use pgwire::api::Type;
 use pgwire::api::portal::{Format, Portal};
 use pgwire::api::results::FieldInfo;
 use pgwire::error::{PgWireError, PgWireResult};
-use pgwire::types::ToSqlText;
 use pgwire::types::format::FormatOptions as PgFormatOptions;
-use postgres_types::{IsNull, ToSql};
+use pgwire::types::{FromSqlText, ToSqlText};
+use postgres_types::{FromSql, IsNull, ToSql};
 use query::planner::DfLogicalPlanner;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -544,7 +544,10 @@ fn to_decimal_scalar_value(data: Option<Decimal>, ctype: &Decimal128Type) -> Sca
 fn numeric_out_of_range_error(value: impl std::fmt::Display) -> PgWireError {
     invalid_parameter_error(
         "numeric_value_out_of_range",
-        Some(format!("value {} is out of range for target type", value)),
+        Some(format!(
+            "value {} cannot be represented by the target type",
+            value
+        )),
     )
 }
 
@@ -645,6 +648,83 @@ where
         .transpose()
 }
 
+/// A NUMERIC parameter and whether the value the client sent is an integer.
+///
+/// `Decimal` keeps at most 28 fractional digits and rounds the rest of a binary NUMERIC, so
+/// `1e-29` decodes to `0`; `is_integer` comes from the wire digits instead.
+#[derive(Debug)]
+struct NumericParameter {
+    value: Decimal,
+    is_integer: bool,
+}
+
+impl<'a> FromSql<'a> for NumericParameter {
+    fn from_sql(
+        ty: &Type,
+        raw: &'a [u8],
+    ) -> std::result::Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        let value = Decimal::from_sql(ty, raw)?;
+        // Binary NUMERIC: ndigits u16, weight i16, sign u16, dscale u16, then ndigits
+        // base-10000 digits; the first weighs 10000^weight, so digits past index `weight`
+        // are fractional. A successful decode above has validated this layout.
+        let ndigits = usize::from(u16::from_be_bytes([raw[0], raw[1]]));
+        let weight = i16::from_be_bytes([raw[2], raw[3]]);
+        let first_fraction = usize::try_from(i32::from(weight) + 1).unwrap_or(0);
+        let is_integer = raw[8..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(ndigits)
+            .skip(first_fraction)
+            .all(|digit| *digit == [0, 0]);
+        Ok(Self { value, is_integer })
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        <Decimal as FromSql>::accepts(ty)
+    }
+}
+
+impl std::fmt::Display for NumericParameter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if !self.is_integer && self.value.is_integer() {
+            write!(f, "{} plus a fraction beyond 28 digits", self.value)
+        } else {
+            write!(f, "{}", self.value)
+        }
+    }
+}
+
+impl<'a> FromSqlText<'a> for NumericParameter {
+    fn from_sql_text(
+        ty: &Type,
+        input: &'a [u8],
+        format_options: &PgFormatOptions,
+    ) -> std::result::Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        // Text NUMERIC is parsed exactly, so the decoded value tells.
+        let value = Decimal::from_sql_text(ty, input, format_options)?;
+        Ok(Self {
+            is_integer: value.is_integer(),
+            value,
+        })
+    }
+}
+
+/// Converts a numeric parameter to an integer, rejecting a fractional value like an SQL
+/// number literal does.
+fn decimal_to_integer<U>(
+    data: Option<NumericParameter>,
+    convert: fn(&Decimal) -> Option<U>,
+) -> PgWireResult<Option<U>> {
+    checked_cast(data, |n| {
+        if n.is_integer {
+            convert(&n.value)
+        } else {
+            None
+        }
+    })
+}
+
 /// Converts a numeric parameter to an integer server type, or returns `None` for other types.
 fn to_integer_scalar<T>(
     data: Option<T>,
@@ -687,8 +767,8 @@ where
     }
 }
 
-/// Converts a float parameter to an integer or float server type. Without a server type, the
-/// value keeps the client's width.
+/// Converts a float parameter to an integer or float server type, rejecting a fractional value
+/// for an integer type. Without a server type, the value keeps the client's width.
 fn float_parameter<T>(
     data: Option<T>,
     server_type: Option<&ConcreteDataType>,
@@ -696,18 +776,28 @@ fn float_parameter<T>(
     unconverted: fn(Option<T>) -> ScalarValue,
 ) -> PgWireResult<ScalarValue>
 where
-    T: ToPrimitive + std::fmt::Display,
+    T: ToPrimitive + std::fmt::Display + Copy,
 {
     match server_type {
         None => Ok(unconverted(data)),
-        Some(ConcreteDataType::Float32(_)) => {
-            Ok(ScalarValue::Float32(checked_cast(data, T::to_f32)?))
-        }
+        // `to_f32` saturates a finite value beyond the f32 range to infinity.
+        Some(ConcreteDataType::Float32(_)) => Ok(ScalarValue::Float32(checked_cast(data, |n| {
+            n.to_f32()
+                .filter(|f| f.is_finite() || !n.to_f64().is_some_and(f64::is_finite))
+        })?)),
         Some(ConcreteDataType::Float64(_)) => {
             Ok(ScalarValue::Float64(checked_cast(data, T::to_f64)?))
         }
-        Some(server_type) => to_integer_scalar(data, server_type)?
-            .ok_or_else(|| parameter_type_mismatch(server_type, client_type)),
+        Some(server_type) => {
+            let value = to_integer_scalar(data, server_type)?
+                .ok_or_else(|| parameter_type_mismatch(server_type, client_type))?;
+            match data {
+                Some(n) if n.to_f64().is_some_and(|f| f.fract() != 0.0) => {
+                    Err(numeric_out_of_range_error(n))
+                }
+                _ => Ok(value),
+            }
+        }
     }
 }
 
@@ -724,10 +814,10 @@ fn list_parameter<T: Into<ScalarValue>>(
     }
 }
 
-fn uint64_list_parameter(data: Vec<Option<Decimal>>) -> PgWireResult<ScalarValue> {
+fn uint64_list_parameter(data: Vec<Option<NumericParameter>>) -> PgWireResult<ScalarValue> {
     let values = data
         .into_iter()
-        .map(|n| Ok(ScalarValue::UInt64(checked_cast(n, Decimal::to_u64)?)))
+        .map(|n| Ok(ScalarValue::UInt64(decimal_to_integer(n, Decimal::to_u64)?)))
         .collect::<PgWireResult<Vec<_>>>()?;
     Ok(ScalarValue::List(ScalarValue::new_list(
         &values,
@@ -808,14 +898,18 @@ pub(super) fn parameters_to_scalar_values(
                 ScalarValue::Int64,
             )?,
             &Type::NUMERIC => {
-                let data = portal.parameter::<Decimal>(idx, &client_type)?;
+                let data = portal.parameter::<NumericParameter>(idx, &client_type)?;
                 match server_type {
-                    Some(ConcreteDataType::Decimal128(dt)) => to_decimal_scalar_value(data, dt),
-                    Some(st @ ConcreteDataType::Timestamp(unit)) => {
-                        to_timestamp_scalar_value(data.and_then(|n| n.to_i64()), unit, st)?
+                    Some(ConcreteDataType::Decimal128(dt)) => {
+                        to_decimal_scalar_value(data.map(|n| n.value), dt)
                     }
+                    Some(st @ ConcreteDataType::Timestamp(unit)) => to_timestamp_scalar_value(
+                        decimal_to_integer(data, Decimal::to_i64)?,
+                        unit,
+                        st,
+                    )?,
                     Some(ConcreteDataType::UInt64(_)) | None => {
-                        ScalarValue::UInt64(checked_cast(data, Decimal::to_u64)?)
+                        ScalarValue::UInt64(decimal_to_integer(data, Decimal::to_u64)?)
                     }
                     Some(server_type) => return Err(mismatch(server_type)),
                 }
@@ -853,10 +947,18 @@ pub(super) fn parameters_to_scalar_values(
                 let data = portal.parameter::<PgInterval>(idx, &client_type)?;
                 match server_type {
                     None | Some(ConcreteDataType::Interval(IntervalType::MonthDayNano(_))) => {
-                        ScalarValue::IntervalMonthDayNano(data.map(|i| {
-                            IntervalMonthDayNano::new(i.months, i.days, i.microseconds * 1_000i64)
-                                .into()
-                        }))
+                        ScalarValue::IntervalMonthDayNano(
+                            data.map(|i| {
+                                let nanos = i
+                                    .microseconds
+                                    .checked_mul(1_000)
+                                    .ok_or_else(|| numeric_out_of_range_error(i.to_postgres()))?;
+                                PgWireResult::Ok(
+                                    IntervalMonthDayNano::new(i.months, i.days, nanos).into(),
+                                )
+                            })
+                            .transpose()?,
+                        )
                     }
                     Some(st @ ConcreteDataType::Interval(IntervalType::YearMonth(_))) => {
                         ScalarValue::IntervalYearMonth(
@@ -874,11 +976,11 @@ pub(super) fn parameters_to_scalar_values(
                         ScalarValue::IntervalDayTime(
                             data.map(|i| {
                                 if i.months != 0 || i.microseconds % 1000 != 0 {
-                                    Err(mismatch(st))
-                                } else {
-                                    Ok(IntervalDayTime::new(i.days, (i.microseconds / 1000) as i32)
-                                        .into())
+                                    return Err(mismatch(st));
                                 }
+                                let millis = i32::try_from(i.microseconds / 1000)
+                                    .map_err(|_| numeric_out_of_range_error(i.to_postgres()))?;
+                                Ok(IntervalDayTime::new(i.days, millis).into())
                             })
                             .transpose()?,
                         )
@@ -923,7 +1025,7 @@ pub(super) fn parameters_to_scalar_values(
                 &ArrowDataType::Int64,
             ),
             &Type::NUMERIC_ARRAY => {
-                match portal.parameter::<Vec<Option<Decimal>>>(idx, &client_type)? {
+                match portal.parameter::<Vec<Option<NumericParameter>>>(idx, &client_type)? {
                     None => ScalarValue::Null,
                     Some(data) => match server_type {
                         None => uint64_list_parameter(data)?,
@@ -932,7 +1034,7 @@ pub(super) fn parameters_to_scalar_values(
                             ConcreteDataType::Decimal128(dt) => {
                                 let values = data
                                     .into_iter()
-                                    .map(|n| to_decimal_scalar_value(n, dt))
+                                    .map(|n| to_decimal_scalar_value(n.map(|n| n.value), dt))
                                     .collect::<Vec<_>>();
                                 ScalarValue::List(ScalarValue::new_list(
                                     &values,
@@ -2128,13 +2230,16 @@ mod test {
             (T::INT2, ts(TimeUnit::Second), "7", Ok(V::TimestampSecond(Some(7), None))),
             (T::INT4, Some(D::Float64), "7", Err(MISMATCH)),
             (T::INT4, Some(D::Utf8), "7", Err(MISMATCH)),
-            // Floats convert to both float types and to integers that hold the truncated value.
+            // Floats convert to both float types and to integers that hold the value exactly.
             (T::FLOAT4, None, "1.5", Ok(V::Float32(Some(1.5)))),
             (T::FLOAT8, None, "1.5", Ok(V::Float64(Some(1.5)))),
             (T::FLOAT4, Some(D::Float64), "2.5", Ok(V::Float64(Some(2.5)))),
             (T::FLOAT8, Some(D::Float32), "1.5", Ok(V::Float32(Some(1.5)))),
+            (T::FLOAT8, Some(D::Float32), "1e300", Err(OUT_OF_RANGE)),
+            (T::FLOAT8, Some(D::Float32), "-1e300", Err(OUT_OF_RANGE)),
             (T::FLOAT4, Some(D::Int8), "100", Ok(V::Int8(Some(100)))),
-            (T::FLOAT8, Some(D::Int32), "2.7", Ok(V::Int32(Some(2)))),
+            (T::FLOAT8, Some(D::Int32), "2.7", Err(OUT_OF_RANGE)),
+            (T::FLOAT4, Some(D::UInt8), "-0.5", Err(OUT_OF_RANGE)),
             (T::FLOAT8, Some(D::UInt64), "200", Ok(V::UInt64(Some(200)))),
             (T::FLOAT4, Some(D::Int8), "200", Err(OUT_OF_RANGE)),
             (T::FLOAT8, Some(D::UInt64), "-1", Err(OUT_OF_RANGE)),
@@ -2145,6 +2250,13 @@ mod test {
             (T::NUMERIC, Some(D::UInt64), "18446744073709551615", Ok(V::UInt64(Some(u64::MAX)))),
             (T::NUMERIC, Some(D::UInt64), "18446744073709551616", Err(OUT_OF_RANGE)),
             (T::NUMERIC, Some(D::UInt64), "-1", Err(OUT_OF_RANGE)),
+            (T::NUMERIC, Some(D::UInt64), "1.5", Err(OUT_OF_RANGE)),
+            // pgJDBC sends BigDecimal("3.00") with its scale.
+            (T::NUMERIC, Some(D::UInt64), "3.00", Ok(V::UInt64(Some(3)))),
+            (T::NUMERIC, ts(TimeUnit::Millisecond), "-1000", Ok(V::TimestampMillisecond(Some(-1000), None))),
+            (T::NUMERIC, ts(TimeUnit::Millisecond), "1000.5", Err(OUT_OF_RANGE)),
+            (T::NUMERIC, ts(TimeUnit::Millisecond), "9223372036854775808", Err(OUT_OF_RANGE)),
+            (T::NUMERIC_ARRAY, Some(list(D::UInt64)), "{1.5}", Err(OUT_OF_RANGE)),
             (T::NUMERIC_ARRAY, Some(list(D::UInt64)), "{42,NULL,-1}", Err(OUT_OF_RANGE)),
             (T::NUMERIC_ARRAY, Some(list(D::UInt64)), "{18446744073709551616}", Err(OUT_OF_RANGE)),
             (T::NUMERIC_ARRAY, None, "{-1}", Err(OUT_OF_RANGE)),
@@ -2172,10 +2284,14 @@ mod test {
             (T::JSONB, Some(D::Binary), r#"{"a":1}"#, Ok(V::Binary(Some(br#"{"a":1}"#.to_vec())))),
             (T::JSONB, Some(D::Utf8), r#"{"a":1}"#, Err(MISMATCH)),
             (T::INTERVAL, None, "1 mon 2 days 00:00:00.003", Ok(V::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(1, 2, 3_000_000).into())))),
+            (T::INTERVAL, None, "3000000:00:00", Err(OUT_OF_RANGE)),
+            (T::INTERVAL, interval(IntervalUnit::MonthDayNano), "-3000000:00:00", Err(OUT_OF_RANGE)),
             (T::INTERVAL, interval(IntervalUnit::YearMonth), "1 year 2 mons", Ok(V::IntervalYearMonth(Some(14)))),
             (T::INTERVAL, interval(IntervalUnit::YearMonth), "1 mon 1 day", Err(MISMATCH)),
             (T::INTERVAL, interval(IntervalUnit::DayTime), "2 days 00:00:00.003", Ok(V::IntervalDayTime(Some(IntervalDayTime::new(2, 3).into())))),
             (T::INTERVAL, interval(IntervalUnit::DayTime), "00:00:00.000001", Err(MISMATCH)),
+            (T::INTERVAL, interval(IntervalUnit::DayTime), "1000:00:00", Err(OUT_OF_RANGE)),
+            (T::INTERVAL, interval(IntervalUnit::DayTime), "-1000:00:00", Err(OUT_OF_RANGE)),
             (T::INTERVAL, Some(D::Int32), "1 day", Err(MISMATCH)),
             // Integer and string arrays.
             (T::INT4_ARRAY, Some(list(D::Int32)), "{1,NULL}", Ok(V::List(V::new_list(&[V::Int32(Some(1)), V::Int32(None)], &ArrowDataType::Int32, true)))),
@@ -2218,6 +2334,112 @@ mod test {
                 error.detail
             ),
             result => panic!("expected a type mismatch, got {result:?}"),
+        }
+    }
+
+    /// Encodes a NUMERIC in the binary wire format: base-10000 `digits`, the first one
+    /// weighted 10000^`weight`.
+    fn binary_numeric(weight: i16, dscale: u16, digits: &[i16]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(digits.len() as i16).to_be_bytes());
+        buf.extend_from_slice(&weight.to_be_bytes());
+        buf.extend_from_slice(&0u16.to_be_bytes());
+        buf.extend_from_slice(&dscale.to_be_bytes());
+        for digit in digits {
+            buf.extend_from_slice(&digit.to_be_bytes());
+        }
+        buf
+    }
+
+    fn binary_numeric_array(elements: &[Vec<u8>]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        for header in [1, 0, Type::NUMERIC.oid() as i32, elements.len() as i32, 1] {
+            buf.extend_from_slice(&header.to_be_bytes());
+        }
+        for element in elements {
+            buf.extend_from_slice(&(element.len() as i32).to_be_bytes());
+            buf.extend_from_slice(element);
+        }
+        buf
+    }
+
+    /// Binary NUMERIC carries any number of fractional digits, more than `Decimal` holds.
+    #[test]
+    fn test_binary_numeric_fraction_for_integer_targets() {
+        let list = |item| DataType::List(Arc::new(Field::new("item", item, true)));
+        let ms = DataType::Timestamp(TimeUnit::Millisecond, None);
+        // 1e-29: one base-10000 digit 1000 weighted 10000^-8.
+        let tiny_fraction = binary_numeric(-8, 29, &[1000]);
+        // 3.00 with an explicit zero fraction group.
+        let three = binary_numeric(0, 2, &[3, 0]);
+        let cases = [
+            (Type::NUMERIC, None, tiny_fraction.clone(), None),
+            (
+                Type::NUMERIC,
+                Some(DataType::UInt64),
+                tiny_fraction.clone(),
+                None,
+            ),
+            (
+                Type::NUMERIC,
+                Some(ms.clone()),
+                binary_numeric(0, 29, &[1000, 0, 0, 0, 0, 0, 0, 0, 1000]),
+                None,
+            ),
+            (
+                Type::NUMERIC,
+                Some(DataType::UInt64),
+                three.clone(),
+                Some(ScalarValue::UInt64(Some(3))),
+            ),
+            (
+                Type::NUMERIC,
+                Some(ms),
+                three.clone(),
+                Some(ScalarValue::TimestampMillisecond(Some(3), None)),
+            ),
+            (
+                Type::NUMERIC_ARRAY,
+                Some(list(DataType::UInt64)),
+                binary_numeric_array(&[three.clone(), tiny_fraction]),
+                None,
+            ),
+            (
+                Type::NUMERIC_ARRAY,
+                Some(list(DataType::UInt64)),
+                binary_numeric_array(&[three]),
+                Some(ScalarValue::List(ScalarValue::new_list(
+                    &[ScalarValue::UInt64(Some(3))],
+                    &ArrowDataType::UInt64,
+                    true,
+                ))),
+            ),
+        ];
+        for (client_type, server_type, value, expected) in cases {
+            let plan = match &server_type {
+                Some(server_type) => build_plan_with_params(vec![("$1", server_type.clone())]),
+                None => LogicalPlanBuilder::empty(true).build().unwrap(),
+            };
+            let bind = Bind::new(None, None, vec![1], vec![Some(Bytes::from(value))], vec![]);
+            let statement = Arc::new(StoredStatement::new(
+                String::new(),
+                PgSqlPlan {
+                    plan: SqlPlan::Empty,
+                    copy_to_stdout_format: None,
+                    copy_from_stdin: None,
+                },
+                vec![Some(client_type.clone())],
+            ));
+            let portal = Portal::try_new(&bind, statement).unwrap();
+            let result = parameters_to_scalar_values(&plan, &portal);
+            let case = format!("{client_type} -> {server_type:?}");
+            match (result, expected) {
+                (Ok(values), Some(expected)) => assert_eq!(vec![expected], values, "{case}"),
+                (Err(PgWireError::UserError(error)), None) => {
+                    assert_eq!("numeric_value_out_of_range", error.message, "{case}")
+                }
+                (result, expected) => panic!("{case}: expected {expected:?}, got {result:?}"),
+            }
         }
     }
 
