@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, btree_map};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -381,12 +381,13 @@ impl RegionWriteCtx {
         });
 
         let mut writes = Vec::new();
-        for (notify, kvs) in take_key_values(
+        let mutations = take_key_values(
             &self.version.metadata,
             &mut self.wal_entry,
             &mut self.wal_notifiers,
             &mut self.memtable_mutations,
-        ) {
+        );
+        for (notify, kvs) in mutations {
             writes.push((kvs.mutation.sequence, notify, WriteData::Mutation(kvs)));
         }
         for (part, notify) in self.bulk_parts.drain(..).zip(&mut self.bulk_notifiers) {
@@ -418,8 +419,9 @@ impl RegionWriteCtx {
         let shared_rows = shared_part_rows(num_small_rows);
 
         let installer = Arc::new(PartInstaller::default());
-        // Each task has the notifiers of its writes with the rows to count once they are installed.
         let mut tasks = Vec::new();
+        // The notifiers of the writes of each task, with the rows to count once they are installed.
+        let mut task_notifiers = Vec::new();
         let mut writes = writes.into_iter().peekable();
         while let Some((_, notify, data)) = writes.next() {
             let small = small_rows(&data).is_some();
@@ -446,34 +448,29 @@ impl RegionWriteCtx {
                             .prepare_writes(&mutations, &bulk_schema);
                         installer.install(task_id, mutations.len(), runs)
                     });
-                    tasks.push((notifiers, task));
+                    tasks.push(task);
+                    task_notifiers.push(notifiers);
                 }
                 WriteData::Bulk(part) => {
-                    let notifiers = vec![(notify, part.num_rows())];
+                    task_notifiers.push(vec![(notify, part.num_rows())]);
                     let task = common_runtime::spawn_blocking_global(move || {
                         let parts = mutable.partitions().prepare_write_bulk(part, &bulk_schema);
                         installer.install(task_id, 1, [(1, parts)])
                     });
-                    tasks.push((notifiers, task));
+                    tasks.push(task);
                 }
             }
         }
 
-        // Wait for all tasks before a panic spreads, so none outlives this write.
-        let tasks = tasks
-            .into_iter()
-            .map(|(notifiers, task)| async move { (notifiers, task.await) });
-        let tasks = join_all(tasks).await;
-        let errors = installer.finish().await;
-        for (task_id, (notifiers, runs)) in tasks.into_iter().enumerate() {
+        let results = installer.finish(tasks).await;
+        for (notifiers, runs) in task_notifiers.into_iter().zip(results) {
             let mut notifiers = notifiers.into_iter();
-            for (run, num_writes) in runs.unwrap().into_iter().enumerate() {
-                let err = errors.get(&(task_id, run));
+            for (num_writes, err) in runs {
                 for (notify, num_rows) in notifiers.by_ref().take(num_writes) {
                     if err.is_none() {
                         self.put_num += num_rows;
                     } else {
-                        notify.err = err.cloned();
+                        notify.err = err.clone();
                     }
                 }
             }
@@ -493,7 +490,8 @@ impl RegionWriteCtx {
             &mut self.wal_entry,
             &mut self.wal_notifiers,
             &mut self.memtable_mutations,
-        );
+        )
+        .collect::<Vec<_>>();
 
         if mutations.len() == 1 {
             if let Err(err) = mutable_memtable.write(&mutations[0].1) {
@@ -670,6 +668,8 @@ struct InstallerState {
     finished: HashSet<usize>,
     /// Parts to install, in order. A memtable has a queue while it has parts to install.
     ready: BTreeMap<MemtableId, MemtableQueue>,
+    /// The memtables that have many rows to install, if no task is installing into them.
+    large: BTreeSet<MemtableId>,
     errors: HashMap<RunId, Arc<Error>>,
     /// Tasks that only install parts.
     helpers: Vec<JoinHandle<()>>,
@@ -678,13 +678,15 @@ struct InstallerState {
 #[derive(Default)]
 struct MemtableQueue {
     parts: VecDeque<RunPart>,
+    num_rows: usize,
     /// Whether a task is installing parts into the memtable.
     busy: bool,
 }
 
 impl MemtableQueue {
-    fn num_rows(&self) -> usize {
-        self.parts.iter().map(|(_, _, part)| part.num_rows()).sum()
+    /// The memtable may sort this many rows, so the parts should not wait for another memtable.
+    fn is_large(&self) -> bool {
+        self.num_rows >= UNORDERED_PART_THRESHOLD
     }
 }
 
@@ -720,11 +722,7 @@ impl PartInstaller {
     /// Installs parts until no memtable has any that another task does not take care of.
     fn install_ready<'a>(self: &'a Arc<Self>, mut state: MutexGuard<'a, InstallerState>) {
         while let Some((memtable_id, parts)) = state.take_ready() {
-            // The memtable may sort this many rows, so do not let the next memtable wait.
-            if state
-                .idle_queues()
-                .any(|(_, queue)| queue.num_rows() >= UNORDERED_PART_THRESHOLD)
-            {
+            if !state.large.is_empty() {
                 let installer = self.clone();
                 let helper = common_runtime::spawn_blocking_global(move || {
                     installer.install_ready(installer.state.lock().unwrap())
@@ -744,27 +742,42 @@ impl PartInstaller {
         }
     }
 
-    /// Waits for all helpers once all tasks have ended, and panics if one of them did. Returns the
-    /// errors of the runs that failed.
-    async fn finish(&self) -> HashMap<RunId, Arc<Error>> {
-        let mut results = Vec::new();
+    /// Waits for `tasks` and all helpers, and only then panics if one of them did. Returns the
+    /// runs of each task: the number of writes in it, and its error if it failed.
+    async fn finish(
+        &self,
+        tasks: Vec<JoinHandle<Vec<usize>>>,
+    ) -> Vec<Vec<(usize, Option<Arc<Error>>)>> {
+        let tasks = join_all(tasks).await;
+        let mut helper_results = Vec::new();
         loop {
             // A helper may have started another one.
             let helpers = mem::take(&mut self.state.lock().unwrap().helpers);
             if helpers.is_empty() {
                 break;
             }
-            results.extend(join_all(helpers).await);
+            helper_results.extend(join_all(helpers).await);
         }
-        for result in results {
+        for result in helper_results {
             result.unwrap();
         }
-        mem::take(&mut self.state.lock().unwrap().errors)
+
+        let mut errors = mem::take(&mut self.state.lock().unwrap().errors);
+        tasks
+            .into_iter()
+            .enumerate()
+            .map(|(task_id, runs)| {
+                runs.unwrap()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(run, num_writes)| (num_writes, errors.remove(&(task_id, run))))
+                    .collect()
+            })
+            .collect()
     }
 }
 
 impl InstallerState {
-    /// Adds the parts of a run.
     fn add(&mut self, id: RunId, parts: PreparedWrite) {
         let parts = parts
             .into_iter()
@@ -788,31 +801,38 @@ impl InstallerState {
 
     fn queue(&mut self, parts: impl IntoIterator<Item = RunPart>) {
         for part in parts {
-            let queue = self.ready.entry(part.1.id()).or_default();
+            let memtable_id = part.1.id();
+            let queue = self.ready.entry(memtable_id).or_default();
+            queue.num_rows += part.2.num_rows();
             queue.parts.push_back(part);
-        }
-    }
-
-    /// Takes the parts of a memtable into which no other task is installing parts.
-    fn take_ready(&mut self) -> Option<(MemtableId, VecDeque<RunPart>)> {
-        let (id, queue) = self.idle_queues().next()?;
-        queue.busy = true;
-        Some((*id, mem::take(&mut queue.parts)))
-    }
-
-    /// Gives back a memtable after the parts that [Self::take_ready] returned are installed.
-    fn release(&mut self, memtable_id: MemtableId) {
-        if let btree_map::Entry::Occupied(mut queue) = self.ready.entry(memtable_id) {
-            queue.get_mut().busy = false;
-            if queue.get().parts.is_empty() {
-                queue.remove();
+            if !queue.busy && queue.is_large() {
+                self.large.insert(memtable_id);
             }
         }
     }
 
-    /// Returns the queues that no task is installing.
-    fn idle_queues(&mut self) -> impl Iterator<Item = (&MemtableId, &mut MemtableQueue)> {
-        self.ready.iter_mut().filter(|(_, queue)| !queue.busy)
+    /// Takes the parts of a memtable into which no other task is installing parts. Those with many
+    /// rows go first.
+    fn take_ready(&mut self) -> Option<(MemtableId, VecDeque<RunPart>)> {
+        let memtable_id = self.large.pop_first().or_else(|| {
+            let mut queues = self.ready.iter();
+            queues.find(|(_, queue)| !queue.busy).map(|(id, _)| *id)
+        })?;
+        let queue = self.ready.get_mut(&memtable_id).unwrap();
+        queue.busy = true;
+        queue.num_rows = 0;
+        Some((memtable_id, mem::take(&mut queue.parts)))
+    }
+
+    /// Gives back a memtable after the parts that [Self::take_ready] returned are installed.
+    fn release(&mut self, memtable_id: MemtableId) {
+        let queue = self.ready.get_mut(&memtable_id).unwrap();
+        queue.busy = false;
+        if queue.parts.is_empty() {
+            self.ready.remove(&memtable_id);
+        } else if queue.is_large() {
+            self.large.insert(memtable_id);
+        }
     }
 }
 
@@ -828,7 +848,7 @@ fn take_key_values<'a>(
     wal_entry: &mut WalEntry,
     wal_notifiers: &'a mut [WriteNotify],
     memtable_mutations: &'a mut [(Mutation, WriteNotify)],
-) -> Vec<(&'a mut WriteNotify, KeyValues)> {
+) -> impl Iterator<Item = (&'a mut WriteNotify, KeyValues)> {
     debug_assert_eq!(wal_notifiers.len(), wal_entry.mutations.len());
 
     mem::take(&mut wal_entry.mutations)
@@ -840,7 +860,6 @@ fn take_key_values<'a>(
                 .map(|(mutation, notify)| (mem::take(mutation), notify)),
         )
         .filter_map(|(mutation, notify)| Some((notify, KeyValues::new(metadata, mutation)?)))
-        .collect()
 }
 
 /// Test-only hooks to make write ordering races deterministic.
@@ -965,6 +984,9 @@ pub(crate) mod test_hooks {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
+    use std::panic::AssertUnwindSafe;
+    use std::pin::pin;
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
 
@@ -982,6 +1004,7 @@ mod tests {
     use datatypes::json::value::JsonValue;
     use datatypes::schema::ColumnSchema;
     use datatypes::types::json_type::{JsonNativeType, JsonObjectType};
+    use futures::FutureExt;
     use mito_codec::key_values::KeyValue;
     use prost::Message;
     use rstest::rstest;
@@ -1602,8 +1625,7 @@ mod tests {
         /// Parts that are installed only after these events.
         held: Vec<(PartId, Vec<Event>)>,
         refused: Vec<PartId>,
-        /// The part that panics after the event.
-        panics: Option<(PartId, Event)>,
+        panics: Option<PartId>,
         log: Mutex<Vec<Event>>,
         logged: Condvar,
     }
@@ -1617,14 +1639,13 @@ mod tests {
         /// Blocks until all `events` happened.
         fn wait(&self, events: &[Event]) {
             let stuck = Duration::from_secs(30);
-            let (log, timeout) = self
+            let (log, result) = self
                 .logged
                 .wait_timeout_while(self.log.lock().unwrap(), stuck, |log| {
                     !events.iter().all(|event| log.contains(event))
                 })
                 .unwrap();
-            let log = log.clone();
-            assert!(!timeout.timed_out(), "{events:?} not in {log:?}");
+            assert!(!result.timed_out(), "{events:?} not in {log:?}");
         }
 
         fn log(&self) -> Vec<Event> {
@@ -1664,8 +1685,7 @@ mod tests {
             if let Some((_, events)) = probe.held.iter().find(|(held, _)| *held == id) {
                 probe.wait(events);
             }
-            if let Some((_, event)) = probe.panics.filter(|(panics, _)| *panics == id) {
-                probe.wait(&[event]);
+            if probe.panics == Some(id) {
                 panic!("part {id:?} panics");
             }
             if probe.refused.contains(&id) {
@@ -1944,6 +1964,27 @@ mod tests {
         assert!(installer.state.lock().unwrap().ready.is_empty());
     }
 
+    /// The first run of a task does not wait for the second one once the earlier task has finished.
+    #[test]
+    fn test_installer_takes_the_runs_of_an_unfinished_task() {
+        let mut region = ProbedRegion::new(Probe::default());
+        for _ in 0..3 {
+            region.push(Via::Bulk, &[0], Some(1.0));
+        }
+        let mut runs = region.take_bulk_runs().into_iter();
+        let (first, second) = (runs.next().unwrap(), runs.next().unwrap());
+
+        let installer = Arc::new(PartInstaller::default());
+        let last = iter::once_with(|| {
+            assert!(region.probe.installed().is_empty());
+            installer.install(0, 1, [first]);
+            assert_eq!(vec![(1, 0), (2, 0)], region.probe.installed());
+            runs.next().unwrap()
+        });
+        installer.install(1, 2, iter::once(second).chain(last));
+        assert_eq!(vec![(1, 0), (2, 0), (3, 0)], region.probe.installed());
+    }
+
     /// Each time partition gets its memtable when a part for it is prepared.
     #[tokio::test]
     async fn test_each_run_installs_before_the_next_one_is_prepared() {
@@ -2124,44 +2165,96 @@ mod tests {
         region.push(Via::Bulk, &timestamps, Some(1.0));
         let installer = Arc::new(PartInstaller::default());
         installer.install(0, 1, region.take_bulk_runs());
-        assert!(installer.finish().await.is_empty());
+        installer.finish(vec![]).await;
         assert_eq!(vec![(1, DAY), (1, 0)], region.probe.installed());
     }
 
+    #[test]
+    fn test_few_rows_in_many_memtables_need_no_helper() {
+        let mut region = ProbedRegion::new(Probe::default());
+        let last = 100 * DAY;
+        let mut timestamps: Vec<_> = (0..100).map(|day| day * DAY).collect();
+        timestamps.resize(100 + UNORDERED_PART_THRESHOLD, last);
+        region.push(Via::Bulk, &timestamps, Some(1.0));
+        let installer = Arc::new(PartInstaller::default());
+        installer.install(0, 1, region.take_bulk_runs());
+        let installed = region.probe.installed();
+        assert_eq!((101, (1, last)), (installed.len(), installed[0]));
+        assert!(installer.state.lock().unwrap().helpers.is_empty());
+    }
+
+    /// Polls `finish` while a part is being installed, and expects it to panic only afterwards.
+    async fn check_panic_waits(
+        probe: &Probe,
+        finish: impl Future<Output = Vec<Vec<(usize, Option<Arc<Error>>)>>>,
+    ) {
+        let mut finish = pin!(AssertUnwindSafe(finish).catch_unwind());
+        assert!(futures::poll!(&mut finish).is_pending());
+        probe.record(Event::Released);
+        let panic = finish.await.unwrap_err();
+        let message = panic.downcast_ref::<String>().unwrap();
+        let expected = format!("part {:?} panics", probe.panics.unwrap());
+        assert!(message.contains(&expected), "{message}");
+    }
+
     #[tokio::test]
-    async fn test_panic_of_a_helper_spreads() {
+    async fn test_panic_of_a_task_waits_for_the_others() {
         let mut region = ProbedRegion::new(Probe {
-            held: vec![((1, 0), vec![Event::Entered((1, DAY))])],
-            panics: Some(((1, DAY), Event::Installed((1, 0)))),
+            held: vec![
+                ((1, 0), vec![Event::Entered((2, DAY))]),
+                ((2, DAY), vec![Event::Released]),
+            ],
+            panics: Some((1, 0)),
+            ..Default::default()
+        });
+        region.push(Via::Bulk, &[0], Some(1.0));
+        region.push(Via::Bulk, &[DAY], Some(1.0));
+        let installer = Arc::new(PartInstaller::default());
+        let mut tasks = Vec::new();
+        for (task_id, run) in region.take_bulk_runs().into_iter().enumerate() {
+            let entered = Event::Entered([(1, 0), (2, DAY)][task_id]);
+            let task = installer.clone();
+            tasks.push(common_runtime::spawn_blocking_global(move || {
+                task.install(task_id, 1, [run])
+            }));
+            region.probe.wait(&[entered]);
+        }
+        while !tasks[0].is_finished() {
+            tokio::task::yield_now().await;
+        }
+        check_panic_waits(&region.probe, installer.finish(tasks)).await;
+        assert_eq!(vec![(2, DAY)], region.probe.installed());
+    }
+
+    #[tokio::test]
+    async fn test_panic_of_a_helper_waits_for_the_tasks() {
+        let mut region = ProbedRegion::new(Probe {
+            held: vec![((1, 0), vec![Event::Entered((1, DAY)), Event::Released])],
+            panics: Some((1, DAY)),
             ..Default::default()
         });
         let timestamps = [0, DAY].repeat(UNORDERED_PART_THRESHOLD);
         region.push(Via::Bulk, &timestamps, Some(1.0));
         let installer = Arc::new(PartInstaller::default());
-        installer.install(0, 1, region.take_bulk_runs());
-        let finish = tokio::spawn(async move { installer.finish().await.len() });
-        assert!(finish.await.unwrap_err().is_panic());
+        let (task, runs) = (installer.clone(), region.take_bulk_runs());
+        let task = common_runtime::spawn_blocking_global(move || task.install(0, 1, runs));
+        region.probe.wait(&[Event::Entered((1, DAY))]);
+        check_panic_waits(&region.probe, installer.finish(vec![task])).await;
+        assert_eq!(vec![(1, 0)], region.probe.installed());
     }
 
-    /// The first task panics while another one, or a helper, installs a part.
     #[tokio::test]
-    async fn test_panic_waits_for_other_parts_and_fails_the_writes() {
+    async fn test_panic_fails_all_writes() {
         let mut region = ProbedRegion::new(Probe {
-            held: vec![((2, DAY), vec![Event::Released])],
-            panics: Some(((1, 0), Event::Entered((2, DAY)))),
+            panics: Some((1, 0)),
             ..Default::default()
         });
-        region.push(Via::Bulk, &[0], Some(1.0));
-        region.push(Via::Bulk, &[DAY; UNORDERED_PART_THRESHOLD], Some(1.0));
-        let (probe, mut ctx) = (region.probe, region.ctx);
-        let mut write = tokio::spawn(async move { ctx.write_memtables().await });
-        // Gives a write that does not wait for the other part the time to end.
-        tokio::time::timeout(Duration::from_millis(200), &mut write)
-            .await
-            .unwrap_err();
-        probe.record(Event::Released);
+        for via in [Via::Wal, Via::Bulk, Via::SkipWal] {
+            region.push(via, &[0], Some(1.0));
+        }
+        let mut ctx = region.ctx;
+        let write = tokio::spawn(async move { ctx.write_memtables().await });
         assert!(write.await.unwrap_err().is_panic());
-        assert_eq!(vec![(2, DAY)], probe.installed());
         for waiter in region.waiters {
             assert!(waiter.await.unwrap().is_err());
         }

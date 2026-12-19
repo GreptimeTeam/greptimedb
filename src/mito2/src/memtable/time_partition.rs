@@ -682,7 +682,6 @@ impl TimePartitions {
 
         // safety: self.part_duration can only be present when reach here.
         let part_duration = self.part_duration_or_default();
-        let timestamp_unit = self.metadata.time_index_type().unit();
 
         let part_duration_sec = part_duration.as_secs() as i64;
         // SAFETY: Timestamps won't overflow when converting to Second.
@@ -703,25 +702,17 @@ impl TimePartitions {
                 reason: format!("Timestamp out of range: {:?}", ts),
             })
         };
-        if start_bucket == end_bucket && !ts_array.is_empty() {
-            let start = start_of_bucket(min)?;
-            let missing = present.insert(start.value()).then_some(start);
-            return Ok((matching, missing.into_iter().collect()));
-        }
-
-        // The buckets of the bounds may be too far apart to count those between them.
+        // Each bucket has at most one partition. The bounds may be too far apart to count the
+        // buckets between them.
         let all_present = end_bucket
             .checked_sub(start_bucket)
-            .is_some_and(|distance| distance < matching.len() as i64)
-            && (start_bucket..=end_bucket).all(|bucket| {
-                Timestamp::new_second(bucket * part_duration_sec)
-                    .convert_to(timestamp_unit)
-                    .is_some_and(|start| present.contains(&start.value()))
-            });
-        // Only lists buckets that have rows: the rows may be far apart.
+            .is_some_and(|distance| distance < matching.len() as i64);
         let missing = if all_present {
             Vec::new()
+        } else if start_bucket == end_bucket && !ts_array.is_empty() {
+            vec![start_of_bucket(min)?]
         } else {
+            // Only lists buckets that have rows: the rows may be far apart.
             let ts_primitive = match ts_array.data_type() {
                 DataType::Timestamp(unit, _) => match unit {
                     arrow::datatypes::TimeUnit::Second => ts_array
