@@ -18,7 +18,9 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
-use common_base::range_read::RangeReader;
+use async_trait::async_trait;
+use bytes::Bytes;
+use common_base::range_read::{Metadata, RangeReader};
 use common_base::term_token::{extract_like_probes, extract_regex_probes, extract_term_probes};
 use common_telemetry::{tracing, warn};
 use datatypes::schema::{FulltextBackend, FulltextOptions};
@@ -36,6 +38,7 @@ use roaring::RoaringBitmap;
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadata;
 use store_api::region_request::PathType;
+use store_api::storage::ColumnId;
 
 use crate::access_layer::{RegionFilePathFactory, WriteCachePathProvider};
 use crate::cache::file_cache::{FileCacheRef, FileType, IndexKey};
@@ -128,6 +131,36 @@ pub struct FulltextIndexApplier {
 }
 
 pub type FulltextIndexApplierRef = Arc<FulltextIndexApplier>;
+
+/// A native blob read directly or through the page cache.
+enum NativeSource<R> {
+    Direct(R),
+    Cached(CachedFulltextNativeReader<R>),
+}
+
+#[async_trait]
+impl<R: RangeReader> RangeReader for NativeSource<R> {
+    async fn metadata(&self) -> std::io::Result<Metadata> {
+        match self {
+            Self::Direct(reader) => reader.metadata().await,
+            Self::Cached(reader) => reader.metadata().await,
+        }
+    }
+
+    async fn read(&self, range: Range<u64>) -> std::io::Result<Bytes> {
+        match self {
+            Self::Direct(reader) => reader.read(range).await,
+            Self::Cached(reader) => reader.read(range).await,
+        }
+    }
+
+    async fn read_vec(&self, ranges: &[Range<u64>]) -> std::io::Result<Vec<Bytes>> {
+        match self {
+            Self::Direct(reader) => reader.read_vec(ranges).await,
+            Self::Cached(reader) => reader.read_vec(ranges).await,
+        }
+    }
+}
 
 impl FulltextIndexApplier {
     /// Creates a new `FulltextIndexApplier`.
@@ -404,35 +437,15 @@ impl FulltextIndexApplier {
         output: &mut [(usize, Vec<Range<usize>>)],
         metrics: Option<&mut FulltextIndexApplyMetrics>,
     ) -> Result<bool> {
-        let blob_key = format!("{INDEX_BLOB_TYPE_NATIVE}-{}", target.encode());
         // Files written before the native index, or whose data did not fit it,
         // have no such blob; they are scanned without pruning.
-        let Some((file_key, blob)) = self
-            .index_source
-            .blob(file_id, &blob_key, file_size_hint, metrics)
+        let Some(source) = self
+            .native_source(file_id, file_size_hint, target, metrics)
             .await?
         else {
             return Ok(false);
         };
-        let source = blob.reader().await.context(PuffinBuildReaderSnafu)?;
-        let rows = match &self.bloom_filter_index_cache {
-            Some(cache) => {
-                let blob_size = source
-                    .metadata()
-                    .await
-                    .context(MetadataSnafu)?
-                    .content_length;
-                let source = CachedFulltextNativeReader::new(
-                    file_key,
-                    target.clone(),
-                    blob_size,
-                    source,
-                    cache.clone(),
-                );
-                Self::native_rows(&source, file_rows, request).await
-            }
-            None => Self::native_rows(&source, file_rows, request).await,
-        };
+        let rows = Self::native_rows(&source, file_rows, request).await;
         let rows = match rows {
             Ok(Some(rows)) => rows,
             Ok(None) => return Ok(false),
@@ -446,6 +459,108 @@ impl FulltextIndexApplier {
         };
         intersect_rows(&rows, output);
         Ok(true)
+    }
+
+    /// Counts the rows of the file whose `lower(column)` holds every term in
+    /// `positives` and none in `negatives`. Each term must be a single native
+    /// token. Returns `None` when the file has no usable lowercased postings
+    /// for the column, which leaves the count unknown.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exact_term_count(
+        &self,
+        file_id: RegionIndexId,
+        file_size_hint: Option<u64>,
+        file_rows: usize,
+        column_id: ColumnId,
+        positives: &[&str],
+        negatives: &[&str],
+    ) -> Result<Option<u64>> {
+        let target = IndexTarget::ColumnId(column_id);
+        let Some(source) = self
+            .native_source(file_id, file_size_hint, &target, None)
+            .await?
+        else {
+            return Ok(None);
+        };
+        match Self::native_term_count(&source, file_rows, positives, negatives).await {
+            Ok(count) => Ok(count),
+            Err(err) if is_invalid_native_index(&err) => {
+                warn!(err; "Ignore the invalid native fulltext index of {target:?} in {file_id}");
+                Ok(None)
+            }
+            Err(err) => Err(err).context(ApplyFulltextIndexSnafu),
+        }
+    }
+
+    async fn native_term_count(
+        source: &impl RangeReader,
+        file_rows: usize,
+        positives: &[&str],
+        negatives: &[&str],
+    ) -> IndexResult<Option<u64>> {
+        let reader = NativeIndexReader::open(source, file_rows).await?;
+        // A case-sensitive file holds the original tokens; `lower(column)`
+        // would need every case variant of each term.
+        if reader.case_sensitive() {
+            return Ok(None);
+        }
+        let mut rows: Option<RoaringBitmap> = None;
+        for term in positives {
+            let hits = reader.find(term).await?;
+            let hits = match rows.take() {
+                Some(rows) => rows & hits,
+                None => hits,
+            };
+            if hits.is_empty() {
+                return Ok(Some(0));
+            }
+            rows = Some(hits);
+        }
+        // Without a positive term the complement would include NULL rows.
+        let Some(mut rows) = rows else {
+            return Ok(None);
+        };
+        for term in negatives {
+            rows -= reader.find(term).await?;
+            if rows.is_empty() {
+                break;
+            }
+        }
+        Ok(Some(rows.len()))
+    }
+
+    /// Opens the target's native blob, through the page cache when one is set.
+    async fn native_source(
+        &self,
+        file_id: RegionIndexId,
+        file_size_hint: Option<u64>,
+        target: &IndexTarget,
+        metrics: Option<&mut FulltextIndexApplyMetrics>,
+    ) -> Result<Option<NativeSource<impl RangeReader + use<>>>> {
+        let blob_key = format!("{INDEX_BLOB_TYPE_NATIVE}-{}", target.encode());
+        let Some((file_key, blob)) = self
+            .index_source
+            .blob(file_id, &blob_key, file_size_hint, metrics)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let source = blob.reader().await.context(PuffinBuildReaderSnafu)?;
+        let Some(cache) = &self.bloom_filter_index_cache else {
+            return Ok(Some(NativeSource::Direct(source)));
+        };
+        let blob_size = source
+            .metadata()
+            .await
+            .context(MetadataSnafu)?
+            .content_length;
+        Ok(Some(NativeSource::Cached(CachedFulltextNativeReader::new(
+            file_key,
+            target.clone(),
+            blob_size,
+            source,
+            cache.clone(),
+        ))))
     }
 
     /// Returns the rows that can satisfy `request`, or `None` if no part of it
@@ -945,6 +1060,47 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(rows.iter().collect::<Vec<_>>(), vec![0]);
+    }
+
+    #[tokio::test]
+    async fn test_native_term_count() {
+        let rows = [
+            "ERROR disk full",
+            "error: terror",
+            "error_code=7",
+            "",
+            "warn disk",
+            "Error retry disk",
+        ];
+        let blob = |case_sensitive| {
+            let mut writer = NativeIndexWriter::new(case_sensitive, MAX_TERM_BUDGET);
+            for text in rows {
+                writer.push(text).unwrap();
+            }
+            writer.finish().unwrap()
+        };
+        let lowered = blob(false);
+        let count = async |positives: &[&str], negatives: &[&str]| {
+            FulltextIndexApplier::native_term_count(&lowered, rows.len(), positives, negatives)
+                .await
+                .unwrap()
+        };
+        assert_eq!(count(&["error"], &[]).await, Some(4));
+        assert_eq!(count(&["error", "disk"], &[]).await, Some(2));
+        assert_eq!(count(&["error"], &["disk"]).await, Some(2));
+        assert_eq!(count(&["error"], &["retry", "full"]).await, Some(2));
+        assert_eq!(count(&["error", "warn"], &[]).await, Some(0));
+        assert_eq!(count(&["missing"], &["error"]).await, Some(0));
+        // The complement of a posting would also hold rows without text.
+        assert_eq!(count(&[], &["error"]).await, None);
+
+        let sensitive = blob(true);
+        assert_eq!(
+            FulltextIndexApplier::native_term_count(&sensitive, rows.len(), &["error"], &[])
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

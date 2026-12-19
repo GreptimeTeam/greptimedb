@@ -602,3 +602,163 @@ async fn explain_count(frontend: &Instance, sql: &str) -> String {
         .pretty_print()
         .await
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_metadata_count_fulltext_terms_standalone() {
+    common_telemetry::init_default_ut_logging();
+    let standalone = GreptimeDbStandaloneBuilder::new("metadata_count_fulltext_terms")
+        .with_mito_config(term_count_config())
+        .build()
+        .await;
+    check_fulltext_term_counts(standalone.fe_instance()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_metadata_count_fulltext_terms_distributed() {
+    common_telemetry::init_default_ut_logging();
+    let cluster = GreptimeDbClusterBuilder::new("metadata_count_fulltext_terms_dist")
+        .await
+        .with_datanodes(2)
+        .with_mito_config(term_count_config())
+        .build(false)
+        .await;
+    check_fulltext_term_counts(cluster.fe_instance()).await;
+}
+
+fn term_count_config() -> MitoConfig {
+    MitoConfig {
+        experimental_metadata_aggr: true,
+        schedule_compaction_after_edit: false,
+        ..Default::default()
+    }
+}
+
+/// Counts over `matches_term` conjunctions on a native fulltext column must
+/// equal the counts over the same rows without an index, whether or not the
+/// postings answer them.
+async fn check_fulltext_term_counts(frontend: &Instance) {
+    for (table, index) in [
+        ("ft_count", "FULLTEXT INDEX WITH (backend = 'inverted')"),
+        ("ft_truth", ""),
+    ] {
+        execute_sql(
+            frontend,
+            &format!(
+                "CREATE TABLE {table} (
+                    host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, msg STRING {index}
+                ) PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+                ENGINE=mito WITH (append_mode = 'true')"
+            ),
+        )
+        .await;
+        execute_sql(
+            frontend,
+            &format!(
+                "INSERT INTO {table} VALUES
+                    ('a', 1000, 'ERROR disk full'), ('a', 2000, 'error: terror'),
+                    ('a', 3000, NULL), ('z', 1000, 'error_code=7'),
+                    ('z', 2000, 'warn disk'), ('z', 3000, 'Error retry disk')"
+            ),
+        )
+        .await;
+        execute_sql(frontend, &format!("ADMIN FLUSH_TABLE('{table}')")).await;
+        execute_sql(
+            frontend,
+            &format!(
+                "INSERT INTO {table} VALUES
+                    ('a', 4000, 'error disk'), ('z', 4000, 'terror'), ('z', 5000, 'ok error')"
+            ),
+        )
+        .await;
+    }
+
+    // (filter, whether the postings answer the flushed files)
+    for (filter, counted) in [
+        ("matches_term(lower(msg), 'error')", true),
+        ("matches(msg, 'Error')", true),
+        ("matches(msg, 'error -disk')", true),
+        (
+            "matches_term(lower(msg), 'error') AND matches_term(lower(msg), 'disk')",
+            true,
+        ),
+        ("matches_term(lower(msg), 'error') AND ts >= 0", true),
+        ("matches_term(lower(msg), 'missing')", true),
+        ("matches_term(lower(msg), 'error') AND host = 'a'", true),
+        // Disjunctions, partial time coverage, a negation alone, and terms
+        // that are not single tokens are scanned.
+        ("matches(msg, 'error disk')", false),
+        ("matches_term(lower(msg), 'error') AND ts >= 2000", false),
+        ("NOT matches_term(lower(msg), 'error')", false),
+        ("matches_term(lower(msg), 'error_code')", false),
+        ("matches_term(msg, 'error')", false),
+    ] {
+        let truth = count_rows(
+            frontend,
+            &format!("SELECT count(*) FROM ft_truth WHERE {filter}"),
+        )
+        .await;
+        let sql = format!("SELECT count(*) FROM ft_count WHERE {filter}");
+        assert_count(frontend, &sql, truth).await;
+        let plan = explain_count(frontend, &sql).await;
+        assert_eq!(
+            plan.contains("PartialStatAggrExec"),
+            counted,
+            "{sql}: {plan}"
+        );
+    }
+
+    // Postings count overwritten rows, so tables that deduplicate don't count.
+    for (table, index) in [
+        ("ft_dedup", "FULLTEXT INDEX WITH (backend = 'inverted')"),
+        ("ft_dedup_truth", ""),
+    ] {
+        execute_sql(
+            frontend,
+            &format!(
+                "CREATE TABLE {table} (
+                    host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, msg STRING {index}
+                ) ENGINE=mito"
+            ),
+        )
+        .await;
+        for values in [
+            "('a', 1000, 'error one'), ('a', 2000, 'error two')",
+            "('a', 1000, 'fine')",
+        ] {
+            execute_sql(frontend, &format!("INSERT INTO {table} VALUES {values}")).await;
+            execute_sql(frontend, &format!("ADMIN FLUSH_TABLE('{table}')")).await;
+        }
+    }
+    let filter = "matches_term(lower(msg), 'error')";
+    let truth = count_rows(
+        frontend,
+        &format!("SELECT count(*) FROM ft_dedup_truth WHERE {filter}"),
+    )
+    .await;
+    assert_eq!(truth, 1);
+    let sql = format!("SELECT count(*) FROM ft_dedup WHERE {filter}");
+    assert_count(frontend, &sql, truth).await;
+    let plan = explain_count(frontend, &sql).await;
+    assert!(!plan.contains("PartialStatAggrExec"), "{sql}: {plan}");
+}
+
+async fn count_rows(frontend: &Instance, sql: &str) -> i64 {
+    let output = execute_sql(frontend, sql).await;
+    let batches = match output.data {
+        OutputData::RecordBatches(batches) => batches,
+        OutputData::Stream(stream) => RecordBatches::try_collect(stream).await.unwrap(),
+        OutputData::AffectedRows(rows) => panic!("{sql}: got {rows} affected rows"),
+    };
+    batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .iter()
+        })
+        .map(Option::unwrap)
+        .sum()
+}
