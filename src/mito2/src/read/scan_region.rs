@@ -520,7 +520,7 @@ impl ScanRegion {
 
     /// Creates a scan input.
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id()))]
-    async fn scan_input(mut self) -> Result<ScanInput> {
+    pub(crate) async fn scan_input(mut self) -> Result<ScanInput> {
         // Only SeqScan consumes a split. Other scanners can still use a
         // full count when every source is covered.
         let allow_partial = !self.use_unordered_scan() && !self.use_series_scan();

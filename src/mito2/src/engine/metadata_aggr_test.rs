@@ -3984,4 +3984,43 @@ async fn test_metadata_aggr_counts_term_postings() {
     .await;
     assert!(plan.contains("PartialStatAggrExec: exact_rows=6"), "{plan}");
     assert_eq!(rows, 6);
+
+    // Selecting the rows for other columns reads the proven files without
+    // the text column.
+    let metadata = region.version().metadata.clone();
+    let text_id = metadata.column_by_name("field_0").unwrap().column_id;
+    let input = crate::read::scan_region::ScanRegion::new(
+        region.version(),
+        region.access_layer.clone(),
+        ScanRequest {
+            filters: vec![term("error")],
+            projection: Some(vec![
+                metadata.column_index_by_name("tag_0").unwrap(),
+                metadata.column_index_by_name("ts").unwrap(),
+            ]),
+            select_term_rows: true,
+            ..Default::default()
+        },
+        crate::cache::CacheStrategy::EnableAll(cache.clone()),
+    )
+    .with_experimental_metadata_aggr(true)
+    .scan_input()
+    .await
+    .unwrap();
+    let selection = input.term_selection.unwrap();
+    assert!(selection.remaining_file_indices.is_empty());
+    assert_eq!(selection.proven.files.len(), 3);
+    assert!(
+        !selection.proven.read_cols.column_ids().contains(&text_id),
+        "{:?}",
+        selection.proven.read_cols.column_ids()
+    );
+    assert!(input.read_cols.column_ids().contains(&text_id));
+    let proven_rows: u64 = selection
+        .proven
+        .exact_term_rows
+        .values()
+        .map(|rows| rows.len())
+        .sum();
+    assert_eq!(proven_rows, 6);
 }
