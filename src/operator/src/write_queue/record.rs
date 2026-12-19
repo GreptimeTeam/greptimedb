@@ -82,7 +82,7 @@ use store_api::storage::{ColumnId, RegionId};
 use table::metadata::TableIdent;
 
 use crate::write_queue::ledger::ChargeGuard;
-use crate::write_request::WriteAttribution;
+use crate::write_request::{WriteAttribution, write_row_count};
 
 /// Stores an admission-local identifier assigned to a queued record.
 ///
@@ -496,6 +496,11 @@ pub(crate) struct RecordInit {
     pub(crate) retry_hint: RetryHint,
     /// Row ownership retained for future replay acknowledgement.
     ///
+    /// Its cumulative row count, across all spans, must be representable in
+    /// `usize`; [`WriteAttribution::try_row_count`] and
+    /// [`WriteAttribution::record`] reject an overflow, so [`Record::new`]
+    /// rejects an overflowing attribution whether or not it is tracked.
+    ///
     /// When the attribution is tracked, [`Record::new`] requires it to cover
     /// exactly the row count the request carries and compares only the total
     /// row counts, not per-row ownership masks. For a tracked bulk insert,
@@ -506,12 +511,12 @@ pub(crate) struct RecordInit {
     /// parsed as a RecordBatch, or a length that cannot be converted to
     /// `usize` rejects construction.
     ///
-    /// When the attribution is untracked, [`Record::new`] skips the row-count
-    /// consistency check and the strict tracked bulk-insert header validation,
-    /// including for bulk inserts with missing or invalid headers. Strict IPC
-    /// validation here exists for tracked attribution and payload consistency,
-    /// not as general protocol validation; request acceptance remains the
-    /// existing request processing path.
+    /// When the attribution is untracked, [`Record::new`] does not require its
+    /// row count to match the request and skips the strict tracked bulk-insert
+    /// header validation, including for bulk inserts with missing or invalid
+    /// headers. Strict IPC validation here exists for tracked attribution and
+    /// payload consistency, not as general protocol validation; request
+    /// acceptance remains the existing request processing path.
     ///
     /// Caller obligation: the future capture layer must build the attribution
     /// and payload from the same row mask.
@@ -607,7 +612,8 @@ impl Record {
     ///
     /// Returns [`RecordInitError::InconsistentRetryEvidence`] when the
     /// first-round outcome requires a retryable hint but `retry_hint` is
-    /// [`RetryHint::NonRetryable`], one of
+    /// [`RetryHint::NonRetryable`], [`RecordInitError::DeadlineOverflow`] when
+    /// `now + retry_budget` is not representable as an [`Instant`], one of
     /// [`RecordInitError::UnsupportedRequest`],
     /// [`RecordInitError::NotSingleRegionRequest`] or
     /// [`RecordInitError::RegionMismatch`] when the request does not belong to
@@ -918,18 +924,7 @@ fn request_region_id(request: &RegionRequest) -> Result<RegionId, RecordInitErro
 /// them as zero rows.
 fn request_row_count(request: &RegionRequest) -> Result<usize, RecordInitError> {
     match &request.body {
-        Some(Body::Inserts(inserts)) => Ok(inserts
-            .requests
-            .iter()
-            .filter_map(|request| request.rows.as_ref())
-            .map(|rows| rows.rows.len())
-            .sum()),
-        Some(Body::Deletes(deletes)) => Ok(deletes
-            .requests
-            .iter()
-            .filter_map(|request| request.rows.as_ref())
-            .map(|rows| rows.rows.len())
-            .sum()),
+        Some(Body::Inserts(_)) | Some(Body::Deletes(_)) => Ok(write_row_count(request)),
         Some(Body::BulkInsert(bulk)) => {
             let Some(bulk_insert_request::Body::ArrowIpc(data)) = &bulk.body else {
                 return Err(RecordInitError::MissingBulkInsertIpcHeader);
