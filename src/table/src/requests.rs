@@ -19,8 +19,6 @@ use std::fmt;
 use std::str::FromStr;
 
 use common_base::readable_size::ReadableSize;
-use common_datasource::object_store::oss::is_supported_in_oss;
-use common_datasource::object_store::s3::is_supported_in_s3;
 use common_query::AddColumnLocation;
 use common_time::TimeToLive;
 use common_time::range::TimestampRange;
@@ -29,6 +27,7 @@ use datatypes::json::JsonSettings;
 use datatypes::prelude::VectorRef;
 use datatypes::schema::{ColumnDefaultConstraint, ColumnSchema, Schema};
 use greptime_proto::v1::region::{build_index_request, compact_request};
+use object_store::connection::{is_supported_in_oss, is_supported_in_s3};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 pub use store_api::metric_engine_consts::LOGICAL_TABLE_METADATA_KEY;

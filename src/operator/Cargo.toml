@@ -22,7 +22,9 @@ workspace = true
 ahash.workspace = true
 api.workspace = true
 arrow.workspace = true
+arrow-ipc.workspace = true
 arrow-schema.workspace = true
+arrow-select.workspace = true
 async-stream.workspace = true
 async-trait.workspace = true
 backon.workspace = true
@@ -99,4 +101,5 @@ common-meta = { workspace = true, features = ["testing"] }
 common-test-util.workspace = true
 object-store = { workspace = true, features = ["testing"] }
 path-slash = "0.2"
+tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = { workspace = true, features = ["net"] }

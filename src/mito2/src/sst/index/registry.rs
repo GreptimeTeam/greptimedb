@@ -380,6 +380,11 @@ impl IndexBuildPlan {
         self.planned.is_empty()
     }
 
+    /// Without input reuse, only creators that understand weighted keys can run.
+    pub(crate) fn retain_series_updates(&mut self) {
+        self.planned.retain(|plan| plan.supports_series_updates());
+    }
+
     /// All requested column formats.
     pub fn entries(&self) -> impl Iterator<Item = &PlanEntry> {
         self.planned.iter().flat_map(|plan| plan.entries())

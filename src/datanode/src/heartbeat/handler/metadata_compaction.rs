@@ -136,7 +136,6 @@ impl MetadataCompactionHandler {
     }
 }
 
-#[async_trait::async_trait]
 impl InstructionHandler for MetadataCompactionHandler {
     type Instruction = MetadataCompaction;
 

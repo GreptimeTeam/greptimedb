@@ -154,6 +154,36 @@ const TSID_VALUE_OFFSET: usize = COLUMN_ID_ENCODE_SIZE + 5 + COLUMN_ID_ENCODE_SI
 /// Byte offset where tag columns start (after 9-byte table_id + 13-byte tsid entries).
 const TAGS_START_OFFSET: usize = COLUMN_ID_ENCODE_SIZE + 5 + COLUMN_ID_ENCODE_SIZE + 9;
 
+/// Returns the encoded byte length and number of non-null labels that fit in a new
+/// sparse key. Columnar merges need the same whole-label cutoff as `encode_to_vec`
+/// without materializing the key. Labels must be in encoding order.
+pub fn sparse_key_size<'a>(labels: impl Iterator<Item = &'a str>) -> (usize, usize) {
+    let mut bytes = TAGS_START_OFFSET;
+    let mut count = 0;
+    for label in labels {
+        let len = encoded_label_len(label.len());
+        if len > MAX_SPARSE_KEY_BYTES - bytes {
+            break;
+        }
+        bytes += len;
+        count += 1;
+    }
+    (bytes, count)
+}
+
+/// Order-preserving sparse key containing only the reserved series columns.
+pub fn encode_series_prefix(table_id: u32, tsid: u64) -> [u8; TAGS_START_OFFSET] {
+    let mut prefix = [0; TAGS_START_OFFSET];
+    let mut out = prefix.as_mut_slice();
+    out.put_u32(RESERVED_COLUMN_ID_TABLE_ID);
+    out.put_u8(1);
+    out.put_u32(table_id);
+    out.put_u32(RESERVED_COLUMN_ID_TSID);
+    out.put_u8(1);
+    out.put_u64(tsid);
+    prefix
+}
+
 /// Reads IDs from a sparse key whose encoding has already been established.
 pub fn read_prevalidated_series_ids(key: &[u8]) -> Option<(u32, u64)> {
     let prefix = key.first_chunk::<TAGS_START_OFFSET>()?;
@@ -442,13 +472,7 @@ impl SparsePrimaryKeyCodec {
 
     /// Encodes the given bytes into a [`SparseValues`].
     pub fn encode_internal(&self, table_id: u32, tsid: u64, buffer: &mut Vec<u8>) -> Result<()> {
-        buffer.reserve_exact(22);
-        buffer.put_u32(RESERVED_COLUMN_ID_TABLE_ID);
-        buffer.put_u8(1);
-        buffer.put_u32(table_id);
-        buffer.put_u32(RESERVED_COLUMN_ID_TSID);
-        buffer.put_u8(1);
-        buffer.put_u64(tsid);
+        buffer.extend_from_slice(&encode_series_prefix(table_id, tsid));
         Ok(())
     }
 
@@ -1038,6 +1062,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(MAX_SPARSE_KEY_BYTES, raw.len());
+        assert_eq!(
+            sparse_key_size(labels.into_iter().map(|(_, v)| v)),
+            (raw.len(), 1)
+        );
 
         let mut typed = Vec::new();
         codec.encode_internal(42, 7, &mut typed).unwrap();
@@ -1068,6 +1096,10 @@ mod tests {
                 &mut skipped,
             )
             .unwrap();
+        assert_eq!(
+            sparse_key_size(["first", large_label.as_str(), "suffix"].into_iter()),
+            (skipped.len(), 1)
+        );
         let decoded = codec.decode_sparse(&skipped).unwrap();
         assert!(decoded.get(&3).is_some());
         assert!(decoded.get(&1).is_none());

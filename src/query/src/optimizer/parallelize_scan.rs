@@ -22,6 +22,7 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{DataFusionError, Result};
 use store_api::region_engine::PartitionRange;
+use store_api::storage::ScanReadPolicy;
 use table::table::scan::RegionScanExec;
 pub use table::table::scan::assign_partition_ranges;
 
@@ -100,6 +101,13 @@ impl ParallelizeScan {
                             expected_partition_num,
                             descending,
                         ),
+                        // A bulk-once scan, such as an export, reads every range. Dealing
+                        // ranges oldest first moves its partitions through time together.
+                        None if region_scan_exec.request().read_policy
+                            == ScanReadPolicy::BulkOnce =>
+                        {
+                            assign_partition_ranges_by_time(ranges, expected_partition_num, false)
+                        }
                         None => assign_partition_ranges(ranges, expected_partition_num),
                     };
                     debug!(
@@ -231,12 +239,15 @@ mod test {
 
     #[test]
     fn test_only_filtered_time_topk_scans_get_time_ordered_ranges() {
-        let filter = body_is_not_null(unassigned_log_region_scan(time_ranges(&SHRINKING)));
+        let filter = body_is_not_null(unassigned_log_region_scan(
+            time_ranges(&SHRINKING),
+            ScanReadPolicy::Default,
+        ));
         let topk = Arc::new(sort_by(filter, Column::new("ts", 1), true).with_fetch(Some(100)));
         // A sibling scan that no TopK reads must keep the row-balanced assignment.
         let plan = UnionExec::try_new(vec![
             topk,
-            unassigned_log_region_scan(time_ranges(&SHRINKING)),
+            unassigned_log_region_scan(time_ranges(&SHRINKING), ScanReadPolicy::Default),
         ])
         .unwrap();
 
@@ -263,6 +274,42 @@ mod test {
             ],
             assignments
         );
+    }
+
+    #[test]
+    fn test_bulk_once_scans_get_ascending_time_ordered_ranges() {
+        // Newer ranges are larger, so the row-balanced assignment differs.
+        const GROWING: [usize; 8] = [100, 200, 300, 400, 500, 600, 700, 800];
+        // A sibling default scan must keep the row-balanced assignment.
+        let plan = UnionExec::try_new(vec![
+            unassigned_log_region_scan(time_ranges(&GROWING), ScanReadPolicy::BulkOnce),
+            unassigned_log_region_scan(time_ranges(&GROWING), ScanReadPolicy::Default),
+        ])
+        .unwrap();
+
+        let mut config = ConfigOptions::default();
+        config.execution.target_partitions = 3;
+        let plan = ParallelizeScan.optimize(plan, &config).unwrap();
+
+        let mut assignments = vec![];
+        plan.apply(|node| {
+            if let Some(scan) = node.downcast_ref::<RegionScanExec>() {
+                assignments.push(scan.get_uncollapsed_partition_ranges());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        let by_time = assign_partition_ranges_by_time(time_ranges(&GROWING), 3, false);
+        let by_rows = assign_partition_ranges(time_ranges(&GROWING), 3);
+        assert_ne!(members(&by_time), members(&by_rows));
+        assert_eq!(
+            vec![members(&by_time), members(&by_rows)],
+            assignments.iter().map(|p| members(p)).collect::<Vec<_>>()
+        );
+        // Every partition of the bulk-once scan starts with one of the oldest ranges.
+        let mut firsts: Vec<_> = assignments[0].iter().map(|p| p[0].identifier).collect();
+        firsts.sort();
+        assert_eq!(vec![0, 1, 2], firsts);
     }
 
     /// The range identifiers of each partition, ignoring order within and across

@@ -25,7 +25,6 @@ pub struct OpenRegionsHandler {
     pub open_region_parallelism: usize,
 }
 
-#[async_trait::async_trait]
 impl InstructionHandler for OpenRegionsHandler {
     type Instruction = Vec<OpenRegion>;
     async fn handle(

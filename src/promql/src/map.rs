@@ -356,8 +356,27 @@ pub(crate) fn rebuild_labels(
     name: Option<Arc<str>>,
     keep: impl Fn(&str) -> bool,
 ) -> Result<SeriesLabels> {
-    let tags = metric
-        .tags()
+    let tags = metric.tags();
+    if !tags
+        .iter()
+        .any(|label| label.value.is_empty() || !keep(&label.name))
+    {
+        // Nothing to drop: the shared label array already is the result, so hand it on
+        // instead of copying it into a vector that the caller would then discard. A group key
+        // outlives the scan, so it takes the materialized array rather than the batch view that
+        // would keep the whole scan alive.
+        let mut unchanged = metric.detached();
+        match (name, metric.name()) {
+            (Some(name), current) if current != Some(name.as_ref()) => {
+                unchanged.set("__name__", name).map_err(series_error)?;
+            }
+            (None, Some(_)) => unchanged.remove("__name__"),
+            _ => {}
+        }
+        return Ok(unchanged);
+    }
+
+    let tags = tags
         .iter()
         .filter(|label| !label.value.is_empty() && keep(&label.name))
         .cloned()

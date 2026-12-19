@@ -615,6 +615,11 @@ pub(crate) fn finished_histogram(
     if accumulator.evidence.poisoned {
         return Ok(None);
     }
+    // A fold no add reached has no compensation to add, so it runs that add's layout check on the
+    // value it answers.
+    if accumulator.compensation.is_none() {
+        accumulator.value.check_layout()?;
+    }
     let mut value = match (op, accumulator.mean.as_ref()) {
         (AggregateOp::Avg, Some(mean)) => {
             let mut mean = mean.clone();
@@ -646,11 +651,14 @@ pub(crate) fn finished_histogram(
 
 /// Bytes [`finish_histogram_group`] allocates for one group's result.
 fn histogram_finish_bytes(group: &Group, width: usize) -> usize {
+    // A compensation a fold no add reached does not hold is charged as held, as the fold charges it.
     let payload = group
         .histograms
         .values()
         .fold(0usize, |bytes, accumulator| {
-            bytes.saturating_add(accumulator_bytes(accumulator))
+            bytes
+                .saturating_add(accumulator_bytes(accumulator))
+                .saturating_add(accumulator.pending_compensation_bytes())
         });
     let rows = group.histograms.len();
     let fields = width.saturating_mul(
@@ -1133,8 +1141,10 @@ struct Group {
 pub(crate) struct HistogramAccumulator {
     /// The running sum; once an average switched to mean mode, the sum at the switch.
     value: FloatHistogram,
-    /// The compensation of the live value, with its bucket layout. `None` only while
-    /// [`FloatHistogram::kahan_add`] owns it, and once the position is poisoned.
+    /// The compensation of the live value, with its bucket layout. `None` until an add produced
+    /// one, as Prometheus leaves `histogramKahanC` nil, so a fold of one sample answers that
+    /// sample's counts and the sign of a zero `sum`; also `None` while
+    /// [`FloatHistogram::kahan_add`] owns it and once poisoned.
     compensation: Option<FloatHistogram>,
     /// The running mean an average switched to once its sum overflowed; `None` while it still sums.
     mean: Option<FloatHistogram>,
@@ -1403,16 +1413,22 @@ impl Group {
                 .saturating_add(accumulator_bytes(accumulator))
                 .saturating_add(backing));
         }
-        // An add can grow the buckets by at most the sample's payload.
+        // An add can grow the buckets by at most the sample's payload. A compensation the add
+        // allocates is charged as already held, in the retained state and in the copy alike.
         let before = accumulator_bytes(accumulator);
+        let pending = accumulator.pending_compensation_bytes();
         budget(
             retained
                 .saturating_add(before)
+                .saturating_add(pending.saturating_mul(2))
                 .saturating_add(sample.heap_bytes()),
         )?;
         if accumulator.uses_custom_buckets() != sample.uses_custom_buckets() {
+            // Poisoning drops the compensation, so the state releases its bytes.
             accumulator.poison();
-            return Ok(retained);
+            return Ok(retained
+                .saturating_sub(before)
+                .saturating_add(accumulator_bytes(accumulator)));
         }
         match fold.op {
             AggregateOp::Sum => accumulator.fold_sum(&sample)?,
@@ -1426,16 +1442,25 @@ impl Group {
 }
 
 impl HistogramAccumulator {
-    /// A fold of `sample` alone. The compensation must come from `new_compensation`: an
-    /// `empty_like` histogram has no bucket indices for the compensated add.
+    /// A fold of `sample` alone. No add has run, so there is no compensation yet.
     pub(crate) fn from_sample(sample: &FloatHistogram) -> Self {
         Self {
             value: sample.clone(),
-            compensation: Some(sample.new_compensation()),
+            compensation: None,
             mean: None,
             count: 1.0,
             evidence: HistogramEvidence::default(),
         }
+    }
+
+    /// Heap bytes of a compensation with the live value's layout, for a fold that holds none yet:
+    /// what the next add allocates, and what the estimates charge as held. Zero once it holds one or
+    /// is poisoned.
+    pub(crate) fn pending_compensation_bytes(&self) -> usize {
+        if self.compensation.is_some() || self.evidence.poisoned {
+            return 0;
+        }
+        self.mean.as_ref().unwrap_or(&self.value).heap_bytes()
     }
 
     /// Whether the live value (the mean once an average switched) uses custom buckets.
@@ -1525,10 +1550,11 @@ impl HistogramAccumulator {
             AggregateOp::Avg => &self.value,
             op => unreachable!("{op:?} does not fold a histogram payload"),
         };
+        // A fold no add reached exports the identity, which `from_payload` reads back as none.
         let compensation = self
             .compensation
             .clone()
-            .unwrap_or_else(|| value.new_compensation());
+            .unwrap_or_else(|| value.identity_compensation());
         Ok(StatePayload::Histogram(Box::new(HistogramState {
             value: histogram_batch(value)?,
             compensation: histogram_batch(&compensation)?,
@@ -1554,7 +1580,9 @@ impl HistogramAccumulator {
         Ok(Self {
             // The pre-switch sum is not exported, so a switched average holds the mean in both.
             value: value.clone(),
-            compensation: Some(compensation),
+            // A fold no add reached exported the identity; it holds no compensation here either,
+            // so `Final` adds nothing to its value, as `Complete` adds nothing.
+            compensation: (!compensation.is_identity_compensation()).then_some(compensation),
             mean: switched.then_some(value),
             count: payload.count,
             evidence: HistogramEvidence {
@@ -1607,11 +1635,8 @@ impl HistogramAccumulator {
         right: FloatHistogram,
         right_compensation: FloatHistogram,
     ) -> Result<()> {
-        let left_compensation = self
-            .compensation
-            .take()
-            .expect("a folding position keeps its compensation");
-        let (compensation, first) = self.value.kahan_add(&right, Some(left_compensation))?;
+        let left_compensation = self.compensation.take();
+        let (compensation, first) = self.value.kahan_add(&right, left_compensation)?;
         let (compensation, second) = self
             .value
             .kahan_add(&right_compensation, Some(compensation))?;

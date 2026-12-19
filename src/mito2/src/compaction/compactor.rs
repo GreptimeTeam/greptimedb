@@ -565,7 +565,8 @@ impl CompactionContext {
         &self,
         merge_output: MergeOutput,
     ) -> Result<(RegionEdit, ManifestVersion)> {
-        let edit = merge_output.into_region_edit();
+        let mut edit = merge_output.into_region_edit();
+        self.manifest_ctx.intern_edit_partition_exprs(&mut edit);
         let actions = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         let version = self
             .manifest_ctx
@@ -636,7 +637,7 @@ pub struct MergeOutput {
 impl MergeOutput {
     fn into_region_edit(self) -> RegionEdit {
         RegionEdit {
-            files_to_add: self.files_to_add,
+            files_to_add: self.files_to_add.into_iter().map(Into::into).collect(),
             files_to_remove: self.files_to_remove,
             timestamp_ms: Some(chrono::Utc::now().timestamp_millis()),
             compaction_time_window: self
@@ -884,6 +885,16 @@ impl DefaultSstMerger {
                         .iter()
                         .all(|input| existing.contains(&input.file_id()))
                 });
+        let partition_expr = if builder.narthex_format {
+            partition_expr.and_then(|rule| {
+                crate::read::series_scan::prepared::sample_partition_rule(
+                    &rule,
+                    &context.region_metadata,
+                )
+            })
+        } else {
+            partition_expr
+        };
         let index_build_inputs = Some(IndexBuildInputs {
             output_rows: None,
             plan: context.index_plan.clone(),
