@@ -834,6 +834,12 @@ mod tests {
         async fn list_files_recursive(&self, _: &str) -> Result<Vec<String>> {
             unreachable!()
         }
+        async fn delete_chunk_dir(&self, _: &str, _: u32) -> Result<()> {
+            unreachable!()
+        }
+        async fn list_chunk_dirs(&self, _: &str) -> Result<Vec<u32>> {
+            unreachable!()
+        }
         async fn list_file_sizes_recursive(&self, _: &str) -> Result<Vec<(String, u64)>> {
             unreachable!()
         }
