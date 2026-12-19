@@ -23,6 +23,7 @@ use datafusion::error::Result;
 use datatypes::series::histogram::{BucketSideView, HistogramView};
 
 use crate::histogram_eval::float_histogram::FloatHistogram;
+use crate::histogram_eval::fraction_excludes_nans;
 use crate::histogram_eval::native;
 
 /// A [`NativeHistogram`] borrowed as a [`HistogramView`]. Span offsets and lengths are copied
@@ -83,7 +84,7 @@ pub(crate) fn quantile_with_info(
 ) -> (f64, Option<NativeHistogramQuantileInfo>) {
     let view = LegacyView::new(histogram);
     match native::quantile(q, &view.view(), &mut Vec::new()) {
-        Ok(value) => (value, nan_observation_info(histogram, q)),
+        Ok(result) => result,
         // A layout the kernel refuses (e.g. custom buckets with a zero count) is NaN with no
         // note, as the legacy estimator answered.
         Err(_) => (f64::NAN, None),
@@ -98,53 +99,9 @@ pub(crate) fn fraction_with_info(
 ) -> (f64, bool) {
     let view = LegacyView::new(histogram);
     match native::fraction(lower, upper, &view.view(), &mut Vec::new()) {
-        Ok(value) => {
-            // A degenerate fraction (empty histogram, NaN or non-increasing bounds) reports
-            // nothing, as the legacy estimator did.
-            let excluded_nans = histogram.count != 0.0
-                && !lower.is_nan()
-                && !upper.is_nan()
-                && lower < upper
-                && histogram.sum.is_nan()
-                && bucket_total(histogram) < histogram.count;
-            (value, excluded_nans)
-        }
+        Ok(value) => (value, fraction_excludes_nans(&view.view(), lower, upper)),
         Err(_) => (f64::NAN, false),
     }
-}
-
-/// The NaN-observation note the kernel does not report. A NaN observation leaves the sum NaN and
-/// the bucket total below the count: the estimate is NaN when the requested rank falls past the
-/// bucket total, and skewed otherwise.
-fn nan_observation_info(
-    histogram: &NativeHistogram,
-    q: f64,
-) -> Option<NativeHistogramQuantileInfo> {
-    if histogram.count == 0.0 || !(0.0..=1.0).contains(&q) {
-        return None;
-    }
-    let total = bucket_total(histogram);
-    if !(histogram.sum.is_nan() && total < histogram.count) {
-        return None;
-    }
-    Some(if total < q * histogram.count {
-        NativeHistogramQuantileInfo::NaNResult
-    } else {
-        NativeHistogramQuantileInfo::NaNSkew
-    })
-}
-
-/// The sum of all bucket counts, in the kernel's forward walk order so rounding matches.
-fn bucket_total(histogram: &NativeHistogram) -> f64 {
-    let mut total = 0.0;
-    for count in histogram.negative_buckets.iter().rev() {
-        total += count;
-    }
-    total += histogram.zero_count;
-    for count in &histogram.positive_buckets {
-        total += count;
-    }
-    total
 }
 
 /// The native kernel's owned form of `histogram`; errors on a span list that steps backwards.
@@ -434,7 +391,7 @@ mod tests {
                 f64::NAN,
             ] {
                 let (value, _) = quantile_with_info(&histogram, q);
-                let expected =
+                let (expected, _) =
                     native::quantile(q, &view(&histogram, &positive, &negative), &mut Vec::new())
                         .unwrap();
                 assert_eq!(
@@ -467,6 +424,27 @@ mod tests {
             Some(NativeHistogramQuantileInfo::NaNSkew),
             "a rank inside the bucket total is still an estimate"
         );
+    }
+
+    #[test]
+    fn custom_bound_answers_before_the_rank_check_without_a_nan_note() {
+        let mut custom = empty(CUSTOM_BUCKETS_SCHEMA, 0.0, 10.0, f64::NAN, 0.0);
+        custom.custom_values = vec![1.0];
+        custom.positive_spans = vec![span(0, 2)];
+        custom.positive_buckets = vec![1.0, 8.0];
+
+        assert_eq!(quantile_with_info(&custom, 0.5), (1.0, None));
+        assert_eq!(quantile_with_info(&custom, 0.95), (1.0, None));
+    }
+
+    #[test]
+    fn custom_first_bucket_nonpositive_bound_answers_without_a_nan_note() {
+        let mut custom = empty(CUSTOM_BUCKETS_SCHEMA, 0.0, 10.0, f64::NAN, 0.0);
+        custom.custom_values = vec![-1.0, 1.0];
+        custom.positive_spans = vec![span(0, 3)];
+        custom.positive_buckets = vec![1.0, 5.0, 3.0];
+
+        assert_eq!(quantile_with_info(&custom, 0.1), (-1.0, None));
     }
 
     #[test]
