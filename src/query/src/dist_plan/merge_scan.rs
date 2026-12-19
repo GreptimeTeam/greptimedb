@@ -5732,7 +5732,9 @@ mod tests {
     fn merge_scan_reports_region_query_load_on_drop() {
         use store_api::metrics::{REGION_QUERY_CPU_TIME, REGION_QUERY_SCANNED_BYTES};
 
-        let region_id = RegionId::new(1024, 10002);
+        // Each query-load test uses a distinct table ID because the region
+        // counters are process-global and tests can run concurrently.
+        let region_id = RegionId::new(7001, 10002);
         let region_id_label = region_id.to_string();
         let labels = [&region_id_label];
         let _ = REGION_QUERY_CPU_TIME.remove_label_values(&labels);
@@ -5796,8 +5798,8 @@ mod tests {
     fn merge_scan_reports_query_load_with_metrics_region_id() {
         use store_api::metrics::{REGION_QUERY_CPU_TIME, REGION_QUERY_SCANNED_BYTES};
 
-        let logical_region_id = RegionId::new(1024, 10002);
-        let physical_region_id = RegionId::new(1024, 1);
+        let logical_region_id = RegionId::new(7002, 10002);
+        let physical_region_id = RegionId::new(7002, 1);
         let logical_region_id_label = logical_region_id.to_string();
         let physical_region_id_label = physical_region_id.to_string();
         let logical_labels = [&logical_region_id_label];
