@@ -14,6 +14,8 @@
 
 //! Open a metric region.
 
+use std::collections::BTreeSet;
+
 use api::region::RegionResponse;
 use common_error::ext::BoxedError;
 use common_telemetry::{error, info, warn};
@@ -60,6 +62,17 @@ impl MetricEngineInner {
             all_requests.push((metadata_region_id, open_metadata_region_request));
             all_requests.push((data_region_id, open_data_region_request));
             physical_region_ids.insert(region_id, physical_region_options);
+        }
+
+        // Acquire per-region lifecycle locks in ascending order to prevent deadlocks across
+        // overlapping batch opens while serializing against concurrent creates and cleanups.
+        let lock_region_ids = physical_region_ids
+            .keys()
+            .map(|id| utils::to_data_region_id(*id))
+            .collect::<BTreeSet<_>>();
+        let mut _lifecycle_guards = Vec::with_capacity(lock_region_ids.len());
+        for data_region_id in lock_region_ids {
+            _lifecycle_guards.push(self.lock_physical_region_lifecycle(data_region_id).await);
         }
 
         let mut results = self
@@ -122,27 +135,58 @@ impl MetricEngineInner {
     ) -> Result<RegionResponse> {
         let metadata_region_id = utils::to_metadata_region_id(physical_region_id);
         let data_region_id = utils::to_data_region_id(physical_region_id);
-        let _ = metadata_region_result
+        let metadata_ok = metadata_region_result.as_ref().is_some_and(Result::is_ok);
+        let data_ok = data_region_result.as_ref().is_some_and(Result::is_ok);
+        let rollback_if_unowned = || {
+            close_region_on_failure
+                && !self
+                    .state
+                    .read()
+                    .unwrap()
+                    .exist_physical_region(data_region_id)
+        };
+
+        let metadata_res = metadata_region_result
             .context(NoOpenRegionResultSnafu {
                 region_id: metadata_region_id,
-            })?
-            .context(OpenMitoRegionSnafu {
-                region_type: "metadata",
-            })?;
+            })
+            .and_then(|res| {
+                res.context(OpenMitoRegionSnafu {
+                    region_type: "metadata",
+                })
+            });
+        if let Err(err) = metadata_res {
+            if data_ok && rollback_if_unowned() {
+                self.close_mito_subregion(physical_region_id, data_region_id)
+                    .await;
+            }
+            return Err(err);
+        }
 
-        let data_region_response = data_region_result
+        let data_region_response = match data_region_result
             .context(NoOpenRegionResultSnafu {
                 region_id: data_region_id,
-            })?
-            .context(OpenMitoRegionSnafu {
-                region_type: "data",
-            })?;
+            })
+            .and_then(|res| {
+                res.context(OpenMitoRegionSnafu {
+                    region_type: "data",
+                })
+            }) {
+            Ok(resp) => resp,
+            Err(err) => {
+                if metadata_ok && rollback_if_unowned() {
+                    self.close_mito_subregion(physical_region_id, metadata_region_id)
+                        .await;
+                }
+                return Err(err);
+            }
+        };
 
         if let Err(err) = self
             .recover_states(physical_region_id, physical_region_options)
             .await
         {
-            if close_region_on_failure {
+            if rollback_if_unowned() {
                 self.close_physical_region_on_recovery_failure(physical_region_id)
                     .await;
             }
@@ -166,6 +210,7 @@ impl MetricEngineInner {
         request: RegionOpenRequest,
     ) -> Result<AffectedRows> {
         if request.is_physical_table() {
+            let _lifecycle_guard = self.lock_physical_region_lifecycle(region_id).await;
             if self
                 .state
                 .read()
@@ -222,6 +267,7 @@ impl MetricEngineInner {
     ) -> Result<AffectedRows> {
         let metadata_region_id = utils::to_metadata_region_id(region_id);
         let data_region_id = utils::to_data_region_id(region_id);
+        let _lifecycle_guard = self.lock_physical_region_lifecycle(data_region_id).await;
         let (clean_up_metadata_region_request, clean_up_data_region_request) =
             self.transform_clean_up_physical_region_request(request);
         let _ = self
