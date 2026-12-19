@@ -1241,7 +1241,7 @@ mod tests {
         };
         assert_eq!(vec![0, 99000], find(vec![1, 99001]));
         assert_eq!(vec![0, 99000, 200000], find(vec![1, 99001, 200001]));
-        // The bounds have rows.
+        // Only the second of two adjacent partitions is missing.
         assert_eq!(vec![99000, 100000], find(vec![99001, 100001]));
     }
 

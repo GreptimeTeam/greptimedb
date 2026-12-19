@@ -2220,12 +2220,16 @@ mod tests {
     #[tokio::test]
     async fn test_shared_parts_grow_with_the_batch() {
         let mut region = ProbedRegion::new(Probe::default());
-        for _ in 0..40 {
-            region.push(Via::Wal, &[0; 1000], Some(1.0));
+        for i in 0..40 {
+            region.push(Via::Wal, &[i % 2 * DAY; 1000], Some(1.0));
         }
         assert_eq!(vec![Some(1000); 40], region.write().await);
-        let expected: Vec<_> = (0..8).map(|i| (1 + i * 5000, 0)).collect();
-        assert_eq!(expected, region.probe.installed());
+        let mut installed = region.probe.installed();
+        installed.sort_unstable();
+        // Writes to both days share each part.
+        let parts = (0..8).map(|i| 1 + i * 5000);
+        let expected: Vec<_> = parts.flat_map(|id| [(id, 0), (id, DAY)]).collect();
+        assert_eq!(expected, installed);
     }
 
     #[tokio::test]
