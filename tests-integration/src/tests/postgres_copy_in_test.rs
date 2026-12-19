@@ -867,6 +867,164 @@ async fn test_postgres_copy_out_in_timestamp_round_trip() {
     server.shutdown().await.unwrap();
 }
 
+/// `COPY ... TO STDOUT WITH (FORMAT arrow)` emits a standalone Arrow IPC
+/// stream — schema, batches, end-of-stream marker and nothing else — that
+/// a plain IPC reader decodes and `COPY ... FROM STDIN WITH (FORMAT arrow)`
+/// re-imports byte for byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_postgres_copy_out_arrow_round_trip() {
+    use arrow::array::{Array, AsArray};
+    use arrow::ipc::reader::StreamReader;
+    use futures::StreamExt;
+    use std::io::Cursor;
+
+    init_default_ut_logging();
+    let (_guard, server) = setup_pg_server(StorageType::File, "pg_copy_out_arrow").await;
+    let port = server.bind_addr().unwrap().port();
+    let client = connect(port).await;
+
+    client
+        .simple_query(
+            "CREATE TABLE arrow_src (host STRING PRIMARY KEY, val DOUBLE, ts TIMESTAMP TIME INDEX);
+             CREATE TABLE arrow_dst (host STRING PRIMARY KEY, val DOUBLE, ts TIMESTAMP TIME INDEX);
+             INSERT INTO arrow_src VALUES ('a', 1.5, '2024-01-01 00:00:00'), ('b', NULL, '2024-01-01 00:00:01'), ('c', 3.0, '2024-01-01 00:00:02');",
+        )
+        .await
+        .unwrap();
+    // A non-UTC session must not leak into the binary payload.
+    client
+        .simple_query("SET TIMEZONE TO 'Asia/Shanghai'")
+        .await
+        .unwrap();
+
+    async fn copy_out_arrow(client: &tokio_postgres::Client, sql: &str) -> Vec<u8> {
+        let mut exported = Vec::new();
+        let mut out = Box::pin(client.copy_out(sql).await.unwrap());
+        while let Some(chunk) = out.as_mut().next().await {
+            exported.extend_from_slice(&chunk.unwrap());
+        }
+        exported
+    }
+
+    let exported = copy_out_arrow(
+        &client,
+        "COPY (SELECT host, val, ts FROM arrow_src ORDER BY ts) TO STDOUT WITH (FORMAT arrow)",
+    )
+    .await;
+
+    // A standard IPC reader sees the schema and rows, and stops exactly at
+    // the end of the payload: no PGCOPY trailer or other bytes follow the
+    // end-of-stream marker.
+    let mut cursor = Cursor::new(exported.as_slice());
+    let reader = StreamReader::try_new(&mut cursor, None).expect("valid Arrow IPC stream");
+    let field_names: Vec<_> = reader
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.name().clone())
+        .collect();
+    assert_eq!(field_names, vec!["host", "val", "ts"]);
+    let decoded: Vec<_> = reader.map(|rb| rb.unwrap()).collect();
+    let rows: usize = decoded.iter().map(|rb| rb.num_rows()).sum();
+    assert_eq!(rows, 3);
+    let first = &decoded[0];
+    assert_eq!(first.column(0).as_string::<i32>().value(0), "a");
+    assert_eq!(
+        first
+            .column(1)
+            .as_primitive::<arrow::datatypes::Float64Type>()
+            .value(0),
+        1.5
+    );
+    assert!(first.column(1).is_null(1));
+    let ts = first
+        .column(2)
+        .as_primitive::<arrow::datatypes::TimestampMillisecondType>()
+        .values();
+    assert_eq!(
+        ts[0], 1_704_067_200_000,
+        "epoch millis, not session-local time"
+    );
+    assert_eq!(
+        cursor.position() as usize,
+        exported.len(),
+        "bytes follow the Arrow IPC end-of-stream marker"
+    );
+
+    // The exact bytes re-import through the Arrow COPY IN path.
+    let written = feed_copy_in(
+        &client,
+        "COPY arrow_dst FROM STDIN WITH (FORMAT arrow)",
+        exported.chunks(1024).map(Bytes::copy_from_slice).collect(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(written, 3);
+    let messages = client
+        .simple_query("SELECT host, CAST(ts AS BIGINT) AS ts_millis FROM arrow_dst ORDER BY ts")
+        .await
+        .unwrap();
+    let rows: Vec<_> = messages
+        .iter()
+        .filter_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(_) => Some((host_of(m, 0), host_of(m, 1))),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("a".to_string(), "1704067200000".to_string()),
+            ("b".to_string(), "1704067201000".to_string()),
+            ("c".to_string(), "1704067202000".to_string()),
+        ]
+    );
+    let messages = client
+        .simple_query(
+            "SELECT COUNT(*) FROM arrow_dst WHERE (host = 'a' AND val = 1.5) OR (host = 'b' AND val IS NULL) OR (host = 'c' AND val = 3.0)",
+        )
+        .await
+        .unwrap();
+    let count = messages
+        .iter()
+        .find_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(_) => Some(host_of(m, 0)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(count, "3");
+
+    // No matching rows still export a valid, empty IPC stream.
+    let empty = copy_out_arrow(
+        &client,
+        "COPY (SELECT host, val, ts FROM arrow_src WHERE host = 'nope') TO STDOUT WITH (FORMAT arrow)",
+    )
+    .await;
+    let reader =
+        StreamReader::try_new(empty.as_slice(), None).expect("valid empty Arrow IPC stream");
+    assert_eq!(reader.schema().fields().len(), 3);
+    assert_eq!(reader.count(), 0);
+
+    // An unsupported format is an error, not a silent text export.
+    let err = match client
+        .copy_out("COPY (SELECT 1) TO STDOUT WITH (FORMAT parquet)")
+        .await
+    {
+        Ok(_) => panic!("FORMAT parquet must be rejected"),
+        Err(err) => err,
+    };
+    assert_eq!(err.code(), Some(&SqlState::FEATURE_NOT_SUPPORTED));
+    let message = err.as_db_error().map(|e| e.message().to_string());
+    assert_eq!(
+        message.as_deref(),
+        Some("COPY TO STDOUT does not support format \"parquet\"")
+    );
+    // The rejected Parse leaves the session usable.
+    assert!(!client.simple_query("SELECT 1").await.unwrap().is_empty());
+
+    server.shutdown().await.unwrap();
+}
+
 /// Empty fields — quoted or not — import as NULL, matching the
 /// file-based COPY ... FROM 'file.csv' behavior exactly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
