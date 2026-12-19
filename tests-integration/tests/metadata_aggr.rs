@@ -906,10 +906,11 @@ async fn check_fulltext_term_selection(frontend: &Instance) {
             "SELECT host, ts FROM {t} WHERE matches(msg, 'error -disk') AND ts > 2000 ORDER BY host, ts",
             true,
         ),
-        // The top rows come from the memtable and the indexed file.
+        // The top rows come from the memtable and the indexed file. A
+        // time-index Top-K keeps its own scan instead of the split.
         (
             "SELECT host, ts FROM {t} WHERE matches_term(lower(msg), 'error') ORDER BY ts DESC, host LIMIT 3",
-            true,
+            false,
         ),
         (
             "SELECT host, ts FROM {t} WHERE matches_term(lower(msg), 'missing') ORDER BY host, ts",

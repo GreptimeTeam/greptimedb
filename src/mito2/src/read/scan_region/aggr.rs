@@ -313,6 +313,19 @@ impl TermDecision {
     }
 }
 
+/// Whether every row of `file` satisfies the scan's time range, partition
+/// and the non-term `filters`.
+fn rows_satisfy_filters(input: &ScanInput, filters: &AggrFilters, file: &FileHandle) -> bool {
+    let (start, end) = file.time_range();
+    input
+        .time_range
+        .as_ref()
+        .is_none_or(|range| range.contains(&start) && range.contains(&end))
+        && input.file_time_bounds_fit(file)
+        && (input.region_partition_expr.is_none() || input.should_skip_region_partition(file))
+        && filters.covers(file)
+}
+
 /// The proven rows of the files a time-index Top-K over term filters may
 /// narrow. A file qualifies only if each of its rows satisfies the scan's
 /// filters other than the terms, so every proven row satisfies them all.
@@ -336,15 +349,7 @@ impl TimeTopKRows {
             .iter()
             .filter(|file| {
                 let (start, end) = file.time_range();
-                start <= end
-                    && input
-                        .time_range
-                        .as_ref()
-                        .is_none_or(|range| range.contains(&start) && range.contains(&end))
-                    && input.file_time_bounds_fit(file)
-                    && (input.region_partition_expr.is_none()
-                        || input.should_skip_region_partition(file))
-                    && filters.covers(file)
+                start <= end && rows_satisfy_filters(input, &filters, file)
             })
             .map(|file| file.file_id().file_id())
             .collect();
@@ -391,7 +396,7 @@ pub(crate) fn term_column(metadata: &RegionMetadata, request: &ScanRequest) -> O
 }
 
 /// Returns the conjuncts of `filters` other than the term filters that
-/// [`term_rows`] answers.
+/// postings answer.
 pub(crate) fn without_term_filters(filters: &[Expr]) -> Vec<Expr> {
     let mut conjuncts = Vec::new();
     for expr in filters {
@@ -711,14 +716,10 @@ fn classify(
         if !range.intersects(&TimestampRange::new_inclusive(Some(start), Some(end))) {
             continue;
         }
-        let candidate = range.contains(&start)
-            && range.contains(&end)
-            // Zero is unknown in legacy manifests.
-            && file.num_rows() > 0
+        // Zero is unknown in legacy manifests.
+        let candidate = file.num_rows() > 0
             && (input.append_mode || file.num_rows() == 1 || file.dedup_marker_trusted())
-            && input.file_time_bounds_fit(file)
-            && (input.region_partition_expr.is_none() || input.should_skip_region_partition(file))
-            && filters.covers(file);
+            && rows_satisfy_filters(input, &filters, file);
         if !candidate && !allow_partial {
             return None;
         }

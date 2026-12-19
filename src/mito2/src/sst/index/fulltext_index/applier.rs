@@ -508,7 +508,7 @@ impl FulltextIndexApplier {
             return Ok(None);
         };
         match Self::native_term_rows(&source, file_rows, positives, negatives).await {
-            Ok(count) => Ok(count),
+            Ok(rows) => Ok(rows),
             Err(err) if is_invalid_native_index(&err) => {
                 warn!(err; "Ignore the invalid native fulltext index of {target:?} in {file_id}");
                 Ok(None)

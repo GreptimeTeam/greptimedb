@@ -393,8 +393,11 @@ impl DummyTableProvider {
     }
 
     /// Whether this Mito scan may still be asked to select term filter rows.
+    /// A time-index Top-K hint takes precedence: splitting the scan would
+    /// hide it from the Top-K scan optimizations.
     pub(crate) fn needs_select_term_rows(&self) -> bool {
-        self.engine.name() == "mito" && !self.scan_request.lock().unwrap().select_term_rows
+        let request = self.scan_request.lock().unwrap();
+        self.engine.name() == "mito" && !request.select_term_rows && request.time_topk.is_none()
     }
 
     pub(crate) fn with_select_term_rows(&self) {
