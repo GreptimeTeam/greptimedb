@@ -1335,7 +1335,7 @@ mod tests {
         Bulk,
     }
 
-    fn last_non_null_region() -> VersionControlRef {
+    fn new_last_non_null_region() -> VersionControlRef {
         let metadata = metadata_for_test();
         let builder = Arc::new(MergingMemtableBuilder);
         let mutable = TimePartitions::new(metadata.clone(), builder, 0, None);
@@ -1349,7 +1349,7 @@ mod tests {
         Arc::new(VersionControl::new(version))
     }
 
-    fn ctx_of(region: &VersionControlRef) -> RegionWriteCtx {
+    fn new_write_ctx(region: &VersionControlRef) -> RegionWriteCtx {
         let region_id = region.current().version.metadata.region_id;
         RegionWriteCtx::new(
             region_id,
@@ -1422,12 +1422,13 @@ mod tests {
             [Via::Bulk, Via::Wal, Via::Bulk],
             [Via::Bulk, Via::Bulk, Via::Bulk],
         ] {
-            let region = last_non_null_region();
-            let mut ctx = ctx_of(&region);
+            let region = new_last_non_null_region();
+            let mut ctx = new_write_ctx(&region);
             let _waiter = push_value(&mut ctx, Via::Wal, Some(0.0));
             ctx.write_memtables().await;
+            assert_eq!(Some(0.0), merged_value(&ctx));
 
-            let mut ctx = ctx_of(&region);
+            let mut ctx = new_write_ctx(&region);
             let values = [Some(1.0), Some(2.0), None];
             let waiters = vias
                 .into_iter()
@@ -1447,7 +1448,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_failed_last_non_null_write_leaves_the_others() {
-        let mut ctx = ctx_of(&last_non_null_region());
+        let mut ctx = new_write_ctx(&new_last_non_null_region());
         let waiters = [
             (Via::Wal, 1.0),
             (Via::Bulk, 2.0),
@@ -1478,7 +1479,7 @@ mod tests {
     #[test]
     fn test_only_last_non_null_batches_need_sequence_order() {
         for via in [Via::Wal, Via::SkipWal, Via::Bulk] {
-            let mut ctx = ctx_of(&last_non_null_region());
+            let mut ctx = new_write_ctx(&new_last_non_null_region());
             let _first = push_value(&mut ctx, via, None);
             assert!(!ctx.needs_sequence_order(), "{via:?}");
             let _second = push_value(&mut ctx, via, None);
