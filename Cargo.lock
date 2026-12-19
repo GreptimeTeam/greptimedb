@@ -14976,11 +14976,8 @@ dependencies = [
 name = "standalone"
 version = "1.4.0-beta.1"
 dependencies = [
- "api",
  "async-trait",
  "auth",
- "catalog",
- "client",
  "common-base",
  "common-config",
  "common-error",
@@ -14990,18 +14987,13 @@ dependencies = [
  "common-meta",
  "common-options",
  "common-procedure",
- "common-query",
- "common-recordbatch",
- "common-stat",
  "common-telemetry",
  "common-time",
- "common-version",
  "common-wal",
  "datanode",
  "file-engine",
  "flow",
  "frontend",
- "hostname 0.4.1",
  "humantime-serde",
  "log-store",
  "mito2",
@@ -15010,12 +15002,40 @@ dependencies = [
  "serde",
  "servers",
  "snafu 0.8.6",
+ "standalone-adapter",
  "store-api",
  "table",
  "temp-env",
- "tokio",
  "toml 0.8.23",
  "url",
+]
+
+[[package]]
+name = "standalone-adapter"
+version = "1.4.0-beta.1"
+dependencies = [
+ "api",
+ "async-trait",
+ "catalog",
+ "client",
+ "common-error",
+ "common-macro",
+ "common-meta",
+ "common-procedure",
+ "common-query",
+ "common-recordbatch",
+ "common-stat",
+ "common-telemetry",
+ "common-time",
+ "common-version",
+ "datanode",
+ "flow",
+ "hostname 0.4.1",
+ "mito2",
+ "servers-api",
+ "snafu 0.8.6",
+ "store-api",
+ "tokio",
 ]
 
 [[package]]

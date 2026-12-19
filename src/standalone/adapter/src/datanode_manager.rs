@@ -29,11 +29,12 @@ use common_recordbatch::SendableRecordBatchStream;
 use common_telemetry::tracing;
 use common_telemetry::tracing_context::{FutureExt, TracingContext};
 use datanode::region_server::RegionServer;
-use servers::grpc::region_server::RegionServerHandler;
+use servers_api::grpc::region_server::RegionServerHandler;
 use snafu::ResultExt;
 
 use crate::error::{InvalidRegionRequestSnafu, InvokeRegionServerSnafu, Result};
 
+/// Routes datanode and flownode requests to the local servers.
 pub struct StandaloneDatanodeManager {
     pub region_server: RegionServer,
     pub flow_server: FlownodeRef,
