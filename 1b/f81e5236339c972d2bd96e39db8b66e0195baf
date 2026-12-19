@@ -1,0 +1,39 @@
+.agents/architecture-invariants.md
+  s_65c3d8db9d2f8f::t_36e4c4b627866a 56
+src/standalone/adapter/src/error.rs
+  s_65c3d8db9d2f8f::t_36e4c4b627866a 1-58
+src/standalone/adapter/src/lib.rs
+  s_65c3d8db9d2f8f::t_36e4c4b627866a 1-22
+src/standalone/Cargo.toml
+  s_65c3d8db9d2f8f::t_36e4c4b627866a 37
+Cargo.toml
+  s_65c3d8db9d2f8f::t_36e4c4b627866a 73,408
+src/standalone/adapter/src/datanode_manager.rs
+  s_65c3d8db9d2f8f::t_36e4c4b627866a 1-284
+src/standalone/adapter/Cargo.toml
+  s_65c3d8db9d2f8f::t_36e4c4b627866a 1-35
+src/standalone/src/error.rs
+  s_65c3d8db9d2f8f::t_36e4c4b627866a 17
+Cargo.lock
+  s_65c3d8db9d2f8f::t_fd733ad6d5230d 15005,15013-15040
+src/standalone/adapter/src/information_extension.rs
+  s_65c3d8db9d2f8f::t_ed7e991bc24178 34,44,156-160,183-202
+src/standalone/src/lib.rs
+  s_65c3d8db9d2f8f::t_575b05979f2da8 22-24
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1bf81e5236339c972d2bd96e39db8b66e0195baf",
+  "prompts": {},
+  "sessions": {
+    "s_65c3d8db9d2f8f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a62-47be-7b83-b16c-0214dccc49a8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
