@@ -515,13 +515,9 @@ fn get_influxdb_credentials<B>(request: &Request<B>) -> Result<Option<(Username,
             return Ok(None);
         };
 
-        let query_str = urlencoding::decode(query_str).context(UrlDecodeSnafu)?;
-
-        match extract_influxdb_user_from_query(&query_str) {
+        match extract_influxdb_user_from_query(query_str) {
             (None, None) => Ok(None),
-            (Some(username), Some(password)) => {
-                Ok(Some((username.to_string(), password.to_string().into())))
-            }
+            (Some(username), Some(password)) => Ok(Some((username, password.into()))),
             _ => InvalidParameterSnafu {
                 reason: "influxdb auth: username and password must be provided together"
                     .to_string(),
@@ -632,15 +628,25 @@ fn extract_bucket_from_query(query: &str) -> Option<&str> {
     extract_param_from_query(query, "bucket")
 }
 
-fn extract_influxdb_user_from_query(query: &str) -> (Option<&str>, Option<&str>) {
+/// Decodes names and values like InfluxDB's Go `url.ParseQuery`, where `+` is a space.
+/// A pair that does not decode to UTF-8 is skipped rather than lossily replaced.
+fn extract_influxdb_user_from_query(query: &str) -> (Option<String>, Option<String>) {
+    let decode = |s: &str| urlencoding::decode(&s.replace('+', " ")).map(|s| s.into_owned());
     let mut username = None;
     let mut password = None;
 
     for pair in query.split('&') {
-        if pair.starts_with("u=") && pair.len() > 2 {
-            username = Some(&pair[2..]);
-        } else if pair.starts_with("p=") && pair.len() > 2 {
-            password = Some(&pair[2..]);
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let (Ok(name), Ok(value)) = (decode(name), decode(value)) else {
+            continue;
+        };
+        if value.is_empty() {
+            continue;
+        }
+        match name.as_str() {
+            "u" => username = Some(value),
+            "p" => password = Some(value),
+            _ => {}
         }
     }
     (username, password)
@@ -1219,30 +1225,54 @@ pub(crate) mod tests {
 
     #[test]
     fn test_extract_user() {
-        assert_matches!(extract_influxdb_user_from_query(""), (None, None));
-        assert_matches!(extract_influxdb_user_from_query("u="), (None, None));
-        assert_matches!(
-            extract_influxdb_user_from_query("u=123"),
-            (Some("123"), None)
-        );
-        assert_matches!(
-            extract_influxdb_user_from_query("u=123&p="),
-            (Some("123"), None)
-        );
-        assert_matches!(
-            extract_influxdb_user_from_query("u=123&p=4"),
-            (Some("123"), Some("4"))
-        );
-        assert_matches!(extract_influxdb_user_from_query("p="), (None, None));
-        assert_matches!(extract_influxdb_user_from_query("p=4"), (None, Some("4")));
-        assert_matches!(
-            extract_influxdb_user_from_query("p=4&u="),
-            (None, Some("4"))
-        );
-        assert_matches!(
-            extract_influxdb_user_from_query("p=4&u=123"),
-            (Some("123"), Some("4"))
-        );
+        let user = extract_influxdb_user_from_query;
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(user(""), (None, None));
+        assert_eq!(user("u="), (None, None));
+        assert_eq!(user("u=123"), (some("123"), None));
+        assert_eq!(user("u=123&p="), (some("123"), None));
+        assert_eq!(user("u=123&p=4"), (some("123"), some("4")));
+        assert_eq!(user("p="), (None, None));
+        assert_eq!(user("p=4"), (None, some("4")));
+        assert_eq!(user("p=4&u="), (None, some("4")));
+        assert_eq!(user("p=4&u=123"), (some("123"), some("4")));
+    }
+
+    #[test]
+    fn test_influxdb_query_credentials_decoded_per_param() {
+        for (query, expected_username, expected_password) in [
+            (
+                "db=public&u=gr%26eptime&p=pa%26ss%3D1",
+                "gr&eptime",
+                "pa&ss=1",
+            ),
+            // Parameter names are decoded too, as InfluxDB does.
+            ("%75=greptime&%70=secret", "greptime", "secret"),
+            // `+` is a space in a query string; a literal plus must be sent as `%2B`.
+            ("u=grep+time&p=se%2Bcret", "grep time", "se+cret"),
+            ("u=alice&p=%EF%BF%BD", "alice", "\u{FFFD}"),
+        ] {
+            let req = Request::builder()
+                .uri(format!("http://127.0.0.1/v1/influxdb/write?{query}"))
+                .body(())
+                .unwrap();
+            let (username, password) = get_influxdb_credentials(&req).unwrap().unwrap();
+            assert_eq!(username, expected_username, "{query}");
+            assert_eq!(password.expose_secret(), expected_password, "{query}");
+        }
+
+        // Invalid UTF-8 is not a credential, not a replacement character.
+        for query in ["u=alice&p=%FF", "u=%FF&p=secret"] {
+            let req = Request::builder()
+                .uri(format!("http://127.0.0.1/v1/influxdb/write?{query}"))
+                .body(())
+                .unwrap();
+            assert_matches!(
+                get_influxdb_credentials(&req),
+                Err(error::Error::InvalidParameter { .. }),
+                "{query}"
+            );
+        }
     }
 
     #[test]
