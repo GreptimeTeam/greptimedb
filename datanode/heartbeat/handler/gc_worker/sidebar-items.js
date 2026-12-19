@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["dropped_metric_region_ids","remove_metadata_region_dirs"],"struct":["DroppedMetricRegions","GcRegionsHandler","PackedGcRegionsHandler"]};

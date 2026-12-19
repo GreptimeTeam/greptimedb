@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["decode_validated_value","decoded_columns","name_to_index","read_order"],"struct":["KeyValue","KeyValues","ReadOrder","SparseReadRowHelper"]};

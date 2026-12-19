@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["BLOCK_BYTE_BUDGET"],"fn":["timestamp_values"],"mod":["merge"],"struct":["BulkSeriesEncoder","ColumnarWriter","ColumnarWriterOutput","EncodedSeries","SeriesBlock","SeriesStats"],"type":["EncodedBlock"]};

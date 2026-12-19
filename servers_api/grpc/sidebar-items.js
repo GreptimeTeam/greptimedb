@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_GRPC_ADDR_PORT","DEFAULT_INTERNAL_GRPC_ADDR_PORT"],"enum":["FlightCompression"],"fn":["format_server_addr","port_from_bind_addr"],"mod":["cancellation","context_auth","database","flight","frontend_grpc_handler","greptime_handler","memory_limit","region_server"],"struct":["GrpcOptions","GrpcServerConfig"],"type":["TonicResult"]};

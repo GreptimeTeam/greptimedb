@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["read_item","write_item"]};

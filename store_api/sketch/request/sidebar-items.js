@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["RankPopulation","SketchQuery"],"fn":["population"],"struct":["ColumnSketchQuery","SketchRequest","SketchSamplingOptions","SketchTimeRange"]};

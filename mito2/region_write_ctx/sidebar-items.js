@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["WriteSource"],"fn":["take_mutations"],"struct":["RegionWriteCtx","WriteNotify"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CHUNK_SIZE","DEFAULT_TRANSFER_CONCURRENCY"],"fn":["get_from_cache_decoded","parse_transfer_concurrency","read_manifest_object","remove_from_cache","sort_manifests","transfer_concurrency","use_multipart_write","write_and_put_cache","write_manifest_object"],"static":["TRANSFER_CONCURRENCY"]};

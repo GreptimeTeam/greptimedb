@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["from_proto_to_data_type"]};

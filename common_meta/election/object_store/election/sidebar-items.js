@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CANDIDATE_INITIAL_BACKOFF","CANDIDATE_MAX_BACKOFF","CANDIDATE_REFRESH_INTERVAL"],"enum":["ElectionEvent"],"struct":["ObjectStoreElection","PublishedTerm","Term","Terms"]};

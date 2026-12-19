@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["assert_eq","count_rows_and_distinct","count_values","count_values_all","fetch_values"],"struct":["RowAndDistinctCount","ValueCount"]};

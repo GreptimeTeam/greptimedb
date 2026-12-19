@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["SeriesIdentity"],"struct":["MetricSeriesId","RawSeriesChunk","RawTimestamps"]};

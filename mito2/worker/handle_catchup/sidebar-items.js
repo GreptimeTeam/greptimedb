@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ReopenFor"],"fn":["check_takeover","notify_leader_lease_wait_ended","persist_backfilled_metadata_and_notify_if_fenced","spawn_persist_backfilled_metadata"],"struct":["CatchupFinish"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ACTIVE_ITEMS_OFFSET","EMPTY_HEADER_LEN","LG_CUR_MAP_SIZE_OFFSET","LG_MAX_MAP_SIZE_OFFSET","MIN_ENTRY_LEN","NONEMPTY_HEADER_LEN"],"fn":["decode","encode","restore_lg_size"],"struct":["FrequentItemsState","Item","ItemRef"]};

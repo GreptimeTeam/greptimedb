@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["BatchError"],"fn":["build_tag_arrays","compute_tsid_array","modify_batch_sparse"],"struct":["EncodePrimaryKeySnafu","TagColumnInfo","UnexpectedRequestSnafu"],"type":["Result"]};

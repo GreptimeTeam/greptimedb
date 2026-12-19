@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["contains_native_fused","discovers_any_metric","fold_identifiers_for_planning","fold_statement_identifiers","is_empty_time_pair","normalize_field_access_after_subscript","publish_empty_time_columns","publish_legacy_schema","publishes_columns","publishes_series_frame","unwrap_dictionary"],"struct":["DfLogicalPlanner"],"trait":["LogicalPlanner"]};

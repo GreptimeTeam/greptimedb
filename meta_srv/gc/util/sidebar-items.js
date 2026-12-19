@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["ensure_physical_table_id","logical_table_gc_error","table_route_to_region","validate_physical_regions"]};

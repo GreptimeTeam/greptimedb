@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["compact_region","compact_region_signature","flush_region","parse_compact_region_request","signature"],"macro":[["define_region_function",1]],"struct":["CompactRegionFunction","FlushRegionFunction"]};

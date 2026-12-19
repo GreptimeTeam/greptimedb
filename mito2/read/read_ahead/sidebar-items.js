@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_BYTES","MAX_ROW_GROUPS","MEMORY_PERCENT"],"fn":["read_ahead_enabled"],"struct":["ReadAhead"]};

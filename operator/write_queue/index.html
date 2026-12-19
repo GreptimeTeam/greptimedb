@@ -1,0 +1,95 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Foundation of the process-local write retry queue."><title>operator::write_queue - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-1ed95124.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="operator" data-themes="" data-resource-suffix="" data-rustdoc-version="1.98.1 (48a229cea 2026-09-01)" data-channel="1.98.1" data-search-js="search-9944d736.js" data-stringdex-js="stringdex-2da4960a.js" data-settings-js="settings-170eb4bf.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../static.files/main-417ebf0a.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-f7c3ffd8.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"></head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module write_queue</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../operator/index.html">operator</a><span class="version">1.4.0-beta.1</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module write_<wbr>queue</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#memory-accounting" title="Memory accounting">Memory accounting</a></li><li><a href="#settlement" title="Settlement">Settlement</a></li></ul><h3><a href="#modules">Module Items</a></h3><ul class="block"><li><a href="#modules" title="Modules">Modules</a></li></ul></section><div id="rustdoc-modnav"><h2 class="in-crate"><a href="../index.html">In crate operator</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../index.html">operator</a></div><h1>Module <span>write_<wbr>queue</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../src/operator/write_queue.rs.html#15-122">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Foundation of the process-local write retry queue.</p>
+<p>This module contains only the layers that do not depend on record,
+completion or admission ownership:</p>
+<ul>
+<li><code>ledger</code> tracks the retained-memory budget and hands out charge guards.</li>
+<li><code>state</code> models the one-way queue lifecycle transitions.</li>
+<li><code>settlement</code> defines the terminal replay settlement and the evidence used
+to derive it.</li>
+</ul>
+<p>The dependency direction is one-way: the record, completion and admission
+layers depend on these primitives; the primitives never depend on them.
+This foundation provides no queue store, replay runtime, worker, transport
+submission or frontend integration, and the queue is not operational yet.</p>
+<h2 id="memory-accounting"><a class="doc-anchor" href="#memory-accounting">§</a>Memory accounting</h2>
+<p>The budget tracks caller-supplied estimates of retained memory;
+it does not measure process RSS. Callers compute the byte amounts and pass
+them to <a href="ledger/struct.MemoryBudget.html" title="struct operator::write_queue::ledger::MemoryBudget"><code>MemoryBudget</code></a>; the budget adds no hidden
+overhead and does not inspect what an amount covers. This keeps ownership
+knowledge in the layer that owns the allocation.</p>
+<p>The configured limit applies only to caller-supplied estimates. An omitted
+or underestimated retained allocation is not detected by the ledger and
+can cause actual retained memory to exceed the configured limit.</p>
+<p>The following costs are outside the budget’s estimate:</p>
+<ul>
+<li>allocator metadata and usable-size or size-class rounding;</li>
+<li>container capacity and per-node overhead in a queue store’s <code>VecDeque</code> or
+<code>HashMap</code> index;</li>
+<li>timer-heap entries, channel buffers and per-task allocations added by a
+later scheduler or worker.</li>
+</ul>
+<p>Components that add those costs account for their own memory when they are
+added; the budget does not reserve a placeholder charge for storage that
+does not exist yet. An allocation shared by several owners is charged once
+through one guard the owners share, and that charge is released when the
+last owner drops the guard. Because sizes are layout estimates, the budget
+can reject earlier than the actual retained bytes require.</p>
+<h2 id="settlement"><a class="doc-anchor" href="#settlement">§</a>Settlement</h2>
+<p>Settlement separates four facts about the replay stage:</p>
+<ul>
+<li><strong>Authorization</strong>: the queue or coordinator allowed a worker to attempt
+one replay.</li>
+<li><strong>Invocation started</strong>: the worker entered the transport call boundary.</li>
+<li><strong>Submission uncertainty</strong>: whether the request may have reached the
+server.</li>
+<li><strong>Outcome</strong>: the server confirmed the request as applied, the replay
+failed observably, or the result is unresolved.</li>
+</ul>
+<p><a href="settlement/enum.FinalSettlement.html" title="enum operator::write_queue::settlement::FinalSettlement"><code>FinalSettlement</code></a> has one variant per
+terminal result, listed in precedence order:</p>
+<ul>
+<li><code>Applied</code>: a replay attempt was confirmed applied by the server. This is
+evidence that the write was applied, not proof of exactly-once.</li>
+<li><code>IssueUnknown</code>: at least one replay attempt may have reached the server
+without a resolved outcome, so whether the write was applied is unknown.
+This does not mean the write definitely failed.</li>
+<li><code>StaleTarget</code>: replay was refused because the retained planning state no
+longer matches the current write target. It records why replay stopped,
+not what an earlier attempt wrote.</li>
+<li><code>ObservedFailure</code>: a replay attempt was observed to fail and no replay
+attempt has an unresolved outcome. It records the failure the queue saw,
+not proof that an earlier attempt left no side effects.</li>
+<li><code>ReplayNotSent</code>: no replay was submitted and no submission uncertainty
+remains unresolved.</li>
+</ul>
+<p>The later record/completion layer is responsible for publishing exactly
+one settlement per record and making that settlement observable to every
+waiter. When several facts hold at once, the earliest variant in this
+order is the settlement.</p>
+<p><a href="settlement/struct.SettlementEvidence.html" title="struct operator::write_queue::settlement::SettlementEvidence"><code>SettlementEvidence</code></a> stores the
+terminal-result evidence used by this precedence in four typed fields;
+<a href="settlement/enum.FinalSettlement.html#method.from_evidence" title="associated function operator::write_queue::settlement::FinalSettlement::from_evidence"><code>FinalSettlement::from_evidence</code></a>
+returns the settlement of the first set field. Authorization and
+invocation-start remain caller-side execution facts, not evidence fields:
+the caller uses them to decide which terminal evidence is valid to record.
+There is deliberately no default evidence value: a caller must construct
+the fields it actually means, and an evidence value with every fact unset
+asserts <code>ReplayNotSent</code>. This foundation neither executes nor submits a
+replay, so <code>ReplayNotSent</code> is the only settlement the queue derives on
+its own; the other variants are published by an explicit owner settlement.</p>
+<p>Authorization does not mean the request was submitted. <code>ReplayNotSent</code> is
+valid when the queue can prove that no replay was submitted and that no
+submission uncertainty remains unresolved; an authorized attempt that was
+reliably cancelled before its transport invocation started still qualifies.
+Once the invocation may have entered the may-submit phase and no definite
+result exists, the settlement is <code>IssueUnknown</code>: the absence of a confirmed
+submission result does not prove that nothing was sent. If a worker panics,
+is cancelled, or exits after authorization and the coordinator cannot prove
+whether the invocation started, it must record <code>issue_unknown</code> instead of
+leaving the evidence unset. <code>ReplayNotSent</code> also describes only the replay
+stage: it does not mean the original first-round attempt was unsubmitted or
+not applied, and the record’s first-round outcome never determines the
+settlement.</p>
+<p>The settlement owner’s drop fallback and its limitations belong to the
+admission layer, which is not part of this foundation.</p>
+</div></details><h2 id="modules" class="section-header">Modules<a href="#modules" class="anchor">§</a></h2><dl class="item-table"><dt><a class="mod" href="ledger/index.html" title="mod operator::write_queue::ledger">ledger</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dt><a class="mod" href="settlement/index.html" title="mod operator::write_queue::settlement">settlement</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dt><a class="mod" href="state/index.html" title="mod operator::write_queue::state">state</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt></dl></section></div></main></body></html>

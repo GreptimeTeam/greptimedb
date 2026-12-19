@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["deserialize","serialize"],"struct":["FileMapVisitor"],"type":["Files"]};

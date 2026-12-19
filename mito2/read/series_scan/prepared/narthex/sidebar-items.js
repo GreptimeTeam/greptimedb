@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["file_indices","open_samples","open_sources","project_series","projection_indices","series_batch","sparse_projection"],"struct":["MemtableSeriesReader","NarthexMemtableReader","NarthexSamplesReader"]};

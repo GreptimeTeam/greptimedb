@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MYSQL_DATETIME_MAX_YEAR","MYSQL_DATETIME_MIN_YEAR"],"enum":["ResultSetProtocol"],"fn":["create_mysql_column","create_mysql_column_def","handle_err","is_no_database_selected","mysql_error_kind","stage_binary_time_row","write_output","write_output_with_protocol"],"struct":["MysqlResultWriter","PrecisionTimestamp","StagedTimestamp"]};

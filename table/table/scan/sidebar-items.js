@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["REGION_SCAN_EXEC_NAME"],"fn":["assign_partition_ranges","raw_scan_error","same_label_source"],"mod":["partial_stat_aggr"],"struct":["PartialStatAggrExec","PartialStatAggrRule","RawScanStream","RegionScanExec","SeriesScanExec","StreamWithMetricWrapper"]};

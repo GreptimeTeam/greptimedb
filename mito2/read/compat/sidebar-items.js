@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["IndexOrDefault"],"fn":["has_same_columns_and_pk_encoding","is_primary_key_same","read_format_matches_mapper","repeat_vector","same_projected_columns"],"struct":["FlatCompatBatch","FlatCompatPrimaryKey","FlatRewritePrimaryKey"]};

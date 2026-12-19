@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["GRPC_SERVER"],"enum":["FlightCompression"],"mod":["builder","context_auth","flight","frontend_grpc_handler","greptime_handler","memory_limit","prom_query_gateway","region_server"],"struct":["GrpcOptions","GrpcServer","GrpcServerConfig","HealthCheckHandler"],"type":["OtelArrowService"]};

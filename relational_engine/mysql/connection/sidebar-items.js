@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CONNECT_TIMEOUT","QUERY_TIMEOUT"],"fn":["box_foreign_error","box_timeout_error","build_mysql_opts","build_select_sql","parse_host_literal","quote_ident","resolve_host_ips","split_remote_table"]};
