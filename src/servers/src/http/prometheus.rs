@@ -3270,6 +3270,7 @@ mod tests {
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         });
         let server = crate::http::HttpServerBuilder::new(crate::http::HttpOptions::default())
             .with_prometheus_handler(handler.clone())
@@ -3821,6 +3822,7 @@ mod tests {
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         })
     }
 
@@ -3964,6 +3966,7 @@ mod tests {
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         });
         let response = range_query(
             None,
@@ -4010,6 +4013,7 @@ mod tests {
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         })
     }
 
@@ -4681,6 +4685,7 @@ mod tests {
     async fn test_series_query_lists_each_series_once() {
         let table_info = prometheus_metric_table_info(1025, "http_requests_total");
         let handler: PrometheusHandlerRef = Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
             catalog_manager: MemoryCatalogManager::new_with_table(EmptyTable::from_table_info(
                 &table_info,
             )),
@@ -4690,6 +4695,7 @@ mod tests {
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
             // One row per evaluation step: `b` at one step, `a` at three. A NULL `host` and the
@@ -4717,7 +4723,7 @@ mod tests {
                 DEFAULT_CATALOG_NAME,
                 DEFAULT_SCHEMA_NAME,
             )),
-            Form(SeriesQuery::default()),
+            OptionalForm(SeriesQuery::default()),
         )
         .await;
 
@@ -6088,6 +6094,7 @@ mod tests {
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         });
         let server = crate::http::HttpServerBuilder::new(crate::http::HttpOptions::default())
             .with_prometheus_handler(handler.clone())
