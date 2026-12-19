@@ -186,15 +186,8 @@ impl ColumnarWriter {
         min: Timestamp,
         max: Timestamp,
     ) -> Result<()> {
-        require(!self.failed, "series writer failed previously")?;
         let stats = SeriesStats::new(self.time_bounds, count, (min, max))?;
-        let id = series_id(key)?;
-        // append_run moves out the previous block before awaiting its flush.
-        // A cancelled or failed flush must prevent further appends and finish.
-        self.failed = true;
-        self.append_run(id, key, stats).await?;
-        self.failed = false;
-        Ok(())
+        self.append_run(series_id(key)?, key, stats).await
     }
 
     /// Append a nonempty run of one ID from a flat batch or an encoded sample page.

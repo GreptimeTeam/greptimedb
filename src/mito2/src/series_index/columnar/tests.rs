@@ -1517,70 +1517,27 @@ impl object_store::layers::mock::Write for PausedClose {
         self.inner.abort().await
     }
 }
-
-fn pause_close(store: ObjectStore, closing: Arc<tokio::sync::Notify>) -> ObjectStore {
-    use object_store::layers::mock::MockLayerBuilder;
-
-    let layer = MockLayerBuilder::default()
-        .writer_factory(Arc::new(move |_, _, inner| {
-            Box::new(PausedClose {
-                inner,
-                closing: closing.clone(),
-            })
-        }))
-        .build()
-        .unwrap();
-    store.layer(layer)
-}
-
-#[tokio::test]
-async fn cancelled_narthex_append_prevents_finish() {
-    let store = store();
-    let meta = metadata();
-    let closing = Arc::new(tokio::sync::Notify::new());
-    let format = ColumnarSeriesFormat {
-        block_rows: 1,
-        part_bytes: 1,
-        ..Default::default()
-    };
-    let mut writer = format
-        .narthex_writer(
-            meta.clone(),
-            pause_close(store, closing.clone()),
-            FileId::random(),
-            &region_dir(),
-        )
-        .unwrap();
-    let key = |tsid| new_sparse_primary_key(&["a", "x"], &meta, 1, tsid);
-    let time = Timestamp::new_millisecond(0);
-    for id in 1..=2 {
-        writer.append_key(&key(id), 1, time, time).await.unwrap();
-    }
-    // The third key flushes the second block, closing the first part.
-    let third = key(3);
-    tokio::select! {
-        _ = closing.notified() => {}
-        result = writer.append_key(&third, 1, time, time) => panic!("unexpected append result: {result:?}"),
-        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("part close did not start"),
-    }
-    assert!(writer.append_key(&third, 1, time, time).await.is_err());
-    assert!(writer.finish().await.is_err());
-}
-
 #[tokio::test]
 async fn cancelled_finish_aborts_live_writer() {
+    use object_store::layers::mock::MockLayerBuilder;
     let store = store();
     let meta = metadata();
     let entry = entry();
     let prefix = crate::sst::location::narthex_series_index_dir(&region_dir(), entry.file_id);
     let closing = Arc::new(tokio::sync::Notify::new());
+    let observed = closing.clone();
+    let layer = MockLayerBuilder::default()
+        .writer_factory(Arc::new(move |_, _, inner| {
+            Box::new(PausedClose {
+                inner,
+                closing: observed.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
     let format = ColumnarSeriesFormat::default();
     let mut writer = format
-        .writer(
-            meta.clone(),
-            pause_close(store.clone(), closing.clone()),
-            &entry,
-        )
+        .writer(meta.clone(), store.clone().layer(layer), &entry)
         .await
         .unwrap();
     writer

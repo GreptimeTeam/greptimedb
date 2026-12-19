@@ -287,6 +287,12 @@ impl NarthexSeriesWriter {
     }
 
     /// Append each sorted sparse key once, with its total count and inclusive extrema.
+    ///
+    /// # Errors and cancellation
+    ///
+    /// An append can start flushing a block before it completes. If it returns
+    /// an error or its future is cancelled, drop the writer and rebuild the index.
+    /// Do not append more keys or call [`Self::finish`] on that writer.
     pub async fn append(
         &mut self,
         key: &[u8],
@@ -305,6 +311,8 @@ impl NarthexSeriesWriter {
     }
 
     /// Finalize the multipart index. The caller owns the unpublished objects.
+    ///
+    /// Call this only if every [`Self::append`] completed successfully.
     pub async fn finish(self) -> Result<FileMeta> {
         let Some(bounds) = self.bounds else {
             let region_id = self.inner.file.region_id;
