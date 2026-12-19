@@ -22,7 +22,7 @@ use snafu::{OptionExt, ensure};
 
 use crate::error::{InvalidOtlpMetricInputSnafu, Result};
 use crate::exemplar::{self as normalized, Exemplar as Observation};
-use crate::otlp::metrics::{scalar_value_string, translate_label_name};
+use crate::otlp::metrics::flatten_metric_attributes;
 
 /// Observations whose inherited labels are bound after source-row normalization.
 pub(crate) struct RowExemplars {
@@ -106,7 +106,6 @@ pub(crate) fn append<'a>(
     for exemplar in exemplars {
         let observation: Result<_> = (|| {
             let mut names = HashSet::new();
-            let mut attributes = Vec::new();
             for attribute in &exemplar.filtered_attributes {
                 ensure!(
                     names.insert(&attribute.key),
@@ -114,12 +113,12 @@ pub(crate) fn append<'a>(
                         reason: format!("duplicate filtered exemplar attribute: {}", attribute.key)
                     }
                 );
-                if let Some(value) = scalar_value_string(attribute.value.as_ref()) {
-                    let name =
-                        translate_label_name(&attribute.key, ctx.metric_translation_strategy);
-                    attributes.push((name, value));
-                }
             }
+            let attributes = flatten_metric_attributes(
+                &exemplar.filtered_attributes,
+                ctx.metric_translation_strategy,
+                None,
+            )?;
             let mut labels = normalized::labels(attributes, true, validate_name)?;
             for (name, bytes, length) in [
                 ("trace_id", &exemplar.trace_id, 16),
@@ -165,9 +164,25 @@ pub(crate) fn append<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::otlp::metrics::string_key_value;
+    use crate::otlp::metrics::{string_key_value, translate_label_name};
     use crate::row_writer;
     use crate::row_writer::TableData;
+
+    fn kvlist_keyvalue(
+        key: &str,
+        values: Vec<otel_arrow_rust::proto::opentelemetry::common::v1::KeyValue>,
+    ) -> otel_arrow_rust::proto::opentelemetry::common::v1::KeyValue {
+        use otel_arrow_rust::proto::opentelemetry::common::v1::{
+            AnyValue, KeyValue, KeyValueList, any_value,
+        };
+
+        KeyValue {
+            key: key.into(),
+            value: Some(AnyValue {
+                value: Some(any_value::Value::KvlistValue(KeyValueList { values })),
+            }),
+        }
+    }
 
     #[test]
     fn test_exemplars_require_metric_engine() {
@@ -292,6 +307,65 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_exemplar_filtered_attributes_flatten_kvlist() {
+        use otel_arrow_rust::proto::opentelemetry::metrics::v1::{
+            Gauge, NumberDataPoint, number_data_point,
+        };
+        use session::protocol_ctx::OtlpMetricTranslationStrategy;
+
+        use crate::otlp::metrics::encode_gauge;
+        use crate::row_writer::MultiTableData;
+
+        let gauge = Gauge {
+            data_points: vec![NumberDataPoint {
+                attributes: vec![string_key_value("host", "api".into())],
+                time_unix_nano: 1,
+                value: Some(number_data_point::Value::AsDouble(1.0)),
+                exemplars: vec![Exemplar {
+                    filtered_attributes: vec![kvlist_keyvalue(
+                        "Dimensions",
+                        vec![string_key_value("InstanceId", "i-ex".into())],
+                    )],
+                    time_unix_nano: 1,
+                    value: Some(exemplar::Value::AsDouble(0.5)),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let mut tables = MultiTableData::default();
+        let mut output = Vec::new();
+        encode_gauge(
+            &mut tables,
+            "requests",
+            &gauge,
+            None,
+            None,
+            &OtlpMetricCtx {
+                with_metric_engine: true,
+                store_exemplars: true,
+                metric_translation_strategy:
+                    OtlpMetricTranslationStrategy::UnderscoreEscapingWithSuffixes,
+                ..Default::default()
+            },
+            &mut output,
+        )
+        .unwrap();
+        let (requests, rows) = tables.into_row_insert_requests();
+        assert_eq!(rows, 1);
+        let rows = requests.inserts[0].rows.as_ref().unwrap();
+        let output = output
+            .into_iter()
+            .flat_map(|pending| {
+                let row = pending.row;
+                pending.finish(&rows.schema, &rows.rows[row].values)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].labels["Dimensions_InstanceId"], "i-ex");
     }
 
     #[test]

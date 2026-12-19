@@ -51,6 +51,7 @@ use crate::semantic::{
     METRIC_TYPE_UPDOWN_COUNTER,
 };
 
+mod attributes;
 mod exemplars;
 mod prepare;
 mod resource_info;
@@ -58,10 +59,14 @@ mod resource_info;
 pub use prepare::{PreparedMetrics, prepare_metrics};
 mod translator;
 
+pub(crate) use attributes::{
+    OTEL_SCOPE_LABEL_PREFIX, flatten_metric_attributes, metric_attribute_label_names,
+};
 pub use resource_info::OTEL_RESOURCE_INFO_TABLE_NAME;
 use resource_info::ResourceInfoData;
+pub(crate) use translator::translate_label_name;
+use translator::translate_metric_name;
 pub use translator::ucum_to_openmetrics_unit;
-use translator::{translate_label_name, translate_metric_name};
 
 /// the default column count for table writer
 const APPROXIMATE_COLUMN_COUNT: usize = 8;
@@ -293,7 +298,9 @@ fn from_metric_type(data: &metric::Data) -> MetricType {
     }
 }
 
-/// Non-scalar values (arrays, maps, bytes) are not representable as tags.
+/// Stringifies scalar `AnyValue`s for service identity and resource-info
+/// projection. Nested maps, arrays, and bytes are handled by
+/// [`flatten_metric_attributes`] when they appear as metric labels.
 fn scalar_value_string(value: Option<&AnyValue>) -> Option<String> {
     match value.and_then(|v| v.value.as_ref())? {
         any_value::Value::StringValue(s) => Some(s.clone()),
@@ -356,12 +363,30 @@ fn process_resource_attrs(attrs: &mut Vec<KeyValue>, metric_ctx: &OtlpMetricCtx)
         });
     }
 
+    // Generated identity labels take precedence over user-provided attributes
+    // with the same key, so a promoted `job` / `instance` attribute does not
+    // collide with the generated one when labels are flattened.
     if let Some(job) = job {
+        remove_shadowed_attrs(attrs, JOB_KEY);
         attrs.push(string_key_value(JOB_KEY, job));
     }
     if let Some(instance) = instance {
+        remove_shadowed_attrs(attrs, INSTANCE_KEY);
         attrs.push(string_key_value(INSTANCE_KEY, instance));
     }
+}
+
+/// Drops attributes whose label would be exactly `key`, so generated metadata
+/// appended under `key` wins. Map values are kept: they flatten to `key.*`
+/// labels and cannot collide with `key` itself.
+fn remove_shadowed_attrs(attrs: &mut Vec<KeyValue>, key: &str) {
+    attrs.retain(|kv| {
+        kv.key != key
+            || matches!(
+                kv.value.as_ref().and_then(|value| value.value.as_ref()),
+                Some(any_value::Value::KvlistValue(_))
+            )
+    });
 }
 
 fn process_scope_attrs(scope: &ScopeMetrics, metric_ctx: &OtlpMetricCtx) -> Option<Vec<KeyValue>> {
@@ -372,6 +397,11 @@ fn process_scope_attrs(scope: &ScopeMetrics, metric_ctx: &OtlpMetricCtx) -> Opti
     // persist scope attrs with name, version and schema_url
     scope.scope.as_ref().map(|s| {
         let mut attrs = s.attributes.clone();
+        // Generated scope metadata takes precedence over scope attributes with
+        // the same key, so they do not collide when labels are flattened.
+        for key in [OTEL_SCOPE_NAME, OTEL_SCOPE_VERSION, OTEL_SCOPE_SCHEMA_URL] {
+            remove_shadowed_attrs(&mut attrs, key);
+        }
         attrs.push(KeyValue {
             key: OTEL_SCOPE_NAME.to_string(),
             value: Some(AnyValue {
@@ -897,37 +927,19 @@ fn write_attributes(
         return Ok(());
     };
 
-    let mut tags = Vec::with_capacity(attrs.len());
-    for attr in attrs {
-        // TODO(sunng87): allow different type of values
-        let Some(value) = scalar_value_string(attr.value.as_ref()) else {
-            continue;
-        };
-        let key = match attribute_type {
-            AttributeType::Resource | AttributeType::DataPoint => {
-                translate_label_name(&attr.key, metric_ctx.metric_translation_strategy)
-            }
-            AttributeType::Scope => {
-                format!(
-                    "otel_scope_{}",
-                    translate_label_name(&attr.key, metric_ctx.metric_translation_strategy)
-                )
-            }
-        };
-        // OTLP attribute keys may include __name__, but Prometheus metric identity comes from
-        // the OTLP metric name. Reject collisions after translation and scope prefixing.
-        // https://opentelemetry.io/docs/specs/otel/compatibility/prometheus_and_openmetrics/#metric-metadata-1
+    let prefix = (attribute_type == AttributeType::Scope).then_some(OTEL_SCOPE_LABEL_PREFIX);
+    let tags = flatten_metric_attributes(attrs, metric_ctx.metric_translation_strategy, prefix)?;
+    // OTLP attribute keys may include __name__, but Prometheus metric identity comes from
+    // the OTLP metric name. Reject collisions after translation and scope prefixing.
+    // https://opentelemetry.io/docs/specs/otel/compatibility/prometheus_and_openmetrics/#metric-metadata-1
+    for (key, _) in &tags {
         if key == OTLP_AGGREGATION_TEMPORALITY_LABEL || key == crate::prom_store::METRIC_NAME_LABEL
         {
             return Err(error::InvalidOtlpMetricInputSnafu {
-                reason: format!(
-                    "OTLP attribute `{}` resolves to reserved label `{}`",
-                    attr.key, key
-                ),
+                reason: format!("OTLP attribute resolves to reserved label `{key}`"),
             }
             .build());
         }
-        tags.push((key, value));
     }
     row_writer::write_tags(writer, tags.into_iter(), row)?;
 
@@ -1481,7 +1493,9 @@ mod tests {
     use api::v1::ColumnDataType;
     use common_query::prelude::set_default_prefix;
     use otel_arrow_rust::proto::opentelemetry::common::v1::any_value::Value as Val;
-    use otel_arrow_rust::proto::opentelemetry::common::v1::{AnyValue, InstrumentationScope};
+    use otel_arrow_rust::proto::opentelemetry::common::v1::{
+        AnyValue, ArrayValue, InstrumentationScope, KeyValueList,
+    };
     use otel_arrow_rust::proto::opentelemetry::metrics::v1::number_data_point::Value;
     use otel_arrow_rust::proto::opentelemetry::metrics::v1::summary_data_point::ValueAtQuantile;
     use otel_arrow_rust::proto::opentelemetry::metrics::v1::{
@@ -1510,6 +1524,56 @@ mod tests {
                 value: Some(Val::BoolValue(value)),
             }),
         }
+    }
+
+    fn kvlist_keyvalue(key: &str, values: Vec<KeyValue>) -> KeyValue {
+        KeyValue {
+            key: key.into(),
+            value: Some(AnyValue {
+                value: Some(Val::KvlistValue(KeyValueList { values })),
+            }),
+        }
+    }
+
+    fn array_keyvalue(key: &str, values: Vec<AnyValue>) -> KeyValue {
+        KeyValue {
+            key: key.into(),
+            value: Some(AnyValue {
+                value: Some(Val::ArrayValue(ArrayValue { values })),
+            }),
+        }
+    }
+
+    fn bytes_keyvalue(key: &str, bytes: Vec<u8>) -> KeyValue {
+        KeyValue {
+            key: key.into(),
+            value: Some(AnyValue {
+                value: Some(Val::BytesValue(bytes)),
+            }),
+        }
+    }
+
+    fn tag_values(request: &RowInsertRequests, table: &str, column: &str) -> Vec<String> {
+        let rows = request
+            .inserts
+            .iter()
+            .find(|insert| insert.table_name == table)
+            .unwrap_or_else(|| panic!("missing table {table}"))
+            .rows
+            .as_ref()
+            .unwrap();
+        let index = rows
+            .schema
+            .iter()
+            .position(|c| c.column_name == column)
+            .unwrap_or_else(|| panic!("missing column {column} on {table}"));
+        rows.rows
+            .iter()
+            .map(|row| match &row.values[index].value_data {
+                Some(ValueData::StringValue(value)) => value.clone(),
+                other => panic!("expected string tag, got {other:?}"),
+            })
+            .collect()
     }
 
     fn descriptor_ctx() -> OtlpMetricCtx {
@@ -1861,6 +1925,97 @@ mod tests {
     }
 
     #[test]
+    fn test_generated_identity_overrides_promoted_resource_attrs() {
+        let ctx = OtlpMetricCtx {
+            promote_all_resource_attrs: true,
+            ..Default::default()
+        };
+        let mut attrs = vec![
+            keyvalue("job", "user-job"),
+            keyvalue("service.name", "api"),
+            keyvalue("instance", "user-instance"),
+            keyvalue("service.instance.id", "inst-1"),
+            kvlist_keyvalue("job", vec![keyvalue("team", "core")]),
+            keyvalue("region", "us"),
+        ];
+        process_resource_attrs(&mut attrs, &ctx);
+        let values = |key: &str| -> Vec<String> {
+            attrs
+                .iter()
+                .filter(|kv| kv.key == key)
+                .filter_map(|kv| scalar_value_string(kv.value.as_ref()))
+                .collect()
+        };
+        assert_eq!(values("job"), vec!["api".to_string()]);
+        assert_eq!(values("instance"), vec!["inst-1".to_string()]);
+        assert_eq!(attr_value(&attrs, "region").as_deref(), Some("us"));
+
+        let tags = flatten_metric_attributes(
+            &attrs,
+            OtlpMetricTranslationStrategy::UnderscoreEscapingWithSuffixes,
+            None,
+        )
+        .unwrap();
+        assert!(tags.contains(&("job".to_string(), "api".to_string())));
+        assert!(tags.contains(&("instance".to_string(), "inst-1".to_string())));
+        assert!(tags.contains(&("job_team".to_string(), "core".to_string())));
+        assert_eq!(tags.iter().filter(|(name, _)| name == "job").count(), 1);
+        assert_eq!(
+            tags.iter().filter(|(name, _)| name == "instance").count(),
+            1
+        );
+
+        // Without a generated identity, user-provided keys are kept.
+        let mut attrs = vec![keyvalue("job", "user-job"), keyvalue("instance", "user")];
+        process_resource_attrs(&mut attrs, &ctx);
+        assert_eq!(attr_value(&attrs, "job").as_deref(), Some("user-job"));
+        assert_eq!(attr_value(&attrs, "instance").as_deref(), Some("user"));
+    }
+
+    #[test]
+    fn test_generated_scope_metadata_overrides_scope_attrs() {
+        let ctx = OtlpMetricCtx {
+            promote_scope_attrs: true,
+            ..Default::default()
+        };
+        let scope = ScopeMetrics {
+            scope: Some(InstrumentationScope {
+                name: "lib".to_string(),
+                version: "1.2.3".to_string(),
+                attributes: vec![
+                    keyvalue("name", "user-name"),
+                    keyvalue("version", "user-version"),
+                    keyvalue("schema_url", "user-schema"),
+                    keyvalue("team", "core"),
+                ],
+                ..Default::default()
+            }),
+            schema_url: "https://example.com/schema".to_string(),
+            ..Default::default()
+        };
+        let attrs = process_scope_attrs(&scope, &ctx).unwrap();
+        let tags = flatten_metric_attributes(
+            &attrs,
+            OtlpMetricTranslationStrategy::UnderscoreEscapingWithSuffixes,
+            Some(OTEL_SCOPE_LABEL_PREFIX),
+        )
+        .unwrap();
+        let mut expected = vec![
+            ("otel_scope_team".to_string(), "core".to_string()),
+            ("otel_scope_name".to_string(), "lib".to_string()),
+            ("otel_scope_version".to_string(), "1.2.3".to_string()),
+            (
+                "otel_scope_schema_url".to_string(),
+                "https://example.com/schema".to_string(),
+            ),
+        ];
+        let mut tags_sorted = tags.clone();
+        tags_sorted.sort();
+        expected.sort();
+        assert_eq!(tags_sorted, expected);
+    }
+
+    #[test]
     fn test_reject_metric_name_attribute() {
         set_default_prefix(None).unwrap();
         for (strategy, key) in [
@@ -1932,9 +2087,13 @@ mod tests {
                     assert_eq!(conversion.outcome.accepted_data_points, 0);
                     assert_eq!(conversion.outcome.rejected_data_points, 1);
                     assert_eq!(conversion.exemplars.len(), 0);
-                    assert!(conversion.outcome.error_message.unwrap().contains(&format!(
-                        "OTLP attribute `{key}` resolves to reserved label `__name__`"
-                    )));
+                    assert!(
+                        conversion
+                            .outcome
+                            .error_message
+                            .unwrap()
+                            .contains("resolves to reserved label `__name__`")
+                    );
                 }
             }
         }
@@ -3554,5 +3713,181 @@ mod tests {
 
         assert_eq!(outcome.rejected_data_points, 1);
         assert!(!reason_built);
+    }
+
+    #[test]
+    fn test_nested_kvlist_keeps_series_distinct() {
+        set_default_prefix(None).unwrap();
+        let request = metrics_request(vec![Metric {
+            name: "cpu".to_string(),
+            data: Some(metric::Data::Gauge(Gauge {
+                data_points: vec![
+                    NumberDataPoint {
+                        attributes: vec![
+                            keyvalue("Namespace", "AWS/EC2"),
+                            kvlist_keyvalue(
+                                "Dimensions",
+                                vec![
+                                    keyvalue("InstanceId", "i-123456"),
+                                    keyvalue("InstanceType", "m5.large"),
+                                ],
+                            ),
+                        ],
+                        time_unix_nano: 2_000_000,
+                        value: Some(Value::AsDouble(1.0)),
+                        ..Default::default()
+                    },
+                    NumberDataPoint {
+                        attributes: vec![
+                            keyvalue("Namespace", "AWS/EC2"),
+                            kvlist_keyvalue(
+                                "Dimensions",
+                                vec![
+                                    keyvalue("InstanceId", "i-654321"),
+                                    keyvalue("InstanceType", "m5.large"),
+                                ],
+                            ),
+                        ],
+                        time_unix_nano: 2_000_000,
+                        value: Some(Value::AsDouble(2.0)),
+                        ..Default::default()
+                    },
+                ],
+            })),
+            ..Default::default()
+        }]);
+        let conversion = to_grpc_insert_requests(request, &mut OtlpMetricCtx::default()).unwrap();
+        assert_eq!(conversion.outcome.accepted_data_points, 2);
+        assert_eq!(conversion.outcome.rejected_data_points, 0);
+        let cols = column_names(&conversion.requests, "cpu");
+        assert!(cols.contains(&"Namespace".to_string()));
+        assert!(cols.contains(&"Dimensions_InstanceId".to_string()));
+        assert!(cols.contains(&"Dimensions_InstanceType".to_string()));
+        assert!(!cols.contains(&"Dimensions".to_string()));
+        let ids = tag_values(&conversion.requests, "cpu", "Dimensions_InstanceId");
+        assert_eq!(ids, vec!["i-123456".to_string(), "i-654321".to_string()]);
+    }
+
+    #[test]
+    fn test_nested_resource_and_scope_attributes() {
+        set_default_prefix(None).unwrap();
+        let mut request = gauge_request(vec![], "cpu");
+        let resource = &mut request.resource_metrics[0];
+        resource.resource.as_mut().unwrap().attributes = vec![kvlist_keyvalue(
+            "Dimensions",
+            vec![keyvalue("Account", "acct-1")],
+        )];
+        let scope = &mut resource.scope_metrics[0];
+        scope.scope = Some(InstrumentationScope {
+            attributes: vec![kvlist_keyvalue(
+                "Dimensions",
+                vec![keyvalue("InstanceId", "i-scope")],
+            )],
+            ..Default::default()
+        });
+        let Some(metric::Data::Gauge(gauge)) = scope.metrics[0].data.as_mut() else {
+            unreachable!();
+        };
+        gauge.data_points[0].attributes = vec![kvlist_keyvalue(
+            "Dimensions",
+            vec![keyvalue("InstanceId", "i-point")],
+        )];
+        let conversion = to_grpc_insert_requests(
+            request,
+            &mut OtlpMetricCtx {
+                promote_all_resource_attrs: true,
+                promote_scope_attrs: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(conversion.outcome.accepted_data_points, 1);
+        let cols = column_names(&conversion.requests, "cpu");
+        assert!(cols.contains(&"Dimensions_Account".to_string()));
+        assert!(cols.contains(&"Dimensions_InstanceId".to_string()));
+        assert!(cols.contains(&"otel_scope_Dimensions_InstanceId".to_string()));
+        assert_eq!(
+            tag_values(&conversion.requests, "cpu", "Dimensions_Account"),
+            vec!["acct-1".to_string()]
+        );
+        assert_eq!(
+            tag_values(&conversion.requests, "cpu", "Dimensions_InstanceId"),
+            vec!["i-point".to_string()]
+        );
+        assert_eq!(
+            tag_values(
+                &conversion.requests,
+                "cpu",
+                "otel_scope_Dimensions_InstanceId"
+            ),
+            vec!["i-scope".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_nested_attribute_collision_rejects_data_point() {
+        set_default_prefix(None).unwrap();
+        let request = metrics_request(vec![Metric {
+            name: "cpu".to_string(),
+            data: Some(metric::Data::Gauge(Gauge {
+                data_points: vec![NumberDataPoint {
+                    attributes: vec![
+                        keyvalue("a.b", "x"),
+                        kvlist_keyvalue("a", vec![keyvalue("b", "x")]),
+                    ],
+                    time_unix_nano: 1_000_000,
+                    value: Some(Value::AsDouble(1.0)),
+                    ..Default::default()
+                }],
+            })),
+            ..Default::default()
+        }]);
+        let conversion = to_grpc_insert_requests(
+            request,
+            &mut OtlpMetricCtx {
+                metric_translation_strategy: OtlpMetricTranslationStrategy::NoTranslation,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(conversion.outcome.accepted_data_points, 0);
+        assert_eq!(conversion.outcome.rejected_data_points, 1);
+        assert!(
+            conversion
+                .outcome
+                .error_message
+                .unwrap()
+                .contains("duplicate OTLP metric label")
+        );
+    }
+
+    #[test]
+    fn test_array_and_bytes_metric_attributes() {
+        set_default_prefix(None).unwrap();
+        let request = metrics_request(vec![Metric {
+            name: "cpu".to_string(),
+            data: Some(metric::Data::Gauge(Gauge {
+                data_points: vec![NumberDataPoint {
+                    attributes: vec![
+                        array_keyvalue("codes", vec![]),
+                        bytes_keyvalue("raw", vec![0xab, 0xcd]),
+                    ],
+                    time_unix_nano: 1_000_000,
+                    value: Some(Value::AsDouble(1.0)),
+                    ..Default::default()
+                }],
+            })),
+            ..Default::default()
+        }]);
+        let conversion = to_grpc_insert_requests(request, &mut OtlpMetricCtx::default()).unwrap();
+        assert_eq!(conversion.outcome.accepted_data_points, 1);
+        assert_eq!(
+            tag_values(&conversion.requests, "cpu", "codes"),
+            vec!["[]".to_string()]
+        );
+        assert_eq!(
+            tag_values(&conversion.requests, "cpu", "raw"),
+            vec!["abcd".to_string()]
+        );
     }
 }
