@@ -23,6 +23,10 @@ pub(crate) const INDEX_BLOB_TYPE_TANTIVY: &str = "greptime-fulltext-index-v1";
 /// Term postings written for `backend = 'tantivy'` columns in place of Tantivy
 /// blobs; see `index::fulltext_index::native` for the layout.
 pub(crate) const INDEX_BLOB_TYPE_NATIVE: &str = "greptime-fulltext-index-native-v1";
+/// Recorded in the manifest's bloom version field for native postings, so that
+/// `ADMIN BUILD_INDEX` rebuilds SSTs whose `tantivy` columns still hold Tantivy
+/// blobs, which record 0.
+pub(crate) const FULLTEXT_NATIVE_VERSION: u8 = 1;
 /// Bloom blobs tokenized by `ScriptTokenizer`. A new key instead of a config field so that
 /// older versions, which would probe these tokens with their own rules and drop rows,
 /// don't find the blob and scan without pruning.

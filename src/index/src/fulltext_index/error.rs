@@ -19,7 +19,6 @@ use common_error::ext::{BoxedError, ErrorExt};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
 use snafu::{Location, Snafu};
-use tantivy::DocAddress;
 
 #[derive(Snafu)]
 #[snafu(visibility(pub))]
@@ -29,35 +28,6 @@ pub enum Error {
     Io {
         #[snafu(source)]
         error: IoError,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Tantivy error"))]
-    Tantivy {
-        #[snafu(source)]
-        error: tantivy::TantivyError,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Tantivy parser error"))]
-    TantivyParser {
-        #[snafu(source)]
-        error: tantivy::query::QueryParserError,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Tantivy doc not found"))]
-    TantivyDocNotFound {
-        #[snafu(implicit)]
-        location: Location,
-        doc_addr: DocAddress,
-    },
-
-    #[snafu(display("Operate on a finished creator"))]
-    Finished {
         #[snafu(implicit)]
         location: Location,
     },
@@ -160,12 +130,9 @@ impl ErrorExt for Error {
         use Error::*;
 
         match self {
-            Tantivy { .. } | TantivyDocNotFound { .. } => StatusCode::Internal,
-            TantivyParser { .. } => StatusCode::InvalidSyntax,
-
             BiErrors { .. } => StatusCode::Internal,
 
-            Io { .. } | Finished { .. } | Join { .. } | Aborted { .. } => StatusCode::Unexpected,
+            Io { .. } | Join { .. } | Aborted { .. } => StatusCode::Unexpected,
 
             BloomFilterFinish { source, .. } => source.status_code(),
             PuffinAddBlob { source, .. } => source.status_code(),
