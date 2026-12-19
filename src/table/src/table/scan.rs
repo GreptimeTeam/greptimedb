@@ -553,9 +553,10 @@ impl RegionScanExec {
     }
 
     /// Takes the term selection the scanner prepared. Returns a scan of the
-    /// proven rows without the filtered column and a scan of the remaining
-    /// sources with this scan's settings. Returns `None` if there is no
-    /// selection, or if the scan was partitioned or received dynamic filters.
+    /// proven rows without the filtered column and a scan of the other rows
+    /// with the original filters, neither with this scan's distribution or
+    /// ordering. Returns `None` if there is no selection, or if the scan was
+    /// partitioned or received dynamic filters.
     pub fn take_term_selection(&self) -> DfResult<Option<(Self, Self)>> {
         if self.is_partition_set || !self.pushed_dyn_filters.lock().unwrap().is_empty() {
             return Ok(None);

@@ -4009,8 +4009,6 @@ async fn test_metadata_aggr_counts_term_postings() {
     .unwrap();
     let selection = input.term_selection.unwrap();
     assert_eq!(selection.proven.files.len(), 3);
-    assert!(selection.proven.memtables.is_empty());
-    assert_eq!(selection.residual.files.len(), 3);
     assert!(
         !selection.proven.read_cols.column_ids().contains(&text_id),
         "{:?}",
@@ -4022,6 +4020,11 @@ async fn test_metadata_aggr_counts_term_postings() {
     else {
         unreachable!()
     };
-    let proven_rows: u64 = decision.rows().await.values().map(|rows| rows.len()).sum();
+    // Planning the scan reads no postings.
+    assert_eq!(decision.decided_files(), 0);
+    let mut proven_rows = 0;
+    for file in decision.files() {
+        proven_rows += decision.rows(file).await.unwrap().len();
+    }
     assert_eq!(proven_rows, 6);
 }

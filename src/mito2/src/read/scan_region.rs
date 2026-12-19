@@ -1117,7 +1117,7 @@ impl TermSelectionPlan {
         residual.term_role = Some(aggr::TermRole::Residual(decision));
         // Cached ranges hold every row of their sources, but each part
         // yields only some of them.
-        // The union of the parts keeps no series layout.
+        // Neither part is a series scan, so neither keeps the distribution.
         for part in [&mut proven, &mut residual] {
             if let Some(analysis) = &mut part.scan_analysis {
                 analysis.fingerprint = None;
@@ -1906,18 +1906,12 @@ impl ScanInput {
     ) -> Result<FileRangeBuilder> {
         let exact_rows = match &self.term_role {
             None => None,
-            Some(aggr::TermRole::Proven(decision)) => {
-                match decision.rows().await.get(&file.file_id().file_id()) {
-                    Some(rows) => Some(rows.clone()),
-                    None => return Ok(FileRangeBuilder::default()),
-                }
-            }
+            Some(aggr::TermRole::Proven(decision)) => match decision.rows(file).await {
+                Some(rows) => Some(rows),
+                None => return Ok(FileRangeBuilder::default()),
+            },
             Some(aggr::TermRole::Residual(decision)) => {
-                if decision
-                    .rows()
-                    .await
-                    .contains_key(&file.file_id().file_id())
-                {
+                if decision.rows(file).await.is_some() {
                     return Ok(FileRangeBuilder::default());
                 }
                 None

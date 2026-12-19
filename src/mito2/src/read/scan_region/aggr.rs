@@ -228,10 +228,10 @@ async fn count_term_rows(
 }
 
 /// Which files' native postings prove the rows matching a scan's term
-/// filters, decided once, when a part of the split scan first reads a file.
-/// Selecting those rows per file keeps the scan's row multiset only without
-/// deduplication across files. Other filters must be ones the scan applies
-/// exactly by itself.
+/// filters. Each file is decided once, when a part of the split scan first
+/// reads it, and both parts follow that decision. Selecting the rows per file
+/// keeps the scan's row multiset only without deduplication across files.
+/// Other filters must be ones the scan applies exactly by itself.
 pub(crate) struct TermDecision {
     applier: FulltextIndexApplierRef,
     column_id: ColumnId,
@@ -239,8 +239,7 @@ pub(crate) struct TermDecision {
     negatives: Vec<String>,
     /// Files with a fulltext index; the others are never proven.
     files: Vec<FileHandle>,
-    concurrency: usize,
-    rows: tokio::sync::OnceCell<HashMap<FileId, Arc<RoaringBitmap>>>,
+    rows: HashMap<FileId, tokio::sync::OnceCell<Option<Arc<RoaringBitmap>>>>,
 }
 
 impl TermDecision {
@@ -269,9 +268,11 @@ impl TermDecision {
             column_id: metadata.column_by_name(&terms.column)?.column_id,
             positives: terms.positives,
             negatives: terms.negatives,
+            rows: files
+                .iter()
+                .map(|file| (file.file_id().file_id(), tokio::sync::OnceCell::new()))
+                .collect(),
             files,
-            concurrency: input.max_concurrent_scan_files.max(1),
-            rows: tokio::sync::OnceCell::new(),
         })
     }
 
@@ -279,49 +280,36 @@ impl TermDecision {
         &self.files
     }
 
-    /// Returns the rows of each proven file. A file whose postings can't be
-    /// read is left to the residual part.
-    pub(crate) async fn rows(&self) -> &HashMap<FileId, Arc<RoaringBitmap>> {
-        self.rows
-            .get_or_init(|| async {
-                let reads: Vec<_> = self
-                    .files
-                    .iter()
-                    .map(|file| {
-                        let file = file.clone();
-                        let applier = self.applier.clone();
-                        let column_id = self.column_id;
-                        let positives = self.positives.clone();
-                        let negatives = self.negatives.clone();
-                        async move {
-                            let positives: Vec<_> = positives.iter().map(String::as_str).collect();
-                            let negatives: Vec<_> = negatives.iter().map(String::as_str).collect();
-                            let rows = applier
-                                .exact_term_rows(
-                                    file.index_id(),
-                                    Some(file.meta_ref().index_file_size()),
-                                    file.num_rows(),
-                                    column_id,
-                                    &positives,
-                                    &negatives,
-                                )
-                                .await
-                                .unwrap_or_else(|err| {
-                                    warn!(err; "Failed to read term postings of {}", file.file_id());
-                                    None
-                                });
-                            rows.map(|rows| (file.file_id().file_id(), Arc::new(rows)))
-                        }
-                        .boxed()
-                    })
-                    .collect();
-                futures::stream::iter(reads)
-                    .buffered(self.concurrency)
-                    .filter_map(futures::future::ready)
-                    .collect()
-                    .await
-            })
-            .await
+    #[cfg(test)]
+    pub(crate) fn decided_files(&self) -> usize {
+        self.rows.values().filter(|cell| cell.initialized()).count()
+    }
+
+    /// Returns the proven rows of `file`, or `None` if the residual part
+    /// reads it, including when its postings can't be read.
+    pub(crate) async fn rows(&self, file: &FileHandle) -> Option<Arc<RoaringBitmap>> {
+        let cell = self.rows.get(&file.file_id().file_id())?;
+        cell.get_or_init(|| async {
+            let positives: Vec<_> = self.positives.iter().map(String::as_str).collect();
+            let negatives: Vec<_> = self.negatives.iter().map(String::as_str).collect();
+            self.applier
+                .exact_term_rows(
+                    file.index_id(),
+                    Some(file.meta_ref().index_file_size()),
+                    file.num_rows(),
+                    self.column_id,
+                    &positives,
+                    &negatives,
+                )
+                .await
+                .unwrap_or_else(|err| {
+                    warn!(err; "Failed to read term postings of {}", file.file_id());
+                    None
+                })
+                .map(Arc::new)
+        })
+        .await
+        .clone()
     }
 }
 
