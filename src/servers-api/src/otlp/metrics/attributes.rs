@@ -16,16 +16,17 @@
 //!
 //! `KvlistValue` maps are expanded into dotted paths (`Dimensions.InstanceId`)
 //! and then passed through [`translate_label_name`]. `ArrayValue` becomes a
-//! compact JSON string under the original key; `BytesValue` becomes hex. Scalar
-//! attributes are unchanged.
+//! compact JSON string under the original key; `BytesValue` becomes hex.
+//! Scalar attributes keep their previous naming, values, and last-write-wins
+//! on duplicate generated names.
 //!
 //! Collisions that involve a flattened map, array, or bytes value are rejected.
-//! Two plain scalars that share a generated name keep last-write-wins, matching
-//! pre-flattening ingest. Recursion depth, per-attribute and per-set label
-//! counts, and key/value length of composite output are bounded. Label-level
-//! bounds are enforced while walking; the JSON byte bound is enforced while
-//! writing, after a nested map's entries are collected for sorting and
-//! duplicate detection.
+//! Recursion depth, per-attribute label count, and key/value length of composite
+//! output are bounded. The per-set label cap ([`MAX_FLATTENED_LABELS_PER_SET`])
+//! applies to the entire attribute set, including plain scalar attributes, not
+//! only flattened composite output. Label-level bounds are enforced while
+//! walking; the JSON byte bound is enforced while writing, after a nested map's
+//! entries are collected for sorting and duplicate detection.
 //!
 //! Flattened labels become tag columns on the destination metric table (and, with
 //! the metric engine, on the shared physical table). There is no ingest-time
@@ -50,7 +51,9 @@ pub(crate) const MAX_ATTRIBUTE_FLATTEN_DEPTH: usize = 16;
 /// Maximum labels produced from a single original OTLP attribute.
 pub(crate) const MAX_FLATTENED_LABELS_PER_ATTRIBUTE: usize = 64;
 
-/// Maximum labels produced from one attribute set (resource, scope, or data point).
+/// Maximum distinct generated labels from one attribute set (resource, scope,
+/// or data point). This cap applies to the whole set, including plain scalar
+/// attributes; it is not limited to flattened composite output.
 pub(crate) const MAX_FLATTENED_LABELS_PER_SET: usize = 256;
 
 /// Maximum bytes of a generated (translated, possibly prefixed) label name.
@@ -68,6 +71,8 @@ pub(crate) const OTEL_SCOPE_LABEL_PREFIX: &str = "otel_scope_";
 /// `key_prefix` is prepended after translation (scope attributes use
 /// [`OTEL_SCOPE_LABEL_PREFIX`]). Collisions that involve composite output are
 /// rejected; two plain scalars that share a generated name keep last-write-wins.
+/// The per-set cap ([`MAX_FLATTENED_LABELS_PER_SET`]) counts every generated
+/// label in the set, including plain scalars.
 pub(crate) fn flatten_metric_attributes(
     attrs: &[KeyValue],
     strategy: OtlpMetricTranslationStrategy,
@@ -233,6 +238,7 @@ impl<'a> LabelNames<'a> {
                 replace_index: Some(index),
             });
         }
+        // Counts every generated name in the set, including plain scalars.
         ensure!(
             self.seen.len() < MAX_FLATTENED_LABELS_PER_SET,
             error::InvalidOtlpMetricInputSnafu {
@@ -567,6 +573,28 @@ mod tests {
         strategy: OtlpMetricTranslationStrategy,
     ) -> Result<Vec<(String, String)>> {
         flatten_metric_attributes(attrs, strategy, None)
+    }
+
+    fn scalar_attrs(count: usize) -> Vec<KeyValue> {
+        (0..count)
+            .map(|i| string_kv(&format!("k{i}"), "v"))
+            .collect()
+    }
+
+    fn flattened_attrs(count: usize) -> Vec<KeyValue> {
+        let mut attrs = Vec::new();
+        let mut remaining = count;
+        let mut map_index = 0;
+        while remaining > 0 {
+            let n = remaining.min(MAX_FLATTENED_LABELS_PER_ATTRIBUTE);
+            let children = (0..n)
+                .map(|i| string_kv(&format!("m{map_index}_{i}"), "v"))
+                .collect();
+            attrs.push(kv(&format!("map{map_index}"), kvlist_value(children)));
+            remaining -= n;
+            map_index += 1;
+        }
+        attrs
     }
 
     fn nested_kvlist(depth: usize) -> any_value::Value {
@@ -990,19 +1018,41 @@ mod tests {
     }
 
     #[test]
-    fn rejects_attribute_set_label_count_limit() {
-        let maps = (0..=MAX_FLATTENED_LABELS_PER_SET / MAX_FLATTENED_LABELS_PER_ATTRIBUTE).map(
-            |map_index| {
-                let children = (0..MAX_FLATTENED_LABELS_PER_ATTRIBUTE)
-                    .map(|i| string_kv(&format!("m{map_index}_{i}"), "v"))
-                    .collect();
-                kv(&format!("map{map_index}"), kvlist_value(children))
-            },
+    fn accepts_attribute_set_label_count_at_limit() {
+        let labels = flatten(
+            &scalar_attrs(MAX_FLATTENED_LABELS_PER_SET),
+            OtlpMetricTranslationStrategy::NoTranslation,
+        )
+        .unwrap();
+        assert_eq!(labels.len(), MAX_FLATTENED_LABELS_PER_SET);
+
+        let labels = flatten(
+            &flattened_attrs(MAX_FLATTENED_LABELS_PER_SET),
+            OtlpMetricTranslationStrategy::NoTranslation,
+        )
+        .unwrap();
+        assert_eq!(labels.len(), MAX_FLATTENED_LABELS_PER_SET);
+    }
+
+    #[test]
+    fn rejects_attribute_set_label_count_over_limit() {
+        let message = flatten(
+            &scalar_attrs(MAX_FLATTENED_LABELS_PER_SET + 1),
+            OtlpMetricTranslationStrategy::NoTranslation,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            message.contains("attribute set flattened into more than"),
+            "{message}"
         );
-        let attrs: Vec<_> = maps.collect();
-        let message = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation)
-            .unwrap_err()
-            .to_string();
+
+        let message = flatten(
+            &flattened_attrs(MAX_FLATTENED_LABELS_PER_SET + 1),
+            OtlpMetricTranslationStrategy::NoTranslation,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             message.contains("attribute set flattened into more than"),
             "{message}"

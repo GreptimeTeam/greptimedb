@@ -4936,8 +4936,11 @@ WITH(
         .await;
         assert!(rendered.contains("| 1 |"), "{rendered}");
 
-        // Auto-DDL disabled: a metric whose flattened nested label has no
-        // physical Tag column yet is rejected.
+        // Reuses the physical table whose nested Tag column
+        // (`Dimensions_InstanceId`) was created above. With auto-DDL disabled
+        // (`auto_create_table=false`), creating a new logical metric table
+        // (`nested.fixed`) is rejected. Distinct from the case below, which
+        // tests a missing physical Tag column on an existing logical table.
         let mut fixed = (*ctx).clone();
         fixed.set_extension("auto_create_table", "false");
         let outcome = instance
