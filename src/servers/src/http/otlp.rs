@@ -60,6 +60,21 @@ pub struct GoogleRpcStatus {
     pub message: String,
 }
 
+/// Answers an export whose items were all rejected: HTTP 400 with a
+/// protobuf `google.rpc.Status`, as the OTLP/HTTP spec requires.
+fn rejected_export_response(error_message: Option<String>) -> axum::response::Response {
+    let status = GoogleRpcStatus {
+        code: tonic::Code::InvalidArgument as i32,
+        message: error_message.unwrap_or_default(),
+    };
+    (
+        StatusCode::BAD_REQUEST,
+        [(header::CONTENT_TYPE, CONTENT_TYPE_PROTOBUF.as_ref())],
+        status.encode_to_vec(),
+    )
+        .into_response()
+}
+
 fn is_json_content_type(content_type: Option<&ContentType>) -> bool {
     match content_type {
         None => false,
@@ -314,16 +329,7 @@ impl IntoResponse for OtlpMetricsResponse {
                 (header_map, body.encode_to_vec()).into_response()
             }
             OtlpMetricsResponse::Failure(outcome) => {
-                let status = GoogleRpcStatus {
-                    code: tonic::Code::InvalidArgument as i32,
-                    message: outcome.error_message.unwrap_or_default(),
-                };
-                (
-                    StatusCode::BAD_REQUEST,
-                    [(header::CONTENT_TYPE, CONTENT_TYPE_PROTOBUF.as_ref())],
-                    status.encode_to_vec(),
-                )
-                    .into_response()
+                rejected_export_response(outcome.error_message)
             }
         }
     }
@@ -368,18 +374,7 @@ impl IntoResponse for OtlpTraceResponse {
                 };
                 (header_map, body.encode_to_vec()).into_response()
             }
-            OtlpTraceResponse::Failure(outcome) => {
-                let status = GoogleRpcStatus {
-                    code: tonic::Code::InvalidArgument as i32,
-                    message: outcome.error_message.unwrap_or_default(),
-                };
-                (
-                    StatusCode::BAD_REQUEST,
-                    [(header::CONTENT_TYPE, CONTENT_TYPE_PROTOBUF.as_ref())],
-                    status.encode_to_vec(),
-                )
-                    .into_response()
-            }
+            OtlpTraceResponse::Failure(outcome) => rejected_export_response(outcome.error_message),
         }
     }
 }
