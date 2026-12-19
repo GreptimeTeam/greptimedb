@@ -21,6 +21,11 @@ use common_mem_prof::activate_heap_profile;
 use common_stat::{get_total_cpu_millicores, get_total_memory_bytes};
 use common_telemetry::{error, info, warn};
 
+#[cfg(not(feature = "enterprise"))]
+use builtin::BuiltinApp;
+#[cfg(feature = "enterprise")]
+pub use builtin::BuiltinApp;
+
 use crate::error::Result;
 
 pub mod cli;
@@ -110,14 +115,24 @@ pub trait App: Send {
     }
 }
 
-// Keep the public App trait object-safe. Only the built-in implementations
-// use static dispatch, with a single adapter at the App boundary.
-trait BuiltinApp: Send {
-    fn name(&self) -> &str;
-    fn start(&mut self) -> impl Future<Output = Result<()>> + Send;
-    fn stop(&mut self) -> impl Future<Output = Result<()>> + Send;
-    fn wait_signal(&self) -> bool {
-        true
+mod builtin {
+    use crate::error::Result;
+
+    /// Statically dispatched lifecycle for commands exposed through [`App`](super::App).
+    pub trait BuiltinApp: Send {
+        fn name(&self) -> &str;
+
+        /// Runs before startup. Commands without a preparation step can use the default.
+        #[cfg(feature = "enterprise")]
+        fn pre_start(&mut self) -> impl Future<Output = Result<()>> + Send {
+            std::future::ready(Ok(()))
+        }
+
+        fn start(&mut self) -> impl Future<Output = Result<()>> + Send;
+        fn stop(&mut self) -> impl Future<Output = Result<()>> + Send;
+        fn wait_signal(&self) -> bool {
+            true
+        }
     }
 }
 
@@ -125,6 +140,11 @@ trait BuiltinApp: Send {
 impl<T: BuiltinApp> App for T {
     fn name(&self) -> &str {
         BuiltinApp::name(self)
+    }
+
+    #[cfg(feature = "enterprise")]
+    async fn pre_start(&mut self) -> Result<()> {
+        BuiltinApp::pre_start(self).await
     }
 
     async fn start(&mut self) -> Result<()> {
@@ -187,5 +207,64 @@ pub fn maybe_activate_heap_profile(memory_options: &common_options::memory::Memo
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "enterprise"))]
+mod tests {
+    use crate::{App, BuiltinApp, Result, error};
+
+    #[derive(Default)]
+    struct TestApp {
+        calls: Vec<&'static str>,
+        fail_pre_start: bool,
+    }
+
+    impl BuiltinApp for TestApp {
+        fn name(&self) -> &str {
+            "test"
+        }
+
+        async fn pre_start(&mut self) -> Result<()> {
+            self.calls.push("pre_start");
+            if self.fail_pre_start {
+                return error::IllegalConfigSnafu { msg: "pre_start" }.fail();
+            }
+            Ok(())
+        }
+
+        async fn start(&mut self) -> Result<()> {
+            self.calls.push("start");
+            Ok(())
+        }
+
+        fn wait_signal(&self) -> bool {
+            false
+        }
+
+        async fn stop(&mut self) -> Result<()> {
+            self.calls.push("stop");
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_builtin_app_pre_start() {
+        let mut command = TestApp::default();
+        let app: &mut dyn App = &mut command;
+        assert!(!app.wait_signal());
+        app.run().await.unwrap();
+        assert_eq!(command.calls, ["pre_start", "start", "stop"]);
+
+        let mut command = TestApp {
+            fail_pre_start: true,
+            ..Default::default()
+        };
+        let app: &mut dyn App = &mut command;
+        assert!(matches!(
+            app.run().await,
+            Err(error::Error::IllegalConfig { .. })
+        ));
+        assert_eq!(command.calls, ["pre_start"]);
     }
 }
