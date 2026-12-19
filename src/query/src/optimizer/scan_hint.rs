@@ -235,6 +235,63 @@ impl ScanHintRule {
         Ok(Transformed::yes(LogicalPlan::Aggregate(aggregate)))
     }
 
+    /// Asks the engine to read the rows of a `matches_term` filter from
+    /// postings when `plan` reads no column the filter reads. A grouped
+    /// `COUNT(*)` or a projection of other columns needs no text values.
+    fn set_select_term_rows_hint(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        let input = match &plan {
+            LogicalPlan::Projection(projection) => &projection.input,
+            LogicalPlan::Aggregate(aggregate) if !aggregate.group_expr.is_empty() => {
+                &aggregate.input
+            }
+            _ => return Ok(Transformed::no(plan)),
+        };
+        let LogicalPlan::Filter(filter) = input.as_ref() else {
+            return Ok(Transformed::no(plan));
+        };
+        let Some(scan) = scan_under_term_filter(input).filter(|scan| scan.fetch.is_none()) else {
+            return Ok(Transformed::no(plan));
+        };
+        let Some(provider) = scan
+            .source
+            .downcast_ref::<DefaultTableSource>()
+            .and_then(|source| source.table_provider.downcast_ref::<DummyTableProvider>())
+            .filter(|provider| provider.needs_select_term_rows())
+        else {
+            return Ok(Transformed::no(plan));
+        };
+        let mut filtered = HashSet::default();
+        utils::expr_to_columns(&filter.predicate, &mut filtered)?;
+        if let LogicalPlan::Projection(projection) = filter.input.as_ref() {
+            for expr in &projection.expr {
+                if let Expr::Alias(alias) = expr {
+                    utils::expr_to_columns(&alias.expr, &mut filtered)?;
+                }
+            }
+        }
+        let mut referenced = HashSet::default();
+        for expr in plan.expressions() {
+            utils::expr_to_columns(&expr, &mut referenced)?;
+        }
+        if referenced.is_empty()
+            || referenced.iter().any(|column: &Column| {
+                filtered
+                    .iter()
+                    .any(|filtered: &Column| filtered.name == column.name)
+            })
+        {
+            return Ok(Transformed::no(plan));
+        }
+        let provider = provider.clone_for_scan();
+        provider.with_select_term_rows();
+        let mut scan = scan.clone();
+        scan.source = std::sync::Arc::new(DefaultTableSource::new(std::sync::Arc::new(provider)));
+        let input = replace_scan(input, LogicalPlan::TableScan(scan))?;
+        Ok(Transformed::yes(
+            plan.with_new_exprs(plan.expressions(), vec![input])?,
+        ))
+    }
+
     fn set_hints(
         plan: LogicalPlan,
         rewriter: &mut ScanHintRewriter,
@@ -365,6 +422,11 @@ impl ScanHintRule {
             });
         }
         adapter.with_ordering_hint(&opts);
+        // A per-series scan reads every row of the text column; selecting term
+        // rows from postings splits the scan, which a series layout can't.
+        if adapter.selects_term_rows() {
+            return;
+        }
 
         let region_metadata = adapter.region_metadata();
         let time_index_name = region_metadata
@@ -531,10 +593,11 @@ impl TreeNodeRewriter for ScanHintRewriter {
         }
 
         let counted = ScanHintRule::set_metadata_aggr_hint(node)?;
-        let hinted = ScanHintRule::set_hints(counted.data, self, fused_series_input)?;
+        let selected = ScanHintRule::set_select_term_rows_hint(counted.data)?;
+        let hinted = ScanHintRule::set_hints(selected.data, self, fused_series_input)?;
         Ok(Transformed::new(
             hinted.data,
-            counted.transformed || hinted.transformed,
+            counted.transformed || selected.transformed || hinted.transformed,
             hinted.tnr,
         ))
     }

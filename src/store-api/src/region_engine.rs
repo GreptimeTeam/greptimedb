@@ -800,6 +800,17 @@ impl TimeRangeFingerprint {
     }
 }
 
+/// A scan of the rows matching term filters split into two source-disjoint
+/// scans.
+#[derive(Debug)]
+pub struct TermSelection {
+    /// Scan of the sources whose term filter rows are proven, without the
+    /// filtered column and already restricted to the matching rows.
+    pub proven: RegionScannerRef,
+    /// Scan of the remaining sources with the original output and filters.
+    pub residual: RegionScannerRef,
+}
+
 /// A scan split into sources answered from metadata and a residual scan.
 ///
 /// The two parts are source-disjoint when row-set equivalence holds: no row
@@ -849,6 +860,14 @@ pub trait RegionScanner: Debug + DisplayAs + Send {
     /// with the residual scan and merge `stats` once. Partition assignments
     /// must use the residual scanner's ranges.
     fn take_statistics_split(&mut self) -> Option<StatisticsSplit> {
+        None
+    }
+
+    /// Takes the term selection an engine prepared for a scan hinted with
+    /// `select_term_rows`. On success the caller must replace this scan with
+    /// the union of both scans, applying the term filters to the residual
+    /// scan only.
+    fn take_term_selection(&mut self) -> Option<TermSelection> {
         None
     }
 

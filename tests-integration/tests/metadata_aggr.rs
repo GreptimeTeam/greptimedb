@@ -762,3 +762,137 @@ async fn count_rows(frontend: &Instance, sql: &str) -> i64 {
         .map(Option::unwrap)
         .sum()
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fulltext_term_selection_standalone() {
+    common_telemetry::init_default_ut_logging();
+    let standalone = GreptimeDbStandaloneBuilder::new("fulltext_term_selection")
+        .with_mito_config(term_count_config())
+        .build()
+        .await;
+    check_fulltext_term_selection(standalone.fe_instance()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fulltext_term_selection_distributed() {
+    common_telemetry::init_default_ut_logging();
+    let cluster = GreptimeDbClusterBuilder::new("fulltext_term_selection_dist")
+        .await
+        .with_datanodes(2)
+        .with_mito_config(term_count_config())
+        .build(false)
+        .await;
+    check_fulltext_term_selection(cluster.fe_instance()).await;
+}
+
+/// Queries that read other columns of the rows matching `matches_term`
+/// filters must return the rows of the same table without an index, with
+/// rows coming from files the postings prove, an unindexed file and
+/// memtables.
+async fn check_fulltext_term_selection(frontend: &Instance) {
+    for (table, indexed) in [("ft_sel", true), ("ft_sel_truth", false)] {
+        execute_sql(
+            frontend,
+            &format!(
+                "CREATE TABLE {table} (
+                    host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, msg STRING, code INT
+                ) PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+                ENGINE=mito WITH (append_mode = 'true')"
+            ),
+        )
+        .await;
+        // Written before the index exists.
+        execute_sql(
+            frontend,
+            &format!(
+                "INSERT INTO {table} VALUES
+                    ('a', 1000, 'error early', 1), ('z', 1000, 'fine', 2),
+                    ('b', 1500, NULL, 3)"
+            ),
+        )
+        .await;
+        execute_sql(frontend, &format!("ADMIN FLUSH_TABLE('{table}')")).await;
+        if indexed {
+            execute_sql(
+                frontend,
+                &format!(
+                    "ALTER TABLE {table} MODIFY COLUMN msg SET FULLTEXT INDEX
+                    WITH (analyzer = 'English', case_sensitive = 'false', backend = 'inverted')"
+                ),
+            )
+            .await;
+        }
+        execute_sql(
+            frontend,
+            &format!(
+                "INSERT INTO {table} VALUES
+                    ('a', 2000, 'ERROR disk full', 4), ('a', 3000, NULL, 5),
+                    ('b', 2000, 'error: terror', 6), ('z', 2000, 'Error retry disk', 7),
+                    ('z', 3000, 'warn disk', 8), ('z', 3500, 'error', NULL)"
+            ),
+        )
+        .await;
+        execute_sql(frontend, &format!("ADMIN FLUSH_TABLE('{table}')")).await;
+        execute_sql(
+            frontend,
+            &format!(
+                "INSERT INTO {table} VALUES
+                    ('a', 4000, 'error disk', 9), ('z', 4000, 'terror', 10)"
+            ),
+        )
+        .await;
+    }
+
+    // (query, whether the postings select the rows of the indexed file)
+    for (query, selected) in [
+        (
+            "SELECT host, count(*) FROM {t} WHERE matches_term(lower(msg), 'error') GROUP BY host ORDER BY host",
+            true,
+        ),
+        (
+            "SELECT host, ts, code FROM {t} WHERE matches_term(lower(msg), 'error') ORDER BY host, ts",
+            true,
+        ),
+        (
+            "SELECT DISTINCT host FROM {t} WHERE matches_term(lower(msg), 'disk') ORDER BY host",
+            true,
+        ),
+        (
+            "SELECT host, ts FROM {t} WHERE matches(msg, 'error -disk') AND ts >= 2000 ORDER BY host, ts",
+            true,
+        ),
+        (
+            "SELECT ts FROM {t} WHERE matches_term(lower(msg), 'error') AND host = 'z' ORDER BY ts",
+            true,
+        ),
+        (
+            "SELECT host, ts FROM {t} WHERE matches_term(lower(msg), 'missing') ORDER BY host, ts",
+            true,
+        ),
+        // The text column is read, or the filter is not only terms.
+        (
+            "SELECT host, msg FROM {t} WHERE matches_term(lower(msg), 'error') ORDER BY host, ts",
+            false,
+        ),
+        (
+            "SELECT host, ts FROM {t} WHERE matches_term(lower(msg), 'error') AND code > 4 ORDER BY host, ts",
+            false,
+        ),
+    ] {
+        let truth = execute_sql(frontend, &query.replace("{t}", "ft_sel_truth"))
+            .await
+            .data
+            .pretty_print()
+            .await;
+        let sql = query.replace("{t}", "ft_sel");
+        let output = execute_sql(frontend, &sql).await.data.pretty_print().await;
+        assert_eq!(output, truth, "{sql}");
+        let plan = explain_count(frontend, &sql).await;
+        assert_eq!(plan.contains("UnionExec"), selected, "{sql}: {plan}");
+        // The proven scan reads neither the text column nor the term filters.
+        let text_free_scan = plan
+            .lines()
+            .any(|line| line.contains("SeqScan:") && !line.contains("msg"));
+        assert_eq!(text_free_scan, selected, "{sql}: {plan}");
+    }
+}

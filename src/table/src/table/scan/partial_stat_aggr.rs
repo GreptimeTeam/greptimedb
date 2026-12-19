@@ -280,7 +280,7 @@ impl PartialStatAggrRule {
     /// each a `[NOT] matches_term(lower(column), literal)`, with nothing else:
     /// any other condition would be dropped with the filter. Other pushed
     /// filters are applied by the scan itself.
-    fn is_term_filter(
+    pub(super) fn is_term_filter(
         scan: &RegionScanExec,
         chain: &[&dyn ExecutionPlan],
         predicate: &Arc<dyn PhysicalExpr>,
@@ -370,7 +370,7 @@ impl PartialStatAggrRule {
     /// chain while it is a column that a projection computes. Returns the
     /// expression and the level whose output it is evaluated on; the chain's
     /// length means the scan's output.
-    fn source_expr<'a>(
+    pub(super) fn source_expr<'a>(
         mut expr: &'a Arc<dyn PhysicalExpr>,
         chain: &[&'a dyn ExecutionPlan],
         mut level: usize,
@@ -392,7 +392,7 @@ impl PartialStatAggrRule {
     }
 
     /// Replaces the region scan at the bottom of a single-child chain.
-    fn replace_scan(
+    pub(super) fn replace_scan(
         plan: &Arc<dyn ExecutionPlan>,
         residual: Arc<dyn ExecutionPlan>,
     ) -> Result<Arc<dyn ExecutionPlan>> {

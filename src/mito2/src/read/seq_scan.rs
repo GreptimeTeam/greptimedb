@@ -31,7 +31,7 @@ use snafu::ensure;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::{
     MetadataAggrStats, PartitionRange, PrepareRequest, QueryScanContext, RegionScanner,
-    RegionScannerRef, ScannerProperties, StatisticsSplit,
+    RegionScannerRef, ScannerProperties, StatisticsSplit, TermSelection,
 };
 use store_api::storage::TimeSeriesRowSelector;
 use tokio::sync::Semaphore;
@@ -45,7 +45,7 @@ use crate::read::pruner::{PartitionPruner, Pruner};
 use crate::read::range::RangeMeta;
 use crate::read::range_cache::{CachedRangeReader, build_range_cache_key, may_cache_range_results};
 use crate::read::read_ahead::read_ahead_enabled;
-use crate::read::scan_region::{ScanInput, StatisticsSplitPlan, StreamContext};
+use crate::read::scan_region::{ScanInput, StatisticsSplitPlan, StreamContext, TermSelectionPlan};
 use crate::read::scan_util::{
     BATCH_SIZE_THRESHOLD, MIN_COMPACTION_SPLIT_ROWS, PartitionMetrics, PartitionMetricsList,
     SplitRecordBatchStream, compute_parallel_channel_size, prepare_flat_mem_stream,
@@ -76,6 +76,8 @@ pub struct SeqScan {
     narthex_preparation: Option<Arc<crate::read::series_scan::prepared::Preparation>>,
     /// Exact and residual sources prepared for a scalar COUNT, if any.
     statistics_split: Option<StatisticsSplitPlan>,
+    /// Proven and residual inputs prepared for a term filter selection, if any.
+    term_selection: Option<Box<TermSelectionPlan>>,
     /// Whether `prepare` replaced the ranges with ones that are not a regrouping of the
     /// ranges the scanner was built with. Once set it stays set.
     ranges_narrowed: bool,
@@ -99,6 +101,7 @@ impl SeqScan {
 
     fn with_stream_ctx(mut stream_ctx: StreamContext) -> Self {
         let statistics_split = stream_ctx.input.statistics_split.take();
+        let term_selection = stream_ctx.input.term_selection.take();
         let mut properties = stream_ctx.input.scanner_properties();
         let stream_ctx = Arc::new(stream_ctx);
         properties.partitions = vec![stream_ctx.partition_ranges()];
@@ -113,12 +116,27 @@ impl SeqScan {
                 .requires_narthex_preparation()
                 .then(|| Arc::new(crate::read::series_scan::prepared::Preparation::default())),
             statistics_split,
+            term_selection,
             ranges_narrowed: false,
             properties,
             stream_ctx,
             pruner,
             metrics_list: PartitionMetricsList::default(),
         }
+    }
+
+    /// Copies the settings a part of this scan keeps.
+    fn as_part(&self, mut part: Self) -> RegionScannerRef {
+        part.properties = part
+            .properties
+            .with_total_rows_is_exact(false)
+            .with_metadata_aggr_stats(None);
+        part.properties
+            .set_logical_region(self.properties.is_logical_region());
+        if let Some(region_id) = self.properties.query_load_region_id() {
+            part.properties.set_query_load_region_id(region_id);
+        }
+        Box::new(part)
     }
 
     /// Keeps the original deduplication groups when removing exact files.
@@ -142,21 +160,12 @@ impl SeqScan {
             .iter()
             .filter_map(|range| range.remap_sources(&mapping, &residual))
             .collect();
-        let mut part = Self::with_stream_ctx(StreamContext::with_ranges(
+        let part = Self::with_stream_ctx(StreamContext::with_ranges(
             residual,
             ranges,
             self.stream_ctx.query_start,
         ));
-        part.properties = part
-            .properties
-            .with_total_rows_is_exact(false)
-            .with_metadata_aggr_stats(None);
-        part.properties
-            .set_logical_region(self.properties.is_logical_region());
-        if let Some(region_id) = self.properties.query_load_region_id() {
-            part.properties.set_query_load_region_id(region_id);
-        }
-        Some(Box::new(part))
+        Some(self.as_part(part))
     }
 
     /// Builds a stream for the query.
@@ -727,6 +736,20 @@ impl RegionScanner for SeqScan {
         })
     }
 
+    fn take_term_selection(&mut self) -> Option<TermSelection> {
+        if self.properties.distinguish_partition_range {
+            return None;
+        }
+        let residual =
+            self.residual_scanner(&self.term_selection.as_ref()?.remaining_file_indices)?;
+        let plan = self.term_selection.take()?;
+        // The proven input holds files only, so its ranges are built afresh.
+        let proven = self.as_part(Self::with_stream_ctx(StreamContext::seq_scan_ctx(
+            plan.proven,
+        )));
+        Some(TermSelection { proven, residual })
+    }
+
     fn properties(&self) -> &ScannerProperties {
         &self.properties
     }
@@ -755,6 +778,7 @@ impl RegionScanner for SeqScan {
         }
         if !self.properties.prepare(request) {
             self.statistics_split = None;
+            self.term_selection = None;
             self.ranges_narrowed = true;
         }
 
@@ -796,6 +820,7 @@ impl RegionScanner for SeqScan {
             // Prepared counts did not see the dynamic predicate.
             self.properties.mask_for_dyn_filters();
             self.statistics_split = None;
+            self.term_selection = None;
         }
         matched
     }

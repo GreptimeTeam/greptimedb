@@ -391,6 +391,19 @@ impl DummyTableProvider {
         }
     }
 
+    /// Whether this Mito scan may still be asked to select term filter rows.
+    pub(crate) fn needs_select_term_rows(&self) -> bool {
+        self.engine.name() == "mito" && !self.scan_request.lock().unwrap().select_term_rows
+    }
+
+    pub(crate) fn selects_term_rows(&self) -> bool {
+        self.scan_request.lock().unwrap().select_term_rows
+    }
+
+    pub(crate) fn with_select_term_rows(&self) {
+        self.scan_request.lock().unwrap().select_term_rows = true;
+    }
+
     fn aggregates_from_mito(&self) -> bool {
         matches!(self.engine.name(), "mito" | "metric")
     }

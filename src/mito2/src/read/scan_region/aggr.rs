@@ -32,6 +32,7 @@ use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use mito_codec::row_converter::{PrimaryKeyCodec, build_primary_key_codec};
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
+use roaring::RoaringBitmap;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::{ColumnMetadata, RegionMetadata};
 use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
@@ -223,6 +224,93 @@ async fn count_term_rows(
     classification.exact_rows = exact_rows;
     classification.remaining.sort_unstable();
     Some(())
+}
+
+/// Rows of each file that its native postings prove to match the request's
+/// term filters, and the files they can't prove. Memtables are left out:
+/// they always stay with the residual scan.
+pub(crate) struct TermRows {
+    pub(crate) proven: Vec<(usize, RoaringBitmap)>,
+    pub(crate) remaining_file_indices: Vec<usize>,
+}
+
+/// Splits the files of an append-mode scan by whether their postings prove
+/// the rows matching the request's term filters. Selecting those rows per
+/// file keeps the scan's row multiset only without deduplication across
+/// files. Other filters must be ones the scan applies exactly by itself.
+pub(crate) async fn term_rows(input: &ScanInput, request: &ScanRequest) -> Option<TermRows> {
+    if !input.append_mode {
+        return None;
+    }
+    let metadata = input.region_metadata();
+    let terms = AggrFilters::new(metadata, &request.filters)?.terms?;
+    let column_id = metadata.column_by_name(&terms.column)?.column_id;
+    let applier = input.fulltext_index_appliers.iter().flatten().next()?;
+    let positives: Vec<_> = terms.positives.iter().map(String::as_str).collect();
+    let negatives: Vec<_> = terms.negatives.iter().map(String::as_str).collect();
+    let rows: Vec<_> = futures::stream::iter(0..input.files.len())
+        .map(|index| {
+            let file = &input.files[index];
+            let rows = if file.meta_ref().fulltext_index_available() {
+                let file_id = file.file_id();
+                let rows = applier.exact_term_rows(
+                    file.index_id(),
+                    Some(file.meta_ref().index_file_size()),
+                    file.num_rows(),
+                    column_id,
+                    &positives,
+                    &negatives,
+                );
+                async move {
+                    rows.await.unwrap_or_else(|err| {
+                        warn!(err; "Failed to read term postings of {file_id}");
+                        None
+                    })
+                }
+                .boxed()
+            } else {
+                futures::future::ready(None).boxed()
+            };
+            rows.map(move |rows| (index, rows))
+        })
+        .buffered(input.max_concurrent_scan_files.max(1))
+        .collect()
+        .await;
+    let mut proven = Vec::new();
+    let mut remaining_file_indices = Vec::new();
+    for (index, file_rows) in rows {
+        match file_rows {
+            Some(file_rows) => proven.push((index, file_rows)),
+            None => remaining_file_indices.push(index),
+        }
+    }
+    Some(TermRows {
+        proven,
+        remaining_file_indices,
+    })
+}
+
+/// Returns the column of the term filters whose rows `request` asks to select.
+pub(crate) fn term_column(metadata: &RegionMetadata, request: &ScanRequest) -> Option<ColumnId> {
+    if !request.select_term_rows {
+        return None;
+    }
+    let terms = AggrFilters::new(metadata, &request.filters)?.terms?;
+    Some(metadata.column_by_name(&terms.column)?.column_id)
+}
+
+/// Returns the conjuncts of `filters` other than the term filters that
+/// [`term_rows`] answers.
+pub(crate) fn without_term_filters(filters: &[Expr]) -> Vec<Expr> {
+    let mut conjuncts = Vec::new();
+    for expr in filters {
+        split_and(expr, &mut conjuncts);
+    }
+    conjuncts
+        .into_iter()
+        .filter(|expr| term_leaf(expr).is_none())
+        .cloned()
+        .collect()
 }
 
 /// Whether `request` asks for a row count that term postings can answer.

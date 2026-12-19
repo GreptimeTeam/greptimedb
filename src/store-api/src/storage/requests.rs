@@ -158,6 +158,10 @@ pub struct ScanRequest {
     /// Requests bounded asynchronous statistics preparation for metadata
     /// aggregation. Unsupported scans retain normal execution.
     pub metadata_aggr_hint: Option<MetadataAggrHint>,
+    /// Asks the engine to prepare, for the files whose fulltext postings prove
+    /// the `matches_term` filters, a separate scan of only the matching rows
+    /// without the filtered text column. Unsupported scans ignore it.
+    pub select_term_rows: bool,
     /// Optional projection information for the scan. `None` reads all root
     /// columns.
     pub projection: Option<Vec<usize>>,

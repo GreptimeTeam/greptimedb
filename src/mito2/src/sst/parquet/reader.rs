@@ -98,6 +98,7 @@ use crate::sst::parquet::row_selection::RowGroupSelection;
 use crate::sst::parquet::stats::RowGroupPruningStats;
 use crate::sst::parquet::{DEFAULT_READ_BATCH_SIZE, Json2RewriteTargets, Json2TargetLayout};
 use crate::sst::{override_pk_field_to_binary, tag_maybe_to_dictionary_field};
+use roaring::RoaringBitmap;
 
 const INDEX_TYPE_FULLTEXT: &str = "fulltext";
 
@@ -187,6 +188,35 @@ macro_rules! handle_index_error {
     };
 }
 
+/// Selects `rows`, offsets in the file, by the row count each row group
+/// actually has.
+fn exact_row_selection(rows: &RoaringBitmap, parquet_meta: &ParquetMetaData) -> RowGroupSelection {
+    let mut start = 0u64;
+    let mut max_len = 0;
+    let mut ranges = Vec::new();
+    for row_group in 0..parquet_meta.num_row_groups() {
+        let len = parquet_meta.row_group(row_group).num_rows() as u64;
+        let end = start + len;
+        let mut row_group_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        if len > 0 && start <= u32::MAX as u64 {
+            let last = (end - 1).min(u32::MAX as u64) as u32;
+            for row in rows.range(start as u32..=last) {
+                let offset = (row as u64 - start) as usize;
+                match row_group_ranges.last_mut() {
+                    Some(range) if range.end == offset => range.end += 1,
+                    _ => row_group_ranges.push(offset..offset + 1),
+                }
+            }
+        }
+        if !row_group_ranges.is_empty() {
+            ranges.push((row_group, row_group_ranges));
+        }
+        max_len = max_len.max(len as usize);
+        start = end;
+    }
+    RowGroupSelection::from_row_ranges(ranges, max_len)
+}
+
 /// Parquet SST reader builder.
 pub struct ParquetReaderBuilder {
     /// Index snapshot and store used to determine range-index availability.
@@ -232,6 +262,8 @@ pub struct ParquetReaderBuilder {
     /// Mapper of the scan, set when its batches may leave out the time index and
     /// internal columns. See [Self::skip_fixed_columns].
     fixed_columns_mapper: Option<Arc<FlatProjectionMapper>>,
+    /// Rows of the file known to match filters the predicate no longer carries.
+    exact_rows: Option<Arc<RoaringBitmap>>,
 }
 
 impl ParquetReaderBuilder {
@@ -270,7 +302,16 @@ impl ParquetReaderBuilder {
             defer_optional_page_index: false,
             batch_size: DEFAULT_READ_BATCH_SIZE,
             fixed_columns_mapper: None,
+            exact_rows: None,
         }
+    }
+
+    /// Restricts the read to `rows`, the row offsets in the file that match
+    /// filters left out of the predicate.
+    #[must_use]
+    pub(crate) fn exact_rows(mut self, rows: Option<Arc<RoaringBitmap>>) -> Self {
+        self.exact_rows = rows;
+        self
     }
 
     /// Leaves the time index and internal columns out of the batches of a flat SST
@@ -1018,6 +1059,9 @@ impl ParquetReaderBuilder {
             skip_fields,
         )
         .await;
+        if let Some(rows) = &self.exact_rows {
+            output = output.intersect(&exact_row_selection(rows, parquet_meta));
+        }
         output
     }
 
@@ -4877,5 +4921,50 @@ mod tests {
         let meta = load_parquet_meta(bytes);
 
         assert!(should_read_pk_as_binary_with_limit(&meta, 1024));
+    }
+    #[test]
+    fn test_exact_row_selection_uses_actual_row_group_sizes() {
+        let schema = Arc::new(Schema::new(vec![datatypes::arrow::datatypes::Field::new(
+            "v",
+            DataType::Int32,
+            false,
+        )]));
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, schema.clone(), None).unwrap();
+        for len in [3, 5, 2] {
+            let values = datatypes::arrow::array::Int32Array::from_iter_values(0..len);
+            let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
+            writer.write(&batch).unwrap();
+            writer.flush().unwrap();
+        }
+        writer.close().unwrap();
+        let parquet_meta = parquet::file::metadata::ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes::Bytes::from(bytes))
+            .unwrap();
+
+        let rows = RoaringBitmap::from_iter([1, 2, 3, 7, 8, 9]);
+        let selection = exact_row_selection(&rows, &parquet_meta);
+        let selected: Vec<_> = selection
+            .iter()
+            .map(|(row_group, selection)| (*row_group, selection.clone()))
+            .collect();
+        assert_eq!(
+            selected,
+            vec![
+                (
+                    0,
+                    RowSelection::from(vec![RowSelector::skip(1), RowSelector::select(2)])
+                ),
+                (
+                    1,
+                    RowSelection::from(vec![
+                        RowSelector::select(1),
+                        RowSelector::skip(3),
+                        RowSelector::select(1),
+                    ])
+                ),
+                (2, RowSelection::from(vec![RowSelector::select(2)])),
+            ]
+        );
     }
 }
