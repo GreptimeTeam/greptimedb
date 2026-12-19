@@ -646,6 +646,7 @@ mod tests {
     use api::v1::value::ValueData;
     use api::v1::{ColumnDataType, ColumnSchema as ProtoColumnSchema, Row, Value};
     use arrow::array::{Array, Int32Array, StringArray};
+    use common_error::ext::WhateverResult;
     use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
     use datatypes::json::{JsonSettings, JsonTypeHint};
     use datatypes::schema::{ColumnDefaultConstraint, ColumnSchema, Schema};
@@ -917,19 +918,32 @@ mod tests {
     }
 
     #[test]
-    fn test_conversion_estimate_covers_small_json2_view_buffers() {
+    fn test_conversion_estimate_for_small_json2_strings() -> WhateverResult<()> {
         let settings = JsonSettings::default();
-        let column = json_column(JsonMetadata::new_v1(settings.clone()));
-        let rows = json_rows(
-            &column,
-            [settings
-                .encode(serde_json::json!({"value": "x".repeat(13)}))
-                .unwrap()],
-        );
-        let table = table_info(Schema::new(vec![column]));
-        let estimate = estimated_record_batch_bytes(&rows, &table).unwrap();
-        let batch = rows_to_record_batch(&rows, &table).unwrap();
-        assert!(estimate >= batch.get_array_memory_size());
+        let baseline = settings.encode(serde_json::json!({"id": 1}))?;
+        let value = settings.encode(serde_json::json!({"id": 1, "value": "x".repeat(13)}))?;
+        for metadata in [
+            JsonMetadata::new_v1(settings.clone()),
+            JsonMetadata::new(settings),
+        ] {
+            let column = json_column(metadata);
+            let table = table_info(Schema::new(vec![column.clone()]));
+            let estimate = |value| -> WhateverResult<usize> {
+                let rows = json_rows(&column, [value]);
+                let bytes = estimated_record_batch_bytes(&rows, &table)
+                    .ok_or_else(|| "missing estimate".to_string())?;
+                assert!(bytes >= rows_to_record_batch(&rows, &table)?.get_array_memory_size());
+                Ok(bytes)
+            };
+
+            // Exclude the fixed cost of the v2 Variant remainder from the per-path estimate.
+            let extra = estimate(value.clone())? - estimate(baseline.clone())?;
+            assert!(
+                extra < 16 * 1024,
+                "estimated {extra} bytes for one string path"
+            );
+        }
+        Ok(())
     }
 
     #[test]

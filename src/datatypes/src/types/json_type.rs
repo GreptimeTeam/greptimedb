@@ -123,7 +123,17 @@ impl JsonNativeType {
         };
     }
 
+    /// Returns the Arrow type used by query expressions.
     pub fn as_arrow_type(&self) -> ArrowDataType {
+        self.arrow_type_with_strings(&ArrowDataType::Utf8View)
+    }
+
+    /// Uses contiguous strings so small writes don't retain a view buffer per field.
+    pub(crate) fn as_storage_arrow_type(&self) -> ArrowDataType {
+        self.arrow_type_with_strings(&ArrowDataType::Utf8)
+    }
+
+    fn arrow_type_with_strings(&self, string_type: &ArrowDataType) -> ArrowDataType {
         match self {
             JsonNativeType::Null => ArrowDataType::Null,
             JsonNativeType::Bool => ArrowDataType::Boolean,
@@ -132,14 +142,18 @@ impl JsonNativeType {
                 JsonNumberType::I64 => ArrowDataType::Int64,
                 JsonNumberType::F64 => ArrowDataType::Float64,
             },
-            JsonNativeType::String => ArrowDataType::Utf8View,
-            JsonNativeType::Array(array) => {
-                ArrowDataType::List(Arc::new(Field::new("item", array.as_arrow_type(), true)))
-            }
+            JsonNativeType::String => string_type.clone(),
+            JsonNativeType::Array(array) => ArrowDataType::List(Arc::new(Field::new(
+                "item",
+                array.arrow_type_with_strings(string_type),
+                true,
+            ))),
             JsonNativeType::Object(object) => {
                 let fields = object
                     .iter()
-                    .map(|(k, v)| Arc::new(Field::new(k, v.as_arrow_type(), true)))
+                    .map(|(k, v)| {
+                        Arc::new(Field::new(k, v.arrow_type_with_strings(string_type), true))
+                    })
                     .collect::<Vec<_>>();
                 ArrowDataType::Struct(Fields::from(fields))
             }
