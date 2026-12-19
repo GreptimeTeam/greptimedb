@@ -23,6 +23,7 @@ use snafu::{Location, Snafu};
 use store_api::storage::RegionId;
 use table::metadata::TableId;
 use tokio::sync::mpsc::error::SendError;
+use tonic::codegen::http;
 use uuid::Uuid;
 
 use crate::metasrv::SelectTarget;
@@ -361,6 +362,15 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Failed to parse bool: {}", err_msg))]
+    ParseBool {
+        err_msg: String,
+        #[snafu(source)]
+        error: std::str::ParseBoolError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display(
         "Leader {} of region {} may hold rows its candidate cannot recover from the WAL",
         peer_id,
@@ -512,6 +522,14 @@ pub enum Error {
     #[snafu(display("The requested meta node is not leader, node addr: {}", node_addr))]
     IsNotLeader {
         node_addr: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Invalid http body"))]
+    InvalidHttpBody {
+        #[snafu(source)]
+        error: http::Error,
         #[snafu(implicit)]
         location: Location,
     },
@@ -1059,6 +1077,7 @@ impl ErrorExt for Error {
             | Error::CreateChannel { .. }
             | Error::BatchGet { .. }
             | Error::Range { .. }
+            | Error::InvalidHttpBody { .. }
             | Error::ResponseHeaderNotFound { .. }
             | Error::ExceededRetryLimit { .. }
             | Error::SendShutdownSignal { .. }
@@ -1100,6 +1119,7 @@ impl ErrorExt for Error {
             | Error::InvalidLeaseKey { .. }
             | Error::InvalidInactiveRegionKey { .. }
             | Error::InvalidNodeSchedulingKey { .. }
+            | Error::ParseBool { .. }
             | Error::ParseNum { .. }
             | Error::ParseAddr { .. }
             | Error::UnsupportedSelectorType { .. }

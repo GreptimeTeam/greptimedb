@@ -24,11 +24,10 @@ use datatypes::schema::ColumnSchema;
 use datatypes::types::TimestampType;
 use datatypes::value::{self, Value};
 use opensrv_mysql::{ParamValue, ValueInner, to_naive_datetime};
+use servers_api::error::{self, Result};
 use snafu::ResultExt;
 use sql::ast::{Expr, Value as ValueExpr, ValueWithSpan, VisitMut, visit_expressions_mut};
 use sql::statements::statement::Statement;
-
-use crate::error::{self, Result};
 
 /// Location of a prepared-statement placeholder in the original SQL text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -349,12 +349,13 @@ impl BulkPart {
             .column_metadatas
             .iter()
             .map(|c| {
-                let data_type_wrapper =
-                    ColumnDataTypeWrapper::try_from(c.column_schema.data_type.clone())?;
+                let (datatype, datatype_extension) =
+                    ColumnDataTypeWrapper::try_from(c.column_schema.data_type.clone())?.to_parts();
                 Ok(api::v1::ColumnSchema {
                     column_name: c.column_schema.name.clone(),
-                    datatype: data_type_wrapper.datatype() as i32,
+                    datatype: datatype as i32,
                     semantic_type: c.semantic_type as i32,
+                    datatype_extension,
                     ..Default::default()
                 })
             })
@@ -1490,13 +1491,6 @@ impl EncodedBulkPart {
         })
     }
 
-    pub(crate) fn primary_keys(&self) -> Option<crate::memtable::BoxedPrimaryKeyIterator> {
-        match &self.payload {
-            EncodedBulkPayload::Narthex(part) => Some(part.primary_keys()),
-            EncodedBulkPayload::Parquet(_) => None,
-        }
-    }
-
     pub(crate) fn read(
         &self,
         context: BulkIterContextRef,
@@ -1676,9 +1670,8 @@ impl BulkPartEncoder {
                 }
                 metrics.raw_size += record_batch_estimated_size(&batch);
                 var_len_bytes += var_len_value_bytes(&batch);
-                total_rows += batch.num_rows();
                 let start = Instant::now();
-                part.push_memory(&batch)?;
+                total_rows += part.push_memory(&batch)?;
                 metrics.write_cost += start.elapsed();
             }
             if total_rows == 0 {
@@ -2310,25 +2303,39 @@ pub(crate) fn bulk_primary_keys(
         } else {
             (column.as_any().downcast_ref::<BinaryArray>()?.clone(), None)
         };
+    // Narthex discovery can borrow the original buffers. Only read the fixed
+    // prefix to skip repetitions, even when the dictionary repeats a value.
+    let buffer = datatypes::arrow::buffer::ScalarBuffer::<u8>::from(values.values().clone());
+    let data = bytes::Bytes::from_owner(buffer);
     let rows = batch.num_rows();
     let mut row = 0;
     Some(Box::new(std::iter::from_fn(move || {
         if row == rows {
             return None;
         }
-        let value = |row| {
-            values.value(
-                indices
-                    .as_ref()
-                    .map_or(row, |keys| keys.value(row) as usize),
-            )
+        let index = |row| {
+            indices
+                .as_ref()
+                .map_or(row, |keys| keys.value(row) as usize)
         };
-        let bytes = value(row);
+        let first = index(row);
+        let id =
+            mito_codec::row_converter::sparse::read_prevalidated_series_ids(values.value(first));
         row += 1;
-        while row < rows && value(row) == bytes {
+        while row < rows {
+            let next = index(row);
+            if next != first
+                && (id.is_none()
+                    || mito_codec::row_converter::sparse::read_prevalidated_series_ids(
+                        values.value(next),
+                    ) != id)
+            {
+                break;
+            }
             row += 1;
         }
-        Some(bytes::Bytes::copy_from_slice(bytes))
+        let offsets = values.value_offsets();
+        Some(data.slice(offsets[first] as usize..offsets[first + 1] as usize))
     })))
 }
 
@@ -2359,6 +2366,67 @@ mod tests {
         timestamps: &'a [i64],
         v1: &'a [Option<f64>],
         sequence: u64,
+    }
+
+    #[test]
+    fn test_to_mutation_keeps_list_type_extension() {
+        use datatypes::schema::ColumnSchema;
+        use store_api::metadata::ColumnMetadata;
+        use store_api::storage::RegionId;
+
+        let list_type =
+            ConcreteDataType::list_datatype(Arc::new(ConcreteDataType::int32_datatype()));
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1, 1));
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 0,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new("l", list_type.clone(), true),
+                semantic_type: SemanticType::Field,
+                column_id: 1,
+            })
+            .primary_key(vec![]);
+        let metadata = Arc::new(builder.build().unwrap());
+
+        let list_value = Value::List(datatypes::value::ListValue::new(
+            vec![Value::Int32(1), Value::Int32(2)],
+            Arc::new(ConcreteDataType::int32_datatype()),
+        ));
+        let mut list_builder = list_type.create_mutable_vector(1);
+        list_builder.push_value_ref(&list_value.as_value_ref());
+        let batch = RecordBatch::try_new(
+            metadata.schema.arrow_schema().clone(),
+            vec![
+                Arc::new(TimestampMillisecondArray::from(vec![1])),
+                list_builder.to_vector().to_arrow_array(),
+            ],
+        )
+        .unwrap();
+        let part = BulkPart {
+            batch,
+            max_timestamp: 1,
+            min_timestamp: 1,
+            sequence: 1,
+            min_sequence: 1,
+            timestamp_index: 0,
+            raw_data: None,
+        };
+
+        // `TimeSeriesMemtable::write_bulk` decodes the rows of this mutation.
+        let mutation = part.to_mutation(&metadata).unwrap();
+        let key_values = KeyValues::new(&metadata, mutation).unwrap();
+        let fields: Vec<_> = key_values
+            .iter()
+            .map(|kv| kv.fields().map(Value::from).collect::<Vec<_>>())
+            .collect();
+        assert_eq!(vec![vec![list_value]], fields);
     }
 
     #[test]

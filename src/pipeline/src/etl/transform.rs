@@ -519,7 +519,8 @@ fn parse_json2_type_hint(value: &yaml_rust::Yaml) -> Result<JsonTypeHint> {
             reason: format!("unsupported type `{type_name}`")
         }
     );
-    let data_type = ColumnDataTypeWrapper::new(type_, None).into();
+    let data_type =
+        datatypes::prelude::ConcreteDataType::try_from(ColumnDataTypeWrapper::new(type_, None))?;
     let inverted_index = if let Some(value) = index {
         let (index, options) = parse_transform_index(value)?;
         ensure!(

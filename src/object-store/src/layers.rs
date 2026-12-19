@@ -16,11 +16,13 @@
 mod hdfs;
 #[cfg(feature = "testing")]
 pub mod mock;
+mod written_bytes;
 
 #[cfg(feature = "hdfs-object-store")]
 pub use hdfs::HdfsCompatibilityLayer;
 pub use opendal::layers::*;
 pub use prometheus::build_prometheus_metrics_layer;
+pub use written_bytes::WrittenBytesLayer;
 
 mod prometheus {
     use std::sync::{Mutex, OnceLock};

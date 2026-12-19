@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use arrow::array::{Array, ArrayRef, AsArray, UInt64Array, make_array};
 use arrow::datatypes::DataType;
@@ -40,6 +41,8 @@ use datafusion_common::TableReference as DfTableReference;
 use datafusion_expr::LogicalPlanBuilder;
 use futures::StreamExt;
 use object_store::ObjectStore;
+use object_store::layers::WrittenBytesLayer;
+use query::options::with_bulk_once_scans;
 use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt, ensure};
 use table::TableRef;
@@ -54,6 +57,7 @@ use crate::statement::export_logical_tables::writers::ExportWriteBudget;
 use crate::statement::export_logical_tables::{
     expand_export_batch, map_writer_error, rows_within_budget,
 };
+use crate::statement::export_timing::{ExportJobStats, ExportJobTimer};
 
 // The buffer size should be greater than 5MB (minimum multipart upload size).
 /// Buffer size to flush data to object stores.
@@ -120,7 +124,9 @@ impl StatementExecutor {
     ) -> Result<usize> {
         let table_ref = TableReference::full(&req.catalog_name, &req.schema_name, &req.table_name);
         let table = self.get_table(&table_ref).await?;
-        self.copy_captured_table_to(table, req, query_ctx).await
+        self.copy_captured_table_to(table, req, query_ctx)
+            .await
+            .map(|stats| stats.rows)
     }
 
     pub(crate) async fn copy_captured_table_to(
@@ -128,7 +134,7 @@ impl StatementExecutor {
         table: TableRef,
         req: CopyTableRequest,
         query_ctx: QueryContextRef,
-    ) -> Result<usize> {
+    ) -> Result<ExportJobStats> {
         self.copy_captured_table_to_managed(table, req, query_ctx, None, None)
             .await
     }
@@ -140,7 +146,8 @@ impl StatementExecutor {
         query_ctx: QueryContextRef,
         managed: Option<(&ExportWriteBudget, &CancellationToken)>,
         packed: Option<PackedTableWriter>,
-    ) -> Result<usize> {
+    ) -> Result<ExportJobStats> {
+        let timer = ExportJobTimer::start();
         let info = table.table_info();
         let table_ref = TableReference::full(&info.catalog_name, &info.schema_name, &info.name);
         let table_id = info.table_id();
@@ -182,11 +189,22 @@ impl StatementExecutor {
         }
         let plan = builder.build().context(BuildDfLogicalPlanSnafu)?;
 
-        let output = self
-            .query_engine
-            .execute(plan, query_ctx)
+        let output = timer
+            .scan(
+                self.query_engine
+                    .execute(plan, with_bulk_once_scans(&query_ctx)),
+            )
             .await
             .context(ExecLogicalPlanSnafu)?;
+        let data = match output.data {
+            OutputData::Stream(stream) => OutputData::Stream(timer.wrap(stream)),
+            // In-memory batches have no scan to wait for.
+            data => data,
+        };
+        let output = Output {
+            data,
+            meta: output.meta,
+        };
 
         let CopyTableRequest {
             location,
@@ -195,7 +213,7 @@ impl StatementExecutor {
         } = &req;
 
         debug!("Copy table: {table_id} to location: {location}");
-        Self::copy_to_file_managed(
+        let rows = Self::copy_to_file_managed(
             &self.local_file_access,
             &self.remote_storage_access,
             &format,
@@ -204,8 +222,10 @@ impl StatementExecutor {
             connection,
             managed,
             packed,
+            timer.written_bytes(),
         )
-        .await
+        .await?;
+        Ok(timer.finish(req.table_name.clone(), rows))
     }
 
     pub(crate) async fn copy_to_file(
@@ -224,6 +244,7 @@ impl StatementExecutor {
             connection,
             None,
             None,
+            &Arc::default(),
         )
         .await
     }
@@ -238,6 +259,7 @@ impl StatementExecutor {
         connection: &HashMap<String, String>,
         managed: Option<(&ExportWriteBudget, &CancellationToken)>,
         packed: Option<PackedTableWriter>,
+        written: &Arc<AtomicU64>,
     ) -> Result<usize> {
         let output = if managed.is_none() {
             output
@@ -255,7 +277,7 @@ impl StatementExecutor {
         if let (Some((budget, token)), Some(packed)) = (managed, packed) {
             return stream_to_managed_parquet_with_packed(
                 stream,
-                ManagedParquetDestination::Packed(packed),
+                ManagedParquetDestination::Packed(packed.with_written_bytes(written.clone())),
                 budget,
                 token,
             )
@@ -275,11 +297,14 @@ impl StatementExecutor {
             .with_context(|| error::UnexpectedSnafu {
                 violated: format!("Expected filename, path: {location}"),
             })?;
+        let store = backend
+            .object_store
+            .layer(WrittenBytesLayer::new(written.clone()));
         if let Some((budget, token)) = managed {
             stream_to_managed_parquet_with_packed(
                 stream,
                 ManagedParquetDestination::Object {
-                    store: backend.object_store,
+                    store,
                     path: filename,
                 },
                 budget,
@@ -287,7 +312,7 @@ impl StatementExecutor {
             )
             .await
         } else {
-            Self::stream_to_file(stream, format, backend.object_store, &filename).await
+            Self::stream_to_file(stream, format, store, &filename).await
         }
     }
 }
@@ -346,10 +371,12 @@ async fn stream_to_managed_parquet_with_packed(
     let (writer, path) = match destination {
         ManagedParquetDestination::Packed(packed) => {
             let path = packed.path().to_owned();
-            let limits =
-                crate::statement::export_logical_tables::LogicalTableExportLimits::default();
             (
-                ParquetFileWriter::open_packed(schema, Some(limits.writer), packed),
+                ParquetFileWriter::open_packed(
+                    schema,
+                    Some(crate::statement::export_logical_tables::PACKED_WRITER_LIMITS),
+                    packed,
+                ),
                 path,
             )
         }
@@ -538,7 +565,7 @@ mod tests {
         };
         let format = Format::Parquet(Default::default());
         let connection = HashMap::new();
-        let budget = ExportWriteBudget::new(1);
+        let budget = ExportWriteBudget::new();
         let token = CancellationToken::new();
         let result = StatementExecutor::copy_to_file_managed(
             &access,
@@ -549,6 +576,7 @@ mod tests {
             &connection,
             Some((&budget, &token)),
             None,
+            &Arc::default(),
         )
         .await;
         assert!(matches!(
@@ -563,6 +591,7 @@ mod tests {
             let shared = PackedWriter::new(store.clone()).unwrap();
             let packed = PackedTableWriter::new(shared, "audit".into(), id, true);
             let token = CancellationToken::new();
+            let written = Arc::new(AtomicU64::new(0));
             let result = StatementExecutor::copy_to_file_managed(
                 &access,
                 &RemoteStorageAccess::unrestricted(),
@@ -572,6 +601,7 @@ mod tests {
                 &connection,
                 Some((&budget, &token)),
                 Some(packed),
+                &written,
             )
             .await;
             let path = format!("table-{id}.parquet");
@@ -591,10 +621,12 @@ mod tests {
                 assert!(!store.exists(&path).await.unwrap());
             } else {
                 assert_eq!(result.unwrap(), 3);
-                let reader = ParquetRecordBatchReaderBuilder::try_new(
-                    store.read(&path).await.unwrap().to_bytes(),
-                )
-                .unwrap();
+                let bytes = store.read(&path).await.unwrap().to_bytes();
+                assert_eq!(
+                    written.load(std::sync::atomic::Ordering::Relaxed),
+                    bytes.len() as u64
+                );
+                let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
                 assert_eq!(reader.metadata().file_metadata().num_rows(), 3);
             }
         }
@@ -634,7 +666,7 @@ mod tests {
             Box::pin(stream),
             store.clone(),
             path,
-            &ExportWriteBudget::new(1),
+            &ExportWriteBudget::new(),
             &CancellationToken::new(),
         )
         .await;
@@ -679,7 +711,7 @@ mod tests {
                 )
                 .unwrap();
                 let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
-                let budget = ExportWriteBudget::new(1);
+                let budget = ExportWriteBudget::new();
                 assert_eq!(
                     stream_to_managed_parquet(
                         batches.as_stream(),
@@ -711,7 +743,7 @@ mod tests {
                     actual_rows += batch.num_rows();
                 }
                 assert_eq!(actual_rows, rows);
-                assert_eq!(budget.available(), (1, 64 * 1024 * 1024));
+                assert_eq!(budget.available(), 64 * 1024 * 1024);
             }
         }
     }
@@ -776,7 +808,7 @@ mod tests {
             )
             .unwrap();
             let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
-            let budget = ExportWriteBudget::new(1);
+            let budget = ExportWriteBudget::new();
             let token = CancellationToken::new();
             let managed = stream_to_managed_parquet(
                 batches.as_stream(),
@@ -822,7 +854,56 @@ mod tests {
                 outputs.push((schema, values));
             }
             assert_eq!(outputs[0], outputs[1]);
-            assert_eq!(budget.available(), (1, 64 * 1024 * 1024));
+            assert_eq!(budget.available(), 64 * 1024 * 1024);
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_counts_bytes_written_to_each_format() {
+        let directory = common_test_util::temp_dir::create_temp_dir("copy_written_bytes");
+        let access = LocalFileAccess::sandboxed(directory.path()).unwrap();
+        let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+            "value",
+            ConcreteDataType::int32_datatype(),
+            false,
+        )]));
+        let batch = RecordBatch::new(
+            schema.clone(),
+            vec![Arc::new(datatypes::vectors::Int32Vector::from_vec(vec![1, 2, 3])) as _],
+        )
+        .unwrap();
+        for (file, format, compression) in [
+            ("t.csv.gz", "csv", "gzip"),
+            ("t.json", "json", ""),
+            ("t.parquet", "parquet", ""),
+        ] {
+            let options = HashMap::from([
+                ("format".to_string(), format.to_string()),
+                ("compression_type".to_string(), compression.to_string()),
+            ]);
+            let path = directory.path().join(file);
+            let written = Arc::new(AtomicU64::new(0));
+            let rows = StatementExecutor::copy_to_file_managed(
+                &access,
+                &RemoteStorageAccess::unrestricted(),
+                &Format::try_from(&options).unwrap(),
+                Output::new_with_record_batches(
+                    RecordBatches::try_new(schema.clone(), vec![batch.clone()]).unwrap(),
+                ),
+                url::Url::from_file_path(&path).unwrap().as_str(),
+                &HashMap::new(),
+                None,
+                None,
+                &written,
+            )
+            .await
+            .unwrap();
+            assert_eq!(rows, 3);
+            assert_eq!(
+                written.load(std::sync::atomic::Ordering::Relaxed),
+                std::fs::metadata(&path).unwrap().len(),
+                "{file}"
+            );
         }
     }
 }

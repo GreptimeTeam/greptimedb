@@ -17,6 +17,7 @@ pub mod compactor;
 mod json2;
 mod last_non_null;
 pub mod memory_manager;
+mod narthex;
 mod overlap;
 pub mod picker;
 mod reader;

@@ -888,6 +888,7 @@ async fn test_cold_sparse_write_after_region_migration() {
 async fn test_cold_sparse_write_after_partition_column_change(#[case] batch_with_new_routes: bool) {
     use common_meta::instruction::CacheIdent;
     use servers::batcher::BatchingProtocol;
+    use table::table_name::TableName;
 
     let (cluster, _home) = repartition_cluster_with_batcher(
         "cold_sparse_write_after_repartition",
@@ -943,6 +944,22 @@ async fn test_cold_sparse_write_after_partition_column_change(#[case] batch_with
     assert!(matches!(output.data, OutputData::AffectedRows(3)));
     for completion in output.meta.write_completions {
         completion.wait().await.unwrap();
+    }
+    if batch_with_new_routes {
+        // The stopped heartbeat missed the repartition's TableName invalidation; refresh the
+        // name-keyed cache so the readback sees the new site layout, not the stale host one.
+        instance
+            .cache_invalidator()
+            .invalidate(
+                &Default::default(),
+                &[CacheIdent::TableName(TableName::new(
+                    &table.catalog_name,
+                    &table.schema_name,
+                    &table.name,
+                ))],
+            )
+            .await
+            .unwrap();
     }
     let output = run_sql(
         instance,

@@ -41,7 +41,7 @@ use moka::sync::Cache;
 use partition::manager::PartitionRuleManagerRef;
 use session::context::{Channel, QueryContext};
 use snafu::prelude::*;
-use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
+use store_api::metric_engine_consts::{LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME};
 use table::TableRef;
 use table::dist_table::DistTable;
 use table::metadata::{TableId, TableInfoRef};
@@ -220,8 +220,10 @@ impl KvBackendCatalogManager {
         self.procedure_manager.clone()
     }
 
-    // Override logical table's partition key indices with physical table's.
-    async fn override_logical_table_partition_key_indices(
+    // Rebuild the logical table view with the physical table's current info: override
+    // its partition key indices from the physical table, and refresh its stored
+    // `on_physical_table` option to the physical table's current name.
+    async fn override_logical_table_with_physical_info(
         table_route_cache: &TableRouteCacheRef,
         table_info_cache: &TableInfoCacheRef,
         table: TableRef,
@@ -303,6 +305,17 @@ impl KvBackendCatalogManager {
 
     fn logical_table(info: TableInfoRef, physical_table_info: &TableInfoRef) -> TableRef {
         let mut new_table_info = info.as_ref().clone();
+
+        // The stored `on_physical_table` is the CREATE-time physical table name; renaming
+        // the physical table does not update dependent logical tables' metadata.
+        if let Some(physical_table_name) = new_table_info
+            .meta
+            .options
+            .extra_options
+            .get_mut(LOGICAL_TABLE_METADATA_KEY)
+        {
+            *physical_table_name = physical_table_info.name.clone();
+        }
 
         let mut phy_part_cols_not_in_logical_table = vec![];
 
@@ -485,7 +498,7 @@ impl CatalogManager for KvBackendCatalogManager {
                 self.cache_registry.get().context(CacheNotFoundSnafu {
                     name: "table_info_cache",
                 })?;
-            return Self::override_logical_table_partition_key_indices(
+            return Self::override_logical_table_with_physical_info(
                 &table_route_cache,
                 &table_info_cache,
                 table,
@@ -1334,13 +1347,14 @@ mod tests {
             CacheIdent::table_id_key,
         ));
 
-        let logical_table = DistTable::table(Arc::new(metric_table_info(
-            LOGICAL_TABLE_ID,
-            "logical",
-            vec![],
-        )));
+        let mut logical_info = metric_table_info(LOGICAL_TABLE_ID, "logical", vec![]);
+        logical_info.meta.options.extra_options.insert(
+            LOGICAL_TABLE_METADATA_KEY.to_string(),
+            "stale_physical".to_string(),
+        );
+        let logical_table = DistTable::table(Arc::new(logical_info));
         for _ in 0..2 {
-            let table = KvBackendCatalogManager::override_logical_table_partition_key_indices(
+            let table = KvBackendCatalogManager::override_logical_table_with_physical_info(
                 &table_route_cache,
                 &table_info_cache,
                 logical_table.clone(),
@@ -1348,6 +1362,16 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(table.table_info().meta.partition_key_indices, vec![1]);
+            assert_eq!(
+                table
+                    .table_info()
+                    .meta
+                    .options
+                    .extra_options
+                    .get(LOGICAL_TABLE_METADATA_KEY)
+                    .map(String::as_str),
+                Some("physical")
+            );
         }
         assert_eq!(load_count.load(Ordering::Relaxed), 1);
     }

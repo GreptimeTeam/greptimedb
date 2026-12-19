@@ -25,12 +25,12 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{
+use datafusion_common::arrow::array::{
     Array, ArrayRef, Float64Array, Int32Array, Int64Array, ListArray, PrimitiveArray, StructArray,
     TimestampMillisecondArray, UInt32Array,
 };
-use datafusion::arrow::buffer::NullBuffer;
-use datafusion::arrow::datatypes::{
+use datafusion_common::arrow::buffer::NullBuffer;
+use datafusion_common::arrow::datatypes::{
     ArrowPrimitiveType, DataType as ArrowDataType, Field, Float64Type, Int32Type, Int64Type,
     TimestampMillisecondType,
 };
@@ -147,7 +147,7 @@ pub fn is_native_histogram_value_schema(name: &str, data_type: &ConcreteDataType
 pub mod testing {
     use api::helper::pb_value_to_value_ref;
     use api::v1::{Value, value::ValueData};
-    use datafusion::arrow::array::{AsArray, StructArray};
+    use datafusion_common::arrow::array::{AsArray, StructArray};
     use datatypes::vectors::Helper;
 
     use crate::native_histogram::{native_histogram_column_schema, native_histogram_value_type};
@@ -158,12 +158,15 @@ pub mod testing {
         let rows = values
             .iter()
             .map(|value_data| {
-                datatypes::value::Value::from(pb_value_to_value_ref(
-                    &Value {
-                        value_data: value_data.clone(),
-                    },
-                    schema.datatype_extension.as_ref(),
-                ))
+                datatypes::value::Value::from(
+                    pb_value_to_value_ref(
+                        &Value {
+                            value_data: value_data.clone(),
+                        },
+                        schema.datatype_extension.as_ref(),
+                    )
+                    .unwrap(),
+                )
             })
             .collect::<Vec<_>>();
         Helper::try_from_row_into_vector(&rows, native_histogram_value_type())
