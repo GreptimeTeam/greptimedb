@@ -297,8 +297,8 @@ impl NarthexSeriesWriter {
         &mut self,
         key: &[u8],
         count: u64,
-        first: Timestamp,
-        last: Timestamp,
+        first: common_time::Timestamp,
+        last: common_time::Timestamp,
     ) -> Result<()> {
         self.inner
             .writer

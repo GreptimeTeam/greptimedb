@@ -188,7 +188,7 @@ use crate::region::options::{RegionOptions, parse_wal_options};
 use crate::region::{MitoRegion, MitoRegionRef, RegionMetadataLoader, RegionRoleState};
 use crate::request::{RegionEditKind, RegionEditRequest, WorkerRequest};
 use crate::sst::FormatType;
-use crate::sst::file::{FileMeta, RegionFileId, RegionIndexId};
+use crate::sst::file::{FileFormat, FileMeta, RegionFileId, RegionIndexId};
 use crate::sst::file_ref::FileReferenceManagerRef;
 use crate::sst::index::intermediate::IntermediateManager;
 use crate::sst::index::puffin_manager::PuffinManagerFactory;
@@ -744,7 +744,7 @@ impl MitoEngine {
     /// The index time range must contain every sample range and may be wider.
     /// The caller supplies exact index coverage and retries with the same file IDs.
     /// As with paired ingestion, the worker skips visible samples by ID. If all
-    /// samples are visible, the current series indexes are left unchanged.
+    /// samples are visible or the list is empty, the index is left unchanged.
     pub async fn ingest_narthex_group(
         &self,
         region_id: RegionId,
@@ -752,13 +752,7 @@ impl MitoEngine {
         index: FileMeta,
         partition_expr_version: u64,
     ) -> Result<()> {
-        use crate::sst::file::FileFormat;
-
         let invalid = |reason: String| InvalidRequestSnafu { region_id, reason };
-        ensure!(
-            !samples.is_empty(),
-            invalid("Narthex group has no sample files".into())
-        );
         ensure!(
             matches!(index.format, FileFormat::NarthexSeriesIndex(_)),
             invalid(format!(

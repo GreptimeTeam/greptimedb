@@ -2819,6 +2819,16 @@ async fn narthex_group_retry_keeps_manifest_version() {
         })
         .collect();
     let region = engine.get_region(id).unwrap();
+    let initial = region.manifest_ctx.manifest().await;
+    engine
+        .ingest_narthex_group(id, vec![], index.clone(), 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        initial.manifest_version,
+        region.manifest_ctx.manifest().await.manifest_version
+    );
+
     engine
         .ingest_narthex_group(id, files.clone(), index.clone(), 0)
         .await
