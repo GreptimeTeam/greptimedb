@@ -48,13 +48,12 @@ any answer is read.
   expression: <reason>` where the mainline planner answers an empty table or a `vector(...)` row.
   The refused shapes and their reasons are listed in #10772; the goldens record the decline.
 - An input error reaches the client with a different status and wording than the mainline planner
-  (`end < start` becomes `statement_grid_unavailable`; a zero subquery step, an empty `label_join`
-  source label and an invalid `label_replace` regex become `Internal error during building DataFusion
-  plan`). Tracked in #10772.
+  (`end < start` becomes `statement_grid_unavailable`; a zero subquery step becomes `Internal error
+  during building DataFusion plan`). An empty `label_join` source label and an invalid
+  `label_replace` regex answer `InvalidArguments`, as the mainline planner does. Tracked in #10772.
 - The `scalar` golden drops `cpu2` at `00:03:20` in `count(...) by (cpu)`: on this route an all-NULL
-  row shadows the older non-NULL sample inside the lookback, and `count` reads that series as empty.
-  A missing sample is what a NULL row means, so the mainline answer (`1`) is the intended one; fixed
-  in #11049, which this golden follows once it lands.
+  row removes the group, while the mainline keeps it as a zero-valued row. Recorded as it is;
+  tracked in #10772.
 - `topk` and `bottomk` select the right series, but return the selected groups in an order that
   changes from run to run; Prometheus orders them by value. The goldens cannot record an order that
   is not fixed, so `topk_bottomk` and the `topk(5, histogram_quantile(0.95, …))` statement of
