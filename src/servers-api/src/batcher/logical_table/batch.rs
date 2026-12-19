@@ -416,116 +416,75 @@ mod tests {
     use crate::metrics::{self, FLOW_NOTIFICATION_DROPPED};
 
     #[tokio::test]
-    async fn test_flush_batch_notifies_flownode_after_successful_physical_write() {
+    async fn test_flush_batch_notifies_flownode_only_after_successful_physical_write() {
         let table_id = 42;
-        let peer = Peer {
-            id: 7,
-            addr: "flow-7".to_string(),
-        };
-        let cache = mock_table_flownode_cache(table_id, vec![(0, peer.clone()), (1, peer)]).await;
-        let (requests_tx, mut requests_rx) = mpsc::unbounded_channel();
-        let _requests_tx = requests_tx.clone();
-        let flow_node_manager: NodeManagerRef = Arc::new(FlowNotificationMockNodeManager {
-            flownode: Arc::new(RecordingFlownode { requests_tx }),
-        });
-        let flow_notification_tx = mock_flow_notification_sender(cache, flow_node_manager.clone());
-        let ctx = session::context::QueryContext::arc();
-        let table_batches = vec![TableBatch {
-            table_name: "cpu".to_string(),
-            table_id,
-            batches: vec![mock_aligned_tag_batch("tag1", "host-1", 1000, 1.0)],
-            row_count: 1,
-        }];
-        let writes = Arc::new(AtomicUsize::new(0));
-
-        flush_batch(
-            Batch {
-                table_batches,
-                total_row_count: 1,
-                db_string: ctx.get_db_string(),
-                ctx,
-                waiters: Vec::new(),
-            },
-            &MockFlushPartitionProvider {
-                partition_rule_calls: Arc::new(AtomicUsize::new(0)),
-            },
-            &MockFlushWriteDispatcher {
-                writes: writes.clone(),
-                fail: false,
-            },
-            &MockFlushCatalogProvider {
-                table: Some(mock_physical_table_metadata(1024)),
-            },
-            flow_notification_tx,
-        )
-        .await;
-
-        assert_eq!(1, writes.load(Ordering::SeqCst));
-        let requests = tokio::time::timeout(Duration::from_secs(1), requests_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            vec![api::v1::flow::DirtyWindowRequest {
+        for fail in [false, true] {
+            let peer = Peer {
+                id: 7,
+                addr: "flow-7".to_string(),
+            };
+            let cache =
+                mock_table_flownode_cache(table_id, vec![(0, peer.clone()), (1, peer)]).await;
+            let (requests_tx, mut requests_rx) = mpsc::unbounded_channel();
+            let _requests_tx = requests_tx.clone();
+            let flow_node_manager: NodeManagerRef = Arc::new(FlowNotificationMockNodeManager {
+                flownode: Arc::new(RecordingFlownode { requests_tx }),
+            });
+            let flow_notification_tx =
+                mock_flow_notification_sender(cache, flow_node_manager.clone());
+            let ctx = session::context::QueryContext::arc();
+            let table_batches = vec![TableBatch {
+                table_name: "cpu".to_string(),
                 table_id,
-                timestamps: vec![1000],
-                time_ranges: Vec::new(),
-            }],
-            requests.requests
-        );
-    }
+                batches: vec![mock_aligned_tag_batch("tag1", "host-1", 1000, 1.0)],
+                row_count: 1,
+            }];
+            let writes = Arc::new(AtomicUsize::new(0));
 
-    #[tokio::test]
-    async fn test_flush_batch_does_not_notify_flownode_after_physical_write_error() {
-        let table_id = 42;
-        let peer = Peer {
-            id: 7,
-            addr: "flow-7".to_string(),
-        };
-        let cache = mock_table_flownode_cache(table_id, vec![(0, peer.clone()), (1, peer)]).await;
-        let (requests_tx, mut requests_rx) = mpsc::unbounded_channel();
-        let _requests_tx = requests_tx.clone();
-        let flow_node_manager: NodeManagerRef = Arc::new(FlowNotificationMockNodeManager {
-            flownode: Arc::new(RecordingFlownode { requests_tx }),
-        });
-        let flow_notification_tx = mock_flow_notification_sender(cache, flow_node_manager.clone());
-        let ctx = session::context::QueryContext::arc();
-        let table_batches = vec![TableBatch {
-            table_name: "cpu".to_string(),
-            table_id,
-            batches: vec![mock_aligned_tag_batch("tag1", "host-1", 1000, 1.0)],
-            row_count: 1,
-        }];
-        let writes = Arc::new(AtomicUsize::new(0));
+            flush_batch(
+                Batch {
+                    table_batches,
+                    total_row_count: 1,
+                    db_string: ctx.get_db_string(),
+                    ctx,
+                    waiters: Vec::new(),
+                },
+                &MockFlushPartitionProvider {
+                    partition_rule_calls: Arc::new(AtomicUsize::new(0)),
+                },
+                &MockFlushWriteDispatcher {
+                    writes: writes.clone(),
+                    fail,
+                },
+                &MockFlushCatalogProvider {
+                    table: Some(mock_physical_table_metadata(1024)),
+                },
+                flow_notification_tx,
+            )
+            .await;
 
-        flush_batch(
-            Batch {
-                table_batches,
-                total_row_count: 1,
-                db_string: ctx.get_db_string(),
-                ctx,
-                waiters: Vec::new(),
-            },
-            &MockFlushPartitionProvider {
-                partition_rule_calls: Arc::new(AtomicUsize::new(0)),
-            },
-            &MockFlushWriteDispatcher {
-                writes: writes.clone(),
-                fail: true,
-            },
-            &MockFlushCatalogProvider {
-                table: Some(mock_physical_table_metadata(1024)),
-            },
-            flow_notification_tx,
-        )
-        .await;
-
-        assert_eq!(1, writes.load(Ordering::SeqCst));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), requests_rx.recv())
+            assert_eq!(1, writes.load(Ordering::SeqCst));
+            if fail {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), requests_rx.recv())
+                        .await
+                        .is_err()
+                );
+                continue;
+            }
+            let requests = tokio::time::timeout(Duration::from_secs(1), requests_rx.recv())
                 .await
-                .is_err()
-        );
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                vec![api::v1::flow::DirtyWindowRequest {
+                    table_id,
+                    timestamps: vec![1000],
+                    time_ranges: Vec::new(),
+                }],
+                requests.requests
+            );
+        }
     }
 
     #[tokio::test]
