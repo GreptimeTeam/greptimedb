@@ -4960,11 +4960,10 @@ fn region_series_scan(observer: &Arc<NativePlanObserver>) -> Option<Arc<SeriesSc
 
 /// The canonical router over a fused producer, wherever the statement planned it.
 ///
-/// A canonical boundary's router runs where its producer does. For a statement root the producer is
-/// regional, so the router is part of the region plan; under an aggregate the boundary is a segment
-/// of its own and is still regional; a rewrite above a whole-vector consumer is assembled in the
-/// frontend, so its router is there. The claim these tests make is that such a router exists
-/// instead of a gather, not which plan holds it.
+/// A canonical boundary's router runs where its producer does: a per-series prefix evaluates in the
+/// region and its router is part of the region plan, while a label rewrite cannot run in a region
+/// and is assembled in the frontend above the regional prefix, so its router is there too. The
+/// claim these tests make is that such a router exists instead of a gather, not which plan holds it.
 fn canonical_router(
     observer: &Arc<NativePlanObserver>,
 ) -> Option<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
@@ -8693,9 +8692,10 @@ async fn native_promql_label_rewrites_reach_the_native_route_and_keep_prometheus
     );
 
     // Rewriting an existing label above a per-series selection is a canonical boundary: the region
-    // evaluates the rewrite and the canonical router collects every piece of one label set, so a
-    // collision is reported wherever the pieces were read. Each single series answers on its own
-    // through that boundary first.
+    // evaluates the instant prefix while the rewrite stays in the frontend above those evaluated
+    // frames, and the canonical router collects every piece of one label set, so a collision is
+    // reported wherever the pieces were read. Each single series answers on its own through that
+    // boundary first.
     for host in ["a", "b"] {
         observer.clear();
         let split = run(
@@ -20402,10 +20402,11 @@ async fn native_promql_root_canonical_merge_keeps_the_scan_width() {
 ///
 /// The rewrite gives two series one label set, and a fold cannot answer two values at one grid point:
 /// the pieces of the set have to meet before anything folds them. They meet at the canonical
-/// boundary - the region evaluates the rewrite, the canonical router merges every piece of one label
-/// set, and the fold above it reads whole series - so two colliding series are reported as `vector
-/// cannot contain metrics with the same labelset` instead of being folded into the sum of two
-/// partial states, which is a number no label set ever stood for.
+/// boundary - the region evaluates the instant prefix, the rewrite runs in the frontend above those
+/// frames, the canonical router merges every piece of one label set, and the fold above it reads
+/// whole series - so two colliding series are reported as `vector cannot contain metrics with the
+/// same labelset` instead of being folded into the sum of two partial states, which is a number no
+/// label set ever stood for.
 ///
 /// Three claims are made below: that colliding pair, the same statement at one partition (which must
 /// report the same error rather than a value), and a rewrite of the same pair that does not collapse

@@ -58,16 +58,22 @@ pub type FieldNames = fn(&str, &[String]) -> Vec<String>;
 /// be named once.
 pub type RootSchema = fn(&str, &NativeTree, &[Vec<String>], &str, FieldKind) -> Option<DFSchemaRef>;
 
-/// Whether `node` evaluates each series on its own, directly over a scan, so one partitioned
-/// execution is one answer.
-pub fn pointwise_operand(node: &NativeNode) -> bool {
+/// Whether `node` is an instant or window operation directly over one input leaf.
+fn pointwise_leaf(node: &NativeNode) -> bool {
     match &node.expr {
         NativeExpr::Instant { input, .. } | NativeExpr::Window { input, .. } => {
             matches!(input.expr, NativeExpr::Input(_))
         }
-        _ => pointwise_input(&node.expr, |_, child| child.is_data_free())
-            .is_some_and(|(_, input)| pointwise_operand(input)),
+        _ => false,
     }
+}
+
+/// Whether `node` evaluates each series on its own, directly over a scan, so one partitioned
+/// execution is one answer.
+pub fn pointwise_operand(node: &NativeNode) -> bool {
+    pointwise_leaf(node)
+        || pointwise_input(&node.expr, |_, child| child.is_data_free())
+            .is_some_and(|(_, input)| pointwise_operand(input))
 }
 
 /// The operand whose partitioning passes through this operation. A scalar read from a
@@ -186,9 +192,10 @@ fn identity_preserving_placement(
     }
 }
 
-/// Places a float tree, cutting each safe per-series prefix into a regional producer. A canonical
-/// merge keeps to the frontend over the prefix it reads. `routes` is indexed by selector
-/// occurrence. Returns `None` if there is no safe export; construction failures are errors.
+/// Places a float or native histogram tree, cutting each safe per-series prefix into a regional
+/// producer. A canonical merge keeps to the frontend over the prefix it reads. `routes` is indexed
+/// by selector occurrence. Returns `None` if there is no safe export; construction failures are
+/// errors.
 pub fn regional_placement(
     tree: &NativeTree,
     routes: &[SelectorRoute],
@@ -457,9 +464,7 @@ fn cut_as_segment(node: &NativeNode, canonical_segmentation: bool) -> bool {
 pub fn canonical_local_prefix(node: &NativeNode) -> bool {
     match &node.expr {
         NativeExpr::Input(_) => true,
-        NativeExpr::Instant { input, .. } | NativeExpr::Window { input, .. } => {
-            matches!(input.expr, NativeExpr::Input(_))
-        }
+        NativeExpr::Instant { .. } | NativeExpr::Window { .. } => pointwise_leaf(node),
         NativeExpr::Map { input, .. } | NativeExpr::Timestamp { input } => {
             canonical_local_prefix(input)
         }
@@ -489,6 +494,7 @@ fn is_global_consumer(node: &NativeNode) -> bool {
         node.expr,
         NativeExpr::Aggregate { .. }
             | NativeExpr::ParameterizedAggregate { .. }
+            | NativeExpr::ParameterizedHistogram { .. }
             | NativeExpr::Vector { .. }
     ) && matches!(input_locality(node), InputLocality::SinglePartition)
 }
@@ -1552,10 +1558,11 @@ mod tests {
     use datatypes::series::time::{EvalGrid, GridSpec};
 
     use super::*;
+    use crate::histogram_eval::HistogramFunction;
     use crate::map::MathOp;
     use crate::native::plan::{
         AggregateKind, AggregateStage, BoundAggregate, BoundInput, BoundInstant, BoundMap,
-        BoundWindow, Grouping, InstantValue, MapOp,
+        BoundVectorOp, BoundWindow, Grouping, InstantValue, MapOp,
     };
     use crate::range_eval::{RangeFunction, RangeWindow};
 
@@ -1995,6 +2002,40 @@ mod tests {
         assert!(
             placement.at_root(),
             "a map over a proved scan stays one regional producer"
+        );
+    }
+
+    #[test]
+    fn a_parameterized_histogram_consumer_is_a_global_consumer() {
+        let grid = grid();
+        let output = evaluated(&grid);
+        let source = NativeNode {
+            expr: NativeExpr::Input(BoundInput {
+                output: output.clone(),
+                source_index: 0,
+                ordering: SeriesOrdering::Contiguous,
+                time_unit: Default::default(),
+            }),
+            output: output.clone(),
+        };
+        let parameterized = NativeNode {
+            expr: NativeExpr::ParameterizedHistogram {
+                input: Box::new(selection(source, output.clone())),
+                op: BoundVectorOp::Histogram(HistogramFunction::Quantile(0.0)),
+                parameters: vec![NativeNode {
+                    expr: NativeExpr::EvalTime { date: None },
+                    output: NativeType::Scalar(Arc::clone(&grid)),
+                }],
+            },
+            output,
+        };
+        assert!(
+            contains_global_consumer(&parameterized),
+            "a histogram function with a per-point parameter reads the whole vector"
+        );
+        assert!(
+            contains_global_consumer(&map_over(parameterized)),
+            "a pointwise parent must not hide the histogram consumer's gather"
         );
     }
 

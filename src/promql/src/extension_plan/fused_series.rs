@@ -882,9 +882,14 @@ impl FusedSeries {
                     let count = input.properties().partitioning.partition_count();
                     // A per-series tree reads each raw series on its own, so its width is a choice:
                     // route the raw frames by their stored key up to the width this execution was
-                    // asked for, and each series still lands on exactly one owner.
+                    // asked for, and each series still lands on exactly one owner. A tree that only
+                    // reads its input has no work to spread, so it keeps the producers' width.
                     let width = target_partitions.unwrap_or(count).max(1);
-                    if !normalize && count < width && matching_policy.is_none() {
+                    if !normalize
+                        && count < width
+                        && matching_policy.is_none()
+                        && has_per_series_work(self.tree.root())
+                    {
                         return routed_frames(input, width, SeriesRouting::RawPrimaryKey);
                     }
                     if normalize && count != 1 {
@@ -906,11 +911,15 @@ impl FusedSeries {
                 let width = target_partitions.unwrap_or(count).max(1);
                 let required = if normalize {
                     1
-                } else if matching_partitions.is_none() && count < width {
+                } else if matching_partitions.is_none()
+                    && count < width
+                    && has_per_series_work(self.tree.root())
+                {
                     // Evaluated frames from a proven regional prefix arrive at the region count's
-                    // width. Route them by canonical label set up to the width this execution was
-                    // asked for, so the node keeps the session's width instead of the region
-                    // count's.
+                    // width. Per-series work above them routes them by canonical label set up to
+                    // the width this execution was asked for, so the node keeps the session's
+                    // width instead of the region count's. A tree that only reads its input - the
+                    // rows consumer - forwards the frames at the producers' width.
                     width
                 } else {
                     matching_partitions.unwrap_or(count)
@@ -1461,6 +1470,14 @@ fn matching_site(node: &NativeNode) -> Option<(&NativeNode, &NativeNode, &Matchi
         | NativeExpr::Timestamp { input } => matching_site(input),
         _ => None,
     }
+}
+
+/// Whether `node` runs per-series work above its input, which a wider execution can spread.
+///
+/// A tree that is only an [`NativeExpr::Input`] forwards what its producers handed over and has
+/// nothing to fan out, so the rows consumer keeps their width instead of routing them.
+fn has_per_series_work(node: &NativeNode) -> bool {
+    !matches!(node.expr, NativeExpr::Input(_))
 }
 
 /// The locality a node over `root` runs at.

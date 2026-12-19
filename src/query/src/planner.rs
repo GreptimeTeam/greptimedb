@@ -2188,6 +2188,167 @@ mod tests {
         );
     }
 
+    /// A native histogram's instant prefix uses the same route proof a float's does, while
+    /// histogram global consumers keep their required boundary above the regional producer.
+    #[tokio::test]
+    async fn test_native_histogram_instant_prefix_routes_and_global_consumers_stay_above_regions() {
+        let options = crate::options::QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        };
+        let (engine, _, _) = create_routed_promql_test_engine(options).await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+
+        for query in ["hist_metric", "hist_metric offset 1m"] {
+            let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+            let display = plan.display_indent().to_string();
+            assert!(
+                !display.contains("RawSeriesSource"),
+                "{query}: the proven histogram instant prefix runs in the regions: {display}"
+            );
+            let fused = fused_series_nodes(&plan);
+            assert_eq!(
+                2,
+                fused.len(),
+                "{query}: the regional producer and the rows consumer: {display}"
+            );
+            let consumer = fused
+                .iter()
+                .find(|node| {
+                    matches!(
+                        node.tree().root().expr,
+                        promql::native::plan::NativeExpr::Input(_)
+                    )
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{query}: the rows consumer reads its producer's evaluated frame: {display}"
+                    )
+                });
+            let children = consumer.children();
+            assert_eq!(1, children.len(), "{query}: {display}");
+            let LogicalPlan::Extension(extension) = &children[0] else {
+                panic!("{query}: the producer is a FusedSeries node: {display}");
+            };
+            let producer = extension
+                .node
+                .as_any()
+                .downcast_ref::<promql::extension_plan::FusedSeries>()
+                .expect("the consumer's child is the producer");
+            assert_eq!(
+                promql::extension_plan::FusedOutputFormat::SeriesFrame,
+                producer.format(),
+                "{query}: {display}"
+            );
+            assert!(
+                matches!(producer.children(), [LogicalPlan::TableScan(_)]),
+                "{query}: the producer reads the bare scan: {display}"
+            );
+        }
+
+        // A histogram window records range annotations in the process that runs it, so it stays
+        // above the regions rather than evaluating regionally.
+        let query = "rate(hist_metric[5m])";
+        let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+        let display = plan.display_indent().to_string();
+        assert!(
+            display.contains("RawSeriesSource"),
+            "{query}: the histogram window keeps its raw-source boundary: {display}"
+        );
+        let fused = fused_series_nodes(&plan);
+        assert_eq!(1, fused.len(), "{query}: one window node: {display}");
+        assert!(
+            matches!(
+                &fused[0].tree().root().expr,
+                promql::native::plan::NativeExpr::Window { .. }
+            ),
+            "{query}: the window runs above the regions: {display}"
+        );
+        assert!(
+            matches!(
+                fused[0].children(),
+                [LogicalPlan::Extension(extension)]
+                    if extension
+                        .node
+                        .as_any()
+                        .is::<promql::extension_plan::RawSeriesSource>()
+            ),
+            "{query}: the window reads the merged raw source: {display}"
+        );
+
+        // A histogram aggregate keeps the boundary it needs: its `Partial` reads the merged raw
+        // source rather than regionally evaluated frames, because the infos a histogram fold
+        // records on skipped samples belong to the process that runs it.
+        for query in ["min(hist_metric)", "sum(hist_metric)"] {
+            let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+            let display = plan.display_indent().to_string();
+            assert!(
+                display.contains("RawSeriesSource"),
+                "{query}: the histogram fold keeps its required raw-source boundary: {display}"
+            );
+            let fused = fused_series_nodes(&plan);
+            assert!(
+                fused.iter().any(|node| {
+                    node.format() == promql::extension_plan::FusedOutputFormat::SeriesFrame
+                        && matches!(
+                            node.children(),
+                            [LogicalPlan::Extension(extension)]
+                                if extension
+                                    .node
+                                    .as_any()
+                                    .is::<promql::extension_plan::RawSeriesSource>()
+                        )
+                }),
+                "{query}: the partial histogram fold reads the merged raw source: {display}"
+            );
+        }
+
+        for query in [
+            "histogram_quantile(0.9, hist_metric)",
+            "histogram_quantile(time() / 120, hist_metric)",
+            "limitk(1, hist_metric)",
+            "topk(1, hist_metric)",
+            "absent(hist_metric)",
+            "quantile(0.9, histogram_count(hist_metric))",
+        ] {
+            let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+            let display = plan.display_indent().to_string();
+            assert!(
+                !display.contains("RawSeriesSource"),
+                "{query}: the instant prefix below the consumer runs in the regions: {display}"
+            );
+            let fused = fused_series_nodes(&plan);
+            assert!(
+                !fused.is_empty(),
+                "{query}: the histogram consumer plans natively: {display}"
+            );
+            let outer = fused
+                .iter()
+                .find(|node| node.format() == promql::extension_plan::FusedOutputFormat::PlainRows)
+                .unwrap_or_else(|| {
+                    panic!("{query}: a rows consumer answers the statement: {display}")
+                });
+            assert!(
+                !matches!(
+                    outer.tree().root().expr,
+                    promql::native::plan::NativeExpr::Input(_)
+                ),
+                "{query}: the global consumer has to stay above the regional producer: {display}"
+            );
+            assert!(
+                fused.iter().any(|node| {
+                    node.format() == promql::extension_plan::FusedOutputFormat::SeriesFrame
+                        && matches!(node.children(), [LogicalPlan::TableScan(_)])
+                }),
+                "{query}: the instant prefix is a regional producer over the bare scan: {display}"
+            );
+        }
+    }
+
     /// Plans `query` over the `[0, 10]` range grid on `engine` with the native route requested.
     async fn plan_remote_native_promql(
         engine: &QueryEngineRef,
