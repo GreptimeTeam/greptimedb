@@ -1609,6 +1609,35 @@ mod tests {
         }
     }
 
+    /// A merge must not combine writes around a missing one of another absorbed context.
+    #[tokio::test]
+    async fn test_absorbed_last_non_null_writes_keep_sequence_order() {
+        for vias in [
+            [Via::Wal, Via::Wal, Via::Wal],
+            [Via::Wal, Via::Bulk, Via::Wal],
+            [Via::Bulk, Via::Wal, Via::Bulk],
+            [Via::Bulk, Via::Bulk, Via::Bulk],
+        ] {
+            let region = new_last_non_null_region();
+            let mut round: Option<RegionWriteCtx> = None;
+            // The last write leaves the field null.
+            for (via, value) in vias.into_iter().zip([Some(1.0), Some(2.0), None]) {
+                let mut ctx = new_write_ctx(&region);
+                let _waiter = push_value(&mut ctx, via, &[0], value);
+                ctx.reserve_sequences();
+                assert!(!ctx.needs_sequence_order());
+                match &mut round {
+                    Some(round) => round.absorb(ctx),
+                    None => round = Some(ctx),
+                }
+            }
+            let mut round = round.unwrap();
+            round.write_memtables().await;
+            assert_eq!([Some(2.0)], merged_values(&round)[..], "{vias:?}");
+            assert_eq!(3, region.committed_sequence());
+        }
+    }
+
     #[tokio::test]
     async fn test_failed_last_non_null_write_leaves_the_others() {
         let mut ctx = new_write_ctx(&new_last_non_null_region());
