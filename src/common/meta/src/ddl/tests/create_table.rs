@@ -150,6 +150,11 @@ async fn test_metric_kll_recovery_preserves_create_options() {
     task.create_table
         .table_options
         .insert(PHYSICAL_TABLE_METADATA_KEY.into(), String::new());
+    task.table_info
+        .meta
+        .options
+        .extra_options
+        .insert(METRIC_INTERNAL_KLL_KEY.into(), String::new());
     let mut procedure = CreateTableProcedure::new(task, context.clone()).unwrap();
     let enabled = std::env::var("GREPTIME_DISABLE_METRIC_INTERNAL_KLL").as_deref() != Ok("true");
     let requests_kll = |p: &CreateTableProcedure| {

@@ -136,6 +136,7 @@ impl MetricEngineInner {
         let physical_region_options = PhysicalRegionOptions::try_from(&request.options)?;
         let (data_region_id, metadata_region_id) = Self::transform_region_id(region_id);
 
+        let create_data_region_request = self.create_request_for_data_region(&request)?;
         // create metadata region
         let create_metadata_region_request = self.create_request_for_metadata_region(&request);
         self.mito
@@ -149,7 +150,6 @@ impl MetricEngineInner {
             })?;
 
         // create data region
-        let create_data_region_request = self.create_request_for_data_region(&request);
         let physical_columns = create_data_region_request
             .column_metadatas
             .iter()
@@ -530,7 +530,7 @@ impl MetricEngineInner {
     pub fn create_request_for_data_region(
         &self,
         request: &RegionCreateRequest,
-    ) -> RegionCreateRequest {
+    ) -> Result<RegionCreateRequest> {
         let mut data_region_request = request.clone();
         let mut primary_key = vec![ReservedColumnId::table_id(), ReservedColumnId::tsid()];
 
@@ -576,7 +576,7 @@ impl MetricEngineInner {
                 column
                     .column_schema
                     .set_kll_options(&datatypes::schema::KllOptions::default())
-                    .expect("default KLL options are valid");
+                    .context(crate::error::SetKllIndexOptionSnafu)?;
             }
         }
         data_region_request.primary_key = primary_key;
@@ -584,7 +584,7 @@ impl MetricEngineInner {
         // set data region options
         set_data_region_options(&mut data_region_request.options);
 
-        data_region_request
+        Ok(data_region_request)
     }
 }
 
@@ -1043,7 +1043,9 @@ mod test {
         let engine_inner = engine.inner;
 
         // check create data region request
-        let data_region_request = engine_inner.create_request_for_data_region(&request);
+        let data_region_request = engine_inner
+            .create_request_for_data_region(&request)
+            .unwrap();
         assert_eq!(data_region_request.table_dir, "/test_dir".to_string());
         assert_eq!(data_region_request.path_type, PathType::Data);
         assert_eq!(data_region_request.column_metadatas.len(), 4);
@@ -1069,7 +1071,9 @@ mod test {
             request
                 .options
                 .insert(METRIC_INTERNAL_KLL_KEY.into(), String::new());
-            let data = engine_inner.create_request_for_data_region(&request);
+            let data = engine_inner
+                .create_request_for_data_region(&request)
+                .unwrap();
             assert!(!data.options.contains_key(METRIC_INTERNAL_KLL_KEY));
             for col in &data.column_metadatas[..2] {
                 assert_eq!(None, col.column_schema.kll_options().unwrap());
@@ -1087,7 +1091,9 @@ mod test {
                 .set_kll_options(&KllOptions { capacity: 128 })
                 .unwrap();
             request.column_metadatas.extend([table_id_col(), supplied]);
-            let data = engine_inner.create_request_for_data_region(&request);
+            let data = engine_inner
+                .create_request_for_data_region(&request)
+                .unwrap();
             assert_eq!(
                 None,
                 data.column_metadatas[2]
@@ -1172,7 +1178,9 @@ mod test {
         let engine = MetricEngine::try_new(env.mito(), EngineConfig::default()).unwrap();
         let engine_inner = engine.inner;
 
-        let data_region_request = engine_inner.create_request_for_data_region(&request);
+        let data_region_request = engine_inner
+            .create_request_for_data_region(&request)
+            .unwrap();
         assert_eq!(data_region_request.column_metadatas.len(), 5);
         assert_eq!(
             data_region_request.primary_key,
