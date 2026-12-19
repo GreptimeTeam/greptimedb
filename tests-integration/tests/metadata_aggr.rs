@@ -785,6 +785,42 @@ async fn test_fulltext_term_selection_distributed() {
     check_fulltext_term_selection(cluster.fe_instance()).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fulltext_term_selection_disabled() {
+    common_telemetry::init_default_ut_logging();
+    let standalone = GreptimeDbStandaloneBuilder::new("fulltext_term_selection_disabled")
+        .with_mito_config(MitoConfig {
+            experimental_metadata_aggr: false,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .build()
+        .await;
+    let frontend = standalone.fe_instance();
+    execute_sql(
+        frontend,
+        "CREATE TABLE ft_off (
+            host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX,
+            msg STRING FULLTEXT INDEX WITH (backend = 'inverted')
+        ) ENGINE=mito WITH (append_mode = 'true')",
+    )
+    .await;
+    execute_sql(
+        frontend,
+        "INSERT INTO ft_off VALUES ('a', 1000, 'error'), ('b', 1000, 'fine')",
+    )
+    .await;
+    execute_sql(frontend, "ADMIN FLUSH_TABLE('ft_off')").await;
+    // Without the experimental option the grouped scan keeps its plan.
+    let plan = explain_count(
+        frontend,
+        "SELECT host, count(*) FROM ft_off WHERE matches_term(lower(msg), 'error') GROUP BY host ORDER BY host",
+    )
+    .await;
+    assert!(plan.contains("SeriesScan:"), "{plan}");
+    assert!(!plan.contains("UnionExec"), "{plan}");
+}
+
 /// Queries that read other columns of the rows matching `matches_term`
 /// filters must return the rows of the same table without an index, with
 /// rows coming from files the postings prove, an unindexed file and
