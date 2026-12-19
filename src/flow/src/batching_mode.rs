@@ -66,6 +66,10 @@ pub struct BatchingModeOptions {
     pub read_preference: ReadPreference,
     /// TLS option for client connections to frontends.
     pub frontend_tls: Option<ClientTlsOption>,
+    /// Maximum number of batching flow queries that may execute concurrently
+    /// on this flownode. `0` means unlimited.
+    #[serde(default)]
+    pub max_concurrent_queries: usize,
 }
 
 impl Default for BatchingModeOptions {
@@ -83,6 +87,7 @@ impl Default for BatchingModeOptions {
             experimental_enable_incremental_read: false,
             read_preference: Default::default(),
             frontend_tls: None,
+            max_concurrent_queries: 0,
         }
     }
 }

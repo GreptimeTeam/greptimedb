@@ -347,6 +347,19 @@ concurrent_query_limiter_timeout = "250ms""#,
     }
 
     #[test]
+    fn test_flow_batching_mode_max_concurrent_queries() {
+        let defaults: StandaloneOptions = toml::from_str("").unwrap();
+        assert_eq!(defaults.flow.batching_mode.max_concurrent_queries, 0);
+
+        let mut options = StandaloneOptions::default();
+        options.flow.batching_mode.max_concurrent_queries = 4;
+        let serialized = toml::to_string(&options).unwrap();
+        assert!(serialized.contains("max_concurrent_queries = 4"));
+        let restored: StandaloneOptions = toml::from_str(&serialized).unwrap();
+        assert_eq!(restored.flow.batching_mode, options.flow.batching_mode);
+    }
+
+    #[test]
     fn test_pipeline_config_forwarding() {
         let defaults: StandaloneOptions = toml::from_str("").unwrap();
         assert!(!defaults.pipeline.allow_vrl_host_access);
