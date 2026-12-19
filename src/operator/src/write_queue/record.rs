@@ -565,8 +565,8 @@ pub(crate) enum RecordInitError {
     NotSingleRegionRequest,
     /// The request targets a different region than [`RecordInit::region_id`].
     RegionMismatch,
-    /// A tracked attribution's row counts do not fit in `usize`, so the record
-    /// cannot acknowledge or repartition it.
+    /// An attribution's row counts do not fit in `usize`, so the record cannot
+    /// acknowledge or repartition it.
     AttributionRowCountOverflow,
     /// A tracked insert, delete or bulk-insert request's row count does not
     /// match the rows [`RecordInit::attribution`] covers.
@@ -611,8 +611,8 @@ impl Record {
     /// [`RecordInitError::UnsupportedRequest`],
     /// [`RecordInitError::NotSingleRegionRequest`] or
     /// [`RecordInitError::RegionMismatch`] when the request does not belong to
-    /// the record, [`RecordInitError::AttributionRowCountOverflow`] when a
-    /// tracked attribution's row counts do not fit in `usize`,
+    /// the record, [`RecordInitError::AttributionRowCountOverflow`] when an
+    /// attribution's row counts do not fit in `usize`,
     /// [`RecordInitError::AttributionRowCountMismatch`] when a tracked
     /// attribution's row count differs from the request's row count,
     /// [`RecordInitError::MissingBulkInsertIpcHeader`] when a tracked bulk
@@ -621,10 +621,10 @@ impl Record {
     /// be parsed as a RecordBatch or its row length cannot be converted to
     /// `usize`. For a bulk insert, the request row count is read from the
     /// Arrow IPC RecordBatch header without decoding the payload; a valid
-    /// zero-row batch matches zero attribution. An untracked attribution
-    /// skips this row-count consistency check and the strict bulk-insert
-    /// header validation; request acceptance remains the existing request
-    /// processing path.
+    /// zero-row batch matches zero attribution. An untracked attribution still
+    /// rejects overflowing row counts but skips this row-count consistency
+    /// check and the strict bulk-insert header validation; request acceptance
+    /// remains the existing request processing path.
     ///
     /// A rejection creates no record and drops the unused inputs, releasing
     /// the request payload before the shared guards covering it. Every
@@ -644,20 +644,23 @@ impl Record {
         if target_region_id != init.region_id {
             return Err(RecordInitError::RegionMismatch);
         }
-        // Every tracked row of a supported write request belongs to the
-        // acknowledged row count, so the attribution must cover exactly the
-        // rows the request carries. For bulk inserts the helper reads the
-        // Arrow IPC RecordBatch header length without decoding the payload; a
-        // missing or unparsable header, or a length that cannot be converted
-        // to `usize`, rejects construction instead of being treated as zero
-        // rows. Untracked requests have no owner to acknowledge. A tracked
-        // attribution whose own spans overflow is rejected first: it could not
-        // acknowledge any request.
+        // Both tracked and untracked attributions must have representable
+        // cumulative row counts: `WriteAttribution::record` calls
+        // `try_row_count` before checking ownership, so an overflowing
+        // untracked attribution could never be accepted later. Only tracked
+        // rows belong to the acknowledged row count, so only a tracked
+        // attribution must cover exactly the rows the request carries. For
+        // bulk inserts the helper reads the Arrow IPC RecordBatch header
+        // length without decoding the payload; a missing or unparsable
+        // header, or a length that cannot be converted to `usize`, rejects
+        // construction instead of being treated as zero rows. An untracked
+        // attribution skips the row-count consistency check and the strict
+        // bulk-insert header validation.
+        let actual = init
+            .attribution
+            .try_row_count()
+            .map_err(|_| RecordInitError::AttributionRowCountOverflow)?;
         if init.attribution.is_tracked() {
-            let actual = init
-                .attribution
-                .try_row_count()
-                .map_err(|_| RecordInitError::AttributionRowCountOverflow)?;
             let expected = request_row_count(&init.request)?;
             if actual != expected {
                 return Err(RecordInitError::AttributionRowCountMismatch { expected, actual });
@@ -1805,20 +1808,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_record_new_accepts_overflowing_untracked_attribution() {
+    fn test_record_new_rejects_overflowing_untracked_attribution() {
         let region_id = RegionId::new(TEST_TABLE_ID, 1);
         let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
         init.request = insert_request_with_rows(&[region_id], &[3]);
-        // Untracked row totals are never aggregated for progress, so an
-        // overflow cannot reject the record; record() accepts it as well.
+        // `record()` computes the cumulative row count before checking
+        // ownership, so an overflowing untracked attribution cannot be
+        // acknowledged and must not enter a record.
         let mut attribution = WriteAttribution::new(usize::MAX, None);
         attribution.extend(WriteAttribution::new(1, None));
         init.attribution = attribution;
 
-        let record = Record::new(init).unwrap();
-
-        assert!(!record.attribution().is_tracked());
-        assert!(record.attribution().try_row_count().is_err());
+        assert_eq!(
+            Record::new(init).unwrap_err(),
+            RecordInitError::AttributionRowCountOverflow
+        );
     }
 
     #[test]
