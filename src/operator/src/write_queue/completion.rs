@@ -59,6 +59,11 @@ pub(crate) struct CompletionEntry {
     /// of this entry shares it, so the slot stays counted exactly as long as
     /// the completion state they share.
     _record_slot: ChargeGuard,
+    /// Runs once after an unsettled observation releases the state lock and
+    /// before `observe` returns `None`. Tests use it to interleave a
+    /// settlement between the state check and waiting on the notification.
+    #[cfg(test)]
+    after_observe_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// The single terminal settlement observed by all waiters for one entry.
@@ -82,6 +87,8 @@ impl CompletionEntry {
             notify: Notify::new(),
             _completion_charge: completion_charge,
             _record_slot: record_slot,
+            #[cfg(test)]
+            after_observe_hook: Mutex::new(None),
         }
     }
 
@@ -135,6 +142,22 @@ impl CompletionEntry {
         Ok(())
     }
 
+    /// Installs a one-shot hook that runs after an unsettled observation
+    /// releases the state lock and before `observe` returns `None`.
+    #[cfg(test)]
+    fn set_after_observe_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.after_observe_hook.lock() = Some(Box::new(hook));
+    }
+
+    /// Runs and clears the hook installed by [`Self::set_after_observe_hook`].
+    #[cfg(test)]
+    fn run_after_observe_hook(&self) {
+        let hook = self.after_observe_hook.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     /// Classifies the entry against `completion_deadline`, or returns `None`
     /// while the caller should keep waiting.
     ///
@@ -159,6 +182,15 @@ impl CompletionEntry {
         // actually published rather than this earlier reading.
         if Instant::now() >= completion_deadline {
             return Some(CompletionWait::Timeout);
+        }
+
+        #[cfg(test)]
+        {
+            // Drop the lock first so a test publisher can settle while the
+            // waiter is between the state check and waiting on the
+            // notification.
+            drop(state);
+            self.run_after_observe_hook();
         }
         None
     }
@@ -459,6 +491,53 @@ mod tests {
         // The deadline has already passed and no settlement exists, so the
         // wait reports a timeout without sleeping.
         assert_eq!(handle.wait(deadline).await, CompletionWait::Timeout);
+    }
+
+    #[tokio::test]
+    async fn test_wait_observes_settlement_published_between_observe_and_wait() {
+        let budget = MemoryBudget::new(u64::MAX, 4);
+        let (entry, handle) = completion_entry(&budget);
+        let deadline = Instant::now() + Duration::from_secs(60);
+
+        // The hook pauses the waiter after `observe` has checked the entry as
+        // unsettled and released its lock, before `wait` starts awaiting
+        // `notified`. The publisher settles only after that check and releases
+        // the waiter only after the notification has been sent. Blocking
+        // channels release the other side on panic instead of deadlocking the
+        // test like a barrier. The publisher's receive timeout is only a
+        // failure guard when the hook never runs; it does not order the normal
+        // path.
+        let (observed_tx, observed_rx) = std::sync::mpsc::channel();
+        let (settled_tx, settled_rx) = std::sync::mpsc::channel();
+        entry.set_after_observe_hook(move || {
+            observed_tx.send(()).expect("publisher is waiting");
+            settled_rx.recv().expect("publisher settled");
+        });
+
+        let publisher_entry = Arc::clone(&entry);
+        let publisher = std::thread::spawn(move || {
+            observed_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("waiter observed unsettled");
+            publisher_entry
+                .settle(FinalSettlement::Applied)
+                .expect("entry is unpublished");
+            settled_tx.send(()).expect("waiter is waiting");
+        });
+
+        let wake_flag = Arc::new(WakeFlag(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&wake_flag));
+        let mut wait = Box::pin(handle.wait(deadline));
+
+        // `notified` was enabled before `observe`, so the notification sent
+        // while the waiter was paused is not lost: the first poll observes the
+        // settlement instead of parking until the deadline.
+        let result = poll_wait(wait.as_mut(), &waker);
+        assert_eq!(
+            result,
+            Poll::Ready(CompletionWait::Settled(FinalSettlement::Applied))
+        );
+        publisher.join().expect("publisher thread joined");
     }
 
     #[tokio::test]
