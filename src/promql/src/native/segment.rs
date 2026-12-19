@@ -113,7 +113,7 @@ pub struct RegionalPlacement {
 
 /// What a prepared selector's scan proves about keeping its stored series identities distinct
 /// after a metadata-label drop.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KeyDropSafety {
     /// Every tag and key column is an ordinary non-nullable column, so a drop that removes empty
     /// label values keeps stored series distinct.
@@ -124,13 +124,8 @@ pub enum KeyDropSafety {
     MetadataLabelsOnly,
     /// A metadata label is a tag or key column, so even a metadata-label-only drop can fold two
     /// stored series.
+    #[default]
     Unproven,
-}
-
-impl Default for KeyDropSafety {
-    fn default() -> Self {
-        Self::Unproven
-    }
 }
 
 impl KeyDropSafety {
@@ -191,8 +186,9 @@ fn identity_preserving_placement(
     }
 }
 
-/// Places a float tree without canonical merges. `routes` is indexed by selector occurrence.
-/// Returns `None` if there is no safe export; construction failures are errors.
+/// Places a float tree, cutting each safe per-series prefix into a regional producer. A canonical
+/// merge keeps to the frontend over the prefix it reads. `routes` is indexed by selector
+/// occurrence. Returns `None` if there is no safe export; construction failures are errors.
 pub fn regional_placement(
     tree: &NativeTree,
     routes: &[SelectorRoute],
@@ -274,6 +270,9 @@ pub fn regional_placement(
                     keys.keys_survive_metadata_drop()
                 })
             }
+            // A label rewrite can collapse two series onto one canonical label set, so the
+            // canonical boundary that judges that overlap stays above it.
+            NativeExpr::Map { .. } => Placement::NotRegionLocal,
             NativeExpr::Timestamp { .. } => {
                 identity_preserving_placement(child_placement(0), routes, |keys| {
                     keys.keys_survive_metadata_drop()

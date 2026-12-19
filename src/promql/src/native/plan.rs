@@ -1277,8 +1277,7 @@ fn duplicates_canonical_labels_within_stack(
                 .iter()
                 .any(|operation| matches!(operation, MapOp::Math(_) | MapOp::Histogram(_)))
                 && !metadata_labels_keep_series_apart(input, source_tags, source_metrics))
-                || (map_writes_existing_label(input, op, source_tags).unwrap_or(true)
-                    && !answers_at_most_one_series(input))
+                || map_writes_existing_label(input, op, source_tags).unwrap_or(true)
                 || duplicates_canonical_labels(input, source_tags, source_metrics)
         }
         NativeExpr::Aggregate { .. } | NativeExpr::ParameterizedAggregate { .. } => false,
@@ -1316,18 +1315,6 @@ fn duplicates_canonical_labels_within_stack(
         NativeExpr::Set { .. } => false,
         NativeExpr::Info { .. } => false,
     }
-}
-
-/// Whether `node` answers at most one series at each grid point, so a label rewrite above it
-/// cannot give two of its series one label set.
-fn answers_at_most_one_series(node: &NativeNode) -> bool {
-    matches!(
-        &node.expr,
-        NativeExpr::Vector {
-            op: BoundVectorOp::TopK { k, group: Grouping::By(labels), .. },
-            ..
-        } if labels.is_empty() && *k <= 1.0
-    )
 }
 
 /// Whether `op`, applied in written order to `input`'s series, writes a label they already carry.

@@ -5258,7 +5258,7 @@ mod tests {
             fused_series_plan, raw_source_plan, table_scan_plan,
         };
 
-        let plan = fused_series_plan(raw_source_plan(table_scan_plan(), false, false));
+        let plan = fused_series_plan(raw_source_plan(table_scan_plan(), false));
         assert!(
             requires_whole_series_routes(&plan).unwrap(),
             "physical planning recognizes the adapted scan without a frontend flag"

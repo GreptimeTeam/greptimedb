@@ -1941,7 +1941,9 @@ mod tests {
         for (with_dist_planner, query, alias, wrapper, sourced, end) in [
             (false, "some_metric + other_metric", None, None, true, "10"),
             (false, "rate(some_metric[5m])", None, None, false, "10"),
-            (true, "some_metric + other_metric", None, None, true, "10"),
+            // Each side's instant selection runs in its own region, so the match reads
+            // evaluated frames instead of raw sources.
+            (true, "some_metric + other_metric", None, None, false, "10"),
             // The routes keep every series of this one scan in one region, so `rate` keeps the
             // bare scan and evaluates its window where the series are read.
             (true, "rate(some_metric[5m])", None, None, false, "10"),
