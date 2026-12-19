@@ -7454,6 +7454,56 @@ async fn raw_identity_groups_by_primary_key_not_labels() {
     assert_eq!(keys, [b"k1".to_vec(), b"k2".to_vec()].into_iter().collect());
 }
 
+#[test]
+fn metric_collision_releases_discarded_chunks_and_counts_rows() {
+    use datatypes::series::raw::MetricSeriesId;
+    let pool = Arc::new(GreedyMemoryPool::new(1024));
+    let context = task_context(&pool);
+    let reserve = || MemoryConsumer::new("raw").register(&context.runtime_env().memory_pool);
+    let a = raw_chunk("k", Some(raw_metric("a")), &[1], vec![Some(1.0)], true);
+    let b = raw_chunk(
+        "k",
+        Some(raw_metric("b")),
+        &[1, 2, 3],
+        vec![Some(2.0); 3],
+        true,
+    );
+    let c = raw_chunk("k", Some(raw_metric("a")), &[4], vec![Some(4.0)], true);
+    for (chunks, kept, dropped) in [
+        (vec![a.clone(), b.clone(), c.clone()], "a", 3),
+        (vec![b, a.clone(), c.clone()], "b", 2),
+        (vec![a, c], "a", 0),
+    ] {
+        let mut group = PendingGroup {
+            fragments: vec![],
+            raw_chunks: vec![],
+            charges: vec![],
+            received: vec![],
+            metadata: reserve(),
+        };
+        let counter = &crate::metrics::TSID_COLLISION_SAMPLES_DROPPED;
+        let before = counter.get();
+        for mut chunk in chunks {
+            chunk.identity = SeriesIdentity::Metric(MetricSeriesId {
+                table_id: 42,
+                tsid: 7,
+            });
+            let charge = reserve();
+            charge.try_grow(1).unwrap();
+            group.push_raw(chunk, charge, false);
+        }
+        assert_eq!(counter.get() - before, dropped);
+        assert_eq!(group.raw_chunks.len(), if kept == "a" { 2 } else { 1 });
+        assert_eq!(pool.reserved(), group.raw_chunks.len());
+        assert!(
+            group
+                .raw_chunks
+                .iter()
+                .all(|chunk| chunk.metric == Some(raw_metric(kept)))
+        );
+    }
+}
+
 #[tokio::test]
 async fn raw_pieces_of_one_key_must_agree_on_labels() {
     let child = raw_scripted(vec![
@@ -7480,7 +7530,7 @@ async fn raw_pieces_of_one_key_must_agree_on_labels() {
     assert!(
         error
             .to_string()
-            .contains("disagree on their explicit labels")
+            .contains("raw identity chunks have different or missing labels")
     );
 }
 

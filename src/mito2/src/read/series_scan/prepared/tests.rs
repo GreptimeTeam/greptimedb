@@ -122,7 +122,6 @@ async fn cold_sample_opens_overlap_and_preserve_file_order() {
     }
     let mut input = scan_input(
         &region,
-        false,
         (0..region.metadata().column_metadatas.len()).collect(),
     );
     input.files.sort_by_key(|file| file.time_range().0);
@@ -133,7 +132,9 @@ async fn cold_sample_opens_overlap_and_preserve_file_order() {
     let layer = mock::MockLayerBuilder::default()
         .reader_factory(Arc::new(move |path, _, inner| {
             let is_first = path.contains(&first);
-            assert_ne!(is_first, path.contains(&second), "unexpected path {path}");
+            if !is_first && !path.contains(&second) {
+                return inner;
+            }
             Box::new(TailReader {
                 inner,
                 first: is_first,
@@ -312,12 +313,11 @@ async fn write_primary_key(
 fn scanner(region: &MitoRegionRef) -> SeriesScan {
     SeriesScan::new(scan_input(
         region,
-        true,
         (0..region.metadata().column_metadatas.len()).collect(),
     ))
 }
 
-fn scan_input(region: &MitoRegionRef, use_indexes: bool, projection: Vec<usize>) -> ScanInput {
+fn scan_input(region: &MitoRegionRef, projection: Vec<usize>) -> ScanInput {
     let version = region.version();
     let mapper = FlatProjectionMapper::new(&version.metadata, projection).unwrap();
     ScanInput::builder(region.access_layer.clone(), mapper)
@@ -332,11 +332,7 @@ fn scan_input(region: &MitoRegionRef, use_indexes: bool, projection: Vec<usize>)
         )
         .with_merge_mode(version.options.merge_mode())
         .with_narthex_format(version.options.sst_format == Some(crate::sst::FormatType::Narthex))
-        .with_narthex_series_indexes(if use_indexes {
-            version.ssts.series_indexes().values().cloned().collect()
-        } else {
-            vec![]
-        })
+        .with_narthex_series_indexes(version.ssts.series_indexes().values().cloned().collect())
         .with_predicate(
             PredicateGroup::new(
                 &version.metadata,
@@ -446,7 +442,6 @@ async fn parquet_raw_scan_preserves_key_then_time_order() {
 
     let mut scanner = SeriesScan::new(scan_input(
         &region,
-        true,
         (0..region.version().metadata.column_metadatas.len()).collect(),
     ));
     assert_eq!("legacy", scanner.mode.as_str());
@@ -555,7 +550,6 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
     let make_scan = || {
         let mut input = scan_input(
             &region,
-            true,
             (0..region.version().metadata.column_metadatas.len()).collect(),
         );
         // Bounds in a finer unit must round up for both inclusive start and exclusive end.
@@ -1092,11 +1086,7 @@ async fn raw_merge_requires_scan_range_to_satisfy_residuals() {
         ),
         (range_start, vec![lower_bound, field_filter], false),
     ] {
-        let mut input = scan_input(
-            &region,
-            true,
-            (0..metadata.column_metadatas.len()).collect(),
-        );
+        let mut input = scan_input(&region, (0..metadata.column_metadatas.len()).collect());
         input.predicate = PredicateGroup::new(&metadata, &residuals).unwrap();
         input.time_range = TimestampRange::new(scan_start, range_end);
         let scan = SeriesScan::new(input);
@@ -1128,7 +1118,6 @@ async fn residual_conjuncts_still_filter_discovered_series() {
     {
         let mut input = scan_input(
             &region,
-            true,
             (0..region.version().metadata.column_metadatas.len()).collect(),
         );
         input.predicate =
@@ -1239,7 +1228,6 @@ async fn identity_merge_preserves_tag_and_mixed_predicates(#[case] last_non_null
         {
             let mut input = scan_input(
                 &region,
-                true,
                 (0..region.version().metadata.column_metadatas.len()).collect(),
             );
             input.predicate =
@@ -1369,58 +1357,6 @@ async fn overlapping_indexes_deduplicate_by_id() {
     engine.stop().await.unwrap();
 }
 
-/// A weaker file rule also occurs on locally compacted samples. Only a child
-/// reading a shared file may infer an empty partition from absent coverage.
-#[tokio::test]
-async fn uncovered_id_only_samples_require_an_index_in_their_own_region() {
-    let (_env, engine, region) = authoritative_fixture("last_row").await;
-    write(&engine, &region, 7, 1000, Some(1.0)).await;
-    flush_region(&engine, region.region_id, None).await;
-    for shared in [false, true] {
-        let mut metadata = region.metadata().as_ref().clone();
-        if shared {
-            metadata.region_id = store_api::storage::RegionId::new(43, 1);
-        }
-        let rule = partition::expr::col("tag_0").eq(Value::from("other"));
-        metadata.partition_expr = Some(rule.as_json_str().unwrap());
-        let metadata = Arc::new(metadata);
-        let mapper =
-            FlatProjectionMapper::new(&metadata, 0..metadata.column_metadatas.len()).unwrap();
-        let input = ScanInput::builder(region.access_layer.clone(), mapper)
-            .with_files(
-                region
-                    .version()
-                    .ssts
-                    .levels()
-                    .iter()
-                    .flat_map(|level| level.files())
-                    .cloned()
-                    .collect(),
-            )
-            .with_narthex_format(true)
-            .with_predicate(PredicateGroup::new(&metadata, &[]).unwrap())
-            .build();
-        let scan = SeriesScan::new(input);
-        let result = scan
-            .prepare_series(
-                &QueryScanContext::default(),
-                &ExecutionPlanMetricsSet::new(),
-                &labels(scan.metadata()),
-            )
-            .await;
-        if shared {
-            assert_eq!(result.unwrap().unwrap().num_series(), 0);
-        } else {
-            let err = result.err().expect("uncovered local samples must fail");
-            assert!(
-                format!("{err:?}").contains("series index unavailable"),
-                "{err:?}"
-            );
-        }
-    }
-    engine.stop().await.unwrap();
-}
-
 /// A key past 8 KiB must prepare and read like any other: the series-index writer, the
 /// samples writer, and preparation all accept the same key, so no artifact can be published
 /// that preparation then refuses.
@@ -1437,11 +1373,7 @@ async fn long_keys_prepare_and_read() {
     flush_region(&engine, region.region_id, None).await;
     build(&engine, &region).await;
 
-    let mut input = scan_input(
-        &region,
-        true,
-        (0..metadata.column_metadatas.len()).collect(),
-    );
+    let mut input = scan_input(&region, (0..metadata.column_metadatas.len()).collect());
     // The fixture's default predicate would hide this series.
     input.predicate = PredicateGroup::new(&metadata, &[]).unwrap();
     let scan = SeriesScan::new(input);
@@ -1912,7 +1844,7 @@ async fn authoritative_narthex_preparation_without_sidecars(
 #[case::open(false)]
 #[case::stream(true)]
 #[tokio::test]
-async fn narthex_id_only_samples_require_a_readable_series_index(#[case] stream_failure: bool) {
+async fn narthex_samples_require_a_readable_series_index(#[case] stream_failure: bool) {
     use crate::test_util::{sparse_metric_create_request, sparse_metric_put};
 
     use object_store::layers::mock::{self, MockLayerBuilder, oio};
@@ -2022,11 +1954,14 @@ async fn narthex_id_only_samples_require_a_readable_series_index(#[case] stream_
         Ok(stream) => {
             let error = common_recordbatch::RecordBatches::try_collect(stream)
                 .await
-                .expect_err("ID-only samples cannot recover missing labels");
+                .expect_err("index errors must reach the scan");
             format!("{error:?}")
         }
     };
-    assert!(error.contains("series index unavailable"), "{error}");
+    assert!(
+        error.contains("injected series manifest read failure"),
+        "{error}"
+    );
     assert!(failures.load(std::sync::atomic::Ordering::Relaxed) > 0);
     engine.stop().await.unwrap();
 }
@@ -2064,35 +1999,33 @@ async fn authoritative_fixture(merge_mode: &str) -> (TestEnv, MitoEngine, MitoRe
     (env, engine, region)
 }
 
-/// A time-partitioned region keeps only its own rows, though a file shared after repartition
-/// holds rows of both partitions and series rows carry no time index to filter on. Key columns
-/// a mixed rule references take the series' values, `__table_id` included.
+fn before_first_minute() -> partition::expr::PartitionExpr {
+    partition::expr::col("ts").lt(Value::Timestamp(common_time::Timestamp::new_millisecond(
+        60_000,
+    )))
+}
+
+/// Queries can resolve tags from the series index. Sample compaction can only
+/// reapply rules on IDs and sample columns to an inherited file.
 #[rstest::rstest]
-#[case::time(None, false)]
-#[case::tag_and_time(Some(partition::expr::col("tag_0").eq(Value::from("a"))), true)]
-#[case::tsid_and_time(Some(
-    partition::expr::col(DATA_SCHEMA_TSID_COLUMN_NAME).eq(Value::UInt64(7))
-), false)]
-#[case::table_id_and_time(Some(
-    partition::expr::col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).eq(Value::UInt32(10))
-), false)]
+#[case::time(before_first_minute(), 1, false)]
+#[case::tag(partition::expr::col("tag_0").eq(Value::from("a")), 2, true)]
+#[case::tag_and_time(partition::expr::col("tag_0").eq(Value::from("a")).and(before_first_minute()), 1, true)]
+#[case::tsid_and_time(
+    partition::expr::col(DATA_SCHEMA_TSID_COLUMN_NAME).eq(Value::UInt64(7)).and(before_first_minute()), 1, false)]
+#[case::table_id_and_time(
+    partition::expr::col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).eq(Value::UInt32(10)).and(before_first_minute()), 1, false)]
 #[tokio::test]
-async fn authoritative_time_partition_filters_sample_rows(
-    #[case] key_rule: Option<partition::expr::PartitionExpr>,
+async fn authoritative_partition_filters_inherited_samples(
+    #[case] rule: partition::expr::PartitionExpr,
+    #[case] expected_rows: usize,
     #[case] needs_labels: bool,
 ) {
-    let time_rule = partition::expr::col("ts").lt(Value::Timestamp(
-        common_time::Timestamp::new_millisecond(60_000),
-    ));
-    let rule = match key_rule {
-        Some(key_rule) => key_rule.and(time_rule.clone()),
-        None => time_rule.clone(),
-    };
     let (_env, engine, region) = authoritative_fixture("last_row").await;
-    // 61_000 belongs to the other partition, as rows of a shared file do.
     for timestamp in [1000, 61_000] {
         write(&engine, &region, 7, timestamp, Some(7.0)).await;
     }
+    write_with_tags(&engine, &region, 8, 62_000, Some(8.0), &["b", "x"]).await;
     flush_region(&engine, region.region_id, None).await;
 
     // Simulate repartition after flush. The file must retain its old scope.
@@ -2109,12 +2042,11 @@ async fn authoritative_time_partition_filters_sample_rows(
         .unwrap();
     assert_eq!(
         batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
-        1
+        expected_rows
     );
 
-    // Compaction reads without the region predicate, so only the rule keeps the other
-    // partition's row out of the output.
-    engine
+    let before = region.version();
+    let result = engine
         .handle_request(
             region.region_id,
             RegionRequest::Compact(store_api::region_request::RegionCompactRequest {
@@ -2125,33 +2057,39 @@ async fn authoritative_time_partition_filters_sample_rows(
                 time_range: None,
             }),
         )
-        .await
-        .unwrap();
+        .await;
+    if needs_labels {
+        let err = result.unwrap_err();
+        assert!(
+            format!("{err:?}").contains("missing partition tag"),
+            "{err:?}"
+        );
+        let files = |version: &crate::region::version::Version| {
+            version
+                .ssts
+                .levels()
+                .iter()
+                .flat_map(|level| level.files())
+                .map(|f| f.file_id())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(files(&before), files(&region.version()));
+        engine.stop().await.unwrap();
+        return;
+    }
+    result.unwrap();
     let version = region.version();
-    let enforced = if needs_labels { &time_rule } else { &rule };
     let rows = version
         .ssts
         .levels()
         .iter()
         .flat_map(|level| level.files.values())
         .map(|file| {
-            assert_eq!(file.meta_ref().partition_expr.as_deref(), Some(enforced));
+            assert_eq!(file.meta_ref().partition_expr.as_deref(), Some(&rule));
             file.meta_ref().num_rows
         })
         .sum::<u64>();
-    assert_eq!(rows, 1);
-    if needs_labels {
-        use partition::expr::{Operand, PartitionExpr, RestrictedOp, col};
-        let tag = col("tag_0").eq(Value::from("a"));
-        let table = col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).eq(Value::UInt32(10));
-        let both = table.clone().and(tag.clone());
-        assert_eq!(
-            sample_partition_rule(&both, &region.metadata()),
-            Some(table.clone())
-        );
-        let either = PartitionExpr::new(Operand::Expr(table), RestrictedOp::Or, Operand::Expr(tag));
-        assert!(sample_partition_rule(&either, &region.metadata()).is_none());
-    }
+    assert_eq!(rows, expected_rows as u64);
     engine.stop().await.unwrap();
 }
 

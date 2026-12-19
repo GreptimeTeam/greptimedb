@@ -52,7 +52,7 @@ use datafusion_common::{DFSchemaRef, DataFusionError, Result, Statistics};
 use datafusion_expr::{Expr, Extension, FetchType, LogicalPlan, UserDefinedLogicalNodeCore};
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalSortExpr};
 use datatypes::extension::json::is_any_json_extension_type;
-use datatypes::series::frame::{SeriesFrameDeclaration, SeriesIdentityEncoding};
+use datatypes::series::frame::SeriesFrameDeclaration;
 use futures_util::StreamExt;
 use greptime_proto::v1::region::RegionRequestHeader;
 use meter_core::data::ReadItem;
@@ -963,10 +963,6 @@ impl MergeScanExec {
         let metric = self.scan_metric.clone();
         let arrow_schema = self.arrow_schema.clone();
         let remote_schema = self.remote_schema.clone();
-        let raw_source = matches!(
-            &self.plan,
-            LogicalPlan::Extension(extension) if extension.node.as_any().is::<RawSeriesSource>()
-        );
         let query_ctx = self.query_ctx.clone();
         let sub_stage_metrics_moved = self.sub_stage_metrics.clone();
         let partition_metrics_moved = self.partition_metrics.clone();
@@ -1173,16 +1169,8 @@ impl MergeScanExec {
                     subscriber_rollback.disarm();
                 }
                 let mut advertised_schema = stream.schema().arrow_schema().clone();
-                // Explicit raw identities are opaque after the interleaved merge.
-                // Validate the physical declaration before dropping transport metadata.
-                let expected = if raw_source {
-                    SeriesIdentityEncoding::from_schema(&advertised_schema)
-                        .declare(remote_schema.clone())
-                } else {
-                    remote_schema.clone()
-                };
                 validate_remote_schema(
-                    expected.as_ref(),
+                    remote_schema.as_ref(),
                     advertised_schema.as_ref(),
                     "advertised remote stream",
                 )
@@ -1245,7 +1233,7 @@ impl MergeScanExec {
                     let df_batch = batch.into_df_record_batch();
                     if !Arc::ptr_eq(&advertised_schema, df_batch.schema_ref()) {
                         validate_remote_schema(
-                            expected.as_ref(),
+                            remote_schema.as_ref(),
                             df_batch.schema_ref().as_ref(),
                             "remote record batch",
                         )
@@ -4961,13 +4949,14 @@ mod tests {
         schema: &Arc<ArrowSchema>,
         identity: impl Into<datatypes::series::raw::SeriesIdentity>,
         time: i64,
+        name: &str,
     ) -> DfRecordBatch {
         use datatypes::series::SeriesLabels;
         let raw = raw_test_series_schema();
         let chunk = RawSeriesChunk::try_new(
             &raw,
             identity,
-            Some(SeriesLabels::try_new(Some(Arc::from("metric")), vec![]).unwrap()),
+            Some(SeriesLabels::try_new(Some(Arc::from(name)), vec![]).unwrap()),
             RawTimestamps::try_new(ScalarBuffer::from(vec![time])).unwrap(),
             SeriesFields::try_from_vec(vec![
                 Samples::from_float(Float64Array::from(vec![1.0])),
@@ -5013,7 +5002,7 @@ mod tests {
                 .as_arrow()
                 .clone(),
         );
-        let batch = |time| metric_fragment(&remote_schema, Buffer::from(vec![1u8]), time);
+        let batch = |time| metric_fragment(&remote_schema, Buffer::from(vec![1u8]), time, "metric");
         let input = Arc::new(DataSourceExec::new(Arc::new(
             MemorySourceConfig::try_new(
                 &[vec![batch(10)], vec![batch(20)]],
@@ -5040,6 +5029,53 @@ mod tests {
 
     #[tokio::test]
     async fn merge_scan_groups_metric_fragments_across_regions() {
+        check_metric_fragments("metric").await;
+        check_metric_fragments("collision").await;
+    }
+
+    #[tokio::test]
+    async fn raw_identity_mismatch_in_first_region_fails() {
+        use datafusion_expr::Extension;
+        let source = LogicalPlan::Extension(Extension {
+            node: Arc::new(raw_metric_source()),
+        });
+        let key = Arc::new(source.schema().as_arrow().clone());
+        let metric = frame::SeriesIdentityEncoding::MetricId.declare(key.clone());
+        let region = RegionId::new(1024, 1);
+        for (planned, actual) in [(&key, &metric), (&metric, &key)] {
+            let batch = DfRecordBatch::new_empty(actual.clone());
+            let response = RecordBatch::from_df_record_batch(
+                Arc::new(Schema::try_from(actual.clone()).unwrap()),
+                batch,
+            );
+            let exec = MergeScanExec::new(
+                &SessionStateBuilder::new().build(),
+                TableName::new("c", "s", "t"),
+                vec![region],
+                source.clone(),
+                planned,
+                Arc::new(TestRegionQueryHandler::new([(region, response)])),
+                QueryContext::arc(),
+                1,
+                None,
+                false,
+            )
+            .unwrap();
+            let err = datafusion::physical_plan::collect(
+                Arc::new(exec),
+                Arc::new(TaskContext::default()),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("advertised remote stream series frame schema mismatch"),
+                "{err}"
+            );
+        }
+    }
+
+    async fn check_metric_fragments(remote_name: &str) {
         use arrow::ipc::reader::StreamReader;
         use arrow::ipc::writer::StreamWriter;
         use datafusion_expr::Extension;
@@ -5049,19 +5085,20 @@ mod tests {
         let source = LogicalPlan::Extension(Extension {
             node: Arc::new(raw_metric_source()),
         });
-        let planned = Arc::new(source.schema().as_arrow().clone());
-        let advertised = SeriesIdentityEncoding::MetricId.declare(planned.clone());
+        let advertised = frame::SeriesIdentityEncoding::MetricId
+            .declare(Arc::new(source.schema().as_arrow().clone()));
         let id = MetricSeriesId {
             table_id: 42,
             tsid: 7,
         };
-        let fragment = |time| metric_fragment(&advertised, SeriesIdentity::Metric(id), time);
+        let fragment =
+            |time, name: &str| metric_fragment(&advertised, SeriesIdentity::Metric(id), time, name);
         // Keep one region in memory and cross the Arrow IPC boundary for the other.
-        let local = fragment(10);
+        let local = fragment(10, "metric");
         let mut bytes = Vec::new();
         {
             let mut writer = StreamWriter::try_new(&mut bytes, &advertised).unwrap();
-            writer.write(&fragment(20)).unwrap();
+            writer.write(&fragment(20, remote_name)).unwrap();
             writer.finish().unwrap();
         }
         let remote = StreamReader::try_new(bytes.as_slice(), None)
@@ -5081,7 +5118,7 @@ mod tests {
             TableName::new("c", "s", "t"),
             regions.to_vec(),
             source,
-            &planned,
+            &advertised,
             Arc::new(TestRegionQueryHandler::new([
                 (regions[0], response(local)),
                 (regions[1], response(remote)),
@@ -5099,7 +5136,27 @@ mod tests {
             datafusion::physical_plan::collect(Arc::new(router), Arc::new(TaskContext::default()))
                 .await
                 .unwrap();
-        assert_single_chain(&batches);
+        if remote_name == "metric" {
+            assert_single_chain(&batches);
+        } else {
+            let raw = raw_test_series_schema();
+            let chunks = batches
+                .iter()
+                .flat_map(|batch| {
+                    frame::unpack_raw_series_frame(&raw, FrameLabelMode::Explicit, None, batch)
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(chunks.len(), 1);
+            let chunk = &chunks[0];
+            assert!(chunk.is_last);
+            assert_eq!(chunk.time.len(), 1);
+            let name = chunk.metric.as_ref().unwrap().name().unwrap();
+            assert!(matches!(
+                (name, chunk.time.timestamp(0)),
+                ("metric", Some(10)) | ("collision", Some(20))
+            ));
+        }
     }
 
     #[tokio::test]

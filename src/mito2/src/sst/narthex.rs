@@ -20,7 +20,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::series_index::MetricSeriesId;
-use common_time::Timestamp;
 use datatypes::arrow::array::Array;
 #[cfg(test)]
 use datatypes::arrow::array::{BinaryArray, DictionaryArray};
@@ -28,7 +27,7 @@ use datatypes::arrow::compute::{max, min};
 #[cfg(test)]
 use datatypes::arrow::datatypes::UInt32Type;
 use datatypes::arrow::record_batch::RecordBatch;
-use futures::{StreamExt, TryStreamExt};
+use futures::TryStreamExt;
 use object_store::{ErrorKind, ObjectStore};
 use snafu::ResultExt;
 use store_api::metadata::{RegionMetadata, RegionMetadataRef};
@@ -42,12 +41,11 @@ use crate::error::{InvalidRecordBatchSnafu, Result};
 use crate::metrics::SERIES_INDEX_BUILD_ELAPSED;
 use crate::read::FlatSource;
 use crate::series_index::columnar::reader::ColumnarReader;
-use crate::series_index::columnar::writer::{MergeCursor, timestamp_values};
+use crate::series_index::columnar::writer::MergeCursor;
 use crate::series_index::columnar::{ColumnarSeriesFormat, invalid, require};
-use crate::series_index::format::{FormatWriter, SamplesFormatReader, SamplesReadRequest};
+use crate::series_index::format::FormatWriter;
 use crate::series_index::samples::ColumnarSamplesFormat;
 use crate::series_index::samples::bulk::NarthexBulkPart;
-use crate::series_index::samples::reader::SamplesReader;
 use crate::sst::file::{
     FileFormat, FileHandle, FileMeta, FileTimeRange, NarthexFileKind, RegionFileId,
 };
@@ -606,21 +604,7 @@ pub(crate) async fn write_bulk_series(
     index.finish(time_range).await
 }
 
-/// Time bounds of one series block read with only the time index projected.
-fn batch_time_bounds(batch: &RecordBatch) -> Result<(Timestamp, Timestamp)> {
-    require(
-        batch.num_columns() == 1,
-        "expected a time-only samples batch",
-    )?;
-    let (values, unit) = timestamp_values(batch.column(0))?;
-    let min = datatypes::arrow::compute::min(&values)
-        .ok_or_else(|| invalid("empty samples series block"))?;
-    let max = datatypes::arrow::compute::max(&values)
-        .ok_or_else(|| invalid("empty samples series block"))?;
-    Ok((Timestamp::new(min, unit), Timestamp::new(max, unit)))
-}
-
-/// Merges sorted sample keys or index rows into one series index.
+/// Merge existing series indexes without secondary indexes.
 #[cfg(test)]
 pub(crate) async fn write_series(
     layer: &AccessLayer,
@@ -653,14 +637,12 @@ pub(crate) async fn merge_series(
     indexer: &mut Indexer,
 ) -> Result<Option<FileMeta>> {
     require(!sources.is_empty(), "narthex series index requires inputs")?;
-    let operation = if matches!(
-        sources[0].meta_ref().format,
-        FileFormat::NarthexSeriesIndex(_)
-    ) {
-        "merge"
-    } else {
-        "build"
-    };
+    require(
+        sources
+            .iter()
+            .all(|file| matches!(file.meta_ref().format, FileFormat::NarthexSeriesIndex(_))),
+        "expected Narthex series indexes",
+    )?;
     let time_range = sources
         .iter()
         .map(FileHandle::time_range)
@@ -681,7 +663,7 @@ pub(crate) async fn merge_series(
     .await?;
     let record = |stage: &str, started: Instant| {
         SERIES_INDEX_BUILD_ELAPSED
-            .with_label_values(&[operation, stage])
+            .with_label_values(&["merge", stage])
             .observe(started.elapsed().as_secs_f64());
     };
     let filter = scope.filter(|rule| {
@@ -693,12 +675,7 @@ pub(crate) async fn merge_series(
     let mut retained: Option<FileTimeRange> = None;
     let write_result: Result<()> = async {
         let open_sources = Instant::now();
-        if filter.is_none()
-            && !scan
-            && sources
-                .iter()
-                .all(|source| matches!(source.meta_ref().format, FileFormat::NarthexSeriesIndex(_)))
-        {
+        if filter.is_none() && !scan {
             let schema = &metadata;
             let cursors = futures::future::try_join_all(sources.iter().map(|source| async move {
                 let reader = open_series(layer, cache, source, schema).await?;
@@ -715,46 +692,17 @@ pub(crate) async fn merge_series(
             return Ok(());
         }
 
-        // Filtering and weighted sketch updates use the same ordered key stream
-        // as initial construction. Maintenance supplies series files exclusively.
+        // Filtering and weighted sketch updates consume ordered index rows.
         let opened = futures::future::try_join_all(sources.iter().map(|source| {
             let metadata = metadata.clone();
             async move {
-                let mut stream = match &source.meta_ref().format {
-                    FileFormat::NarthexSeriesIndex(_) => {
-                        let reader = open_series(layer, cache, source, &metadata).await?;
-                        if let Some(rule) = filter
-                            .filter(|rule| source.meta_ref().partition_expr.as_ref() != Some(*rule))
-                        {
-                            reader.read_partition_keys(source.time_range(), Some(rule.clone()))
-                        } else {
-                            reader.read_full_keys(source.time_range())
-                        }
-                    }
-                    FileFormat::NarthexSamples(_) => SamplesReader::open_cached(
-                        layer.object_store().clone(),
-                        source.clone(),
-                        &layer.build_region_dir(source.region_id()),
-                        crate::cache::columnar::MetadataCache::maintenance(cache),
-                    )
-                    .await?
-                    .read(SamplesReadRequest {
-                        projection: vec![metadata.time_index_column().column_schema.name.clone()],
-                        ..Default::default()
-                    })?
-                    .map(|block| {
-                        let mut block = block?;
-                        let rows = block.num_rows() as u64;
-                        let (min, max) = batch_time_bounds(block.batch_mut())?;
-                        let key = block
-                            .into_key()
-                            .ok_or_else(|| invalid("expected a series maintenance key"))?;
-                        Ok((key, rows, min, max))
-                    })
-                    .boxed(),
-                    FileFormat::Parquet => {
-                        return Err(invalid("expected Narthex series or samples"));
-                    }
+                let reader = open_series(layer, cache, source, &metadata).await?;
+                let mut stream = if let Some(rule) =
+                    filter.filter(|rule| source.meta_ref().partition_expr.as_ref() != Some(*rule))
+                {
+                    reader.read_partition_keys(source.time_range(), Some(rule.clone()))
+                } else {
+                    reader.read_full_keys(source.time_range())
                 };
                 let head = stream.try_next().await?;
                 Ok::<_, crate::error::Error>((stream, head))

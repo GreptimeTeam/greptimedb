@@ -506,10 +506,8 @@ impl SamplesWriter {
             &datatypes::arrow::array::BooleanArray::from(keep),
         )
         .context(ComputeArrowSnafu)?;
-        common_telemetry::warn!(
-            skipped = batch.num_rows() - filtered.num_rows(),
-            "Skipped out-of-order Narthex samples sharing a series ID"
-        );
+        crate::metrics::NARTHEX_OUT_OF_ORDER_SAMPLES_SKIPPED
+            .inc_by((batch.num_rows() - filtered.num_rows()) as u64);
         Ok(Cow::Owned(filtered))
     }
 

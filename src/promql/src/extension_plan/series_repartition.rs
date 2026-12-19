@@ -2663,6 +2663,24 @@ struct PendingGroup {
     metadata: MemoryReservation,
 }
 
+impl PendingGroup {
+    fn push_raw(&mut self, chunk: RawSeriesChunk, charge: MemoryReservation, by_label_set: bool) {
+        // Keep the first labels for a metric ID. Rejecting a chunk here also
+        // releases its reservation without waiting for the group to finish.
+        if !by_label_set
+            && matches!(chunk.identity, SeriesIdentity::Metric(_))
+            && let Some(first) = self.raw_chunks.first()
+            && let (Some(kept), Some(incoming)) = (&first.metric, &chunk.metric)
+            && kept != incoming
+        {
+            crate::metrics::TSID_COLLISION_SAMPLES_DROPPED.inc_by(chunk.time.len() as u64);
+            return;
+        }
+        self.raw_chunks.push(chunk);
+        self.charges.push(charge);
+    }
+}
+
 /// Whether this owner may publish `group` now.
 ///
 /// A key-then-time raw frame promises its keys arrive in order, and this owner publishes in key
@@ -2993,24 +3011,13 @@ impl RepartitionStream {
     /// reconstruction needs is charged as it runs and rides with the output until the packer
     /// hands the batch off, like any other owner output.
     fn finish_raw_group(&mut self, group: PendingGroup) -> DataFusionResult<()> {
-        let labels = group
-            .raw_chunks
-            .first()
-            .and_then(|chunk| chunk.metric.clone())
-            .ok_or_else(|| {
-                DataFusionError::Execution("raw identity has no explicit labels".to_string())
-            })?;
-        if group
-            .raw_chunks
-            .iter()
-            .any(|chunk| chunk.metric.as_ref() != Some(&labels))
-        {
-            return Err(DataFusionError::Execution(
-                "raw identity pieces disagree on their explicit labels".to_string(),
-            ));
-        }
         if group.raw_chunks.len() == 1 {
             let mut chunk = group.raw_chunks.into_iter().next().expect("one raw chunk");
+            if chunk.metric.is_none() {
+                return Err(DataFusionError::Execution(
+                    "raw identity has no explicit labels".into(),
+                ));
+            }
             chunk.is_last = true;
             self.output.push_back(ReadySeries {
                 series: ReadyOutput::Raw(chunk),
@@ -3336,8 +3343,7 @@ impl Stream for RepartitionStream {
                                 }
                                 RoutedChain::Raw(chain) => {
                                     for (chunk, charge) in chain {
-                                        group.raw_chunks.push(chunk);
-                                        group.charges.push(charge);
+                                        group.push_raw(chunk, charge, this.by_label_set);
                                     }
                                 }
                             }

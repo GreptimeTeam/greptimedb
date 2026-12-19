@@ -316,13 +316,8 @@ pub(crate) struct PreparedSamplesSource {
     clips_time_range: bool,
 }
 
-/// Only Narthex index readers carry index time bounds. A failed index read can
-/// schedule discovery from the corresponding pinned samples once per scan.
-#[derive(Default)]
-pub(crate) struct SeriesDiscovery {
-    readers: VecDeque<(Box<dyn FormatReader>, Option<FileTimeRange>)>,
-    covered_samples: Vec<(FileTimeRange, usize)>,
-}
+/// Index readers carry time bounds and precede memtable readers.
+pub(crate) type SeriesDiscovery = VecDeque<(Box<dyn FormatReader>, Option<FileTimeRange>)>;
 
 impl ColumnarPreparedSource {
     async fn prepare(
@@ -365,7 +360,7 @@ impl ColumnarPreparedSource {
             .insert("prepare_sample_readers", samples.len() as u64);
         preparation_metrics
             .counts
-            .insert("prepare_series_indexes", series.readers.len() as u64);
+            .insert("prepare_series_indexes", series.len() as u64);
         let reservation = MemoryConsumer::new("ColumnarPreparedSource").register(&scan_pool);
         let started = Instant::now();
         let mut raw = raw;
@@ -499,13 +494,13 @@ impl ColumnarPreparedSource {
         let mut prefetched = None;
         let discovered_id_reservation = reservation.new_empty();
         let mut discovered_ids: Option<Arc<[MetricSeriesId]>> = None;
-        let mut first_sample_reader = true;
-        while let Some((reader, index_range)) = series.readers.pop_front() {
+        let mut first_memtable_reader = true;
+        while let Some((reader, index_range)) = series.pop_front() {
             let started = Instant::now();
             candidates.finish_run(&reservation)?;
             preparation_metrics.add_elapsed("columnar_prepare_merge", started.elapsed());
             if index_range.is_none()
-                && std::mem::take(&mut first_sample_reader)
+                && std::mem::take(&mut first_memtable_reader)
                 && !candidates.is_empty()
             {
                 // Snapshot the selected keys when the index readers have finished. The
@@ -522,62 +517,40 @@ impl ColumnarPreparedSource {
                     discovered_ids = Some(candidates.keys());
                 }
             }
-            let (prepared, mut head) = match prefetched.take() {
+            let (tags, filters, mut batches, elapsed, mut head) = match prefetched.take() {
                 Some(prefetched) => prefetched,
-                None => (
-                    prepare_reader(
+                None => {
+                    let (tags, filters, stream, elapsed) = prepare_reader(
                         reader.as_ref(),
                         index_range,
                         discovered_ids
                             .as_ref()
                             .filter(|_| index_range.is_none())
                             .cloned(),
-                    )
-                    .map(|(tags, filters, stream, elapsed)| (tags, filters, Some(stream), elapsed)),
-                    None,
-                ),
-            };
-            let (tags, filters, mut batches, elapsed) = match (prepared, index_range) {
-                (Ok(prepared), _) => prepared,
-                (Err(error), Some(range)) => {
-                    common_telemetry::warn!(?error, ?range, "Failed to prepare series index");
-                    series.fallback_to_samples(range, &samples, metadata, &scan_pool)?;
-                    continue;
+                    )?;
+                    (tags, filters, Some(stream), elapsed, None)
                 }
-                (Err(error), None) => return Err(error),
             };
             preparation_metrics.add_elapsed("columnar_prepare_compile", elapsed);
             if index_range.is_some()
-                && let Some((next, next_range @ Some(_))) = series.readers.front()
+                && let Some((next, next_range @ Some(_))) = series.front()
             {
-                let (prepared, task) = match prepare_reader(next.as_ref(), *next_range, None) {
-                    Ok((next_tags, next_filters, mut next_batches, elapsed)) => {
-                        // The worker reads the next index's first batch while this index is
-                        // consumed. It retains only one prefetched batch.
-                        let task = common_runtime::spawn_query(async move {
-                            let batch = next_batches.try_next().await;
-                            (batch, next_batches)
-                        });
-                        let abort = crate::read::stream::AbortOnDrop(task.abort_handle());
-                        (
-                            Ok((next_tags, next_filters, None, elapsed)),
-                            Some((task, abort)),
-                        )
-                    }
-                    Err(error) => (Err(error), None),
-                };
-                prefetched = Some((prepared, task));
+                let (next_tags, next_filters, mut next_batches, elapsed) =
+                    prepare_reader(next.as_ref(), *next_range, None)?;
+                // Read one batch ahead while consuming the current index.
+                let task = common_runtime::spawn_query(async move {
+                    let batch = next_batches.try_next().await;
+                    (batch, next_batches)
+                });
+                let abort = crate::read::stream::AbortOnDrop(task.abort_handle());
+                prefetched = Some((next_tags, next_filters, None, elapsed, Some((task, abort))));
             }
             loop {
                 let timer = preparation_metrics.timer("columnar_prepare_discovery_wall");
                 let batch = if let Some((task, _abort)) = head.take() {
-                    match task.await.context(crate::error::JoinSnafu) {
-                        Ok((batch, stream)) => {
-                            batches = Some(stream);
-                            batch
-                        }
-                        Err(error) => Err(error),
-                    }
+                    let (batch, stream) = task.await.context(crate::error::JoinSnafu)?;
+                    batches = Some(stream);
+                    batch
                 } else {
                     batches
                         .as_mut()
@@ -586,20 +559,7 @@ impl ColumnarPreparedSource {
                         .await
                 };
                 drop(timer);
-                let batch = match (batch, index_range) {
-                    (Ok(batch), _) => batch,
-                    (Err(error), Some(range)) => {
-                        common_telemetry::warn!(
-                            ?error,
-                            ?range,
-                            "Series index read failed, discovering keys from samples"
-                        );
-                        series.fallback_to_samples(range, &samples, metadata, &scan_pool)?;
-                        break;
-                    }
-                    (Err(error), None) => return Err(error),
-                };
-                let Some(mut batch) = batch else {
+                let Some(mut batch) = batch? else {
                     break;
                 };
                 *preparation_metrics
@@ -992,7 +952,6 @@ impl ColumnarPreparedSource {
                     while let Some(samples) = batches.try_next().await? {
                         let samples = match samples {
                             MergeSamples::Batch(batch) => batch,
-                            MergeSamples::Key(_) => Err(invalid("unexpected discovery key"))?,
                             MergeSamples::FloatPut { id, block } => {
                                 let ordinal = candidates[range.clone()]
                                     .binary_search_by(|candidate| candidate.key.cmp(&id))
@@ -1288,7 +1247,6 @@ pub(crate) async fn compact_samples(
             metadata.partition_expr.as_deref(),
             file.meta_ref().partition_expr.as_deref(),
         )?
-        .and_then(|rule| sample_partition_rule(&rule, metadata))
         .map(|rule| SamplePartitionFilter::try_new(&rule, metadata))
         .transpose()?;
         let reader = narthex::open_samples(context, file).await?;
@@ -1567,41 +1525,6 @@ fn sample_projection(
         })
         .map(|(_, field)| field.name().clone())
         .collect()
-}
-
-/// Queries evaluate the full rule using labels from the series index. Compaction
-/// only reads samples, so drop ordinary tag predicates and publish only the
-/// constraints we enforce. An unavailable OR branch can match any row.
-pub(crate) fn sample_partition_rule(
-    rule: &partition::expr::PartitionExpr,
-    metadata: &store_api::metadata::RegionMetadata,
-) -> Option<partition::expr::PartitionExpr> {
-    use partition::expr::{Operand, PartitionExpr, RestrictedOp};
-    if matches!(rule.op, RestrictedOp::And | RestrictedOp::Or)
-        && let (Operand::Expr(left), Operand::Expr(right)) = (&*rule.lhs, &*rule.rhs)
-    {
-        let left = sample_partition_rule(left, metadata);
-        let right = sample_partition_rule(right, metadata);
-        return match (left, right) {
-            (Some(l), Some(r)) => Some(PartitionExpr::new(
-                Operand::Expr(l),
-                rule.op.clone(),
-                Operand::Expr(r),
-            )),
-            (l, r) if rule.op == RestrictedOp::And => l.or(r),
-            _ => None,
-        };
-    }
-    let mut names = HashSet::new();
-    rule.collect_column_names(&mut names);
-    let needs_labels = names.iter().any(|name| {
-        metadata.column_by_name(name).is_some_and(|c| {
-            c.semantic_type == SemanticType::Tag
-                && c.column_id != ReservedColumnId::table_id()
-                && c.column_id != ReservedColumnId::tsid()
-        })
-    });
-    (!needs_labels).then(|| rule.clone())
 }
 
 /// Returns a partition rule only when metrics rows need filtering for this owner.
