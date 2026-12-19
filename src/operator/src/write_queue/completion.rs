@@ -374,6 +374,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_wait_observes_on_time_settlement_after_deadline() {
+        let budget = MemoryBudget::new(u64::MAX, 4);
+        let (entry, handle) = completion_entry(&budget);
+
+        let now = Instant::now();
+        let settled_at = now
+            .checked_sub(Duration::from_secs(2))
+            .expect("test instant should have sufficient history");
+        let deadline = now
+            .checked_sub(Duration::from_secs(1))
+            .expect("test instant should have sufficient history");
+
+        entry
+            .settle_at(FinalSettlement::Applied, settled_at)
+            .expect("entry is unpublished");
+
+        assert_eq!(
+            handle.wait(deadline).await,
+            CompletionWait::Settled(FinalSettlement::Applied)
+        );
+    }
+
+    #[tokio::test]
     async fn test_wait_times_out_for_settlement_published_at_or_after_deadline() {
         let budget = MemoryBudget::new(u64::MAX, 8);
         let deadline = Instant::now() + Duration::from_secs(60);
