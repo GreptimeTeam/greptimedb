@@ -12,15 +12,15 @@ again. A row written after its chunk was exported, with a timestamp inside that
 chunk, is never exported.
 
 This RFC adds an incremental mode to `export-v2 create`. Each run finds the time
-ranges that were written since the previous run and exports the chunks that
-intersect them again, in full, replacing the old chunks. Detection uses the
-per-region flushed sequence and the SST file metadata that the server already
-exposes over SQL, so the mode needs no server change. It works for every Mito
-table type, including append-mode tables and Metric tables in the default and
-the packed layout.
+ranges that were written since the previous run and exports the tables written
+there again, for every chunk that intersects those ranges. The snapshot changes
+in one step when the run completes. Detection uses the per-region flushed
+sequence and the SST file metadata that the server already exposes over SQL, so
+the mode needs no server change. It works for every Mito table type, including
+append-mode tables and Metric tables in the default and the packed layout.
 
-Sequences are used only to decide which time ranges changed. The unit of export
-remains the time chunk, and data is still restored by `COPY DATABASE FROM`.
+Sequences are used only to decide which time ranges changed. Data is still
+exported by time range and restored by `COPY DATABASE FROM`.
 
 Incremental snapshots use `manifest.version = 3`. Importers that know version 3
 read versions 1, 2 and 3. Older importers, and older exporters resuming a
@@ -47,27 +47,31 @@ a fixed trailing window does not close the gap.
   [What the argument assumes](#what-the-argument-assumes), and it excludes a row
   that becomes readable again through a removal, as described under Non-goals.
 - Each run extends the range to the run's end time. Besides the chunks of the
-  added range, a run exports again only the existing chunks whose time ranges
-  were written since the previous run, at the granularity of SST file time
-  ranges. The data a run exports therefore follows those writes, not the size
-  of the snapshot. Table changes are the exception; see [Cost](#cost).
+  added range, a run exports again only the tables and existing chunks whose
+  time ranges were written since the previous run, at the granularity of SST
+  file time ranges. The data a run exports therefore follows those writes, not
+  the size of the snapshot. Table changes are the exception; see [Cost](#cost).
+- A run does not lose data of a table that it has no reason to export again,
+  even if that data has expired at the source or the table was dropped there.
 - All Mito table types are covered: last-row and last-non-null tables,
   append-mode tables, and Metric tables in both layouts.
 - No server change is required. The CLI keeps talking SQL over HTTP. What only
   a server change can guarantee is listed in
   [Decisions still requiring implementation review](#decisions-still-requiring-implementation-review).
-- A snapshot can be imported after any completed run and after an interrupted
-  run, with the limits stated in [Run lifecycle](#run-lifecycle-and-interruption).
+- Once a first run has completed, the snapshot always holds the state of its
+  last completed run. A later run that is in progress, is interrupted, or never
+  finishes because the source is lost does not affect it.
 
 ## Non-goals
 
 - Row-level change capture. See [Rationale and alternatives](#rationale-and-alternatives).
-- Propagating removals. A chunk that is exported again is rebuilt from the
-  merged view, so deletes visible at that time are reflected. Nothing triggers
-  that export when a removal leaves no file behind: TTL expiry, `TRUNCATE`, and
-  a delete whose tombstone was flushed and compacted away between two runs such
-  that no remaining file covers the deleted timestamps. A dropped table likewise
-  stays in the snapshot with the data of the chunks that are not exported again.
+- Propagating removals. When a table is exported again for a chunk, its data in
+  that chunk is rebuilt from what the source returns, so deletes visible at that
+  time are reflected, and rows of that table that have expired there are lost
+  from the snapshot. Nothing triggers that export when a removal leaves no file
+  behind: TTL expiry, `TRUNCATE`, and a delete whose tombstone was flushed and
+  compacted away between two runs such that no remaining file covers the deleted
+  timestamps. A dropped table likewise stays in the snapshot with its data.
   A removal can also reveal a row: when a file that holds only delete tombstones
   is removed while the file with the deleted row remains, the row is readable
   again, and detection does not see it. Dropping a column and adding a column of
@@ -95,9 +99,11 @@ The first run creates the snapshot and exports every chunk from `--start-time`
 to the end of the range. Each later run of the same command:
 
 1. extends the range to the new end and exports the chunks of the added range;
-2. exports again every existing chunk whose time range was written since the
-   previous run;
-3. replaces each such chunk in the manifest and deletes its old files.
+2. finds the existing chunks whose time range was written since the previous run
+   and exports the tables that were written there again;
+3. replaces each such chunk by a new one that holds the new data of those tables
+   and the unchanged data of all others, and publishes all changes together when
+   everything is exported.
 
 Rules for the flags:
 
@@ -124,8 +130,12 @@ Rules for the flags:
 - Running `--incremental` against a snapshot that was created without it is
   rejected. Such a snapshot cannot be converted.
 
-Each run reports the number of chunks it exported again and the tables that
-caused it (for a dirty Metric physical region, the physical table name).
+Before the first `COPY`, each run prints its plan: the number of chunks in the
+added range, and the number of existing chunks to export again by reason (late
+writes, a table definition change, a rename, or an `append_mode` change) with
+the tables that cause it. For a dirty Metric physical region it names the
+physical table. A run that extends its plan while it exports prints the
+addition. The same numbers are reported when the run completes.
 
 # Reference-level explanation
 
@@ -142,7 +152,11 @@ caused it (for a dirty Metric physical region, the physical table name).
 - **Open chunk**: the last chunk of the snapshot when its end is the end of the
   range and not a grid boundary.
 - **Pending run**: a run whose plan is recorded in the manifest and that has not
-  committed its watermarks yet.
+  been published yet.
+- **Publish**: the single manifest write that completes a run. It switches the
+  snapshot to the chunks, the DDL and the watermarks of that run.
+- **Carried over**: the data of a table in a replaced chunk is copied from the
+  old chunk into the new one instead of being exported from the source.
 
 ## Overview
 
@@ -155,13 +169,14 @@ is one hour wide. The previous run ended at 03:00 and this run ends at 04:00.
 - Files A, B and C have a sequence at or below `W(r)`. Their rows were exported
   by an earlier run.
 - File E has a sequence above `W(r)`, so its time range is a dirty range. It
-  lies in chunk 2, which is exported again in full and replaced.
+  lies in chunk 2. The table is exported again for that chunk in full, and the
+  chunk is replaced.
 - File D is also above `W(r)`. Its chunk belongs to the added range and is
   exported in any case.
 - Chunks 1 and 3 intersect no dirty range. They are kept and not read.
 - Rows in a memtable belong to no file yet. A later run finds them once they
   are flushed.
-- When the run completes, `F(r)` is stored as the watermark of the next run.
+- When the run is published, `F(r)` is stored as the watermark of the next run.
 
 A run performs these steps. [Detection](#detection) and
 [Run lifecycle](#run-lifecycle-and-interruption) give the rules.
@@ -177,19 +192,19 @@ sequenceDiagram
     C->>S: ssts_manifest, giving the time range and sequence of each file
     C->>S: region_info again, to check the leader did not change
     C->>S: region_peers, for the regions of each table
-    Note over C: dirty files = sequence above W(r) or NULL, and not in K(r)<br/>plan = added range + dirty chunks + non-additive DDL chunks
-    C->>O: stage merged schema files under schema/pending/
+    Note over C: dirty files = sequence above W(r) or NULL, and not in K(r)<br/>plan = added range + dirty tables of dirty chunks + incompatible DDL changes
+    C->>O: merged schema files in a new schema directory
     C->>O: manifest, record the plan as pending
-    C->>O: copy staged schema files into schema/
     loop each planned chunk
-        C->>S: COPY DATABASE with START_TIME and END_TIME
+        C->>S: COPY the planned tables with START_TIME and END_TIME
         S->>O: data files in a new chunk directory
-        C->>O: schema files, add new tables and columns, if any
-        C->>O: manifest, add the new chunk and remove the replaced one
-        C->>O: delete the directory of the replaced chunk
+        C->>O: copy the data of all other tables from the replaced chunk
+        C->>S: current definitions of the exported tables
+        Note over C: on a change, update the new schema files<br/>and extend the plan if kept data no longer fits
+        C->>O: manifest, record the chunk as exported in pending
     end
-    C->>O: manifest, store F(r) as W(r), new range end, clear pending
-    C->>O: delete schema/pending/
+    C->>O: publish: one manifest write switches chunks, schema directory, range end and W(r)
+    C->>O: delete replaced chunk directories and the old schema directory
 ```
 
 ## Server interfaces used
@@ -227,13 +242,13 @@ read from `information_schema.region_peers` for that table.
 A Metric logical table has no Mito region. Its `region_peers` rows combine the
 logical table id with physical region numbers and must not be used as Mito
 region ids. Because a Metric logical table's physical table always lives in the
-same schema, and a dirty range already re-exports the chunk for every schema,
-the CLI puts every Metric physical table of each snapshot schema in scope
-directly (enumerated the same way as during schema export) instead of resolving
-`on_physical_table` from logical tables. The Mito data region of each physical
-table has the same table id and region sequence with `region_group = 0`.
-Metadata regions are ignored. The data regions are taken from the
-`region_peers` rows of the physical table.
+same schema, and a dirty range of a physical table counts for all of its logical
+tables, the CLI puts every Metric physical table of each snapshot schema in
+scope directly (enumerated the same way as during schema export) instead of
+resolving `on_physical_table` from logical tables. The Mito data region of each
+physical table has the same table id and region sequence with
+`region_group = 0`. Metadata regions are ignored. The data regions are taken
+from the `region_peers` rows of the physical table.
 
 ## Detection
 
@@ -294,9 +309,9 @@ a table that is repartitioned and not written afterwards would be exported again
 by every run.
 
 Rows still in a memtable are not detected by this run. They are exported anyway
-if their chunk is exported for another reason; otherwise a later run detects
-them after they are flushed. Running `ADMIN FLUSH_TABLE` before a run shortens
-that delay but is not required for correctness.
+if their table is exported for that chunk for another reason; otherwise a later
+run detects them after they are flushed. Running `ADMIN FLUSH_TABLE` before a
+run shortens that delay but is not required for correctness.
 
 ## Why no write is missed
 
@@ -370,9 +385,9 @@ The argument assumes that an export scan that succeeds returns the rows of
 every listed file as the table holds them, for every scan of a run, including
 the scans of a pending run that is resumed later. The CLI cannot verify this
 over SQL. Plain Export V2 relies on the same assumption, where a violation gives
-one incomplete snapshot. Here a missed row stays missed until its chunk is
-exported again for another reason, because its file is at or below the
-watermark, or known, from then on. Two things are known to break the
+one incomplete snapshot. Here a missed row stays missed until its table is
+exported again for that chunk for another reason, because its file is at or
+below the watermark, or known, from then on. Two things are known to break the
 assumption:
 
 - **A scan answered by an older copy of a region.** Detection asks every
@@ -411,10 +426,12 @@ creating it again with `--force`, which deletes it first.
 | Files admitted by a region edit into a region that is not flushed afterwards | They stay above the watermark and are in `K(r)` after the first run that lists them as visible |
 | A node that lost the region still has it open and answers scans from its older state | Not detected; see [What the argument assumes](#what-the-argument-assumes) |
 | A table is repartitioned or renamed while a run exports it | Not detected; it must not happen during a run |
-| A table is created, or gains columns, while a run exports it | The DDL gets its current definition before a chunk holding its data commits |
-| A table changes in any other way, or is dropped and created again incompatibly, while a run exports it | The DDL keeps the staged definition; import can fail or drop columns on the chunks holding new data until the next run exports them again |
+| A table is created or altered, or is dropped and created again, while a run exports it | The DDL of the run follows the current definition before the run is published, and data that no longer fits it is exported again in the same run |
+| The source is lost, or the run is interrupted, before the run is published | The snapshot stays in the state of the last completed run |
 | The `append_mode` of a table changes | The region is treated as having no watermark and no known files |
-| A table drops or retypes a column, changes engine/role, is recreated incompatibly, or has its dropped name reused by a view | Every existing `Completed` chunk that holds data for the affected table(s) is exported again; purely additive `ADD COLUMN` (nullable or with a `DEFAULT`) keeps existing chunks |
+| A table drops a column | Kept files stay importable. The dropped name is recorded |
+| A column is added under a recorded dropped name, a column is retyped, or the table changes engine or role or is recreated incompatibly | The table is exported again for every existing chunk that holds its data |
+| Rows of a table have expired or the table was dropped at the source, and its chunk is replaced because of another table | Its data is carried over from the replaced chunk |
 | Staging files listed with `visible = false` | Counted like any other file; the files admitted later get a sequence above the watermark |
 | Files written before `FileMeta.sequence` existed (releases before v0.12.0) | Dirty once; each compaction that includes one produces a new `NULL` file that is dirty once |
 | Repartition creates regions | No watermark, so all of their files are dirty |
@@ -423,21 +440,44 @@ creating it again with `--force`, which deletes it first.
 
 ## Tables that appear, disappear or change
 
-A chunk that is not replaced keeps the files of the run that exported it, so
-the DDL of the snapshot must keep describing every table that any chunk holds.
-The rule is that the DDL only grows: each run writes the current definition of
-every table that exists, and keeps the last exported definition of every table
-that no longer does, unless that retained definition can no longer be created
-beside the live definitions (for example, when a live `VIEW` reuses a dropped
-table's name, or transitively when a retained Metric logical table references a
-dropped physical table whose name is now used by an ordinary table or view). In
-such a conflict, the run plans every existing `Completed` chunk that holds data
-for the affected dropped table(s) and omits those conflicting definitions from
-the merged DDL. The CLI merges by table name, parsing the previous DDL files the
-way the importer does, and emits each schema's DDL strictly in dependency order:
+Kept chunks and carried-over data come from earlier runs, so the DDL of the
+snapshot must keep describing every table that any chunk holds. The rule is that
+the DDL only grows: each run writes the current definition of every table that
+exists, and keeps the last exported definition of every table that no longer
+does, unless that retained definition can no longer be created beside the live
+definitions (for example, when a live `VIEW` reuses a dropped table's name, or
+transitively when a retained Metric logical table references a dropped physical
+table whose name is now used by an ordinary table or view). In such a conflict,
+the run omits the conflicting definitions from the merged DDL and replaces every
+existing `Completed` chunk that holds data of those tables by one without it.
+The CLI merges by table name, parsing the previous DDL files the way the
+importer does, and emits each schema's DDL strictly in dependency order:
 `CREATE DATABASE`, all Metric physical tables (live and retained dropped), all
 other base tables (live and retained dropped), and latest views. Views hold no
 data and are taken from the latest run only.
+
+A definition change is **compatible** when data exported under the old
+definition still imports correctly under the new one:
+
+- the table's `ENGINE` and role (ordinary table, Metric logical table, or Metric
+  physical table) and the name of its `TIME INDEX` column are unchanged;
+- every column that both definitions have keeps its data type and has not
+  tightened from nullable to `NOT NULL`;
+- every new column is nullable or has a `DEFAULT` (including new `PRIMARY KEY` /
+  Metric tag columns), and its name is not a recorded dropped column of the
+  table.
+
+Columns may be missing from the new definition. Import matches columns by name
+and ignores a file column that the table lacks. A dropped column is a problem
+only when its name is used again, because old files would then fill the new
+column with the old values or fail to import. The incremental state therefore
+records the dropped column names of each table, and adding a column under such a
+name is an incompatible change. The record of a name is removed when the run
+that exports the table again for all chunks is published.
+
+After an incompatible change, the run exports the table again for every existing
+`Completed` chunk that holds its data. Other tables of those chunks are carried
+over.
 
 The incremental state records, for each region of an ordinary table, the schema
 and table name it was exported under.
@@ -445,37 +485,46 @@ and table name it was exported under.
 - **Created table.** Its regions have no watermark, so every file of the table
   is dirty and the chunks that hold its data are exported. Chunks that are kept
   have no file for it, which is valid: it had no data there.
-- **Table created or altered during a run.** `COPY DATABASE` enumerates the
-  tables of a schema and reads their definitions when it runs, so a chunk can
-  hold a table that was created after the DDL was staged, or columns that a
-  table gained since then, most often a Metric logical table that gained a
-  label. Before a chunk commits, the CLI fetches the current definition of
-  every table that the chunk holds and compares it with the staged DDL:
+- **Table created or altered during a run.** `COPY` reads the definition of a
+  table when it runs, and `COPY DATABASE` also enumerates the tables of the
+  schema then. A chunk can therefore hold a table that was created, or data
+  written under a definition that changed, after the DDL of the run was staged.
+  Most often a Metric logical table gained a label. After a chunk is exported,
+  the CLI fetches the current definition of every table that was exported for it
+  and compares it with the staged DDL:
   - A table that the staged DDL lacks is added. If the table has been dropped
     by then, the export is retried under a new id. Its regions were not in
     scope for the run, so the next run finds them without a watermark and
     exports all of their files.
-  - A table whose current definition is a purely additive change over the
-    staged one, as defined under **Column changes** below, gets the current
-    definition. Every chunk written before holds a subset of its columns and
-    stays importable.
-  - Any other change, including a table dropped and created again with
-    incompatible columns, keeps the staged definition. Until the next run
-    detects the change and exports the affected chunks again, import can fail
-    on the chunks that hold data written under the new definition, or drop the
-    columns that the staged definition lacks.
+  - After a compatible change, the staged DDL takes the current definition.
+    Data exported before it stays importable.
+  - After an incompatible change, the plan is extended and the staged DDL then
+    takes the current definition. The table is exported again for every chunk
+    that holds its data: existing chunks, chunks that this run has exported or
+    is exporting, and the chunk just compared. An export that started before the
+    staged DDL changed can hold data of either definition.
+  - If a table has been dropped before it could be exported again after an
+    incompatible change, its old data no longer fits the staged DDL and cannot
+    be replaced. The CLI discards the pending run and plans a new one, which
+    treats the table as dropped. The snapshot is not affected.
 
-  The physical table of a Metric logical table that the chunk holds is compared
-  the same way. The CLI writes these changes to the staged schema files in
-  dependency order and copies those to `schema/` before the commit.
+  The physical table of a Metric logical table that was exported is compared the
+  same way. The CLI first writes the extended plan and newly dropped column
+  names to `pending`, then the staged schema files in dependency order, and only
+  then records the chunk as exported or exports it again. If it is interrupted
+  in between, the resumed run exports the chunk again and compares again. A run
+  is published only when no planned chunk is left, so the DDL and the chunks of
+  a published snapshot always fit together. A definition that changes twice
+  between an export and the comparison that follows it can hide the first
+  change; the CLI does not detect that.
 - **Dropped table.** Its definition stays in the DDL and its data stays in the
-  chunks that are kept. A chunk that is exported again no longer contains it.
+  snapshot. A chunk that is replaced because of another table carries it over.
 - **Renamed table.** A rename keeps the table id and region ids, but the
   recorded name no longer matches, so the regions are treated as having no
   watermark and no known files, and the whole history is exported under the new
-  name. The old name stays as a dropped table. A Metric physical table owns no
-  chunk files, so its recorded name is not compared; a Metric logical table
-  cannot be renamed.
+  name. The old name stays as a dropped table, with the data it had. A Metric
+  physical table owns no chunk files, so its recorded name is not compared; a
+  Metric logical table cannot be renamed.
 - **Changed `append_mode`.** `ALTER TABLE ... SET 'append_mode' = 'true'`, the
   only direction allowed, makes rows readable that deduplication hid before,
   and no existing file changes. It is the only option settable by `ALTER TABLE`
@@ -490,43 +539,25 @@ and table name it was exported under.
   repartition while a run exports, see
   [What the argument assumes](#what-the-argument-assumes).
 - **Table dropped and created again under the same name.** The new table has
-  new region ids and no watermark. When its definition is a purely additive
-  change over the table's previous DDL in the snapshot (as defined under
-  **Column changes** below), chunks that are kept still hold rows of the old
-  table under that name, which is a removal that is not propagated. Otherwise —
-  including when an ordinary or logical table is recreated as a Metric physical
-  table, or when columns conflict (such as a new `NOT NULL` column without a
-  `DEFAULT`, an incompatible shared column type, a renamed `TIME INDEX` column,
-  or disjoint columns) — every existing `Completed` chunk that holds data for
-  that table is exported again so that `COPY DATABASE FROM` and packed import do
-  not fail on old files.
-- **Column changes.** Kept chunks hold files written with the earlier columns.
-  `COPY DATABASE FROM` accepts older Parquet files after `ADD COLUMN`
-  (nullable, `DEFAULT`, `NOT NULL DEFAULT`, or `PRIMARY KEY` with `DEFAULT`),
-  after `DROP COLUMN` alone, and after supported `MODIFY COLUMN` casts, but
-  fails when a dropped column name is later added back with a non-castable type
-  or when a dropped-and-recreated table has incompatible columns. Because the
-  snapshot's merged DDL keeps only the latest definition of each existing table
-  and does not record dropped columns across runs, the CLI compares each
-  existing table's current DDL with its previous DDL in `schema/` during
-  detection. Kept chunks are left untouched only when the change is purely
-  additive: the table's `ENGINE` and role (ordinary table, Metric logical table,
-  or Metric physical table) are unchanged, every column in the previous DDL
-  still exists with the same data type and has not tightened from nullable to
-  `NOT NULL`, the `TIME INDEX` column name is unchanged, and every newly added
-  column is nullable or has a `DEFAULT` (including new `PRIMARY KEY` / Metric
-  tag columns with a `DEFAULT`). For any other change (`DROP COLUMN`,
-  `MODIFY COLUMN`, engine/role change, or an incompatible recreation), the run
-  plans every existing `Completed` chunk that holds data for that table — in the
-  default layout, chunks whose `files` include a data file for that table
-  (mapping each file path back to a table name the way `COPY DATABASE FROM`
+  new region ids and no watermark. When the change from the previous definition
+  is compatible, chunks for which the table is not exported again still hold
+  rows of the old table under that name, which is a removal that is not
+  propagated. Otherwise, for example when an ordinary or logical table is
+  recreated as a Metric physical table, or with a new `NOT NULL` column without
+  a `DEFAULT`, an incompatible shared column type, or a renamed `TIME INDEX`
+  column, the rule for incompatible changes applies. A table that became a
+  Metric physical table has no data files of its own, so its old data is left
+  out of the new chunks.
+- **Column changes.** During detection, the CLI compares the current DDL of each
+  existing table with its DDL in the snapshot and applies the rules above.
+  `ADD COLUMN` (nullable or with a `DEFAULT`) and `DROP COLUMN` are compatible
+  and export nothing again. `MODIFY COLUMN` is treated as incompatible even
+  where import could cast the old values. To find the chunks that hold data of a
+  table, the CLI uses the `files` of each `Completed` chunk in the default
+  layout, mapping a file path back to a table name the way `COPY DATABASE FROM`
   does: percent-decoding the basename on remote object-store schemes, keeping
-  the literal basename on `file://`, and stripping the known format suffix; or,
-  if a file name cannot be mapped, every `Completed` chunk with files for that
-  schema); in the packed layout, chunks whose pack index names the table (or
-  every `Completed` chunk with files for that schema). This keeps every kept
-  file's columns a type-matching subset of the current DDL without extra
-  manifest state.
+  the literal basename on `file://`, and stripping the known format suffix. In
+  the packed layout it uses the pack index.
 
 ## Planning a run
 
@@ -536,58 +567,78 @@ are clipped to `[start, E)`.
 
 A run with range end `E` and previous end `E0` plans:
 
-- the open chunk `[g, E0)`, if there is one, replaced by `[g, min(g + window, E))`;
+- the open chunk `[g, E0)`, if there is one, replaced by `[g, min(g + window, E))`
+  for all tables;
 - every grid chunk from the first boundary at or after `E0` up to `E`, the last
-  one clamped to `E`;
-- every other existing chunk that intersects a dirty range;
-- every existing `Completed` chunk that holds data for a table whose DDL changed
-  non-additively or whose retained dropped DDL was evicted by a conflict, as
-  described in
-  [Tables that appear, disappear or change](#tables-that-appear-disappear-or-change).
+  one clamped to `E`, for all tables;
+- every other existing chunk that intersects a dirty range, for the tables with
+  such a range there;
+- every existing `Completed` chunk that holds data of a table whose definition
+  changed incompatibly, for that table;
+- every existing `Completed` chunk that holds data of a table whose retained
+  definition was omitted because of a conflict, to leave that data out.
 
 With `E == E0` the first two items do not apply, and an open chunk is treated
 in the third item like every other existing chunk. The first run has no previous
 end, so every chunk of `[start, E)` is planned. Chunk time ranges stay
 contiguous and non-overlapping after every replacement.
 
-A chunk covers all schemas of the snapshot, so a dirty range from one table
-causes that time range to be exported again for every schema.
+The plan records which tables are exported for each chunk. A dirty range of a
+Metric physical table counts for all logical tables on it. A chunk that is
+planned for several reasons is exported once, for the union of their tables. A
+table that the replaced chunk holds and that is not exported for it is carried
+over, unless the plan leaves its data out. This includes every table that no
+longer exists at the source, also in the open chunk and when the table is
+dropped after planning.
 
 ## Replacing a chunk
 
-A chunk that is exported again gets a new chunk id and is written to its own
+A replaced chunk gets a new chunk id, and its successor is written to its own
 directory, `data/<schema>/<new_id>/`. Ids come from a counter stored in the
-manifest and are never reused. A planned chunk gets its id when the plan is
-recorded. A packed export keeps writing the objects it has started after the
-request is dropped, so an attempt must not write into the directory of an
-earlier one. A resumed run
-therefore gives every chunk that is not committed a new id, in one manifest
-write before it exports any, and a retry of a failed export takes a new id the
-same way. When the export of the new chunk is complete, a
-single manifest write adds the new chunk and removes the chunk it replaces. In
-the default layout the new chunk is `Completed` when any data file is produced,
-or `Skipped` when none is (for Parquet, `COPY DATABASE TO` writes a zero-row
-file for every base table, so a chunk is `Skipped` only when no base table
-exists; CSV/JSON omit empty files). In the packed layout it is always
-`Completed`, because a pack index with zero-row streams is always written. The
-directory of the replaced chunk is deleted afterwards.
+manifest and are never reused. A planned chunk gets its id when it enters the
+plan. A packed export keeps writing the objects it has started after the request
+is dropped, so an attempt must not write into the directory of an earlier one. A
+resumed run therefore gives every chunk that is not recorded as exported a new
+id, in one manifest write before it exports any, and a retry of a failed export
+takes a new id the same way.
 
-A reader therefore sees either the old chunk or the new one. Writing to a new
-directory also avoids overwriting files in place, which would leave files of
-dropped tables behind and, in the packed layout, would require emptying a
-completed chunk before rewriting it.
+The new directory of a schema is filled as follows:
 
-This relies on rewrites of existing objects being atomic, for the manifest and
-for the schema files. A single `PUT` is atomic on the supported object stores.
-The local file backend currently writes in place; for incremental snapshots it
-must write to a temporary file and rename.
+- **No data is carried over**: one `COPY DATABASE`, as today. This is the case
+  for the chunks of the added range.
+- **Default layout**: the exported tables are written by one `COPY TABLE` each,
+  with `START_TIME` and `END_TIME` and the file name that `COPY DATABASE` gives
+  the table, or by one `COPY DATABASE` when every table that exists is exported.
+  The files of all other tables are copied from the replaced chunk.
+- **Packed layout**: no SQL exports a subset of the tables into packs, so the
+  whole schema is exported into a directory with an id of its own. Each table is
+  an independent byte range of an object. The CLI writes the new chunk from the
+  ranges of the exported tables in that directory and the ranges of the
+  carried-over tables in the replaced chunk, with one pack index, and then
+  deletes that directory.
+- **No table is exported**: the files of the schema are copied as they are.
+
+In the default layout the new chunk is `Completed` when it holds any data file,
+or `Skipped` when it holds none (for Parquet, `COPY DATABASE TO` writes a
+zero-row file for every base table, so a chunk is `Skipped` only when no base
+table exists; CSV/JSON omit empty files). In the packed layout it is always
+`Completed`, because a pack index with zero-row streams is always written.
+
+An exported chunk is recorded in `pending`. The snapshot keeps the replaced
+chunk until the run is published, and the directory of the replaced chunk is
+deleted after that. A reader therefore sees either the state before the run or
+the state after it, never a mixture of chunks or a DDL that does not match them.
+
+This relies on rewrites of the manifest being atomic. A single `PUT` is atomic
+on the supported object stores. The local file backend currently writes in
+place; for incremental snapshots it must write to a temporary file and rename.
 
 Chunk ids stop being contiguous and stop following time order. Import schedules
 tasks by chunk id and does not depend on either.
 
-The storage layer needs two operations it does not have today: delete all
-objects under a chunk prefix regardless of file names, and list the chunk
-directories of a schema. Together they delete the directories of replaced
+The storage layer needs operations it does not have today: delete all objects
+under a chunk prefix regardless of file names, list the chunk directories of a
+schema, and copy an object. The first two delete the directories of replaced
 chunks and of interrupted attempts.
 
 ## Manifest
@@ -596,8 +647,8 @@ Incremental snapshots use `manifest.version = 3`. `data_layout` is absent for
 the default layout and `metric-parquet-packs` for the packed layout. The
 existing rule that a required decoding or integrity feature must change the
 manifest version applies: version 3 changes how the packed index is checked
-against the DDL, and it carries state that a tool must not drop when it rewrites
-the manifest.
+against the DDL and where the schema files are, and it carries state that a tool
+must not drop when it rewrites the manifest.
 
 | Tool and snapshot | Behavior |
 | --- | --- |
@@ -608,22 +659,20 @@ the manifest.
 
 Code that keys off the version today must change with it: `validate_layout`
 gains the two version-3 layouts and applies the version-2 structural checks to
-them, with two version-3 rules for pending runs: `chunks` may be empty when
-`incremental.pending` is present with non-empty `pending.chunks` (an interrupted
-first run before any chunk commits), and `time_range.end` may be absent while
-`incremental.pending` is present. `pending.chunks` itself may be empty (for
-example on a no-op run with `E == E0`, or between the last chunk commit and step
-6). `from_json` requires the `chunks` and `files` arrays for version 3 too, and
-`is_packed()` must test `data_layout`, since version no longer implies the
-layout. `is_complete()` and `export-v2 list` treat a version-3 snapshot with
-`pending != null` as incomplete. For version-3 snapshots the resume validation
-against a freshly generated chunk plan and the early return on a complete
-manifest are replaced by the rules of this RFC.
+them. Until the first run is published, `chunks` is empty and `time_range.end`
+and `schema_id` are absent, which is valid only while `incremental.pending` is
+present. `from_json` requires the `chunks` and `files` arrays for version 3 too,
+and `is_packed()` must test `data_layout`, since version no longer implies the
+layout. `is_complete()` is true for a version-3 snapshot once a run has been
+published, and `export-v2 list` shows a pending run next to it. For version-3
+snapshots the resume validation against a freshly generated chunk plan and the
+early return on a complete manifest are replaced by the rules of this RFC.
 
 ```json
 {
   "version": 3,
   "time_range": { "start": "2026-11-01T00:00:00Z", "end": "2026-11-26T10:00:00Z" },
+  "schema_id": 41,
   "chunks": [ "..." ],
   "incremental": {
     "chunk_time_window_secs": 3600,
@@ -637,11 +686,22 @@ manifest are replaced by the rules of this RFC.
         "known_files": []
       }
     },
+    "dropped_columns": { "public": { "cpu": ["usage_steal"] } },
     "pending": {
       "range_end": "2026-11-26T11:00:00Z",
-      "regions": { "...": "same shape as above, the state to commit" },
+      "schema_id": 42,
+      "regions": { "...": "same shape as above, the state to publish" },
+      "dropped_columns": { "...": "same shape as above, the state to publish" },
       "chunks": [
-        { "id": 612, "time_range": { "start": "...", "end": "..." }, "replaces": [588] },
+        {
+          "id": 612,
+          "time_range": { "start": "...", "end": "..." },
+          "replaces": [588],
+          "carry_over_from": 588,
+          "tables": { "public": ["cpu"] },
+          "status": "completed",
+          "files": [ "..." ]
+        },
         { "id": 613, "time_range": { "start": "...", "end": "..." }, "replaces": [] }
       ]
     }
@@ -649,75 +709,76 @@ manifest are replaced by the rules of this RFC.
 }
 ```
 
-`chunks` only ever contains `Completed` and `Skipped` chunks; chunks being
-exported live in `pending`. `regions` is keyed by region id; `schema` and
-`table` are recorded for regions of ordinary tables. `pending.regions` holds the
-state to commit for every region in scope. For a region whose listing was empty
-that is its unchanged entry, or no entry when it had none or when its recorded
-name or `append_mode` no longer matches. The `id` of a pending chunk is the id
-of its latest export attempt. `pending` is `null` between runs.
+`chunks` is the published chunk list and only ever contains `Completed` and
+`Skipped` chunks. The schema files of a version-3 snapshot are in
+`schema/<schema_id>/`, with the same names as before below it. `schema_id` grows
+by one with each run. `regions` is keyed by region id; `schema` and `table` are
+recorded for regions of ordinary tables. `dropped_columns` holds the recorded
+dropped column names by schema and table.
+
+`pending` holds what the run will publish and is `null` between runs.
+`pending.regions` holds the state of every region in scope. For a region whose
+listing was empty that is its unchanged entry, or no entry when it had none or
+when its recorded name or `append_mode` no longer matches. `pending.chunks`
+holds the planned chunks: `tables` lists the tables to export and is absent when
+all are exported, and a Metric physical table stands for all logical tables on
+it. `carry_over_from` is the chunk whose data is carried over: the replaced
+chunk, or an earlier export of the same chunk by this run. `status` and `files`
+are present once the chunk is exported. The `id` of a chunk that is not exported
+yet is the id of its latest export attempt.
 
 ## Run lifecycle and interruption
 
 1. Read the manifest and validate the CLI flags against it. If `pending` is
    present and an explicit `--end-time` is earlier than `pending.range_end`,
-   fail before modifying the snapshot. Otherwise, if `pending` is present,
-   continue at step 4 with the recorded plan and ignore `--end-time`.
-2. Run detection and planning, including fetching current table DDLs and
-   comparing them with the snapshot's previous `schema/` files. Clear any
-   leftover `schema/pending/` directory, then write the merged schema files
-   (`schemas.json` and `ddl/<schema>.sql`) to `schema/pending/`.
-3. Write `pending` and the advanced `next_chunk_id` in one manifest write.
-4. Copy the staged schema files for `manifest.schemas` (and `schemas.json`)
-   from `schema/pending/` to `schema/`, leaving `schema/pending/` intact so a
-   crash mid-copy is idempotent on resume. Live source DDLs are not fetched
-   again on resume, except for tables created or altered during the run. From
-   here on the DDL describes every table that a kept chunk can hold.
-5. For each planned chunk not yet committed: export it under the id rules of
-   [Replacing a chunk](#replacing-a-chunk), update the DDL for tables that it
-   holds and that were created or altered during the run, as described in
-   [Tables that appear, disappear or change](#tables-that-appear-disappear-or-change),
-   then commit the replacement and remove it from `pending`. Chunks may be
-   exported concurrently under `--chunk-parallelism`; commits are serialized.
-6. Commit the remaining `regions` and the range end, drop the entries of regions
-   that are no longer in scope, and clear `pending`, in one manifest write; then
-   delete `schema/pending/`.
+   fail before modifying the snapshot. Delete the chunk and schema directories
+   that neither the published state nor `pending` refers to. They are left over
+   from an interrupted run or cleanup. If `pending` is present, continue at step
+   4 with the recorded plan and ignore `--end-time`.
+2. Run detection and planning, including fetching the current table DDLs and
+   comparing them with the published schema files. Write the merged schema files
+   (`schemas.json` and `ddl/<schema>.sql`) to `schema/<schema_id + 1>/`.
+3. Write `pending` and the advanced `next_chunk_id` in one manifest write, and
+   print the plan.
+4. For each planned chunk that is not recorded as exported: export and carry
+   over its tables under the rules of [Replacing a chunk](#replacing-a-chunk),
+   then compare the definitions of the exported tables as described in
+   [Tables that appear, disappear or change](#tables-that-appear-disappear-or-change).
+   Then record the chunk as exported in `pending`. Chunks may be exported
+   concurrently under `--chunk-parallelism`; comparisons and manifest writes are
+   serialized.
+5. When no planned chunk is left, publish the run in one manifest write: replace
+   the chunks, set `schema_id`, the range end, `regions` and `dropped_columns`,
+   drop the entries of regions that are no longer in scope, and clear `pending`.
+6. Delete the directories of the replaced chunks and of the previous schema
+   files.
 
 After finishing a pending run, the same invocation starts a new run. The first
-run has no previous DDL baseline to protect, so it writes `schema/` directly
-before writing the initial manifest (preserving the manifest as the commit
-point, as today) and then runs steps 5 and 6 with `time_range.end` unset
-until step 6.
+run follows the same steps from an empty published state.
 
-After the manifest is read, chunk directories that belong neither to `chunks`
-nor to `pending` are deleted; if `pending` is `null`, any leftover
-`schema/pending/` directory is deleted as well. They are left over from an
-interrupted cleanup or staging step.
+A plan extension in step 4 can name a chunk that this run has already exported.
+That chunk returns to the plan under a new id for the affected tables, and its
+other tables are carried over from the earlier export. The directory of the
+earlier export is deleted once the new one is recorded as exported.
 
-A run interrupted before step 3 leaves the snapshot's manifest, `schema/` files,
-and data chunks unchanged (at most a stray `schema/pending/` directory remains,
-which the next run deletes). A run interrupted later is finished by the next
-invocation without detecting again. The plan, the staged schema files, and the
-recorded state are used as they are, which rests on the assumption in
+A run interrupted before step 3 leaves at most a stray schema directory. A run
+interrupted later is finished by the next invocation without detecting again.
+The plan, the staged schema files, the exported chunks, and the recorded state
+are used as they are, which rests on the assumption in
 [What the argument assumes](#what-the-argument-assumes). A run is in progress
-until step 6, so a long interruption extends the time in which tables must not
+until step 5, so a long interruption extends the time in which tables must not
 be repartitioned or renamed.
 
-A snapshot with a pending run can be imported once at least one run has
-completed (`time_range.end` is set and `chunks` is non-empty). If `pending` is
-present on an interrupted first run (before any run has completed), `import-v2`
-rejects it rather than succeeding silently with DDL only. For a later run with
-`pending` present, the snapshot is incomplete: the added range, the dirty
-chunks, and the data of tables created or renamed since the previous run may not
-have been exported yet. If the pending run is replacing chunks after a
-non-additive column change, incompatible table recreation, or DDL conflict with
-a live view or reused physical table name, importing before those chunks are
-replaced can fail against the updated DDL.
+Until step 5 the snapshot holds the state of the last completed run. It can be
+imported in that state while a run is pending, and also if the source is lost
+and the run can never finish. The data that a pending run has exported is not
+available to import before step 5. `import-v2` rejects a snapshot whose first
+run has not completed.
 
 The rule that one snapshot path belongs to one export task at a time still
-applies. `export-v2 verify` reports a pending run (`pending != null`) as an
-incomplete-run error, while recognizing the directories of pending chunks so
-they are not also flagged as unexpected files.
+applies. `export-v2 verify` checks the published state. It reports a pending run
+as a notice, recognizes the directories that belong to it, and fails when no run
+has been published.
 
 ## Packed Metric layout
 
@@ -726,15 +787,14 @@ written to a new directory with its own pack index, so the rules for file paths
 and for the index covering its objects hold unchanged.
 
 Detection works per physical data region. A late row in any logical table makes
-the range dirty for every logical table on that physical table. This adds no
-cost in practice, because a chunk is already exported per schema.
+the range dirty for every logical table on that physical table.
 
 Version 2 requires the table set of every chunk's pack index to equal the table
 set of the DDL. Across runs that cannot hold: a kept chunk lacks the tables
-created after it was written, and a new chunk lacks the tables dropped before it
-was written. Version 3 requires a subset instead; see below. Once a run
-completes, no kept chunk can list a table that the DDL lacks: the DDL drops a
-retained table only when every chunk holding its data is replaced in the same
+created after it was written, and a chunk of the added range lacks the tables
+dropped before it was written. Version 3 requires a subset instead; see below.
+No published chunk can list a table that the published DDL lacks: the DDL drops
+a retained table only when every chunk holding its data is replaced in the same
 run.
 
 ## Import
@@ -747,8 +807,9 @@ differences:
   no data in that chunk. An index that names a table the DDL lacks is still
   rejected, and the index is still validated against its own objects. An index
   that wrongly omits a table is no longer caught by this check.
-- An interrupted first run (`pending` is present and `time_range.end` is unset)
-  is rejected instead of silently running DDL only.
+- The schema files are read from `schema/<schema_id>/`.
+- A snapshot whose first run has not completed is rejected instead of silently
+  running DDL only. A later pending run is ignored.
 - The importer reads the manifest again when data import finishes — before
   deleting the import state file, while still holding its lock — and fails if
   any chunk id the import read is no longer listed in `chunks`; `incremental`,
@@ -790,26 +851,35 @@ do today when the same snapshot is imported twice.
   one schema. A chunk width at least as large as the compaction window of the
   largest tables keeps the number of chunks exported per run small. The per-run
   report makes a poor choice visible.
-- **Schema fan-out.** A dirty range from one table exports that range again for
-  every schema of the snapshot.
+- **Carried-over data.** A dirty range of one table replaces the chunk for every
+  schema of the snapshot. The data of the tables that are not exported again is
+  copied inside the snapshot storage and not read from the source. In the packed
+  layout the CLI reads and writes that data itself, and the source scans the
+  whole schema that holds an exported table.
+- **Storage during a run.** Replaced chunks are deleted only after the run is
+  published. Until then the snapshot needs additional space for the new version
+  of every replaced chunk, including carried-over data. A change that replaces
+  every chunk needs about twice the space of the snapshot.
 - **Table changes.** After a rename or a change of `append_mode`, every file of
-  the table is dirty and every chunk that holds its data is exported again.
-  After a repartition the same holds for the newly admitted files. A purely
-  additive `ADD COLUMN` (nullable or with a `DEFAULT`) re-exports nothing; a
-  `DROP COLUMN`, `MODIFY COLUMN`, engine/role change, incompatible
-  drop-and-recreate, or DDL conflict with a live view exports again every
-  existing `Completed` chunk that holds data for the affected table(s) (for
-  Parquet, where every chunk written after a table's creation contains a file or
-  stream entry for it, every `Completed` chunk since the table was created).
+  the table is dirty, and the table is exported again for every chunk that holds
+  its data. After a repartition the same holds for the newly admitted files.
+  `ADD COLUMN` (nullable or with a `DEFAULT`) and `DROP COLUMN` export nothing
+  again. `MODIFY COLUMN`, adding a column under a dropped name, an engine or
+  role change, and an incompatible drop-and-recreate export the table again for
+  every existing `Completed` chunk that holds its data. For Parquet, where every
+  chunk written after a table's creation contains a file or stream entry for it,
+  these are all chunks since the table was created.
 - **Known files.** `K(r)` is stored in the manifest, one file id per entry. It
   is normally empty or holds the few files flushed while a run was listing.
   After a repartition it can hold every file of the affected regions, until a
   flush raises the watermark above them or compaction replaces them. Files with
   a `NULL` sequence stay in it until compaction replaces them.
-- **Detection queries.** Two `region_info` reads and one `region_peers` read
-  for the whole run, and one `ssts_manifest` read per table. `region_info` is
-  evaluated on every datanode for all of its open regions, and `region_peers`
-  resolves the routes of every table of the catalog.
+- **Queries.** Two `region_info` reads and one `region_peers` read for the whole
+  run, and one `ssts_manifest` read per table. `region_info` is evaluated on
+  every datanode for all of its open regions, and `region_peers` resolves the
+  routes of every table of the catalog. In the default layout, a chunk for which
+  only some tables of a schema are exported takes one `COPY TABLE` request per
+  table instead of one `COPY DATABASE` request.
 
 A prototype measured these costs on a local standalone instance, a debug build
 of `main` at `8aeb7ed4e2`. It wrote one table with one region and five series,
@@ -850,6 +920,11 @@ again.
 - Removals are not propagated, so a restored table can contain rows that the
   source has since expired or truncated, and a restore re-creates tables that
   were dropped at the source.
+- Expired rows are not kept reliably either. When a late write or an
+  incompatible change causes a table to be exported again for a chunk, the rows
+  of that table that have expired at the source are lost from that chunk.
+- A run needs additional storage until it is published, and a long run makes
+  none of its data available for import before that.
 
 # Rationale and alternatives
 
@@ -903,7 +978,24 @@ incremental state, and the packed layout needs a different index check.
 
 ## Overwrite a chunk in place
 
-Rejected for the reasons given in [Replacing a chunk](#replacing-a-chunk).
+Overwriting files leaves files of dropped tables behind, and in the packed
+layout a completed chunk would have to be emptied before it is rewritten. An
+interrupted run would leave a chunk that is neither the old nor the new one.
+
+## Publish each chunk when it is exported
+
+This needs no additional storage beyond one chunk per concurrent export and
+makes new data available earlier. But the snapshot has one DDL, so an
+incompatible change leaves the chunks on one side of the switch unimportable
+until the run has replaced all of them. If the source is lost in between, the
+snapshot cannot be restored, which is the moment it is needed.
+
+## Export a replaced chunk again for all tables
+
+This needs no per-table plan and no copying. But a late row or a definition
+change in one table would remove the data of every other table that has expired
+or was dropped at the source since the chunk was exported. In a shared database
+it would also turn a change to one table into a new export of all of them.
 
 # Decisions still requiring implementation review
 
@@ -929,16 +1021,18 @@ Rejected for the reasons given in [Replacing a chunk](#replacing-a-chunk).
    whenever a region installs a new partition rule, compared before detection
    and after the last scan, would let a run detect a repartition. A rename
    leaves no trace on the regions at all.
-4. **Replacement granularity.** Replacing a chunk for all schemas is simple but
-   exports schemas that did not change. Per-schema replacement would need chunk
-   metadata per schema.
+4. **Partial exports in the packed layout.** Exporting a few tables scans the
+   whole schema. A pack index can already refer to a standalone Parquet object
+   for one table, so `COPY TABLE` could produce such objects for a few exported
+   tables without a server change. Whether its output is accepted by the packed
+   import needs to be tested.
 
 # Acceptance
 
 - A late write into a completed chunk is exported by the next run that lists
   its file, whether or not it was compacted with older files in between. While
-  it is still in a memtable, it is exported only if its chunk is exported for
-  another reason.
+  it is still in a memtable, it is exported only if its table is exported for
+  that chunk for another reason.
 - The same for an append-mode table, a last-non-null table, and a Metric logical
   table in the default and the packed layout.
 - A late delete is reflected when its tombstone file is still present at the
@@ -962,28 +1056,32 @@ Rejected for the reasons given in [Replacing a chunk](#replacing-a-chunk).
   tables, in both layouts. The same for a created and a dropped Metric logical
   table.
 - Adding a nullable or `DEFAULT` column (including a `PRIMARY KEY` / Metric tag
-  column with a `DEFAULT`) between runs keeps existing chunks and imports
-  cleanly. Dropping a column, modifying a column type, dropping and re-adding a
-  column with an incompatible type, recreating a table with incompatible columns
-  or as a Metric physical table, or reusing a dropped table's name with a `VIEW`
-  re-exports existing chunks holding the affected table(s) so that import
-  succeeds.
-- A run interrupted after `pending` is written (including on the first run
-  before any chunk commits, and on a later run where a non-additive DDL change
-  occurs before resume), one interrupted after the schema files are copied, and
-  one interrupted between a manifest replacement and the directory deletion are
-  each completed by the next invocation. `verify` fails while `pending` is
-  present and passes afterwards, and `import-v2` rejects an interrupted first
-  run.
+  column with a `DEFAULT`) or dropping a column between runs exports nothing
+  again, and the snapshot imports, in both layouts. Adding a column under a name
+  that an earlier run recorded as dropped, modifying a column type, recreating a
+  table with incompatible columns or as a Metric physical table, or reusing a
+  dropped table's name with a `VIEW` replaces the chunks that hold data of the
+  table, and the snapshot imports.
+- When one table is exported again for a chunk, the data of the other tables in
+  that chunk is unchanged, including tables whose rows have expired and tables
+  that were dropped at the source, in both layouts. In the default layout the
+  source receives no `COPY` for those tables.
+- The plan with its reasons and tables is printed before the first `COPY`.
+- A run interrupted at any point before it is published leaves a snapshot that
+  imports and equals the state of the last completed run, also after an
+  incompatible change between the runs or during the run. The next invocation
+  completes the run. `import-v2` and `verify` reject a snapshot whose first run
+  has not completed.
+- A run interrupted between publishing and the deletion of replaced directories
+  leaves the new state importable, and the next invocation deletes them.
 - A resumed run and a retried chunk export write only into chunk directories
   that no earlier attempt used.
 - A table created while a run exports, including while the run is pending, is
-  in the DDL of every committed chunk that holds its data, in both layouts, and
-  the next run exports its files again.
-- A nullable or `DEFAULT` column added to a table while a run exports,
-  including a Metric tag column, is in the DDL when the run completes, and its
-  values in the chunks of that run import, in both layouts. A non-additive
-  change during a run is exported again by the next run.
+  in the published DDL if a chunk holds its data, in both layouts, and the next
+  run exports its files again.
+- A column added, dropped or retyped, and a table dropped and created again
+  incompatibly, while a run exports, including a Metric tag column, leave a
+  published snapshot whose chunks all import, in both layouts.
 - A fresh import of an updated snapshot equals the source for the exported
   range, when all rows were flushed before the run, the source did not change
   during it, and nothing was removed.
