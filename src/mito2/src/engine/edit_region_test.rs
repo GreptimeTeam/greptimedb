@@ -2785,6 +2785,9 @@ async fn narthex_group_retry_is_all_or_nothing() {
     let mut create = crate::test_util::sparse_metric_create_request("narthex");
     create
         .options
+        .insert("compaction.type".into(), "twcs".into());
+    create
+        .options
         .insert("compaction.twcs.time_window".into(), "2h".into());
     engine
         .handle_request(id, RegionRequest::Create(create))
