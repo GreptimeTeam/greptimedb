@@ -21,12 +21,7 @@ use tokio::sync::Notify;
 use crate::write_queue::ledger::ChargeGuard;
 use crate::write_queue::settlement::FinalSettlement;
 
-/// A completion entry already holds a settlement.
-///
-/// Settlement publication is owned by a single settlement owner under the
-/// normal contract, so duplicate publication is not an expected workflow. The
-/// entry still rejects it defensively: only the first call publishes, and a
-/// later call returns this error without overwriting the published settlement.
+/// Returned when a settlement has already been published for the entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AlreadySettled;
 

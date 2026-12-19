@@ -108,9 +108,7 @@
 //! - `ReplayNotSent`: no replay was submitted and no submission uncertainty
 //!   remains unresolved.
 //!
-//! The completion layer is responsible for publishing exactly one settlement
-//! per record and making that settlement observable to every waiter. When
-//! several facts hold at once, the earliest variant in this order is the
+//! When several facts hold at once, the earliest variant in this order is the
 //! settlement.
 //!
 //! [`SettlementEvidence`](settlement::SettlementEvidence) stores the
