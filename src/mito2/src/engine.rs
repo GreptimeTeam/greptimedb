@@ -188,7 +188,7 @@ use crate::region::options::{RegionOptions, parse_wal_options};
 use crate::region::{MitoRegion, MitoRegionRef, RegionMetadataLoader, RegionRoleState};
 use crate::request::{RegionEditKind, RegionEditRequest, WorkerRequest};
 use crate::sst::FormatType;
-use crate::sst::file::{FileMeta, RegionFileId, RegionIndexId};
+use crate::sst::file::{FileFormat, FileMeta, RegionFileId, RegionIndexId};
 use crate::sst::file_ref::FileReferenceManagerRef;
 use crate::sst::index::handler::IndexKindProviderRef;
 use crate::sst::index::intermediate::IntermediateManager;
@@ -748,6 +748,73 @@ impl MitoEngine {
         let edit = RegionEdit {
             files_to_add: vec![samples.into()],
             series_indexes_to_add: vec![series_index.into()],
+            ..Default::default()
+        };
+        self.ingest_edit(region_id, edit, partition_expr_version)
+            .await
+    }
+
+    /// Atomically ingests sample files under a single series index.
+    /// The index time range must contain every sample range and may be wider.
+    /// The caller supplies exact index coverage and retries with the same file IDs.
+    /// As with paired ingestion, the worker skips visible samples by ID. If all
+    /// samples are visible or the list is empty, the index is left unchanged.
+    /// A stale partition expression version has the same error and retry hint as [Self::ingest_ssts].
+    pub async fn ingest_narthex_group(
+        &self,
+        region_id: RegionId,
+        samples: Vec<FileMeta>,
+        index: FileMeta,
+        partition_expr_version: u64,
+    ) -> Result<()> {
+        let invalid = |reason: String| InvalidRequestSnafu { region_id, reason };
+        ensure!(
+            matches!(index.format, FileFormat::NarthexSeriesIndex(_)),
+            invalid(format!(
+                "File {} is not a Narthex series index",
+                index.file_id
+            ))
+        );
+
+        let mut ids = HashSet::with_capacity(samples.len() + 1);
+        for file in std::iter::once(&index).chain(&samples) {
+            let id = file.file_id;
+            ensure!(
+                file.region_id == region_id,
+                invalid(format!("File {id} belongs to region {}", file.region_id))
+            );
+            ensure!(
+                ids.insert(id),
+                invalid(format!("Duplicate file ID {id} in Narthex group"))
+            );
+            ensure!(
+                file.time_range.0 <= file.time_range.1,
+                invalid(format!(
+                    "File {id} has reversed time range {:?}",
+                    file.time_range
+                ))
+            );
+        }
+        for sample in &samples {
+            ensure!(
+                matches!(sample.format, FileFormat::NarthexSamples(_)),
+                invalid(format!(
+                    "File {} is not a Narthex sample file",
+                    sample.file_id
+                ))
+            );
+            ensure!(
+                index.time_range.0 <= sample.time_range.0
+                    && sample.time_range.1 <= index.time_range.1,
+                invalid(format!(
+                    "Sample file {} range {:?} falls outside index {} range {:?}",
+                    sample.file_id, sample.time_range, index.file_id, index.time_range
+                ))
+            );
+        }
+        let edit = RegionEdit {
+            files_to_add: samples.into_iter().map(Into::into).collect(),
+            series_indexes_to_add: vec![index.into()],
             ..Default::default()
         };
         self.ingest_edit(region_id, edit, partition_expr_version)
