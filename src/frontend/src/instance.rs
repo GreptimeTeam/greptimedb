@@ -1926,12 +1926,10 @@ impl Instance {
                 .context(CatalogSnafu)?;
             tables.sort_by_key(|table| table.table_info().name.clone());
             for table in tables {
-                let info = table.table_info();
-                if info.meta.engine != store_api::metric_engine_consts::METRIC_ENGINE_NAME
-                    || info.is_physical_table()
-                {
+                if !catalog::table_source::is_tql_discoverable(&table) {
                     continue;
                 }
+                let info = table.table_info();
                 if info.catalog_name != query_ctx.current_catalog() || info.schema_name != schema {
                     continue;
                 }

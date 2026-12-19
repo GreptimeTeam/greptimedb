@@ -16,6 +16,7 @@ use futures::TryStreamExt;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use common_catalog::consts::{METRIC_ENGINE, MITO_ENGINE, MITO2_ENGINE};
 use common_catalog::format_full_table_name;
 use common_query::logical_plan::{SubstraitPlanDecoderRef, rename_logical_plan_columns};
 use datafusion::common::{ResolvedTableReference, TableReference};
@@ -23,6 +24,7 @@ use datafusion::datasource::view::ViewTable;
 use datafusion::datasource::{TableProvider, provider_as_source};
 use datafusion::logical_expr::TableSource;
 use itertools::Itertools;
+use promql_parser::label::METRIC_NAME;
 use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt, ensure};
 use table::metadata::TableType;
@@ -76,17 +78,13 @@ impl DfTableSourceProvider {
         &self.query_ctx
     }
 
-    /// The logical metric tables of `schema`: the metric engine's own tables, not their physical
-    /// backing. A selector that names no metric is answered by enumerating these.
-    pub async fn logical_metric_tables(&self, schema: &str) -> Result<Vec<TableRef>> {
+    /// The tables of `schema` a selector naming no metric reads: the metric engine's logical
+    /// tables and the ordinary tables [`is_tql_discoverable`] admits. A selector that names no
+    /// metric is answered by enumerating these.
+    pub async fn discoverable_tables(&self, schema: &str) -> Result<Vec<TableRef>> {
         self.catalog_manager
             .tables(&self.default_catalog, schema, Some(&self.query_ctx))
-            .try_filter(|table| {
-                std::future::ready(
-                    table.table_info().meta.engine == common_catalog::consts::METRIC_ENGINE
-                        && !table.table_info().is_physical_table(),
-                )
-            })
+            .try_filter(|table| std::future::ready(is_tql_discoverable(table)))
             .try_collect()
             .await
     }
@@ -221,6 +219,46 @@ impl DfTableSourceProvider {
             Some(view_info.definition.clone()),
         )))
     }
+}
+
+/// Whether a selector that names no metric may discover `table`.
+///
+/// Discovery reads every table it enumerates, so a table the native route would decline to scan,
+/// or refuse, has to be left out here: a decline drops the whole statement back to a route that
+/// rejects a name matcher, and a missing time index is a hard error.
+pub fn is_tql_discoverable(table: &TableRef) -> bool {
+    let info = table.table_info();
+    let meta = &info.meta;
+    if info.is_physical_table() {
+        return false;
+    }
+    if meta.engine == METRIC_ENGINE {
+        return true;
+    }
+    if !matches!(meta.engine.as_str(), MITO_ENGINE | MITO2_ENGINE) {
+        return false;
+    }
+    let schema = table.schema();
+    if schema.timestamp_column().is_none() {
+        return false;
+    }
+    // The route names each series by its table, so a key column called `__name__` has no label to
+    // be read as.
+    if meta.row_key_column_names().any(|name| name == METRIC_NAME) {
+        return false;
+    }
+    // One value kind per statement: only numeric fields read as the `Float64` it folds.
+    let mut has_field = false;
+    for name in meta.field_column_names() {
+        let Some(column) = schema.column_schema_by_name(name) else {
+            return false;
+        };
+        if !column.data_type.is_numeric() {
+            return false;
+        }
+        has_field = true;
+    }
+    has_field
 }
 
 #[cfg(test)]
