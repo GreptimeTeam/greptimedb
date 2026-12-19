@@ -230,18 +230,20 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let mut region_ctxs = HashMap::new();
         let mut batches = 0;
         for (write, result) in &mut writes {
-            let mut completed = std::mem::take(&mut write.region_ctxs);
             if let Some(result) = result.take() {
                 observe_write_wal(write.submitted_at);
-                if !complete_wal(result, &mut completed) {
+                if !complete_wal(result, &mut write.region_ctxs) {
                     continue;
                 }
             }
             self.listener.on_write_wal_end().await;
-            self.fail_writes_after_lease_expiry(&mut completed);
+            self.fail_writes_after_lease_expiry(&mut write.region_ctxs);
             // Dropping a failed context answers its waiters with the error.
-            completed.retain(|_, region_ctx| !region_ctx.is_failed());
-            batches += usize::from(!completed.is_empty());
+            write
+                .region_ctxs
+                .retain(|_, region_ctx| !region_ctx.is_failed());
+            batches += usize::from(!write.region_ctxs.is_empty());
+            let completed = std::mem::take(&mut write.region_ctxs);
             if region_ctxs.is_empty() {
                 region_ctxs = completed;
                 continue;
@@ -1145,7 +1147,7 @@ fn complete_wal(
 
 /// Consumes all contexts and notifies their waiters with the WAL error.
 fn fail_region_ctxs(e: Arc<Error>, region_ctxs: &mut HashMap<RegionId, RegionWriteCtx>) {
-    for (_, mut region_ctx) in region_ctxs.drain() {
+    for mut region_ctx in std::mem::take(region_ctxs).into_values() {
         region_ctx.set_error(e.clone());
     }
 }

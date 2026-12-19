@@ -243,6 +243,17 @@ async fn wait_written(write: JoinHandle<Result<AffectedRows, BoxedError>>) -> Af
     result.expect("the write never went on").unwrap().unwrap()
 }
 
+/// Waits until the worker answers a write that succeeds, and returns its affected rows.
+async fn wait_answered(
+    write: oneshot::Receiver<crate::error::Result<AffectedRows>>,
+) -> AffectedRows {
+    let result = tokio::time::timeout(WAIT, write).await;
+    result
+        .expect("the write is never answered")
+        .unwrap()
+        .unwrap()
+}
+
 /// Waits until a write fails with `code`.
 async fn wait_refused(write: JoinHandle<Result<AffectedRows, BoxedError>>, code: StatusCode) {
     let result = tokio::time::timeout(WAIT, write).await;
@@ -483,7 +494,7 @@ async fn test_completed_writes_share_a_memtable_write() {
     barrier.release();
 
     for (affected_rows, write) in [3, 1, 1, 2].into_iter().zip(writes) {
-        assert_eq!(affected_rows, write.await.unwrap().unwrap());
+        assert_eq!(affected_rows, wait_answered(write).await);
     }
     assert_eq!((rounds + 1, batches + 4.0), applied());
     assert_eq!(wal_writes + 4, write_wal.get_sample_count());
@@ -566,7 +577,7 @@ async fn test_completed_writes_keep_their_own_results() {
 
     incomplete.send(appended(region_id, 3)).unwrap();
     for write in behind {
-        assert_eq!(1, write.await.unwrap().unwrap());
+        assert_eq!(1, wait_answered(write).await);
     }
     assert_eq!(5, count_rows(&engine, region_id).await);
     assert_eq!(4, last_entry_id(&region));
@@ -595,7 +606,7 @@ async fn test_completed_writes_keep_their_own_results() {
     let second = send_to_worker(&engine, &failing_region, skip_wal_put(11)).await;
     resume.send(()).unwrap();
     for write in [before, first, second] {
-        assert_eq!(1, write.await.unwrap().unwrap());
+        assert_eq!(1, wait_answered(write).await);
     }
     assert_eq!((rounds + 1, batches + 1.0), applied());
 }
@@ -1259,7 +1270,7 @@ async fn test_stalled_write_goes_on_when_applied_behind_another_region() {
     second_ticket.send(appended(region_id, 1)).unwrap();
     first_ticket.send(appended(other, 1)).unwrap();
     for write in [first, second] {
-        write.await.unwrap().unwrap();
+        wait_answered(write).await;
     }
     wait_written(stalled).await;
 }
