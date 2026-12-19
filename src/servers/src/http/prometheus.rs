@@ -27,7 +27,8 @@ use arrow::datatypes::{
 };
 use arrow_schema::{DataType, IntervalUnit};
 use auth::{PermissionTableTarget, PermissionTableTargets, UserProviderRef};
-use axum::extract::{Path, Query, State};
+use axum::extract::rejection::FormRejection;
+use axum::extract::{FromRequest, Path, Query, Request, State};
 use axum::{Extension, Form};
 use catalog::CatalogManagerRef;
 use common_catalog::consts;
@@ -61,7 +62,7 @@ use query::parser::{
 };
 use query::promql::label_values::signed_millis_since_epoch;
 use query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
-use serde::de::{self, MapAccess, Visitor};
+use serde::de::{self, DeserializeOwned, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use servers_api::error::{
@@ -238,6 +239,31 @@ pub struct ExemplarQuery {
     timeout: Option<String>,
 }
 
+/// Like [`axum::Form`], but falls back to `T::default()` when a non-GET/HEAD
+/// request does not carry `Content-Type: application/x-www-form-urlencoded`.
+///
+/// This matches Prometheus's `r.FormValue` behavior so POST requests with
+/// parameters in the URL query string and an empty body (e.g. from vmalert)
+/// succeed instead of returning `415 Unsupported Media Type`.
+#[derive(Debug, Default)]
+pub struct OptionalForm<T>(pub T);
+
+impl<T, S> FromRequest<S> for OptionalForm<T>
+where
+    T: DeserializeOwned + Default,
+    S: Send + Sync,
+{
+    type Rejection = FormRejection;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Form::<T>::from_request(req, state).await {
+            Ok(Form(value)) => Ok(Self(value)),
+            Err(FormRejection::InvalidFormContentType(_)) => Ok(Self(T::default())),
+            Err(err) => Err(err),
+        }
+    }
+}
+
 #[axum_macros::debug_handler]
 #[tracing::instrument(
     skip_all,
@@ -248,7 +274,7 @@ pub async fn query_exemplars(
     State(handler): State<PrometheusHandlerRef>,
     Query(params): Query<ExemplarQuery>,
     Extension(mut ctx): Extension<QueryContext>,
-    Form(form): Form<ExemplarQuery>,
+    OptionalForm(form): OptionalForm<ExemplarQuery>,
 ) -> PrometheusJsonResponse {
     if let Err(error) = select_database(
         &mut ctx,
@@ -335,7 +361,7 @@ pub async fn format_query(
     State(_handler): State<PrometheusHandlerRef>,
     Query(params): Query<InstantQuery>,
     Extension(_query_ctx): Extension<QueryContext>,
-    Form(form_params): Form<InstantQuery>,
+    OptionalForm(form_params): OptionalForm<InstantQuery>,
 ) -> PrometheusJsonResponse {
     let query = params.query.or(form_params.query).unwrap_or_default();
     match promql_parser::parser::parse(&query) {
@@ -480,7 +506,7 @@ pub async fn instant_query(
     State(handler): State<PrometheusHandlerRef>,
     Query(params): Query<InstantQuery>,
     Extension(mut query_ctx): Extension<QueryContext>,
-    Form(form_params): Form<InstantQuery>,
+    OptionalForm(form_params): OptionalForm<InstantQuery>,
 ) -> PrometheusJsonResponse {
     // Extract time from query string, or use current server time if not specified.
     let time = params
@@ -587,7 +613,7 @@ pub async fn range_query(
     State(handler): State<PrometheusHandlerRef>,
     Query(params): Query<RangeQuery>,
     Extension(mut query_ctx): Extension<QueryContext>,
-    Form(form_params): Form<RangeQuery>,
+    OptionalForm(form_params): OptionalForm<RangeQuery>,
 ) -> PrometheusJsonResponse {
     let prom_query = PromQuery {
         query: params.query.or(form_params.query).unwrap_or_default(),
@@ -870,7 +896,7 @@ pub async fn labels_query(
     State(handler): State<PrometheusHandlerRef>,
     Query(params): Query<LabelsQuery>,
     Extension(mut query_ctx): Extension<QueryContext>,
-    Form(form_params): Form<LabelsQuery>,
+    OptionalForm(form_params): OptionalForm<LabelsQuery>,
 ) -> PrometheusJsonResponse {
     if let Err(error) = select_database(
         &mut query_ctx,
@@ -2606,7 +2632,7 @@ pub async fn series_query(
     State(handler): State<PrometheusHandlerRef>,
     Query(params): Query<SeriesQuery>,
     Extension(mut query_ctx): Extension<QueryContext>,
-    Form(form_params): Form<SeriesQuery>,
+    OptionalForm(form_params): OptionalForm<SeriesQuery>,
 ) -> PrometheusJsonResponse {
     let mut queries: Vec<String> = params.matches.0;
     if queries.is_empty() {
@@ -2763,7 +2789,7 @@ pub async fn parse_query(
     State(_handler): State<PrometheusHandlerRef>,
     Query(params): Query<ParseQuery>,
     Extension(_query_ctx): Extension<QueryContext>,
-    Form(form_params): Form<ParseQuery>,
+    OptionalForm(form_params): OptionalForm<ParseQuery>,
 ) -> PrometheusJsonResponse {
     if let Some(query) = params.query.or(form_params.query) {
         let ast = try_call_return_response!(
@@ -3342,7 +3368,7 @@ mod tests {
                     ..Default::default()
                 }),
                 Extension(ctx),
-                Form(ExemplarQuery::default()),
+                OptionalForm(ExemplarQuery::default()),
             )
             .await;
             assert_eq!(response.status_code, Some(StatusCode::Cancelled));
@@ -3389,7 +3415,7 @@ mod tests {
                     DEFAULT_CATALOG_NAME,
                     DEFAULT_SCHEMA_NAME,
                 )),
-                Form(RangeQuery {
+                OptionalForm(RangeQuery {
                     query: Some("sort(vector(1))".to_string()),
                     start: Some("0".to_string()),
                     end: Some("1".to_string()),
@@ -3564,7 +3590,7 @@ mod tests {
                     ..Default::default()
                 }),
                 Extension(query_ctx()),
-                Form(LabelsQuery {
+                OptionalForm(LabelsQuery {
                     experimental_narthex: form,
                     ..Default::default()
                 }),
@@ -3591,7 +3617,7 @@ mod tests {
                     ..Default::default()
                 }),
                 Extension(query_ctx()),
-                Form(SeriesQuery {
+                OptionalForm(SeriesQuery {
                     experimental_narthex: form,
                     ..Default::default()
                 }),
@@ -3627,7 +3653,7 @@ mod tests {
                 ..Default::default()
             }),
             Extension(query_ctx),
-            Form(LabelsQuery {
+            OptionalForm(LabelsQuery {
                 experimental_narthex: Some(false),
                 ..Default::default()
             }),
@@ -3671,7 +3697,7 @@ mod tests {
                 DEFAULT_CATALOG_NAME,
                 DEFAULT_SCHEMA_NAME,
             )),
-            Form(InstantQuery::default()),
+            OptionalForm(InstantQuery::default()),
         )
         .await;
 
@@ -3691,7 +3717,7 @@ mod tests {
                     DEFAULT_CATALOG_NAME,
                     DEFAULT_SCHEMA_NAME,
                 )),
-                Form(RangeQuery::default()),
+                OptionalForm(RangeQuery::default()),
             )
             .await;
         }
@@ -3732,7 +3758,7 @@ mod tests {
                 DEFAULT_CATALOG_NAME,
                 DEFAULT_SCHEMA_NAME,
             )),
-            Form(RangeQuery::default()),
+            OptionalForm(RangeQuery::default()),
         )
         .await;
 
@@ -3779,7 +3805,7 @@ mod tests {
                 DEFAULT_CATALOG_NAME,
                 DEFAULT_SCHEMA_NAME,
             )),
-            Form(InstantQuery::default()),
+            OptionalForm(InstantQuery::default()),
         )
         .await
     }
@@ -3870,7 +3896,7 @@ mod tests {
                 DEFAULT_CATALOG_NAME,
                 DEFAULT_SCHEMA_NAME,
             )),
-            Form(RangeQuery::default()),
+            OptionalForm(RangeQuery::default()),
         )
         .await;
 
@@ -3917,7 +3943,7 @@ mod tests {
                 DEFAULT_CATALOG_NAME,
                 DEFAULT_SCHEMA_NAME,
             )),
-            Form(RangeQuery::default()),
+            OptionalForm(RangeQuery::default()),
         )
         .await;
 
@@ -3973,7 +3999,7 @@ mod tests {
                 DEFAULT_CATALOG_NAME,
                 DEFAULT_SCHEMA_NAME,
             )),
-            Form(RangeQuery::default()),
+            OptionalForm(RangeQuery::default()),
         )
         .await;
         let queries = handler.queries.lock().unwrap().clone();
@@ -3999,7 +4025,7 @@ mod tests {
                 DEFAULT_CATALOG_NAME,
                 DEFAULT_SCHEMA_NAME,
             )),
-            Form(InstantQuery::default()),
+            OptionalForm(InstantQuery::default()),
         )
         .await;
         let queries = handler.queries.lock().unwrap().clone();
@@ -4224,7 +4250,7 @@ mod tests {
                 ..Default::default()
             }),
             Extension(query_ctx),
-            Form(InstantQuery::default()),
+            OptionalForm(InstantQuery::default()),
         )
         .await;
         assert_eq!(Some(StatusCode::InvalidArguments), response.status_code);
@@ -4244,7 +4270,7 @@ mod tests {
                 ..Default::default()
             }),
             Extension(QueryContext::with("promql_timer_test", "parse_error")),
-            Form(RangeQuery::default()),
+            OptionalForm(RangeQuery::default()),
         )
         .await;
         assert_eq!(Some(StatusCode::InvalidArguments), response.status_code);
@@ -4576,7 +4602,7 @@ mod tests {
                 ..Default::default()
             }),
             Extension(query_ctx),
-            Form(SeriesQuery::default()),
+            OptionalForm(SeriesQuery::default()),
         )
         .await;
 
@@ -5317,7 +5343,7 @@ mod tests {
             State(handler.clone()),
             Query(LabelsQuery::default()),
             Extension(ctx.fork()),
-            Form(LabelsQuery::default()),
+            OptionalForm(LabelsQuery::default()),
         )
         .await;
         assert_eq!(None, response.status_code, "{:?}", response.error);
@@ -5930,5 +5956,87 @@ mod tests {
         )
         .await;
         assert_eq!(Some(StatusCode::PermissionDenied), response.status_code);
+    }
+
+    #[tokio::test]
+    async fn test_post_with_non_form_content_type_uses_query_params() {
+        use axum::http::{Request, StatusCode as HttpStatusCode};
+        use tower::ServiceExt;
+
+        let handler = Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
+            catalog_manager: MemoryCatalogManager::with_default_setup(),
+            deny_operation: false,
+            denied_table: None,
+            metric_names: Vec::new(),
+            label_metric_names: Vec::new(),
+            label_lookups: Mutex::new(Vec::new()),
+            queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
+            ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
+        });
+        let server = crate::http::HttpServerBuilder::new(crate::http::HttpOptions::default())
+            .with_prometheus_handler(handler.clone())
+            .build();
+        let app = server.build(server.make_app()).unwrap();
+
+        let uris = [
+            "/v1/prometheus/api/v1/query?db=public&query=up",
+            "/v1/prometheus/api/v1/query_range?db=public&query=up&start=0&end=1&step=1",
+            "/v1/prometheus/api/v1/labels?db=public",
+            "/v1/prometheus/api/v1/series?db=public&match[]=up",
+            "/v1/prometheus/api/v1/query_exemplars?db=analytics&query=up&start=0&end=1",
+            "/v1/prometheus/api/v1/format_query?query=up",
+            "/v1/prometheus/api/v1/parse_query?query=up",
+        ];
+
+        for uri in uris {
+            for content_type in [Some("application/json"), None] {
+                let mut builder = Request::builder().method("POST").uri(uri);
+                if let Some(ct) = content_type {
+                    builder = builder.header("content-type", ct);
+                }
+                let response = app
+                    .clone()
+                    .oneshot(builder.body(axum::body::Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    HttpStatusCode::OK,
+                    response.status(),
+                    "POST {uri} with content-type {content_type:?}"
+                );
+            }
+        }
+
+        // Form-urlencoded body still works.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/prometheus/api/v1/format_query")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from("query=up"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(HttpStatusCode::OK, response.status());
+
+        // Malformed form-urlencoded body still returns 422.
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/prometheus/api/v1/query")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from("experimental_narthex=notabool"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(HttpStatusCode::UNPROCESSABLE_ENTITY, response.status());
     }
 }
