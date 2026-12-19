@@ -2503,6 +2503,8 @@ mod tests {
             .unwrap()
             .build()
             .unwrap();
+        assert_eq!(updated.options.extra_options[column], "col1");
+
         let unset = AlterKind::UnsetAnnotations {
             family: AnnotationFamily::RepartitionHint,
             keys: vec![column.to_string()],
