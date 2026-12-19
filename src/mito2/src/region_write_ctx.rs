@@ -433,16 +433,19 @@ impl RegionWriteCtx {
                 WriteData::Mutation(kvs) => {
                     let mut notifiers = vec![(notify, 0)];
                     let mut num_rows = kvs.num_rows();
-                    let mut num_bytes = estimated_bytes(&kvs);
+                    let mut num_bytes = 0;
                     let mut mutations = vec![kvs];
-                    while small
-                        && num_rows < shared_rows
-                        && num_bytes < MAX_SHARED_BYTES
-                        && let Some((_, notify, WriteData::Mutation(kvs))) =
+                    while small && num_rows < shared_rows {
+                        num_bytes += estimated_bytes(&mutations[mutations.len() - 1]);
+                        if num_bytes >= MAX_SHARED_BYTES {
+                            break;
+                        }
+                        let Some((_, notify, WriteData::Mutation(kvs))) =
                             writes.next_if(|(_, _, data)| small_rows(data).is_some())
-                    {
+                        else {
+                            break;
+                        };
                         num_rows += kvs.num_rows();
-                        num_bytes += estimated_bytes(&kvs);
                         notifiers.push((notify, 0));
                         mutations.push(kvs);
                     }
@@ -650,14 +653,14 @@ fn shared_part_rows(num_rows: usize) -> usize {
     }
 }
 
-/// Estimates the size of a mutation from its first row.
+/// Estimates the size of a mutation from up to 8 of its rows.
 fn estimated_bytes(kvs: &KeyValues) -> usize {
-    let first_row = kvs
-        .mutation
-        .rows
-        .as_ref()
-        .and_then(|rows| rows.rows.first());
-    first_row.map_or(0, |row| row.encoded_len()) * kvs.num_rows()
+    let Some(rows) = &kvs.mutation.rows else {
+        return 0;
+    };
+    let step = rows.rows.len().div_ceil(8).max(1);
+    let samples = rows.rows.iter().step_by(step);
+    samples.map(|row| row.encoded_len()).sum::<usize>() * step
 }
 
 /// Identifies writes that share their parts: a task, and the position of the writes in it.
@@ -1785,9 +1788,13 @@ mod tests {
         waiters: Vec<oneshot::Receiver<Result<usize>>>,
     }
 
-    /// Returns the schema of a string field.
     fn string_field() -> ColumnSchema {
         ColumnSchema::new("data", ConcreteDataType::string_datatype(), true)
+    }
+
+    fn string_row(timestamp: i64, key_bytes: usize, data_bytes: usize) -> (String, i64, ValueData) {
+        let data = ValueData::StringValue("a".repeat(data_bytes));
+        ("a".repeat(key_bytes), timestamp, data)
     }
 
     impl ProbedRegion {
@@ -1869,13 +1876,12 @@ mod tests {
                 .push_mutation(put, Some(rows), None, tx, None, false);
         }
 
-        /// Adds a write of a small row and a row with strings of these sizes.
+        /// Adds a write of 16 rows. The second one has strings of these sizes, and is not one of
+        /// those that the size of the write is estimated from.
         fn push_strings(&mut self, timestamp: i64, key_bytes: usize, data_bytes: usize) {
-            let row = |key_bytes, data_bytes| {
-                let data = ValueData::StringValue("a".repeat(data_bytes));
-                ("a".repeat(key_bytes), timestamp, data)
-            };
-            self.push_rows(vec![row(1, 1), row(key_bytes, data_bytes)]);
+            let mut rows = vec![string_row(timestamp, 1, 1); 16];
+            rows[1] = string_row(timestamp, key_bytes, data_bytes);
+            self.push_rows(rows);
         }
 
         /// Adds a write of the rows at `timestamps` that sets the field `v1` to `value`.
@@ -1942,7 +1948,7 @@ mod tests {
 
         /// Returns the field `v1` in the first memtable, which has one row once its parts are
         /// merged.
-        fn first_value(&self) -> f64 {
+        fn first_value(&self) -> Option<f64> {
             let memtable = &self.ctx.version.memtables.list_memtables()[0];
             let ranges = memtable.ranges(None, RangesOptions::default()).unwrap();
             assert_eq!(1, ranges.ranges.len());
@@ -1953,7 +1959,7 @@ mod tests {
             assert_eq!(1, batch.num_rows());
             assert!(iter.next().is_none());
             let v1 = batch.column_by_name("v1").unwrap();
-            v1.as_primitive::<Float64Type>().value(0)
+            v1.as_primitive::<Float64Type>().iter().next().unwrap()
         }
     }
 
@@ -1977,7 +1983,7 @@ mod tests {
         region.push(Via::Wal, &timestamps, None);
         let num_rows = Some(timestamps.len());
         assert_eq!(vec![Some(1), Some(1), num_rows], region.write().await);
-        assert_eq!(2.0, region.first_value());
+        assert_eq!(Some(2.0), region.first_value());
     }
 
     #[test]
@@ -1997,7 +2003,7 @@ mod tests {
         assert_eq!(vec![(1, 0)], region.probe.installed());
         installer.install(1, 1, [second]);
         assert_eq!(vec![(1, 0), (2, 0), (3, 0)], region.probe.installed());
-        assert_eq!(2.0, region.first_value());
+        assert_eq!(Some(2.0), region.first_value());
         assert!(installer.state.lock().unwrap().ready.is_empty());
     }
 
@@ -2039,8 +2045,8 @@ mod tests {
         for (timestamp, bytes) in [(0, 5 << 20), (0, 5 << 20), (DAY, 1)] {
             region.push_strings(timestamp, 1, bytes);
         }
-        assert_eq!(vec![Some(2); 3], region.write().await);
-        assert_eq!(expected((5, DAY)), region.probe.log());
+        assert_eq!(vec![Some(16); 3], region.write().await);
+        assert_eq!(expected((33, DAY)), region.probe.log());
 
         // The last write fails, so each one is prepared on its own.
         let mut region = ProbedRegion::new(Probe::default());
@@ -2071,7 +2077,7 @@ mod tests {
         // The mutations between two bulk parts share a part.
         let expected: Vec<_> = [1, 2, 3, 6, 7, 8].map(|sequence| (sequence, 0)).into();
         assert_eq!(expected, region.probe.installed());
-        assert_eq!(4.0, region.first_value());
+        assert_eq!(Some(4.0), region.first_value());
         assert_eq!(8, region.ctx.put_num);
     }
 
@@ -2116,8 +2122,8 @@ mod tests {
         assert_eq!(vec![200, 200], num_rows);
     }
 
+    /// The keys count twice: they are stored as a column and in their encoded form.
     #[rstest]
-    // The key is stored as a column and in its encoded form.
     #[case::keys(3 << 20, 1)]
     #[case::fields(1, 5 << 20)]
     #[tokio::test]
@@ -2129,8 +2135,8 @@ mod tests {
         for _ in 0..3 {
             region.push_strings(0, key_bytes, data_bytes);
         }
-        assert_eq!(vec![Some(2); 3], region.write().await);
-        assert_eq!(vec![(1, 0), (5, 0)], region.probe.installed());
+        assert_eq!(vec![Some(16); 3], region.write().await);
+        assert_eq!(vec![(1, 0), (33, 0)], region.probe.installed());
     }
 
     /// The first write to install waits until both have their memtables.
@@ -2143,10 +2149,12 @@ mod tests {
         };
         let mut region = ProbedRegion::with_field(probe, string_field());
         for timestamp in [0, DAY] {
-            let data = ValueData::StringValue("a".repeat(MAX_SHARED_BYTES));
-            region.push_rows(vec![("a".to_string(), timestamp, data)]);
+            // Each write fills a part, so one task would install the first one before it prepares
+            // the second one.
+            let rows = [1, 9 << 20].map(|bytes| string_row(timestamp, 1, bytes));
+            region.push_rows(rows.into());
         }
-        assert_eq!(vec![Some(1); 2], region.write().await);
+        assert_eq!(vec![Some(2); 2], region.write().await);
     }
 
     #[tokio::test]
