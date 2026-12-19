@@ -27,11 +27,12 @@
 //! the shared `write_request` row attribution, while record-specific request
 //! and Arrow IPC header validation stays in `record`. `write_queue` does not
 //! depend on `write_dispatcher`; request facts shared by the queue and the
-//! dispatcher live in `write_request`. The completion and admission layers,
-//! added by a later change, will depend on `record` and `settlement`. The
-//! lower layers never depend on the layers above them. This foundation
-//! provides no queue store, replay runtime, worker, transport submission or
-//! frontend integration, and the queue is not operational yet.
+//! dispatcher live in `write_request`. Later additions keep this direction:
+//! `completion` depends on `ledger` and `settlement`, and `admission` depends
+//! on `record`, `completion`, `ledger`, `state` and `settlement`. The lower
+//! layers never depend on the layers above them. This foundation provides no
+//! queue store, replay runtime, worker, transport submission or frontend
+//! integration, and the queue is not operational yet.
 //!
 //! # Memory accounting
 //!

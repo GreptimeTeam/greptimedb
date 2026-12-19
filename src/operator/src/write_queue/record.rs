@@ -70,21 +70,19 @@
 //! alive across the replay lifecycle. None of these requirements is enforced
 //! by the types in this module.
 //!
-//! Future admission and queue integration must provide structured resource
-//! ownership instead of relying on the caller destruction order above. The
-//! intended direction is a shared resource lease (`SharedResourceLease`) that
-//! owns the shared guards and is held by every object able to reach the shared
-//! resources, combined with an admitted-record aggregate such as
-//! `AdmittedRecord { record, retained_request }` that keeps the record and
-//! retained request together in private fields and exposes only controlled
-//! borrow APIs, so callers cannot release them independently. That layer must
-//! ensure shared and request-exclusive charges follow the actual release of
-//! their resources: the shared budget is released only after the last valid
-//! owner releases it, request-exclusive budget follows the actual payload
+//! Future admission and queue integration must structurally keep a record and
+//! the retained request and shared resource guards it depends on together,
+//! instead of relying on the caller destruction order above. An admitted
+//! aggregate must keep them in private fields and expose only controlled
+//! borrow APIs, so external callers cannot extract one part and break their
+//! common lifetime. Final resource release must follow the last valid owner:
+//! the shared budget is released only after the last valid owner releases the
+//! shared resources, request-exclusive budget follows the actual payload
 //! owner, metadata does not unnecessarily extend the payload's exclusive
 //! lifetime, admission construction failures, cancellation and eviction
 //! release acquired charges, and no path depends on implicit caller
-//! destruction order. These types and guarantees are not part of this module.
+//! destruction order. The exact representation is up to that layer and is not
+//! part of this module.
 //!
 //! See [`write_queue`](crate::write_queue) for the memory accounting model.
 
@@ -257,25 +255,34 @@ pub(crate) type SharedCharge = Arc<ChargeGuard>;
 pub(crate) enum RecordCharge {
     /// The caller can account for every retained allocation of this record.
     Estimated {
-        /// Conservative estimate of the dynamic memory held exclusively by
-        /// this record as a whole, not just the request or the record metadata.
+        /// Conservative caller-supplied estimate of dynamic memory owned
+        /// exclusively by this record, not shared with another owner.
         ///
-        /// It covers the complete `Arc<RegionRequest>` allocation that
-        /// [`Record::new`] builds: the control block, the inline request, and
-        /// every nested heap allocation (insert and delete chains, bulk
-        /// payloads, and their row data). It also covers the record metadata:
-        /// the `first_peer.addr` buffer, the plan metadata and its column
-        /// schemas, the policy `engine` string, the attribution span vector,
-        /// and the backing buffer of `shared`. The caller must exclude
-        /// allocations represented by a [`SharedCharge`]: those are billed once
-        /// through that guard. [`Record::new`] only moves the guards and cannot
-        /// verify that the caller excluded them.
+        /// It covers the `Arc<RegionRequest>` allocation that [`Record::new`]
+        /// builds: the control block, the inline request, and nested heap
+        /// allocations owned only by this request, such as insert and delete
+        /// chains and bulk payload buffers not covered by a [`SharedCharge`].
+        /// It also covers record metadata: the `first_peer.addr` buffer, the
+        /// plan metadata and its column schemas, the policy `engine` string,
+        /// the attribution span vector, and the backing buffer of the `Vec`
+        /// storing the `shared` guards, which is exclusive to this
+        /// record/request ownership unit.
         ///
-        /// Caller obligation: size each dynamically sized buffer by its
-        /// retained capacity (`String::capacity`, `Vec::capacity`). A
-        /// `WriteProgress` that the attribution shares with code outside the
-        /// queue is not exclusively owned and belongs in a [`SharedCharge`]
-        /// instead.
+        /// Any allocation covered by a [`SharedCharge`], including a shared
+        /// `Bytes` backing buffer referenced by several requests, must be
+        /// excluded from every record's exclusive estimate and billed once
+        /// through that guard. The `Bytes` handle stored inline in the request
+        /// allocation remains part of the request allocation, separate from
+        /// its shared backing buffer. [`Record::new`] only moves the shared
+        /// guards and cannot verify their coverage or that the caller
+        /// excluded shared allocations.
+        ///
+        /// This valuation is caller-supplied accounting, not a measurement or
+        /// proof that the allocation size was verified or reserved. Caller
+        /// obligation: size each dynamically sized buffer by its retained
+        /// capacity (`String::capacity`, `Vec::capacity`). A `WriteProgress`
+        /// that the attribution shares with code outside the queue is not
+        /// exclusively owned and belongs in a [`SharedCharge`] instead.
         ///
         /// Future admission requirement: bill this single valuation together
         /// with the flat request-handle allowance and pass the resulting guard
@@ -285,10 +292,12 @@ pub(crate) enum RecordCharge {
         /// lifecycle contract and [`write_queue`](crate::write_queue) for the
         /// accounting model.
         exclusive_bytes: u64,
-        /// Guards for allocations shared with other queue records; their memory
-        /// must not be part of `exclusive_bytes`. The caller is expected to
-        /// obtain each guard from the future admitting ledger, which this type
-        /// does not enforce.
+        /// Guards for allocations shared by this record with other queue
+        /// records or owners. Their backing memory must not be part of
+        /// `exclusive_bytes`; it is billed once through the shared guard
+        /// rather than once per record. The caller is expected to obtain each
+        /// guard from the future admitting ledger, which this type does not
+        /// enforce.
         ///
         /// [`Record::new`] moves these guards into the record's request
         /// ownership, and [`Record::retain_request`] transfers them to the
@@ -736,7 +745,7 @@ impl Record {
     /// [`Self::is_before_deadline_at`] compares strictly, the window is then
     /// closed at and after `now`, so the record fails closed.
     pub(crate) fn start_admission_window(&mut self, now: Instant) {
-        self.deadline = now.checked_add(self.retry_budget).unwrap_or(now);
+        self.deadline = admission_deadline(now, self.retry_budget);
     }
 
     /// Returns the stored absolute retry deadline.
@@ -881,6 +890,12 @@ impl Record {
     pub(crate) fn take_exclusive_estimate(&mut self) -> Option<RecordCharge> {
         self.charge.take()
     }
+}
+
+/// Computes the absolute deadline for a started admission window, falling back
+/// to `now` on overflow so the strict deadline check closes the window.
+fn admission_deadline(now: Instant, retry_budget: Duration) -> Instant {
+    now.checked_add(retry_budget).unwrap_or(now)
 }
 
 /// Extracts the region targeted by a supported single-region write request.
@@ -2051,20 +2066,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_admission_window_overflow_closes_window_at_admission() {
-        let admission = Instant::now();
+    fn test_admission_deadline_adds_retry_budget() {
+        let now = Instant::now();
+        let budget = Duration::from_secs(5);
+
+        assert_eq!(admission_deadline(now, budget), now + budget);
+    }
+
+    #[test]
+    fn test_admission_deadline_overflow_falls_back_to_now() {
+        let now = Instant::now();
+        assert!(now.checked_add(Duration::MAX).is_none());
+
+        let deadline = admission_deadline(now, Duration::MAX);
+
+        assert_eq!(deadline, now);
         let mut record = record(10);
-        // First show the normal window is open at this instant, then force the
-        // admission-time addition to overflow.
-        assert!(record.is_before_deadline_at(admission));
-        assert!(admission.checked_add(Duration::MAX).is_none());
-        record.retry_budget = Duration::MAX;
-
-        record.start_admission_window(admission);
-
-        assert_eq!(record.retry_deadline(), admission);
-        assert!(!record.is_before_deadline_at(admission));
-        assert!(!record.is_before_deadline_at(admission + Duration::from_nanos(1)));
+        record.set_deadline(deadline);
+        assert!(!record.is_before_deadline_at(now));
+        assert!(!record.is_before_deadline_at(now + Duration::from_nanos(1)));
     }
 
     #[test]
