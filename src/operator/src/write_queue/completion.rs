@@ -140,8 +140,9 @@ impl CompletionEntry {
     ///
     /// The state read and the deadline check happen under the same lock that
     /// serializes settlement publication. A settlement visible to this read is
-    /// classified by its publication time; a settlement published later samples
-    /// its time after this check, so it cannot be mistaken for a timely one.
+    /// classified by its publication time. A settlement published later records
+    /// its own publication instant, so a later observation classifies it against
+    /// the deadline rather than this earlier clock reading.
     fn observe(&self, completion_deadline: Instant) -> Option<CompletionWait> {
         let state = self.state.lock();
         if let Some(settled) = *state {
