@@ -12,23 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Dummy catalog for region server.
+//! Catalog adapters for resolving table dependencies when decoding logical plans.
 
 use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use common_catalog::consts::system_schema_name;
 use common_catalog::format_full_table_name;
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider};
 use datafusion::datasource::TableProvider;
 use session::context::QueryContextRef;
-use snafu::OptionExt;
+use snafu::{OptionExt, ensure};
 use table::table::adapter::DfTableProviderAdapter;
 
 use crate::CatalogManagerRef;
-use crate::error::TableNotExistSnafu;
+use crate::error::{QueryAccessDeniedSnafu, TableNotExistSnafu};
+use crate::system_schema::visibility::{MetadataObject, RowVisibility};
 
-/// Delegate the resolving requests to the `[CatalogManager]` unconditionally.
+/// Delegates table lookups to the catalog manager with an optional caller context.
 #[derive(Clone)]
 pub struct DummyCatalogList {
     catalog_manager: CatalogManagerRef,
@@ -131,18 +133,30 @@ impl SchemaProvider for DummySchemaProvider {
     }
 
     async fn table(&self, name: &str) -> datafusion::error::Result<Option<Arc<dyn TableProvider>>> {
+        let catalog = self.catalog_name.as_str();
+        let schema = self.schema_name.as_str();
         let table = self
             .catalog_manager
-            .table(
-                &self.catalog_name,
-                &self.schema_name,
-                name,
-                self.query_ctx.as_deref(),
-            )
+            .table(catalog, schema, name, self.query_ctx.as_deref())
             .await?
             .with_context(|| TableNotExistSnafu {
-                table: format_full_table_name(&self.catalog_name, &self.schema_name, name),
+                table: format_full_table_name(catalog, schema, name),
             })?;
+
+        // A view grant alone does not authorize its underlying unfiltered system relations.
+        if system_schema_name(schema).is_some() && !table.requires_frontend_scan() {
+            let visibility = RowVisibility::for_scan(
+                self.catalog_manager.as_ref(),
+                self.query_ctx.as_ref(),
+                catalog,
+                schema,
+            )?;
+            let info = table.table_info();
+            ensure!(
+                visibility.is_visible(MetadataObject::table(catalog, schema, &info))?,
+                QueryAccessDeniedSnafu { catalog, schema }
+            );
+        }
 
         let table_provider: Arc<dyn TableProvider> = Arc::new(DfTableProviderAdapter::new(table));
 
