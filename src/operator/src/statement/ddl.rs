@@ -130,7 +130,7 @@ use crate::statement::StatementExecutor;
 pub use crate::statement::partition::parse_partitions;
 use crate::statement::partition::{
     catalog_columns, create_partitions_stmt, prepare_table_partitions, validate_create_like,
-    validate_logical_create,
+    validate_logical_create, validate_repartition_keys,
 };
 use crate::utils::{to_executor_context, to_executor_context_with_origin_frontend};
 
@@ -2678,6 +2678,7 @@ fn validate_table_partition_columns(
     table_info: &TableInfo,
     partition_cols: &[String],
 ) -> Result<()> {
+    validate_repartition_keys(table_info, partition_cols)?;
     let meta = &table_info.meta;
     let append_mode = meta.options.extra_options.get(APPEND_MODE_KEY);
     if keeps_duplicate_rows(&meta.engine, append_mode.map(String::as_str)) {
@@ -2849,6 +2850,9 @@ pub fn create_table_info(
     let next_column_id = column_schemas.len() as u32;
     if let Some(columns) = catalog_columns(create_table, &partition_columns) {
         for column in columns {
+            if partition_columns.is_empty() && column_name_to_index_map.contains_key(&column.name) {
+                continue;
+            }
             column_name_to_index_map.insert(column.name.clone(), column_schemas.len());
             column_schemas.push(column);
         }
@@ -4376,6 +4380,60 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
         };
         let err = parse_partitions(&create, Some(partitions), &QueryContext::arc()).unwrap_err();
         assert!(matches!(err, error::Error::ColumnNotFound { msg, .. } if msg == "missing"));
+    }
+
+    #[test]
+    fn test_narthex_partition_create() {
+        let ctx = QueryContext::arc();
+        let mut create = create_expr_from_sql(
+            "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, host STRING PRIMARY KEY, val DOUBLE)
+             ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex')",
+        );
+        let explicit = Partitions {
+            column_list: vec![Ident::new("host")],
+            exprs: vec![],
+        };
+        let err = prepare_table_partitions(&mut create, Some(explicit.clone()), &ctx).unwrap_err();
+        assert!(err.to_string().contains("metric_table_partitions"));
+        let (rules, info) = prepare_table_partitions(&mut create, None, &ctx).unwrap();
+        assert!(rules.is_empty());
+        assert!(info.meta.partition_key_indices.is_empty());
+        for key in table::requests::METRIC_PARTITION_COLUMNS {
+            assert!(info.meta.schema.column_index_by_name(key).is_some());
+        }
+        assert_eq!(create.column_defs.len(), 3);
+
+        create.table_options.remove("sst_format");
+        let (_, info) = prepare_table_partitions(&mut create, Some(explicit), &ctx).unwrap();
+        assert_eq!(info.meta.partition_key_indices, [1]);
+    }
+
+    #[test]
+    fn test_narthex_partition_targets() {
+        let mut create = create_expr_from_sql(
+            "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, host STRING PRIMARY KEY, val DOUBLE)
+             ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex',
+                                 metric_table_partitions='2')",
+        );
+        let (rules, info) =
+            prepare_table_partitions(&mut create, None, &QueryContext::arc()).unwrap();
+        assert_eq!(rules.len(), 2);
+        assert!(info.has_metric_partition_keys());
+        for (columns, allowed) in [
+            (vec!["__table_id"], true),
+            (vec!["__table_id", "__tsid"], true),
+            (vec!["__tsid"], false),
+            (vec!["__tsid", "__table_id"], false),
+            (vec!["host"], false),
+            (vec!["__table_id", "host"], false),
+            (vec!["__table_id", "__tsid", "host"], false),
+            (vec!["ts"], false),
+            (vec!["val"], false),
+        ] {
+            let keys = columns.into_iter().map(String::from).collect::<Vec<_>>();
+            let result = validate_table_partition_columns(&info, &keys);
+            assert_eq!(result.is_ok(), allowed, "{keys:?}: {result:?}");
+        }
     }
 
     #[test]

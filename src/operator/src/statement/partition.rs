@@ -29,7 +29,9 @@ use snafu::{OptionExt, ResultExt};
 use sql::statements::create::Partitions;
 use table::metadata::{TableInfo, TableInfoRef};
 
-pub(crate) use self::metric::{catalog_columns, validate_create_like, validate_logical_create};
+pub(crate) use self::metric::{
+    catalog_columns, validate_create_like, validate_logical_create, validate_repartition_keys,
+};
 use crate::error::{ColumnDataTypeSnafu, ColumnNotFoundSnafu, InvalidPartitionSnafu, Result};
 use crate::statement::ddl::{
     convert_one_expr, create_table_info, validate_new_table_partition_columns,

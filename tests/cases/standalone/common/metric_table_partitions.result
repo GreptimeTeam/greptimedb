@@ -75,3 +75,46 @@ DROP TABLE metric_hash_phy;
 
 Affected Rows: 0
 
+CREATE TABLE nx_phy (ts TIMESTAMP TIME INDEX, host STRING PRIMARY KEY, val DOUBLE)
+PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex');
+
+Error: 1004(InvalidArguments), Invalid partition columns for table 'nx_phy', reason: Narthex does not support explicit partition columns (host). Use metric_table_partitions
+
+CREATE TABLE nx_phy (ts TIMESTAMP TIME INDEX, host STRING PRIMARY KEY, val DOUBLE)
+ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex', metric_table_partitions='2');
+
+Affected Rows: 0
+
+ALTER TABLE nx_phy SPLIT PARTITION (iceberg_hash(__table_id) < 0)
+ON COLUMNS (__table_id, host) INTO (
+    iceberg_hash(__table_id) < 0 AND host < 'm',
+    iceberg_hash(__table_id) < 0 AND host >= 'm'
+);
+
+Error: 1004(InvalidArguments), Invalid partition columns for table 'nx_phy', reason: Narthex requires (__table_id) or (__table_id, __tsid), got (__table_id, host)
+
+SHOW CREATE TABLE nx_phy;
+
++--------+---------------------------------------+
+| Table  | Create Table                          |
++--------+---------------------------------------+
+| nx_phy | CREATE TABLE IF NOT EXISTS "nx_phy" ( |
+|        |   "ts" TIMESTAMP(3) NOT NULL,         |
+|        |   "host" STRING NULL,                 |
+|        |   "val" DOUBLE NULL,                  |
+|        |   TIME INDEX ("ts"),                  |
+|        |   PRIMARY KEY ("host")                |
+|        | )                                     |
+|        | ENGINE=metric                         |
+|        | WITH(                                 |
+|        |   metric_table_partitions = '2',      |
+|        |   physical_metric_table = 'true',     |
+|        |   sst_format = 'narthex'              |
+|        | )                                     |
++--------+---------------------------------------+
+
+DROP TABLE nx_phy;
+
+Affected Rows: 0
+

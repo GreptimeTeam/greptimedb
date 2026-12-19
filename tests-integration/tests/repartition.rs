@@ -510,6 +510,38 @@ async fn test_metric_table_partitions() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_narthex_partition_keys_before_first_logical_table() {
+    let (cluster, _home) = repartition_cluster("narthex_partition_keys").await;
+    let instance = cluster.fe_instance();
+    let ctx = QueryContext::arc();
+    for sql in [
+        "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
+         ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex')",
+        "ALTER TABLE phy PARTITION ON COLUMNS (__table_id) (__table_id < 100, __table_id >= 100)",
+        "ALTER TABLE phy SPLIT PARTITION (__table_id >= 100) ON COLUMNS (__table_id, __tsid) INTO (
+            __table_id >= 100 AND __tsid < 500,
+            __table_id >= 100 AND __tsid >= 500
+         )",
+    ] {
+        run_sql(instance, sql, ctx.clone()).await.unwrap();
+    }
+    let id = get_table_id(&cluster.metasrv, "phy").await;
+    let info = cluster
+        .metasrv
+        .table_metadata_manager()
+        .table_info_manager()
+        .get(id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(info.table_info.has_metric_partition_keys());
+    assert_eq!(
+        partition_expressions_of(instance, "phy", ctx).await.len(),
+        3
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_metric_table_partitions_like_after_split() {
     let (cluster, _home) = repartition_cluster("metric_partitions_like").await;
     let instance = cluster.fe_instance();

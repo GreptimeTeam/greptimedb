@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! CREATE and SHOW CREATE handling for physical metric table hash partitions.
+//! Partition rules for physical metric tables.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use api::v1::CreateTableExpr;
@@ -30,10 +31,13 @@ use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, METRIC_ENGINE_NAME,
     PHYSICAL_TABLE_METADATA_KEY, is_metric_engine_internal_column,
 };
+use store_api::mito_engine_options::SST_FORMAT_KEY;
 use table::metadata::{TableInfo, TableInfoRef};
 use table::requests::{METRIC_PARTITION_COLUMNS, METRIC_TABLE_PARTITIONS_KEY};
 
-use crate::error::{InvalidPartitionSnafu, InvalidSqlSnafu, NotSupportedSnafu, Result};
+use crate::error::{
+    InvalidPartitionColumnsSnafu, InvalidPartitionSnafu, InvalidSqlSnafu, NotSupportedSnafu, Result,
+};
 
 const PHYSICAL_TABLE_REQUIRED: &str = "metric_table_partitions requires a physical metric table";
 
@@ -74,6 +78,23 @@ pub(crate) fn expand(
     create: &mut CreateTableExpr,
     partitions: Option<&Partitions>,
 ) -> Result<Option<MetricPartitions>> {
+    if let Some(partitions) = partitions
+        && is_physical_metric(create)
+        && uses_narthex(&create.table_options)
+    {
+        let columns = partitions
+            .column_list
+            .iter()
+            .map(|c| c.value.as_str())
+            .collect::<Vec<_>>();
+        return InvalidPartitionColumnsSnafu {
+            table: &create.table_name,
+            reason: format!(
+                "Narthex does not support explicit partition columns ({}). Use metric_table_partitions",
+                columns.join(", ")
+            ),
+        }.fail();
+    }
     let Some(value) = create.table_options.remove(METRIC_TABLE_PARTITIONS_KEY) else {
         return Ok(None);
     };
@@ -111,7 +132,11 @@ pub(crate) fn catalog_columns(
     create: &CreateTableExpr,
     keys: &[String],
 ) -> Option<[ColumnSchema; 2]> {
-    (is_physical_metric(create) && keys == METRIC_PARTITION_COLUMNS).then(|| {
+    // An unpartitioned Narthex table can later use either identity key list.
+    (is_physical_metric(create)
+        && (keys == METRIC_PARTITION_COLUMNS
+            || (keys.is_empty() && uses_narthex(&create.table_options))))
+    .then(|| {
         [
             ColumnSchema::new(
                 DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
@@ -145,6 +170,30 @@ pub(crate) fn restore_shorthand(
         .extra_options
         .insert(METRIC_TABLE_PARTITIONS_KEY.to_string(), count.to_string());
     true
+}
+
+/// Checks the effective target, including splits that inherit the current keys.
+pub(crate) fn validate_repartition_keys(table: &TableInfo, keys: &[String]) -> Result<()> {
+    if table.meta.engine == METRIC_ENGINE_NAME
+        && table.is_physical_table()
+        && uses_narthex(&table.meta.options.extra_options)
+    {
+        ensure!(
+            keys == [DATA_SCHEMA_TABLE_ID_COLUMN_NAME] || keys == METRIC_PARTITION_COLUMNS,
+            InvalidPartitionColumnsSnafu {
+                table: &table.name,
+                reason: format!(
+                    "Narthex requires (__table_id) or (__table_id, __tsid), got ({})",
+                    keys.join(", ")
+                ),
+            }
+        );
+    }
+    Ok(())
+}
+
+fn uses_narthex(options: &HashMap<String, String>) -> bool {
+    options.get(SST_FORMAT_KEY).map(String::as_str) == Some(crate::insert::NARTHEX_SST_FORMAT)
 }
 
 fn is_physical_metric(create: &CreateTableExpr) -> bool {
