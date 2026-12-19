@@ -3711,10 +3711,13 @@ mod tests {
     }
 
     /// Rebuilds a stale six-row insert or delete through the real partitioner
-    /// with several non-zero attribution spans sharing one owner. Each rebuilt
-    /// request must keep its own rows in payload order and acknowledge only
+    /// with one attribution span owned by a single progress owner. The
+    /// multi-region route refresh must preserve payload order and ownership,
+    /// and each rebuilt request must keep its own rows and acknowledge only
     /// those rows to the shared owner.
-    async fn assert_rebuild_attributed_rows_preserves_same_owner_multiple_spans(insert: bool) {
+    async fn assert_rebuild_attributed_rows_preserves_single_span_owner_across_route_refresh(
+        insert: bool,
+    ) {
         let (manager, cache) = create_fixture().await;
         let table_info = cache.get(1).await.unwrap().unwrap();
         let (_, versions) = manager
@@ -3730,9 +3733,7 @@ mod tests {
         let request = build_row_request(build_rows(&[70, 1, 20, 80, 2, 30]), insert, 99, Some(0));
         let header = request.header.clone();
         let original_rows = write_request::write_row_count(&request);
-        let mut attribution = WriteAttribution::new(2, Some(Arc::clone(&progress)));
-        attribution.extend(WriteAttribution::new(1, Some(Arc::clone(&progress))));
-        attribution.extend(WriteAttribution::new(3, Some(Arc::clone(&progress))));
+        let attribution = WriteAttribution::new(original_rows, Some(Arc::clone(&progress)));
         assert_eq!(original_rows, 6);
         assert_eq!(original_rows, attribution.row_count());
 
@@ -3766,13 +3767,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_rebuild_attributed_insert_with_same_owner_multiple_spans_preserves_ownership() {
-        assert_rebuild_attributed_rows_preserves_same_owner_multiple_spans(true).await;
+    async fn test_rebuild_attributed_insert_preserves_single_span_owner_across_route_refresh() {
+        assert_rebuild_attributed_rows_preserves_single_span_owner_across_route_refresh(true).await;
     }
 
     #[tokio::test]
-    async fn test_rebuild_attributed_delete_with_same_owner_multiple_spans_preserves_ownership() {
-        assert_rebuild_attributed_rows_preserves_same_owner_multiple_spans(false).await;
+    async fn test_rebuild_attributed_delete_preserves_single_span_owner_across_route_refresh() {
+        assert_rebuild_attributed_rows_preserves_single_span_owner_across_route_refresh(false)
+            .await;
     }
 
     /// Rebuilds a stale three-row insert or delete carrying two owners. Direct

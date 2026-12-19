@@ -129,64 +129,23 @@ impl WriteAttribution {
         Ok(())
     }
 
-    /// Rebuilds the attribution for `rows` payload rows when the source spans
-    /// have a single consistent owner.
+    /// Creates an attribution with one ownership span for `rows` rows, preserving
+    /// the owner of the single ownership span in `self`, if any.
     ///
-    /// The rebuilt attribution covers `rows` rows. Direct row writes have one
-    /// owner even when a refreshed route splits them. Zero-row spans do not
-    /// participate in owner selection. Untracked attributions and those with no
-    /// non-empty tracked span rebuild as untracked. Non-empty tracked spans may
-    /// share the same [`WriteProgress`] owner.
+    /// Direct row writes have one owner even when a refreshed route splits them.
     ///
-    /// Returns an error when non-empty spans have different owners or mix
-    /// tracked and untracked ownership.
+    /// Returns an error when `self` has more than one ownership span.
     pub(crate) fn for_rows(&self, rows: usize) -> Result<Self> {
-        // Without an owner there is no progress to attribute and the source
-        // totals are never used, so empty and untracked attributions rebuild
-        // untracked without a row-count check.
-        if !self.is_tracked() {
-            return Ok(Self::new(rows, None));
-        }
-        let mut owner: Option<&Arc<WriteProgress>> = None;
-        let mut has_untracked = false;
-        // Zero-row spans cover no payload rows, so they neither establish an
-        // owner nor conflict with the ownership of any non-zero span.
-        for (span_rows, progress) in &self.spans {
-            if *span_rows == 0 {
-                continue;
+        ensure!(
+            self.spans.len() <= 1,
+            UnexpectedSnafu {
+                err_msg: "Cannot repartition shared ownership without a row mask",
             }
-            match progress {
-                Some(progress) => {
-                    ensure!(
-                        !has_untracked,
-                        UnexpectedSnafu {
-                            err_msg: "Cannot repartition mixed ownership without a row mask",
-                        }
-                    );
-                    match owner {
-                        Some(current) => {
-                            ensure!(
-                                Arc::ptr_eq(current, progress),
-                                UnexpectedSnafu {
-                                    err_msg: "Cannot repartition mixed ownership without a row mask",
-                                }
-                            );
-                        }
-                        None => owner = Some(progress),
-                    }
-                }
-                None => {
-                    ensure!(
-                        owner.is_none(),
-                        UnexpectedSnafu {
-                            err_msg: "Cannot repartition mixed ownership without a row mask",
-                        }
-                    );
-                    has_untracked = true;
-                }
-            }
-        }
-        Ok(Self::new(rows, owner.cloned()))
+        );
+        Ok(Self::new(
+            rows,
+            self.spans.first().and_then(|(_, p)| p.clone()),
+        ))
     }
 }
 
@@ -241,151 +200,16 @@ mod tests {
         assert!(!rebuilt.is_tracked());
         rebuilt.record(3).unwrap();
         assert_eq!(single.row_count(), 5);
-
-        // Untracked spans may be several; the rebuilt attribution is
-        // untracked and uses the rebuilt row count.
-        let mut untracked = WriteAttribution::new(2, None);
-        untracked.extend(WriteAttribution::new(3, None));
-        let rebuilt = untracked.for_rows(4).unwrap();
-        assert_eq!(rebuilt.row_count(), 4);
-        assert!(!rebuilt.is_tracked());
-        assert_eq!(untracked.row_count(), 5);
-        assert_eq!(untracked.spans.len(), 2);
     }
 
     #[test]
-    fn test_for_rows_ignores_zero_row_untracked_span_before_tracked() {
-        let owner = Arc::new(WriteProgress::default());
-        let mut attribution = WriteAttribution::new(0, None);
-        attribution.extend(WriteAttribution::new(3, Some(Arc::clone(&owner))));
-
-        let rebuilt = attribution.for_rows(2).unwrap();
-
-        assert_eq!(rebuilt.row_count(), 2);
-        assert!(rebuilt.is_tracked());
-        assert_eq!(rebuilt.spans.len(), 1);
-        assert!(Arc::ptr_eq(rebuilt.spans[0].1.as_ref().unwrap(), &owner));
-        assert_eq!(attribution.row_count(), 3);
-        assert_eq!(attribution.spans.len(), 2);
-        assert!(attribution.spans[0].1.is_none());
-
-        rebuilt.record(2).unwrap();
-        assert_eq!(owner.written(), 2);
-    }
-
-    #[test]
-    fn test_for_rows_ignores_zero_row_untracked_span_after_tracked() {
-        let owner = Arc::new(WriteProgress::default());
-        let mut attribution = WriteAttribution::new(3, Some(Arc::clone(&owner)));
-        attribution.extend(WriteAttribution::new(0, None));
-
-        let rebuilt = attribution.for_rows(2).unwrap();
-
-        assert_eq!(rebuilt.row_count(), 2);
-        assert!(rebuilt.is_tracked());
-        assert_eq!(rebuilt.spans.len(), 1);
-        assert!(Arc::ptr_eq(rebuilt.spans[0].1.as_ref().unwrap(), &owner));
-        assert_eq!(attribution.row_count(), 3);
-        assert_eq!(attribution.spans.len(), 2);
-        assert!(attribution.spans[1].1.is_none());
-
-        rebuilt.record(2).unwrap();
-        assert_eq!(owner.written(), 2);
-    }
-
-    #[test]
-    fn test_for_rows_ignores_zero_row_span_with_different_owner() {
-        let owner = Arc::new(WriteProgress::default());
-        let zero_owner = Arc::new(WriteProgress::default());
-
-        let mut before = WriteAttribution::new(0, Some(Arc::clone(&zero_owner)));
-        before.extend(WriteAttribution::new(3, Some(Arc::clone(&owner))));
-        let rebuilt = before.for_rows(2).unwrap();
-
-        assert_eq!(rebuilt.row_count(), 2);
-        assert!(rebuilt.is_tracked());
-        assert_eq!(rebuilt.spans.len(), 1);
-        assert!(Arc::ptr_eq(rebuilt.spans[0].1.as_ref().unwrap(), &owner));
-        assert_eq!(before.row_count(), 3);
-        assert_eq!(before.spans.len(), 2);
-        assert!(Arc::ptr_eq(
-            before.spans[0].1.as_ref().unwrap(),
-            &zero_owner
-        ));
-        rebuilt.record(2).unwrap();
-        assert_eq!(owner.written(), 2);
-        assert_eq!(zero_owner.written(), 0);
-
-        let mut after = WriteAttribution::new(3, Some(Arc::clone(&owner)));
-        after.extend(WriteAttribution::new(0, Some(Arc::clone(&zero_owner))));
-        let rebuilt = after.for_rows(1).unwrap();
-
-        assert_eq!(rebuilt.row_count(), 1);
-        assert!(rebuilt.is_tracked());
-        assert_eq!(rebuilt.spans.len(), 1);
-        assert!(Arc::ptr_eq(rebuilt.spans[0].1.as_ref().unwrap(), &owner));
-        assert_eq!(after.row_count(), 3);
-        assert_eq!(after.spans.len(), 2);
-        assert!(Arc::ptr_eq(after.spans[1].1.as_ref().unwrap(), &zero_owner));
-        rebuilt.record(1).unwrap();
-        assert_eq!(owner.written(), 3);
-        assert_eq!(zero_owner.written(), 0);
-    }
-
-    #[test]
-    fn test_for_rows_accepts_multiple_spans_with_one_owner() {
+    fn test_for_rows_rejects_multiple_spans() {
         let owner = Arc::new(WriteProgress::default());
         let mut attribution = WriteAttribution::new(2, Some(Arc::clone(&owner)));
         attribution.extend(WriteAttribution::new(3, Some(Arc::clone(&owner))));
-
-        let rebuilt = attribution.for_rows(4).unwrap();
-
-        // Several source spans collapse into one span for their shared owner.
-        assert_eq!(rebuilt.row_count(), 4);
-        assert!(rebuilt.is_tracked());
-        assert_eq!(rebuilt.spans.len(), 1);
-        assert!(Arc::ptr_eq(rebuilt.spans[0].1.as_ref().unwrap(), &owner));
-        assert_eq!(attribution.row_count(), 5);
-        assert_eq!(attribution.spans.len(), 2);
-
-        rebuilt.record(4).unwrap();
-        assert_eq!(owner.written(), 4);
-    }
-
-    #[test]
-    fn test_for_rows_rejects_different_owners() {
-        let first = Arc::new(WriteProgress::default());
-        let second = Arc::new(WriteProgress::default());
-        let mut attribution = WriteAttribution::new(2, Some(Arc::clone(&first)));
-        attribution.extend(WriteAttribution::new(1, Some(Arc::clone(&second))));
-
-        let error = attribution.for_rows(3).unwrap_err();
-
-        assert!(
-            matches!(error, common_meta::error::Error::Unexpected { .. }),
-            "unexpected error: {error}"
-        );
-        assert_eq!(first.written(), 0);
-        assert_eq!(second.written(), 0);
-        assert_eq!(attribution.spans.len(), 2);
-        assert_eq!(attribution.row_count(), 3);
-        assert!(Arc::ptr_eq(
-            attribution.spans[0].1.as_ref().unwrap(),
-            &first
-        ));
-        assert!(Arc::ptr_eq(
-            attribution.spans[1].1.as_ref().unwrap(),
-            &second
-        ));
-    }
-
-    #[test]
-    fn test_for_rows_rejects_mixed_tracked_and_untracked_spans() {
-        let owner = Arc::new(WriteProgress::default());
-        let mut attribution = WriteAttribution::new(2, Some(Arc::clone(&owner)));
-        attribution.extend(WriteAttribution::new(3, None));
 
         let error = attribution.for_rows(5).unwrap_err();
+
         assert!(
             matches!(error, common_meta::error::Error::Unexpected { .. }),
             "unexpected error: {error}"
@@ -397,22 +221,8 @@ mod tests {
             attribution.spans[0].1.as_ref().unwrap(),
             &owner
         ));
-        assert!(attribution.spans[1].1.is_none());
-
-        // An untracked span before the tracked one is rejected the same way.
-        let mut untracked_first = WriteAttribution::new(3, None);
-        untracked_first.extend(WriteAttribution::new(2, Some(Arc::clone(&owner))));
-        let error = untracked_first.for_rows(5).unwrap_err();
-        assert!(
-            matches!(error, common_meta::error::Error::Unexpected { .. }),
-            "unexpected error: {error}"
-        );
-        assert_eq!(owner.written(), 0);
-        assert_eq!(untracked_first.spans.len(), 2);
-        assert_eq!(untracked_first.row_count(), 5);
-        assert!(untracked_first.spans[0].1.is_none());
         assert!(Arc::ptr_eq(
-            untracked_first.spans[1].1.as_ref().unwrap(),
+            attribution.spans[1].1.as_ref().unwrap(),
             &owner
         ));
     }

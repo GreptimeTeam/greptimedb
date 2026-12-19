@@ -494,32 +494,14 @@ impl WriteDispatcher {
                     if let Some(error) = failures.remove(&index) {
                         let failed_owners = owners.clone().unwrap_or_default();
                         let notification = notifications.get(index).cloned().flatten();
-                        if error.retry_hint().is_retryable() {
-                            attempts.push((
-                                failed_owners,
-                                WriteAttempt::Failed {
-                                    error,
-                                    request: Some(RoutedWrite {
-                                        peer: Arc::clone(&peer),
-                                        attribution: direct_attribution(
-                                            &request,
-                                            progress.cloned(),
-                                        ),
-                                        request: Arc::new(request),
-                                        owners,
-                                        notification,
-                                    }),
-                                },
-                            ));
-                        } else {
-                            attempts.push((
-                                failed_owners,
-                                WriteAttempt::Failed {
-                                    error,
-                                    request: None,
-                                },
-                            ));
-                        }
+                        let request = error.retry_hint().is_retryable().then(|| RoutedWrite {
+                            peer: Arc::clone(&peer),
+                            attribution: direct_attribution(&request, progress.cloned()),
+                            request: Arc::new(request),
+                            owners,
+                            notification,
+                        });
+                        attempts.push((failed_owners, WriteAttempt::Failed { error, request }));
                     } else {
                         success_owners.extend(owners.unwrap_or_default());
                     }
@@ -541,28 +523,29 @@ impl WriteDispatcher {
             error => {
                 // A whole-RPC failure cannot confirm success for any entry.
                 let error = Arc::new(error);
-                let mut attempts = Vec::new();
-                for (index, request) in requests.into_iter().enumerate() {
-                    let owners = owners.next();
-                    let failed_owners = owners.clone().unwrap_or_default();
-                    let notification = notifications.get(index).cloned().flatten();
-                    let (error, request) = if error.retry_hint().is_retryable() {
+                requests
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, request)| {
+                        let owners = owners.next();
+                        let failed_owners = owners.clone().unwrap_or_default();
+                        let notification = notifications.get(index).cloned().flatten();
+                        let request = error.retry_hint().is_retryable().then(|| RoutedWrite {
+                            peer: Arc::clone(&peer),
+                            attribution: direct_attribution(&request, progress.cloned()),
+                            request: Arc::new(request),
+                            owners,
+                            notification,
+                        });
                         (
-                            BatchRequestSnafu.into_error(Arc::clone(&error)),
-                            Some(RoutedWrite {
-                                peer: Arc::clone(&peer),
-                                attribution: direct_attribution(&request, progress.cloned()),
-                                request: Arc::new(request),
-                                owners,
-                                notification,
-                            }),
+                            failed_owners,
+                            WriteAttempt::Failed {
+                                error: BatchRequestSnafu.into_error(Arc::clone(&error)),
+                                request,
+                            },
                         )
-                    } else {
-                        (BatchRequestSnafu.into_error(Arc::clone(&error)), None)
-                    };
-                    attempts.push((failed_owners, WriteAttempt::Failed { error, request }));
-                }
-                attempts
+                    })
+                    .collect()
             }
         }
     }
