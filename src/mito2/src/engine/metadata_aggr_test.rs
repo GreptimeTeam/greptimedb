@@ -4059,11 +4059,43 @@ async fn test_term_selection_keeps_failed_file_residual() {
         }
     }
 
+    struct RecordingReader {
+        inner: mock::Reader,
+        path: String,
+        reads: Arc<Mutex<Vec<(String, mock::BytesRange)>>>,
+    }
+    impl mock::Read for RecordingReader {
+        async fn read(
+            &self,
+            range: mock::BytesRange,
+        ) -> object_store::Result<(mock::RpRead, object_store::Buffer)> {
+            self.reads.lock().unwrap().push((self.path.clone(), range));
+            self.inner.read(range).await
+        }
+
+        async fn open(
+            &self,
+            range: mock::BytesRange,
+        ) -> object_store::Result<(mock::RpRead, Box<dyn mock::ReadStreamDyn>)> {
+            self.reads.lock().unwrap().push((self.path.clone(), range));
+            self.inner.open(range).await
+        }
+    }
+
     // The next read of this file's index fails; later reads succeed.
     let fail_next: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let armed = fail_next.clone();
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let recorded = reads.clone();
     let layer = MockLayerBuilder::default()
         .reader_factory(Arc::new(move |path, _, inner| {
+            if path.ends_with(".parquet") {
+                return Box::new(RecordingReader {
+                    inner,
+                    path: path.to_string(),
+                    reads: recorded.clone(),
+                });
+            }
             let mut armed = armed.lock().unwrap();
             if path.ends_with(".puffin")
                 && armed
@@ -4123,11 +4155,24 @@ async fn test_term_selection_keeps_failed_file_residual() {
         "ok",
         "error",
     ];
+    // Text chunks far above the parquet reader's 512 KiB merge gap, so a read
+    // that skips the text column does not fetch its bytes as filler.
+    let mut seed = 1u64;
+    let mut filler = || {
+        (0..400 * 1024)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                char::from(b'a' + (seed >> 59) as u8)
+            })
+            .collect::<String>()
+    };
     for (start, end) in [(0, 3), (3, 6)] {
         let mut rows = build_rows(start, end);
         for (row, text) in rows.iter_mut().zip(&texts[start..end]) {
             row.values[1] = api::v1::Value {
-                value_data: Some(ValueData::StringValue(text.to_string())),
+                value_data: Some(ValueData::StringValue(format!("{text} {}", filler()))),
             };
         }
         put_rows(
@@ -4202,6 +4247,7 @@ async fn test_term_selection_keeps_failed_file_residual() {
     assert!(decision.rows(&files[0]).await.is_none());
 
     *fail_next.lock().unwrap() = Some(failed);
+    reads.lock().unwrap().clear();
     let scanner = scan_region().region_scanner().await.unwrap();
     let plan = Arc::new(RegionScanExec::new(scanner, request.clone(), None).unwrap());
     let ctx = count_context();
@@ -4230,4 +4276,51 @@ async fn test_term_selection_keeps_failed_file_residual() {
         .map(|i| ScalarValue::TimestampMillisecond(Some(i * 1000), None))
         .collect();
     assert_eq!(ts, expected);
+
+    // Data reads overlapping a file's `field_0` chunks. The footer prefetch,
+    // a fixed tail read up to the end of the file, may cover the text chunk's
+    // end and is not counted.
+    let store = region.access_layer.object_store().clone();
+    let reads = reads.lock().unwrap().clone();
+    let text_reads = async |file: &FileHandle| {
+        let file_id = file.file_id().file_id().to_string();
+        let file_reads: Vec<_> = reads
+            .iter()
+            .filter(|(path, _)| path.contains(file_id.as_str()))
+            .collect();
+        assert!(!file_reads.is_empty(), "no reads of {file_id}");
+        let bytes = store.read(&file_reads[0].0).await.unwrap().to_bytes();
+        let footer = parquet::file::metadata::ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes)
+            .unwrap();
+        let column = footer
+            .file_metadata()
+            .schema_descr()
+            .columns()
+            .iter()
+            .position(|column| column.name() == "field_0")
+            .unwrap();
+        let text: Vec<_> = footer
+            .row_groups()
+            .iter()
+            .map(|row_group| {
+                let (start, len) = row_group.column(column).byte_range();
+                assert!(len > 512 * 1024);
+                start..start + len
+            })
+            .collect();
+        let file_len = bytes.len() as u64;
+        file_reads
+            .iter()
+            .filter(|(_, range)| {
+                let end = range.size().map_or(file_len, |size| range.offset() + size);
+                end < file_len
+                    && text
+                        .iter()
+                        .any(|text| range.offset() < text.end && text.start < end)
+            })
+            .count()
+    };
+    assert!(text_reads(&files[0]).await > 0);
+    assert_eq!(text_reads(&files[1]).await, 0);
 }
