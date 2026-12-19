@@ -4544,6 +4544,11 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
             expr.table_options
                 .insert(REPARTITION_COLUMN_HINT_KEY.into(), hint.into());
             let err = create_table_info(&expr, vec![]).unwrap_err();
+            assert!(matches!(err, error::Error::InvalidPartitionRule { .. }));
+            assert_eq!(
+                common_error::status_code::StatusCode::InvalidArguments,
+                common_error::ext::ErrorExt::status_code(&err)
+            );
             assert!(err.to_string().contains("the system manages"), "{err}");
         }
     }
