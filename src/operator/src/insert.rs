@@ -3487,7 +3487,7 @@ pub fn build_metric_physical_create_table_expr(
     Ok(create_table_expr)
 }
 
-const NARTHEX_SST_FORMAT: &str = "narthex";
+pub(crate) const NARTHEX_SST_FORMAT: &str = "narthex";
 
 fn narthex_requested(ctx: &QueryContextRef) -> bool {
     ctx.extension(EXPERIMENTAL_NARTHEX_EXTENSION_KEY) == Some("true")

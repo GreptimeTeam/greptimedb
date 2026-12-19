@@ -380,6 +380,207 @@ async fn partition_expressions_of(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_metric_table_partitions() {
+    let (cluster, _home) = repartition_cluster("metric_table_partitions").await;
+    let instance = cluster.fe_instance();
+    let ctx = QueryContext::arc();
+    let create = "CREATE TABLE hash_phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
+        ENGINE=metric WITH (physical_metric_table='true', metric_table_partitions='3')";
+    run_sql(instance, create, ctx.clone()).await.unwrap();
+    let id = get_table_id(&cluster.metasrv, "hash_phy").await;
+    let info = cluster
+        .metasrv
+        .table_metadata_manager()
+        .table_info_manager()
+        .get(id)
+        .await
+        .unwrap()
+        .unwrap();
+    let meta = &info.table_info.meta;
+    assert_eq!(
+        meta.partition_column_names()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["__table_id", "__tsid"]
+    );
+    assert!(
+        !meta
+            .options
+            .extra_options
+            .contains_key("metric_table_partitions")
+    );
+    assert_eq!(
+        meta.column_ids,
+        vec![
+            0,
+            1,
+            store_api::storage::consts::ReservedColumnId::table_id(),
+            store_api::storage::consts::ReservedColumnId::tsid()
+        ]
+    );
+    assert!(
+        meta.schema
+            .column_schema_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+            .unwrap()
+            .is_skipping_indexed()
+    );
+    let rules = |name: &str| {
+        format!(
+            "SELECT partition_description FROM information_schema.partitions
+         WHERE table_name = '{name}' ORDER BY partition_ordinal_position"
+        )
+    };
+    let original = query_output(instance, &rules("hash_phy")).await;
+    assert_eq!(
+        original
+            .lines()
+            .filter(|line| line.contains("iceberg_hash"))
+            .count(),
+        3
+    );
+
+    let show = run_sql(instance, "SHOW CREATE TABLE hash_phy", ctx.clone())
+        .await
+        .unwrap();
+    let OutputData::RecordBatches(batches) = show.data else {
+        panic!("missing SHOW CREATE output")
+    };
+    let ddl = batches
+        .iter()
+        .next()
+        .unwrap()
+        .column(1)
+        .as_string::<i32>()
+        .value(0);
+    assert!(
+        ddl.contains("metric_table_partitions") && !ddl.contains("__table_id"),
+        "{ddl}"
+    );
+    for (name, sql) in [
+        ("hash_replay", ddl.replace("hash_phy", "hash_replay")),
+        (
+            "hash_copy",
+            "CREATE TABLE hash_copy LIKE hash_phy".to_string(),
+        ),
+    ] {
+        run_sql(instance, &sql, ctx.clone()).await.unwrap();
+        assert_eq!(query_output(instance, &rules(name)).await, original);
+    }
+    for sql in [
+        "ALTER TABLE hash_phy SET 'metric_table_partitions' = '8'",
+        "CREATE TABLE invalid_logical (ts TIMESTAMP TIME INDEX, val DOUBLE)
+         ENGINE=metric WITH (on_physical_table='hash_phy', metric_table_partitions='2')",
+    ] {
+        let err = run_sql(instance, sql, ctx.clone()).await.unwrap_err();
+        let root = root_source(&err).unwrap_or(&err);
+        assert!(
+            root.to_string().contains("metric_table_partitions"),
+            "{root}"
+        );
+    }
+    for name in ["cpu_load", "disk_load"] {
+        run_sql(
+            instance,
+            &format!(
+                "CREATE TABLE {name} (host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, val DOUBLE)
+            ENGINE=metric WITH (on_physical_table='hash_phy')"
+            ),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+        run_sql(
+            instance,
+            &format!("INSERT INTO {name} VALUES ('a', 1000, 42), ('b', 2000, 43)"),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+    }
+    run_sql(instance, "ADMIN flush_table('hash_phy')", ctx.clone())
+        .await
+        .unwrap();
+    for name in ["cpu_load", "disk_load"] {
+        let rows = query_output(instance, &format!("SELECT host FROM {name} ORDER BY ts")).await;
+        assert_eq!(
+            rows,
+            "+------+\n| host |\n+------+\n| a    |\n| b    |\n+------+"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_narthex_partition_keys_before_first_logical_table() {
+    let (cluster, _home) = repartition_cluster("narthex_partition_keys").await;
+    let instance = cluster.fe_instance();
+    let ctx = QueryContext::arc();
+    for sql in [
+        "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
+         ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex')",
+        "ALTER TABLE phy PARTITION ON COLUMNS (__table_id) (__table_id < 100, __table_id >= 100)",
+        "ALTER TABLE phy SPLIT PARTITION (__table_id >= 100) ON COLUMNS (__table_id, __tsid) INTO (
+            __table_id >= 100 AND __tsid < 500,
+            __table_id >= 100 AND __tsid >= 500
+         )",
+    ] {
+        run_sql(instance, sql, ctx.clone()).await.unwrap();
+    }
+    let id = get_table_id(&cluster.metasrv, "phy").await;
+    let info = cluster
+        .metasrv
+        .table_metadata_manager()
+        .table_info_manager()
+        .get(id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(info.table_info.has_metric_partition_keys());
+    assert_eq!(
+        partition_expressions_of(instance, "phy", ctx).await.len(),
+        3
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_metric_table_partitions_like_after_split() {
+    let (cluster, _home) = repartition_cluster("metric_partitions_like").await;
+    let instance = cluster.fe_instance();
+    let ctx = QueryContext::arc();
+    for sql in [
+        "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
+         ENGINE=metric WITH (physical_metric_table='true', metric_table_partitions='2')",
+        "ALTER TABLE phy SPLIT PARTITION (iceberg_hash(__table_id) >= 0) INTO (
+            iceberg_hash(__table_id) >= 0 AND iceberg_hash(__table_id) < 123,
+            iceberg_hash(__table_id) >= 123
+         )",
+    ] {
+        run_sql(instance, sql, ctx.clone()).await.unwrap();
+    }
+
+    let ddl = query_output(instance, "SHOW CREATE TABLE phy").await;
+    assert!(!ddl.contains("metric_table_partitions"), "{ddl}");
+    assert!(ddl.contains("__table_id") && ddl.contains("123"), "{ddl}");
+    let err = run_sql(instance, "CREATE TABLE after_split LIKE phy", ctx.clone())
+        .await
+        .unwrap_err();
+    let root = root_source(&err).unwrap_or(&err);
+    assert!(
+        root.to_string().contains("Not supported: CREATE TABLE LIKE for physical metric tables with custom partitions on internal columns"),
+        "{root}"
+    );
+
+    // Visible tag partitions can still be copied through the ordinary LIKE path.
+    for sql in [
+        "CREATE TABLE tagged (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY)
+         PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+         ENGINE=metric WITH (physical_metric_table='true')",
+        "CREATE TABLE tagged_copy LIKE tagged",
+    ] {
+        run_sql(instance, sql, ctx.clone()).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_repartition_physical_metric_without_logical_table() {
     common_telemetry::init_default_ut_logging();
     let (store_config, _guard) = get_test_store_config(&StorageType::File);

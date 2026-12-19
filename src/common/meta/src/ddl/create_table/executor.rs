@@ -26,7 +26,9 @@ use store_api::storage::RegionId;
 use table::metadata::{TableId, TableInfo};
 use table::table_name::TableName;
 
-use crate::ddl::utils::raw_table_info::update_table_info_column_ids;
+use crate::ddl::utils::raw_table_info::{
+    build_new_physical_table_info, update_table_info_column_ids,
+};
 use crate::ddl::utils::{
     add_peer_context_if_needed, convert_region_routes_to_detecting_regions, ensure_schema_exists,
     extract_column_metadatas, region_storage_path,
@@ -188,7 +190,13 @@ impl CreateTableExecutor {
         region_wal_options: RegionWalOptions,
     ) -> Result<()> {
         if !column_metadatas.is_empty() {
-            update_table_info_column_ids(&mut table_info, column_metadatas);
+            if table_info.has_metric_partition_keys() {
+                // The data region owns the identity columns' index options. Publish
+                // its schema immediately, before the first logical CREATE.
+                table_info = build_new_physical_table_info(table_info, column_metadatas);
+            } else {
+                update_table_info_column_ids(&mut table_info, column_metadatas);
+            }
         }
         let detecting_regions =
             convert_region_routes_to_detecting_regions(&table_route.region_routes);

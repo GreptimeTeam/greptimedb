@@ -32,6 +32,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 pub use store_api::metric_engine_consts::LOGICAL_TABLE_METADATA_KEY;
 use store_api::metric_engine_consts::{
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
     MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING, METRIC_INTERNAL_KLL_KEY,
     PHYSICAL_TABLE_METADATA_KEY, PRIMARY_KEY_ENCODING, is_metric_engine_option_key,
 };
@@ -311,6 +312,13 @@ pub const STORAGE_KEY: &str = "storage";
 pub const COMMENT_KEY: &str = "comment";
 pub const AUTO_CREATE_TABLE_KEY: &str = "auto_create_table";
 pub const SKIP_WAL_KEY: &str = store_api::mito_engine_options::SKIP_WAL_KEY;
+/// CREATE-only shorthand for hash partitioning a physical metric table by logical table ID.
+pub const METRIC_TABLE_PARTITIONS_KEY: &str = "metric_table_partitions";
+/// Ordered partition keys reserved for system-generated physical metric partitions.
+pub const METRIC_PARTITION_COLUMNS: [&str; 2] = [
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+    DATA_SCHEMA_TSID_COLUMN_NAME,
+];
 pub const TRACE_TABLE_PARTITIONS_HINT_KEY: &str = "trace_table_partitions";
 
 /// Ordered, comma-separated candidate columns for partitioning an unpartitioned table.
