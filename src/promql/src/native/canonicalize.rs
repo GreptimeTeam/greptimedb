@@ -160,6 +160,19 @@ fn rewrite(
             op: op.clone(),
             parameter: Box::new(rewrite(parameter, source_tags, source_metrics)?),
         },
+        NativeExpr::ParameterizedWindow {
+            input,
+            op,
+            parameter,
+        } => NativeExpr::ParameterizedWindow {
+            input: Box::new(canonical(
+                rewrite(input, source_tags, source_metrics)?,
+                source_tags,
+                source_metrics,
+            )),
+            op: op.clone(),
+            parameter: Box::new(rewrite(parameter, source_tags, source_metrics)?),
+        },
         NativeExpr::Vector { input, op } => NativeExpr::Vector {
             input: Box::new(canonical(
                 rewrite(input, source_tags, source_metrics)?,

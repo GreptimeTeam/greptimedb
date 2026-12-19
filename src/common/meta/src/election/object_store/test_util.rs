@@ -18,9 +18,10 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use object_store::layers::mock::{
-    Buffer, BytesRange, Capability, Error, ErrorKind, Layer, Metadata, MetadataBuilder, OpCopy,
-    OpCreateDir, OpDelete, OpList, OpPresign, OpRead, OpRename, OpStat, OpWrite, OperationContext,
-    Result, RpCreateDir, RpPresign, RpRead, RpRename, RpStat, Service, Servicer, Timestamp, oio,
+    Buffer, BytesRange, Capability, Error, ErrorKind, Hints, Layer, Metadata, MetadataBuilder,
+    OpCopy, OpCreateDir, OpDelete, OpList, OpPresign, OpRead, OpRename, OpStat, OpWrite,
+    OperationContext, Result, RpCreateDir, RpPresign, RpRead, RpRename, RpStat, Service, Servicer,
+    Timestamp, oio,
 };
 use object_store::{ObjectStore, ServiceInfo};
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -107,15 +108,13 @@ impl Default for Backend {
         Self {
             data: Arc::default(),
             scheme: "s3",
-            capability: Capability {
-                read: true,
-                write: true,
-                list: true,
-                delete: true,
-                write_with_if_not_exists: true,
-                write_with_if_match: true,
-                ..Default::default()
-            },
+            capability: Capability::new()
+                .with_read(true)
+                .with_write(true)
+                .with_list(true)
+                .with_delete(true)
+                .with_write_with_if_not_exists(true)
+                .with_write_with_if_match(true),
             clock: None,
         }
     }
@@ -289,6 +288,10 @@ impl Service for Backend {
 
     fn capability(&self) -> Capability {
         self.capability
+    }
+
+    fn hints(&self) -> Hints {
+        Hints::new()
     }
 
     fn read(&self, _: &OperationContext, path: &str, _: OpRead) -> Result<Self::Reader> {
@@ -735,6 +738,10 @@ impl Service for CandidateService {
 
     fn capability(&self) -> Capability {
         self.inner.capability()
+    }
+
+    fn hints(&self) -> Hints {
+        self.inner.hints()
     }
 
     async fn create_dir(

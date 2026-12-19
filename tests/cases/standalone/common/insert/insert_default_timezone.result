@@ -192,6 +192,18 @@ SET time_zone = 'UTC';
 
 Affected Rows: 0
 
+INSERT INTO test3 (ts) SELECT '-202168-11-16 18:40:39.918853+0000';
+
+Affected Rows: 1
+
+SELECT CAST(ts AS BIGINT) AS ts_ms FROM test3 ORDER BY ts LIMIT 1;
+
++-------------------+
+| ts_ms             |
++-------------------+
+| -6441945398360082 |
++-------------------+
+
 DROP TABLE test1;
 
 Affected Rows: 0

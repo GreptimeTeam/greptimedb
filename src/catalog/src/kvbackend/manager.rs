@@ -26,12 +26,12 @@ use common_meta::cache::{
     LayeredCacheRegistryRef, TableInfoCacheRef, TableNameCacheRef, TableRoute, TableRouteCacheRef,
     ViewInfoCacheRef,
 };
-use common_meta::key::TableMetadataManagerRef;
 use common_meta::key::catalog_name::CatalogNameKey;
 use common_meta::key::flow::FlowMetadataManager;
 use common_meta::key::schema_name::SchemaNameKey;
 use common_meta::key::table_info::TableInfoValue;
 use common_meta::key::table_name::TableNameKey;
+use common_meta::key::{MetadataKey, TableMetadataManagerRef};
 use common_meta::kv_backend::KvBackendRef;
 use common_procedure::ProcedureManagerRef;
 use futures_util::stream::BoxStream;
@@ -41,7 +41,7 @@ use moka::sync::Cache;
 use partition::manager::PartitionRuleManagerRef;
 use session::context::{Channel, QueryContext};
 use snafu::prelude::*;
-use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
+use store_api::metric_engine_consts::{LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME};
 use table::TableRef;
 use table::dist_table::DistTable;
 use table::metadata::{TableId, TableInfoRef};
@@ -220,8 +220,10 @@ impl KvBackendCatalogManager {
         self.procedure_manager.clone()
     }
 
-    // Override logical table's partition key indices with physical table's.
-    async fn override_logical_table_partition_key_indices(
+    // Rebuild the logical table view with the physical table's current info: override
+    // its partition key indices from the physical table, and refresh its stored
+    // `on_physical_table` option to the physical table's current name.
+    async fn override_logical_table_with_physical_info(
         table_route_cache: &TableRouteCacheRef,
         table_info_cache: &TableInfoCacheRef,
         table: TableRef,
@@ -303,6 +305,17 @@ impl KvBackendCatalogManager {
 
     fn logical_table(info: TableInfoRef, physical_table_info: &TableInfoRef) -> TableRef {
         let mut new_table_info = info.as_ref().clone();
+
+        // The stored `on_physical_table` is the CREATE-time physical table name; renaming
+        // the physical table does not update dependent logical tables' metadata.
+        if let Some(physical_table_name) = new_table_info
+            .meta
+            .options
+            .extra_options
+            .get_mut(LOGICAL_TABLE_METADATA_KEY)
+        {
+            *physical_table_name = physical_table_info.name.clone();
+        }
 
         let mut phy_part_cols_not_in_logical_table = vec![];
 
@@ -425,11 +438,17 @@ impl CatalogManager for KvBackendCatalogManager {
             return Ok(true);
         }
 
+        // Use `kv_backend().get` rather than `schema_manager().exists` so distributed
+        // frontends hit `CachedKvBackend::get` instead of forwarding an uncached
+        // `RangeRequest` RPC to metasrv on every call. Checking raw key presence also
+        // avoids deserializing `SchemaNameValue` and tolerates legacy `b"null"` entries.
+        let key = SchemaNameKey::new(catalog, schema).to_bytes();
         self.table_metadata_manager
-            .schema_manager()
-            .exists(SchemaNameKey::new(catalog, schema))
+            .kv_backend()
+            .get(&key)
             .await
             .context(TableMetadataManagerSnafu)
+            .map(|kv| kv.is_some())
     }
 
     async fn table_exists(
@@ -479,7 +498,7 @@ impl CatalogManager for KvBackendCatalogManager {
                 self.cache_registry.get().context(CacheNotFoundSnafu {
                     name: "table_info_cache",
                 })?;
-            return Self::override_logical_table_partition_key_indices(
+            return Self::override_logical_table_with_physical_info(
                 &table_route_cache,
                 &table_info_cache,
                 table,
@@ -1328,13 +1347,14 @@ mod tests {
             CacheIdent::table_id_key,
         ));
 
-        let logical_table = DistTable::table(Arc::new(metric_table_info(
-            LOGICAL_TABLE_ID,
-            "logical",
-            vec![],
-        )));
+        let mut logical_info = metric_table_info(LOGICAL_TABLE_ID, "logical", vec![]);
+        logical_info.meta.options.extra_options.insert(
+            LOGICAL_TABLE_METADATA_KEY.to_string(),
+            "stale_physical".to_string(),
+        );
+        let logical_table = DistTable::table(Arc::new(logical_info));
         for _ in 0..2 {
-            let table = KvBackendCatalogManager::override_logical_table_partition_key_indices(
+            let table = KvBackendCatalogManager::override_logical_table_with_physical_info(
                 &table_route_cache,
                 &table_info_cache,
                 logical_table.clone(),
@@ -1342,7 +1362,177 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(table.table_info().meta.partition_key_indices, vec![1]);
+            assert_eq!(
+                table
+                    .table_info()
+                    .meta
+                    .options
+                    .extra_options
+                    .get(LOGICAL_TABLE_METADATA_KEY)
+                    .map(String::as_str),
+                Some("physical")
+            );
         }
         assert_eq!(load_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn test_schema_exists_uses_cached_get_and_invalidates() {
+        use std::sync::RwLock;
+
+        use common_meta::cache_invalidator::{CacheInvalidator, Context};
+        use common_meta::key::schema_name::SchemaName;
+        use common_meta::kv_backend::{KvBackend, TxnService};
+        use common_meta::rpc::KeyValue;
+        use common_meta::rpc::store::{
+            BatchDeleteRequest, BatchDeleteResponse, BatchGetRequest, BatchGetResponse,
+            BatchPutRequest, BatchPutResponse, DeleteRangeRequest, DeleteRangeResponse, PutRequest,
+            PutResponse, RangeRequest, RangeResponse,
+        };
+
+        #[derive(Default)]
+        struct CountingGetOnlyKv {
+            entries: RwLock<HashMap<Vec<u8>, Vec<u8>>>,
+            get_count: AtomicUsize,
+        }
+
+        impl TxnService for CountingGetOnlyKv {
+            type Error = common_meta::error::Error;
+        }
+
+        #[async_trait::async_trait]
+        impl KvBackend for CountingGetOnlyKv {
+            fn name(&self) -> &str {
+                "CountingGetOnlyKv"
+            }
+
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+
+            async fn range(
+                &self,
+                _req: RangeRequest,
+            ) -> std::result::Result<RangeResponse, Self::Error> {
+                unreachable!("schema_exists must use cached get, not uncached range")
+            }
+
+            async fn get(&self, key: &[u8]) -> std::result::Result<Option<KeyValue>, Self::Error> {
+                self.get_count.fetch_add(1, Ordering::SeqCst);
+                Ok(self.entries.read().unwrap().get(key).map(|value| KeyValue {
+                    key: key.to_vec(),
+                    value: value.clone(),
+                }))
+            }
+
+            async fn put(&self, req: PutRequest) -> std::result::Result<PutResponse, Self::Error> {
+                self.entries.write().unwrap().insert(req.key, req.value);
+                Ok(PutResponse { prev_kv: None })
+            }
+
+            async fn batch_put(
+                &self,
+                _req: BatchPutRequest,
+            ) -> std::result::Result<BatchPutResponse, Self::Error> {
+                unimplemented!()
+            }
+
+            async fn batch_get(
+                &self,
+                _req: BatchGetRequest,
+            ) -> std::result::Result<BatchGetResponse, Self::Error> {
+                unimplemented!()
+            }
+
+            async fn delete_range(
+                &self,
+                _req: DeleteRangeRequest,
+            ) -> std::result::Result<DeleteRangeResponse, Self::Error> {
+                unimplemented!()
+            }
+
+            async fn batch_delete(
+                &self,
+                _req: BatchDeleteRequest,
+            ) -> std::result::Result<BatchDeleteResponse, Self::Error> {
+                unimplemented!()
+            }
+        }
+
+        let inner = Arc::new(CountingGetOnlyKv::default());
+        let public_key = SchemaNameKey::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME).to_bytes();
+        // Store legacy `b"null"` bytes to ensure existence checks do not fail JSON decoding.
+        inner
+            .entries
+            .write()
+            .unwrap()
+            .insert(public_key.clone(), b"null".to_vec());
+
+        let cached_kv =
+            Arc::new(crate::kvbackend::CachedKvBackendBuilder::new(inner.clone()).build());
+        let registry = cache::build_datanode_layered_cache_registry(cached_kv.clone());
+        let manager = batch_lookup_manager(cached_kv.clone(), Arc::new(registry));
+
+        // 1. System schemas short-circuit without touching KV.
+        assert!(
+            manager
+                .schema_exists(DEFAULT_CATALOG_NAME, INFORMATION_SCHEMA_NAME, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(inner.get_count.load(Ordering::SeqCst), 0);
+
+        // 2. Cold miss performs 1 remote `get`; warm hits perform 0 remote `get`s.
+        for _ in 0..5 {
+            assert!(
+                manager
+                    .schema_exists(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, None)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert_eq!(inner.get_count.load(Ordering::SeqCst), 1);
+
+        // 3. Missing schemas are not negative-cached, so creation becomes visible immediately.
+        let analytics_key = SchemaNameKey::new(DEFAULT_CATALOG_NAME, "analytics").to_bytes();
+        assert!(
+            !manager
+                .schema_exists(DEFAULT_CATALOG_NAME, "analytics", None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(inner.get_count.load(Ordering::SeqCst), 2);
+        inner
+            .entries
+            .write()
+            .unwrap()
+            .insert(analytics_key, br#"{}"#.to_vec());
+        assert!(
+            manager
+                .schema_exists(DEFAULT_CATALOG_NAME, "analytics", None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(inner.get_count.load(Ordering::SeqCst), 3);
+
+        // 4. SchemaName invalidation evicts dropped schemas from `CachedKvBackend`.
+        inner.entries.write().unwrap().remove(&public_key);
+        CacheInvalidator::invalidate(
+            cached_kv.as_ref(),
+            &Context::default(),
+            &[CacheIdent::SchemaName(SchemaName {
+                catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+                schema_name: DEFAULT_SCHEMA_NAME.to_string(),
+            })],
+        )
+        .await
+        .unwrap();
+        assert!(
+            !manager
+                .schema_exists(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(inner.get_count.load(Ordering::SeqCst), 4);
     }
 }

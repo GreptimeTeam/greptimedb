@@ -44,7 +44,7 @@ use crate::error::UnexpectedSnafu;
 use crate::gc::{DeletableFiles, GcConfig, LocalGcWorker, should_delete_file};
 use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList, RemovedFile};
 use crate::manifest::storage::{delta_file, gen_path};
-use crate::metrics::GC_SKIPPED_UNPARSABLE_FILES;
+use crate::metrics::{GC_ERRORS_TOTAL, GC_SKIPPED_UNPARSABLE_FILES};
 use crate::region::{MitoRegionRef, RegionLeaderState};
 use crate::sst::file::{ColumnIndexMetadata, FileHandle, FileMeta, IndexType, RegionIndexId};
 use crate::sst::location;
@@ -321,7 +321,7 @@ async fn test_gc_reclaims_obsolete_index_after_readers_and_linger_release(
             .update_manifest(
                 RegionLeaderState::Writable,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
-                    files_to_add: vec![meta],
+                    files_to_add: vec![meta.into()],
                     files_to_remove: vec![],
                     timestamp_ms: Some(removed_at),
                     compaction_time_window: None,
@@ -663,6 +663,7 @@ impl oio::List for BlockingLister {
 #[case::pending_tails("pending_tails")]
 #[case::newer_manifest("newer_manifest")]
 #[case::manifest_list_failure("manifest_list_failure")]
+#[case::manifest_mismatch("manifest_mismatch")]
 #[tokio::test]
 async fn test_full_listing_gc_skips_region(#[case] cause: &str) {
     let fail_manifest_lists = Arc::new(AtomicBool::new(false));
@@ -698,17 +699,30 @@ async fn test_full_listing_gc_skips_region(#[case] cause: &str) {
         .await
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
-    let run_gc = async || {
-        let file_ref_manifest = FileRefsManifest {
+    let run_gc = async |full_file_listing, mismatch| {
+        let mut file_ref_manifest = FileRefsManifest {
             file_refs: Default::default(),
             manifest_version: [(region_id, region.manifest_ctx.manifest_version().await)].into(),
             cross_region_refs: HashMap::new(),
         };
+        if mismatch {
+            let version = region.manifest_ctx.manifest_version().await;
+            file_ref_manifest
+                .manifest_version
+                .insert(region_id, version + 1);
+        }
         let regions = BTreeMap::from([(region_id, Some(region.clone()))]);
-        let gc_worker = create_gc_worker(&engine, regions, &file_ref_manifest, true).await;
-        gc_worker.run().await.unwrap();
+        let gc_worker =
+            create_gc_worker(&engine, regions, &file_ref_manifest, full_file_listing).await;
+        gc_worker.run().await.unwrap()
     };
-    run_gc().await;
+    let report = run_gc(true, false).await;
+    assert!(report.processed_regions.contains(&region_id));
+    let fast_report = run_gc(false, false).await;
+    assert!(
+        fast_report.processed_regions.contains(&region_id),
+        "a successful fast GC must still acknowledge the region as processed"
+    );
     assert_eq!(1, hook.gc_calls.load(Ordering::Relaxed));
 
     match cause {
@@ -724,11 +738,33 @@ async fn test_full_listing_gc_skips_region(#[case] cause: &str) {
             let object_store = region.access_layer.object_store();
             object_store.write(&path, b"".as_slice()).await.unwrap();
         }
-        _ => fail_manifest_lists.store(true, Ordering::Relaxed),
+        "manifest_list_failure" => fail_manifest_lists.store(true, Ordering::Relaxed),
+        "manifest_mismatch" => {}
+        _ => unreachable!(),
     }
-    run_gc().await;
+    let error_label = match cause {
+        "pending_tails" => "pending_tails",
+        "newer_manifest" => "newer_manifest",
+        "manifest_list_failure" => "list_failed",
+        "manifest_mismatch" => "manifest_mismatch",
+        _ => unreachable!(),
+    };
+    let errors = GC_ERRORS_TOTAL.with_label_values(&[error_label]).get();
+    let report = run_gc(true, cause == "manifest_mismatch").await;
 
     assert_eq!(1, hook.gc_calls.load(Ordering::Relaxed));
+    assert!(
+        !report.processed_regions.contains(&region_id),
+        "an incomplete GC must not acknowledge the region as processed"
+    );
+    assert!(
+        !report.need_retry_regions.contains(&region_id),
+        "only a missing manifest version sends a region through repartition retry"
+    );
+    assert!(
+        GC_ERRORS_TOTAL.with_label_values(&[error_label]).get() > errors,
+        "the matching error counter must increment"
+    );
 }
 
 /// A manifest edit committed while GC is listing objects (for example an
@@ -807,7 +843,7 @@ async fn test_gc_defers_deletion_when_manifest_changes_during_listing() {
         .edit_region(
             region_id,
             RegionEdit {
-                files_to_add: vec![file.clone()],
+                files_to_add: vec![file.clone().into()],
                 ..Default::default()
             },
         )
@@ -843,7 +879,7 @@ async fn test_gc_defers_deletion_when_manifest_changes_during_listing() {
                 .edit_region(
                     region_id,
                     RegionEdit {
-                        files_to_add: vec![file],
+                        files_to_add: vec![file.into()],
                         ..Default::default()
                     },
                 )
@@ -1428,23 +1464,35 @@ async fn test_narthex_shared_samples_and_pinned_index_gc_after_owner_drop() {
         .unwrap()
         .meta_ref()
         .clone();
+    // ID-only samples and their label owners must be shared together.
+    let indexes = region
+        .version()
+        .ssts
+        .series_indexes()
+        .values()
+        .map(|file| (file.file_id(), file.meta_ref().clone()))
+        .collect::<Vec<_>>();
     let sample_metas: Vec<_> = sources.iter().map(|file| file.meta_ref().clone()).collect();
     engine
         .edit_region(
             destination,
             RegionEdit {
-                files_to_add: sample_metas.clone(),
+                series_indexes_to_add: indexes
+                    .iter()
+                    .map(|(_, file)| file.clone().into())
+                    .collect(),
+                files_to_add: sample_metas.iter().cloned().map(Into::into).collect(),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
-    let samples_only = engine
+    let shared = engine
         .scan_to_stream(destination, ScanRequest::default())
         .await
         .unwrap();
     assert_eq!(
-        RecordBatches::try_collect(samples_only)
+        RecordBatches::try_collect(shared)
             .await
             .unwrap()
             .iter()
@@ -1510,6 +1558,7 @@ async fn test_narthex_shared_samples_and_pinned_index_gc_after_owner_drop() {
                 .edit_region(
                     destination,
                     RegionEdit {
+                        series_indexes_to_remove: indexes.iter().map(|(id, _)| *id).collect(),
                         files_to_remove: sample_metas.clone(),
                         ..Default::default()
                     },
@@ -1675,5 +1724,373 @@ impl RegionHook for GcCountingHook {
             .fail();
         }
         Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_gc_removes_dropped_region_dir_after_last_sst() {
+    use store_api::region_request::RegionDropRequest;
+
+    let mut env = TestEnv::new().await;
+    env = env.with_file_ref_manager(Arc::new(
+        crate::sst::file_ref::FileReferenceManager::with_gc_enabled(None, true),
+    ));
+    let engine = env
+        .create_engine(MitoConfig {
+            gc: GcConfig {
+                enable: true,
+                lingering_time: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1024, 1);
+    let request = CreateRequestBuilder::new().build();
+    engine
+        .handle_request(region_id, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: rows_schema(&request),
+            rows: build_rows(0, 3),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+    let region = engine.get_region(region_id).unwrap();
+    let layer = region.access_layer.clone();
+    let sst = region.version().ssts.levels()[0]
+        .files
+        .values()
+        .next()
+        .unwrap()
+        .meta_ref()
+        .file_id;
+    drop(region);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Drop(RegionDropRequest {
+                partial_drop: true,
+                fast_path: false,
+                force: false,
+            }),
+        )
+        .await
+        .unwrap();
+
+    let store = layer.object_store();
+    let region_dir = layer.build_region_dir(region_id);
+    let manifest_dir = crate::manifest::storage::manifest_dir(&region_dir);
+    let marker = object_store::util::join_path(&region_dir, DROPPING_MARKER_FILE);
+    assert!(store.exists(&manifest_dir).await.unwrap());
+    assert!(store.exists(&marker).await.unwrap());
+
+    // A target region still references the SST.
+    let referenced = FileRefsManifest {
+        file_refs: [(
+            region_id,
+            HashSet::from([FileRef::new(region_id, sst, None)]),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    for (refs, dir_kept) in [(referenced, true), (FileRefsManifest::default(), false)] {
+        let worker = LocalGcWorker::try_new(
+            layer.clone(),
+            Some(engine.cache_manager()),
+            BTreeMap::from([(region_id, None)]),
+            engine.mito_config().gc.clone(),
+            refs,
+            &engine.gc_limiter(),
+            true,
+            engine.region_hook(),
+        )
+        .await
+        .unwrap();
+        let report = worker.run().await.unwrap();
+        assert!(report.need_retry_regions.is_empty());
+        assert_eq!(store.exists(&manifest_dir).await.unwrap(), dir_kept);
+        assert_eq!(store.exists(&marker).await.unwrap(), dir_kept);
+    }
+}
+
+/// Hides one object from the listings it wraps.
+struct HidingLister {
+    inner: oio::Lister,
+    hidden: String,
+}
+
+impl oio::List for HidingLister {
+    async fn next(&mut self) -> MockResult<Option<oio::Entry>> {
+        loop {
+            match self.inner.next().await? {
+                Some(entry) if entry.path().ends_with(&self.hidden) => continue,
+                entry => return Ok(entry),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_gc_retries_dropped_region_with_sst_written_after_listing() {
+    let sst = format!("{}.parquet", FileId::random());
+    let hide = Arc::new(AtomicBool::new(true));
+    let (hidden, hide_factory) = (sst.clone(), hide.clone());
+    // The full listing lists the region root non-recursively; removing the directory lists recursively.
+    let mock_layer = MockLayerBuilder::default()
+        .lister_factory(Arc::new(move |_, args, inner| {
+            if hide_factory.load(Ordering::Relaxed) && !args.recursive() {
+                Box::new(HidingLister {
+                    inner,
+                    hidden: hidden.clone(),
+                })
+            } else {
+                inner
+            }
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(mock_layer);
+    let engine = env
+        .create_engine(MitoConfig {
+            gc: GcConfig {
+                enable: true,
+                lingering_time: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1024, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    let layer = engine.get_region(region_id).unwrap().access_layer.clone();
+    let store = layer.object_store();
+    let region_dir = layer.build_region_dir(region_id);
+    store
+        .write(
+            &object_store::util::join_path(&region_dir, &sst),
+            Bytes::from_static(b"sst"),
+        )
+        .await
+        .unwrap();
+
+    for (hidden_from_listing, retry) in [(true, true), (false, false)] {
+        hide.store(hidden_from_listing, Ordering::Relaxed);
+        let worker = LocalGcWorker::try_new(
+            layer.clone(),
+            Some(engine.cache_manager()),
+            BTreeMap::from([(region_id, None)]),
+            engine.mito_config().gc.clone(),
+            FileRefsManifest::default(),
+            &engine.gc_limiter(),
+            true,
+            engine.region_hook(),
+        )
+        .await
+        .unwrap();
+        let report = worker.run().await.unwrap();
+        assert_eq!(report.need_retry_regions.contains(&region_id), retry);
+        assert_eq!(store.exists(&region_dir).await.unwrap(), retry);
+    }
+}
+
+#[tokio::test]
+async fn test_gc_does_not_retry_dropped_region_with_non_canonical_sst_name() {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            gc: GcConfig {
+                enable: true,
+                lingering_time: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1024, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    let layer = engine.get_region(region_id).unwrap().access_layer.clone();
+    let store = layer.object_store();
+    let region_dir = layer.build_region_dir(region_id);
+    // `FileId` parses the simple UUID form, but GC deletes the hyphenated name.
+    let sst = format!("{}.parquet", FileId::random().to_string().replace('-', ""));
+    store
+        .write(
+            &object_store::util::join_path(&region_dir, &sst),
+            Bytes::from_static(b"sst"),
+        )
+        .await
+        .unwrap();
+
+    let worker = LocalGcWorker::try_new(
+        layer.clone(),
+        Some(engine.cache_manager()),
+        BTreeMap::from([(region_id, None)]),
+        engine.mito_config().gc.clone(),
+        FileRefsManifest::default(),
+        &engine.gc_limiter(),
+        true,
+        engine.region_hook(),
+    )
+    .await
+    .unwrap();
+    let report = worker.run().await.unwrap();
+    assert!(!report.need_retry_regions.contains(&region_id));
+    assert!(store.exists(&region_dir).await.unwrap());
+}
+
+#[tokio::test]
+async fn test_partial_drop_after_gc_removes_dropped_region_dir() {
+    use store_api::region_request::RegionDropRequest;
+
+    use crate::engine::listener::DropListener;
+
+    let mut env = TestEnv::new().await;
+    env = env.with_file_ref_manager(Arc::new(
+        crate::sst::file_ref::FileReferenceManager::with_gc_enabled(None, true),
+    ));
+    let listener = Arc::new(DropListener::new(std::time::Duration::from_millis(100)));
+    let engine = env
+        .create_engine_with(
+            MitoConfig {
+                gc: GcConfig {
+                    enable: true,
+                    lingering_time: None,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            None,
+            Some(listener.clone()),
+            None,
+        )
+        .await;
+    let region_id = RegionId::new(1024, 1);
+    let request = CreateRequestBuilder::new().build();
+    engine
+        .handle_request(region_id, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: rows_schema(&request),
+            rows: build_rows(0, 3),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+    let layer = engine.get_region(region_id).unwrap().access_layer.clone();
+    let store = layer.object_store();
+    let region_dir = layer.build_region_dir(region_id);
+
+    // GC on another datanode reclaims the retired region before its former leader drops it.
+    let worker = LocalGcWorker::try_new(
+        layer.clone(),
+        Some(engine.cache_manager()),
+        BTreeMap::from([(region_id, None)]),
+        engine.mito_config().gc.clone(),
+        FileRefsManifest::default(),
+        &engine.gc_limiter(),
+        true,
+        engine.region_hook(),
+    )
+    .await
+    .unwrap();
+    let report = worker.run().await.unwrap();
+    assert!(report.need_retry_regions.is_empty());
+    assert!(!store.exists(&region_dir).await.unwrap());
+
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Drop(RegionDropRequest {
+                partial_drop: true,
+                fast_path: false,
+                force: false,
+            }),
+        )
+        .await
+        .unwrap();
+    listener.wait().await;
+    let marker = object_store::util::join_path(&region_dir, DROPPING_MARKER_FILE);
+    assert!(!store.exists(&marker).await.unwrap());
+}
+
+#[tokio::test]
+async fn test_gc_keeps_tombstone_of_retired_region_until_closed() {
+    use store_api::region_request::RegionCloseRequest;
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            gc: GcConfig {
+                enable: true,
+                lingering_time: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1024, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    let layer = region.access_layer.clone();
+    let manifest_dir = crate::manifest::storage::manifest_dir(&layer.build_region_dir(region_id));
+
+    // Its drop failed, so the region is still open while metasrv treats it as dropped and
+    // collects no manifest version for it.
+    for open in [true, false] {
+        if !open {
+            engine
+                .handle_request(
+                    region_id,
+                    RegionRequest::Close(RegionCloseRequest::default()),
+                )
+                .await
+                .unwrap();
+        }
+        let worker = LocalGcWorker::try_new(
+            layer.clone(),
+            Some(engine.cache_manager()),
+            BTreeMap::from([(region_id, open.then(|| region.clone()))]),
+            engine.mito_config().gc.clone(),
+            FileRefsManifest::default(),
+            &engine.gc_limiter(),
+            true,
+            engine.region_hook(),
+        )
+        .await
+        .unwrap();
+        let report = worker.run().await.unwrap();
+        assert_eq!(report.need_retry_regions.contains(&region_id), open);
+        assert_eq!(
+            layer.object_store().exists(&manifest_dir).await.unwrap(),
+            open
+        );
     }
 }

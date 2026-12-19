@@ -137,7 +137,7 @@ impl RemotePublication {
             {
                 let manager = ctx.manifest_manager.read().await;
                 let manifest = ctx.remote_compaction_manifest(&manager)?;
-                self.validate_current(region, &manifest, &output.files_to_add)?;
+                self.validate_current(region, &manifest, output.files_to_add.iter())?;
                 self.claim(region.region_id)?;
             }
             // Hooks can themselves take the manifest lock. The manifest may change
@@ -155,7 +155,11 @@ impl RemotePublication {
         // identities are evidence of completion; the edit uses the DN's snapshot.
         let (edit, version) = ctx
             .update_manifest_for_remote_compaction(output.into_region_edit(), |manifest, edit| {
-                self.validate_current(region, manifest, &edit.files_to_add)?;
+                self.validate_current(
+                    region,
+                    manifest,
+                    edit.files_to_add.iter().map(AsRef::as_ref),
+                )?;
                 // Index builds can republish an input since the pick. Record the
                 // entries this unit actually removes, not the pick-time metadata.
                 edit.files_to_remove = self.current_inputs(manifest).ok_or_else(|| {
@@ -189,7 +193,7 @@ impl RemotePublication {
 
     fn validate_result(&self, region: &CompactionRegion, output: &MergeOutput) -> Result<()> {
         let region_id = region.region_id;
-        // Legacy merge_ssts can return Ok with only successful removals (or no
+        // An older executor may still return Ok with only successful removals (or no
         // removals). An empty *addition* list is legitimate even for a complete
         // merge. It is the distinct, complete input set that proves completion.
         let mut removed: HashSet<_> = output
@@ -242,11 +246,11 @@ impl RemotePublication {
         Ok(())
     }
 
-    fn validate_current(
+    fn validate_current<'a>(
         &self,
         region: &CompactionRegion,
         manifest: &RegionManifest,
-        additions: &[FileMeta],
+        mut additions: impl Iterator<Item = &'a FileMeta>,
     ) -> Result<()> {
         let region_id = region.region_id;
         let options = &region.current_version.options;
@@ -283,10 +287,8 @@ impl RemotePublication {
         // Includes collisions with a selected input or another unit's output. A
         // compaction adds fresh data files; it never overwrites an existing reference.
         ensure!(
-            additions
-                .iter()
-                .all(|f| !manifest.files.contains_key(&f.file_id)
-                    && !manifest.series_indexes.contains_key(&f.file_id)),
+            additions.all(|f| !manifest.files.contains_key(&f.file_id)
+                && !manifest.series_indexes.contains_key(&f.file_id)),
             InvalidRequestSnafu {
                 region_id,
                 reason: "Remote compaction output file is already in the manifest"

@@ -25,13 +25,14 @@ use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
 use datafusion_common::{Column, DFSchema, ScalarValue};
 use datafusion_expr::expr::{Exists, InSubquery};
 use datafusion_expr::utils::expr_to_columns;
-use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Subquery, ident};
+use datafusion_expr::{Distinct, Expr, LogicalPlan, LogicalPlanBuilder, Subquery, ident};
 use datafusion_optimizer::analyzer::AnalyzerRule;
 use datafusion_optimizer::decorrelate_lateral_join::DecorrelateLateralJoin;
 use datafusion_optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
 use datafusion_optimizer::eliminate_filter::EliminateFilter;
 use datafusion_optimizer::extract_equijoin_predicate::ExtractEquijoinPredicate;
 use datafusion_optimizer::filter_null_join_keys::FilterNullJoinKeys;
+use datafusion_optimizer::optimize_projections::is_projection_unnecessary;
 use datafusion_optimizer::optimizer::Optimizer;
 use datafusion_optimizer::propagate_empty_relation::PropagateEmptyRelation;
 use datafusion_optimizer::push_down_filter::PushDownFilter;
@@ -47,7 +48,7 @@ use crate::dist_plan::analyzer::utils::{
     PatchOptimizerContext, PlanTreeExpressionSimplifier, aliased_columns_for,
     rewrite_merge_sort_exprs,
 };
-use crate::dist_plan::commutativity::{Categorizer, Commutativity};
+use crate::dist_plan::commutativity::{Categorizer, Commutativity, paired_isolated_candidate};
 use crate::dist_plan::merge_scan::MergeScanLogicalPlan;
 use crate::dist_plan::merge_sort::MergeSortLogicalPlan;
 use crate::metrics::PUSH_DOWN_FALLBACK_ERRORS_TOTAL;
@@ -539,6 +540,35 @@ impl PlanRewriter {
             .map(|(node, _)| node)
     }
 
+    /// Whether `plan` is an isolated candidate directly paired with its global ranking in the
+    /// ancestor path.
+    fn paired_candidate_parent(&self, plan: &LogicalPlan) -> bool {
+        if !is_fused_series_plan(plan) {
+            return false;
+        }
+        let Some(level) = self.level.checked_sub(2) else {
+            return false;
+        };
+        let Some((parent, _)) = self
+            .stack
+            .iter()
+            .rev()
+            .find(|(_, ancestor_level)| *ancestor_level == level)
+        else {
+            return false;
+        };
+        paired_isolated_candidate(plan, parent)
+    }
+
+    /// The commutativity of `plan` at this analyzer boundary, including the structural proof of an
+    /// isolated candidate paired with its global ranking.
+    fn plan_commutativity(&self, plan: &LogicalPlan) -> DfResult<Commutativity> {
+        if self.paired_candidate_parent(plan) {
+            return Ok(Commutativity::Commutative);
+        }
+        Categorizer::check_plan(plan, self.partition_cols.clone())
+    }
+
     /// Return true if should stop and expand. The input plan is the parent node of current node
     fn should_expand(&mut self, plan: &LogicalPlan) -> DfResult<bool> {
         debug!(
@@ -571,9 +601,19 @@ impl PlanRewriter {
             return Ok(true);
         }
 
-        let commutativity = Categorizer::check_plan(plan, self.partition_cols.as_ref())?;
         if self.expand_on_next_part_cond_trans_commutative {
-            match &commutativity {
+            // Distinct::All has no explicit key expressions. A non-identity projection
+            // can collapse different input rows before the global DISTINCT sees them.
+            if let LogicalPlan::Projection(projection) = plan
+                && let Some(LogicalPlan::Distinct(Distinct::All(_))) = self.stage.last()
+                && !is_projection_unnecessary(&projection.input, &projection.expr)?
+            {
+                self.expand_on_next_part_cond_trans_commutative = false;
+                return Ok(true);
+            }
+
+            let comm = self.plan_commutativity(plan)?;
+            match comm {
                 Commutativity::PartialCommutative => {
                     // a small difference is that for partial commutative, we still need to
                     // push down it(so `Limit` can be pushed down)
@@ -597,7 +637,7 @@ impl PlanRewriter {
             }
         }
 
-        match commutativity {
+        match self.plan_commutativity(plan)? {
             Commutativity::Commutative => {
                 // PATCH: we should reconsider SORT's commutativity instead of doing this trick.
                 // explain: for a fully commutative SeriesDivide, its child Sort plan only serves it. I.e., that
