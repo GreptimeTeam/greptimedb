@@ -33,7 +33,7 @@ Collect or discover the following before any build or push:
 | Source repository | Treat the directory in which this skill is invoked as the default workspace. Include it as an editable field in the batch configuration; do not ask a separate confirmation. Do not assume open-source versus Enterprise. |
 | Edition and binary | Default to `greptime`; use the binary name the user requests for Enterprise builds. The copied Docker-context filename must always be `greptime`. |
 | Cargo profile and binary source | Include this in the batch configuration. Default to rebuilding `nightly`; reuse an existing binary only after the user explicitly accepts that its freshness is unverified. |
-| Target platform | Preselect `linux/amd64` unless Docker's server is `linux/arm64`, then preselect `linux/arm64`. Let the user override it in the batch configuration. Ubuntu 24.04 is the runtime base image, not a target-platform choice. Each image has exactly one target platform, but it may differ from the host platform. |
+| Target platform | Use the user's explicit platform, then the workspace's optional `IMAGE_PLATFORM`, then Docker's server platform. Default to `linux/amd64` if the server platform is unavailable or unsupported. |
 | Build mode | Ask whether the user wants a locally loadable debug image or a registry push. |
 | Registry/repository | Read `IMAGE_REGISTRY` and `IMAGE_REPOSITORY` only from the selected workspace's `.env` and prefill them in the batch configuration. Example: `registry.example.com/team` + `greptimedb-dev`. |
 | Tag | Read `IMAGE_TAG` only from the selected workspace's `.env` and prefill it in the batch configuration. When the tag exists in the selected registry, preselect an incremented version. |
@@ -79,7 +79,7 @@ choices:
 | Decision | Required choices |
 | --- | --- |
 | Cargo output | Rebuild `nightly` (recommended), reuse an existing binary only with a freshness-unverified acknowledgement, choose a profile/binary |
-| Target platform | `linux/amd64` (default unless Docker server is arm64), `linux/arm64` (default when Docker server is arm64). The selected image may be cross-built with Buildx. |
+| Target platform | Offer `linux/amd64` and `linux/arm64`. Preselect the collector's `expected_binary.requested_platform`. |
 | Build mode | Load locally (recommended), push to development registry |
 | Registry/repository | Use `.env` defaults, enter new values |
 | Tag | Use proposed increment when the configured tag exists, enter a version |
@@ -112,7 +112,7 @@ python3 <skill-dir>/scripts/collect_context.py \
   --source <source-checkout> \
   --bin greptime \
   --profile nightly \
-  [--target <rust-target>]
+  [--platform <image-platform>] [--target <rust-target>]
 ```
 
 Use its report to identify:
@@ -126,6 +126,10 @@ Use its report to identify:
 - macOS/Linux host architecture plus Docker's server platform when Docker is
   available.
 
+If the user changes the platform, rerun the collector with the selected
+`--platform` before previewing the binary. Pass `--target` only for an explicit
+Rust target override. Otherwise let the collector infer it.
+
 When push is selected and image configuration is complete, rerun the collector
 with `--check-registry-tag` and all selected image values. It uses the selected
 engine's read-only manifest inspection and returns `exists` or `unknown`;
@@ -137,6 +141,7 @@ python3 <skill-dir>/scripts/collect_context.py \
   --source <source-checkout> \
   --bin <binary> \
   --profile <profile> \
+  --platform <image-platform> \
   --engine <docker|podman> \
   --registry <registry> \
   --repository <repository> \
@@ -177,7 +182,12 @@ values:
 IMAGE_REGISTRY=registry.example.com/team
 IMAGE_REPOSITORY=greptimedb-dev
 IMAGE_TAG=dev-001
+IMAGE_PLATFORM=linux/amd64
 ```
+
+`IMAGE_PLATFORM` is an optional read-only preference. Leave it unset to follow
+Docker's server. A one-off platform selection does not change it. The three
+managed values below are the registry, repository and tag.
 
 1. Read `.env` if it exists. Ignore blank lines and `#` comments.
 2. Show the discovered registry, repository, and proposed tag to the user.
@@ -241,36 +251,37 @@ privileged QEMU or binfmt setup, and never run an unpinned privileged image.
 
 ### 2. Build the executable for the image platform
 
-From the source checkout, build the requested binary. For open-source amd64:
+Use the collector's `expected_binary.path` and pass `expected_binary.rust_target`
+to `build_binary.sh --target` when set. A null target means the Linux host
+can build directly, so omit `--target`. Docker's server determines whether packaging needs Buildx. The OS and
+architecture running Cargo determine whether the executable needs cross-compilation.
+
+On macOS, even an ARM Mac targeting `linux/arm64` needs a Linux toolchain.
+For `linux/amd64`, check `rustup target list --installed` in the worktree and
+`command -v x86_64-linux-gnu-gcc`. If missing, suggest
+`rustup target add x86_64-unknown-linux-gnu` and
+`brew install messense/macos-cross-toolchains/x86_64-unknown-linux-gnu`
+as applicable. Keep the existing installation approval step. If available,
+use `greptimedb-cross-compile` for GNU setup or jemalloc troubleshooting.
+
+For example, with that GNU toolchain on macOS, scope the settings to the
+build if Cargo isn't already configured:
 
 ```bash
+CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
+CXX_x86_64_unknown_linux_gnu=x86_64-linux-gnu-g++ \
+AR_x86_64_unknown_linux_gnu=x86_64-linux-gnu-ar \
+RANLIB_x86_64_unknown_linux_gnu=x86_64-linux-gnu-ranlib \
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
 <skill-dir>/scripts/build_binary.sh \
-  --source <source-checkout> --package cmd --bin greptime --profile nightly
+  --source <source-checkout> --package cmd --bin greptime --profile nightly \
+  --target x86_64-unknown-linux-gnu
 ```
 
-For open-source arm64:
-
-```bash
-<skill-dir>/scripts/build_binary.sh \
-  --source <source-checkout> \
-  --package cmd \
-  --bin greptime \
-  --profile nightly \
-  --target aarch64-unknown-linux-gnu
-```
-
-For Enterprise, use the user-provided executable target, for example:
-
-```bash
-<skill-dir>/scripts/build_binary.sh \
-  --source <source-checkout> --bin greptime-ent-cloud --profile nightly
-```
-
-For a user-selected profile, replace `nightly` in the helper call and resolve
-the binary under `target/<profile>/<binary>` (or
-`target/<rust-target>/<profile>/<binary>` for cross-compilation). Reuse the
-existing target file only when the interactive profile question selected reuse;
-otherwise invoke the helper to rebuild it.
+For `linux/arm64` cross-compilation, use the corresponding AArch64 Linux
+toolchain and `--target aarch64-unknown-linux-gnu`. For Enterprise, use the
+selected package, binary and features with the same target selection.
+Use the selected profile and rebuild unless the user opted to reuse a binary.
 
 Do not use a binary compiled for the host architecture in an image intended for
 another architecture. Determine the binary path from the Cargo target and
@@ -337,7 +348,7 @@ start it with `--help`:
 
 ```bash
 docker image inspect <image-reference> --format '{{.Os}}/{{.Architecture}}'
-docker run --rm <image-reference> --help
+docker run --rm --platform <platform> <image-reference> --help
 ```
 
 For Podman, use `podman image inspect <image-reference>` and
