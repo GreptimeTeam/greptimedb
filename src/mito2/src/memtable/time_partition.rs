@@ -14,7 +14,7 @@
 
 //! Partitions memtables by time.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::iter;
 use std::slice;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -78,6 +78,9 @@ impl TimePartition {
 
 /// Writes are converted into one part until they take this many bytes.
 const MAX_CONVERT_BYTES: usize = 8 * 1024 * 1024;
+/// Filtering a part for each of this many time partitions costs about as much as looking up the
+/// partition of each row.
+const MAX_PARTITIONS_TO_FILTER: usize = 16;
 
 /// Parts of a write, split by time partition, with the memtables that take them.
 pub(crate) type PreparedWrite = SmallVec<[(MemtableRef, BulkPart); 2]>;
@@ -660,7 +663,8 @@ impl TimePartitions {
     }
 
     /// Find existing partitions that match the bulk data's time range and identify
-    /// any new partitions that need to be created
+    /// any new partitions that need to be created. Some of the existing ones may have no rows if
+    /// there are at most [MAX_PARTITIONS_TO_FILTER].
     fn find_partitions_by_time_range<'a>(
         &self,
         ts_array: &ArrayRef,
@@ -668,17 +672,14 @@ impl TimePartitions {
         min: Timestamp,
         max: Timestamp,
     ) -> Result<(Vec<&'a TimePartition>, Vec<Timestamp>)> {
-        let mut matching = Vec::new();
-
-        let mut present = HashSet::new();
         // First find any existing partitions that overlap
-        for part in existing_parts {
-            let part_time_range = &part.time_range;
-            if !(max < part_time_range.min_timestamp || min >= part_time_range.max_timestamp) {
-                matching.push(part);
-                present.insert(part_time_range.min_timestamp.value());
-            }
-        }
+        let mut matching: Vec<_> = existing_parts
+            .iter()
+            .filter(|part| {
+                let part_time_range = &part.time_range;
+                !(max < part_time_range.min_timestamp || min >= part_time_range.max_timestamp)
+            })
+            .collect();
 
         // safety: self.part_duration can only be present when reach here.
         let part_duration = self.part_duration_or_default();
@@ -696,24 +697,20 @@ impl TimePartitions {
             .value()
             .div_euclid(part_duration_sec);
 
-        let start_of_bucket = |ts: Timestamp| {
-            partition_start_timestamp(ts, part_duration).with_context(|| InvalidRequestSnafu {
-                region_id: self.metadata.region_id,
-                reason: format!("Timestamp out of range: {:?}", ts),
-            })
-        };
-        // Each bucket has at most one partition. The bounds may be too far apart to count the
-        // buckets between them.
-        let all_present = end_bucket
-            .checked_sub(start_bucket)
-            .is_some_and(|distance| distance < matching.len() as i64);
-        let missing = if all_present {
-            Vec::new()
-        } else if start_bucket == end_bucket && !ts_array.is_empty() {
-            vec![start_of_bucket(min)?]
+        // The bounds may be as far apart as possible.
+        let num_buckets = end_bucket.saturating_sub(start_bucket).saturating_add(1);
+        // Each bucket has at most one partition, so this checks whether all of them exist.
+        if num_buckets <= matching.len().min(MAX_PARTITIONS_TO_FILTER) as i64 {
+            return Ok((matching, Vec::new()));
+        }
+
+        let ts_primitive;
+        let bounds = [min.value(), max.value()];
+        // Adjacent buckets have the rows of the bounds. Otherwise the rows may be far apart.
+        let timestamps = if num_buckets <= 2 && !ts_array.is_empty() {
+            &bounds[..]
         } else {
-            // Only lists buckets that have rows: the rows may be far apart.
-            let ts_primitive = match ts_array.data_type() {
+            ts_primitive = match ts_array.data_type() {
                 DataType::Timestamp(unit, _) => match unit {
                     arrow::datatypes::TimeUnit::Second => ts_array
                         .as_any()
@@ -739,19 +736,21 @@ impl TimePartitions {
                 _ => unreachable!(),
             };
 
-            ts_primitive
-                .values()
-                .iter()
-                .filter_map(|ts| {
-                    let ts = self.metadata.time_index_type().create_timestamp(*ts);
-                    match start_of_bucket(ts) {
-                        Ok(start) => present.insert(start.value()).then_some(Ok(start)),
-                        Err(err) => Some(Err(err)),
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?
+            &ts_primitive.values()[..]
         };
-        Ok((matching, missing))
+        let mut starts = BTreeSet::new();
+        for ts in timestamps {
+            let ts = self.metadata.time_index_type().create_timestamp(*ts);
+            let start = partition_start_timestamp(ts, part_duration).with_context(|| {
+                InvalidRequestSnafu {
+                    region_id: self.metadata.region_id,
+                    reason: format!("Timestamp out of range: {:?}", ts),
+                }
+            })?;
+            starts.insert(start);
+        }
+        matching.retain(|part| starts.remove(&part.time_range.min_timestamp));
+        Ok((matching, starts.into_iter().collect()))
     }
 
     /// Returns partition duration, or use default 1day duration is not present.
@@ -929,6 +928,7 @@ mod tests {
     use datatypes::arrow::record_batch::RecordBatch;
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::ColumnSchema;
+    use itertools::Itertools;
     use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
     use store_api::storage::{RegionId, SequenceNumber};
 
@@ -1203,6 +1203,35 @@ mod tests {
         assert_eq!(vec![min, max], missing);
     }
 
+    /// Skips the existing partitions between the rows.
+    #[test]
+    fn test_find_partitions_with_rows() {
+        let metadata = memtable_util::metadata_for_test();
+        let builder = Arc::new(TimeSeriesMemtableBuilder::default());
+        let part_duration = Some(Duration::from_secs(1));
+        let partitions = TimePartitions::new(metadata.clone(), builder, 0, part_duration);
+        let timestamps: Vec<_> = (0..100).map(|second| second * 1000).collect();
+        let kvs = memtable_util::build_key_values(&metadata, "a".to_string(), 0, &timestamps, 0);
+        partitions.write(&kvs).unwrap();
+
+        let parts = partitions.list_partitions();
+        let find = |timestamps: Vec<i64>| {
+            let bounds = [timestamps[0], timestamps[timestamps.len() - 1]];
+            let [min, max] = bounds.map(Timestamp::new_millisecond);
+            let timestamps: ArrayRef = Arc::new(TimestampMillisecondArray::from(timestamps));
+            let (matching, missing) = partitions
+                .find_partitions_by_time_range(&timestamps, &parts, min, max)
+                .unwrap();
+            let matching = matching.iter().map(|part| part.time_range.min_timestamp);
+            let starts = matching.chain(missing).map(|start| start.value());
+            starts.sorted().collect::<Vec<_>>()
+        };
+        assert_eq!(vec![0, 99000], find(vec![1, 99001]));
+        assert_eq!(vec![0, 99000, 200000], find(vec![1, 99001, 200001]));
+        // The bounds have rows.
+        assert_eq!(vec![99000, 100000], find(vec![99001, 100001]));
+    }
+
     #[test]
     fn test_find_partitions_by_time_range() {
         let metadata = memtable_util::metadata_for_test();
@@ -1351,9 +1380,8 @@ mod tests {
                 Timestamp::new_millisecond(100000000000),
             )
             .unwrap();
-        assert_eq!(2, matching.len());
+        assert_eq!(1, matching.len());
         assert_eq!(matching[0].time_range.min_timestamp.value(), 0);
-        assert_eq!(matching[1].time_range.min_timestamp.value(), 5000);
         assert_eq!(2, missing.len());
         assert_eq!(missing[0].value(), -100000000000);
         assert_eq!(missing[1].value(), 100000000000);

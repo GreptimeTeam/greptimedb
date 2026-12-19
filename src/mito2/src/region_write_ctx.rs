@@ -655,11 +655,10 @@ fn shared_part_rows(num_rows: usize) -> usize {
 
 /// Estimates the size of a mutation from up to 8 of its rows.
 fn estimated_bytes(kvs: &KeyValues) -> usize {
-    let Some(rows) = &kvs.mutation.rows else {
-        return 0;
-    };
-    let step = rows.rows.len().div_ceil(8).max(1);
-    let samples = rows.rows.iter().step_by(step);
+    // Safety: `KeyValues` always has rows.
+    let rows = &kvs.mutation.rows.as_ref().unwrap().rows;
+    let step = rows.len().div_ceil(8).max(1);
+    let samples = rows.iter().step_by(step);
     samples.map(|row| row.encoded_len()).sum::<usize>() * step
 }
 
@@ -2137,6 +2136,17 @@ mod tests {
         }
         assert_eq!(vec![Some(16); 3], region.write().await);
         assert_eq!(vec![(1, 0), (33, 0)], region.probe.installed());
+    }
+
+    /// The writes have too few bytes to fill a part while it is converted.
+    #[tokio::test]
+    async fn test_shared_part_has_about_1_mib() {
+        let mut region = ProbedRegion::with_field(Probe::default(), string_field());
+        for _ in 0..3 {
+            region.push_rows(vec![string_row(0, 1, 600 << 10)]);
+        }
+        assert_eq!(vec![Some(1); 3], region.write().await);
+        assert_eq!(vec![(1, 0), (3, 0)], region.probe.installed());
     }
 
     /// The first write to install waits until both have their memtables.
