@@ -33,7 +33,7 @@ use crate::error::{Error, Result, UnexpectedSnafu, WriteGroupSnafu};
 use crate::memtable::bulk::part::{
     BulkPart, UNORDERED_PART_COMPACT_THRESHOLD, UNORDERED_PART_THRESHOLD,
 };
-use crate::memtable::time_partition::{MAX_CONVERT_BYTES, PreparedWrite};
+use crate::memtable::time_partition::PreparedWrite;
 use crate::memtable::{KeyValues, MemtableId, MemtableRef};
 use crate::metrics;
 use crate::region::MitoRegionRef;
@@ -630,9 +630,9 @@ impl RegionWriteCtx {
 const TARGET_SHARED_PARTS: usize = 8;
 /// More parts with fewer rows than this cost more than they save.
 const MIN_SHARED_ROWS: usize = 256;
-
-/// Mutations with more bytes in total are converted at the same time instead of into one part.
-const MAX_SHARED_BYTES: usize = MAX_CONVERT_BYTES;
+/// A part that small mutations share takes no more of them once it has about this many bytes.
+/// Converting more bytes in one task takes longer than it saves.
+const MAX_SHARED_BYTES: usize = 1024 * 1024;
 
 /// Returns the rows after which a part that small mutations share takes no more of them, when
 /// these mutations have `num_rows` rows in total.
