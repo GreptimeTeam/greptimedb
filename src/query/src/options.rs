@@ -22,8 +22,9 @@ use common_base::readable_size::ReadableSize;
 use common_stat::get_total_memory_readable;
 use datafusion::config::{ConfigEntry, ConfigExtension, ExtensionOptions};
 use serde::{Deserialize, Serialize};
-use session::context::QueryContextRef;
-use store_api::storage::RegionId;
+use session::context::{QueryContext, QueryContextRef};
+use session::hints::SCAN_READ_POLICY_EXTENSION_KEY;
+use store_api::storage::{RegionId, ScanReadPolicy};
 use table::metadata::TableId;
 
 use crate::error::{Error, InvalidQueryContextExtensionSnafu, Result};
@@ -383,6 +384,37 @@ pub fn remote_dyn_filter_pushdown_enabled_from_extensions(
         .map(|value| parse_bool(QUERY_ENABLE_REMOTE_DYNAMIC_FILTER_PUSHDOWN, value.as_str()))
         .transpose()
         .map(|value| value.unwrap_or(true))
+}
+
+/// Returns the value of [`SCAN_READ_POLICY_EXTENSION_KEY`] for [`ScanReadPolicy::BulkOnce`].
+///
+/// Frontends that do not reserve the key forward it from clients. They do reserve the
+/// remote query ID, so only an internal query can carry the matching one.
+fn bulk_once_extension(query_ctx: &QueryContext) -> Option<String> {
+    let remote_query_id = query_ctx.remote_query_id_value()?;
+    Some(format!("bulk_once:{remote_query_id}"))
+}
+
+/// Returns a copy of `query_ctx` whose region scans use [`ScanReadPolicy::BulkOnce`].
+pub fn with_bulk_once_scans(query_ctx: &QueryContext) -> QueryContextRef {
+    let mut query_ctx = query_ctx.clone();
+    if let Some(value) = bulk_once_extension(&query_ctx) {
+        query_ctx.set_extension(SCAN_READ_POLICY_EXTENSION_KEY, value);
+    }
+    query_ctx.into()
+}
+
+/// Returns the read policy for the region scans of a query.
+///
+/// The policy is advisory, so any other value, from a client or a newer node, falls
+/// back to the default.
+pub fn scan_read_policy(query_ctx: &QueryContext) -> ScanReadPolicy {
+    let policy = query_ctx.extension(SCAN_READ_POLICY_EXTENSION_KEY);
+    if policy.is_some() && policy == bulk_once_extension(query_ctx).as_deref() {
+        ScanReadPolicy::BulkOnce
+    } else {
+        ScanReadPolicy::Default
+    }
 }
 
 /// Returns whether raw Flow query extensions request terminal region watermark collection.

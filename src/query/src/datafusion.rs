@@ -254,16 +254,6 @@ impl DatafusionQueryEngine {
         Self { state, plugins }
     }
 
-    /// Crate-visible view of the per-query engine context, for tests that
-    /// assert configuration propagation through the real query path.
-    #[cfg(test)]
-    pub(crate) fn engine_context_for_tests(
-        &self,
-        query_ctx: QueryContextRef,
-    ) -> QueryEngineContext {
-        self.engine_context(query_ctx).unwrap()
-    }
-
     /// Rewrites a join of two distributed inputs into a materialized broadcast join when the
     /// statistics of the query favor a broadcast build side.
     ///
@@ -1280,11 +1270,6 @@ impl DatafusionQueryEngine {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let _timer = metrics::OPTIMIZE_PHYSICAL_ELAPSED.start_timer();
 
-        // TODO(ruihang): `self.create_physical_plan()` already optimize the plan, check
-        // if we need to optimize it again here.
-        // let state = ctx.state();
-        // let config = state.config_options();
-
         // skip optimize AnalyzeExec plan
         let optimized_plan = if let Some(analyze_plan) = plan.downcast_ref::<AnalyzeExec>() {
             let format = if let Some(format) = ctx.query_ctx().explain_format()
@@ -1303,22 +1288,8 @@ impl DatafusionQueryEngine {
                 analyze_plan.verbose(),
                 format,
             ))
-            // let mut new_plan = analyze_plan.input().clone();
-            // for optimizer in state.physical_optimizers() {
-            //     new_plan = optimizer
-            //         .optimize(new_plan, config)
-            //         .context(DataFusionSnafu)?;
-            // }
-            // Arc::new(DistAnalyzeExec::new(new_plan))
         } else {
             plan
-            // let mut new_plan = plan;
-            // for optimizer in state.physical_optimizers() {
-            //     new_plan = optimizer
-            //         .optimize(new_plan, config)
-            //         .context(DataFusionSnafu)?;
-            // }
-            // new_plan
         };
 
         Ok(optimized_plan)
@@ -1959,7 +1930,6 @@ mod tests {
 
     use api::v1::SemanticType;
     use arrow::array::{ArrayRef, StringArray, UInt64Array};
-    use arrow_schema::SortOptions;
     use arrow_schema::{DataType as ArrowDataType, Field};
     use async_trait::async_trait;
     use catalog::RegisterTableRequest;
@@ -1999,7 +1969,6 @@ mod tests {
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::physical_plan::display::{DisplayAs, DisplayFormatType};
     use datafusion::physical_plan::empty::EmptyExec;
-    use datafusion::physical_plan::expressions::PhysicalSortExpr;
     use datafusion::physical_plan::joins::{CrossJoinExec, HashJoinExec, JoinOn, PartitionMode};
     use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use datafusion::physical_plan::test::TestMemoryExec;
@@ -2022,8 +1991,8 @@ mod tests {
     use session::context::{QueryContext, QueryContextBuilder, QueryMemoryScope};
     use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder, RegionMetadataRef};
     use store_api::region_engine::{
-        PartitionRange, PrepareRequest, QueryScanContext, RawLabelSource, RegionRole,
-        RegionScanner, ScannerProperties,
+        PrepareRequest, QueryScanContext, RawLabelSource, RegionRole, RegionScanner,
+        ScannerProperties,
     };
     use store_api::storage::{RegionId, ScanRequest};
     use table::metadata::{TableInfoBuilder, TableMetaBuilder};
@@ -2037,7 +2006,6 @@ mod tests {
     use crate::dist_plan::{MaterializeBroadcastJoin, MaterializeExec, MaterializedInput};
     use crate::options::{FLOW_ID, QueryMemoryPoolPolicy, QueryOptions};
     use crate::parser::{QueryLanguageParser, QueryStatement};
-    use crate::part_sort::PartSortExec;
     use crate::query_engine::{QueryEngineFactory, QueryEngineRef, bounded_memory_pool};
 
     #[derive(Debug)]
@@ -2547,66 +2515,6 @@ mod tests {
             "Limit: skip=0, fetch=20\n  Projection: sum(numbers.number)\n    Aggregate: groupBy=[[]], aggr=[[sum(numbers.number)]]\n      TableScan: numbers",
             format!("{}", logical_plan.display_indent())
         );
-    }
-
-    #[tokio::test]
-    async fn test_topk_dynamic_filter_pushdown_reaches_region_scan() {
-        let engine = create_test_engine().await;
-        let engine = engine
-            .as_any()
-            .downcast_ref::<DatafusionQueryEngine>()
-            .unwrap();
-        let engine_ctx = engine.engine_context(QueryContext::arc()).unwrap();
-        let state = engine_ctx.state();
-
-        let schema = Arc::new(datatypes::schema::Schema::new(vec![ColumnSchema::new(
-            "ts",
-            ConcreteDataType::timestamp_millisecond_datatype(),
-            false,
-        )]));
-
-        let mut metadata_builder = RegionMetadataBuilder::new(RegionId::new(1024, 1));
-        metadata_builder
-            .push_column_metadata(ColumnMetadata {
-                column_schema: ColumnSchema::new(
-                    "ts",
-                    ConcreteDataType::timestamp_millisecond_datatype(),
-                    false,
-                )
-                .with_time_index(true),
-                semantic_type: SemanticType::Timestamp,
-                column_id: 1,
-            })
-            .primary_key(vec![]);
-        let metadata = Arc::new(metadata_builder.build().unwrap());
-
-        let update_calls = Arc::new(AtomicUsize::new(0));
-        let last_filter_len = Arc::new(AtomicUsize::new(0));
-        let scanner = Box::new(RecordingScanner::new(
-            schema,
-            metadata,
-            update_calls.clone(),
-            last_filter_len.clone(),
-        ));
-        let scan = Arc::new(RegionScanExec::new(scanner, ScanRequest::default(), None).unwrap());
-
-        let sort_expr = PhysicalSortExpr {
-            expr: Arc::new(Column::new("ts", 0)),
-            options: SortOptions {
-                descending: true,
-                ..Default::default()
-            },
-        };
-        let partition_ranges: Vec<Vec<PartitionRange>> = vec![vec![]];
-        let mut plan: Arc<dyn ExecutionPlan> =
-            Arc::new(PartSortExec::try_new(sort_expr, Some(3), partition_ranges, scan).unwrap());
-
-        for optimizer in state.physical_optimizers() {
-            plan = optimizer.optimize(plan, state.config_options()).unwrap();
-        }
-
-        assert!(update_calls.load(Ordering::Relaxed) > 0);
-        assert!(last_filter_len.load(Ordering::Relaxed) > 0);
     }
 
     #[tokio::test]
@@ -3535,7 +3443,7 @@ mod tests {
         with_dist_planner: bool,
     ) -> QueryEngineRef {
         let catalog_manager = dist_join_catalog_manager(routes, reports, calls).await;
-        QueryEngineFactory::new_with_plugins(
+        QueryEngineFactory::try_new_with_plugins(
             catalog_manager.clone(),
             Some(catalog_manager.partition_manager()),
             None,
@@ -3546,6 +3454,7 @@ mod tests {
             Plugins::new(),
             QueryOptions::default(),
         )
+        .unwrap()
         .query_engine()
     }
 

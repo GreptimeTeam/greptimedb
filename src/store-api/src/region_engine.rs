@@ -692,6 +692,10 @@ pub const NO_BOUND_LABEL_SOURCE: RawLabelSource = RawLabelSource::Explicit;
 /// label layout the stream's own chunks declare. Stream finality applies to all related input
 /// series, not aggregate groups or vector-match state.
 pub trait RawSeriesStream: Stream<Item = Result<RawSeriesChunk, BoxedError>> + Send {
+    /// Identity layout shared by every chunk, known before the first poll.
+    fn identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        Default::default()
+    }
     /// Returns the schema shared by all chunks; raw schemas have no evaluation grid.
     fn schema(&self) -> &Arc<SeriesSchema>;
     /// Returns scan-bound label metadata. The binding does not dictate representation:
@@ -729,7 +733,7 @@ pub type SendableRawSeriesStream = Pin<Box<dyn RawSeriesStream>>;
 pub struct SeriesInfo {
     /// Complete source identity, not a TSID or hash alone. Every region holding a fragment of
     /// one series reports the same identity, so it must not be qualified by region.
-    pub primary_key: datatypes::arrow::buffer::Buffer,
+    pub identity: datatypes::series::raw::SeriesIdentity,
     /// Complete explicit metric name and labels, not a partial label projection; or `None` for
     /// primary-key label binding (undecoded, not nameless). The metric name itself may be absent.
     pub metric: Option<datatypes::series::SeriesLabels>,
@@ -890,6 +894,11 @@ pub trait RegionScanner: Debug + DisplayAs + Send {
         _label_source: &RawLabelSource,
     ) -> Result<Option<Arc<SeriesSchema>>, BoxedError> {
         Ok(None)
+    }
+
+    /// The transport identity used by this scanner's raw streams.
+    fn raw_series_identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        Default::default()
     }
 
     /// Whether raw chunks carry complete explicit labels under this scan binding.
@@ -1718,6 +1727,8 @@ pub struct RemapManifestsRequest {
     /// not write and returns no manifest paths. `false` (the [`Default`]) keeps the ordinary
     /// remapping behaviour, so an older caller is unaffected.
     pub validate_only: bool,
+    /// All staging peers can apply `RemapStagingBlob` instead of a full region manifest.
+    pub use_remap_staging_blob: bool,
 }
 
 /// Response to remap manifests from old regions to new regions.

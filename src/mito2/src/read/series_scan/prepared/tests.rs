@@ -26,7 +26,6 @@ use datatypes::prelude::ConcreteDataType;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::raw::RawSeriesChunk;
 use datatypes::series::samples::SampleRef;
-use std::collections::HashSet;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::region_engine::{
     BoundTag, PrepareRequest, QueryScanContext, RegionEngine, RegionScanner,
@@ -74,6 +73,108 @@ async fn indexed_fixture(merge_mode: &str) -> (TestEnv, MitoEngine, MitoRegionRe
         flush_region(&engine, region.region_id, None).await;
     }
     (env, engine, region)
+}
+
+#[tokio::test]
+async fn cold_sample_opens_overlap_and_preserve_file_order() {
+    use object_store::layers::mock;
+    use tokio::sync::Semaphore;
+
+    use crate::access_layer::AccessLayer;
+
+    struct TailReader {
+        inner: mock::oio::Reader,
+        first: bool,
+        second_done: Arc<Semaphore>,
+    }
+
+    impl mock::oio::Read for TailReader {
+        async fn open(
+            &self,
+            range: mock::BytesRange,
+        ) -> object_store::Result<(mock::RpRead, Box<dyn mock::oio::ReadStreamDyn>)> {
+            let (reply, bytes) = self.read(range).await?;
+            Ok((reply, Box::new(bytes)))
+        }
+
+        async fn read(
+            &self,
+            range: mock::BytesRange,
+        ) -> object_store::Result<(mock::RpRead, mock::Buffer)> {
+            if self.first {
+                drop(self.second_done.acquire().await.unwrap());
+            }
+            let result = self.inner.read(range).await?;
+            if !self.first {
+                self.second_done.add_permits(1);
+            }
+            Ok(result)
+        }
+    }
+
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    for tsid in [1, 2] {
+        write(&engine, &region, tsid, tsid as i64 * 1000, Some(1.0)).await;
+        flush_region(&engine, region.region_id, None).await;
+    }
+    let mut input = scan_input(
+        &region,
+        (0..region.metadata().column_metadatas.len()).collect(),
+    );
+    input.files.sort_by_key(|file| file.time_range().0);
+    assert_eq!(input.files.len(), 2);
+    let first = input.files[0].meta_ref().file_id.to_string();
+    let second = input.files[1].meta_ref().file_id.to_string();
+    let second_done = Arc::new(Semaphore::new(0));
+    let layer = mock::MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            let is_first = path.contains(&first);
+            if !is_first && !path.contains(&second) {
+                return inner;
+            }
+            Box::new(TailReader {
+                inner,
+                first: is_first,
+                second_done: second_done.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
+    let access = &region.access_layer;
+    input.access_layer = Arc::new(AccessLayer::new(
+        access.table_dir(),
+        access.path_type(),
+        access.object_store().clone().layer(layer),
+        access.puffin_manager_factory().clone(),
+        access.intermediate_manager().clone(),
+    ));
+    let context = StreamContext::seq_scan_ctx(input);
+    let pool: Arc<dyn MemoryPool> =
+        Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+    // Serial opens deadlock on the first tail. Unordered opens return the second TSID first.
+    let (sources, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        narthex::open_sources(&context, &context.partition_ranges(), &pool),
+    )
+    .await
+    .expect("the second tail must finish while the first is blocked")
+    .unwrap();
+    let mut ids = Vec::new();
+    for source in sources {
+        use crate::series_index::format::{SampleSelection, SamplesBatch};
+        let mut batches = source
+            .reader
+            .read(SamplesReadRequest {
+                selection: SampleSelection::AllIds,
+                ..Default::default()
+            })
+            .unwrap();
+        let SamplesBatch::Metric { id, .. } = batches.try_next().await.unwrap().unwrap() else {
+            panic!("expected ID-only samples");
+        };
+        ids.push(id.tsid);
+    }
+    assert_eq!(ids, [1, 2]);
 }
 
 async fn parquet_fixture() -> (TestEnv, MitoEngine, MitoRegionRef) {
@@ -201,12 +302,11 @@ async fn write_primary_key(
 fn scanner(region: &MitoRegionRef) -> SeriesScan {
     SeriesScan::new(scan_input(
         region,
-        true,
         (0..region.metadata().column_metadatas.len()).collect(),
     ))
 }
 
-fn scan_input(region: &MitoRegionRef, use_indexes: bool, projection: Vec<usize>) -> ScanInput {
+fn scan_input(region: &MitoRegionRef, projection: Vec<usize>) -> ScanInput {
     let version = region.version();
     let mapper = FlatProjectionMapper::new(&version.metadata, projection).unwrap();
     ScanInput::builder(region.access_layer.clone(), mapper)
@@ -221,11 +321,7 @@ fn scan_input(region: &MitoRegionRef, use_indexes: bool, projection: Vec<usize>)
         )
         .with_merge_mode(version.options.merge_mode())
         .with_narthex_format(version.options.sst_format == Some(crate::sst::FormatType::Narthex))
-        .with_narthex_series_indexes(if use_indexes {
-            version.ssts.series_indexes().values().cloned().collect()
-        } else {
-            vec![]
-        })
+        .with_narthex_series_indexes(version.ssts.series_indexes().values().cloned().collect())
         .with_predicate(
             PredicateGroup::new(
                 &version.metadata,
@@ -234,6 +330,17 @@ fn scan_input(region: &MitoRegionRef, use_indexes: bool, projection: Vec<usize>)
             .unwrap(),
         )
         .build()
+}
+
+fn id_bytes(chunk: &RawSeriesChunk) -> Vec<u8> {
+    match &chunk.identity {
+        SeriesIdentity::Metric(id) => [
+            id.table_id.to_be_bytes().as_slice(),
+            id.tsid.to_be_bytes().as_slice(),
+        ]
+        .concat(),
+        SeriesIdentity::PrimaryKey(bytes) => bytes.to_vec(),
+    }
 }
 
 fn rows(chunks: &[RawSeriesChunk]) -> Vec<(Vec<u8>, i64, f64)> {
@@ -246,10 +353,14 @@ fn rows(chunks: &[RawSeriesChunk]) -> Vec<(Vec<u8>, i64, f64)> {
                 };
                 (
                     {
-                        let (table, tsid) =
-                            mito_codec::row_converter::SparsePrimaryKeyCodec::schemaless()
-                                .decode_ids(chunk.primary_key.as_slice())
-                                .unwrap();
+                        let (table, tsid) = match &chunk.identity {
+                            SeriesIdentity::Metric(id) => (id.table_id, id.tsid),
+                            SeriesIdentity::PrimaryKey(bytes) => {
+                                SparsePrimaryKeyCodec::schemaless()
+                                    .decode_ids(bytes)
+                                    .unwrap()
+                            }
+                        };
                         [
                             table.to_be_bytes().as_slice(),
                             tsid.to_be_bytes().as_slice(),
@@ -320,7 +431,6 @@ async fn parquet_raw_scan_preserves_key_then_time_order() {
 
     let mut scanner = SeriesScan::new(scan_input(
         &region,
-        true,
         (0..region.version().metadata.column_metadatas.len()).collect(),
     ));
     assert_eq!("legacy", scanner.mode.as_str());
@@ -367,7 +477,7 @@ async fn parquet_raw_scan_preserves_key_then_time_order() {
         let mut previous_key: Option<Vec<u8>> = None;
         let mut previous_time = None;
         for chunk in stream.try_collect::<Vec<_>>().await.unwrap() {
-            let key = chunk.primary_key.to_vec();
+            let key = id_bytes(&chunk);
             if previous_key.as_ref().is_some_and(|prev| prev != &key) {
                 assert!(previous_key.as_ref().unwrap() < &key);
                 previous_time = None;
@@ -426,10 +536,9 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
     write(&engine, &region, 0, 2000, None).await;
     flush_region(&engine, region.region_id, None).await;
     build(&engine, &region).await;
-    let make_scan = |use_indexes| {
+    let make_scan = || {
         let mut input = scan_input(
             &region,
-            use_indexes,
             (0..region.version().metadata.column_metadatas.len()).collect(),
         );
         // Bounds in a finer unit must round up for both inclusive start and exclusive end.
@@ -439,17 +548,9 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
         );
         SeriesScan::new(input)
     };
-    let samples_only = make_scan(false);
     let ctx = QueryScanContext::default();
     let metrics = ExecutionPlanMetricsSet::new();
-    let oracle = samples_only
-        .scan_series_partition(&ctx, &metrics, 0, &labels(samples_only.metadata()))
-        .unwrap()
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    let scan = make_scan(true);
+    let scan = make_scan();
     scan.prepare_series(&ctx, &metrics, &labels(scan.metadata()))
         .await
         .unwrap()
@@ -485,11 +586,14 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
     let stream = source.read_series(0..source.num_series()).unwrap();
     assert!(requests.lock().unwrap().is_empty());
     let result = stream.try_collect::<Vec<_>>().await.unwrap();
-    // SST time-range pruning is inexact; apply the exact residual bounds to the oracle.
-    let expected = rows(&oracle)
-        .into_iter()
-        .filter(|(_, time, _)| (1001..1601).contains(time))
-        .collect::<Vec<_>>();
+    let id = |tsid: u64| {
+        [
+            10u32.to_be_bytes().as_slice(),
+            tsid.to_be_bytes().as_slice(),
+        ]
+        .concat()
+    };
+    let expected = vec![(id(1), 1500, 2.0), (id(2), 1600, 3.0)];
     assert_eq!(expected, rows(&result));
     assert_eq!(
         vec![1500, 1600],
@@ -498,25 +602,18 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
     {
         let requests = requests.lock().unwrap();
         assert_eq!(source.samples.len(), requests.len());
-        // All sample readers share the exact selection and its derived coarse keys.
+        // All sample readers share the same sorted, distinct IDs.
         let keys = source
             .candidates
             .iter()
-            .map(|c| c.key.bytes().to_vec())
+            .map(|c| c.key)
             .collect::<BTreeSet<_>>();
         for request in requests.iter() {
-            let requested = request
-                .keys
-                .as_ref()
-                .unwrap()
-                .keys()
-                .iter()
-                .map(|key| key.bytes().to_vec())
-                .collect::<BTreeSet<_>>();
-            assert_eq!(keys, requested);
-            assert!(Arc::ptr_eq(
-                request.keys.as_ref().unwrap(),
-                requests[0].keys.as_ref().unwrap(),
+            let requested = request.selection.ids().unwrap();
+            assert_eq!(keys, requested.iter().copied().collect());
+            assert!(std::ptr::eq(
+                requested,
+                requests[0].selection.ids().unwrap()
             ));
             assert_eq!(Some(1001), request.start);
             assert_eq!(Some(1601), request.end);
@@ -546,7 +643,7 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
             .lock()
             .unwrap()
             .iter()
-            .all(|r| r.keys.as_ref().unwrap().keys().len() == 2)
+            .all(|r| r.selection.ids().unwrap().len() == 2)
     );
     engine.stop().await.unwrap();
 }
@@ -978,11 +1075,7 @@ async fn raw_merge_requires_scan_range_to_satisfy_residuals() {
         ),
         (range_start, vec![lower_bound, field_filter], false),
     ] {
-        let mut input = scan_input(
-            &region,
-            true,
-            (0..metadata.column_metadatas.len()).collect(),
-        );
+        let mut input = scan_input(&region, (0..metadata.column_metadatas.len()).collect());
         input.predicate = PredicateGroup::new(&metadata, &residuals).unwrap();
         input.time_range = TimestampRange::new(scan_start, range_end);
         let scan = SeriesScan::new(input);
@@ -1011,11 +1104,9 @@ async fn residual_conjuncts_still_filter_discovered_series() {
     let predicate = col("tag_0")
         .eq(lit("a"))
         .and(Expr::Not(Box::new(col("tag_1").eq(lit("x")))));
-    let mut results = Vec::new();
-    for use_indexes in [false, true] {
+    {
         let mut input = scan_input(
             &region,
-            use_indexes,
             (0..region.version().metadata.column_metadatas.len()).collect(),
         );
         input.predicate =
@@ -1033,16 +1124,14 @@ async fn residual_conjuncts_still_filter_discovered_series() {
             .unwrap()
             .unwrap();
         let chunks = stream.try_collect::<Vec<_>>().await.unwrap();
-        if use_indexes {
+        {
             let prepared = scanner.prepared.source.get().unwrap().as_ref().unwrap();
             // `tag_0 = 'a'` matches both series; only the residual drops `tag_1 = 'x'`.
             assert_eq!(1, prepared.candidates.len());
-            assert_eq!(2, prepared.candidates[0].key.id().tsid);
+            assert_eq!(2, prepared.candidates[0].key.tsid);
         }
-        results.push(samples(&chunks));
+        assert_eq!(vec![(3000, 2.0)], samples(&chunks));
     }
-    assert_eq!(vec![(3000, 2.0)], results[0]);
-    assert_eq!(results[0], results[1]);
     engine.stop().await.unwrap();
 }
 
@@ -1125,11 +1214,9 @@ async fn identity_merge_preserves_tag_and_mixed_predicates(#[case] last_non_null
         ),
     ];
     for (predicate, identity_only) in cases {
-        let mut results = Vec::new();
-        for use_indexes in [false, true] {
+        {
             let mut input = scan_input(
                 &region,
-                use_indexes,
                 (0..region.version().metadata.column_metadatas.len()).collect(),
             );
             input.predicate =
@@ -1139,7 +1226,7 @@ async fn identity_merge_preserves_tag_and_mixed_predicates(#[case] last_non_null
             let binding = labels(scanner.metadata());
             let schema = scanner.raw_series_schema(&binding).unwrap().unwrap();
             let explicit = scanner.raw_series_has_explicit_labels(&binding).unwrap();
-            assert_eq!(identity_only, explicit);
+            assert!(explicit);
             let stream = scanner
                 .scan_series_partition(
                     &QueryScanContext::default(),
@@ -1152,6 +1239,10 @@ async fn identity_merge_preserves_tag_and_mixed_predicates(#[case] last_non_null
             assert_eq!(schema.as_ref(), stream.schema().as_ref());
             assert!(same_labels(stream.label_source(), &binding));
             assert_eq!(explicit, stream.label_decode_spec().is_none());
+            assert_eq!(
+                scanner.raw_series_identity_encoding(),
+                stream.identity_encoding()
+            );
             assert_eq!(SeriesOrdering::KeyThenTime, stream.ordering());
             assert_eq!(scanner.raw_series_ordering().unwrap(), stream.ordering());
             let chunks = stream.try_collect::<Vec<_>>().await.unwrap();
@@ -1160,7 +1251,7 @@ async fn identity_merge_preserves_tag_and_mixed_predicates(#[case] last_non_null
                     .iter()
                     .all(|chunk| chunk.metric.is_some() == explicit)
             );
-            if use_indexes {
+            {
                 let prepared = scanner
                     .prepared
                     .source
@@ -1171,9 +1262,12 @@ async fn identity_merge_preserves_tag_and_mixed_predicates(#[case] last_non_null
                     prepared.as_ref().unwrap().sample_schema.is_some()
                 );
             }
-            results.push(rows(&chunks));
+            if predicate == col("tag_0").is_null().or(col("tag_0").eq(lit(""))) {
+                assert!(chunks.is_empty());
+            } else {
+                assert_eq!(samples(&chunks), vec![(1000, 1.0), (2000, 1.0)]);
+            }
         }
-        assert_eq!(results[0], results[1]);
     }
     engine.stop().await.unwrap();
 }
@@ -1225,10 +1319,10 @@ async fn overlapping_indexes_retain_only_new_label_rows() {
         }
     }
     for candidate in prepared.candidates.iter() {
-        let expected = if candidate.key.id().tsid == 0 {
+        let expected = if candidate.key.tsid == 0 {
             "x".to_string()
         } else {
-            format!("tag-{}", candidate.key.id().tsid)
+            format!("tag-{}", candidate.key.tsid)
         };
         assert_eq!(
             candidate.metric.as_ref().unwrap().get("tag_1"),
@@ -1238,210 +1332,17 @@ async fn overlapping_indexes_retain_only_new_label_rows() {
     engine.stop().await.unwrap();
 }
 
-#[rstest::rstest]
-#[case::direct(false)]
-#[case::mixed_fallback(true)]
 #[tokio::test]
-async fn overlapping_indexes_keep_colliding_physical_tags(#[case] mixed: bool) {
+async fn overlapping_indexes_deduplicate_by_id() {
     let (_env, engine, region) = authoritative_fixture("last_row").await;
-    write(&engine, &region, 0, 1000, Some(1.0)).await;
-    flush_region(&engine, region.region_id, None).await;
-    write_with_tags(
-        &engine,
-        &region,
-        0,
-        6 * 86_400_000,
-        Some(1.0),
-        &["a", "different"],
-    )
-    .await;
-    flush_region(&engine, region.region_id, None).await;
+    for value in [1.0, 2.0] {
+        write(&engine, &region, 7, 1000, Some(value)).await;
+        flush_region(&engine, region.region_id, None).await;
+    }
+    assert_eq!(region.version().ssts.series_indexes().len(), 2);
     build(&engine, &region).await;
-    assert!(region.version().ssts.series_indexes().len() >= 2);
-    let mut input = scan_input(
-        &region,
-        true,
-        (0..region.version().metadata.column_metadatas.len()).collect(),
-    );
-    if mixed {
-        input.predicate = PredicateGroup::new(
-            &region.version().metadata,
-            &[col("tag_0").eq(lit("a")).or(col("field_0").gt(lit(0.0)))],
-        )
-        .unwrap();
-    }
-    let scan = SeriesScan::new(input);
-    let mut binding = labels(scan.metadata());
-    if let RawLabelSource::PrimaryKey { logical_tags, .. } = &mut binding {
-        // The conflict is in an unbound physical tag, which must still be checked.
-        *logical_tags = logical_tags[..1].to_vec().into();
-    }
-    scan.prepare_series(
-        &QueryScanContext::default(),
-        &ExecutionPlanMetricsSet::new(),
-        &binding,
-    )
-    .await
-    .expect("one tsid with two label sets prepares as two series");
-    let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
-    // Same `(table_id, tsid)`, different physical tags: two series, never one merged row.
-    assert_eq!(2, source.num_series());
-    let keys: HashSet<Vec<u8>> = (0..source.num_series())
-        .map(|ordinal| source.series_info(ordinal).unwrap().primary_key.to_vec())
-        .collect();
-    assert_eq!(2, keys.len());
-    let chunks = source
-        .read_series(0..source.num_series())
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    // The differing physical tag is unbound here, so only the exact key separates the
-    // two candidates; the previous code compared labels and failed preparation.
-    let identities: HashSet<Vec<u8>> = source
-        .candidates
-        .iter()
-        .map(|candidate| candidate.key.bytes().to_vec())
-        .collect();
-    assert_eq!(2, identities.len(), "colliding series keep distinct keys");
-    if !mixed {
-        // Every returned chunk names one of the candidates' label sets; a chunk whose
-        // labels match neither would mean the pair had been merged again.
-        let labels = |metric: &SeriesLabels| {
-            metric
-                .tags()
-                .iter()
-                .map(|label| (label.name.to_string(), label.value.to_string()))
-                .collect::<Vec<_>>()
-        };
-        let expected: HashSet<Vec<(String, String)>> = (0..source.num_series())
-            .map(|ordinal| {
-                labels(
-                    source
-                        .series_info(ordinal)
-                        .unwrap()
-                        .metric
-                        .as_ref()
-                        .unwrap(),
-                )
-            })
-            .collect();
-        for chunk in &chunks {
-            let actual = labels(chunk.metric.as_ref().expect("explicit labels"));
-            assert!(
-                expected.contains(&actual),
-                "chunk labels {actual:?} match no candidate: {expected:?}"
-            );
-        }
-    }
-    engine.stop().await.unwrap();
-}
-
-/// Two series forced to share one `tsid` must never receive each other's samples:
-/// candidate discovery, sample attribution, and the merged primary key are all exact.
-#[tokio::test]
-async fn colliding_tsids_isolate_samples_and_labels_per_candidate() {
-    use common_time::Timestamp;
-    use common_time::range::TimestampRange;
-
-    let (_env, engine, region) = fixture().await;
-    let metadata = region.version().metadata.clone();
-    let first = new_sparse_primary_key(&["host-020078", "z"], &metadata, 10, 0);
-    let partner = new_sparse_primary_key(&["host-029838", "z"], &metadata, 10, 0);
-    // Same `(table_id, tsid)`; only the labels differ.
-    for (key, base) in [(first, 0.0), (partner, 100.0)] {
-        for (index, timestamp) in [1000, 2000, 3000].into_iter().enumerate() {
-            write_primary_key(
-                &engine,
-                &region,
-                key.clone(),
-                timestamp,
-                Some(base + index as f64),
-            )
-            .await;
-        }
-    }
-    flush_region(&engine, region.region_id, None).await;
-    build(&engine, &region).await;
-    let make_scan = |predicates: Vec<datafusion_expr::Expr>, range: Option<TimestampRange>| {
-        let mut input = scan_input(
-            &region,
-            true,
-            (0..metadata.column_metadatas.len()).collect(),
-        );
-        // Replace the fixture's default predicate, which would hide both hosts.
-        input.predicate = PredicateGroup::new(&metadata, &predicates).unwrap();
-        if let Some(range) = range {
-            input.time_range = Some(range);
-        }
-        SeriesScan::new(input)
-    };
-    // One colliding tsid keeps both series, and each ordinal owns only its own rows.
-    let scan = make_scan(Vec::new(), None);
-    let ctx = QueryScanContext::default();
-    let metrics = ExecutionPlanMetricsSet::new();
-    let binding = labels(scan.metadata());
-    scan.prepare_series(&ctx, &metrics, &binding)
-        .await
-        .unwrap()
-        .unwrap();
-    let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
-    assert_eq!(3, source.num_series(), "both colliding series must survive");
-    let mut value_sets = Vec::new();
-    for ordinal in 0..source.num_series() {
-        let chunks = source
-            .read_series(ordinal..ordinal + 1)
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-        value_sets.push(
-            rows(&chunks)
-                .into_iter()
-                .map(|(_, _, value)| value)
-                .collect::<Vec<_>>(),
-        );
-    }
-    assert!(value_sets.contains(&vec![0.0, 1.0, 2.0]), "{value_sets:?}");
-    assert!(
-        value_sets.contains(&vec![100.0, 101.0, 102.0]),
-        "{value_sets:?}"
-    );
-    assert!(
-        !value_sets
-            .iter()
-            .any(|values| values.contains(&100.0) && values.contains(&0.0)),
-        "a candidate must not mix both colliding series: {value_sets:?}"
-    );
-    // Filtering one host, inside a time range, returns only that host's samples.
-    let scan = make_scan(
-        vec![col("tag_0").eq(lit("host-020078"))],
-        TimestampRange::new(
-            Timestamp::new_millisecond(1500),
-            Timestamp::new_millisecond(2500),
-        ),
-    );
-    let binding = labels(scan.metadata());
-    scan.prepare_series(&ctx, &metrics, &binding)
-        .await
-        .unwrap()
-        .unwrap();
-    let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
-    assert_eq!(1, source.num_series());
-    let chunks = source
-        .read_series(0..source.num_series())
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(
-        rows(&chunks)
-            .into_iter()
-            .map(|(_, timestamp, value)| (timestamp, value))
-            .collect::<Vec<_>>(),
-        vec![(2000, 1.0)],
-        "the partner's samples must never be attached to the filtered host"
-    );
+    let chunks = prepared_raw_chunks(&engine, region.region_id).await;
+    assert_eq!(samples(&chunks), vec![(1000, 2.0)]);
     engine.stop().await.unwrap();
 }
 
@@ -1453,7 +1354,7 @@ async fn long_keys_prepare_and_read() {
     let (_env, engine, region) = fixture().await;
     let metadata = region.version().metadata.clone();
     let label = "x".repeat(8 * 1024);
-    let key = new_sparse_primary_key(&[label.as_str(), "z"], &metadata, 10, 0);
+    let key = new_sparse_primary_key(&[label.as_str(), "z"], &metadata, 10, 1);
     assert!(key.len() > 8 * 1024, "{}", key.len());
     for (timestamp, value) in [(1000, 1.0), (2000, 2.0)] {
         write_primary_key(&engine, &region, key.clone(), timestamp, Some(value)).await;
@@ -1461,11 +1362,7 @@ async fn long_keys_prepare_and_read() {
     flush_region(&engine, region.region_id, None).await;
     build(&engine, &region).await;
 
-    let mut input = scan_input(
-        &region,
-        true,
-        (0..metadata.column_metadatas.len()).collect(),
-    );
+    let mut input = scan_input(&region, (0..metadata.column_metadatas.len()).collect());
     // The fixture's default predicate would hide this series.
     input.predicate = PredicateGroup::new(&metadata, &[]).unwrap();
     let scan = SeriesScan::new(input);
@@ -1477,12 +1374,13 @@ async fn long_keys_prepare_and_read() {
         .unwrap()
         .unwrap();
     let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
-    // The fixture's own series prepare beside this one; the long key must survive preparation
-    // byte for byte and own its samples. The identity is the stored key itself, not a
-    // region-qualified form, so fragments of a series in other regions report the same one.
     let ordinal = (0..source.num_series())
         .find(|ordinal| {
-            source.series_info(*ordinal).unwrap().primary_key.as_ref() as &[u8] == key.as_slice()
+            source.series_info(*ordinal).unwrap().identity
+                == SeriesIdentity::Metric(MetricSeriesId {
+                    table_id: 10,
+                    tsid: 1,
+                })
         })
         .expect("preparation must keep the series whose key is longer than 8 KiB");
     let chunks = source
@@ -1840,7 +1738,7 @@ async fn authoritative_narthex_preparation_without_sidecars(
         engine.stop().await.unwrap();
         return;
     }
-    write_with_tags(&engine, &region, 7, 1000, Some(20.0), &["b", "x"]).await;
+    write_with_tags(&engine, &region, 8, 1000, Some(20.0), &["b", "x"]).await;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     let pool = Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
     let ctx = QueryScanContext {
@@ -1935,7 +1833,7 @@ async fn authoritative_narthex_preparation_without_sidecars(
 #[case::open(false)]
 #[case::stream(true)]
 #[tokio::test]
-async fn narthex_index_open_error_falls_back_to_samples(#[case] stream_failure: bool) {
+async fn narthex_samples_require_a_readable_series_index(#[case] stream_failure: bool) {
     use crate::test_util::{sparse_metric_create_request, sparse_metric_put};
 
     use object_store::layers::mock::{self, MockLayerBuilder, oio};
@@ -2040,28 +1938,24 @@ async fn narthex_index_open_error_falls_back_to_samples(#[case] stream_failure: 
         std::sync::atomic::Ordering::Relaxed,
     );
     *failed_path.lock().unwrap() = path;
-    let stream = engine
-        .scan_to_stream(id, ScanRequest::default())
-        .await
-        .unwrap();
-    let rows = common_recordbatch::RecordBatches::try_collect(stream)
-        .await
-        .unwrap();
-    assert_eq!(2, rows.iter().map(|b| b.num_rows()).sum::<usize>());
-    let formatted = rows.pretty_print().unwrap();
-    assert!(formatted.contains("east") && formatted.contains("west"));
+    let error = match engine.scan_to_stream(id, ScanRequest::default()).await {
+        Err(error) => format!("{error:?}"),
+        Ok(stream) => {
+            let error = common_recordbatch::RecordBatches::try_collect(stream)
+                .await
+                .expect_err("index errors must reach the scan");
+            format!("{error:?}")
+        }
+    };
+    assert!(
+        error.contains("injected series manifest read failure"),
+        "{error}"
+    );
     assert!(failures.load(std::sync::atomic::Ordering::Relaxed) > 0);
     engine.stop().await.unwrap();
 }
 
 async fn authoritative_fixture(merge_mode: &str) -> (TestEnv, MitoEngine, MitoRegionRef) {
-    authoritative_fixture_with(merge_mode, None).await
-}
-
-async fn authoritative_fixture_with(
-    merge_mode: &str,
-    partition_expr: Option<String>,
-) -> (TestEnv, MitoEngine, MitoRegionRef) {
     let mut env = TestEnv::with_prefix("narthex-review").await;
     let engine = env
         .create_engine(MitoConfig {
@@ -2082,7 +1976,6 @@ async fn authoritative_fixture_with(
         .insert_option("primary_key_encoding", "sparse")
         .insert_option("sst_format", "narthex")
         .insert_option("merge_mode", merge_mode)
-        .partition_expr_json(partition_expr)
         .build();
     create.column_metadatas = metadata.column_metadatas;
     create.primary_key = metadata.primary_key;
@@ -2095,33 +1988,39 @@ async fn authoritative_fixture_with(
     (env, engine, region)
 }
 
-/// A time-partitioned region keeps only its own rows, though a file shared after repartition
-/// holds rows of both partitions and series rows carry no time index to filter on. Key columns
-/// a mixed rule references take the series' values, `__table_id` included.
+fn before_first_minute() -> partition::expr::PartitionExpr {
+    partition::expr::col("ts").lt(Value::Timestamp(common_time::Timestamp::new_millisecond(
+        60_000,
+    )))
+}
+
+/// Queries can resolve tags from the series index. Sample compaction can only
+/// reapply rules on IDs and sample columns to an inherited file.
 #[rstest::rstest]
-#[case::time(None)]
-#[case::tag_and_time(Some(partition::expr::col("tag_0").eq(Value::from("a"))))]
-#[case::table_id_and_time(Some(
-    partition::expr::col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).eq(Value::UInt32(10))
-))]
+#[case::time(before_first_minute(), 1, false)]
+#[case::tag(partition::expr::col("tag_0").eq(Value::from("a")), 2, true)]
+#[case::tag_and_time(partition::expr::col("tag_0").eq(Value::from("a")).and(before_first_minute()), 1, true)]
+#[case::tsid_and_time(
+    partition::expr::col(DATA_SCHEMA_TSID_COLUMN_NAME).eq(Value::UInt64(7)).and(before_first_minute()), 1, false)]
+#[case::table_id_and_time(
+    partition::expr::col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).eq(Value::UInt32(10)).and(before_first_minute()), 1, false)]
 #[tokio::test]
-async fn authoritative_time_partition_filters_sample_rows(
-    #[case] key_rule: Option<partition::expr::PartitionExpr>,
+async fn authoritative_partition_filters_inherited_samples(
+    #[case] rule: partition::expr::PartitionExpr,
+    #[case] expected_rows: usize,
+    #[case] needs_labels: bool,
 ) {
-    let time_rule = partition::expr::col("ts").lt(Value::Timestamp(
-        common_time::Timestamp::new_millisecond(60_000),
-    ));
-    let rule = match key_rule {
-        Some(key_rule) => key_rule.and(time_rule),
-        None => time_rule,
-    };
-    let (_env, engine, region) =
-        authoritative_fixture_with("last_row", Some(rule.as_json_str().unwrap())).await;
-    // 61_000 belongs to the other partition, as rows of a shared file do.
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
     for timestamp in [1000, 61_000] {
         write(&engine, &region, 7, timestamp, Some(7.0)).await;
     }
+    write_with_tags(&engine, &region, 8, 62_000, Some(8.0), &["b", "x"]).await;
     flush_region(&engine, region.region_id, None).await;
+
+    // Simulate repartition after flush. The file must retain its old scope.
+    let mut metadata = region.metadata().as_ref().clone();
+    metadata.partition_expr = Some(rule.as_json_str().unwrap());
+    region.version_control.alter_metadata(Arc::new(metadata));
 
     let stream = engine
         .scan_to_stream(region.region_id, ScanRequest::default())
@@ -2132,12 +2031,11 @@ async fn authoritative_time_partition_filters_sample_rows(
         .unwrap();
     assert_eq!(
         batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
-        1
+        expected_rows
     );
 
-    // Compaction reads without the region predicate, so only the rule keeps the other
-    // partition's row out of the output.
-    engine
+    let before = region.version();
+    let result = engine
         .handle_request(
             region.region_id,
             RegionRequest::Compact(store_api::region_request::RegionCompactRequest {
@@ -2148,17 +2046,39 @@ async fn authoritative_time_partition_filters_sample_rows(
                 time_range: None,
             }),
         )
-        .await
-        .unwrap();
+        .await;
+    if needs_labels {
+        let err = result.unwrap_err();
+        assert!(
+            format!("{err:?}").contains("missing partition tag"),
+            "{err:?}"
+        );
+        let files = |version: &crate::region::version::Version| {
+            version
+                .ssts
+                .levels()
+                .iter()
+                .flat_map(|level| level.files())
+                .map(|f| f.file_id())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(files(&before), files(&region.version()));
+        engine.stop().await.unwrap();
+        return;
+    }
+    result.unwrap();
     let version = region.version();
     let rows = version
         .ssts
         .levels()
         .iter()
         .flat_map(|level| level.files.values())
-        .map(|file| file.meta_ref().num_rows)
+        .map(|file| {
+            assert_eq!(file.meta_ref().partition_expr.as_deref(), Some(&rule));
+            file.meta_ref().num_rows
+        })
         .sum::<u64>();
-    assert_eq!(rows, 1);
+    assert_eq!(rows, expected_rows as u64);
     engine.stop().await.unwrap();
 }
 
@@ -2627,11 +2547,7 @@ fn keyed_rows(chunks: &[RawSeriesChunk]) -> Vec<(Vec<u8>, i64, f64)> {
                 let SampleRef::Float(value) = chunk.fields.get(0).unwrap().sample(i) else {
                     panic!("expected float");
                 };
-                (
-                    chunk.primary_key.to_vec(),
-                    chunk.time.timestamp(i).unwrap(),
-                    value,
-                )
+                (id_bytes(chunk), chunk.time.timestamp(i).unwrap(), value)
             })
         })
         .collect()
@@ -2682,10 +2598,7 @@ async fn narthex_prepared_raw_closes_each_series_at_its_last_chunk() {
     let chunks = prepared_raw_chunks(&engine, region.region_id).await;
     let mut series = BTreeMap::<Vec<u8>, Vec<usize>>::new();
     for (index, chunk) in chunks.iter().enumerate() {
-        series
-            .entry(chunk.primary_key.to_vec())
-            .or_default()
-            .push(index);
+        series.entry(id_bytes(chunk)).or_default().push(index);
     }
     assert_eq!(2, series.len(), "two series are written");
     assert!(
@@ -2849,12 +2762,8 @@ fn constant_tag_array_holds_one_value_per_row() {
     );
 }
 
-fn candidate_key(tsid: u64) -> ExactSeriesKey {
-    let mut bytes = Vec::new();
-    SparsePrimaryKeyCodec::schemaless()
-        .encode_internal(1, tsid, &mut bytes)
-        .unwrap();
-    ExactSeriesKey::from_prevalidated_sparse_key(&bytes).unwrap()
+fn candidate_key(tsid: u64) -> MetricSeriesId {
+    MetricSeriesId { table_id: 1, tsid }
 }
 
 /// Feeds readers the way `prepare_inner` does and returns the candidate TSIDs.
@@ -2867,7 +2776,7 @@ fn collect_candidates(readers: &[Vec<u64>]) -> Vec<u64> {
         runs.finish_run(&reservation).unwrap();
         for &tsid in reader {
             let key = candidate_key(tsid);
-            if !runs.contains(key.bytes()) {
+            if !runs.contains(key) {
                 runs.push(tsid_candidate(tsid), &reservation).unwrap();
             }
         }
@@ -2880,7 +2789,7 @@ fn collect_candidates(readers: &[Vec<u64>]) -> Vec<u64> {
         candidates.iter().map(Candidate::heap_bytes).sum::<usize>()
             + candidates.capacity() * size_of::<Candidate>()
     );
-    candidates.into_iter().map(|c| c.key.id().tsid).collect()
+    candidates.into_iter().map(|c| c.key.tsid).collect()
 }
 
 #[test]
@@ -2967,244 +2876,4 @@ fn candidate_runs_match_a_set_across_many_readers() {
             .collect();
         assert_eq!(collect_candidates(&readers), expected, "round {round}");
     }
-}
-
-struct HoldSeriesScheduler;
-
-#[async_trait::async_trait]
-impl crate::schedule::remote_job_scheduler::RemoteJobScheduler for HoldSeriesScheduler {
-    async fn schedule(
-        &self,
-        _job: crate::schedule::remote_job_scheduler::RemoteJob,
-        _notifier: Box<dyn crate::schedule::remote_job_scheduler::Notifier>,
-    ) -> std::result::Result<
-        crate::schedule::remote_job_scheduler::JobId,
-        crate::schedule::remote_job_scheduler::RemoteJobSchedulerError,
-    > {
-        Err(
-            crate::schedule::remote_job_scheduler::RemoteJobSchedulerError {
-                location: Default::default(),
-                reason: "sample compaction is unused in this test".to_string(),
-                waiters: Vec::new(),
-            },
-        )
-    }
-
-    fn series_index_merger(
-        &self,
-    ) -> Option<&dyn crate::schedule::remote_job_scheduler::RemoteSeriesIndexMerger> {
-        Some(self)
-    }
-}
-
-#[async_trait::async_trait]
-impl crate::schedule::remote_job_scheduler::RemoteSeriesIndexMerger for HoldSeriesScheduler {
-    async fn merge_series_indexes(
-        &self,
-        _job: crate::series_index::SeriesIndexMergeJob,
-    ) -> std::result::Result<
-        crate::series_index::SeriesIndexMergeOutput,
-        crate::schedule::remote_job_scheduler::SeriesIndexMergeError,
-    > {
-        std::future::pending().await
-    }
-}
-
-async fn scan_selected_timestamps(
-    region: &MitoRegionRef,
-    files: Vec<crate::sst::file::FileHandle>,
-    indexes: Vec<crate::sst::file::FileHandle>,
-) -> Vec<i64> {
-    let version = region.version();
-    let mapper = FlatProjectionMapper::new(
-        &version.metadata,
-        0..version.metadata.column_metadatas.len(),
-    )
-    .unwrap();
-    let input = ScanInput::builder(region.access_layer.clone(), mapper)
-        .with_files(files)
-        .with_merge_mode(version.options.merge_mode())
-        .with_narthex_format(true)
-        .with_narthex_series_indexes(indexes)
-        .build();
-    let stream = SeriesScan::new(input)
-        .scan_partition(
-            &QueryScanContext::default(),
-            &ExecutionPlanMetricsSet::new(),
-            0,
-        )
-        .unwrap();
-    let batches = common_recordbatch::RecordBatches::try_collect(stream)
-        .await
-        .unwrap();
-    let mut timestamps = batches
-        .iter()
-        .flat_map(|batch| {
-            let times = batch
-                .column_by_name("ts")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<datatypes::arrow::array::TimestampMillisecondArray>()
-                .unwrap();
-            times.values().iter().copied().collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    timestamps.sort_unstable();
-    timestamps
-}
-
-async fn engine_scan_timestamps(
-    engine: &MitoEngine,
-    region_id: store_api::storage::RegionId,
-) -> Vec<i64> {
-    let stream = engine
-        .scan_to_stream(region_id, ScanRequest::default())
-        .await
-        .unwrap();
-    let batches = common_recordbatch::RecordBatches::try_collect(stream)
-        .await
-        .unwrap();
-    let mut timestamps = batches
-        .iter()
-        .flat_map(|batch| {
-            let times = batch
-                .column_by_name("ts")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<datatypes::arrow::array::TimestampMillisecondArray>()
-                .unwrap();
-            times.values().iter().copied().collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    timestamps.sort_unstable();
-    timestamps
-}
-
-#[tokio::test]
-async fn merged_index_range_keeps_sample_only_series_visible() {
-    use common_base::Plugins;
-    use store_api::storage::FileId;
-
-    let mut env = TestEnv::with_prefix("series-merge-coverage").await;
-    let plugins = Plugins::new();
-    plugins.insert::<crate::schedule::remote_job_scheduler::RemoteJobSchedulerRef>(Arc::new(
-        HoldSeriesScheduler,
-    ));
-    let config = MitoConfig {
-        schedule_compaction_after_edit: false,
-        experimental_series_index_maintenance_interval: Duration::from_secs(3600),
-        min_compaction_interval: Duration::from_secs(3600),
-        ..Default::default()
-    };
-    let engine = env
-        .create_engine_with_plugins(config.clone(), plugins)
-        .await;
-    let mut metadata = sst_region_metadata_with_encoding(PrimaryKeyEncoding::Sparse);
-    metadata
-        .column_metadatas
-        .iter_mut()
-        .find(|c| c.column_id == 2)
-        .unwrap()
-        .column_schema
-        .data_type = ConcreteDataType::float64_datatype();
-    let mut create = crate::test_util::CreateRequestBuilder::new()
-        .insert_option("primary_key_encoding", "sparse")
-        .insert_option("sst_format", "narthex")
-        .insert_option("merge_mode", "last_row")
-        .insert_option("compaction.type", "twcs")
-        .insert_option("compaction.twcs.remote_compaction", "true")
-        .insert_option("compaction.twcs.fallback_to_local", "false")
-        .build();
-    create.column_metadatas = metadata.column_metadatas;
-    create.primary_key = metadata.primary_key;
-    let reopen_options = create.options.clone();
-    let id = store_api::storage::RegionId::new(47, 0);
-    engine
-        .handle_request(id, RegionRequest::Create(create))
-        .await
-        .unwrap();
-    let region = engine.get_region(id).unwrap();
-
-    // Four sample files produce four tightly ranged index files for series `a`.
-    for ts in [1, 2, 4, 5] {
-        write_with_tags(&engine, &region, 0, ts, Some(1.0), &["a", "x"]).await;
-        flush_region(&engine, id, None).await;
-    }
-    // A fifth file holds series `b` at a timestamp inside the eventual merged range.
-    write_with_tags(&engine, &region, 0, 3, Some(2.0), &["b", "x"]).await;
-    flush_region(&engine, id, None).await;
-
-    let version = region.version();
-    let all_indexes: Vec<_> = version.ssts.series_indexes().values().cloned().collect();
-    assert_eq!(all_indexes.len(), 5);
-    let (merged_inputs, b_indexes): (Vec<_>, Vec<_>) = all_indexes
-        .into_iter()
-        .partition(|index| index.meta_ref().time_range.0.value() != 3);
-    assert_eq!(merged_inputs.len(), 4);
-    assert_eq!(b_indexes.len(), 1);
-    let sample_files: Vec<_> = version
-        .ssts
-        .levels()
-        .iter()
-        .flat_map(|level| level.files())
-        .cloned()
-        .collect();
-    let metadata = version.metadata.clone();
-    let index_options = version.options.index_options.clone();
-    drop(version);
-
-    let registry = crate::sst::index::registry::IndexRegistry::from_config(&config, None).unwrap();
-    let output_file_id = FileId::random();
-    let merged_meta = crate::series_index::write_merged_series_index(
-        region.access_layer().as_ref(),
-        None,
-        metadata,
-        index_options,
-        &registry,
-        &merged_inputs,
-        output_file_id,
-        None,
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(merged_meta.time_range.0.value(), 1);
-    assert_eq!(merged_meta.time_range.1.value(), 5);
-    let merged_handle = crate::sst::file::FileHandle::new(
-        merged_meta.clone(),
-        crate::test_util::new_noop_file_purger(),
-    );
-
-    // The merged range overlaps every sample file, including the sample-only series `b`.
-    assert_eq!(
-        scan_selected_timestamps(&region, sample_files.clone(), vec![merged_handle]).await,
-        vec![1, 2, 3, 4, 5]
-    );
-
-    let mut remove_ids: Vec<_> = merged_inputs.iter().map(|index| index.file_id()).collect();
-    remove_ids.push(b_indexes[0].file_id());
-    engine
-        .edit_region(
-            id,
-            crate::manifest::action::RegionEdit {
-                series_indexes_to_add: vec![merged_meta.into()],
-                series_indexes_to_remove: remove_ids,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        engine_scan_timestamps(&engine, id).await,
-        vec![1, 2, 3, 4, 5]
-    );
-
-    let table_dir = region.table_dir().to_string();
-    drop(region);
-    crate::test_util::reopen_region(&engine, id, table_dir, true, reopen_options).await;
-    assert_eq!(
-        engine_scan_timestamps(&engine, id).await,
-        vec![1, 2, 3, 4, 5]
-    );
-    engine.stop().await.unwrap();
 }

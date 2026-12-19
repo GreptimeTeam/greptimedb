@@ -38,8 +38,6 @@ use store_api::metric_engine_consts::{
 };
 use store_api::storage::consts::ReservedColumnId;
 
-#[cfg(test)]
-pub(crate) use crate::series_index::remote::write_merged_series_index;
 pub use crate::series_index::remote::{
     SeriesIndexMergeInput, SeriesIndexMergeJob, SeriesIndexMergeOutput, SeriesIndexMergeRegion,
     merge_series_indexes_for_compaction,
@@ -55,16 +53,7 @@ pub(crate) const MIN_TS_COLUMN: &str = "__series_min_ts";
 pub(crate) const MAX_TS_COLUMN: &str = "__series_max_ts";
 pub(crate) const ROW_COUNT_COLUMN: &str = "__series_row_count";
 
-/// Identifies one series in a physical metric region.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
-)]
-pub struct MetricSeriesId {
-    /// Logical table ID inside the physical metric region.
-    pub table_id: u32,
-    /// Time-series ID inside the logical table.
-    pub tsid: u64,
-}
+pub use datatypes::series::raw::MetricSeriesId;
 
 pub(crate) fn is_sparse_metric_metadata(metadata: &store_api::metadata::RegionMetadataRef) -> bool {
     let valid_prefix = metadata

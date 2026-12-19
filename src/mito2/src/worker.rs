@@ -353,6 +353,11 @@ impl WorkerGroup {
         self.compact_job_pool.stop().await?;
         // Stops the scheduler gracefully.
         self.flush_job_pool.stop(true).await?;
+        // Cancels queued edit preloads and their workers before stopping the purge scheduler,
+        // so dropping their last FileHandle can still schedule a retired SST purge.
+        if let Some(cache) = self.cache_manager.write_cache() {
+            cache.stop_edit_preload().await;
+        }
         // Stops the purge scheduler gracefully.
         self.purge_scheduler.stop(true).await?;
         // Stops the index build job pool gracefully.
@@ -751,7 +756,11 @@ pub async fn write_cache_from_config(
         config.manifest_cache_size,
     )
     .await?
-    .with_upload_store_wrapper(upload_store_wrapper);
+    .with_upload_store_wrapper(upload_store_wrapper)
+    .with_edit_preload(
+        config.ingested_file_preload_concurrency,
+        config.ingested_file_preload_max_bandwidth,
+    );
     Ok(Some(Arc::new(cache)))
 }
 

@@ -146,15 +146,6 @@ impl WriteDispatcher {
         self.dispatch_inner(requests, None).await
     }
 
-    /// Records each datanode send attempt, including retries, in the supplied histogram.
-    pub async fn dispatch_with_metrics(
-        &self,
-        requests: Vec<RegionRequest>,
-        histogram: Histogram,
-    ) -> Result<RegionResponse> {
-        self.dispatch_inner(requests, Some(histogram)).await
-    }
-
     /// Dispatches shared batches with row ownership retained across retries.
     pub async fn dispatch_attributed(
         &self,
