@@ -15,6 +15,7 @@
 //! Partitions memtables by time.
 
 use std::collections::{HashMap, HashSet};
+use std::iter;
 use std::slice;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -248,7 +249,8 @@ impl TimePartitions {
     /// It creates new partitions if necessary.
     pub fn write(&self, kvs: &KeyValues) -> Result<()> {
         if let Some(bulk_schema) = &self.bulk_schema {
-            let (_, part) = self.convert_key_values(slice::from_ref(kvs), bulk_schema)?;
+            let (_, part) =
+                self.convert_key_values(slice::from_ref(kvs), kvs.num_rows(), bulk_schema)?;
             return self.split_bulk_part(part, |memtable, part| memtable.write_bulk(part));
         }
 
@@ -300,34 +302,45 @@ impl TimePartitions {
     /// Converts writes with consecutive sequences to `bulk_schema` and splits them by time
     /// partition. Returns the result of each run of writes that share their parts, with the
     /// number of writes in it. Only a write that fails on its own gets an error.
-    pub(crate) fn prepare_writes(
-        &self,
-        mut writes: &[KeyValues],
-        bulk_schema: &SchemaRef,
-    ) -> Vec<(usize, Result<PreparedWrite>)> {
-        let mut prepared = Vec::new();
-        while !writes.is_empty() {
-            let result = self
-                .convert_key_values(writes, bulk_schema)
-                .and_then(|(num_writes, part)| Ok((num_writes, self.collect_parts(part)?)));
-            match result {
-                Ok((num_writes, parts)) => {
-                    prepared.push((num_writes, Ok(parts)));
-                    writes = &writes[num_writes..];
+    ///
+    /// The iterator prepares a run when it is asked for it.
+    pub(crate) fn prepare_writes<'a>(
+        &'a self,
+        mut writes: &'a [KeyValues],
+        bulk_schema: &'a SchemaRef,
+    ) -> impl Iterator<Item = (usize, Result<PreparedWrite>)> + 'a {
+        let mut max_writes = writes.len();
+        let mut capacity = writes.iter().map(|kvs| kvs.num_rows()).sum();
+        iter::from_fn(move || {
+            while !writes.is_empty() {
+                let run = &writes[..max_writes.min(writes.len())];
+                if let [kvs] = run {
+                    capacity = kvs.num_rows();
                 }
-                // Finds out which write is at fault.
-                Err(_) if writes.len() > 1 => {
-                    let writes = writes.chunks(1);
-                    prepared.extend(writes.flat_map(|w| self.prepare_writes(w, bulk_schema)));
-                    break;
-                }
-                Err(err) => {
-                    prepared.push((1, Err(err)));
-                    break;
-                }
+                let result = self
+                    .convert_key_values(run, capacity, bulk_schema)
+                    .and_then(|(num_writes, part)| {
+                        let num_rows = part.num_rows();
+                        Ok((num_writes, num_rows, self.collect_parts(part)?))
+                    });
+                let (num_writes, parts) = match result {
+                    Ok((num_writes, num_rows, parts)) => {
+                        // Expects the next run to become full after as many rows.
+                        capacity = num_rows;
+                        (num_writes, Ok(parts))
+                    }
+                    // Finds out which write is at fault.
+                    Err(_) if run.len() > 1 => {
+                        max_writes = 1;
+                        continue;
+                    }
+                    Err(err) => (1, Err(err)),
+                };
+                writes = &writes[num_writes..];
+                return Some((num_writes, parts));
             }
-        }
-        prepared
+            None
+        })
     }
 
     /// Converts a bulk part to `bulk_schema` and splits it by time partition.
@@ -343,16 +356,18 @@ impl TimePartitions {
     }
 
     /// Converts the first writes of `writes` into one sorted part, which takes no more writes once
-    /// it has [MAX_CONVERT_BYTES]. Returns the number of converted writes and the part.
+    /// it has [MAX_CONVERT_BYTES]. Returns the number of converted writes and the part. Reserves
+    /// memory for `capacity` rows.
     fn convert_key_values(
         &self,
         writes: &[KeyValues],
+        capacity: usize,
         bulk_schema: &SchemaRef,
     ) -> Result<(usize, BulkPart)> {
         let mut converter = BulkPartConverter::new(
             &self.metadata,
             bulk_schema.clone(),
-            writes.iter().map(|kvs| kvs.num_rows()).sum(),
+            capacity,
             self.primary_key_codec.clone(),
             // Always store primary keys for bulk mode.
             true,
@@ -681,9 +696,23 @@ impl TimePartitions {
             .unwrap()
             .value()
             .div_euclid(part_duration_sec);
-        let bucket_num = (end_bucket - start_bucket + 1) as usize;
 
-        let all_present = bucket_num <= matching.len()
+        let start_of_bucket = |ts: Timestamp| {
+            partition_start_timestamp(ts, part_duration).with_context(|| InvalidRequestSnafu {
+                region_id: self.metadata.region_id,
+                reason: format!("Timestamp out of range: {:?}", ts),
+            })
+        };
+        if start_bucket == end_bucket && !ts_array.is_empty() {
+            let start = start_of_bucket(min)?;
+            let missing = present.insert(start.value()).then_some(start);
+            return Ok((matching, missing.into_iter().collect()));
+        }
+
+        // The buckets of the bounds may be too far apart to count those between them.
+        let all_present = end_bucket
+            .checked_sub(start_bucket)
+            .is_some_and(|distance| distance < matching.len() as i64)
             && (start_bucket..=end_bucket).all(|bucket| {
                 Timestamp::new_second(bucket * part_duration_sec)
                     .convert_to(timestamp_unit)
@@ -724,23 +753,9 @@ impl TimePartitions {
                 .iter()
                 .filter_map(|ts| {
                     let ts = self.metadata.time_index_type().create_timestamp(*ts);
-                    let Some(bucket_start) = ts
-                        .convert_to(TimeUnit::Second)
-                        .and_then(|ts| ts.align_by_bucket(part_duration_sec))
-                        .and_then(|ts| ts.convert_to(timestamp_unit))
-                    else {
-                        return Some(
-                            InvalidRequestSnafu {
-                                region_id: self.metadata.region_id,
-                                reason: format!("Timestamp out of range: {:?}", ts),
-                            }
-                            .fail(),
-                        );
-                    };
-                    if present.insert(bucket_start.value()) {
-                        Some(Ok(bucket_start))
-                    } else {
-                        None
+                    match start_of_bucket(ts) {
+                        Ok(start) => present.insert(start.value()).then_some(Ok(start)),
+                        Err(err) => Some(Err(err)),
                     }
                 })
                 .collect::<Result<Vec<_>>>()?
@@ -924,7 +939,7 @@ mod tests {
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::ColumnSchema;
     use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
-    use store_api::storage::SequenceNumber;
+    use store_api::storage::{RegionId, SequenceNumber};
 
     use super::*;
     use crate::memtable::time_series::TimeSeriesMemtableBuilder;
@@ -1168,6 +1183,33 @@ mod tests {
         assert_eq!(Duration::from_secs(10), new_parts.part_duration());
         assert_eq!(3, new_parts.list_partitions()[0].memtable.id());
         assert_eq!(4, new_parts.next_memtable_id());
+    }
+
+    /// Writes that share a part may be further apart than the largest number of seconds.
+    #[test]
+    fn test_find_partitions_of_distant_timestamps() {
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1, 1));
+        builder.push_column_metadata(ColumnMetadata {
+            column_schema: ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_second_datatype(),
+                false,
+            ),
+            semantic_type: SemanticType::Timestamp,
+            column_id: 0,
+        });
+        let metadata = Arc::new(builder.build().unwrap());
+        let builder = Arc::new(TimeSeriesMemtableBuilder::default());
+        let part_duration = Some(Duration::from_secs(1));
+        let partitions = TimePartitions::new(metadata, builder, 0, part_duration);
+        let [min, max] = [-(1 << 62), 1 << 62];
+        let timestamps: ArrayRef = Arc::new(TimestampSecondArray::from(vec![min, max, min]));
+        let [min, max] = [min, max].map(Timestamp::new_second);
+        let (matching, missing) = partitions
+            .find_partitions_by_time_range(&timestamps, &[], min, max)
+            .unwrap();
+        assert!(matching.is_empty());
+        assert_eq!(vec![min, max], missing);
     }
 
     #[test]

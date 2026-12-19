@@ -391,6 +391,11 @@ impl BulkPart {
 /// every this many keeps the count near `compact_threshold / 64 + 64` or below.
 const UNORDERED_COALESCE_PARTS: usize = 64;
 
+/// Default row count below which a memtable buffers a part in an [UnorderedPart].
+pub(crate) const UNORDERED_PART_THRESHOLD: usize = 1024;
+/// Default row count at which a memtable sorts the rows of an [UnorderedPart] into one part.
+pub(crate) const UNORDERED_PART_COMPACT_THRESHOLD: usize = 4096;
+
 /// A collection of small unordered bulk parts.
 /// Used to batch small parts together before merging them into a sorted part.
 pub struct UnorderedPart {
@@ -410,9 +415,9 @@ pub struct UnorderedPart {
     max_sequence: u64,
     /// Minimum sequence lower bound across all parts.
     min_sequence: SequenceNumber,
-    /// Row count threshold for accepting parts (default: 1024).
+    /// Row count threshold for accepting parts (default: [UNORDERED_PART_THRESHOLD]).
     threshold: usize,
-    /// Row count threshold for compacting (default: 4096).
+    /// Row count threshold for compacting (default: [UNORDERED_PART_COMPACT_THRESHOLD]).
     compact_threshold: usize,
 }
 
@@ -434,8 +439,8 @@ impl UnorderedPart {
             max_timestamp: i64::MIN,
             max_sequence: 0,
             min_sequence: SequenceNumber::MAX,
-            threshold: 1024,
-            compact_threshold: 4096,
+            threshold: UNORDERED_PART_THRESHOLD,
+            compact_threshold: UNORDERED_PART_COMPACT_THRESHOLD,
         }
     }
 
