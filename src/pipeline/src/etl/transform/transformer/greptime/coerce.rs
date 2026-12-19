@@ -70,7 +70,7 @@ pub(crate) fn coerce_columns(transform: &Transform) -> Result<Vec<ColumnSchema>>
     Ok(columns)
 }
 
-fn coerce_semantic_type(transform: &Transform) -> SemanticType {
+pub(crate) fn coerce_semantic_type(transform: &Transform) -> SemanticType {
     if transform.tag {
         return SemanticType::Tag;
     }
