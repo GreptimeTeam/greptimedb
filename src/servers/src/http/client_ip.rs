@@ -63,3 +63,21 @@ pub async fn log_error_with_client_ip(req: Request<Body>, next: Next) -> Respons
 fn is_public_http_api_path(path: &str) -> bool {
     super::is_namespace(path, super::HTTP_API_PREFIX_WITHOUT_TRAILING_SLASH)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_public_http_api_path_matches_v1_prefix() {
+        assert!(is_public_http_api_path("/v1"));
+        assert!(is_public_http_api_path("/v1/sql"));
+        assert!(is_public_http_api_path("/v1/prometheus/api/v1/query"));
+
+        assert!(!is_public_http_api_path("/"));
+        assert!(!is_public_http_api_path("/health"));
+        assert!(!is_public_http_api_path("/status"));
+        assert!(!is_public_http_api_path("/metrics"));
+        assert!(!is_public_http_api_path("/v10/sql"));
+    }
+}
