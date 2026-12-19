@@ -206,17 +206,17 @@ async fn send_to_worker(
     result
 }
 
-/// Sends a write to `region_id` and returns once the worker has submitted it and has `inflight`
-/// batches in flight.
+/// Sends a write to `region_id` and returns the receiver of its result once the worker has
+/// submitted it and has `inflight` batches in flight.
 async fn submit_write(
     engine: &MitoEngine,
     region_id: RegionId,
     request: RegionRequest,
     inflight: usize,
-) -> JoinHandle<Result<AffectedRows, BoxedError>> {
+) -> oneshot::Receiver<crate::error::Result<AffectedRows>> {
     let region = engine.get_region(region_id).unwrap();
     let (paused, resume) = test_hooks::pause_after_round(&region);
-    let write = send_request(engine, region_id, request);
+    let write = send_to_worker(engine, &region, request).await;
     assert_eq!(inflight, wait_paused(paused).await);
     resume.send(()).unwrap();
     write
@@ -457,10 +457,7 @@ async fn test_completed_writes_share_a_memtable_write() {
     let (mut tickets, mut writes) = (Vec::new(), Vec::new());
     for (i, request) in requests.into_iter().enumerate() {
         tickets.push(hold_next_ticket(&log_store));
-        let (paused, resume) = test_hooks::pause_after_round(&region);
-        writes.push(send_to_worker(&engine, &region, request).await);
-        assert_eq!(i + 1, wait_paused(paused).await);
-        resume.send(()).unwrap();
+        writes.push(submit_write(&engine, region_id, request, i + 1).await);
     }
     let size = region.region_stats.inflight_write_bytes();
     let write_wal = WRITE_STAGE_ELAPSED.with_label_values(&["write_wal"]);
@@ -550,14 +547,16 @@ async fn test_completed_writes_keep_their_own_results() {
     failed.send(IllegalStateSnafu {}.fail()).unwrap();
     first.send(appended(region_id, 1)).unwrap();
 
-    let behind = writes.split_off(6);
+    let mut behind = writes.split_off(6);
     for (i, write) in writes.into_iter().enumerate() {
         let result = tokio::time::timeout(WAIT, write).await;
         let result = result.expect("a completed write is never answered");
         assert_eq!(i != 1 && i != 3, result.unwrap().is_ok(), "write {i}");
     }
     assert_eq!((rounds + 1, batches + 4.0), applied());
-    assert!(behind.iter().all(|write| !write.is_finished()));
+    for write in &mut behind {
+        assert_eq!(Some(TryRecvError::Empty), write.try_recv().err());
+    }
     assert_eq!(3, count_rows(&engine, region_id).await);
     assert_eq!(1, count_rows(&engine, failing).await);
     assert_eq!(2, last_entry_id(&region));
@@ -567,7 +566,7 @@ async fn test_completed_writes_keep_their_own_results() {
 
     incomplete.send(appended(region_id, 3)).unwrap();
     for write in behind {
-        assert_eq!(1, wait_written(write).await);
+        assert_eq!(1, write.await.unwrap().unwrap());
     }
     assert_eq!(5, count_rows(&engine, region_id).await);
     assert_eq!(4, last_entry_id(&region));
@@ -1259,9 +1258,10 @@ async fn test_stalled_write_goes_on_when_applied_behind_another_region() {
 
     second_ticket.send(appended(region_id, 1)).unwrap();
     first_ticket.send(appended(other, 1)).unwrap();
-    for write in [first, second, stalled] {
-        wait_written(write).await;
+    for write in [first, second] {
+        write.await.unwrap().unwrap();
     }
+    wait_written(stalled).await;
 }
 
 /// Applying the write of one region during the retry of another lets the stalled write of the

@@ -230,20 +230,18 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let mut region_ctxs = HashMap::new();
         let mut batches = 0;
         for (write, result) in &mut writes {
+            let mut completed = std::mem::take(&mut write.region_ctxs);
             if let Some(result) = result.take() {
                 observe_write_wal(write.submitted_at);
-                if !complete_wal(result, &mut write.region_ctxs) {
+                if !complete_wal(result, &mut completed) {
                     continue;
                 }
             }
             self.listener.on_write_wal_end().await;
-            self.fail_writes_after_lease_expiry(&mut write.region_ctxs);
+            self.fail_writes_after_lease_expiry(&mut completed);
             // Dropping a failed context answers its waiters with the error.
-            write
-                .region_ctxs
-                .retain(|_, region_ctx| !region_ctx.is_failed());
-            batches += usize::from(!write.region_ctxs.is_empty());
-            let completed = std::mem::take(&mut write.region_ctxs);
+            completed.retain(|_, region_ctx| !region_ctx.is_failed());
+            batches += usize::from(!completed.is_empty());
             if region_ctxs.is_empty() {
                 region_ctxs = completed;
                 continue;
