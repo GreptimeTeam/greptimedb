@@ -1,0 +1,118 @@
+src/query/src/range_select/plan_rewrite.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 20,619
+src/catalog/src/system_schema/information_schema/flows.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 17,21
+  s_65c3d8db9d2f8f::t_04f36605459574 18-20
+src/catalog-api/src/information_schema.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 1-160,162-258
+  s_65c3d8db9d2f8f::t_f2a12d0eb970de 161
+src/catalog/src/system_schema/information_schema/schemata.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 18
+src/query/Cargo.toml
+  s_65c3d8db9d2f8f::t_f774e637e9251f 25
+src/catalog/src/table_source.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 15,19-28,30-33,35,37
+  s_6c618f5400fe12::t_f285ec58e4654e 40
+Cargo.toml
+  s_65c3d8db9d2f8f::t_f774e637e9251f 7,338
+src/query/src/promql/error.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 118
+src/query/src/query_engine/default_serializer.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 18
+  s_65c3d8db9d2f8f::t_8463ebba7651bc 154
+src/catalog-api/Cargo.toml
+  s_65c3d8db9d2f8f::t_f774e637e9251f 1-29
+src/catalog/src/system_schema/information_schema/process_list.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 19
+  s_65c3d8db9d2f8f::t_846c7b619d0f71 17-18
+src/query/src/optimizer/sst_manifest_aggregate.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 24
+src/query/src/log_query/planner.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 16
+src/catalog-api/src/lib.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 1-172
+src/catalog-api/src/table_source.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 1-25,27-219
+  s_65c3d8db9d2f8f::t_650510892914d7 26
+src/catalog/src/system_schema/information_schema/region_peers.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 19,21
+  s_65c3d8db9d2f8f::t_06e6512758dd32 20
+src/catalog/src/system_schema/information_schema.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 45-46,48,560
+  s_65c3d8db9d2f8f::t_a805e30c0e66bd 47,562,565
+src/query/src/promql/planner.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 33
+src/query/src/query_engine/state.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 21-22
+src/catalog/src/system_schema/information_schema/statistics.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 18,22
+  s_65c3d8db9d2f8f::t_a84d2104cae1ca 19-21
+src/catalog/src/system_schema/information_schema/tables.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 19,24
+  s_65c3d8db9d2f8f::t_aad65ab25c2018 20-23
+src/query/src/error.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 55
+src/query/src/datafusion/planner.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 20
+src/catalog/Cargo.toml
+  s_65c3d8db9d2f8f::t_f774e637e9251f 21
+src/query/src/plan.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 18
+src/catalog/src/lib.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 18,21
+src/query/src/dummy_catalog.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 24-25
+src/query/src/sql.rs
+  s_65c3d8db9d2f8f::t_ffd362df104737 23-28
+  s_65c3d8db9d2f8f::t_f774e637e9251f 21-22,1330
+src/catalog/src/system_schema/information_schema/columns.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 18,22
+  s_65c3d8db9d2f8f::t_ec90850454f2fb 19-21
+src/query/src/dist_plan/planner.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 23
+src/query/src/planner.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 24
+src/catalog/src/system_schema/information_schema/flow_statistics.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 17,19
+  s_65c3d8db9d2f8f::t_f100d1a65c68ac 18
+src/query/src/query_engine.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 24
+src/query/src/log_query/error.rs
+  s_65c3d8db9d2f8f::t_f774e637e9251f 32
+src/query/src/datafusion.rs
+  s_65c3d8db9d2f8f::t_9a6b3ba818371d 521
+Cargo.lock
+  s_9b8cd6d409d79c::t_5a402736db26bf 1752,1793-1817,12298
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6bb618e7b3f28c0a4219544fefff42c79aafedd3",
+  "prompts": {},
+  "sessions": {
+    "s_65c3d8db9d2f8f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a62-47be-7b83-b16c-0214dccc49a8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    },
+    "s_6c618f5400fe12": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28f71-b468-7452-b0f3-f522b3dfa1f3",
+        "model": "unknown"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    },
+    "s_9b8cd6d409d79c": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28f71-97d7-7902-9d6a-70714d20422b",
+        "model": "unknown"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
