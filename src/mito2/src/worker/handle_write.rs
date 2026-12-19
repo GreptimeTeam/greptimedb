@@ -1795,7 +1795,7 @@ pub(crate) mod tests {
         let ticket = submit_ticket(&wal, &mut region_ctxs).await;
         assert!(!complete_wal(ticket.await, &mut region_ctxs));
         check_wal_failure(region_ctxs, rx, version_control).await;
-        assert!(skip_wal_rx.await.unwrap().is_err());
+        check_wal_error(skip_wal_rx).await;
         assert_eq!(0, skip_wal_version.committed_sequence());
     }
 
@@ -1822,7 +1822,7 @@ pub(crate) mod tests {
             Submitted::Failed
         ));
         check_wal_failure(region_ctxs, rx, version_control).await;
-        assert!(skip_wal_rx.await.unwrap().is_err());
+        check_wal_error(skip_wal_rx).await;
         assert_eq!(0, skip_wal_version.committed_sequence());
     }
 
@@ -1894,6 +1894,17 @@ pub(crate) mod tests {
         // All contexts are consumed and waiters are notified with the error
         // of the log store.
         assert!(region_ctxs.is_empty());
+        check_wal_error(rx).await;
+        let current = version_control.current();
+        assert_eq!(current.last_sequence, 1);
+        assert_eq!(current.committed_sequence, 0);
+        assert_eq!(current.last_entry_id, 0);
+        assert_eq!(current.version.flushed_sequence, 0);
+        assert_eq!(current.version.flushed_entry_id, 0);
+    }
+
+    /// Checks that the waiter gets the error of the log store.
+    async fn check_wal_error(rx: oneshot::Receiver<Result<AffectedRows>>) {
         let error = rx.await.unwrap().unwrap_err();
         let crate::error::Error::WriteGroup { source, .. } = &error else {
             panic!("unexpected error: {error:?}");
@@ -1908,11 +1919,5 @@ pub(crate) mod tests {
             ),
             "unexpected error: {source:?}"
         );
-        let current = version_control.current();
-        assert_eq!(current.last_sequence, 1);
-        assert_eq!(current.committed_sequence, 0);
-        assert_eq!(current.last_entry_id, 0);
-        assert_eq!(current.version.flushed_sequence, 0);
-        assert_eq!(current.version.flushed_entry_id, 0);
     }
 }
