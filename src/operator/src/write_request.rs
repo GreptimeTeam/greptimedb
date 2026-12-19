@@ -15,6 +15,8 @@
 //! Shared write request primitives used by request partitioning and dispatch.
 
 mod attribution;
+#[cfg(test)]
+pub(crate) mod test_support;
 
 use api::v1::region::{
     BulkInsertRequest, RegionRequest, bulk_insert_request, region_request::Body,
@@ -46,16 +48,16 @@ pub(crate) fn write_row_count(request: &RegionRequest) -> usize {
             .sum(),
         // The record-batch header length is the payload's row count, so the payload is not
         // decoded. Bulk insert headers may be reused from the incoming FlightData or
-        // re-encoded when partitioning rewrites the batch. Storage validates that the header
-        // decodes to a RecordBatch, so an invalid header cannot reach a successful
-        // acknowledgement and this 0 fallback does not turn a successful write into zero rows.
+        // re-encoded when partitioning rewrites the batch. Storage rejects a header that is
+        // unparsable, is not a RecordBatch, or has a negative length, so this 0 fallback does
+        // not turn a successful write into zero rows.
         Some(Body::BulkInsert(BulkInsertRequest {
             body: Some(bulk_insert_request::Body::ArrowIpc(data)),
             ..
         })) => ipc::root_as_message(&data.data_header)
             .ok()
             .and_then(|message| message.header_as_record_batch())
-            .map_or(0, |batch| batch.length() as usize),
+            .map_or(0, |batch| usize::try_from(batch.length()).unwrap_or(0)),
         _ => 0,
     }
 }
@@ -96,13 +98,14 @@ mod tests {
         InsertRequests, bulk_insert_request,
     };
     use api::v1::{ArrowIpc, Row, Rows};
-    use common_grpc::flight::{FlightEncoder, FlightMessage};
+    use common_grpc::flight::{FlightDecoder, FlightEncoder, FlightMessage};
     use common_meta::error::Error;
     use datatypes::arrow::array::{DictionaryArray, Int32Array, StringArray, UInt32Array};
     use datatypes::arrow::datatypes::{DataType, Field, Schema};
-    use datatypes::arrow::record_batch::RecordBatch;
+    use datatypes::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 
     use super::*;
+    use crate::write_request::test_support::set_record_batch_length;
 
     const TABLE_ID: u32 = 1024;
 
@@ -374,6 +377,105 @@ mod tests {
         ipc.data_header = header;
 
         assert_eq!(write_row_count(&request), 0);
+    }
+
+    #[test]
+    fn test_write_row_count_is_zero_for_negative_record_batch_ipc_length() {
+        let mut request = bulk_request_with_ipc(region(1), 3);
+        let header = {
+            let Some(Body::BulkInsert(bulk)) = &mut request.body else {
+                unreachable!()
+            };
+            let Some(bulk_insert_request::Body::ArrowIpc(ipc)) = &mut bulk.body else {
+                unreachable!()
+            };
+            let mut header = ipc.data_header.to_vec();
+            set_record_batch_length(&mut header, -1);
+            header
+        };
+        let message = ipc::root_as_message(&header).unwrap();
+        assert_eq!(message.header_type(), ipc::MessageHeader::RecordBatch);
+        let batch = message.header_as_record_batch().unwrap();
+        assert_eq!(batch.length(), -1);
+
+        let Some(Body::BulkInsert(bulk)) = &mut request.body else {
+            unreachable!()
+        };
+        let Some(bulk_insert_request::Body::ArrowIpc(ipc)) = &mut bulk.body else {
+            unreachable!()
+        };
+        ipc.data_header = header.into();
+
+        assert_eq!(write_row_count(&request), 0);
+    }
+
+    #[test]
+    fn test_zero_column_negative_length_ipc_decodes_as_max_rows_and_write_row_count_is_zero() {
+        let batch = RecordBatch::try_new_with_options(
+            Arc::new(Schema::empty()),
+            vec![],
+            &RecordBatchOptions::new().with_row_count(Some(1)),
+        )
+        .unwrap();
+        let (schema, data_header, payload) =
+            common_grpc::flight::record_batch_to_ipc(batch).unwrap();
+        let mut header = data_header.to_vec();
+        set_record_batch_length(&mut header, -1);
+        let message = ipc::root_as_message(&header).unwrap();
+        assert_eq!(message.header_type(), ipc::MessageHeader::RecordBatch);
+        assert_eq!(message.header_as_record_batch().unwrap().length(), -1);
+        let data_header = bytes::Bytes::from(header);
+
+        let mut decoder = FlightDecoder::try_from_schema_bytes(&schema).unwrap();
+        let decoded = decoder
+            .try_decode_record_batch(&data_header, &payload)
+            .unwrap();
+        assert_eq!(decoded.num_columns(), 0);
+        assert_eq!(decoded.num_rows(), usize::MAX);
+
+        let request = RegionRequest {
+            header: None,
+            body: Some(Body::BulkInsert(BulkInsertRequest {
+                region_id: region(1).as_u64(),
+                body: Some(bulk_insert_request::Body::ArrowIpc(ArrowIpc {
+                    schema,
+                    data_header,
+                    payload,
+                })),
+                ..Default::default()
+            })),
+        };
+        assert_eq!(write_row_count(&request), 0);
+    }
+
+    #[test]
+    fn test_flight_decoder_rejects_negative_length_for_non_empty_record_batch() {
+        let mut request = bulk_request_with_ipc(region(1), 3);
+        let Some(Body::BulkInsert(bulk)) = &mut request.body else {
+            unreachable!()
+        };
+        let Some(bulk_insert_request::Body::ArrowIpc(ipc)) = &mut bulk.body else {
+            unreachable!()
+        };
+        let mut header = ipc.data_header.to_vec();
+        set_record_batch_length(&mut header, -1);
+        ipc.data_header = header.into();
+
+        let mut decoder = FlightDecoder::try_from_schema_bytes(&ipc.schema).unwrap();
+        let error = decoder
+            .try_decode_record_batch(&ipc.data_header, &ipc.payload)
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                &error,
+                common_grpc::error::Error::Arrow {
+                    error: datatypes::arrow::error::ArrowError::InvalidArgumentError(message),
+                    ..
+                } if message.contains("specified row count")
+            ),
+            "unexpected decoder error: {error}"
+        );
     }
 
     #[test]

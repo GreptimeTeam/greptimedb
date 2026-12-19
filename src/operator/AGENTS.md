@@ -21,7 +21,7 @@ insert/delete routing.
 | Region requests | `src/operator/src/region_req_factory.rs` | Region-level DDL/DML request construction |
 | Procedures | `src/operator/src/procedure.rs` | Metasrv procedure administration |
 | Flow | `src/operator/src/flow.rs`, `src/operator/src/statement/ddl.rs` | Flow requests and internal mode selection |
-| Write queue foundation | `src/operator/src/write_queue.rs`, `src/operator/src/write_queue/` | Memory budget and charge guards, queue lifecycle, settlement evidence |
+| Write queue foundation | `src/operator/src/write_queue.rs`, `src/operator/src/write_queue/` | Memory budget and charge guards, queue state, record admission, completion observation, settlement evidence, retry records and retained request ownership |
 
 ## Shared write request model
 
@@ -30,9 +30,8 @@ It must not depend on `write_dispatcher` or `write_queue`.
 
 ## Write queue foundation
 
-`write_queue` is a foundation layer only. Record, completion and admission
-layers may depend on it, but it must not depend on those ownership layers.
-See `write_queue.rs` for the accounting and settlement contracts.
+Queue-specific ownership, accounting and settlement contracts live in
+`write_queue.rs`; shared request facts remain in `write_request`.
 
 ## Change coupling
 
