@@ -39,7 +39,9 @@ Maintenance rechecks the bound under the manifest lock. When no sample SSTs
 remain, the normal TTL applies.
 
 If an applicable index is missing or unreadable, legacy samples can supply
-labels from their sparse key frames. ID-only samples require the series index.
+labels from their sparse key frames. Compaction rewrites those samples as
+ID-only SSTs without rebuilding the index. Reads of the replacement SSTs
+require a readable series index.
 Sample reads determine row visibility.
 
 The reader supplies null for newly added nullable labels absent from the

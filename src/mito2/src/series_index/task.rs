@@ -938,7 +938,6 @@ mod tests {
             .file_path(region.access_layer.table_dir(), region.path_type());
         clock.set_now(now + 2 * hour_ms);
         {
-            use crate::read::scan_region::ScanRegion;
             let scanner = engine.scanner(id, Default::default()).await.unwrap();
             let rows =
                 common_recordbatch::RecordBatches::try_collect(scanner.scan().await.unwrap())

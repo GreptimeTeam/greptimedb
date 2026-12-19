@@ -1485,6 +1485,7 @@ async fn key_only_discovery_matches_the_unprojected_scan(#[case] ipc_pages: bool
         let mut expected = reader
             .read(SamplesReadRequest {
                 table_id,
+                selection: SampleSelection::LegacyKeys,
                 ..Default::default()
             })
             .unwrap()
@@ -1635,7 +1636,7 @@ async fn failed_writer_and_abort_remove_outputs() {
         writer
             .write(&batch(
                 &m,
-                &[(1, 1, 1, 1, 1, None), (1, 1, 2, 1, 1, Some(1))],
+                &[(1, 2, 1, 1, 1, None), (1, 2, 2, 1, 1, Some(1))],
                 false,
             ))
             .await
@@ -1730,7 +1731,7 @@ async fn overlaps_selected_sample_reads(#[case] ipc_pages: bool) {
         (2, 8, 20, 1, 0, Some(8)),
         (2, 9, 30, 1, 0, Some(9)),
     ];
-    let handle = build(&format, &store, meta.clone(), &[batch(&meta, &rows, true)]).await;
+    let handle = build_legacy(&format, &store, meta.clone(), &[batch(&meta, &rows, true)]).await;
     let path = sample_part_path(&handle, 0);
     let groups = part_groups(&store.read(&path).await.unwrap().to_bytes());
     let mut request = full_request();
@@ -2005,7 +2006,7 @@ async fn selective_reads_pin_the_artifact() {
     let store = store();
     let m = metadata();
     let format = ColumnarSamplesFormat::default();
-    let handle = build(
+    let handle = build_legacy(
         &format,
         &store,
         m.clone(),
@@ -2794,7 +2795,7 @@ async fn batches_column_io_reuses_readers_and_releases_reservations() {
         (1, 1, 20, 2, 1, Some(9)),
         (1, 1, 30, 1, 1, Some(10)),
     ];
-    let handle = build(&format, &store, m.clone(), &[batch(&m, &input, false)]).await;
+    let handle = build_legacy(&format, &store, m.clone(), &[batch(&m, &input, false)]).await;
     let FileFormat::NarthexSamples(samples) = &handle.meta_ref().format else {
         unreachable!()
     };
@@ -2902,7 +2903,7 @@ async fn boundary_blocks_fetch_remaining_columns_only_for_selected_rows() {
         (1, 1, 40, 2, 1, Some(11)),
         (1, 1, 50, 1, 1, Some(12)),
     ];
-    let handle = build(&format, &store, m.clone(), &[batch(&m, &input, false)]).await;
+    let handle = build_legacy(&format, &store, m.clone(), &[batch(&m, &input, false)]).await;
     assert_eq!(2, manifest(&store, &handle).await.files.len());
     let reads = Arc::new(Mutex::new(Vec::new()));
     let creations = Arc::new(AtomicUsize::new(0));
@@ -2986,7 +2987,7 @@ async fn series_read_windows_are_bounded_and_gap_rows_are_not_returned() {
     let input = (0..260)
         .map(|id| (1, id, 0, 1, 1, Some(id)))
         .collect::<Vec<_>>();
-    let handle = build(&format, &store, m.clone(), &[batch(&m, &input, false)]).await;
+    let handle = build_legacy(&format, &store, m.clone(), &[batch(&m, &input, false)]).await;
     let reads = Arc::new(Mutex::new(Vec::new()));
     let observed = reads.clone();
     let reader = format
