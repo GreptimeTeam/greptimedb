@@ -381,7 +381,7 @@ cell() {
     spec=$1 cid= wal_dir= home_dir= version= load_seconds= metrics_scraped=false id= phase= server_phase=
     restart_scraped=false restart_seconds= restart_query_seconds= restart_count= server_cpu_seconds= host_cpu_busy=
     indexed_before_kill= host_load_start=$(host_load)
-    local concurrency setting started cpu_before host_before host_after corpus partitions load script label
+    local concurrency setting started cpu_before host_before host_after corpus partitions load script label table
     id=$(jq -r .id <<< "$spec"); concurrency=$(jq -r .concurrency <<< "$spec") label=$(jq -r .image <<< "$spec")
     dir="$RESULTS/cells/$id" name="$OWNER-$id"
     # The digest the image of the cell's label was pinned to before the run.
@@ -436,8 +436,15 @@ cell() {
     # loader writing into a table the cell created first: one split into regions, or the
     # table of a restart cell, which the loader does not flush explicitly after the load.
     load=(scripts/agent-observability/greptimedb.sh load) script=()
-    if ((partitions > 1)) || jq -e .restart <<< "$spec" >/dev/null; then
-        sql "$(python3 "$here/oswal-s3-bench.py" table --summary "$corpus/summary.json" --partitions "$partitions")" >/dev/null
+    if ((partitions > 1)) || jq -e '.restart or .env.OSWAL_LAST_NON_NULL' <<< "$spec" >/dev/null; then
+        table=$(python3 "$here/oswal-s3-bench.py" table --summary "$corpus/summary.json" --partitions "$partitions")
+        # Same table with merge mode last_non_null. The unique key keeps every row of the corpus.
+        if jq -e .env.OSWAL_LAST_NON_NULL <<< "$spec" >/dev/null; then
+            table=${table/"append_mode = 'true'"/"merge_mode = 'last_non_null', sst_format = 'flat'"}
+            table=${table/'`environment`)'/'`environment`, `observation_id`)'}
+        fi
+        sql "$table" >/dev/null
+        sql "SHOW CREATE TABLE agent_observations" > "$dir/table.json"
         load=(/work/oswal-s3-bench-load.sh)
         script=(--mount "type=bind,src=$here/oswal-s3-bench-load.sh,dst=/work/oswal-s3-bench-load.sh,readonly")
     fi
