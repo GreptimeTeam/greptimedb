@@ -30,7 +30,8 @@ use datatypes::arrow::array::{
     TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
 };
 use datatypes::arrow::buffer::{BooleanBuffer, MutableBuffer};
-use datatypes::arrow::datatypes::{DataType, Int64Type, SchemaRef};
+use datatypes::arrow::datatypes::{DataType, SchemaRef};
+use datatypes::timestamp::timestamp_array_to_primitive;
 use itertools::Itertools;
 use mito_codec::key_values::KeyValue;
 use mito_codec::row_converter::{PrimaryKeyCodec, build_primary_key_codec};
@@ -724,32 +725,8 @@ impl TimePartitions {
         let timestamps = if num_buckets <= 2 && !ts_array.is_empty() {
             &bounds[..]
         } else {
-            ts_primitive = match ts_array.data_type() {
-                DataType::Timestamp(unit, _) => match unit {
-                    arrow::datatypes::TimeUnit::Second => ts_array
-                        .as_any()
-                        .downcast_ref::<TimestampSecondArray>()
-                        .unwrap()
-                        .reinterpret_cast::<Int64Type>(),
-                    arrow::datatypes::TimeUnit::Millisecond => ts_array
-                        .as_any()
-                        .downcast_ref::<TimestampMillisecondArray>()
-                        .unwrap()
-                        .reinterpret_cast::<Int64Type>(),
-                    arrow::datatypes::TimeUnit::Microsecond => ts_array
-                        .as_any()
-                        .downcast_ref::<TimestampMicrosecondArray>()
-                        .unwrap()
-                        .reinterpret_cast::<Int64Type>(),
-                    arrow::datatypes::TimeUnit::Nanosecond => ts_array
-                        .as_any()
-                        .downcast_ref::<TimestampNanosecondArray>()
-                        .unwrap()
-                        .reinterpret_cast::<Int64Type>(),
-                },
-                _ => unreachable!(),
-            };
-
+            // Safety: The time index is a timestamp column.
+            (ts_primitive, _) = timestamp_array_to_primitive(ts_array).unwrap();
             &ts_primitive.values()[..]
         };
         let mut starts = BTreeSet::new();

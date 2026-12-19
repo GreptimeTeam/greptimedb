@@ -421,62 +421,75 @@ impl RegionWriteCtx {
         let shared_rows = shared_part_rows(num_small_rows);
         let any_partition = writes.len() > MAX_WRITES_PER_PARTITION;
 
-        let installer = Arc::new(PartInstaller::default());
-        let mut tasks = Vec::new();
+        // The writes of each task. A panic here must not leave a task behind, so no task starts
+        // before this is complete.
+        let mut task_writes = Vec::new();
         // The notifiers of the writes of each task, with the rows to count once they are installed.
         let mut task_notifiers = Vec::new();
         let mut writes = writes.into_iter().peekable();
         while let Some((_, notify, data)) = writes.next() {
             let small = small_rows(&data).is_some();
-            let mutable = mutable_memtable.clone();
-            let bulk_schema = bulk_schema.clone();
-            let (installer, task_id) = (installer.clone(), tasks.len());
-            match data {
-                WriteData::Mutation(kvs) => {
-                    let mut notifiers = vec![(notify, 0)];
-                    let mut num_rows = kvs.num_rows();
-                    let mut num_bytes = 0;
-                    let mut mutations = vec![kvs];
-                    while small && num_rows < shared_rows {
-                        num_bytes += estimated_bytes(&mutations[mutations.len() - 1]);
-                        if num_bytes >= MAX_SHARED_BYTES {
-                            break;
-                        }
-                        let can_take = |data: &WriteData| match data {
-                            WriteData::Mutation(kvs) if small_rows(data).is_some() => {
-                                any_partition
-                                    || mutable.partitions().in_same_partition([&mutations[0], kvs])
-                            }
-                            _ => false,
-                        };
-                        let Some((_, notify, WriteData::Mutation(kvs))) =
-                            writes.next_if(|(_, _, data)| can_take(data))
-                        else {
-                            break;
-                        };
-                        num_rows += kvs.num_rows();
-                        notifiers.push((notify, 0));
-                        mutations.push(kvs);
+            let kvs = match data {
+                WriteData::Mutation(kvs) => kvs,
+                WriteData::Bulk(part) => {
+                    task_notifiers.push(vec![(notify, part.num_rows())]);
+                    task_writes.push(TaskWrites::Bulk(part));
+                    continue;
+                }
+            };
+            let mut notifiers = vec![(notify, 0)];
+            let mut num_rows = kvs.num_rows();
+            let mut num_bytes = 0;
+            let mut mutations = vec![kvs];
+            while small && num_rows < shared_rows {
+                num_bytes += estimated_bytes(&mutations[mutations.len() - 1]);
+                if num_bytes >= MAX_SHARED_BYTES {
+                    break;
+                }
+                let can_take = |data: &WriteData| match data {
+                    WriteData::Mutation(kvs) if small_rows(data).is_some() => {
+                        any_partition
+                            || mutable_memtable
+                                .partitions()
+                                .in_same_partition([&mutations[0], kvs])
                     }
-                    let task = common_runtime::spawn_blocking_global(move || {
+                    _ => false,
+                };
+                let Some((_, notify, WriteData::Mutation(kvs))) =
+                    writes.next_if(|(_, _, data)| can_take(data))
+                else {
+                    break;
+                };
+                num_rows += kvs.num_rows();
+                notifiers.push((notify, 0));
+                mutations.push(kvs);
+            }
+            task_notifiers.push(notifiers);
+            task_writes.push(TaskWrites::Mutations(mutations));
+        }
+
+        let installer = Arc::new(PartInstaller::default());
+        let tasks = task_writes
+            .into_iter()
+            .enumerate()
+            .map(|(task_id, writes)| {
+                let mutable = mutable_memtable.clone();
+                let bulk_schema = bulk_schema.clone();
+                let installer = installer.clone();
+                common_runtime::spawn_blocking_global(move || match writes {
+                    TaskWrites::Mutations(mutations) => {
                         let runs = mutable
                             .partitions()
                             .prepare_writes(&mutations, &bulk_schema);
                         installer.install(task_id, mutations.len(), runs)
-                    });
-                    tasks.push(task);
-                    task_notifiers.push(notifiers);
-                }
-                WriteData::Bulk(part) => {
-                    task_notifiers.push(vec![(notify, part.num_rows())]);
-                    let task = common_runtime::spawn_blocking_global(move || {
+                    }
+                    TaskWrites::Bulk(part) => {
                         let parts = mutable.partitions().prepare_write_bulk(part, &bulk_schema);
                         installer.install(task_id, 1, [(1, parts)])
-                    });
-                    tasks.push(task);
-                }
-            }
-        }
+                    }
+                })
+            });
+        let tasks = tasks.collect();
 
         let results = installer.finish(tasks).await;
         for (notifiers, runs) in task_notifiers.into_iter().zip(results) {
@@ -640,8 +653,9 @@ impl RegionWriteCtx {
 
 /// Up to this many writes are prepared faster if each has its own task.
 const MAX_SEPARATE_WRITES: usize = 4;
-/// Up to this many writes only share parts within a time partition: a part with rows of several
-/// partitions takes longer to split than its mutations take in tasks of their own.
+/// Up to this many writes only share a part if their first and last rows are in one time partition:
+/// a part with rows of several partitions usually takes longer to split than its mutations take in
+/// tasks of their own.
 const MAX_WRITES_PER_PARTITION: usize = 16;
 /// Small mutations share about this many parts, if these get enough rows.
 const TARGET_SHARED_PARTS: usize = 8;
@@ -875,6 +889,12 @@ impl InstallerState {
 
 enum WriteData {
     Mutation(KeyValues),
+    Bulk(BulkPart),
+}
+
+/// The writes that a task prepares.
+enum TaskWrites {
+    Mutations(Vec<KeyValues>),
     Bulk(BulkPart),
 }
 
@@ -1988,7 +2008,6 @@ mod tests {
             ..Default::default()
         });
         region.push(Via::Wal, &[0], Some(1.0));
-        // The bulk part keeps the mutations from sharing a part.
         region.push(Via::Bulk, &[0], Some(2.0));
         let mut timestamps = vec![0];
         // So many rows do not wait until the first memtable is free.
@@ -2124,24 +2143,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_few_writes_share_parts_within_a_partition() {
+    async fn test_writes_that_share_a_part() {
+        let alternating = [0, DAY].repeat(9);
+        let separate = |days: &[i64]| (1..).zip(days.iter().copied()).collect::<Vec<_>>();
+        for (days, expected) in [
+            (&[0; 4][..], separate(&[0; 4])),
+            (&[0; 5], vec![(1, 0)]),
+            (&[0, DAY, DAY, DAY, 0], vec![(1, 0), (2, DAY), (5, 0)]),
+            (&alternating[..16], separate(&alternating[..16])),
+            (&alternating[..17], vec![(1, 0), (1, DAY)]),
+        ] {
+            let mut region = ProbedRegion::new(Probe::default());
+            for day in days {
+                region.push(Via::Wal, &[*day], Some(1.0));
+            }
+            assert_eq!(vec![Some(1); days.len()], region.write().await);
+            let mut installed = region.probe.installed();
+            installed.sort_unstable();
+            assert_eq!(expected, installed);
+        }
+
+        // Each write has rows of two partitions.
         let mut region = ProbedRegion::new(Probe::default());
-        for timestamps in [&[0, 0], &[DAY, DAY], &[DAY, DAY], &[0, DAY], &[0, DAY]] {
-            region.push(Via::Wal, timestamps, Some(1.0));
+        for _ in 0..5 {
+            region.push(Via::Wal, &[0, DAY], Some(1.0));
         }
         assert_eq!(vec![Some(2); 5], region.write().await);
-        let mut installed = region.probe.installed();
-        installed.sort_unstable();
-        let mut expected = vec![(1, 0), (3, DAY)];
-        expected.extend([7, 9].iter().flat_map(|id| [(*id, 0), (*id, DAY)]));
-        assert_eq!(expected, installed);
-
-        let mut region = ProbedRegion::new(Probe::default());
-        for _ in 0..MAX_SEPARATE_WRITES {
-            region.push(Via::Wal, &[0], Some(1.0));
-        }
-        assert_eq!(vec![Some(1); MAX_SEPARATE_WRITES], region.write().await);
-        assert_eq!(MAX_SEPARATE_WRITES, region.probe.installed().len());
+        assert_eq!(10, region.probe.installed().len());
     }
 
     #[tokio::test]
@@ -2376,6 +2404,23 @@ mod tests {
         }
         check_panic_waits(&region.probe, installer.finish(vec![task])).await;
         assert_eq!(vec![held], region.probe.installed());
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "second helper")]
+    async fn test_finish_waits_for_the_helper_of_a_helper() {
+        let installer = Arc::new(PartInstaller::default());
+        let cloned = installer.clone();
+        let helper = common_runtime::spawn_blocking_global(move || {
+            // Starts the second helper once `finish` waits for this one.
+            while !cloned.state.lock().unwrap().helpers.is_empty() {
+                std::thread::yield_now();
+            }
+            let second = common_runtime::spawn_blocking_global(|| panic!("second helper"));
+            cloned.state.lock().unwrap().helpers.push(second);
+        });
+        installer.state.lock().unwrap().helpers.push(helper);
+        installer.finish(vec![]).await;
     }
 
     #[tokio::test]
