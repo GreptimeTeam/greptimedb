@@ -646,7 +646,7 @@ impl Record {
         // acknowledged row count, so the attribution must cover exactly the
         // rows the request carries. For bulk inserts the helper reads the
         // Arrow IPC RecordBatch header length without decoding the payload; a
-        // missing or unparseable header, or a length that cannot be converted
+        // missing or unparsable header, or a length that cannot be converted
         // to `usize`, rejects construction instead of being treated as zero
         // rows. Untracked requests have no owner to acknowledge. A tracked
         // attribution whose own spans overflow is rejected first: it could not
@@ -1593,6 +1593,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_record_new_rejects_request_targeting_another_table() {
+        let target = RegionId::new(TEST_TABLE_ID + 1, 1);
+        for request in [
+            insert_request(&[target]),
+            delete_request(&[target]),
+            bulk_insert_request(target, &Bytes::new()),
+        ] {
+            let init =
+                record_init_for(request, RecordCharge::Unmeasurable, Duration::from_secs(60));
+            assert_eq!(
+                Record::new(init).unwrap_err(),
+                RecordInitError::RegionMismatch
+            );
+        }
+    }
+
+    #[test]
     fn test_record_new_accepts_matching_tracked_insert_row_count() {
         let region_id = RegionId::new(TEST_TABLE_ID, 1);
         let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
@@ -1746,6 +1763,43 @@ pub(crate) mod tests {
 
         assert!(!record.attribution().is_tracked());
         assert_eq!(record.attribution().row_count(), 2);
+    }
+
+    #[test]
+    fn test_record_new_accepts_mixed_attribution_and_tracks_only_owned_rows() {
+        let region_id = RegionId::new(TEST_TABLE_ID, 1);
+        let progress = Arc::new(WriteProgress::default());
+        let mut attribution = WriteAttribution::new(2, Some(Arc::clone(&progress)));
+        attribution.extend(WriteAttribution::new(1, None));
+        let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+        init.request = insert_request_with_rows(&[region_id], &[3]);
+        init.attribution = attribution;
+
+        let record = Record::new(init).unwrap();
+
+        assert!(record.attribution().is_tracked());
+        assert_eq!(record.attribution().try_row_count().unwrap(), 3);
+        record.attribution().record(3).unwrap();
+        assert_eq!(progress.written(), 2);
+    }
+
+    #[test]
+    fn test_record_new_rejects_mixed_attribution_row_count_mismatch() {
+        let region_id = RegionId::new(TEST_TABLE_ID, 1);
+        let progress = Arc::new(WriteProgress::default());
+        let mut attribution = WriteAttribution::new(2, Some(progress));
+        attribution.extend(WriteAttribution::new(2, None));
+        let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+        init.request = insert_request_with_rows(&[region_id], &[3]);
+        init.attribution = attribution;
+
+        assert_eq!(
+            Record::new(init).unwrap_err(),
+            RecordInitError::AttributionRowCountMismatch {
+                expected: 3,
+                actual: 4,
+            }
+        );
     }
 
     #[test]
