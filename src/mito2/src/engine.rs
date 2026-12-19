@@ -740,11 +740,12 @@ impl MitoEngine {
             .await
     }
 
-    /// Atomically ingest sample files under a single series index.
+    /// Atomically ingests sample files under a single series index.
     /// The index time range must contain every sample range and may be wider.
     /// The caller supplies exact index coverage and retries with the same file IDs.
     /// As with paired ingestion, the worker skips visible samples by ID. If all
     /// samples are visible or the list is empty, the index is left unchanged.
+    /// A stale partition expression version has the same error and retry hint as [Self::ingest_ssts].
     pub async fn ingest_narthex_group(
         &self,
         region_id: RegionId,

@@ -4468,7 +4468,7 @@ async fn collision_filter_applies_before_pair_statistics() {
 
 #[tokio::test]
 async fn independent_windows_share_labels_across_sample_layouts() {
-    use crate::access_layer::{NarthexSeriesWriter, write_narthex_samples};
+    use crate::access_layer::{self, NarthexSeriesWriter};
     use crate::test_util::{
         TestEnv, sparse_metric_create_request, sst_util::new_flat_source_from_record_batches,
     };
@@ -4506,7 +4506,7 @@ async fn independent_windows_share_labels_across_sample_layouts() {
         );
         let source = new_flat_source_from_record_batches(vec![batch]);
         files.push(
-            write_narthex_samples(layer.object_store(), &dir, meta.clone(), source)
+            access_layer::write_narthex_samples(layer.object_store(), &dir, meta.clone(), source)
                 .await
                 .unwrap(),
         );

@@ -211,7 +211,13 @@ struct SamplesWriteOptions<'a> {
 }
 
 /// Streams sorted samples into one multipart file using the admission sequence.
-/// The caller must publish it together with a covering series index.
+/// The caller owns the unpublished file and must publish it with a covering series index.
+///
+/// `region_dir` is the full region path for `metadata.region_id`, including the region
+/// directory below the table directory. For offline builds, a private staging
+/// store rooted at the region directory can use an empty `region_dir`. The caller
+/// can discard the staging store if a later write fails. A timed-out ingest may
+/// have committed, so keep the destination objects until the outcome is known.
 pub async fn write_narthex_samples(
     store: &ObjectStore,
     region_dir: &str,
@@ -261,6 +267,10 @@ pub struct NarthexSeriesWriter {
 
 impl NarthexSeriesWriter {
     /// Opens a new index under the destination region directory.
+    ///
+    /// `region_dir` is the full region path for `metadata.region_id`, including the region
+    /// directory below the table directory. The staging and ownership rules of
+    /// [`write_narthex_samples`] also apply to the finished index.
     pub async fn new(
         store: &ObjectStore,
         region_dir: &str,
@@ -286,13 +296,13 @@ impl NarthexSeriesWriter {
         })
     }
 
-    /// Append each sorted sparse key once, with its total count and inclusive extrema.
+    /// Appends each sorted sparse key once, with its total count and inclusive extrema.
     ///
     /// # Errors and cancellation
     ///
     /// An append can start flushing a block before it completes. If it returns
-    /// an error or its future is cancelled, drop the writer and rebuild the index.
-    /// Do not append more keys or call [`Self::finish`] on that writer.
+    /// an error or its future is cancelled, call [`Self::abort`] and rebuild the
+    /// index. Do not append more keys or call [`Self::finish`] on that writer.
     pub async fn append(
         &mut self,
         key: &[u8],
@@ -310,13 +320,19 @@ impl NarthexSeriesWriter {
         Ok(())
     }
 
-    /// Finalize the multipart index. The caller owns the unpublished objects.
+    /// Aborts the unfinished index and waits for cleanup of its parts.
+    /// Dropping the writer without aborting only schedules best-effort cleanup.
+    pub async fn abort(self) -> Result<()> {
+        self.inner.writer.abort().await
+    }
+
+    /// Finalizes the multipart index. The caller owns the unpublished objects.
     ///
     /// Call this only if every [`Self::append`] completed successfully.
     pub async fn finish(self) -> Result<FileMeta> {
         let Some(bounds) = self.bounds else {
             let region_id = self.inner.file.region_id;
-            self.inner.writer.abort().await?;
+            self.abort().await?;
             return crate::error::InvalidRequestSnafu {
                 region_id,
                 reason: "empty Narthex index",

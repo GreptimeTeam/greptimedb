@@ -2777,8 +2777,6 @@ async fn test_ingest_ssts_write_statistics() {
 
 #[tokio::test]
 async fn narthex_group_retry_keeps_manifest_version() {
-    use common_time::Timestamp;
-    use store_api::storage::FileId;
     let mut env = TestEnv::new().await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let id = RegionId::new(1, 1);
