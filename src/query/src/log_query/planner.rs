@@ -25,7 +25,7 @@ use datafusion_expr::{
 };
 use datatypes::schema::Schema;
 use log_query::{AggFunc, BinaryOperator, EqualValue, LogExpr, LogQuery, TimeFilter};
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::{OptionExt, ResultExt};
 use table::table::adapter::DfTableProviderAdapter;
 
 use crate::log_query::error::{
@@ -373,15 +373,13 @@ impl LogQueryPlanner {
         match expr {
             LogExpr::NamedIdent(name) => Ok(request_column(schema, name)),
             LogExpr::PositionalIdent(index) => {
-                let num_columns = schema.fields().len();
-                ensure!(
-                    *index < num_columns,
+                let field = schema.fields().get(*index).with_context(|| {
                     PositionalIdentOutOfRangeSnafu {
                         index: *index,
-                        num_columns,
+                        num_columns: schema.fields().len(),
                     }
-                );
-                Ok(ident(schema.field(*index).name()))
+                })?;
+                Ok(ident(field.name()))
             }
             LogExpr::Literal(literal) => Ok(lit(ScalarValue::Utf8(Some(literal.clone())))),
             LogExpr::BinaryOp { left, op, right } => {
