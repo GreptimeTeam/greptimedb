@@ -13,11 +13,10 @@
 // limitations under the License.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use api::v1::helper::row;
-use api::v1::region::build_index_request;
 use api::v1::value::ValueData;
 use api::v1::{ColumnDataType, ColumnSchema, Rows};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
@@ -31,9 +30,7 @@ use store_api::codec::PrimaryKeyEncoding;
 use store_api::region_engine::{
     BoundTag, PrepareRequest, QueryScanContext, RegionEngine, RegionScanner,
 };
-use store_api::region_request::{
-    RegionBuildIndexRequest, RegionDeleteRequest, RegionPutRequest, RegionRequest,
-};
+use store_api::region_request::{RegionDeleteRequest, RegionPutRequest, RegionRequest};
 use store_api::storage::{ScanRequest, TimeSeriesDistribution};
 
 use super::*;
@@ -223,15 +220,7 @@ fn labels(metadata: store_api::metadata::RegionMetadataRef) -> RawLabelSource {
 }
 
 async fn build(engine: &MitoEngine, region: &MitoRegionRef) {
-    engine
-        .handle_request(
-            region.region_id,
-            RegionRequest::BuildIndex(RegionBuildIndexRequest {
-                options: Some(build_index_request::Options::SeriesIndex(Default::default())),
-            }),
-        )
-        .await
-        .unwrap();
+    crate::test_util::reconcile_series_indexes(engine, region.region_id).await;
 }
 
 async fn write(
