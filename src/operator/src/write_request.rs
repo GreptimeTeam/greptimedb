@@ -48,9 +48,9 @@ pub(crate) fn write_row_count(request: &RegionRequest) -> usize {
         // Bulk insert headers may be reused from incoming FlightData or re-encoded when partitioning
         // rewrites the batch. Unparsable and non-RecordBatch headers cannot produce a valid batch.
         // Arrow rejects negative lengths for batches with columns, but a zero-column batch may decode
-        // with `usize::MAX` rows; storage schema validation then rejects it because the required
-        // time-index column is missing. Thus, this `0` fallback cannot turn a successful write
-        // into zero rows.
+        // with `usize::MAX` rows. Treat a negative header length as invalid for this best-effort row
+        // count; downstream schema validation and missing-column handling remain the storage layer's
+        // responsibility.
         Some(Body::BulkInsert(BulkInsertRequest {
             body: Some(bulk_insert_request::Body::ArrowIpc(data)),
             ..
