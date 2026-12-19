@@ -16,11 +16,12 @@
 //!
 //! # Guarantees provided by this module
 //!
-//! A [`Record`] holds planning metadata, row attribution, and one original
-//! `RegionRequest` allocation together with the caller-supplied shared guards
-//! for memory reachable from it. The request allocation and those shared
-//! guards form one private ownership unit ([`RecordRequest`]). [`Record::new`]
-//! creates that unit, and [`Record::retain_request`] moves it whole into a
+//! Before [`Record::retain_request`], a [`Record`] holds planning metadata,
+//! row attribution, and one original `RegionRequest` allocation together with
+//! the caller-supplied shared guards covering allocations reachable from the
+//! record or request. The request allocation and those shared guards form one
+//! private ownership unit ([`RecordRequest`]). [`Record::new`] creates that
+//! unit, and [`Record::retain_request`] moves it whole into a
 //! [`RetainedRequest`]; the raw `Arc<RegionRequest>` is never exposed. Dropping
 //! a [`RecordRequest`] or the last [`RetainedRequest`] clone drops the request
 //! reference before the shared guards moved with it. A caller-supplied
@@ -40,10 +41,11 @@
 //! the last handle first releases both the request `ChargeGuard`, which covers
 //! the record's whole exclusive estimate, and the shared guards, while the
 //! record and its attribution can still be alive and reach shared memory
-//! covered by those guards. This ordering is a caller contract, not a
-//! type-level guarantee: the types do not verify coverage, estimates or
-//! destruction order, and each input and handle below documents the obligation
-//! attached to it.
+//! covered by those guards. This layer does not structurally couple
+//! shared-resource reachability with the accounting lifetime; the ordering is
+//! a caller contract, not a type-level guarantee. The types do not verify
+//! coverage, estimates or destruction order, and local type and method docs
+//! restate only constraints specific to their APIs.
 //!
 //! # Requirements on future integration
 //!
@@ -74,13 +76,15 @@
 //! owns the shared guards and is held by every object able to reach the shared
 //! resources, combined with an admitted-record aggregate such as
 //! `AdmittedRecord { record, retained_request }` that keeps the record and
-//! retained request together. That layer must ensure the shared budget is
-//! released only after the last valid owner releases it, request-exclusive
-//! budget follows the actual payload owner, metadata does not unnecessarily
-//! extend the payload's exclusive lifetime, admission construction failures,
-//! cancellation and eviction release acquired charges, and no path depends on
-//! implicit caller destruction order. These types and guarantees are not part
-//! of this module.
+//! retained request together in private fields and exposes only controlled
+//! borrow APIs, so callers cannot release them independently. That layer must
+//! ensure shared and request-exclusive charges follow the actual release of
+//! their resources: the shared budget is released only after the last valid
+//! owner releases it, request-exclusive budget follows the actual payload
+//! owner, metadata does not unnecessarily extend the payload's exclusive
+//! lifetime, admission construction failures, cancellation and eviction
+//! release acquired charges, and no path depends on implicit caller
+//! destruction order. These types and guarantees are not part of this module.
 //!
 //! See [`write_queue`](crate::write_queue) for the memory accounting model.
 
@@ -274,15 +278,11 @@ pub(crate) enum RecordCharge {
         /// instead.
         ///
         /// Future admission requirement: bill this single valuation together
-        /// with the flat request-handle allowance, and pass the resulting guard
-        /// to [`Record::retain_request`]. The guard then follows the request
-        /// ownership into [`RetainedRequest`]; the metadata portion stays
-        /// charged until the last retained handle drops, even after the record
-        /// is gone. At least one retained handle must stay alive until the
-        /// record is released, and the record must be dropped before the last
-        /// handle, so the metadata portion is not uncharged while that metadata
-        /// is still alive. The record does not create or verify that
-        /// reservation. See [`write_queue`](crate::write_queue) for the
+        /// with the flat request-handle allowance and pass the resulting guard
+        /// to [`Record::retain_request`]. The guard follows the request
+        /// ownership into [`RetainedRequest`]. The record does not create or
+        /// verify that reservation. See the [module docs](self) for the
+        /// lifecycle contract and [`write_queue`](crate::write_queue) for the
         /// accounting model.
         exclusive_bytes: u64,
         /// Guards for allocations shared with other queue records; their memory
@@ -320,10 +320,10 @@ impl RecordCharge {
 
 /// The record-side ownership of the original request allocation.
 ///
-/// The allocation and the shared guards supplied with it are one ownership unit
-/// (see the [module docs](self)). [`Record::new`] builds both together, and
-/// [`Record::retain_request`] moves both, unsplit, into a [`RetainedRequest`].
-/// Guard coverage is a caller obligation, not checked by the record.
+/// The allocation and the shared guards supplied with it are one private
+/// ownership unit (see the [module docs](self)). [`Record::new`] builds both
+/// together, and [`Record::retain_request`] moves both, unsplit, into a
+/// [`RetainedRequest`].
 struct RecordRequest {
     /// Declared before the shared guards so dropping this unit destroys the
     /// request allocation before releasing its charges.
@@ -334,52 +334,34 @@ struct RecordRequest {
 /// A retained request handle that keeps one original request allocation and
 /// the charges transferred with it alive together.
 ///
-/// The handle never exposes the raw `Arc<RegionRequest>`. Its request
-/// `ChargeGuard` covers both the original request allocation and the record's
-/// entire exclusive retained-memory estimate, not just the request allocation.
-/// Cloning an `Arc<RetainedRequest>` shares one accounted allocation and the
-/// same charge; dropping the last clone releases the request reference, the
-/// shared guards moved with it, and the supplied request `ChargeGuard`, in that
-/// order. The handle is not a settlement owner and starts no replay.
+/// The handle never exposes the raw `Arc<RegionRequest>`. It owns the request
+/// allocation, the shared guards transferred with it, and the supplied request
+/// `ChargeGuard`. Cloning an `Arc<RetainedRequest>` shares one accounted
+/// allocation and the same charge; dropping the last clone releases the
+/// request reference, then the shared guards, then the request charge. The
+/// handle is not a settlement owner and starts no replay.
 ///
-/// Caller obligation: this handle's charge must not be released while the
-/// corresponding [`Record`] is still alive, because that charge also covers the
-/// record's exclusive estimate. After [`Record::retain_request`] succeeds, keep
-/// at least one handle alive until the record is released. When releasing both,
-/// drop the [`Record`] before the last retained-request handle; clones share
-/// one charge, so it is the last handle's release that must follow this order.
-/// Dropping the last handle first also releases the shared guards while the
-/// record and its attribution may still reach shared memory they cover. This
-/// lifecycle constraint is a caller obligation that the types do not enforce.
+/// The caller must follow the lifecycle contract in the [module docs](self),
+/// including keeping at least one handle alive until the corresponding
+/// [`Record`] is released and dropping the record before the last handle.
 ///
 /// Caller obligation: an independently allocated copy of the request is not
 /// covered by the charge this handle holds. The component that copies must
 /// estimate the new allocations itself and, while the copy still references
 /// shared backing memory, retain the matching [`SharedCharge`] as well. The
-/// type cannot prevent a caller from deep-copying through
-/// [`Self::request`].
-///
-/// Requirements on future replay and transport integration using this handle
-/// are described in the [module docs](self).
+/// type cannot prevent deep-copying through [`Self::request`].
 #[must_use = "dropping this handle releases the retained request and its charges"]
 pub(crate) struct RetainedRequest {
-    /// Declared before the charge and the shared guards so the last clone
-    /// drops the request reference before releasing them.
+    /// Declared before the shared guards and charge so the last clone drops
+    /// the request reference before releasing them.
     request: Arc<RegionRequest>,
-    /// Every shared guard the record's request ownership carried, moved here
-    /// when [`Record::retain_request`] transferred the request. The record
-    /// cannot distinguish request-reachable allocations from record metadata,
-    /// so all guards stay charged while this handle exists, even after the
-    /// record itself is gone.
+    /// Shared guards transferred from the record's request ownership. The
+    /// record cannot distinguish request-reachable allocations from record
+    /// metadata, so all guards stay charged while this handle exists.
     _shared: Vec<SharedCharge>,
-    /// The guard supplied to [`Record::retain_request`]. This handle owns it
-    /// and releases it only when the last clone drops, after the request
-    /// reference and shared guards. It is expected to cover both the original
-    /// request allocation and the record's entire exclusive retained-memory
-    /// estimate plus the flat request-handle allowance, and must not be
-    /// released while that record is still alive. The future admission layer is
-    /// responsible for making the guard cover that amount; this type does not
-    /// verify its amount or enforce the lifecycle order.
+    /// The guard supplied to [`Record::retain_request`], released last when
+    /// the final clone drops. This type does not verify its amount or lifecycle
+    /// coverage.
     _request_charge: ChargeGuard,
 }
 
@@ -426,10 +408,8 @@ impl RetainedRequest {
 
 /// One original region request and the state needed to replay it.
 ///
-/// While the record owns the request, the allocation and the caller-supplied
-/// shared guards form one ownership unit ([`RecordRequest`]).
-/// [`Record::retain_request`] moves that unit, whole, into a
-/// [`RetainedRequest`]; after that the record holds no part of the request.
+/// The request ownership unit is [`RecordRequest`] until
+/// [`Record::retain_request`] moves it, whole, into a [`RetainedRequest`].
 #[must_use = "dropping this record releases the request ownership and charge estimate it carries"]
 pub(crate) struct Record {
     /// The region targeted by the retained request.
@@ -446,9 +426,8 @@ pub(crate) struct Record {
     retry_hint: RetryHint,
     /// Row ownership retained for replay acknowledgement.
     attribution: WriteAttribution,
-    /// The original materialized region request together with the
-    /// caller-supplied shared guards; `None` once
-    /// [`Record::retain_request`] transferred both.
+    /// The request ownership unit until [`Record::retain_request`] transfers
+    /// it.
     request: Option<RecordRequest>,
     /// Planning-time identity retained for future same-region replay
     /// validation.
@@ -462,12 +441,10 @@ pub(crate) struct Record {
     /// does not authorize replay.
     deadline: Instant,
     /// The record's whole exclusive-charge estimate, kept for the settlement
-    /// owner to consume. It never carries shared guards: [`Record::new`] moved
-    /// those to the request ownership, where they stay until
-    /// [`Record::retain_request`] transfers them. The estimate is a valuation,
-    /// not a guard; [`Record::take_exclusive_estimate`] may remove it at any
-    /// point, and a record dropped with the estimate still attached only
-    /// discards that valuation. Nothing here enforces a settlement instant.
+    /// owner to consume. It is a valuation, not a guard, and never carries
+    /// shared guards; [`Record::take_exclusive_estimate`] may remove it at any
+    /// point. Dropping it releases nothing and changes no billing. Nothing
+    /// here enforces a settlement instant.
     charge: Option<RecordCharge>,
     /// Stores the id assigned by the future admission layer through
     /// [`Record::assign_entry_id`]; `None` before assignment. The type does not
@@ -839,28 +816,17 @@ impl Record {
     /// Transfers the record's request allocation, its shared guards and the
     /// supplied charge into a retained-request handle.
     ///
-    /// The handle owns the supplied guard until its last clone drops. Future
-    /// admission is expected to pass a guard billing the record's entire
-    /// exclusive retained-memory estimate, not just the request allocation,
-    /// plus the flat request-handle allowance; this method does not verify the
-    /// guard's amount or that it covers the whole estimate. The record keeps
-    /// its copy of the estimate for [`Self::take_exclusive_estimate`]; that
-    /// copy is not a guard and releases nothing.
-    ///
-    /// Caller obligation: after a successful transfer, the caller must keep at
-    /// least one [`RetainedRequest`] handle alive until this [`Record`] is
-    /// released. When releasing both, the caller must release the record first
-    /// and then the last retained-request handle, so the supplied request
-    /// charge does not stop covering the record's still-live exclusive metadata
-    /// and the shared guards are not released while the record's attribution
-    /// can still reach memory they cover. This ordering is a caller contract;
-    /// the types do not enforce drop order.
+    /// The returned handle owns the supplied guard until its last clone drops.
+    /// The record keeps its copy of the exclusive estimate for
+    /// [`Self::take_exclusive_estimate`]; that copy is not a guard and releases
+    /// nothing. This method does not verify the guard's amount or coverage.
     ///
     /// After a successful transfer the record holds no part of the request and
-    /// no shared guard. The shared guards now live only in the returned handle,
-    /// so future integration must keep that handle alive while this record's
-    /// attribution can still reach memory covered by one of those guards. A record
-    /// transfers its request at most once. A second call returns
+    /// no shared guard. The caller must follow the lifecycle contract in the
+    /// [module docs](self), including keeping the returned handle alive while
+    /// this record is alive and releasing the record before the last handle.
+    ///
+    /// A record transfers its request at most once. A second call returns
     /// [`RetainRequestError::RequestAlreadyRetained`] and leaves the record
     /// unchanged; it never builds a handle without the shared guards. The
     /// supplied charge is dropped on failure, releasing its reservation.
@@ -907,14 +873,11 @@ impl Record {
     /// Removes and returns the record's exclusive-charge estimate.
     ///
     /// The returned value is an estimate, not a reservation and not a
-    /// [`ChargeGuard`]. Dropping it releases no memory and changes no billing;
-    /// the guard that actually reserves the exclusive bytes is the one supplied
-    /// to [`Self::retain_request`] (expected from the future admission layer),
-    /// and it follows the request ownership. Calling this method releases no
-    /// retained bytes and does not change that billing; it may happen at any
-    /// point and is not what settles the record. The returned estimate never
-    /// carries shared guards: [`Record::new`] moved those to the request
-    /// ownership, and they move only with [`Self::retain_request`].
+    /// [`ChargeGuard`]. Dropping it or calling this method releases no memory,
+    /// changes no billing, and is not what settles the record; the guard that
+    /// actually reserves the exclusive bytes is supplied to
+    /// [`Self::retain_request`]. The returned estimate never carries shared
+    /// guards.
     pub(crate) fn take_exclusive_estimate(&mut self) -> Option<RecordCharge> {
         self.charge.take()
     }
@@ -2085,6 +2048,23 @@ pub(crate) mod tests {
         // strict deadline check already fails there.
         assert_eq!(record.retry_deadline(), admission);
         assert!(!record.is_before_deadline_at(admission));
+    }
+
+    #[test]
+    fn test_admission_window_overflow_closes_window_at_admission() {
+        let admission = Instant::now();
+        let mut record = record(10);
+        // First show the normal window is open at this instant, then force the
+        // admission-time addition to overflow.
+        assert!(record.is_before_deadline_at(admission));
+        assert!(admission.checked_add(Duration::MAX).is_none());
+        record.retry_budget = Duration::MAX;
+
+        record.start_admission_window(admission);
+
+        assert_eq!(record.retry_deadline(), admission);
+        assert!(!record.is_before_deadline_at(admission));
+        assert!(!record.is_before_deadline_at(admission + Duration::from_nanos(1)));
     }
 
     #[test]
