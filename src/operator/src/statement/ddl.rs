@@ -128,7 +128,8 @@ use crate::error::{
 };
 use crate::expr_helper::{self, RepartitionRequest, RepartitionSource};
 use crate::statement::StatementExecutor;
-use crate::statement::show::create_partitions_stmt;
+pub use crate::statement::partition::parse_partitions;
+use crate::statement::partition::{create_partitions_stmt, prepare_table_partitions};
 use crate::utils::{to_executor_context, to_executor_context_with_origin_frontend};
 
 /// Options shared by SQL DDL submission paths.
@@ -692,20 +693,8 @@ impl StatementExecutor {
             &create_table.table_name,
         );
 
-        let (partitions, partition_cols) = parse_partitions(create_table, partitions, &query_ctx)?;
-        validate_new_table_partition_columns(create_table, &partition_cols)?;
-        let mut table_info = create_table_info(create_table, partition_cols)?;
-        if table_info.meta.engine == METRIC_ENGINE_NAME
-            && table_info.meta.options.is_narthex_physical_table()
-        {
-            ensure!(
-                table_info.meta.partition_key_indices.is_empty(),
-                InvalidPartitionColumnsSnafu {
-                    table: &create_table.table_name,
-                    reason: "Narthex does not support explicit partition columns",
-                }
-            );
-        }
+        let (partitions, mut table_info) =
+            prepare_table_partitions(create_table, partitions, &query_ctx)?;
 
         let resp = self
             .create_table_procedure(
@@ -2672,7 +2661,7 @@ fn validate_partition_columns_in_dedup_key(
 }
 
 /// CREATE-side entry: validates the partition columns of a table that does not exist yet.
-fn validate_new_table_partition_columns(
+pub(crate) fn validate_new_table_partition_columns(
     create_table: &CreateTableExpr,
     partition_cols: &[String],
 ) -> Result<()> {
@@ -2759,26 +2748,6 @@ fn validate_table_partition_columns(
 /// Returns whether the table keeps duplicate rows instead of deduplicating them.
 fn keeps_duplicate_rows(engine: &str, append_mode: Option<&str>) -> bool {
     engine == FILE_ENGINE || append_mode.is_some_and(|mode| mode == "true")
-}
-
-/// Parse partition statement [Partitions] into [PartitionExpr] and partition columns.
-pub fn parse_partitions(
-    create_table: &CreateTableExpr,
-    partitions: Option<Partitions>,
-    query_ctx: &QueryContextRef,
-) -> Result<(Vec<PartitionExpr>, Vec<String>)> {
-    // If partitions are not defined by user, use the timestamp column (which has to be existed) as
-    // the partition column, and create only one partition.
-    let partition_columns = find_partition_columns(&partitions)?;
-    let partition_exprs =
-        find_partition_entries(create_table, &partitions, &partition_columns, query_ctx)?;
-
-    // Validates partition
-    let exprs = partition_exprs.clone();
-    MultiDimPartitionRule::try_new(partition_columns.clone(), vec![], exprs, true)
-        .context(InvalidPartitionSnafu)?;
-
-    Ok((partition_exprs, partition_columns))
 }
 
 fn parse_partitions_for_logical_validation(
@@ -3058,62 +3027,6 @@ fn validate_and_normalize_annotations(
         .map_err(handle_error)
 }
 
-fn find_partition_columns(partitions: &Option<Partitions>) -> Result<Vec<String>> {
-    let columns = if let Some(partitions) = partitions {
-        partitions
-            .column_list
-            .iter()
-            .map(|x| x.value.clone())
-            .collect::<Vec<_>>()
-    } else {
-        vec![]
-    };
-    Ok(columns)
-}
-
-/// Parse [Partitions] into a group of partition entries.
-///
-/// Returns a list of [PartitionExpr], each of which defines a partition.
-fn find_partition_entries(
-    create_table: &CreateTableExpr,
-    partitions: &Option<Partitions>,
-    partition_columns: &[String],
-    query_ctx: &QueryContextRef,
-) -> Result<Vec<PartitionExpr>> {
-    let Some(partitions) = partitions else {
-        return Ok(vec![]);
-    };
-
-    // extract concrete data type of partition columns
-    let column_name_and_type = partition_columns
-        .iter()
-        .map(|pc| {
-            let column = create_table
-                .column_defs
-                .iter()
-                .find(|c| &c.name == pc)
-                // unwrap is safe here because we have checked that partition columns are defined
-                .unwrap();
-            let column_name = &column.name;
-            let data_type =
-                ColumnDataTypeWrapper::try_new(column.data_type, column.datatype_extension.clone())
-                    .and_then(ConcreteDataType::try_from)
-                    .context(ColumnDataTypeSnafu)?;
-            Ok((column_name, data_type))
-        })
-        .collect::<Result<HashMap<_, _>>>()?;
-
-    // Transform parser expr to partition expr
-    let mut partition_exprs = Vec::with_capacity(partitions.exprs.len());
-    for partition in &partitions.exprs {
-        let partition_expr =
-            convert_one_expr(partition, &column_name_and_type, &query_ctx.timezone())?;
-        partition_exprs.push(partition_expr);
-    }
-
-    Ok(partition_exprs)
-}
-
 fn column_name_and_type<'a>(
     partition_columns: &'a [&'a ColumnSchema],
 ) -> HashMap<&'a String, ConcreteDataType> {
@@ -3190,7 +3103,7 @@ fn ensure_partition_operand_columns_in_target(
     Ok(())
 }
 
-fn convert_one_expr(
+pub(crate) fn convert_one_expr(
     expr: &Expr,
     column_name_and_type: &HashMap<&String, ConcreteDataType>,
     timezone: &Timezone,
