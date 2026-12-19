@@ -269,11 +269,21 @@ pub(super) fn exported_payload_bytes(accumulator: &HistogramAccumulator) -> usiz
     .map(|histogram| histogram.heap_bytes())
     .max()
     .unwrap_or(0);
-    size_of::<HistogramState>().saturating_add(
-        HISTOGRAM_LAYOUT_ROW_BYTES
-            .saturating_add(widest)
-            .saturating_mul(2),
-    )
+    // A position that holds no compensation still exports two histograms with the value's layout:
+    // a fold no add reached builds the identity compensation, and a poisoned position builds two
+    // empty histograms that keep its custom bounds. The missing one is charged as held.
+    let missing_compensation = if accumulator.compensation.is_none() {
+        widest
+    } else {
+        0
+    };
+    size_of::<HistogramState>()
+        .saturating_add(
+            HISTOGRAM_LAYOUT_ROW_BYTES
+                .saturating_add(widest)
+                .saturating_mul(2),
+        )
+        .saturating_add(missing_compensation)
 }
 
 /// Emits one span per contiguous run of single-field states.
@@ -663,11 +673,14 @@ impl FloatMerger {
         }
         let accumulator = histograms.get_mut(&key).expect("checked as occupied above");
         let before = accumulator_bytes(accumulator);
+        // A compensation the merge allocates is charged as already held, as the fold charges it.
+        let pending = accumulator.pending_compensation_bytes();
         let incoming = payload.value.as_arrow().get_array_memory_size()
             + payload.compensation.as_arrow().get_array_memory_size();
         budget(
             self.retained
                 .saturating_add(before)
+                .saturating_add(pending.saturating_mul(2))
                 .saturating_add(incoming),
         )?;
         accumulator.merge_state(self.op, payload)?;
