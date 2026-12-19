@@ -1219,4 +1219,31 @@ mod tests {
         }
         worker.stopped().await;
     }
+
+    #[tokio::test]
+    async fn test_shutdown_stops_waiting_for_a_flush_permit() {
+        let mut worker = WorkerTest::new(1, 1).await;
+        let first = worker.submit(1, false).await;
+        let first_release = worker.entered().await;
+        // The only permit is held by the first flush, so the worker waits for it here.
+        let second = worker.submit(1, false).await;
+        worker.shutdown.send(()).unwrap();
+        // Shutdown flushes inline instead of waiting behind the held permit.
+        let second_release = worker.entered().await;
+        second_release.send(()).unwrap();
+        timeout(WORKER_TIMEOUT, second)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_result()
+            .unwrap();
+        first_release.send(()).unwrap();
+        timeout(WORKER_TIMEOUT, first)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_result()
+            .unwrap();
+        worker.stopped().await;
+    }
 }
