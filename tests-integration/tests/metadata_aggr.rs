@@ -962,7 +962,7 @@ async fn test_fulltext_time_topk_standalone() {
         .with_mito_config(term_count_config())
         .build()
         .await;
-    check_fulltext_time_topk(standalone.fe_instance(), true).await;
+    check_fulltext_time_topk(standalone.fe_instance()).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -974,13 +974,13 @@ async fn test_fulltext_time_topk_distributed() {
         .with_mito_config(term_count_config())
         .build(false)
         .await;
-    check_fulltext_time_topk(cluster.fe_instance(), true).await;
+    check_fulltext_time_topk(cluster.fe_instance()).await;
 }
 
 /// A sort keeping the first rows by time over `matches_term` filters must
-/// return the rows of the same table without an index. `check_rows` also
-/// checks which queries leave proven file rows unread.
-async fn check_fulltext_time_topk(frontend: &Instance, check_rows: bool) {
+/// return the rows of the same table without an index, and narrow the
+/// proven file rows of the queries marked so.
+async fn check_fulltext_time_topk(frontend: &Instance) {
     let patterns = ["error disk", "error", "ok", "Error retry"];
     for (table, index) in [
         ("ft_topk", "FULLTEXT INDEX WITH (backend = 'inverted')"),
@@ -1040,7 +1040,7 @@ async fn check_fulltext_time_topk(frontend: &Instance, check_rows: bool) {
     for (filter, order, narrowed) in [
         (term.to_string(), "ts DESC, host LIMIT 3", Some(true)),
         (term.to_string(), "ts ASC, host LIMIT 3", Some(true)),
-        // Region scans get no fetch with an offset.
+        // No narrowing observed with an offset.
         (
             term.to_string(),
             "ts DESC, host LIMIT 3 OFFSET 2",
@@ -1083,7 +1083,7 @@ async fn check_fulltext_time_topk(frontend: &Instance, check_rows: bool) {
         let sql = rows("ft_topk");
         let output = execute_sql(frontend, &sql).await.data.pretty_print().await;
         assert_eq!(output, truth, "{sql}");
-        let Some(narrowed) = narrowed.filter(|_| check_rows) else {
+        let Some(narrowed) = narrowed else {
             continue;
         };
         let plan = execute_sql(frontend, &format!("EXPLAIN ANALYZE VERBOSE {sql}"))
