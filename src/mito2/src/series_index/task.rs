@@ -544,11 +544,25 @@ impl SeriesIndexTask {
         }
         let now = Timestamp::new_millisecond(self.time_provider.current_time_millis());
         let version = region.version();
+        let sample_ranges: Vec<_> = version
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files())
+            .map(|sample| sample.time_range())
+            .collect();
         let expired: Vec<_> = version
             .ssts
             .series_indexes()
             .values()
-            .filter(|file| file.is_expired(&now, &ttl))
+            .filter(|file| {
+                // Retain an expired index while a live sample SST overlaps it: the two
+                // are rewritten independently.
+                file.is_expired(&now, &ttl)
+                    && !sample_ranges
+                        .iter()
+                        .any(|range| overlaps(&file.time_range(), range))
+            })
             .cloned()
             .collect();
         if expired.is_empty() {
@@ -919,6 +933,14 @@ mod tests {
             .unwrap();
         let region = engine.get_region(id).unwrap();
         flush_sample(&engine, &region, "old", now).await;
+        let old_sample = region
+            .version()
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files())
+            .map(|file| file.meta_ref().clone())
+            .collect::<Vec<_>>();
         let old = region
             .version()
             .ssts
@@ -927,11 +949,30 @@ mod tests {
             .next()
             .unwrap()
             .clone();
-        flush_sample(&engine, &region, "new", now + 3 * hour_ms).await;
+        let new_time = now + 3 * hour_ms;
+        flush_sample(&engine, &region, "new", new_time).await;
         let path = old
             .meta_ref()
             .file_path(region.access_layer.table_dir(), region.path_type());
-        clock.set_now(now + 2 * hour_ms);
+        let result = engine
+            .edit_region(
+                id,
+                RegionEdit {
+                    files_to_remove: old_sample,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(result.is_ok());
+        assert!(
+            region
+                .version()
+                .ssts
+                .series_indexes()
+                .contains_key(&old.meta_ref().file_id)
+        );
+        let expired_at = now + 5 * hour_ms;
+        clock.set_now(expired_at);
         crate::engine::object_store_wal_test::wait_until(|| {
             !region
                 .version()
@@ -940,9 +981,24 @@ mod tests {
                 .contains_key(&old.meta_ref().file_id)
         })
         .await;
+        let version = region.version();
+        assert_eq!(version.ssts.series_indexes().len(), 1);
+        assert!(version.ssts.series_indexes().values().all(|index| {
+            index.is_expired(
+                &Timestamp::new_millisecond(expired_at),
+                &TimeToLive::from(Duration::from_secs(3600)),
+            )
+        }));
+        assert!(
+            version
+                .ssts
+                .levels()
+                .iter()
+                .flat_map(|level| level.files())
+                .any(|sample| sample.time_range().1 == Timestamp::new_millisecond(new_time))
+        );
         let store = region.access_layer.object_store();
         assert!(store.exists(&path).await.unwrap());
-        assert_eq!(region.version().ssts.series_indexes().len(), 1);
         engine
             .handle_request(id, build_series_index_request())
             .await
