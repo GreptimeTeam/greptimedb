@@ -8340,6 +8340,170 @@ mod tests {
         Ok(())
     }
 
+    fn catalog_probe_plugins() -> Plugins {
+        use datafusion::catalog::TableProvider;
+        use datafusion::common::Result as DfResult;
+        use datafusion::datasource::empty::EmptyTable;
+        use query::query_engine::{TableFunctionArg, TableFunctionBinder, TableFunctionBinderRef};
+
+        struct ViewProbe;
+
+        #[async_trait::async_trait]
+        impl TableFunctionBinder for ViewProbe {
+            fn supports(&self, name: &str) -> bool {
+                name == "view_probe"
+            }
+
+            async fn bind(
+                &self,
+                _: &str,
+                _: Vec<TableFunctionArg>,
+                _: QueryContextRef,
+                _: i64,
+            ) -> DfResult<Arc<dyn TableProvider>> {
+                let schema = Schema::new(vec![Field::new("v", DataType::Int64, false)]);
+                Ok(Arc::new(EmptyTable::new(Arc::new(schema))))
+            }
+        }
+
+        sql::util::register_table_literal_functions(&["view_probe"]);
+        let plugins = Plugins::new();
+        plugins.insert::<TableFunctionBinderRef>(Arc::new(ViewProbe));
+        plugins
+    }
+
+    #[tokio::test]
+    async fn test_catalog_table_function_flow_rejected_before_submission() -> TestResult<()> {
+        let catalog =
+            catalog::memory::MemoryCatalogManager::new_with_table(test_table(1024, "view_probe")?);
+        let executor = Arc::new(MockProcedureExecutor::new(catalog.clone()));
+        let instance = test_instance_with_catalog_manager(
+            catalog,
+            test_table(1025, "target")?,
+            catalog_probe_plugins(),
+            None,
+            executor.clone(),
+        )
+        .await?;
+        let ctx = test_query_ctx(1);
+        let plain = "CREATE FLOW f SINK TO target AS SELECT * FROM view_probe('target')";
+        let scheduled = "CREATE FLOW g SINK TO target EVAL INTERVAL '10s' AS \
+                         SELECT * FROM (SELECT * FROM view_probe('target')) t";
+        let Statement::CreateFlow(flow) = parse_one_sql(scheduled) else {
+            unreachable!()
+        };
+        let expr = operator::expr_helper::to_create_flow_task_expr(flow, &ctx).unwrap();
+        let request = Request::Ddl(api::v1::DdlRequest {
+            expr: Some(api::v1::ddl_request::Expr::CreateFlow(expr)),
+        });
+        let results = [
+            instance.do_query_inner(plain, ctx.clone()).await.remove(0),
+            instance
+                .do_query_inner(scheduled, ctx.clone())
+                .await
+                .remove(0),
+            instance
+                .do_query_inner(
+                    "CREATE FLOW pending SINK TO target WITH (defer_on_missing_source = true) \
+                     AS WITH t AS (SELECT * FROM view_probe('missing')) SELECT * FROM t",
+                    ctx.clone(),
+                )
+                .await
+                .remove(0),
+        ];
+        let grpc = servers::query_handler::grpc::GrpcQueryHandler::do_query(
+            &instance,
+            request,
+            ctx.clone(),
+        )
+        .await;
+        assert_eq!(0, executor.submitted.lock().unwrap().len());
+        assert_eq!(StatusCode::Unsupported, grpc.unwrap_err().status_code());
+        for result in results {
+            let err = result.unwrap_err();
+            assert_eq!(StatusCode::Unsupported, err.status_code(), "{err:?}");
+            assert!(
+                err.output_msg()
+                    .contains("catalog-bound table functions in CREATE FLOW")
+            );
+        }
+
+        for sql in [
+            "CREATE FLOW h SINK TO target EVAL INTERVAL '10s' AS SELECT * FROM view_probe",
+            "CREATE FLOW series SINK TO target WITH (defer_on_missing_source = true) \
+             AS SELECT * FROM generate_series(1, 3)",
+        ] {
+            execute_one_sql(&instance, sql, ctx.clone()).await?;
+        }
+        assert_eq!(2, executor.submitted.lock().unwrap().len());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_catalog_table_function_view_rejected_before_persistence() -> TestResult<()> {
+        let instance = test_instance_with_plugins(
+            test_table(1024, "source")?,
+            test_table(1025, "target")?,
+            catalog_probe_plugins(),
+        )
+        .await?;
+        let ctx = test_query_ctx(1);
+        let sql = "CREATE VIEW bad_view AS SELECT (SELECT max(v) FROM view_probe('target')) AS v";
+        let err = instance
+            .do_query_inner(sql, ctx.clone())
+            .await
+            .remove(0)
+            .unwrap_err();
+        assert_eq!(StatusCode::Unsupported, err.status_code(), "{err:?}");
+        assert!(
+            err.output_msg()
+                .contains("catalog-bound table functions in CREATE VIEW")
+        );
+        assert!(
+            !instance
+                .catalog_manager()
+                .table_exists("greptime", "public", "bad_view", Some(&ctx))
+                .await
+                .unwrap()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_catalog_table_function_select_permission() -> TestResult<()> {
+        sql::util::register_table_literal_functions(&["physical_probe"]);
+        let plugins = Plugins::new();
+        plugins.insert::<PermissionCheckerRef>(Arc::new(RejectUnresolvedPermissionChecker));
+        let instance = test_instance_with_plugins_and_metric_names(
+            test_physical_table(1024, "physical_probe")?,
+            test_logical_table(1025, "target")?,
+            plugins,
+            None,
+        )
+        .await?;
+        let ctx = test_query_ctx(1);
+        // The user may read target, not the physical table named like the function.
+        instance
+            .check_sql_permission(
+                &parse_one_sql("SELECT * FROM physical_probe('target')"),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        for sql in [
+            "EXPLAIN SELECT * FROM physical_probe('public.physical_probe')",
+            "SELECT * FROM physical_probe('target'), physical_probe",
+            "SELECT * FROM physical_probe(concat('tar', 'get'))",
+        ] {
+            let err = instance
+                .check_sql_permission(&parse_one_sql(sql), &ctx)
+                .await
+                .unwrap_err();
+            assert_eq!(StatusCode::PermissionDenied, err.status_code(), "{sql}");
+        }
+        Ok(())
+    }
+
     /// TQL discovers metrics as the Prometheus handler does: bounded by the tables the statement's
     /// own request may read, and that scope reaches planning. A table the statement names is still
     /// checked by name.

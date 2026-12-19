@@ -32,6 +32,31 @@ use table::table_name::TableName;
 
 use crate::error::{CatalogSnafu, Result};
 
+pub(crate) fn is_bound_table_scan(scan: &TableScan) -> bool {
+    scan.source
+        .downcast_ref::<DefaultTableSource>()
+        .is_some_and(|source| {
+            source
+                .table_provider
+                .is::<crate::query_engine::BoundTableProvider>()
+        })
+}
+
+/// Returns whether a scan in the plan, including its subqueries, uses a
+/// statement-bound provider that cannot be reconstructed from a catalog name.
+pub fn contains_bound_table_scan(plan: &LogicalPlan) -> datafusion_common::Result<bool> {
+    let mut found = false;
+    plan.apply_with_subqueries(|node| {
+        if matches!(node, LogicalPlan::TableScan(scan) if is_bound_table_scan(scan)) {
+            found = true;
+            Ok(TreeNodeRecursion::Stop)
+        } else {
+            Ok(TreeNodeRecursion::Continue)
+        }
+    })?;
+    Ok(found)
+}
+
 struct TableNamesExtractAndRewriter {
     pub(crate) table_names: HashSet<TableName>,
     query_ctx: QueryContextRef,
