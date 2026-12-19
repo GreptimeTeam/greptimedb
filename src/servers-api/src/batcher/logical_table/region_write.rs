@@ -71,6 +71,9 @@ pub trait PhysicalFlushPartitionProvider: Send + Sync {
 pub trait PhysicalFlushWriteDispatcher: Send + Sync {
     /// Dispatches one physical flush together, sharing routing refreshes across its writes,
     /// and reports the progress of each of the `inputs` requests that own the writes.
+    ///
+    /// Returns exactly `inputs` entries indexed by owner, with `WriteProgress::default()` for
+    /// an owner that has no writes; the caller indexes the result by owner.
     async fn dispatch_tracked(
         &self,
         requests: Vec<TrackedWrite>,
