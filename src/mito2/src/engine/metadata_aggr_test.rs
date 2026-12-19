@@ -100,6 +100,7 @@ fn count_context() -> SessionContext {
         index + 1,
         Arc::new(PartialStatAggrRule::new(classify_builtin_stat_aggr)),
     );
+    rules.insert(index + 2, Arc::new(table::table::scan::TermSelectionRule));
     let state = datafusion::execution::session_state::SessionStateBuilder::new()
         .with_default_features()
         .with_physical_optimizer_rules(rules)
@@ -4027,4 +4028,206 @@ async fn test_metadata_aggr_counts_term_postings() {
         proven_rows += decision.rows(file).await.unwrap().len();
     }
     assert_eq!(proven_rows, 6);
+}
+
+/// A file whose postings fail to read once is left to the residual part for
+/// the whole scan, even if a later read would succeed, so the parts never
+/// both read it or both skip it.
+#[tokio::test]
+async fn test_term_selection_keeps_failed_file_residual() {
+    use api::v1::value::ValueData;
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::{ColumnSchema, FulltextBackend, FulltextOptions};
+    use object_store::layers::mock;
+
+    use crate::test_util::{build_rows, flush_region, put_rows, rows_schema};
+
+    struct FailingReader;
+    impl mock::Read for FailingReader {
+        async fn read(
+            &self,
+            _: mock::BytesRange,
+        ) -> object_store::Result<(mock::RpRead, object_store::Buffer)> {
+            Err(mock::Error::new(mock::ErrorKind::Unexpected, "injected"))
+        }
+
+        async fn open(
+            &self,
+            _: mock::BytesRange,
+        ) -> object_store::Result<(mock::RpRead, Box<dyn mock::ReadStreamDyn>)> {
+            Err(mock::Error::new(mock::ErrorKind::Unexpected, "injected"))
+        }
+    }
+
+    // The next read of this file's index fails; later reads succeed.
+    let fail_next: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let armed = fail_next.clone();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            let mut armed = armed.lock().unwrap();
+            if path.ends_with(".puffin")
+                && armed
+                    .as_ref()
+                    .is_some_and(|file_id| path.contains(file_id.as_str()))
+            {
+                *armed = None;
+                return Box::new(FailingReader);
+            }
+            inner
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(layer);
+    let listener = Arc::new(crate::engine::listener::IndexBuildListener::default());
+    let config = MitoConfig {
+        experimental_metadata_aggr: true,
+        ..crate::engine::index_build_test::async_build_mode_config(true)
+    };
+    let engine = env
+        .create_engine_with(config, None, Some(listener.clone()), None)
+        .await;
+    let region_id = RegionId::new(1, 1);
+    env.get_schema_metadata_manager()
+        .register_region_table_info(
+            region_id.table_id(),
+            "term_select",
+            "greptime",
+            "public",
+            None,
+            env.get_kv_backend(),
+        )
+        .await;
+    let mut request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .build();
+    request.column_metadatas[1].column_schema =
+        ColumnSchema::new("field_0", ConcreteDataType::string_datatype(), true);
+    request.column_metadatas[1]
+        .column_schema
+        .set_fulltext_options(&FulltextOptions {
+            enable: true,
+            backend: FulltextBackend::Tantivy,
+            ..Default::default()
+        })
+        .unwrap();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let texts = [
+        "error one",
+        "fine",
+        "error two",
+        "Error three",
+        "ok",
+        "error",
+    ];
+    for (start, end) in [(0, 3), (3, 6)] {
+        let mut rows = build_rows(start, end);
+        for (row, text) in rows.iter_mut().zip(&texts[start..end]) {
+            row.values[1] = api::v1::Value {
+                value_data: Some(ValueData::StringValue(text.to_string())),
+            };
+        }
+        put_rows(
+            &engine,
+            region_id,
+            api::v1::Rows {
+                schema: schema.clone(),
+                rows,
+            },
+        )
+        .await;
+        flush_region(&engine, region_id, None).await;
+    }
+    listener.wait_finish(2).await;
+
+    let region = engine.get_region(region_id).unwrap();
+    let mut files: Vec<_> = region
+        .version()
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files())
+        .cloned()
+        .collect();
+    files.sort_by_key(|file| file.time_range().0);
+    let failed = files[0].file_id().file_id().to_string();
+    let term = matches_term_udf().call(vec![
+        datafusion::functions::string::lower().call(vec![col("field_0")]),
+        lit("error"),
+    ]);
+    let metadata = region.version().metadata.clone();
+    let request = ScanRequest {
+        filters: vec![term],
+        projection: Some(vec![
+            metadata.column_index_by_name("field_0").unwrap(),
+            metadata.column_index_by_name("ts").unwrap(),
+        ]),
+        select_term_rows: true,
+        ..Default::default()
+    };
+    let scan_region = || {
+        // A cold cache so every decision reads the index files.
+        let cache = Arc::new(
+            crate::cache::CacheManager::builder()
+                .index_metadata_size(1 << 20)
+                .index_content_size(1 << 20)
+                .index_content_page_size(64)
+                .puffin_metadata_size(1 << 20)
+                .build(),
+        );
+        crate::read::scan_region::ScanRegion::new(
+            region.version(),
+            region.access_layer.clone(),
+            request.clone(),
+            crate::cache::CacheStrategy::EnableAll(cache),
+        )
+        .with_experimental_metadata_aggr(true)
+    };
+
+    let input = scan_region().scan_input().await.unwrap();
+    let selection = input.term_selection.unwrap();
+    let Some(crate::read::scan_region::aggr::TermRole::Proven(decision)) =
+        &selection.proven.term_role
+    else {
+        unreachable!()
+    };
+    *fail_next.lock().unwrap() = Some(failed.clone());
+    assert!(decision.rows(&files[0]).await.is_none());
+    assert!(fail_next.lock().unwrap().is_none());
+    assert_eq!(decision.rows(&files[1]).await.unwrap().len(), 2);
+    // The index reads now, but the decision stands.
+    assert!(decision.rows(&files[0]).await.is_none());
+
+    *fail_next.lock().unwrap() = Some(failed);
+    let scanner = scan_region().region_scanner().await.unwrap();
+    let plan = Arc::new(RegionScanExec::new(scanner, request.clone(), None).unwrap());
+    let ctx = count_context();
+    ctx.register_table("t", Arc::new(CountTable { plan }))
+        .unwrap();
+    let plan = ctx
+        .sql("SELECT ts FROM t WHERE matches_term(lower(field_0), 'error') ORDER BY ts")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let text = displayable(plan.as_ref()).indent(true).to_string();
+    assert!(text.contains("UnionExec"), "{text}");
+    let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+    assert!(fail_next.lock().unwrap().is_none());
+    let ts: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| {
+            (0..batch.num_rows())
+                .map(|row| ScalarValue::try_from_array(batch.column(0), row).unwrap())
+        })
+        .collect();
+    let expected: Vec<_> = [0, 2, 3, 5]
+        .into_iter()
+        .map(|i| ScalarValue::TimestampMillisecond(Some(i * 1000), None))
+        .collect();
+    assert_eq!(ts, expected);
 }
