@@ -368,9 +368,10 @@ impl TableCopyMemory {
             .and_then(|bytes| bytes.checked_add(1024))
             .ok_or_else(|| bad_copy_data("COPY decode memory estimate overflow"))?
             as u64;
-        let guard = limiter.admit_stream(fixed_bytes).await.map_err(|error| {
-            convert_err(crate::prom_remote_write::map_memory_acquire_timeout(error))
-        })?;
+        let guard = limiter
+            .admit_stream(fixed_bytes)
+            .await
+            .map_err(convert_err)?;
         Ok(Self {
             limiter,
             guard,
@@ -432,9 +433,7 @@ impl TableCopyMemory {
                 .acquire_additional_with_policy(uncovered, self.limiter.policy())
                 .await
                 .context(crate::error::MemoryLimitExceededSnafu)
-                .map_err(|error| {
-                    convert_err(crate::prom_remote_write::map_memory_acquire_timeout(error))
-                })?;
+                .map_err(convert_err)?;
         }
         Ok(())
     }
@@ -660,9 +659,7 @@ impl CopyInState {
             .limiter
             .acquire(data.len() as u64)
             .await
-            .map_err(|error| {
-                convert_err(crate::prom_remote_write::map_memory_acquire_timeout(error))
-            })?;
+            .map_err(convert_err)?;
         while !data.is_empty() {
             let Payload::Table {
                 parser,
@@ -1471,9 +1468,11 @@ impl CopyHandler for PostgresServerHandlerInner {
                 self.memory_limiter
                     .check_request_fits(uncovered, state.granted_bytes())
                     .map_err(convert_err)?;
-                let memory_guard = self.memory_limiter.acquire(uncovered).await.map_err(|e| {
-                    convert_err(crate::prom_remote_write::map_memory_acquire_timeout(e))
-                })?;
+                let memory_guard = self
+                    .memory_limiter
+                    .acquire(uncovered)
+                    .await
+                    .map_err(convert_err)?;
                 state.feed(&copy_data.data)?;
                 state.charge_chunk(memory_guard, buffered_after);
             } else {
@@ -1835,7 +1834,8 @@ mod tests {
                     drop(copy);
                 } else {
                     resume.send(limiter.limit_bytes() - held + 1).unwrap();
-                    assert_eq!(copy.await.unwrap_err().code().to_string(), "54000");
+                    // Held plus requested bytes exceed the whole limit: an oversized request.
+                    assert_eq!(copy.await.unwrap_err().code().to_string(), "22023");
                 }
                 assert_eq!(limiter.used_bytes(), 0);
                 assert_eq!(ctx.held_memory_bytes(), 0);

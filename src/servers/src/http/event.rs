@@ -44,7 +44,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Deserializer, Map, Value as JsonValue, json};
 use servers_api::error::{
     Error, InvalidParameterSnafu, OtherSnafu, ParseJsonSnafu, PipelineSnafu, Result,
-    status_code_to_http_status,
+    error_to_http_status,
 };
 use session::context::{Channel, QueryContext, QueryContextRef};
 use simd_json::Buffers;
@@ -588,7 +588,7 @@ fn add_step_info_for_pipeline_dryrun_error(step_msg: &str, e: Error) -> Response
         "error": format!("{}: {}", step_msg,e.output_msg()),
     }));
 
-    (status_code_to_http_status(&e.status_code()), body).into_response()
+    (error_to_http_status(&e), body).into_response()
 }
 
 /// Parse the data with given content type
