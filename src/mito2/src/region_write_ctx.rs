@@ -12,12 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::mem;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use api::v1::{BulkWalEntry, Mutation, OpType, Rows, WalEntry, WriteHint};
+use common_runtime::JoinHandle;
 use datatypes::arrow::datatypes::SchemaRef;
 use futures::future::join_all;
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -28,8 +29,9 @@ use store_api::metadata::RegionMetadataRef;
 use store_api::storage::{RegionId, SequenceNumber};
 
 use crate::error::{Error, Result, UnexpectedSnafu, WriteGroupSnafu};
-use crate::memtable::KeyValues;
 use crate::memtable::bulk::part::BulkPart;
+use crate::memtable::time_partition::PreparedWrite;
+use crate::memtable::{KeyValues, MemtableId, MemtableRef};
 use crate::metrics;
 use crate::region::MitoRegionRef;
 use crate::region::version::{VersionControlData, VersionControlRef, VersionRef};
@@ -365,8 +367,8 @@ impl RegionWriteCtx {
     ///
     /// Such a memtable may merge the parts it holds at any time. A merge of the writes before and
     /// after a missing one gives their row the later sequence, which hides what the missing write
-    /// sets. So the writes are prepared concurrently, and each memtable takes its parts in sequence
-    /// order.
+    /// sets. So the writes are prepared concurrently, and a [PartInstaller] gives each memtable its
+    /// parts in sequence order.
     async fn write_in_sequence_order(&mut self, bulk_schema: &SchemaRef) {
         let mutable_memtable = &self.version.memtables.mutable;
         let has_bulk_parts = !self.bulk_parts.is_empty();
@@ -376,7 +378,6 @@ impl RegionWriteCtx {
                 .start_timer()
         });
 
-        // Each write has its sequence, its notifier and the rows to count once it is installed.
         let mut writes = Vec::new();
         for (notify, kvs) in take_key_values(
             &self.version.metadata,
@@ -384,68 +385,103 @@ impl RegionWriteCtx {
             &mut self.wal_notifiers,
             &mut self.memtable_mutations,
         ) {
-            let sequence = kvs.mutation.sequence;
-            let (mutable, bulk_schema) = (mutable_memtable.clone(), bulk_schema.clone());
-            let task = common_runtime::spawn_blocking_global(move || {
-                mutable.partitions().prepare_write(&kvs, &bulk_schema)
-            });
-            writes.push((sequence, notify, 0, task));
+            writes.push((kvs.mutation.sequence, notify, WriteData::Mutation(kvs)));
         }
         for (part, notify) in self.bulk_parts.drain(..).zip(&mut self.bulk_notifiers) {
-            let (sequence, num_rows) = (part.sequence, part.num_rows());
-            let (mutable, bulk_schema) = (mutable_memtable.clone(), bulk_schema.clone());
-            let task = common_runtime::spawn_blocking_global(move || {
-                mutable.partitions().prepare_write_bulk(part, &bulk_schema)
-            });
-            writes.push((sequence, notify, num_rows, task));
+            writes.push((part.sequence, notify, WriteData::Bulk(part)));
         }
         writes.sort_by_key(|(sequence, ..)| *sequence);
-
-        // Wait for all tasks before a panic spreads, so none outlives this write.
-        let prepared = writes
-            .into_iter()
-            .map(|(_, notify, num_rows, task)| async move { (notify, num_rows, task.await) });
-
-        let mut waiting = Vec::new();
-        // The parts of each memtable with the indices of their writes in `waiting`.
-        let mut parts_by_memtable: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        for (notify, num_rows, result) in join_all(prepared).await {
-            match result.unwrap() {
-                Ok(parts) => {
-                    for (memtable, part) in parts {
-                        let parts = parts_by_memtable.entry(memtable.id()).or_default();
-                        parts.push((waiting.len(), memtable, part));
-                    }
-                    waiting.push((notify, num_rows, None));
-                }
-                Err(err) => notify.err = Some(Arc::new(err)),
-            }
-        }
 
         #[cfg(test)]
         if has_bulk_parts {
             test_hooks::pause_before_bulk_install(self.region_id, &self.version_control).await;
         }
-        let tasks = parts_by_memtable.into_values().map(|parts| {
-            common_runtime::spawn_blocking_global(move || {
-                parts
-                    .into_iter()
-                    .map(|(i, memtable, part)| (i, memtable.write_bulk(part)))
-                    .collect::<Vec<_>>()
-            })
-        });
-        for results in join_all(tasks).await {
-            for (i, result) in results.unwrap() {
-                if let Err(err) = result {
-                    waiting[i].2 = Some(Arc::new(err));
+
+        // JSON2 columns take their type from the rows, so each write converts them on its own.
+        let columns = &self.version.metadata.column_metadatas;
+        let can_share = !columns
+            .iter()
+            .any(|column| column.column_schema.data_type.is_json2());
+        let is_small = |data: &WriteData| {
+            can_share && matches!(data, WriteData::Mutation(kvs) if kvs.num_rows() < FULL_PART_ROWS)
+        };
+        let num_small_rows = writes
+            .iter()
+            .filter(|(_, _, data)| is_small(data))
+            .map(|(_, _, data)| data.num_rows())
+            .sum();
+        let shared_rows = shared_part_rows(num_small_rows);
+
+        let installer = Arc::new(PartInstaller::default());
+        // Each task has the notifiers of its writes with the rows to count once they are installed.
+        let mut tasks = Vec::new();
+        let mut writes = writes.into_iter().peekable();
+        while let Some((_, notify, data)) = writes.next() {
+            let small = is_small(&data);
+            let mutable = mutable_memtable.clone();
+            let bulk_schema = bulk_schema.clone();
+            let (installer, task_id) = (installer.clone(), tasks.len());
+            match data {
+                WriteData::Mutation(kvs) => {
+                    let mut notifiers = vec![(notify, 0)];
+                    let mut num_rows = kvs.num_rows();
+                    let mut mutations = vec![kvs];
+                    while small
+                        && num_rows < shared_rows
+                        && let Some((_, notify, WriteData::Mutation(kvs))) =
+                            writes.next_if(|(_, _, data)| is_small(data))
+                    {
+                        num_rows += kvs.num_rows();
+                        notifiers.push((notify, 0));
+                        mutations.push(kvs);
+                    }
+                    let task = common_runtime::spawn_blocking_global(move || {
+                        let partitions = mutable.partitions();
+                        installer
+                            .install(task_id, partitions.prepare_writes(&mutations, &bulk_schema))
+                    });
+                    tasks.push((notifiers, task));
+                }
+                WriteData::Bulk(part) => {
+                    let notifiers = vec![(notify, part.num_rows())];
+                    let task = common_runtime::spawn_blocking_global(move || {
+                        let parts = mutable.partitions().prepare_write_bulk(part, &bulk_schema);
+                        installer.install(task_id, vec![(1, parts)])
+                    });
+                    tasks.push((notifiers, task));
                 }
             }
         }
-        for (notify, num_rows, err) in waiting {
-            if err.is_none() {
-                self.put_num += num_rows;
-            } else {
-                notify.err = err;
+
+        // Wait for all tasks before a panic spreads, so none outlives this write.
+        let tasks = tasks
+            .into_iter()
+            .map(|(notifiers, task)| async move { (notifiers, task.await) });
+        let tasks = join_all(tasks).await;
+        let mut helpers = Vec::new();
+        loop {
+            // A helper may have started another one.
+            let next = installer.take_helpers();
+            if next.is_empty() {
+                break;
+            }
+            helpers.extend(join_all(next).await);
+        }
+        for helper in helpers {
+            helper.unwrap();
+        }
+        let errors = installer.take_errors();
+        for (task_id, (notifiers, runs)) in tasks.into_iter().enumerate() {
+            let mut notifiers = notifiers.into_iter();
+            for (run, num_writes) in runs.unwrap().into_iter().enumerate() {
+                let err = errors.get(&(task_id, run));
+                for (notify, num_rows) in notifiers.by_ref().take(num_writes) {
+                    if err.is_none() {
+                        self.put_num += num_rows;
+                    } else {
+                        notify.err = err.cloned();
+                    }
+                }
             }
         }
     }
@@ -594,6 +630,178 @@ impl RegionWriteCtx {
     }
 }
 
+/// The memtable buffers parts with fewer rows than this and sorts their rows again later.
+const MIN_PART_ROWS: usize = 1024;
+/// The rows that a memtable buffers before it sorts them into one part.
+const FULL_PART_ROWS: usize = 4096;
+/// The number of parts to convert at the same time.
+const SHARED_PARTS: usize = 8;
+/// More parts with fewer rows than this cost more than they save.
+const MIN_SHARED_ROWS: usize = 256;
+
+/// Returns the rows after which a part that small mutations share takes no more of them, when
+/// these mutations have `num_rows` rows in total.
+fn shared_part_rows(num_rows: usize) -> usize {
+    let rows = num_rows / SHARED_PARTS;
+    if num_rows < FULL_PART_ROWS {
+        // The memtable buffers the rows in any case.
+        rows.max(MIN_SHARED_ROWS)
+    } else {
+        // Sorts the rows once, in parts that the memtable does not buffer.
+        rows.clamp(MIN_PART_ROWS, FULL_PART_ROWS)
+    }
+}
+
+/// Identifies writes that share their parts: a task, and the position of the writes in it.
+type RunId = (usize, usize);
+/// A part of a run and the memtable that takes it.
+type RunPart = (RunId, MemtableRef, BulkPart);
+
+/// Installs the parts of concurrent tasks into each memtable in the order of the tasks.
+///
+/// No task waits for another. A task that completes the next parts in order also installs those of
+/// later tasks that are ready. It starts helpers if it leaves many rows for other memtables.
+#[derive(Default)]
+struct PartInstaller {
+    state: Mutex<InstallerState>,
+}
+
+#[derive(Default)]
+struct InstallerState {
+    /// Parts of the tasks that are ahead of an earlier one, by task.
+    early: BTreeMap<usize, Vec<RunPart>>,
+    /// The first task that is not prepared yet.
+    next_task: usize,
+    /// Parts to install, in order.
+    ready: BTreeMap<MemtableId, MemtableQueue>,
+    errors: HashMap<RunId, Arc<Error>>,
+    /// Tasks that only install parts.
+    helpers: Vec<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct MemtableQueue {
+    parts: VecDeque<RunPart>,
+    /// Whether a task is installing parts into the memtable.
+    busy: bool,
+}
+
+impl MemtableQueue {
+    fn num_rows(&self) -> usize {
+        self.parts.iter().map(|(_, _, part)| part.num_rows()).sum()
+    }
+}
+
+impl PartInstaller {
+    /// Takes the prepared runs of a task, with the number of writes in each, and installs what is
+    /// ready. Returns the number of writes in each run.
+    fn install(
+        self: &Arc<Self>,
+        task_id: usize,
+        runs: Vec<(usize, Result<PreparedWrite>)>,
+    ) -> Vec<usize> {
+        let mut num_writes = Vec::with_capacity(runs.len());
+        let mut prepared = Vec::new();
+        let mut state = self.state.lock().unwrap();
+        for (run, (n, parts)) in runs.into_iter().enumerate() {
+            num_writes.push(n);
+            let id = (task_id, run);
+            match parts {
+                Ok(parts) => prepared.extend(
+                    parts
+                        .into_iter()
+                        .map(|(memtable, part)| (id, memtable, part)),
+                ),
+                Err(err) => {
+                    state.errors.insert(id, Arc::new(err));
+                }
+            }
+        }
+        state.add(task_id, prepared);
+        drop(state);
+        self.install_ready();
+        num_writes
+    }
+
+    /// Installs parts until no memtable has any that another task does not take care of.
+    fn install_ready(self: &Arc<Self>) {
+        let mut state = self.state.lock().unwrap();
+        while let Some((memtable_id, parts)) = state.take_ready() {
+            // The memtable may sort this many rows, so do not let the next memtable wait.
+            if state
+                .idle_queues()
+                .any(|(_, queue)| queue.num_rows() >= MIN_PART_ROWS)
+            {
+                let installer = self.clone();
+                let helper =
+                    common_runtime::spawn_blocking_global(move || installer.install_ready());
+                state.helpers.push(helper);
+            }
+            drop(state);
+            let mut errors = Vec::new();
+            for (id, memtable, part) in parts {
+                if let Err(err) = memtable.write_bulk(part) {
+                    errors.push((id, Arc::new(err)));
+                }
+            }
+            state = self.state.lock().unwrap();
+            state.errors.extend(errors);
+            state.ready.get_mut(&memtable_id).unwrap().busy = false;
+        }
+    }
+
+    fn take_helpers(&self) -> Vec<JoinHandle<()>> {
+        mem::take(&mut self.state.lock().unwrap().helpers)
+    }
+
+    fn take_errors(&self) -> HashMap<RunId, Arc<Error>> {
+        mem::take(&mut self.state.lock().unwrap().errors)
+    }
+}
+
+impl InstallerState {
+    /// Adds the parts of a task, and queues the parts of the tasks that are next in order.
+    fn add(&mut self, task_id: usize, parts: Vec<RunPart>) {
+        self.early.insert(task_id, parts);
+        while let Some(parts) = self.early.remove(&self.next_task) {
+            self.next_task += 1;
+            for part in parts {
+                let queue = self.ready.entry(part.1.id()).or_default();
+                queue.parts.push_back(part);
+            }
+        }
+    }
+
+    /// Takes the parts of a memtable into which no other task is installing parts.
+    fn take_ready(&mut self) -> Option<(MemtableId, VecDeque<RunPart>)> {
+        let (id, queue) = self.idle_queues().next()?;
+        queue.busy = true;
+        Some((*id, mem::take(&mut queue.parts)))
+    }
+
+    /// Returns the queues with parts that no task is installing.
+    fn idle_queues(&mut self) -> impl Iterator<Item = (&MemtableId, &mut MemtableQueue)> {
+        self.ready
+            .iter_mut()
+            .filter(|(_, queue)| !queue.busy && !queue.parts.is_empty())
+    }
+}
+
+/// Data of a write.
+enum WriteData {
+    Mutation(KeyValues),
+    Bulk(BulkPart),
+}
+
+impl WriteData {
+    fn num_rows(&self) -> usize {
+        match self {
+            WriteData::Mutation(kvs) => kvs.num_rows(),
+            WriteData::Bulk(part) => part.num_rows(),
+        }
+    }
+}
+
 /// Takes the mutations that have rows out of a context, with their notifiers. The notifiers stay
 /// in the context until all writes complete.
 fn take_key_values<'a>(
@@ -738,9 +946,13 @@ pub(crate) mod test_hooks {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
+    use api::helper::encode_json_value;
+    use api::v1::value::ValueData;
+    use api::v1::{Row, SemanticType};
     use common_recordbatch::DfRecordBatch;
     use datatypes::arrow::array::{
         ArrayRef, AsArray, Float64Array, Int64Array, StringArray, TimestampMillisecondArray,
@@ -749,10 +961,17 @@ mod tests {
     use datatypes::arrow::datatypes::{
         DataType, Field, Float64Type, Schema, TimestampMillisecondType,
     };
+    use datatypes::data_type::ConcreteDataType;
+    use datatypes::extension::json::Json2ExtensionType;
+    use datatypes::json::value::JsonValue;
+    use datatypes::schema::ColumnSchema;
+    use datatypes::types::json_type::{JsonNativeType, JsonObjectType};
     use mito_codec::key_values::KeyValue;
     use prost::Message;
     use rstest::rstest;
+    use serde_json::json;
     use store_api::logstore::provider::Provider;
+    use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
     use store_api::storage::ColumnId;
     use tokio::sync::oneshot;
 
@@ -768,7 +987,9 @@ mod tests {
     };
     use crate::region::options::MergeMode;
     use crate::region::version::{VersionBuilder, VersionControl};
-    use crate::test_util::memtable_util::{build_key_values_with_ts_seq_values, metadata_for_test};
+    use crate::test_util::memtable_util::{
+        build_key_values_with_ts_seq_values, metadata_for_test, region_metadata_to_row_schema,
+    };
     use crate::test_util::version_util::VersionControlBuilder;
 
     #[test]
@@ -1359,8 +1580,26 @@ mod tests {
         held: Option<(PartId, usize)>,
         refused: Vec<PartId>,
         panics: Option<PartId>,
+        /// The number of parts being installed.
+        running: AtomicUsize,
         /// Parts in the order in which they were installed.
         installed: Mutex<Vec<PartId>>,
+    }
+
+    /// Counts a part as being installed until it drops, also during a panic.
+    struct Running<'a>(&'a AtomicUsize);
+
+    impl<'a> Running<'a> {
+        fn start(running: &'a AtomicUsize) -> Self {
+            running.fetch_add(1, Ordering::Relaxed);
+            Self(running)
+        }
+    }
+
+    impl Drop for Running<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     /// A `last_non_null` bulk memtable that merges its parts during a write once it has two.
@@ -1382,13 +1621,20 @@ mod tests {
 
         fn write_bulk(&self, part: BulkPart) -> Result<()> {
             let (probe, id) = (&self.1, (part.min_sequence, part.min_timestamp));
+            let _running = Running::start(&probe.running);
             if let Some((_, others)) = probe.held.filter(|(held, _)| *held == id) {
                 let start = Instant::now();
                 while probe.installed.lock().unwrap().len() < others && start.elapsed() < MAX_HOLD {
                     std::thread::sleep(Duration::from_millis(1));
                 }
             }
-            assert_ne!(Some(id), probe.panics);
+            if probe.panics == Some(id) {
+                let start = Instant::now();
+                while probe.running.load(Ordering::Relaxed) < 2 && start.elapsed() < MAX_HOLD {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                panic!("part {id:?} panics");
+            }
             if probe.refused.contains(&id) {
                 return UnexpectedSnafu { reason: "refused" }.fail();
             }
@@ -1467,7 +1713,10 @@ mod tests {
 
     impl ProbedRegion {
         fn new(probe: Probe) -> Self {
-            let metadata = metadata_for_test();
+            Self::with_metadata(probe, metadata_for_test())
+        }
+
+        fn with_metadata(probe: Probe, metadata: RegionMetadataRef) -> Self {
             let region_id = metadata.region_id;
             let probe = Arc::new(probe);
             let mutable = TimePartitions::new(
@@ -1572,8 +1821,13 @@ mod tests {
             held: Some(((1 + num_rows as u64, 0), 3 * num_rows - 1)),
             ..Default::default()
         });
-        for value in [Some(1.0), Some(2.0), None] {
-            region.push(Via::Wal, timestamps, value);
+        // The bulk part keeps the two mutations from sharing a part.
+        for (via, value) in [
+            (Via::Wal, Some(1.0)),
+            (Via::Bulk, Some(2.0)),
+            (Via::Wal, None),
+        ] {
+            region.push(via, timestamps, value);
         }
         assert_eq!(vec![Some(num_rows); 3], region.write().await);
         let expected: Vec<_> = timestamps.iter().map(|ts| (*ts, 2.0)).collect();
@@ -1596,10 +1850,128 @@ mod tests {
             region.push(via, &[0], value);
         }
         assert_eq!(vec![Some(1); 8], region.write().await);
-        let expected: Vec<_> = (1..=8).map(|sequence| (sequence, 0)).collect();
+        // The mutations between two bulk parts share a part.
+        let expected: Vec<_> = [1, 2, 3, 6, 7, 8].map(|sequence| (sequence, 0)).into();
         assert_eq!(expected, *region.probe.installed.lock().unwrap());
         assert_eq!(vec![(0, 4.0)], region.rows());
         assert_eq!(8, region.ctx.put_num);
+    }
+
+    #[test]
+    fn test_shared_part_rows() {
+        let rows = [0, 800, 4000, 4096, 8000, 16000, 64000].map(shared_part_rows);
+        assert_eq!([256, 256, 500, 1024, 1024, 2000, 4096], rows);
+    }
+
+    #[tokio::test]
+    async fn test_small_mutations_share_a_part() {
+        let mut region = ProbedRegion::new(Probe {
+            refused: vec![(9097, 0)],
+            ..Default::default()
+        });
+        // Two writes fill a part, a large write has its own.
+        for num_rows in [1000, 1000, 1000, 1000, 1000, 4096, 1, 1] {
+            region.push(Via::Wal, &vec![0; num_rows], Some(1.0));
+        }
+        let mut expected = vec![Some(1000); 5];
+        expected.extend([Some(4096), None, None]);
+        assert_eq!(expected, region.write().await);
+        assert_eq!(
+            vec![(1, 0), (2001, 0), (4001, 0), (5001, 0)],
+            *region.probe.installed.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_shared_part_spans_distant_timestamps() {
+        let mut region = ProbedRegion::new(Probe::default());
+        for day in [0, 90, 0, 90] {
+            region.push(Via::Wal, &[day * DAY; 100], Some(1.0));
+        }
+        // This timestamp has no valid time partition.
+        region.push(Via::Wal, &[i64::MAX], Some(1.0));
+        let mut expected = vec![Some(100); 4];
+        expected.push(None);
+        assert_eq!(expected, region.write().await);
+        let memtables = region.ctx.version.memtables.list_memtables();
+        let num_rows: Vec<_> = memtables.iter().map(|m| m.stats().num_rows).collect();
+        assert_eq!(vec![200, 200], num_rows);
+    }
+
+    #[tokio::test]
+    async fn test_full_shared_part_takes_no_more_writes() {
+        let mut region = ProbedRegion::new(Probe::default());
+        for _ in 0..3 {
+            region.push(Via::Wal, &[0], Some(1.0));
+            let mutation = region.ctx.wal_entry.mutations.last_mut().unwrap();
+            let key = &mut mutation.rows.as_mut().unwrap().rows[0].values[0];
+            key.value_data = Some(ValueData::StringValue("a".repeat(5 << 20)));
+        }
+        assert_eq!(vec![Some(1); 3], region.write().await);
+        assert_eq!(
+            vec![(1, 0), (3, 0)],
+            *region.probe.installed.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_json2_writes_do_not_share_a_part() {
+        let json_type = ConcreteDataType::json2(JsonNativeType::Object(JsonObjectType::new()));
+        let mut json_column = ColumnSchema::new("data", json_type, true);
+        json_column.with_extension_type(&Json2ExtensionType::new(Arc::default()));
+        let ts_type = ConcreteDataType::timestamp_millisecond_datatype();
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1, 1));
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new("ts", ts_type, false),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 0,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: json_column,
+                semantic_type: SemanticType::Field,
+                column_id: 1,
+            })
+            .primary_key(vec![]);
+        let metadata = Arc::new(builder.build().unwrap());
+        let mut region = ProbedRegion::with_metadata(Probe::default(), metadata.clone());
+        for value in [json!({"id": 1}), json!({"id": "one"})] {
+            let values = [
+                ValueData::TimestampMillisecondValue(0),
+                ValueData::JsonValue(encode_json_value(JsonValue::from(value))),
+            ];
+            let values = values.map(|v| api::v1::Value {
+                value_data: Some(v),
+            });
+            let rows = Rows {
+                schema: region_metadata_to_row_schema(&metadata),
+                rows: vec![Row {
+                    values: values.into(),
+                }],
+            };
+            let (tx, rx) = oneshot::channel();
+            region.waiters.push(rx);
+            let (put, tx) = (OpType::Put as i32, OptionOutputTx::from(tx));
+            region
+                .ctx
+                .push_mutation(put, Some(rows), None, tx, None, false);
+        }
+        assert_eq!(vec![Some(1); 2], region.write().await);
+        assert_eq!(
+            vec![(1, 0), (2, 0)],
+            *region.probe.installed.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_shared_parts_grow_with_the_batch() {
+        let mut region = ProbedRegion::new(Probe::default());
+        for _ in 0..40 {
+            region.push(Via::Wal, &[0; 1000], Some(1.0));
+        }
+        assert_eq!(vec![Some(1000); 40], region.write().await);
+        let expected: Vec<_> = (0..8).map(|i| (1 + i * 5000, 0)).collect();
+        assert_eq!(expected, *region.probe.installed.lock().unwrap());
     }
 
     #[tokio::test]
@@ -1635,23 +2007,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_panic_waits_for_other_memtables_and_fails_the_writes() {
+    async fn test_memtables_take_many_rows_at_the_same_time() {
         let mut region = ProbedRegion::new(Probe {
-            panics: Some((1, 0)),
-            // Keeps the other memtable busy when the panic happens.
-            held: Some(((1, DAY), usize::MAX)),
+            // The part in the first memtable waits for the one in the second memtable.
+            held: Some(((1, 0), 1)),
             ..Default::default()
         });
-        for via in [Via::Wal, Via::Wal, Via::Bulk] {
-            region.push(via, &[0, DAY], Some(1.0));
+        region.push(Via::Wal, &[0, DAY].repeat(2048), Some(1.0));
+        region.push(Via::Wal, &[0], Some(1.0));
+        assert_eq!(vec![Some(4096), Some(1)], region.write().await);
+        assert_eq!(
+            vec![(1, DAY), (1, 0), (4097, 0)],
+            *region.probe.installed.lock().unwrap()
+        );
+    }
+
+    /// A task panics in one memtable while another task is busy in the other one.
+    #[rstest]
+    // The other writes take longer to prepare, so their tasks find the first memtable taken.
+    #[case::in_the_first_task((1, 0), (1, DAY), 1, 8)]
+    #[case::in_a_helper((1, DAY), (1, 0), 2048, 0)]
+    #[tokio::test]
+    async fn test_panic_waits_for_other_parts_and_fails_the_writes(
+        #[case] panics: PartId,
+        #[case] held: PartId,
+        #[case] rows_per_day: usize,
+        #[case] num_bulk_parts: usize,
+    ) {
+        let mut region = ProbedRegion::new(Probe {
+            held: Some((held, usize::MAX)),
+            panics: Some(panics),
+            ..Default::default()
+        });
+        region.push(Via::Wal, &[0, DAY].repeat(rows_per_day), Some(1.0));
+        region.push(Via::SkipWal, &[0], Some(1.0));
+        for _ in 0..num_bulk_parts {
+            region.push(Via::Bulk, &[0, DAY].repeat(1000), Some(1.0));
         }
         let mut ctx = region.ctx;
         let write = tokio::spawn(async move { ctx.write_memtables().await });
         assert!(write.await.unwrap_err().is_panic());
-        assert_eq!(
-            vec![(1, DAY), (3, DAY), (5, DAY)],
-            *region.probe.installed.lock().unwrap()
-        );
+        assert_eq!(0, region.probe.running.load(Ordering::Relaxed));
         for waiter in region.waiters {
             assert!(waiter.await.unwrap().is_err());
         }

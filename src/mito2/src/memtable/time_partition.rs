@@ -15,6 +15,7 @@
 //! Partitions memtables by time.
 
 use std::collections::{HashMap, HashSet};
+use std::slice;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -73,6 +74,9 @@ impl TimePartition {
         )
     }
 }
+
+/// Writes are converted into one part until they take this many bytes.
+const MAX_CONVERT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Parts of a write, split by time partition, with the memtables that take them.
 pub(crate) type PreparedWrite = SmallVec<[(MemtableRef, BulkPart); 2]>;
@@ -244,7 +248,7 @@ impl TimePartitions {
     /// It creates new partitions if necessary.
     pub fn write(&self, kvs: &KeyValues) -> Result<()> {
         if let Some(bulk_schema) = &self.bulk_schema {
-            let part = self.convert_key_values(kvs, bulk_schema)?;
+            let (_, part) = self.convert_key_values(slice::from_ref(kvs), bulk_schema)?;
             return self.split_bulk_part(part, |memtable, part| memtable.write_bulk(part));
         }
 
@@ -293,13 +297,37 @@ impl TimePartitions {
         self.bulk_schema.as_ref()
     }
 
-    /// Converts key values to `bulk_schema` and splits them by time partition.
-    pub(crate) fn prepare_write(
+    /// Converts writes with consecutive sequences to `bulk_schema` and splits them by time
+    /// partition. Returns the result of each run of writes that share their parts, with the
+    /// number of writes in it. Only a write that fails on its own gets an error.
+    pub(crate) fn prepare_writes(
         &self,
-        kvs: &KeyValues,
+        mut writes: &[KeyValues],
         bulk_schema: &SchemaRef,
-    ) -> Result<PreparedWrite> {
-        self.collect_parts(self.convert_key_values(kvs, bulk_schema)?)
+    ) -> Vec<(usize, Result<PreparedWrite>)> {
+        let mut prepared = Vec::new();
+        while !writes.is_empty() {
+            let result = self
+                .convert_key_values(writes, bulk_schema)
+                .and_then(|(num_writes, part)| Ok((num_writes, self.collect_parts(part)?)));
+            match result {
+                Ok((num_writes, parts)) => {
+                    prepared.push((num_writes, Ok(parts)));
+                    writes = &writes[num_writes..];
+                }
+                // Finds out which write is at fault.
+                Err(_) if writes.len() > 1 => {
+                    let writes = writes.chunks(1);
+                    prepared.extend(writes.flat_map(|w| self.prepare_writes(w, bulk_schema)));
+                    break;
+                }
+                Err(err) => {
+                    prepared.push((1, Err(err)));
+                    break;
+                }
+            }
+        }
+        prepared
     }
 
     /// Converts a bulk part to `bulk_schema` and splits it by time partition.
@@ -314,17 +342,30 @@ impl TimePartitions {
         }
     }
 
-    fn convert_key_values(&self, kvs: &KeyValues, bulk_schema: &SchemaRef) -> Result<BulkPart> {
+    /// Converts the first writes of `writes` into one sorted part, which takes no more writes once
+    /// it has [MAX_CONVERT_BYTES]. Returns the number of converted writes and the part.
+    fn convert_key_values(
+        &self,
+        writes: &[KeyValues],
+        bulk_schema: &SchemaRef,
+    ) -> Result<(usize, BulkPart)> {
         let mut converter = BulkPartConverter::new(
             &self.metadata,
             bulk_schema.clone(),
-            kvs.num_rows(),
+            writes.iter().map(|kvs| kvs.num_rows()).sum(),
             self.primary_key_codec.clone(),
             // Always store primary keys for bulk mode.
             true,
         );
-        converter.append_key_values(kvs)?;
-        converter.convert()
+        let mut num_writes = 0;
+        for kvs in writes {
+            converter.append_key_values(kvs)?;
+            num_writes += 1;
+            if converter.num_bytes() >= MAX_CONVERT_BYTES {
+                break;
+            }
+        }
+        Ok((num_writes, converter.convert()?))
     }
 
     fn convert_bulk_part(
@@ -642,28 +683,15 @@ impl TimePartitions {
             .div_euclid(part_duration_sec);
         let bucket_num = (end_bucket - start_bucket + 1) as usize;
 
-        let num_timestamps = ts_array.len();
-        let missing = if bucket_num <= num_timestamps {
-            (start_bucket..=end_bucket)
-                .filter_map(|start_sec| {
-                    let Some(timestamp) = Timestamp::new_second(start_sec * part_duration_sec)
-                        .convert_to(timestamp_unit)
-                    else {
-                        return Some(
-                            InvalidRequestSnafu {
-                                region_id: self.metadata.region_id,
-                                reason: format!("Timestamp out of range: {}", start_sec),
-                            }
-                            .fail(),
-                        );
-                    };
-                    if present.insert(timestamp.value()) {
-                        Some(Ok(timestamp))
-                    } else {
-                        None
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?
+        let all_present = bucket_num <= matching.len()
+            && (start_bucket..=end_bucket).all(|bucket| {
+                Timestamp::new_second(bucket * part_duration_sec)
+                    .convert_to(timestamp_unit)
+                    .is_some_and(|start| present.contains(&start.value()))
+            });
+        // Only lists buckets that have rows: the rows may be far apart.
+        let missing = if all_present {
+            Vec::new()
         } else {
             let ts_primitive = match ts_array.data_type() {
                 DataType::Timestamp(unit, _) => match unit {

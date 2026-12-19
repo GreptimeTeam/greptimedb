@@ -673,6 +673,8 @@ pub struct BulkPartConverter {
     has_pre_encoded_keys: bool,
     /// Builders for non-primary key columns.
     value_builder: ValueBuilder,
+    /// Size of the encoded keys and the field values appended so far.
+    num_bytes: usize,
     /// Builders for individual primary key columns.
     /// The order of builders is the same as the order of primary key columns in the region metadata.
     primary_key_column_builders: Vec<PrimaryKeyColumnBuilder>,
@@ -719,12 +721,18 @@ impl BulkPartConverter {
             key_array_builder: PrimaryKeyArrayBuilder::new(),
             has_pre_encoded_keys: false,
             value_builder: ValueBuilder::new(region_metadata, capacity),
+            num_bytes: 0,
             primary_key_column_builders,
             min_ts: i64::MAX,
             max_ts: i64::MIN,
             max_sequence: SequenceNumber::MIN,
             min_sequence: SequenceNumber::MAX,
         }
+    }
+
+    /// Returns the size of the encoded keys and the field values appended so far.
+    pub(crate) fn num_bytes(&self) -> usize {
+        self.num_bytes
     }
 
     /// Appends a [KeyValues] into the converter.
@@ -762,6 +770,7 @@ impl BulkPartConverter {
                 self.key_array_builder
                     .append(encoded)
                     .context(ComputeArrowSnafu)?;
+                self.num_bytes += encoded.len();
                 self.has_pre_encoded_keys = true;
             } else {
                 return error::InvalidRecordBatchSnafu {
@@ -778,6 +787,7 @@ impl BulkPartConverter {
             self.key_array_builder
                 .append(&self.key_buf)
                 .context(ComputeArrowSnafu)?;
+            self.num_bytes += self.key_buf.len();
         };
 
         // If storing primary key columns, append values to individual builders
@@ -792,7 +802,7 @@ impl BulkPartConverter {
         }
 
         // Pushes other columns.
-        self.value_builder.push(
+        self.num_bytes += self.value_builder.push(
             kv.timestamp(),
             kv.sequence(),
             kv.op_type() as u8,
