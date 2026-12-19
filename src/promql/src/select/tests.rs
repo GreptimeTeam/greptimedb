@@ -79,7 +79,6 @@ fn histogram_sample() -> GridSample {
     ))
 }
 
-/// A one-field series named `name` holding `samples` at their grid points.
 fn sampled(schema: &Arc<SeriesSchema>, name: &str, samples: Vec<(usize, GridSample)>) -> Series {
     let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
     for (point, sample) in samples {
@@ -733,7 +732,6 @@ fn check_cases(
     checked
 }
 
-/// One float field of `len` points holding `points`.
 fn dense_of(points: &Points, len: usize) -> Dense {
     let mut dense = vec![vec![None]; len];
     for (&point, &bits) in points {

@@ -156,7 +156,7 @@ fn a_label_function_keeps_the_runs_of_a_sparse_series() {
     assert_eq!(output.len(), 1, "one input label set, one output");
     assert_eq!(
         run_ranges(&output[0]),
-        run_ranges(&input),
+        vec![(1, 2), (6, 1)],
         "a label function moved the rows"
     );
     assert_eq!(output[0].metric.get("instance"), Some("a"));

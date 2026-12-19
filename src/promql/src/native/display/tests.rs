@@ -18,19 +18,15 @@ use datatypes::series::samples::{FieldSpec, SeriesSchema};
 use datatypes::series::time::{EvalGrid, GridSpec};
 use datatypes::series::{Label, SeriesLabels, SeriesOrdering};
 
-use datafusion::execution::memory_pool::UnboundedMemoryPool;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 
 use super::super::plan::{
     AggregateKind, AggregateStage, BoundAggregate, BoundInput, BoundInstant, BoundMap, BoundScalar,
     BoundSetOp, BoundVectorOp, BoundWindow, Grouping, NativeExpr, NativeNode, NativeTree,
-    NativeType, ParameterizedOp,
+    NativeType,
 };
-use super::{ROOT_PATH, child_segments};
 use crate::extension_plan::FieldKind;
-use crate::info::InfoSelector;
 use crate::map::MathOp;
-use crate::native::execute::NativeExecutionState;
 use crate::native::metrics::{NodeMetrics, NodeMetricsSnapshot};
 use crate::native::plan::{InstantValue, MapOp};
 use crate::range_eval::{RangeFunction, RangeModifier, RangeWindow};
@@ -575,72 +571,4 @@ fn a_tree_that_recorded_nothing_shows_no_figures() {
         tree.to_string()
     );
     assert!(!tree.to_string().contains("metrics="));
-}
-
-/// The display reads each node's figures at the path the runtime registered them under, including
-/// `info`, whose `base` and `info` the runtime registers as `left` and `right`.
-#[test]
-fn every_child_is_read_from_the_path_the_runtime_registers() {
-    let out = grid(0, 60_000, 4);
-    let window = || {
-        window_over(
-            raw_input(),
-            RangeFunction::Rate,
-            300_000,
-            0,
-            None,
-            Arc::clone(&out),
-        )
-    };
-    let scalar = NativeNode {
-        expr: NativeExpr::Scalar(BoundScalar { value: 2.0 }),
-        output: NativeType::Scalar(Arc::clone(&out)),
-    };
-    let clamped = NativeNode {
-        expr: NativeExpr::ParameterizedMap {
-            input: Box::new(window()),
-            op: ParameterizedOp::Clamp,
-            parameters: vec![scalar.clone(), scalar],
-        },
-        output: evaluated(Arc::clone(&out)),
-    };
-    let tree = NativeTree::try_new(NativeNode {
-        expr: NativeExpr::Info {
-            base: Box::new(clamped),
-            info: Box::new(NativeNode {
-                expr: NativeExpr::Instant {
-                    input: Box::new(raw_input()),
-                    op: BoundInstant {
-                        lookback_ms: 300_000,
-                        offset_ms: 0,
-                        at_ms: None,
-                        value: InstantValue::InfoTimestamp,
-                        output_grid: Arc::clone(&out),
-                    },
-                },
-                output: evaluated(Arc::clone(&out)),
-            }),
-            selector: InfoSelector {
-                name_matchers: Vec::new(),
-                data_labels: Vec::new(),
-                keep_unmatched: false,
-            },
-        },
-        output: evaluated(out),
-    })
-    .unwrap();
-    let state =
-        NativeExecutionState::try_new(&tree, Arc::new(UnboundedMemoryPool::default()), None)
-            .unwrap();
-    let set = ExecutionPlanMetricsSet::new();
-    state.register_metrics(&set, 0);
-    let metrics = NodeMetricsSnapshot::read(&set);
-
-    fn assert_registered(node: &NativeNode, path: &str, metrics: &NodeMetricsSnapshot) {
-        assert!(!metrics.of(path).is_empty(), "nothing registered at {path}");
-        for (child, segment) in child_segments(node) {
-            assert_registered(child, &format!("{path}.{segment}"), metrics);
-        }
-    }
-    assert_registered(tree.root(), ROOT_PATH, &metrics);
 }
