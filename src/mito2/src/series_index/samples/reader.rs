@@ -288,10 +288,6 @@ pub(crate) struct SamplesReader {
     prefix: Arc<str>,
 }
 impl SamplesReader {
-    pub(crate) fn id_layout(&self) -> bool {
-        self.manifest.schema.layout.by_id()
-    }
-
     /// A foreign file belongs to a different sequence domain. A local file's sequence is
     /// normally only an upper bound; substitute it only when the producer opted in.
     pub(crate) fn sequence_override(&self, target: RegionId) -> Option<SequenceNumber> {
@@ -522,46 +518,7 @@ impl SamplesFormatReader for SamplesReader {
         request: SamplesReadRequest,
         allow_float_put: bool,
     ) -> Result<BoxStream<'static, Result<MergeSamples>>> {
-        self.read_selected::<false>(request, allow_float_put)
-    }
-
-    fn read_series_keys(
-        &self,
-        table_id: Option<u32>,
-        memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
-    ) -> Result<BoxStream<'static, Result<ExactSeriesKey>>> {
-        let stream = self.read_selected::<true>(
-            SamplesReadRequest {
-                selection: crate::series_index::format::SampleSelection::LegacyKeys,
-                table_id,
-                memory_pool,
-                ..Default::default()
-            },
-            false,
-        )?;
-        Ok(Box::pin(stream.and_then(|item| async move {
-            match item {
-                MergeSamples::Key(key) => Ok(key),
-                MergeSamples::Batch(batch) => batch
-                    .into_key()
-                    .ok_or_else(|| invalid("expected a series discovery key")),
-                MergeSamples::FloatPut { .. } => Err(invalid("expected a series discovery key")),
-            }
-        })))
-    }
-}
-
-impl SamplesReader {
-    fn read_selected<const KEYS_ONLY: bool>(
-        &self,
-        request: SamplesReadRequest,
-        allow_float_put: bool,
-    ) -> Result<BoxStream<'static, Result<MergeSamples>>> {
-        let id_layout = self.id_layout();
-        require(
-            !KEYS_ONLY || !id_layout,
-            "Narthex series index unavailable for ID-only samples",
-        )?;
+        let id_layout = self.manifest.schema.layout.by_id();
         let by_id = id_layout || request.selection.by_id();
         let schema = self.schema();
         let mut projection = Vec::new();
@@ -643,7 +600,6 @@ impl SamplesReader {
                         ).await?
                     };
                     // A full sample scan can stream adjacent groups with one bounded read.
-                    // Keys-only discovery leaves samples on disk and uses group-local ranges.
                     let read_ahead = complete
                         && projection.iter().any(|&column| column >= 2);
                     let mut window = None;
@@ -820,10 +776,6 @@ impl SamplesReader {
                                 payload_position = column.payload.end()?;
                             }
                             let key_id = (block.key.offset, block.key.length);
-                            let same_reference = KEYS_ONLY
-                                && loaded_key.as_ref().is_some_and(|prior| {
-                                    prior.group() == group_id && prior.key() == block.key
-                                });
                             let selected = match &table_span {
                                 Some(span) => span.contains(&block_index)
                                     && overlaps_time(block.min, block.max, &request),
@@ -881,18 +833,6 @@ impl SamplesReader {
                                     }
                                 }
                                 loaded_key = Some(order);
-                            }
-                            if KEYS_ONLY {
-                                // Keep the same descriptor validation without reading row payloads.
-                                previous = Some(order);
-                                adjacent = true;
-                                if selected && !same_reference {
-                                    let key = group_keys
-                                        .get(&key_id)
-                                        .ok_or_else(|| invalid("missing sample key"))?;
-                                    yield MergeSamples::Key(key.as_ref().clone());
-                                }
-                                continue;
                             }
                             let batch = if selected {
                                 if block_index >= prefetched.end {

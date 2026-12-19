@@ -14,7 +14,6 @@
 
 //! Lossless codecs, selective time navigation, corruption and artifact lifecycle.
 
-use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1455,54 +1454,6 @@ async fn id_selection_reads_all_legacy_runs_with_the_same_id(#[case] ipc_pages: 
             collect_rows(&out),
             [(1, 7, 100, 1, 0, Some(0)), (1, 7, 200, 1, 0, Some(0))].repeat(2)
         );
-    }
-}
-
-#[rstest::rstest]
-#[case::grouped(false)]
-#[case::ipc(true)]
-#[tokio::test]
-async fn key_only_discovery_matches_the_unprojected_scan(#[case] ipc_pages: bool) {
-    let store = store();
-    let meta = metadata();
-    let format = ColumnarSamplesFormat {
-        ipc_pages,
-        block_rows: 1,
-        ..Default::default()
-    };
-    let first = new_sparse_primary_key(&["host-020078", "z"], &meta, 1, 7);
-    let partner = new_sparse_primary_key(&["host-029838", "z"], &meta, 1, 7);
-    let other_table = new_sparse_primary_key(&["host-other", "z"], &meta, 2, 7);
-    let batch = keyed_batch(
-        &meta,
-        &[first.clone(), first, partner.clone(), partner, other_table],
-        &[100, 200, 100, 200, 100],
-        true,
-    );
-    let handle = build_legacy(&format, &store, meta.clone(), &[batch]).await;
-    let reader = format.reader(store, handle).await.unwrap();
-    for (table_id, expected_count) in [(None, 3), (Some(1), 2), (Some(2), 1), (Some(3), 0)] {
-        let mut expected = reader
-            .read(SamplesReadRequest {
-                table_id,
-                selection: SampleSelection::LegacyKeys,
-                ..Default::default()
-            })
-            .unwrap()
-            .map_ok(|batch| batch.into_key().unwrap())
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-        let mut direct = reader
-            .read_series_keys(table_id, None)
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-        expected.dedup();
-        direct.dedup();
-        assert_eq!(direct.len(), expected_count);
-        assert_eq!(direct, expected);
     }
 }
 
@@ -3609,71 +3560,6 @@ async fn narthex_write_error_cleans_completed_parts_before_returning() {
             .unwrap()
             .is_empty()
     );
-}
-
-#[tokio::test]
-async fn narthex_prepared_discovery_empty_projection_skips_payload() {
-    let store = store();
-    let metadata = metadata();
-    let rows = (1..=2)
-        .flat_map(|id| (0..10).map(move |time| (1, id, time, 1, 1, Some(1.0f64.to_bits()))))
-        .collect::<Vec<_>>();
-    let handle = build_legacy(
-        &ColumnarSamplesFormat::default(),
-        &store,
-        metadata.clone(),
-        &[batch(&metadata, &rows, false)],
-    )
-    .await;
-    let (_, framing, _, _) = root_page(&store, &handle).await;
-    let reads = Arc::new(Mutex::new(Vec::new()));
-    let observed = reads.clone();
-    let store = store.layer(
-        MockLayerBuilder::default()
-            .reader_factory(Arc::new(move |path, _, inner| {
-                Box::new(RecordingRead {
-                    inner,
-                    path: path.into(),
-                    reads: observed.clone(),
-                })
-            }))
-            .build()
-            .unwrap(),
-    );
-    let reader = reader::SamplesReader::open(store, handle, REGION_DIR)
-        .await
-        .unwrap();
-    let discovered = reader
-        .read(request(&[]))
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(
-        20,
-        discovered
-            .iter()
-            .map(|batch| batch.num_rows())
-            .sum::<usize>()
-    );
-    assert!(discovered.iter().all(|batch| batch.num_columns() == 0));
-    assert_eq!(
-        2,
-        discovered
-            .iter()
-            .map(|batch| batch.key())
-            .collect::<BTreeSet<_>>()
-            .len()
-    );
-    let reads = reads.lock().unwrap();
-    assert!(reads.iter().any(|(path, _)| path.ends_with(".samples")));
-    for (path, range) in reads.iter().filter(|(path, _)| path.ends_with(".samples")) {
-        let end = range.offset() + range.size().unwrap();
-        assert!(
-            end <= HEADER_SIZE || range.offset() >= framing.payload_end,
-            "preparation read sample payload: {path} {range:?}"
-        );
-    }
 }
 
 /// Native histogram fields round-trip through an artifact. A block ends before its histogram

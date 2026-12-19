@@ -3671,12 +3671,13 @@ async fn test_narthex_series_incomplete_coverage_preserves_input() {
 }
 
 #[rstest::rstest]
-#[case::tag("api", vec![60_000, 120_000, 180_000], true)]
-#[case::peer("peer", vec![120_000], true)]
-#[case::import_only("peer", vec![120_000], false)]
+#[case::first(7, vec![60_000, 120_000, 180_000], true)]
+#[case::peer(8, vec![120_000], true)]
+#[case::import_only(8, vec![120_000], false)]
+#[case::empty_reused_region(9, vec![], true)]
 #[tokio::test]
 async fn test_narthex_rebuild_inherited_series(
-    #[case] tag: &str,
+    #[case] tsid: u64,
     #[case] expected: Vec<i64>,
     #[case] series_updates: bool,
 ) {
@@ -3718,7 +3719,8 @@ async fn test_narthex_rebuild_inherited_series(
     }
     flush_region(&engine, id, None).await;
     // Install the child's rule while retaining a single parent index.
-    let rule = col("tag_0").eq(Value::String(tag.into()));
+    let rule =
+        col(store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME).eq(Value::UInt64(tsid));
     install_series_partition(&region, &rule).await;
 
     assert_eq!(scan_timestamps(&engine, id).await, expected);
@@ -3729,32 +3731,45 @@ async fn test_narthex_rebuild_inherited_series(
     assert_eq!(scan_timestamps(&engine, id).await, expected);
     let version = region.version();
     let indexes = version.ssts.series_indexes();
-    assert_eq!(indexes.len(), 1);
-    let file = indexes.values().next().unwrap();
-    assert_eq!(file.meta_ref().partition_expr.as_deref(), Some(&rule));
-    let rows =
-        crate::sst::narthex::open_series(&region.access_layer, None, file, &version.metadata)
-            .await
-            .unwrap()
-            .read_full_keys(file.time_range())
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-    assert_eq!(rows.len(), 1);
-    let (actual, count, min, max) = &rows[0];
-    let expected_key = if tag == "peer" { &peer } else { &key };
-    assert_eq!(actual.bytes(), expected_key.as_slice());
-    assert_eq!(*count, expected.len() as u64);
-    let ms = Timestamp::new_millisecond;
-    assert_eq!(
-        (*min, *max),
-        (ms(expected[0]), ms(*expected.last().unwrap()))
-    );
-    assert_eq!(file.time_range(), (*min, *max));
-    if series_updates {
-        assert_sketch_rows(&region.access_layer, file.index_id(), expected.len()).await;
+    if expected.is_empty() {
+        // The sample SST remains until compaction. No persisted series
+        // belong to this partition, even though it kept the parent ID.
+        assert!(indexes.is_empty());
+        assert!(
+            version
+                .ssts
+                .levels()
+                .iter()
+                .any(|level| level.files().next().is_some())
+        );
     } else {
-        assert!(!file.meta_ref().exists_index());
+        assert_eq!(indexes.len(), 1);
+        let file = indexes.values().next().unwrap();
+        assert_eq!(file.meta_ref().partition_expr.as_deref(), Some(&rule));
+        let rows =
+            crate::sst::narthex::open_series(&region.access_layer, None, file, &version.metadata)
+                .await
+                .unwrap()
+                .read_full_keys(file.time_range())
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+        assert_eq!(rows.len(), 1);
+        let (actual, count, min, max) = &rows[0];
+        let expected_key = if tsid == 8 { &peer } else { &key };
+        assert_eq!(actual.bytes(), expected_key.as_slice());
+        assert_eq!(*count, expected.len() as u64);
+        let ms = Timestamp::new_millisecond;
+        assert_eq!(
+            (*min, *max),
+            (ms(expected[0]), ms(*expected.last().unwrap()))
+        );
+        assert_eq!(file.time_range(), (*min, *max));
+        if series_updates {
+            assert_sketch_rows(&region.access_layer, file.index_id(), expected.len()).await;
+        } else {
+            assert!(!file.meta_ref().exists_index());
+        }
     }
     engine.stop().await.unwrap();
 }

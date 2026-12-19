@@ -85,11 +85,12 @@ when it is present, `preserve_row_sequence` is false, and **every part** declare
 admission sequence when present, regardless of the flag. Substitution precedes
 snapshot filtering and merging, including compaction.
 
-Prepared scans select samples by ID in all four layouts. They read labels from
-the series index. Legacy files also support discovery from the key frames when
-an applicable series index is unavailable. With an ID-only layout, the reader
-reports an error in that case. Keep the series indexes with their samples when
-copying or restoring data. Older binaries reject the new layout names.
+Prepared scans select samples by ID in all four layouts. Only the
+[series index](mito-series.md#persisted-series-discovery) supplies persisted
+series and labels. Legacy key frames do not participate in discovery. An
+absent index contributes no series. A listed index that the scan cannot
+read causes an error. Copy or restore the indexes with their sample SSTs.
+Older binaries reject the new layout names.
 
 ## Group layouts
 

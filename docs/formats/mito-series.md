@@ -19,30 +19,35 @@ bytes and file UUIDs and publishes copied samples and indexes together.
 The caller must wait for deletion to finish before copying a retired UUID back
 into the destination region.
 
-### Series index coverage
+### Persisted series discovery
 
-Since v1.4.0-beta.1, regular and bulk flushes publish samples and their series
-indexes in the same manifest edit. Sample compaction and series index merging
-then rewrite their files independently. A sample file can depend on several
-series indexes, and one index can serve several sample files.
+The series index is the source of truth for persisted series identities and
+labels. A scan selects indexes in its pinned manifest whose time ranges
+overlap the assigned sample SSTs. It discovers matching `(table_id, tsid)`
+pairs from those indexes and reads points for the selected IDs. Sample rows
+determine point visibility. Unflushed memtables supply their own labels.
 
-For every series a scan can return, the region's pinned version must provide
-labels for its `(table_id, tsid)` in the union of series indexes that overlap
-the selected sample files. Time overlap identifies candidate indexes. It
-cannot establish that they contain every required ID.
+With no applicable index, the scan discovers no persisted series. If an
+applicable index fails to open or read, the scan returns the error. This
+also applies to v1.4.0-beta.1 files with embedded sparse keys. Restoring
+sample SSTs without their indexes can therefore hide data without an error.
 
-Series index maintenance merges or rebuilds existing indexes. It cannot
-reconstruct missing labels from ID-only samples. An expired index can retire only
-when its maximum timestamp is strictly earlier than the oldest visible sample
-SST's start. This includes shared SSTs and expired SSTs awaiting removal.
-Maintenance rechecks the bound under the manifest lock. When no sample SSTs
-remain, the normal TTL applies.
+After repartitioning, an index rebuild can find no series matching the new
+rule. It removes the input indexes without writing a replacement. The
+sample SSTs can remain until compaction, whether the target kept the source
+region ID or received a new one. Sample compaction runs independently and
+does not check index coverage or rebuild labels.
 
-If an applicable index is missing or unreadable, legacy samples can supply
-labels from their sparse key frames. Compaction rewrites those samples as
-ID-only SSTs without rebuilding the index. Reads of the replacement SSTs
-require a readable series index.
-Sample reads determine row visibility.
+### Publication and expiration
+
+Since v1.4.0-beta.1, regular and bulk flushes publish samples and their
+indexes in the same manifest edit. Sample compaction can combine points
+from several indexes, and one index can serve several sample SSTs.
+
+An expired index can retire through TTL only when its end is strictly
+earlier than the oldest visible sample SST's start. This bound includes
+shared SSTs and expired SSTs awaiting removal. Maintenance rechecks the
+bound under the manifest lock. With no sample SSTs, normal TTL applies.
 
 The reader supplies null for newly added nullable labels absent from the
 build-time dictionary.
