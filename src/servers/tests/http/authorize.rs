@@ -153,16 +153,14 @@ async fn test_schema_validating() {
     check_schema_validating(AUTHORIZATION_HEADER).await;
 }
 
-async fn check_whitelist_no_auth(header_key: &str) {
-    let mock_user_provider = Some(Arc::new(MockUserProvider::default()) as Arc<dyn UserProvider>);
-    let req = mock_http_request(header_key, None, Some("http://localhost/health"));
-    assert!(inner_auth(mock_user_provider, req).await.is_ok());
-}
-
 #[tokio::test]
 async fn test_whitelist_no_auth() {
-    check_whitelist_no_auth(http::header::AUTHORIZATION.as_str()).await;
-    check_whitelist_no_auth(AUTHORIZATION_HEADER).await;
+    let mock_user_provider = Some(Arc::new(MockUserProvider::default()) as Arc<dyn UserProvider>);
+    let req = Request::builder()
+        .uri("http://localhost/health")
+        .body(())
+        .unwrap();
+    assert!(inner_auth(mock_user_provider, req).await.is_ok());
 }
 
 fn basic_auth(username: &str, password: &str) -> String {

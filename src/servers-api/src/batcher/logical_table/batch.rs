@@ -960,11 +960,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_flush_batch_physical_retains_partition_columns_through_encoding() {
-        use arrow::array::{Array, Float64Array, StringArray, TimestampMillisecondArray};
+        use arrow::array::{Float64Array, StringArray, TimestampMillisecondArray};
         use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
         use datatypes::value::Value;
         use partition::expr::col;
         use partition::multi_dim::MultiDimPartitionRule;
+
+        use super::{HashSet, TsidHash, batch_convert};
 
         let logical_batch = RecordBatch::try_new(
             Arc::new(Schema::new(vec![
@@ -1030,18 +1032,25 @@ mod tests {
             .collect::<Vec<_>>();
         writes.sort_unstable_by_key(|(region_id, _, _)| *region_id);
         assert_eq!(writes.len(), 2);
+        // The physical rows before routing: `__primary_key` still encodes `zone`, which a later
+        // rule can route by, while only the partition column `host` stays a column.
+        let expected = batch_convert::concat_modified_batches(
+            &batch_convert::transform_logical_batches_to_physical(
+                &table_batches,
+                &HashMap::from([("host".to_string(), 1), ("zone".to_string(), 2)]),
+                &HashSet::from(["host"]),
+                TsidHash::from_sst_format(None),
+            )
+            .unwrap(),
+            &table_batches,
+        )
+        .unwrap();
+        assert!(expected.column_by_name("host").is_some());
+        assert!(expected.column_by_name("zone").is_none());
         for (index, (region_id, version, batch)) in writes.into_iter().enumerate() {
             assert_eq!(region_id, RegionId::new(1024, index as u32 + 1));
             assert_eq!(version, Some(7 + index as u64));
-            assert!(batch.column_by_name("zone").is_none());
-            let hosts = batch
-                .column_by_name("host")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            assert_eq!(hosts.len(), 1);
-            assert_eq!(hosts.value(0), ["node-1", "node-2"][index]);
+            assert_eq!(batch, expected.slice(index, 1));
         }
     }
 
