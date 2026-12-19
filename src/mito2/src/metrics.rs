@@ -130,6 +130,14 @@ lazy_static! {
             "mito submitted write batches waiting to be applied in each worker",
             &[WORKER_LABEL]
         ).unwrap();
+    /// Number of write batches each round of memtable writes applies.
+    pub static ref WRITE_APPLY_BATCHES: Histogram = register_histogram!(
+            "greptime_mito_write_apply_batches",
+            "mito write batches applied in one round of memtable writes",
+            // 1 ~ 128
+            exponential_buckets(1.0, 2.0, 8).unwrap(),
+        )
+        .unwrap();
     /// Elapsed time a worker waits for the appends of its writes in flight, by the reason it
     /// waits. It does not include applying them.
     pub static ref WRITE_DRAIN_ELAPSED: HistogramVec = register_histogram_vec!(

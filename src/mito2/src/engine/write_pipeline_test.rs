@@ -26,6 +26,7 @@ use common_time::util::current_time_millis;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::ColumnSchema as DtColumnSchema;
 use log_store::ObjectStoreLogStore;
+use log_store::error::{IllegalStateSnafu, Result as LogStoreResult};
 use log_store::noop::log_store::NoopLogStore;
 use store_api::logstore::{AppendBatchResponse, LogStore};
 use store_api::metadata::ColumnMetadata;
@@ -51,7 +52,9 @@ use crate::engine::object_store_wal_test::{
     wal_config, wal_options,
 };
 use crate::engine::staging_test::{enter_staging, first_file, submit_staging_edit};
+use crate::metrics::{WRITE_APPLY_BATCHES, WRITE_ROWS_TOTAL, WRITE_STAGE_ELAPSED};
 use crate::region::MitoRegionRef;
+use crate::region_write_ctx::test_hooks::arm_bulk_install_barrier;
 use crate::request::{BackgroundNotify, WorkerRequest, WriteRequest};
 use crate::test_util::{
     CreateRequestBuilder, TestEnv, build_rows, build_rows_for_key, put_rows, reopen_region,
@@ -187,6 +190,37 @@ async fn wait_drain(drain: test_hooks::ArmedHook<()>) {
         .await
         .expect("the worker never waited for its writes in flight")
         .unwrap();
+}
+
+/// Sends a write to `region_id` and returns once the worker has submitted it and has `inflight`
+/// batches in flight.
+async fn submit_write(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    request: RegionRequest,
+    inflight: usize,
+) -> JoinHandle<Result<AffectedRows, BoxedError>> {
+    let region = engine.get_region(region_id).unwrap();
+    let (paused, resume) = test_hooks::pause_after_round(&region);
+    let write = send_request(engine, region_id, request);
+    assert_eq!(inflight, wait_paused(paused).await);
+    resume.send(()).unwrap();
+    write
+}
+
+/// Makes the next submission return a ticket that completes with what the sender sends.
+fn hold_next_ticket(
+    log_store: &MockLogStore,
+) -> oneshot::Sender<LogStoreResult<AppendBatchResponse>> {
+    let (ticket, pending) = oneshot::channel();
+    *log_store.pending_ticket.lock().unwrap() = Some(pending);
+    ticket
+}
+
+fn appended(region_id: RegionId, last_entry_id: u64) -> LogStoreResult<AppendBatchResponse> {
+    Ok(AppendBatchResponse {
+        last_entry_ids: [(region_id, last_entry_id)].into_iter().collect(),
+    })
 }
 
 /// Waits until a write that may stall finishes, and returns its affected rows.
@@ -384,6 +418,160 @@ async fn test_skip_wal_write_behind_inflight_write() {
     assert!(rows.contains("| a     | 2.0     |"), "{rows}");
     let entry_ids = stored_entry_ids(&log_store, region_id).await;
     assert_eq!(entry_ids.last().copied(), Some(last_entry_id(&region)));
+}
+
+/// Writes of a region whose appends have completed go to the memtable together, and count toward
+/// the write buffer until all their rows are there.
+#[tokio::test]
+async fn test_completed_writes_share_a_memtable_write() {
+    let mut env = TestEnv::with_prefix("pipeline-shared-apply").await;
+    let log_store = Arc::new(MockLogStore::default());
+    let engine = env
+        .create_engine_with_log_store(MitoConfig::default(), log_store.clone())
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let (_, schema) = create_region(&engine, region_id).await;
+    let region = engine.get_region(region_id).unwrap();
+
+    let put = |rows| put_request(rows_of(&schema, rows), false);
+    let requests = [
+        RegionRequest::BulkInserts(build_bulk_insert_request(region_id, 3)),
+        put(build_rows_for_key("a", 0, 1, 1)),
+        put(build_rows_for_key("a", 0, 1, 2)),
+        put(build_rows(10, 12)),
+    ];
+    let (mut tickets, mut writes) = (Vec::new(), Vec::new());
+    for (i, request) in requests.into_iter().enumerate() {
+        tickets.push(hold_next_ticket(&log_store));
+        writes.push(submit_write(&engine, region_id, request, i + 1).await);
+    }
+    let size = region.region_stats.inflight_write_bytes();
+    let write_wal = WRITE_STAGE_ELAPSED.with_label_values(&["write_wal"]);
+    let wal_writes = write_wal.get_sample_count();
+    let (rounds, batches) = applied();
+    let mut barrier = arm_bulk_install_barrier(region_id, region.version_control.clone());
+
+    // The worker waits for the first append, which completes last.
+    for (i, ticket) in tickets.into_iter().enumerate().rev() {
+        ticket.send(appended(region_id, i as u64 + 1)).unwrap();
+    }
+    tokio::time::timeout(WAIT, barrier.wait_until_reached())
+        .await
+        .expect("the worker never installed the bulk insert");
+    // A memtable write installs the bulk inserts last.
+    assert_eq!(4, region.version().memtables.num_rows());
+    assert!(writes.iter().all(|write| !write.is_finished()));
+    assert_eq!(size, region.region_stats.inflight_write_bytes());
+    assert_eq!(0, region.version_control.committed_sequence());
+    barrier.release();
+
+    for (affected_rows, write) in [3, 1, 1, 2].into_iter().zip(writes) {
+        assert_eq!(affected_rows, wait_written(write).await);
+    }
+    assert_eq!((rounds + 1, batches + 4.0), applied());
+    assert_eq!(wal_writes + 4, write_wal.get_sample_count());
+    assert_eq!(7, region.version_control.committed_sequence());
+    assert_eq!(4, last_entry_id(&region));
+    let rows = scan_rows(&engine, region_id).await;
+    assert!(rows.contains("| a     | 2.0     |"), "{rows}");
+    assert_eq!(6, count_rows(&engine, region_id).await);
+}
+
+/// Writes whose appends have completed are applied up to the first incomplete one. A failed
+/// append fails only the writes submitted with it, and a WAL entry that can't be built only those
+/// of its region. The region's last entry id never goes back.
+#[tokio::test]
+async fn test_completed_writes_keep_their_own_results() {
+    let mut env = TestEnv::with_prefix("pipeline-own-results").await;
+    let (region_id, failing) = (RegionId::new(1, 1), RegionId::new(1, 2));
+    let mut log_store = MockLogStore::default();
+    log_store.failing_region = Some(failing);
+    let log_store = Arc::new(log_store);
+    let config = MitoConfig {
+        num_workers: 1,
+        ..Default::default()
+    };
+    let engine = env
+        .create_engine_with_log_store(config, log_store.clone())
+        .await;
+    let (_, schema) = create_region(&engine, region_id).await;
+    create_region(&engine, failing).await;
+    let region = engine.get_region(region_id).unwrap();
+
+    let (mut tickets, mut writes) = (Vec::new(), Vec::new());
+    for (i, (region_id, skip_wal)) in [
+        (region_id, false),
+        // The append of this write fails.
+        (region_id, false),
+        (failing, true),
+        // The log store refuses to build the WAL entry of this write.
+        (failing, false),
+        (region_id, false),
+        (region_id, true),
+        // The append of this write completes after all others.
+        (region_id, false),
+        (region_id, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if region_id != failing && !skip_wal {
+            tickets.push(hold_next_ticket(&log_store));
+        }
+        let request = put_request(rows_of(&schema, build_rows(i, i + 1)), skip_wal);
+        writes.push(submit_write(&engine, region_id, request, i + 1).await);
+    }
+    let [first, failed, second, incomplete, last] = tickets.try_into().unwrap();
+    let (rounds, batches) = applied();
+    let put_rows = WRITE_ROWS_TOTAL.with_label_values(&["put"]);
+    let rows = put_rows.get();
+    last.send(appended(region_id, 4)).unwrap();
+    second.send(appended(region_id, 2)).unwrap();
+    failed.send(IllegalStateSnafu {}.fail()).unwrap();
+    first.send(appended(region_id, 1)).unwrap();
+
+    let behind = writes.split_off(6);
+    for (i, write) in writes.into_iter().enumerate() {
+        let result = tokio::time::timeout(WAIT, write).await;
+        let result = result.expect("a completed write is never answered");
+        assert_eq!(i != 1 && i != 3, result.unwrap().is_ok(), "write {i}");
+    }
+    assert_eq!((rounds + 1, batches + 4.0), applied());
+    assert!(behind.iter().all(|write| !write.is_finished()));
+    assert_eq!(3, count_rows(&engine, region_id).await);
+    assert_eq!(1, count_rows(&engine, failing).await);
+    assert_eq!(2, last_entry_id(&region));
+    let size = 2 * estimated_size(build_rows(6, 7)) as usize;
+    wait_until(|| region.region_stats.inflight_write_bytes() == size).await;
+    assert_eq!(rows + 4, put_rows.get());
+
+    incomplete.send(appended(region_id, 3)).unwrap();
+    for write in behind {
+        assert_eq!(1, wait_written(write).await);
+    }
+    assert_eq!(5, count_rows(&engine, region_id).await);
+    assert_eq!(4, last_entry_id(&region));
+
+    // A round without a write to apply.
+    let applied_before = applied();
+    let request = put_request(rows_of(&schema, build_rows(8, 9)), false);
+    let refused = submit_write(&engine, failing, request, 0).await;
+    let refused = tokio::time::timeout(WAIT, refused).await;
+    assert!(
+        refused
+            .expect("the write is never answered")
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(applied_before, applied());
+}
+
+/// Returns the number of rounds that applied writes and the number of batches they applied.
+fn applied() -> (u64, f64) {
+    (
+        WRITE_APPLY_BATCHES.get_sample_count(),
+        WRITE_APPLY_BATCHES.get_sample_sum(),
+    )
 }
 
 /// Returns the size by which the write buffer accounts for a write of `rows`.
@@ -815,6 +1003,7 @@ async fn check_nothing_in_flight(engine: &MitoEngine) {
         .await
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
+    let (rounds, batches) = applied();
     for i in 0..4 {
         let (paused, resume) = test_hooks::pause_after_round(&region);
         let write = put_range(engine, region_id, &schema, i * 2, i * 2 + 2);
@@ -822,6 +1011,7 @@ async fn check_nothing_in_flight(engine: &MitoEngine) {
         resume.send(()).unwrap();
         assert_eq!(2, write.await.unwrap().unwrap());
     }
+    assert_eq!((rounds + 4, batches + 4.0), applied());
     assert_eq!(8, count_rows(engine, region_id).await);
 }
 
@@ -1002,6 +1192,41 @@ async fn test_stalled_write_goes_on_when_applied_writes_stall_engine() {
     assert_eq!(500, held.await.unwrap().unwrap());
     assert_eq!(1, wait_written(stalled).await);
     assert_eq!(501, count_rows(&engine, region_id).await);
+}
+
+/// A write stalled by its region's write in flight goes on once that write is applied together
+/// with an earlier write of another region.
+#[tokio::test]
+async fn test_stalled_write_goes_on_when_applied_behind_another_region() {
+    let mut env = TestEnv::with_prefix("pipeline-retry-behind").await;
+    let rows = rows_with_large_first_row();
+    let config = MitoConfig {
+        num_workers: 1,
+        default_region_write_buffer_size: ReadableSize(estimated_size(rows.clone())),
+        ..Default::default()
+    };
+    let log_store = Arc::new(MockLogStore::default());
+    let engine = env
+        .create_engine_with_log_store(config, log_store.clone())
+        .await;
+    let (other, region_id) = (RegionId::new(1, 1), RegionId::new(1, 2));
+    let (_, schema) = create_region(&engine, other).await;
+    create_region(&engine, region_id).await;
+
+    let first_ticket = hold_next_ticket(&log_store);
+    let request = put_request(rows_of(&schema, build_rows(0, 1)), false);
+    let first = submit_write(&engine, other, request, 1).await;
+    let second_ticket = hold_next_ticket(&log_store);
+    let request = put_request(rows_of(&schema, rows), false);
+    let second = submit_write(&engine, region_id, request, 2).await;
+    let stalled = put_range(&engine, region_id, &schema, 100, 101);
+    wait_until(|| engine.stalling_count(region_id) == 1).await;
+
+    second_ticket.send(appended(region_id, 1)).unwrap();
+    first_ticket.send(appended(other, 1)).unwrap();
+    for write in [first, second, stalled] {
+        wait_written(write).await;
+    }
 }
 
 /// Applying the write of one region during the retry of another lets the stalled write of the
