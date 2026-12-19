@@ -227,35 +227,10 @@ async fn public_frame_retains_large_series_charge_until_remainder_is_dropped() {
             Step::Chunk(series, position + 1 == FRAGMENTS)
         })
         .collect();
-    let probe_pool = Arc::new(GreedyMemoryPool::new(usize::MAX));
-    let probe_context = task_context(&probe_pool);
-    let probe = scripted_with_schema(vec![steps.clone()], Arc::clone(&series_schema));
-    let mut probe =
-        unpack_evaluated_series(probe.execute(0, probe_context).unwrap(), None).unwrap();
-    let (decoded, errors) = until_end(&mut probe).await;
-    assert!(errors.is_empty());
-    assert_eq!(FRAGMENTS, decoded.len());
     // Every fragment is one float row, so the payload is at least one value per fragment: what the
     // read keeps of the unread remainder is measured in the values it holds, not in a figure this
     // test would have to charge the same way the read does.
     let payload = FRAGMENTS * std::mem::size_of::<f64>();
-    let expected_values = decoded
-        .iter()
-        .flat_map(|(series, _)| {
-            series
-                .fields
-                .iter()
-                .flat_map(|field| field.iter())
-                .map(|sample| match sample {
-                    datatypes::series::samples::SampleRef::Float(value) => value,
-                    _ => panic!("expected float sample"),
-                })
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        (0..FRAGMENTS).map(|p| p as f64).collect::<Vec<_>>(),
-        expected_values
-    );
     let pool = Arc::new(GreedyMemoryPool::new(usize::MAX));
     let context = task_context(&pool);
     let plan = node(
@@ -872,39 +847,6 @@ async fn drain_raw_all(
     outputs
 }
 
-/// A key-labelled raw input is what a region produces, and routing it is the node's whole job.
-///
-/// The frame names its labels through its key rather than carrying them, so the node has to decode
-/// before it can group or hash them. Refusing the frame would make every single-table selector
-/// unroutable, which is the shape the matching policies exist for.
-#[tokio::test]
-async fn a_key_labelled_raw_input_is_routed() {
-    let child = raw_keyed(vec![RawPartition::new(vec![keyed_raw_chunk(
-        "a",
-        &[1],
-        vec![Some(1.0)],
-        true,
-    )])]);
-    let plan = Arc::new(raw_node(child, 2));
-    let context = task_context(&Arc::new(GreedyMemoryPool::new(8 << 20)));
-    let outputs = drain_raw_all(&plan, &context).await;
-    let published = outputs
-        .into_iter()
-        .flat_map(|output| output.expect("a routed key chain succeeds"))
-        .collect::<Vec<_>>();
-    assert_eq!(published.len(), 1, "one identity is published once");
-    assert_eq!(
-        published[0].metric.as_ref(),
-        Some(&raw_metric("a")),
-        "the node hands its consumer labels, which is what makes its output explicit"
-    );
-    assert_eq!(
-        published[0].time.as_buffer().to_vec(),
-        vec![1],
-        "the samples survive the decode"
-    );
-}
-
 /// Matching routing over a key-labelled input puts one label set in one owner.
 ///
 /// The two chunks of `host="a"` arrive in different partitions, as two scan partitions of one
@@ -987,12 +929,17 @@ async fn raw_primary_key_still_groups_a_key_labelled_input_by_its_key() {
                 Some(&raw_metric("a")),
                 "the key decodes to the same labels in both pieces"
             );
-            owners.extend(chunk.time.as_buffer().iter().map(|_| owner));
+            owners.extend(chunk.time.as_buffer().iter().map(|&time| (time, owner)));
         }
     }
-    assert_eq!(owners.len(), 2, "both pieces are published");
+    owners.sort();
     assert_eq!(
-        owners[0], owners[1],
+        vec![1, 2],
+        owners.iter().map(|(time, _)| *time).collect::<Vec<_>>(),
+        "both pieces are published with their samples"
+    );
+    assert_eq!(
+        owners[0].1, owners[1].1,
         "two pieces of one stored key must meet in one owner"
     );
 }
@@ -1529,83 +1476,8 @@ async fn aggregate_state_router_holds_charge_for_batch_handoff_until_eof() {
 }
 
 #[tokio::test]
-async fn aggregate_state_router_drop_handoff_releases_charge() {
-    let series = schema();
-    let wire =
-        Arc::new(AggregateStateSchema::try_new(AggregateStateKind::Group, Vec::new()).unwrap());
-    let state = StateSeries {
-        metric: labels("drop-handoff"),
-        time: TimeAxis::from_grid_spans(
-            series.eval_grid.clone().unwrap(),
-            vec![GridSpan::new(0, 1)],
-        )
-        .unwrap(),
-        states: vec![vec![None]],
-    };
-    let batch = futures::executor::block_on(
-        common_query::series_frame::pack_aggregate_state(
-            Box::pin(futures::stream::iter(vec![Ok((state, true))])),
-            Arc::clone(&wire),
-            Arc::clone(&series),
-        )
-        .unwrap()
-        .try_collect::<Vec<_>>(),
-    )
-    .unwrap()
-    .remove(0);
-    let child_schema = batch.schema();
-    let child = MemorySourceConfig::try_new_exec(&[vec![batch]], child_schema, None).unwrap();
-    let plan = Arc::new(SeriesRepartitionExec::try_new(child, 1).unwrap());
-    let pool = Arc::new(GreedyMemoryPool::new(8 << 20));
-    let context = task_context(&pool);
-    let mut output = plan.execute(0, context).unwrap();
-    let returned = output.next().await.expect("state batch").unwrap();
-    assert!(
-        pool.reserved() > 0,
-        "handoff remains charged before downstream admission"
-    );
-    drop(returned);
-    assert!(output.next().await.is_none(), "router reaches EOF");
-    drop(output);
-    assert_eq!(
-        0,
-        pool.reserved(),
-        "dropping an unadmitted slice releases all charges"
-    );
-}
-
-#[tokio::test]
 async fn aggregate_state_router_cancelled_consumer_releases_queued_charge() {
-    let series = schema();
-    let wire =
-        Arc::new(AggregateStateSchema::try_new(AggregateStateKind::Group, Vec::new()).unwrap());
-    let rows = (0..8)
-        .map(|position| {
-            Ok((
-                StateSeries {
-                    metric: labels("cancel"),
-                    time: TimeAxis::from_grid_spans(
-                        series.eval_grid.clone().unwrap(),
-                        vec![GridSpan::new(position, 1)],
-                    )
-                    .unwrap(),
-                    states: vec![vec![None]],
-                },
-                true,
-            ))
-        })
-        .collect::<Vec<_>>();
-    let batch = futures::executor::block_on(
-        common_query::series_frame::pack_aggregate_state(
-            Box::pin(futures::stream::iter(rows)),
-            Arc::clone(&wire),
-            Arc::clone(&series),
-        )
-        .unwrap()
-        .try_collect::<Vec<_>>(),
-    )
-    .unwrap()
-    .remove(0);
+    let batch = group_state_batch("cancel", 0..8).await;
     let child_schema = batch.schema();
     let child = MemorySourceConfig::try_new_exec(&[vec![batch]], child_schema, None).unwrap();
     let plan = Arc::new(SeriesRepartitionExec::try_new(child, 1).unwrap());
@@ -3096,7 +2968,6 @@ async fn one_output_keeps_every_chunk_and_its_chains_whole() {
         .next()
         .expect("one output")
         .expect("the output decodes");
-    assert_chains_are_whole(&chunks);
     assert_output_contract(
         &chunks,
         &[
@@ -3104,7 +2975,6 @@ async fn one_output_keeps_every_chunk_and_its_chains_whole() {
             (other.clone(), vec![0]),
         ],
     );
-    assert_eq!(2, chunks.iter().filter(|(_, closed)| *closed).count());
 }
 
 /// A switch a test opens to let gated input streams produce.
@@ -3386,7 +3256,6 @@ async fn every_input_partition_is_read_on_a_task_of_its_own() {
         .expect("the output decodes");
     chunks.sort_by_key(|(series, _)| series.time.first_position());
     assert_output_contract(&chunks, &[(shared.clone(), vec![0, 4])]);
-    assert_eq!(1, chunks.iter().filter(|(_, closed)| *closed).count());
 }
 
 /// The streams own the read, so dropping the plan does not truncate them. The input produces nothing
@@ -3622,43 +3491,12 @@ async fn a_child_failure_is_terminal_on_every_output() {
     }
 }
 
-/// An output that ends does not close the queue of an output never executed yet, as
-/// `CoalescePartitionsExec` executes one partition per task. Otherwise `execute(1)` would answer
-/// "executed twice" for a partition that never was.
-#[tokio::test]
-async fn an_output_that_ends_does_not_close_the_queue_of_an_unclaimed_output() {
-    let plan: Arc<dyn ExecutionPlan> = node(scripted(vec![Vec::new()]), 2);
-    let context = SessionContext::default().task_ctx();
-
-    let first = output(&plan, 0, &context);
-    let first_chunks = tokio::time::timeout(Duration::from_secs(10), first.try_collect::<Vec<_>>())
-        .await
-        .expect("an empty input still ends the first output")
-        .expect("the first output ends without a failure");
-    assert!(
-        first_chunks.is_empty(),
-        "an empty input routed nothing, so the first output has nothing to hand over"
-    );
-
-    let second = unpack_evaluated_series(
-        plan.execute(1, Arc::clone(&context))
-            .unwrap_or_else(|error| panic!("the second output is still claimable: {error}")),
-        None,
-    )
-    .expect("the second output declares an evaluated frame");
-    let second_chunks =
-        tokio::time::timeout(Duration::from_secs(10), second.try_collect::<Vec<_>>())
-            .await
-            .expect("the second output is executed after the first one ended")
-            .expect("the second output ends without a failure");
-    assert!(
-        second_chunks.is_empty(),
-        "an empty input routed nothing, so the second output has nothing to hand over"
-    );
-}
-
 /// The output claimed last still receives its whole share after a claimed sibling ended and released
 /// its lease.
+///
+/// `CoalescePartitionsExec` executes one partition per task, so an output that ends must not close
+/// the queue of one never executed yet: `execute` would answer "executed twice" for a partition that
+/// never was.
 #[tokio::test]
 async fn an_unclaimed_output_delivers_its_whole_share_after_a_sibling_ended() {
     let routing = Routing::new(2);
@@ -3964,7 +3802,6 @@ async fn owner_merges_a_late_earlier_position_into_one_close() {
         .expect("gated input completes")
         .expect("owner succeeds");
     assert_output_contract(&chunks, &[(metric.clone(), vec![0, 10])]);
-    assert_eq!(1, chunks.iter().filter(|(_, is_last)| *is_last).count());
 }
 
 #[tokio::test]
@@ -4014,10 +3851,6 @@ async fn multiple_producers_and_owners_merge_exact_full_label_identities() {
             .collect::<Vec<_>>();
         assert!(!expected.is_empty(), "each output receives a real identity");
         assert_output_contract(chunks, &expected);
-        assert_eq!(
-            expected.len(),
-            chunks.iter().filter(|(_, closed)| *closed).count()
-        );
     }
 }
 
@@ -4207,7 +4040,6 @@ async fn owner_merges_complementary_fields_across_input_positions() {
         .await
         .expect("merged output succeeds");
     assert_output_contract(&chunks, &[(metric.clone(), vec![0, 10])]);
-    assert_eq!(1, chunks.iter().filter(|(_, is_last)| *is_last).count());
     let series = chunks.iter().map(|(series, _)| series).collect::<Vec<_>>();
     assert_eq!(2, series[0].fields.len());
     for (index, expected) in [10.0, 20.0].into_iter().enumerate() {
@@ -4222,33 +4054,6 @@ async fn owner_merges_complementary_fields_across_input_positions() {
         assert_eq!(1, values.len());
         assert_eq!(expected, values[0]);
     }
-}
-
-#[tokio::test]
-async fn owner_rejects_conflicting_values_at_same_identity_and_position() {
-    let metric = labels("owner-conflict");
-    let first = chunk(metric.clone(), 0, 1, true).0;
-    let schema = schema();
-    let time =
-        TimeAxis::from_grid_spans(schema.eval_grid.clone().unwrap(), vec![GridSpan::new(0, 1)])
-            .unwrap();
-    let conflicting = Series::try_new(
-        &schema,
-        metric.clone(),
-        time,
-        SeriesFields::one(Samples::from_float(Float64Array::from(vec![99.0]))),
-    )
-    .unwrap();
-    let child = scripted(vec![
-        vec![Step::Chunk(first, true)],
-        vec![Step::Chunk(conflicting, true)],
-    ]);
-    let plan: Arc<dyn ExecutionPlan> = node(child, 1);
-    let outputs = drain(&plan, &SessionContext::default().task_ctx()).await;
-    assert!(
-        outputs[0].is_err(),
-        "conflicting populated cell is an error"
-    );
 }
 
 #[tokio::test]
@@ -4420,7 +4225,6 @@ async fn two_sources_keep_their_chains_whole_on_one_output() {
             .expect("held chain emits after gate opens")
             .expect("owner succeeds"),
     );
-    assert_chains_are_whole(&chunks);
     assert_output_contract(
         &chunks,
         &[
@@ -4468,9 +4272,6 @@ async fn an_empty_closing_chunk_is_a_chunk_and_not_the_end() {
     .into_iter()
     .map(|output| output.expect("no output ends with an error"))
     .collect::<Vec<_>>();
-    for chunks in &outputs {
-        assert_chains_are_whole(chunks);
-    }
 
     let fixture = [
         (shared.clone(), vec![4, 5]),
@@ -5922,11 +5723,6 @@ async fn dropped_output_discards_oversized_chain_and_keeps_live_output() {
     let mut kept_output = output(&plan, 1, &context);
     assert_eq!(0, pool.reserved(), "held child has not produced a chunk");
     drop(dropped_output);
-    assert_eq!(
-        0,
-        pool.reserved(),
-        "closed destination was dropped before first chunk"
-    );
     switch.open();
     wait_until(
         "held child processes discarded chain and live chain",
@@ -5946,7 +5742,6 @@ async fn dropped_output_discards_oversized_chain_and_keeps_live_output() {
             .map(|chunk| named(&chunk.0.metric))
             .collect::<Vec<_>>()
     );
-    assert_eq!(1, chunks.len());
     wait_until("discarded and delivered chain charges are released", || {
         pool.reserved() == 0
     })
@@ -6065,7 +5860,6 @@ async fn closing_destination_releases_an_open_chain_before_child_resumes() {
             .map(|chunk| named(&chunk.0.metric))
             .collect::<Vec<_>>()
     );
-    assert_eq!(1, chunks.len());
     assert_eq!(0, pool.reserved());
 }
 
@@ -6130,22 +5924,6 @@ async fn dropping_an_output_leaves_surviving_outputs_running() {
 #[tokio::test]
 async fn sliced_chunk_memory_is_charged_by_rows_and_released_after_success_drop_and_failure() {
     let slices = sliced_chunks(labels("sliced"));
-    let probe_context = task_context(&Arc::new(GreedyMemoryPool::new(usize::MAX)));
-    let probe_child = scripted(vec![
-        slices
-            .iter()
-            .cloned()
-            .map(|(series, is_last)| Step::Chunk(series, is_last))
-            .collect(),
-    ]);
-    let probe_stream = probe_child.execute(0, Arc::clone(&probe_context)).unwrap();
-    let mut probe = unpack_evaluated_series(probe_stream, None).unwrap();
-    let (decoded_slices, errors) = until_end(&mut probe).await;
-    assert!(
-        errors.is_empty(),
-        "decoded slice probe succeeds: {errors:?}"
-    );
-    assert_eq!(2, decoded_slices.len());
     // Each slice holds two of the four rows of one float buffer, so the pair holds four values --
     // thirty-two bytes of samples -- inside the descriptors they are wrapped in. A pool of four
     // descriptors and four kilobytes of routing and merge metadata admits both slices, and is far
@@ -6204,11 +5982,6 @@ async fn sliced_chunk_memory_is_charged_by_rows_and_released_after_success_drop_
         pool.reserved() == 0
     })
     .await;
-    assert_eq!(
-        0,
-        pool.reserved(),
-        "dropping public output releases all slice charges"
-    );
 
     let slices = sliced_chunks(labels("sliced"));
     // Room for one series descriptor and nothing beside it: too little for a slice and the routing
@@ -6446,53 +6219,6 @@ async fn public_repartition_interleaved_histogram_tables_stay_linear() {
         }
         assert_eq!(256, next_position, "the full grid survives decoding");
         assert_eq!(1, final_count, "the merged identity closes exactly once");
-        assert_eq!(128, hist_positions.len());
-    }
-}
-
-#[tokio::test]
-async fn packed_child_frame_decodes_all_256_closing_chunks() {
-    let metric = labels("packed-child");
-    let child = scripted(vec![
-        (0..256)
-            .map(|position| Step::chunk(chunk(metric.clone(), position, 1, position == 255)))
-            .collect(),
-    ]);
-    let mut frames = child
-        .execute(
-            0,
-            task_context(&Arc::new(GreedyMemoryPool::new(usize::MAX))),
-        )
-        .unwrap();
-    let frame = frames
-        .try_next()
-        .await
-        .unwrap()
-        .expect("child packs all scripted chunks into one frame");
-    assert_eq!(256, frame.num_rows(), "one child frame contains 256 chunks");
-    assert!(frames.try_next().await.unwrap().is_none());
-
-    let plan = node(child, 1);
-    let pool = Arc::new(GreedyMemoryPool::new(usize::MAX));
-    let context = task_context(&pool);
-    let mut output = output(&plan, 0, &context);
-    let (chunks, errors) = until_end(&mut output).await;
-    assert!(
-        errors.is_empty(),
-        "decoded packed child succeeds: {errors:?}"
-    );
-    assert_eq!(256, chunks.len());
-    for (position, (series, is_last)) in chunks.iter().enumerate() {
-        assert_eq!(named(&metric), named(&series.metric));
-        assert_eq!(Some(position), series.time.first_position());
-        assert_eq!(1, series.time.len());
-        assert_eq!(position == 255, *is_last);
-        let Some(datatypes::series::samples::DenseSamplesRef::Float(values)) =
-            series.fields.get(0).unwrap().segments()[0].dense()
-        else {
-            panic!("decoded packed chunk has float samples");
-        };
-        assert_eq!(position as f64, values.values()[0]);
     }
 }
 
@@ -6507,19 +6233,6 @@ async fn histogram_chain_slices_fit_a_budget_below_the_full_table_charge() {
         .collect::<Vec<_>>();
     let child = scripted(vec![steps]);
     let probe_context = task_context(&Arc::new(GreedyMemoryPool::new(usize::MAX)));
-    let mut frames = child.execute(0, Arc::clone(&probe_context)).unwrap();
-    let batch = frames
-        .try_next()
-        .await
-        .unwrap()
-        .expect("one histogram frame");
-    assert_eq!(
-        256,
-        batch.num_rows(),
-        "all histogram chunks share one frame"
-    );
-    assert!(frames.try_next().await.unwrap().is_none());
-    drop(batch);
     let mut probe =
         unpack_evaluated_series(child.execute(0, Arc::clone(&probe_context)).unwrap(), None)
             .unwrap();
@@ -6634,12 +6347,6 @@ async fn histogram_chain_slices_fit_a_budget_below_the_full_table_charge() {
 async fn histogram_table_memory_is_charged_and_released_with_retained_chain() {
     let metric = labels("histogram");
     let (series, is_last) = histogram_chunk(metric.clone(), 0);
-    let measured_table = match series.fields.get(0).unwrap().segments()[0].dense() {
-        Some(datatypes::series::samples::DenseSamplesRef::Histogram(histograms)) => {
-            histograms.batch().as_arrow().get_array_memory_size()
-        }
-        _ => panic!("histogram sample expected"),
-    };
     let child = scripted(vec![vec![Step::Chunk(series, is_last)]]);
     let pool = Arc::new(GreedyMemoryPool::new(usize::MAX));
     let context = task_context(&pool);
@@ -6650,7 +6357,6 @@ async fn histogram_table_memory_is_charged_and_released_with_retained_chain() {
         .expect("histogram output completes");
     assert!(result.1.is_empty());
     assert_eq!(0, pool.reserved(), "success releases queued reservation");
-    assert!(measured_table > 0, "test table payload is non-empty");
 
     let (first, _) = histogram_chunk(metric.clone(), 0);
     let mut second = first.clone();

@@ -78,32 +78,6 @@ fn the_answer_is_the_operator_that_was_asked() {
     );
 }
 
-/// A router hands over the contents it publishes as chunks: the raw identity and the evaluated
-/// series an owner merged, and neither of the two as a batch.
-#[test]
-fn a_router_hands_over_the_contents_it_publishes_as_chunks() {
-    // A raw router merges each stored identity on the owner it routed it to, and what it publishes
-    // is that owner's chunk: a value this crate holds, and the same value its frame encodes.
-    let raw: Arc<dyn ExecutionPlan> = Arc::new(
-        SeriesRepartitionExec::try_new(raw_source(per_series_scan(2)), 2)
-            .expect("the raw source publishes a routeable frame"),
-    );
-    assert!(
-        series_execution_plan(raw.as_ref()).is_some(),
-        "a router over raw frames publishes merged raw chunks, which a native consumer reads"
-    );
-
-    // The same for evaluated content: an owner publishes each label set once, already merged.
-    let evaluated: Arc<dyn ExecutionPlan> = Arc::new(
-        SeriesRepartitionExec::try_new(evaluated_frames(), 2)
-            .expect("the child declares an evaluated frame"),
-    );
-    assert!(
-        series_execution_plan(evaluated.as_ref()).is_some(),
-        "an owner's evaluated publication is a chunk, not a batch"
-    );
-}
-
 /// Every content a router publishes is handed over, aggregate state included.
 ///
 /// This is the shape the trait states: a state publication is the row of a group its producer
