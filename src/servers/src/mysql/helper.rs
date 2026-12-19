@@ -218,9 +218,10 @@ pub fn convert_value(
 
 fn time_to_scalar_value(bytes: &[u8], t: &ConcreteDataType) -> Result<ScalarValue> {
     let micros = time_param_micros(bytes)?;
-    let nanos = (micros >= 0)
-        .then(|| micros.checked_mul(1_000))
-        .flatten()
+    // A typed TIME value is a time of day; the binary result writer rejects 24 hours or more.
+    let nanos = (0..86_400_000_000)
+        .contains(&micros)
+        .then(|| micros * 1_000)
         .ok_or_else(|| {
             error::InvalidParameterSnafu {
                 reason: format!(
@@ -309,7 +310,16 @@ fn double_to_scalar_value(
         ConcreteDataType::UInt64(_) => {
             Ok(ScalarValue::UInt64(Some(double_to_int(f, t, f64::to_u64)?)))
         }
-        ConcreteDataType::Float32(_) => Ok(ScalarValue::Float32(Some(f as f32))),
+        ConcreteDataType::Float32(_) => {
+            let narrowed = f as f32;
+            if narrowed.is_infinite() && f.is_finite() {
+                return error::InvalidParameterSnafu {
+                    reason: format!("parameter value {f} cannot be represented as {}", t.name()),
+                }
+                .fail();
+            }
+            Ok(ScalarValue::Float32(Some(narrowed)))
+        }
         ConcreteDataType::Float64(_) => Ok(ScalarValue::Float64(Some(f))),
 
         _ => error::PreparedStmtTypeMismatchSnafu {
@@ -460,7 +470,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_double_param_to_integer_rejects_lossy_values() {
+    fn test_double_param_rejects_lossy_values() {
         let coltype = ColumnType::MYSQL_TYPE_DOUBLE;
         assert_eq!(
             ScalarValue::Int32(Some(-42)),
@@ -474,6 +484,8 @@ mod tests {
             (-1.0, ConcreteDataType::uint64_datatype()),
             (f64::NAN, ConcreteDataType::int32_datatype()),
             (f64::INFINITY, ConcreteDataType::uint64_datatype()),
+            (1e300, ConcreteDataType::float32_datatype()),
+            (-1e300, ConcreteDataType::float32_datatype()),
         ];
         for (f, t) in cases {
             assert!(
@@ -486,14 +498,16 @@ mod tests {
     #[test]
     fn test_time_param_to_time64() {
         let t = ConcreteDataType::time_nanosecond_datatype();
-        // 1 day 02:03:04.500000, then the same value negated.
-        let positive = [0, 1, 0, 0, 0, 2, 3, 4, 0x20, 0xa1, 0x07, 0];
-        let negative = [1, 1, 0, 0, 0, 2, 3, 4, 0x20, 0xa1, 0x07, 0];
-        let micros = (26 * 3600 + 3 * 60 + 4) * 1_000_000 + 500_000;
+        // 23:59:59.500000 is the time of day; 1 day 00:00:00 and a negative value are not.
+        let in_range = [0, 0, 0, 0, 0, 23, 59, 59, 0x20, 0xa1, 0x07, 0];
+        let one_day = [0, 1, 0, 0, 0, 0, 0, 0];
+        let negative = [1, 0, 0, 0, 0, 2, 3, 4, 0x20, 0xa1, 0x07, 0];
+        let micros = (23 * 3600 + 59 * 60 + 59) * 1_000_000 + 500_000;
         assert_eq!(
             ScalarValue::Time64Nanosecond(Some(micros * 1000)),
-            time_to_scalar_value(&positive, &t).unwrap()
+            time_to_scalar_value(&in_range, &t).unwrap()
         );
+        assert!(time_to_scalar_value(&one_day, &t).is_err());
         assert!(time_to_scalar_value(&negative, &t).is_err());
         assert!(time_to_scalar_value(&[0; 5], &t).is_err());
     }

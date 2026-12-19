@@ -712,9 +712,11 @@ where
 {
     match server_type {
         None => Ok(unconverted(data)),
-        Some(ConcreteDataType::Float32(_)) => {
-            Ok(ScalarValue::Float32(checked_cast(data, T::to_f32)?))
-        }
+        // `to_f32` saturates a finite value beyond the f32 range to infinity.
+        Some(ConcreteDataType::Float32(_)) => Ok(ScalarValue::Float32(checked_cast(data, |n| {
+            n.to_f32()
+                .filter(|f| f.is_finite() || !n.to_f64().is_some_and(f64::is_finite))
+        })?)),
         Some(ConcreteDataType::Float64(_)) => {
             Ok(ScalarValue::Float64(checked_cast(data, T::to_f64)?))
         }
@@ -2163,6 +2165,8 @@ mod test {
             (T::FLOAT8, None, "1.5", Ok(V::Float64(Some(1.5)))),
             (T::FLOAT4, Some(D::Float64), "2.5", Ok(V::Float64(Some(2.5)))),
             (T::FLOAT8, Some(D::Float32), "1.5", Ok(V::Float32(Some(1.5)))),
+            (T::FLOAT8, Some(D::Float32), "1e300", Err(OUT_OF_RANGE)),
+            (T::FLOAT8, Some(D::Float32), "-1e300", Err(OUT_OF_RANGE)),
             (T::FLOAT4, Some(D::Int8), "100", Ok(V::Int8(Some(100)))),
             (T::FLOAT8, Some(D::Int32), "2.7", Err(OUT_OF_RANGE)),
             (T::FLOAT4, Some(D::UInt8), "-0.5", Err(OUT_OF_RANGE)),
@@ -2177,6 +2181,8 @@ mod test {
             (T::NUMERIC, Some(D::UInt64), "18446744073709551616", Err(OUT_OF_RANGE)),
             (T::NUMERIC, Some(D::UInt64), "-1", Err(OUT_OF_RANGE)),
             (T::NUMERIC, Some(D::UInt64), "1.5", Err(OUT_OF_RANGE)),
+            // pgJDBC sends BigDecimal("3.00") with its scale.
+            (T::NUMERIC, Some(D::UInt64), "3.00", Ok(V::UInt64(Some(3)))),
             (T::NUMERIC, ts(TimeUnit::Millisecond), "-1000", Ok(V::TimestampMillisecond(Some(-1000), None))),
             (T::NUMERIC, ts(TimeUnit::Millisecond), "1000.5", Err(OUT_OF_RANGE)),
             (T::NUMERIC, ts(TimeUnit::Millisecond), "9223372036854775808", Err(OUT_OF_RANGE)),
