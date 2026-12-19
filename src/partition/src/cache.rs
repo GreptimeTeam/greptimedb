@@ -19,9 +19,11 @@ use common_error::ext::BoxedError;
 use common_meta::cache::{CacheContainer, Initializer, TableRoute, TableRouteCacheRef};
 use common_meta::instruction::CacheIdent;
 use common_meta::rpc::router::RegionRoute;
+use mito_codec::tsid::TsidHash;
 use moka::future::Cache;
 use snafu::ResultExt;
 use store_api::storage::{RegionId, TableId};
+use tokio::sync::OnceCell;
 
 use crate::expr::PartitionExpr;
 use crate::manager::{PartitionInfo, PartitionInfoWithVersion};
@@ -47,18 +49,9 @@ pub struct PhysicalPartitionInfo {
 
 #[derive(Debug, Clone)]
 pub enum CachedPartitionInfo {
-    Physical(Arc<PhysicalPartitionInfo>),
+    /// Share the physical format lookup across logical writers only when routing by TSID.
+    Physical(Arc<PhysicalPartitionInfo>, Arc<OnceCell<TsidHash>>),
     Logical(TableId),
-}
-
-impl CachedPartitionInfo {
-    /// Returns the physical partitions if the cached partition info is physical.
-    pub fn into_physical(self) -> Option<Arc<PhysicalPartitionInfo>> {
-        match self {
-            CachedPartitionInfo::Physical(partitions) => Some(partitions),
-            CachedPartitionInfo::Logical(_) => None,
-        }
-    }
 }
 
 pub type PartitionInfoCache = CacheContainer<TableId, CachedPartitionInfo, CacheIdent>;
@@ -137,11 +130,14 @@ fn init_factory(
                         &physical.region_routes,
                     )?;
 
-                    CachedPartitionInfo::Physical(Arc::new(PhysicalPartitionInfo {
-                        partitions,
-                        read_partitions,
-                        route_version: physical.version(),
-                    }))
+                    CachedPartitionInfo::Physical(
+                        Arc::new(PhysicalPartitionInfo {
+                            partitions,
+                            read_partitions,
+                            route_version: physical.version(),
+                        }),
+                        Default::default(),
+                    )
                 }
                 TableRoute::Logical(logical) => {
                     let table_id = logical.physical_table_id();

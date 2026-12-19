@@ -23,7 +23,7 @@ use datatypes::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datatypes::data_type::{ConcreteDataType, DataType};
 use datatypes::value::{Value, ValueRef};
 use snafu::{OptionExt, ResultExt};
-use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
+use store_api::metric_engine_consts::is_metric_engine_internal_column;
 use store_api::storage::RegionNumber;
 
 use crate::PartitionRuleRef;
@@ -162,7 +162,7 @@ impl<'a> SplitReadRowHelper<'a> {
             .iter()
             .zip(&self.partition_cols_indexes)
         {
-            if name == DATA_SCHEMA_TABLE_ID_COLUMN_NAME {
+            if is_metric_engine_internal_column(name) {
                 continue;
             }
             let Some(index) = *index else {
