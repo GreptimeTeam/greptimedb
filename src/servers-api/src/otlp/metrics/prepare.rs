@@ -159,14 +159,10 @@ pub fn prepare_metrics(
                 };
                 match data {
                     metric::Data::Gauge(mut data) => {
-                        prepare_points!(data, Gauge, |point: &NumberDataPoint| point
-                            .value
-                            .is_none()
-                            && !has_no_recorded_value(point.flags))
+                        prepare_points!(data, Gauge, number_point_omits_value)
                     }
                     metric::Data::Sum(mut data) => {
-                        prepare_points!(data, Sum, |point: &NumberDataPoint| point.value.is_none()
-                            && !has_no_recorded_value(point.flags))
+                        prepare_points!(data, Sum, number_point_omits_value)
                     }
                     metric::Data::Histogram(mut data) => {
                         prepare_points!(data, Histogram, |_| false)
@@ -180,6 +176,12 @@ pub fn prepare_metrics(
         }
     }
     Ok(prepared)
+}
+
+/// A stale point has no value but still writes StaleNaN, so it keeps the
+/// value-carrying layout.
+fn number_point_omits_value(point: &NumberDataPoint) -> bool {
+    point.value.is_none() && !has_no_recorded_value(point.flags)
 }
 
 fn scalar_attribute_names(attrs: &[KeyValue]) -> impl Iterator<Item = &str> {
