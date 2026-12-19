@@ -123,6 +123,9 @@ these descriptors through an OSS writer.
 
 The [Narthex descriptor fixtures](manifest/narthex/) pin the inline samples and
 series JSON written by mito2. The samples tests also verify descriptor ownership.
+`narthex_id_layout_and_legacy_selection` checks the dense and IPC ID-only descriptors,
+verifies that neither layout writes key frames, and reads legacy samples after
+corrupting only their key frames.
 `legacy_narthex_sample_tail_keeps_physical_sequences` opens a sample SST with the
 frozen legacy descriptor. Without an explicit `use_file_sequence` opt-in, local
 reads retain the physical sequences even when they are all zero.

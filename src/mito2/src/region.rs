@@ -60,7 +60,8 @@ use crate::error::{
     CatchupAbandonedSnafu, EndStagingSnafu, Error, FlushableRegionStateSnafu,
     InvalidPartitionExprSnafu, PartitionExprVersionMismatchSnafu, RegionBusySnafu,
     RegionLeaseExpiredSnafu, RegionLeaseNotReceivedSnafu, RegionNotFoundSnafu, RegionStateSnafu,
-    RegionStoppedSnafu, RegionTruncatedSnafu, Result, UnexpectedSnafu, UpdateManifestSnafu,
+    RegionStoppedSnafu, RegionTruncatedSnafu, Result, SeriesIndexPublicationRejectedSnafu,
+    UnexpectedSnafu, UpdateManifestSnafu,
 };
 use crate::lease::{Deadline, NodeLease, lease_nanos};
 use crate::manifest::action::{
@@ -373,10 +374,10 @@ pub struct MitoRegion {
     /// **Only used for remote WAL pruning.**
     ///
     /// The value will be updated to the latest offset of the topic
-    /// if region receives a flush request or schedules a periodic flush task
-    /// and the region's memtable is empty.
+    /// if region receives a flush request or schedules a periodic flush task,
+    /// no write is in flight and the region's memtables are empty or all its WAL entries are flushed.
     ///
-    /// There are no WAL entries in range [flushed_entry_id, topic_latest_entry_id] for current region,
+    /// A replay of current region needs no WAL entries in range (flushed_entry_id, topic_latest_entry_id],
     /// which means these WAL entries maybe able to be pruned up to `topic_latest_entry_id`.
     pub(crate) topic_latest_entry_id: AtomicU64,
     /// Latest sampled storage usage for heartbeat reports.
@@ -657,7 +658,7 @@ impl MitoRegion {
     }
 
     /// Returns whether writes to this region should skip WAL.
-    pub(crate) fn skip_wal(&self) -> bool {
+    pub fn skip_wal(&self) -> bool {
         self.provider == Provider::Noop || self.version().options.skip_wal
     }
 
@@ -2464,12 +2465,39 @@ impl ManifestContext {
         let manifest = manager.manifest();
         let region_id = manifest.metadata.region_id;
         ensure!(
-            !manager.is_stopped()
-                && self.state.load().can_run_series_index_maintenance()
-                && manifest.truncated_entry_id == truncated
-                && manifest.pending_tails.is_empty()
-                && manifest.metadata == *metadata,
-            RegionBusySnafu { region_id }
+            !manager.is_stopped(),
+            SeriesIndexPublicationRejectedSnafu {
+                region_id,
+                reason: "manifest manager stopped"
+            }
+        );
+        ensure!(
+            self.state.load().can_run_series_index_maintenance(),
+            SeriesIndexPublicationRejectedSnafu {
+                region_id,
+                reason: "region state blocks maintenance"
+            }
+        );
+        ensure!(
+            manifest.truncated_entry_id == truncated,
+            SeriesIndexPublicationRejectedSnafu {
+                region_id,
+                reason: "region truncation changed"
+            }
+        );
+        ensure!(
+            manifest.pending_tails.is_empty(),
+            SeriesIndexPublicationRejectedSnafu {
+                region_id,
+                reason: "pending WAL tails"
+            }
+        );
+        ensure!(
+            manifest.metadata == *metadata,
+            SeriesIndexPublicationRejectedSnafu {
+                region_id,
+                reason: "region metadata changed"
+            }
         );
         for input in inputs {
             ensure!(
@@ -2478,7 +2506,10 @@ impl ManifestContext {
                     .get(&input.file_id().file_id())
                     .map(AsRef::as_ref)
                     == Some(input.meta_ref()),
-                RegionBusySnafu { region_id }
+                SeriesIndexPublicationRejectedSnafu {
+                    region_id,
+                    reason: format!("input index {:?} is missing or changed", input.file_id())
+                }
             );
         }
         let actions = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
@@ -4562,7 +4593,10 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(error, Error::RegionBusy { .. }));
+        assert!(!error.may_have_persisted_manifest_update());
+        assert!(
+            matches!(error, Error::SeriesIndexPublicationRejected { reason, .. } if reason.contains("region state blocks maintenance"))
+        );
         let manifest = region.manifest_ctx.manifest().await;
         assert!(manifest.series_indexes.contains_key(&input_meta.file_id));
         assert!(!manifest.series_indexes.contains_key(&output.file_id));
@@ -4607,7 +4641,10 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(error, Error::RegionBusy { .. }));
+        assert!(!error.may_have_persisted_manifest_update());
+        assert!(
+            matches!(error, Error::SeriesIndexPublicationRejected { reason, .. } if reason.contains("input index"))
+        );
         let manifest = region.manifest_ctx.manifest().await;
         assert!(manifest.series_indexes.contains_key(&input_meta.file_id));
         assert!(!manifest.series_indexes.contains_key(&output.file_id));

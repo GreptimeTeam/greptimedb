@@ -7734,6 +7734,54 @@ async fn native_fused_whole_vector_nodes_over_a_bare_scan_stay_native() {
     }
 }
 
+/// Without a dist planner to place an isolated candidate on a region boundary, a `topk` or
+/// `bottomk` over a bare float metric keeps a single frontend ranking instead of a standalone
+/// candidate followed by its final ranking in the same execution.
+#[tokio::test]
+async fn native_fused_ranking_over_a_bare_float_metric_keeps_one_ranking_without_the_dist_planner()
+{
+    for query in [
+        "topk(3, some_metric)",
+        "bottomk(2, some_metric)",
+        "topk by (tag_0) (3, some_metric)",
+        "topk without (tag_0) (3, some_metric)",
+        "topk(1.5, some_metric)",
+        "topk(0.5, some_metric)",
+    ] {
+        let plan = build_native_fused_plan(query, true).await;
+        let display = plan.display_indent().to_string();
+        let frontend = find_fused_series(&plan)
+            .unwrap_or_else(|| panic!("`{query}` must keep its frontend ranking: {display}"));
+        let NativeExpr::Vector {
+            input,
+            op: BoundVectorOp::TopK { .. },
+        } = &frontend.tree().root().expr
+        else {
+            panic!("`{query}` must rank on the frontend: {display}");
+        };
+        assert!(
+            matches!(&input.expr, NativeExpr::Input(bound) if bound.source_index == 0),
+            "`{query}` must rank one frame: {display}"
+        );
+        let [LogicalPlan::Extension(Extension { node })] = frontend.children() else {
+            panic!("`{query}` must have one prefix segment: {display}");
+        };
+        let prefix = node
+            .as_any()
+            .downcast_ref::<FusedSeries>()
+            .unwrap_or_else(|| panic!("`{query}` must fuse its selector prefix: {display}"));
+        assert!(
+            matches!(&prefix.tree().root().expr, NativeExpr::Instant { .. }),
+            "`{query}` must only evaluate its selector in the prefix: {display}"
+        );
+        assert!(
+            !promql::native::plan::isolated_candidate_ranking(prefix.tree().root()),
+            "`{query}` must not run a standalone candidate: {}",
+            prefix.tree()
+        );
+    }
+}
+
 /// Whether a per-point fold sits anywhere in `plan`, including inside a native tree.
 fn holds_parameterized_window(plan: &LogicalPlan) -> bool {
     let own = match plan {
@@ -7817,7 +7865,8 @@ async fn native_fused_parameterized_window_stays_above_the_merge_scan() {
 }
 
 /// A ranking above the split reads the merged vector as a whole - `topk(k, A ∪ B)` is
-/// `topk(k, topk(k, A) ∪ topk(k, B))` - so it is carried above the `Final` in every form of `k`.
+/// `topk(k, topk(k, A) ∪ topk(k, B))`, and `bottomk`, any grouping and a fractional or sub-unit `k`
+/// compose the same way - so it is carried above the `Final` in every form of `k`.
 #[tokio::test]
 async fn native_fused_topk_above_aggregate_splits_in_every_form() {
     for (query, per_point) in [
@@ -14027,9 +14076,7 @@ async fn date_functions_skip_native_histogram_columns_with_float_alternative() {
 #[tokio::test]
 async fn native_histogram_all_function_arms_route_correctly() {
     // Every native-histogram match arm in `create_function_expr` must route to the
-    // expected UDF when all field columns are native histograms. `holt_winters` shares
-    // the `double_exponential_smoothing` arm but is not registered in the promql
-    // parser (0.10), so it cannot be exercised through a query string.
+    // expected UDF when all field columns are native histograms.
     let cases = [
         // Range functions routed to native histogram UDFs.
         (
@@ -15837,6 +15884,91 @@ async fn test_matchers_to_expr() {
         \n          Filter: prometheus_tsdb_head_series.tag_1 ~ Utf8(\"^(?:(10.0.160.237:8080|10.0.160.237:9090))$\") AND prometheus_tsdb_head_series.timestamp >= TimestampMillisecond(-999, None) AND prometheus_tsdb_head_series.timestamp <= TimestampMillisecond(100000000, None) [tag_0:Utf8, tag_1:Utf8, tag_2:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N, field_2:Float64;N]\
         \n            TableScan: prometheus_tsdb_head_series [tag_0:Utf8, tag_1:Utf8, tag_2:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N, field_2:Float64;N]";
     assert_eq!(plan.display_indent_schema().to_string(), expected);
+}
+
+#[tokio::test]
+async fn test_matchers_to_expr_redundant_non_capturing_groups() {
+    // Regression test for #10573: `.*` and `(?:.*)` match exactly the same
+    // label values, so they must produce the same label predicate. The same
+    // holds for `.+` / `(?:.+)` and the negated matchers.
+    let state = build_query_engine_state();
+    let table = [(DEFAULT_SCHEMA_NAME.to_string(), "regex_metric".to_string())];
+
+    async fn plan(case: &str, table: &[(String, String)], state: &QueryEngineState) -> String {
+        let provider = build_test_table_provider_with_fields(table, &["region"]).await;
+        let stmt = build_eval_stmt(case);
+        PromPlanner::stmt_to_plan(provider, &stmt, state)
+            .await
+            .unwrap()
+            .display_indent_schema()
+            .to_string()
+    }
+
+    // Match-all: the regex predicate is dropped entirely. The `.`/newline
+    // caveat applies equally to every spelling.
+    let plain = plan(r#"regex_metric{region=~".*"}"#, &table, &state).await;
+    assert!(
+        !plain.contains("region ~"),
+        "match-all must drop the regex predicate: {plain}"
+    );
+    for grouped in [
+        r#"regex_metric{region=~"(?:.*)"}"#,
+        r#"regex_metric{region=~"(?:(?:.*))"}"#,
+    ] {
+        assert_eq!(
+            plan(grouped, &table, &state).await,
+            plain,
+            "grouped match-all must plan like `.*`"
+        );
+    }
+
+    // Match-nonempty: simplified to `region != ''`.
+    let plus = plan(r#"regex_metric{region=~".+"}"#, &table, &state).await;
+    assert!(
+        plus.contains(r#"region != Utf8("")"#),
+        "match-nonempty must become != '': {plus}"
+    );
+    assert_eq!(
+        plan(r#"regex_metric{region=~"(?:.+)"}"#, &table, &state).await,
+        plus
+    );
+
+    // Negated match-all: constant false.
+    let not_all = plan(r#"regex_metric{region!~".*"}"#, &table, &state).await;
+    assert!(
+        not_all.contains("Boolean(false)"),
+        "negated match-all must be false: {not_all}"
+    );
+    assert_eq!(
+        plan(r#"regex_metric{region!~"(?:.*)"}"#, &table, &state).await,
+        not_all
+    );
+
+    // Negated match-nonempty: `region = ''`.
+    let not_plus = plan(r#"regex_metric{region!~".+"}"#, &table, &state).await;
+    assert!(
+        not_plus.contains(r#"region = Utf8("")"#),
+        "negated match-nonempty must become = '': {not_plus}"
+    );
+    assert_eq!(
+        plan(r#"regex_metric{region!~"(?:.+)"}"#, &table, &state).await,
+        not_plus
+    );
+
+    // A group around a real pattern is not a match-all spelling: the regex
+    // predicate must survive untouched.
+    let real = plan(r#"regex_metric{region=~"(?:foo|bar)"}"#, &table, &state).await;
+    assert!(
+        real.contains(r#"region ~ Utf8("^(?:(?:foo|bar))$")"#),
+        "real pattern must keep its regex: {real}"
+    );
+
+    // A flagged group can change what `.` matches, so it must not be peeled.
+    let dotall = plan(r#"regex_metric{region=~"(?s:.*)"}"#, &table, &state).await;
+    assert!(
+        dotall.contains(r#"region ~ Utf8("^(?:(?s:.*))$")"#),
+        "flagged group must keep its regex: {dotall}"
+    );
 }
 
 #[tokio::test]

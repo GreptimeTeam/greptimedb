@@ -142,10 +142,6 @@ impl Attributes {
     pub fn get_ref(&self) -> &Vec<KeyValue> {
         &self.0
     }
-
-    pub fn get_mut(&mut self) -> &mut Vec<KeyValue> {
-        &mut self.0
-    }
 }
 
 /// Attributes shared by every span of one resource or scope.

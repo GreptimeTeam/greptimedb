@@ -44,7 +44,7 @@ fn is_resources_exhausted(error: &DataFusionError) -> bool {
 
 use super::{
     BinaryRuntime, HeldChunk, HeldInput, InputId, InputSlot, InstantRuntime, NativeChunk,
-    NativeExecutionState, NativeExecutor, NodeState, PairKernel, Reader, RetainedInput,
+    NativeExecutionState, NativeExecutor, NodeBuffer, NodeState, PairKernel, Reader, RetainedInput,
     RuntimeNode, RuntimeOp, Side, SourceFacts, TreeBuilder, buffered_fields, buffered_time,
     evaluated_bytes, grid_chunk_bytes, grid_end_ms, grid_position, map_chunk, map_workspace_bytes,
     raw_bytes, vector_series_with_k, vector_workspace_bytes,
@@ -59,7 +59,7 @@ use crate::map::MathOp;
 use crate::map_label::LabelRewrite;
 use crate::map_time::DateFunction;
 use crate::native::canonicalize::merge_label_rewrites;
-use crate::native::metrics::{NodeMetric, NodeMetrics};
+use crate::native::metrics::{NodeMetric, NodeMetrics, NodeMetricsSnapshot};
 use crate::native::plan::{
     AggregateKind, AggregateStage, AggregateStateSchema, BoundAggregate, BoundInput, BoundInstant,
     BoundMap, BoundScalar, BoundSetOp, BoundVectorOp, BoundWindow, Grouping, InstantValue, MapOp,
@@ -420,7 +420,7 @@ fn window_and_limitk_collect_only_unified_contributions() {
             .build(tree.root(), "root".to_string())
             .unwrap()
     };
-    let build = |node: NativeNode| build_with(node, &SourceFacts::none());
+    let build = |node: NativeNode| build_with(node, &SourceFacts::default());
 
     let raw_window = build(window_with(
         evaluated_input(Arc::clone(&grid)),
@@ -3124,6 +3124,78 @@ fn a_fanout_enqueue_failure_releases_every_recipient() {
             .is_err(),
         "a failed fanout execution accepted another input"
     );
+}
+
+/// A node is charged for what it holds, so a call that does not move that figure is no request.
+///
+/// Growing by nothing, giving nothing back and restoring the figure the node already holds all skip
+/// the pool; what would not fit is still refused, and the figures ANALYZE reads stay the node's.
+#[test]
+fn node_buffer_skips_requests_that_do_not_move_its_figure() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100));
+    let set = ExecutionPlanMetricsSet::new();
+    let metrics = Arc::new(NodeMetrics::default());
+    metrics.register("probe", &set, 0);
+    let mut buffer = NodeBuffer::new("native.probe", Arc::clone(&metrics), &pool);
+
+    buffer.grow(0).unwrap();
+    buffer.shrink(0).unwrap();
+    buffer.resize(0).unwrap();
+    assert_eq!(pool.reserved(), 0);
+
+    buffer.grow(60).unwrap();
+    assert_eq!(pool.reserved(), 60);
+    // The node already holds this figure.
+    buffer.resize(60).unwrap();
+    assert_eq!(pool.reserved(), 60);
+    buffer.grow(20).unwrap();
+    buffer.grow(20).unwrap();
+    assert_eq!(pool.reserved(), 100);
+    assert_eq!(buffer.reservation.size(), 100);
+
+    // The pool still refuses what does not fit, and the node keeps what it holds.
+    let error = buffer
+        .grow(1)
+        .expect_err("a request past the limit is refused");
+    assert!(is_resources_exhausted(&error), "{error}");
+    let error = buffer
+        .grow(60)
+        .expect_err("a larger request past the limit is refused");
+    assert!(is_resources_exhausted(&error), "{error}");
+    assert_eq!(pool.reserved(), 100);
+
+    let snapshot = NodeMetricsSnapshot::read(&set);
+    let figure = |name: &str| {
+        snapshot
+            .of("probe")
+            .iter()
+            .find(|(figure, _)| figure == name)
+            .map(|(_, value)| *value)
+    };
+    assert_eq!(figure(NodeMetric::CURRENT_RESERVED_BYTES), Some(100));
+    assert_eq!(figure(NodeMetric::PEAK_RESERVED_BYTES), Some(100));
+}
+
+/// A figure that is already past the limit must not make a request for nothing fail.
+///
+/// `MemoryReservation::grow` is the infallible path and always grants, so a pool can hold more than
+/// its limit. Asking it to admit zero more bytes is not a request, and it is not a refusal either.
+#[test]
+fn node_buffer_does_not_ask_a_full_pool_for_nothing() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(50));
+    let mut buffer = NodeBuffer::new("native.full", Arc::new(NodeMetrics::default()), &pool);
+    buffer.reservation.grow(80);
+    assert_eq!(pool.reserved(), 80);
+
+    buffer.grow(0).expect("a no-op reserves nothing");
+    buffer.resize(80).expect("the figure does not move");
+    buffer.shrink(0).expect("a no-op gives back nothing");
+    assert_eq!(pool.reserved(), 80);
+
+    // A real request still has to fit, and it does not.
+    let error = buffer.grow(1).expect_err("a real request is refused");
+    assert!(is_resources_exhausted(&error), "{error}");
+    assert_eq!(pool.reserved(), 80);
 }
 
 /// The collector refuses the malformed streams a streaming window refuses.
@@ -6458,7 +6530,7 @@ fn instant_candidate_span_covers_native_selection_at_boundaries() {
             // Empty chunks cannot be constructed through try_new, but may occur on this internal
             // boundary; exercise admission's endpoint search and the kernel's empty-axis path.
             RawSeriesChunk {
-                primary_key: Buffer::from_slice_ref(b"series-a"),
+                identity: Buffer::from_slice_ref(b"series-a").into(),
                 metric: Some(metric()),
                 time: RawTimestamps::try_new(ScalarBuffer::from(Vec::<i64>::new())).unwrap(),
                 fields: SeriesFields::one(Samples::from_float(Float64Array::new_null(0))),
@@ -12100,7 +12172,9 @@ fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
     );
     let mut held = HeldInput::default();
     let schema = raw_schema();
-    for timestamp in [0i64, 60_000] {
+    // Fill enough buckets for removals to leave tombstones even on targets
+    // with wide hash-table groups. Their exact placement is implementation-specific.
+    for timestamp in 0..37 {
         held.hold(
             NativeChunk::Raw(raw_chunk(&schema, &[timestamp], &[1.0], true)),
             &mut state.buffer,
@@ -12109,25 +12183,21 @@ fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
     }
     let entry = std::mem::size_of::<(usize, (usize, usize))>();
     let map_capacity = held.allocations.capacity();
-    let (_, charge, released) = held.pop().expect("the queue holds two chunks");
-    assert_eq!(
-        released, charge,
-        "a partial drain released more than its chunk's charge"
-    );
-    state.buffer.shrink(released).unwrap();
-    assert_eq!(
-        held.chunks.len(),
-        1,
-        "the partial drain left the wrong queue"
-    );
+    while held.chunks.len() > 1 {
+        let (_, charge, released) = held.pop().expect("the queue holds multiple chunks");
+        assert_eq!(
+            released, charge,
+            "a partial drain released more than its chunk's charge"
+        );
+        state.buffer.shrink(released).unwrap();
+    }
     assert!(
         held.allocations.len() < map_capacity,
         "the allocation map has no spare capacity, so charging it is not what this checks"
     );
     assert_eq!(
-        held.allocations.capacity(),
-        map_capacity,
-        "the partial drain dropped the allocation map's capacity"
+        held.charged_capacity, map_capacity,
+        "the partial drain released storage still owned by the allocation map"
     );
     assert_eq!(
         state.buffer.reservation.size(),
@@ -12135,8 +12205,8 @@ fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
         "the node's reservation is not what the held queue still bills"
     );
     let owed = held.bytes;
-    let container = held.chunks.capacity() * std::mem::size_of::<HeldChunk>()
-        + held.allocations.capacity() * entry;
+    let container =
+        held.chunks.capacity() * std::mem::size_of::<HeldChunk>() + map_capacity * entry;
     let (_, charge, released) = held.pop().expect("the queue holds one more chunk");
     assert_eq!(
         released, owed,
@@ -12152,6 +12222,7 @@ fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
         "the last chunk's charge did not leave out the container"
     );
     assert_eq!(held.bytes, 0, "the drained queue kept a charge");
+    assert_eq!(held.charged_capacity, 0);
     state.buffer.shrink(released).unwrap();
     assert_eq!(pool.reserved(), 0, "the drained queue kept its map");
 }

@@ -55,7 +55,8 @@ use promql::extension_plan::{
 };
 use promql::native::plan::{
     BoundInput, InstantValue, NativeExpr, NativeNode, NativeTree, NativeType,
-    binary_output_field_kind, fused_output_tags, native_tree_supported, uniform_field_kind,
+    binary_output_field_kind, fused_output_tags, isolated_candidate_ranking, native_tree_supported,
+    uniform_field_kind,
 };
 use promql::native::segment::{
     self, NATIVE_ORDERING, canonical_boundary_stages, canonical_local_prefix,
@@ -737,9 +738,8 @@ impl PromPlanner {
             // machine keeps the whole tree.
             //
             // The composition is offered once either way: it plans the operands below it itself.
-            let composes_first = self.native_fused
-                && query_engine_state.with_dist_planner()
-                && subtree_aggregate_operands(prom_expr);
+            let composes_first =
+                query_engine_state.with_dist_planner() && subtree_aggregate_operands(prom_expr);
             let mut composed_decline = None;
             if composes_first {
                 let composed = self
@@ -789,10 +789,7 @@ impl PromPlanner {
         format: FusedOutputFormat,
     ) -> Result<Option<NativePlanned>> {
         // No decline recorded: the whole-expression attempt already recorded the cause.
-        if !self.native_fused
-            || self.ctx.start != self.ctx.stmt_start
-            || self.ctx.end != self.ctx.stmt_end
-        {
+        if self.ctx.start != self.ctx.stmt_start || self.ctx.end != self.ctx.stmt_end {
             return Ok(None);
         }
         let mut inner = expr;
@@ -1068,9 +1065,6 @@ impl PromPlanner {
         query_engine_state: &QueryEngineState,
         format: FusedOutputFormat,
     ) -> Result<Option<NativePlanned>> {
-        if !self.native_fused {
-            return Ok(declined("native_route_not_requested"));
-        }
         // The whole expression, even when a subquery root compiles only its inner one.
         let expression = prom_expr.to_string();
         // A matrix root is planned only as an instant-query subquery, on its child grid. A range
@@ -1923,6 +1917,23 @@ impl PromPlanner {
                         .iter()
                         .any(|(scan, ..)| is_empty_discovered_input(scan))));
         let any_split_series = prepared.iter().any(|input| input.6);
+        let mut isolated_candidate_scan = spans_regions
+            && selectors.len() == 1
+            && !multi_input
+            && !cross_table
+            && subquery_root.is_none()
+            && statement_kind == Some(FieldKind::Float)
+            && prepared.len() == 1
+            && prepared[0].2.is_some()
+            && !prepared[0].6
+            && matches!(&prepared[0].0, LogicalPlan::TableScan(_))
+            && native_tree_supported(&tree)
+            && isolated_candidate_ranking(tree.root());
+        if isolated_candidate_scan {
+            isolated_candidate_scan = self
+                .routes_keep_series_in_one_region(&prepared[0].0, query_engine_state)
+                .await?;
+        }
         let bare_scans = prepared
             .iter()
             .map(|(scan, ..)| scan.clone())
@@ -2002,10 +2013,10 @@ impl PromPlanner {
         // column is the appended one, and no shape needs refusing.
         //
         // Catch the shape refusals before choosing native execution: errors raised during physical
-        // planning cannot fall back. This includes unsupported aggregates and `topk`, `limitk` or
-        // CountValues groupings; it does not cover data-dependent errors raised while executing the
-        // tree. A plan split over regions commits to the fused node without the split or a segment
-        // above it, so it checks itself the same way before that choice.
+        // planning cannot fall back. This includes unsupported aggregates and `topk`/`bottomk`,
+        // `limitk` or `count_values` groupings; it does not cover data-dependent errors raised while
+        // executing the tree. A plan split over regions commits to the fused node without the split
+        // or a segment above it, so it checks itself the same way before that choice.
         if (multi_input || per_source_inputs) && !native_tree_supported(&tree) {
             return Ok(declined("runtime_refuses_the_tree"));
         }
@@ -2027,6 +2038,84 @@ impl PromPlanner {
                 expression_field_names,
             )
         {
+            return Ok(Some(native_planned(
+                plan,
+                frame_metadata,
+                root_kind,
+                time,
+                grid,
+            )));
+        }
+        if isolated_candidate_scan
+            && let Some((candidate_tree, final_tree)) =
+                isolated_candidate_trees(&tree).context(DataFusionPlanningSnafu)?
+            && let NativeType::Samples(schema) = &tree.root().output
+            && let Some(publish_grid) = schema.eval_grid.clone()
+            && let [(candidate_metric, candidate_time, candidate_tags)] = per_source.as_slice()
+            && let [candidate_scan] = bare_scans.as_slice()
+        {
+            let candidate_frame = FusedSeries::series_frame_schema(&candidate_tree)
+                .context(DataFusionPlanningSnafu)?;
+            let candidate_schema = Arc::new(
+                DFSchema::try_from(candidate_frame.as_ref().clone())
+                    .context(DataFusionPlanningSnafu)?,
+            );
+            let candidate = FusedSeries::try_new_with_format(
+                Arc::from("segment"),
+                candidate_tree,
+                FusedSeriesBinding {
+                    grid: Arc::clone(&publish_grid),
+                    time_index: candidate_time.clone(),
+                    tags: candidate_tags.clone(),
+                    metric_name: candidate_metric.clone(),
+                },
+                vec![candidate_scan.clone()],
+                candidate_schema,
+                FusedOutputFormat::SeriesFrame,
+            )
+            .context(DataFusionPlanningSnafu)?;
+            let output_schema = match format {
+                FusedOutputFormat::PlainRows => {
+                    let Some(schema) = Self::fused_root_schema(
+                        &expression,
+                        &final_tree,
+                        &source_tags,
+                        &time,
+                        root_kind,
+                    )?
+                    else {
+                        return Ok(declined("root_has_no_value_columns"));
+                    };
+                    schema
+                }
+                FusedOutputFormat::SeriesFrame => {
+                    let frame = FusedSeries::series_frame_schema(&final_tree)
+                        .context(DataFusionPlanningSnafu)?;
+                    Arc::new(
+                        DFSchema::try_from(frame.as_ref().clone())
+                            .context(DataFusionPlanningSnafu)?,
+                    )
+                }
+            };
+            let node = FusedSeries::try_new_with_format(
+                Arc::from(expression.as_str()),
+                final_tree,
+                FusedSeriesBinding {
+                    grid: publish_grid,
+                    time_index: time.clone(),
+                    tags: tags.clone(),
+                    metric_name: metric.clone(),
+                },
+                vec![LogicalPlan::Extension(Extension {
+                    node: Arc::new(candidate),
+                })],
+                output_schema,
+                format,
+            )
+            .context(DataFusionPlanningSnafu)?;
+            let plan = LogicalPlan::Extension(Extension {
+                node: Arc::new(node),
+            });
             return Ok(Some(native_planned(
                 plan,
                 frame_metadata,
@@ -2713,6 +2802,34 @@ fn fused_output_schema(
     segment::fused_output_schema(&value_names, tags, time_index, field_kind)
         .map(Some)
         .context(DataFusionPlanningSnafu)
+}
+
+/// The two trees an isolated candidate ranking runs in: the candidate `topk` or `bottomk` ranking,
+/// with the query's grouping and `k`, that ranks whole series on one source partition, and the
+/// same ranking over the evaluated candidate union.
+fn isolated_candidate_trees(
+    tree: &NativeTree,
+) -> std::result::Result<Option<(NativeTree, NativeTree)>, DataFusionError> {
+    let NativeExpr::Vector { op, .. } = &tree.root().expr else {
+        return Ok(None);
+    };
+    let output = tree.root().output.clone();
+    let final_tree = NativeTree::try_new(NativeNode {
+        expr: NativeExpr::Vector {
+            input: Box::new(NativeNode {
+                expr: NativeExpr::Input(BoundInput {
+                    source_index: 0,
+                    output: output.clone(),
+                    ordering: NATIVE_ORDERING,
+                    time_unit: Default::default(),
+                }),
+                output: output.clone(),
+            }),
+            op: op.clone(),
+        },
+        output,
+    })?;
+    Ok(Some((tree.clone(), final_tree)))
 }
 
 /// Builds the two nodes a split native aggregate runs in.

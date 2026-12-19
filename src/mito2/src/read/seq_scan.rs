@@ -210,18 +210,14 @@ impl SeqScan {
         debug_assert_eq!(1, self.properties.partitions.len());
         let partition_ranges = &self.properties.partitions[0];
 
-        if let Some(preparation) = &self.narthex_preparation {
-            let source = preparation
-                .prepare_batches(
-                    self.stream_ctx.clone(),
-                    partition_ranges.clone(),
-                    part_metrics,
-                    QueryScanContext::default().memory_pool,
-                )
-                .await?;
-            return source.read_batches(
-                0..store_api::region_engine::PreparedSeriesSource::num_series(source.as_ref()),
-            );
+        if self.stream_ctx.input.requires_narthex_preparation() {
+            return crate::read::series_scan::prepared::compact_samples(
+                &self.stream_ctx,
+                partition_ranges,
+                &part_metrics,
+                QueryScanContext::default().memory_pool,
+            )
+            .await;
         }
 
         let reader = Self::merge_all_flat_ranges_for_compaction(
@@ -387,6 +383,11 @@ impl SeqScan {
         file_scan_semaphore: Option<Arc<Semaphore>>,
         merge_semaphore: Option<Arc<Semaphore>>,
     ) -> Result<(BoxedRecordBatchStream, usize)> {
+        if may_cache_range_results(stream_ctx)
+            && partition_pruner.try_skip_pruned_partition_range(part_range, part_metrics)
+        {
+            return Ok((Box::pin(futures::stream::empty()), DEFAULT_READ_BATCH_SIZE));
+        }
         let cache_key =
             build_range_cache_key(stream_ctx, part_range, Some(&partition_pruner)).map(|key| {
                 if read_mode == FlatReadMode::CrossRangeMerge {
@@ -398,25 +399,34 @@ impl SeqScan {
         let ctx = stream_ctx.clone();
         let range = *part_range;
         let metrics = part_metrics.clone();
-        CachedRangeReader {
+        let pruner = partition_pruner.clone();
+        let mut built = false;
+        let source = CachedRangeReader {
             stream_ctx,
             part_range,
             key: cache_key,
             metrics: part_metrics,
         }
-        .build(move || async move {
-            Self::build_uncached_partition_range(
-                &ctx,
-                &range,
-                read_mode,
-                &metrics,
-                partition_pruner,
-                file_scan_semaphore,
-                merge_semaphore,
-            )
-            .await
+        .build(|| {
+            built = true;
+            async move {
+                Self::build_uncached_partition_range(
+                    &ctx,
+                    &range,
+                    read_mode,
+                    &metrics,
+                    pruner,
+                    file_scan_semaphore,
+                    merge_semaphore,
+                )
+                .await
+            }
         })
-        .await
+        .await?;
+        if !built {
+            partition_pruner.skip_partition_range(part_range, part_metrics);
+        }
+        Ok(source)
     }
 
     async fn build_uncached_partition_range(
