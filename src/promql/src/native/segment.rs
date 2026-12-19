@@ -26,8 +26,10 @@ use std::sync::Arc;
 
 use common_query::native_histogram::native_histogram_value_type;
 use common_query::series_frame::raw_series_frame_schema_with_ordering;
+use common_telemetry::warn;
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, TimeUnit as ArrowTimeUnit};
 use datafusion::common::{DFSchema, DFSchemaRef};
+use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{Extension, LogicalPlan, UserDefinedLogicalNodeCore};
 use datatypes::data_type::DataType as _;
 use datatypes::series::SeriesOrdering;
@@ -886,19 +888,31 @@ fn build_evaluated_segment(
         tags: output_tags.clone(),
         metric_name: None,
     };
-    Some((frame_segment(tree, binding, inputs)?, output_tags))
+    let plan = match frame_segment(tree, binding, inputs) {
+        Ok(Some(plan)) => plan,
+        Ok(None) => return None,
+        Err(error) => {
+            warn!(
+                "cannot build regional segment over sources {:?}: {error}",
+                sources
+            );
+            return None;
+        }
+    };
+    Some((plan, output_tags))
 }
 
+/// `Ok(None)` when the native runtime does not support `tree`; construction failures are errors.
 fn frame_segment(
     tree: NativeTree,
     binding: FusedSeriesBinding,
     inputs: Vec<LogicalPlan>,
-) -> Option<LogicalPlan> {
+) -> datafusion::common::Result<Option<LogicalPlan>> {
     if !native_tree_supported(&tree) {
-        return None;
+        return Ok(None);
     }
-    let frame = FusedSeries::series_frame_schema(&tree).ok()?;
-    let frame = DFSchema::try_from(frame.as_ref().clone()).ok()?;
+    let frame = FusedSeries::series_frame_schema(&tree)?;
+    let frame = DFSchema::try_from(frame.as_ref().clone())?;
     let plan = FusedSeries::try_new_with_format(
         Arc::from("segment"),
         tree,
@@ -906,11 +920,10 @@ fn frame_segment(
         inputs,
         Arc::new(frame),
         FusedOutputFormat::SeriesFrame,
-    )
-    .ok()?;
-    Some(LogicalPlan::Extension(Extension {
+    )?;
+    Ok(Some(LogicalPlan::Extension(Extension {
         node: Arc::new(plan),
-    }))
+    })))
 }
 
 impl RegionalPlacement {
@@ -919,8 +932,9 @@ impl RegionalPlacement {
         self.frontend.is_none()
     }
 
-    /// Replaces each cut by a frame in its original source slot. On failure the caller
-    /// keeps the unmodified tree and its unmarked raw inputs.
+    /// Replaces each cut by a frame in its original source slot. Returns `Ok(None)` when a cut
+    /// is not a bare-scan source, so the caller keeps the unmodified tree and its unmarked raw
+    /// inputs; construction failures are errors.
     #[allow(clippy::type_complexity)]
     pub fn into_frontend(
         self,
@@ -929,53 +943,75 @@ impl RegionalPlacement {
         per_source: &[(Option<Arc<str>>, String, Vec<String>)],
         grid: &Arc<EvalGrid>,
         output_tags_of: OutputTags,
-    ) -> Option<NativeTree> {
-        let frontend = self.frontend?;
+    ) -> datafusion::common::Result<Option<NativeTree>> {
+        let Some(frontend) = self.frontend else {
+            return Ok(None);
+        };
         if children.len() != source_tags.len() {
-            return None;
+            return Ok(None);
         }
         let cuts = self.cuts;
         let mut producers = Vec::with_capacity(cuts.len());
         for (index, node) in cuts {
-            let LogicalPlan::Extension(extension) = children.get(index)? else {
-                return None;
+            let Some(LogicalPlan::Extension(extension)) = children.get(index) else {
+                return Ok(None);
             };
-            let source = extension.node.as_any().downcast_ref::<RawSeriesSource>()?;
+            let Some(source) = extension.node.as_any().downcast_ref::<RawSeriesSource>() else {
+                return Ok(None);
+            };
             let inputs = source.inputs();
             if source.merges_label_sets()
                 || !matches!(inputs.as_slice(), [LogicalPlan::TableScan(_)])
             {
-                return None;
+                return Ok(None);
             }
             let marked = source.clone().with_whole_series_routes();
-            let tags = output_tags_of(&node, source_tags)?;
+            let Some(tags) = output_tags_of(&node, source_tags) else {
+                return Ok(None);
+            };
             let local = NativeTree::try_new(if index == 0 {
                 node
             } else {
                 rewrite_inner_segment(&node, &[index])
             })
-            .ok()?;
-            let (metric, time_index, scan_tags) = per_source.get(index)?;
+            .map_err(|error| {
+                DataFusionError::Context(
+                    format!("cannot build regional segment over source {index}"),
+                    Box::new(error),
+                )
+            })?;
+            let Some((metric, time_index, scan_tags)) = per_source.get(index) else {
+                return Ok(None);
+            };
             let binding = FusedSeriesBinding {
                 grid: fused_publish_grid(local.root(), grid),
                 time_index: time_index.clone(),
                 tags: scan_tags.clone(),
                 metric_name: metric.clone(),
             };
-            let plan = frame_segment(
+            let Some(plan) = frame_segment(
                 local,
                 binding,
                 vec![LogicalPlan::Extension(Extension {
                     node: Arc::new(marked),
                 })],
-            )?;
+            )
+            .map_err(|error| {
+                DataFusionError::Context(
+                    format!("cannot build regional segment over source {index}"),
+                    Box::new(error),
+                )
+            })?
+            else {
+                return Ok(None);
+            };
             producers.push((index, plan, tags));
         }
         for (index, plan, tags) in producers {
             children[index] = plan;
             source_tags[index] = tags;
         }
-        Some(frontend)
+        Ok(Some(frontend))
     }
 }
 
@@ -1045,7 +1081,18 @@ fn build_inner_segment(
         tags,
         metric_name: metric,
     };
-    Some((frame_segment(tree, binding, inputs)?, output_tags))
+    let plan = match frame_segment(tree, binding, inputs) {
+        Ok(Some(plan)) => plan,
+        Ok(None) => return None,
+        Err(error) => {
+            warn!(
+                "cannot build regional segment over sources {:?}: {error}",
+                sources
+            );
+            return None;
+        }
+    };
+    Some((plan, output_tags))
 }
 
 /// Plans `tree` as several segments, or `None` when there is nothing to cut or a segment cannot be
@@ -1310,7 +1357,8 @@ pub fn segment_tree(
 mod tests {
     use std::sync::Arc;
 
-    use datafusion::logical_expr::{EmptyRelation, Union};
+    use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
+    use datafusion::logical_expr::{EmptyRelation, TableScanBuilder, TableSource, Union};
     use datatypes::series::SeriesOrdering;
     use datatypes::series::samples::{FieldSpec, SeriesSchema};
     use datatypes::series::time::{EvalGrid, GridSpec};
@@ -1373,11 +1421,70 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct TestTableSource(SchemaRef);
+
+    impl TableSource for TestTableSource {
+        fn schema(&self) -> SchemaRef {
+            Arc::clone(&self.0)
+        }
+    }
+
+    fn table_scan(name: &str) -> LogicalPlan {
+        let schema = Arc::new(Schema::new(vec![Field::new("ts", DataType::Int64, false)]));
+        LogicalPlan::TableScan(
+            TableScanBuilder::new(name, Arc::new(TestTableSource(schema)))
+                .build()
+                .unwrap(),
+        )
+    }
+
+    fn table_raw_source(name: &str) -> LogicalPlan {
+        LogicalPlan::Extension(Extension {
+            node: Arc::new(
+                RawSeriesSource::try_new(
+                    Arc::from("cpu"),
+                    vec!["host".to_string()],
+                    vec!["value".to_string()],
+                    table_scan(name),
+                )
+                .unwrap(),
+            ),
+        })
+    }
+
     fn empty_input() -> LogicalPlan {
         LogicalPlan::EmptyRelation(EmptyRelation {
             produce_one_row: false,
             schema: Arc::new(DFSchema::empty()),
         })
+    }
+
+    fn scalar_node(grid: &Arc<EvalGrid>) -> NativeNode {
+        NativeNode {
+            expr: NativeExpr::EvalTime { date: None },
+            output: NativeType::Scalar(Arc::clone(grid)),
+        }
+    }
+
+    fn evaluated_source_node(grid: &Arc<EvalGrid>, source_index: usize) -> NativeNode {
+        let raw = NativeType::Samples(Arc::new(SeriesSchema {
+            fields: vec![FieldSpec {
+                name: Arc::from("value"),
+            }]
+            .into(),
+            eval_grid: None,
+        }));
+        let source = NativeNode {
+            expr: NativeExpr::Input(BoundInput {
+                output: raw.clone(),
+                source_index,
+                ordering: SeriesOrdering::Contiguous,
+                time_unit: Default::default(),
+            }),
+            output: raw,
+        };
+        selection(source, evaluated(grid))
     }
 
     fn row_source() -> LogicalPlan {
@@ -1461,6 +1568,86 @@ mod tests {
             panic!("the segment has one source");
         };
         child.clone()
+    }
+
+    #[test]
+    fn frame_segment_returns_construction_errors_as_errors() {
+        let grid = grid();
+        let binding = FusedSeriesBinding {
+            grid: Arc::clone(&grid),
+            time_index: "ts".to_string(),
+            tags: vec!["host".to_string()],
+            metric_name: Some(Arc::from("cpu")),
+        };
+        let scalar = NativeTree::try_new(scalar_node(&grid)).unwrap();
+        let error = frame_segment(scalar, binding.clone(), vec![table_raw_source("a")])
+            .expect_err("a scalar segment cannot declare a frame schema");
+        assert!(error.to_string().contains("scalar root"), "{error}");
+
+        let raw = NativeType::Samples(Arc::new(SeriesSchema {
+            fields: vec![FieldSpec {
+                name: Arc::from("value"),
+            }]
+            .into(),
+            eval_grid: None,
+        }));
+        let raw_tree = NativeTree::try_new(NativeNode {
+            expr: NativeExpr::Input(BoundInput {
+                output: raw.clone(),
+                source_index: 0,
+                ordering: SeriesOrdering::Contiguous,
+                time_unit: Default::default(),
+            }),
+            output: raw,
+        })
+        .unwrap();
+        assert!(
+            frame_segment(raw_tree, binding, vec![table_raw_source("a")])
+                .expect("an unsupported tree is not an error")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn into_frontend_propagates_a_failed_producer() {
+        let grid = grid();
+        let mut children = vec![table_raw_source("a"), table_raw_source("b")];
+        let mut source_tags = vec![vec!["host".to_string()], vec!["host".to_string()]];
+        let original_children = children.clone();
+        let original_tags = source_tags.clone();
+        let per_source = vec![
+            (
+                Some(Arc::from("cpu")),
+                "ts".to_string(),
+                vec!["host".to_string()],
+            ),
+            (
+                Some(Arc::from("cpu")),
+                "ts".to_string(),
+                vec!["host".to_string()],
+            ),
+        ];
+        let placement = RegionalPlacement {
+            frontend: Some(NativeTree::try_new(scalar_node(&grid)).unwrap()),
+            cuts: vec![
+                (0, evaluated_source_node(&grid, 0)),
+                (1, scalar_node(&grid)),
+            ],
+        };
+        let error = placement
+            .into_frontend(
+                &mut children,
+                &mut source_tags,
+                &per_source,
+                &grid,
+                |_, tags| Some(tags.first()?.clone()),
+            )
+            .expect_err("a failed second producer must not be discarded");
+        let message = error.to_string();
+        assert!(message.contains("source 1"), "{message}");
+        assert!(message.contains("scalar root"), "{message}");
+        assert_eq!(children, original_children);
+        assert_eq!(source_tags, original_tags);
     }
 
     #[test]
