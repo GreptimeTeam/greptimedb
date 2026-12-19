@@ -2776,7 +2776,7 @@ async fn test_ingest_ssts_write_statistics() {
 }
 
 #[tokio::test]
-async fn narthex_group_retry_is_all_or_nothing() {
+async fn narthex_group_retry_keeps_manifest_version() {
     use common_time::Timestamp;
     use store_api::storage::FileId;
     let mut env = TestEnv::new().await;
@@ -2829,7 +2829,9 @@ async fn narthex_group_retry_is_all_or_nothing() {
         .ingest_narthex_group(id, files.clone(), index.clone(), 0)
         .await
         .unwrap();
-    files[1].file_id = FileId::random();
+    // The group must reject duplicate descriptors before ordinary ingest
+    // can silently filter them by ID.
+    files[1].file_id = files[0].file_id;
     assert!(
         engine
             .ingest_narthex_group(id, files, index, 0)

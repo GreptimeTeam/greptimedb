@@ -364,4 +364,4 @@ A new `FileMeta` field (`sst/file.rs`) must stay optional and fail closed when
 absent, and needs manifest fixture coverage.
 
 Independent Narthex sample and index writers are exported from `access_layer`.
-`MitoEngine::ingest_narthex_group` validates retries in the region edit queue.
+`MitoEngine::ingest_narthex_group` uses the same ingest path as paired writes.

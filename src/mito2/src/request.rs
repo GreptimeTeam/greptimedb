@@ -1647,7 +1647,6 @@ impl Waiters {
 /// Transient execution semantics; this is never serialized into the manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RegionEditKind {
-    NarthexGroup { partition_expr_version: u64 },
     Ingest { partition_expr_version: u64 },
     Import { external: bool },
 }

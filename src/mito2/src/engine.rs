@@ -741,8 +741,9 @@ impl MitoEngine {
     }
 
     /// Atomically ingest disjoint time windows under a single series index.
-    /// Callers must verify exact union coverage before uploading. Identical retries
-    /// succeed while the whole group is visible. Rewrites require reconciliation.
+    /// The caller supplies exact index coverage and retries with the same file IDs.
+    /// As with paired ingestion, the worker skips visible samples by ID. If all
+    /// samples are visible, the current series indexes are left unchanged.
     pub async fn ingest_narthex_group(
         &self,
         region_id: RegionId,
@@ -788,14 +789,8 @@ impl MitoEngine {
             series_indexes_to_add: vec![index.into()],
             ..Default::default()
         };
-        self.edit_region_with_kind(
-            region_id,
-            edit,
-            RegionEditKind::NarthexGroup {
-                partition_expr_version,
-            },
-        )
-        .await
+        self.ingest_edit(region_id, edit, partition_expr_version)
+            .await
     }
 
     async fn ingest_edit(
@@ -834,9 +829,7 @@ impl MitoEngine {
 
         let (tx, rx) = oneshot::channel();
         let preload = match kind {
-            RegionEditKind::NarthexGroup { .. } | RegionEditKind::Ingest { .. } => {
-                *PRELOAD_SST_ON_INGEST
-            }
+            RegionEditKind::Ingest { .. } => *PRELOAD_SST_ON_INGEST,
             RegionEditKind::Import { .. } => true,
         };
         let mut request = RegionEditRequest::new(region_id, edit, preload, tx);
