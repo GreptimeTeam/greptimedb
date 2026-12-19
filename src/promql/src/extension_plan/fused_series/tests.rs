@@ -545,9 +545,6 @@ fn evaluated_of(schema: &SeriesSchema, grid: &Arc<EvalGrid>) -> NativeType {
 
 #[test]
 fn duplicate_evidence_detects_binaries_in_dynamic_nodes() {
-    use crate::histogram_eval::HistogramFunction;
-    use crate::native::plan::BoundVectorOp;
-
     let grid = grid();
     let binary = binary_tree(raw_schema(), raw_schema()).root().clone();
     let scalar_of = |input| NativeNode {
@@ -1594,9 +1591,8 @@ async fn constant_topk_over_parameterized_topk_keeps_suffix_rows() {
 /// one output series per input series, so it cannot keep a source's matching key: it needs every
 /// series of that source in one place.
 ///
-/// Each of these shapes takes a per-point `time()` or a literal parameter, which is exactly the case
-/// a parameter-shaped `same_source` arm was tempted to pass through. Answering `PartitionLocal` here
-/// does not only cost parallelism: a `topk` or a histogram function run once per partition answers
+/// Each of these shapes takes a per-point `time()` or a literal parameter. Answering
+/// `PartitionLocal` here would be wrong, not just slower: a `topk` run once per partition answers
 /// the union of the per-partition rankings.
 #[test]
 fn whole_vector_parameter_nodes_need_every_series_in_one_partition() {
@@ -3824,7 +3820,8 @@ async fn metrics_reports_no_figure_of_the_tree_it_runs() {
     );
 }
 
-/// Caching membership preserves the old filtering rule and the live tree's changing values.
+/// `metrics()` reports a fixed membership - the custom metrics and every non-node metric - while the
+/// live tree's values keep changing.
 #[tokio::test]
 async fn metrics_membership_is_fixed_while_native_tree_values_change() {
     let exec = plan(rate_tree(), memory_exec(two_series_frames())).unwrap();
@@ -3860,10 +3857,9 @@ async fn metrics_membership_is_fixed_while_native_tree_values_change() {
         tree_output_values(&native_tree(&after).report())
     );
 
-    // Compare the cached membership against the complete set using the pre-cache filtering rule.
-    // This also catches a future operator metric registered during execute but omitted by the cache.
+    // A metric registered during execute but missing from the fixed membership fails here.
     let registered = node_metric_set(&exec);
-    let formerly_reported = registered
+    let expected = registered
         .iter()
         .filter(|metric| {
             matches!(metric.value(), MetricValue::Custom { .. })
@@ -3871,7 +3867,7 @@ async fn metrics_membership_is_fixed_while_native_tree_values_change() {
         })
         .map(|metric| metric.value().name().to_string())
         .collect::<Vec<_>>();
-    assert_eq!(formerly_reported, names(&after));
+    assert_eq!(expected, names(&after));
 }
 
 /// The complete registration and the ANALYZE tree retain figures from every execution partition.
@@ -4451,8 +4447,7 @@ async fn a_series_spanning_chunks_keeps_absolute_positions_and_closes_once() {
 
 /// A tree the runtime does not execute is refused when the execution plan is built.
 ///
-/// The runtime folds every supported `Complete` kind now, `quantile` among them, so the tree below
-/// asks for a grouping no kernel can address - a group by a value field. What the test pins is the
+/// The tree below groups by a value field, which no kernel can address. What the test pins is the
 /// refusal happening while the plan is built, not the particular kind of node that provokes it.
 #[tokio::test]
 async fn a_tree_the_runtime_cannot_run_is_rejected_when_the_exec_is_built() {
@@ -4707,8 +4702,6 @@ fn fragmented_raw_input_is_reconciled_even_at_width_one() {
 /// Disjoint regional streams keep their contiguous guarantee and need no raw owner.
 #[tokio::test]
 async fn contiguous_raw_input_runs_rate_directly_at_any_width() {
-    use crate::extension_plan::SeriesRepartitionExec;
-
     let samples = series_samples(1.0);
     let region_batch = |key, samples: &[(i64, f64)]| {
         let batch = frame(&series_chunk(key, samples, true));
@@ -6145,24 +6138,11 @@ fn exchanges_between(plan: &Arc<dyn ExecutionPlan>, stop: &Arc<dyn ExecutionPlan
 
 /// The node asks the optimizer for nothing, so no exchange can be inserted under it.
 ///
-/// A window holds the state of the series it is reading and closes it on the chunk carrying
-/// `is_last`, so it can answer a series only if the whole series arrives in the partition it reads.
-/// What makes that true is the input: a raw series frame comes from `SeriesScan`, whose contract is
-/// that the same series (primary key) always reaches the same partition
-/// (`src/mito2/src/read/series_scan.rs`), and the frame decoder keeps each series' chunks contiguous
-/// within that partition. The node therefore needs the input's own layout kept, not a particular
-/// layout of its own.
-///
-/// The trap is the requirement writing that as `KeyPartitioned`, which reads like the honest
-/// description of the guarantee. A `Hash|KeyPartitioned` requirement is classed as a hash
-/// requirement, and a hash requirement forces a hash exchange whenever the child has more than one
-/// partition - even where the child already satisfies it, and even when the partition counts match.
-/// A hash exchange does not preserve order, so it would interleave one series' chunks across
-/// partitions and the decoder would close a series it has not finished. Asking for
-/// [`Distribution::UnspecifiedDistribution`] is what leaves the child alone, and declining extra
-/// partitioning is the second half of the same thing: no round-robin is added to raise parallelism
-/// either. The node is not pinned to one partition — it runs one tree per input partition and keeps
-/// the input's count.
+/// A window answers a series only if the whole series arrives in the partition it reads, which the
+/// input's own layout already guarantees. A `KeyPartitioned` requirement would be classed as a hash
+/// requirement and force an order-breaking hash exchange over any multi-partition child, so the
+/// node asks for [`Distribution::UnspecifiedDistribution`] and declines extra partitioning, while
+/// keeping the input's partition count.
 #[test]
 fn the_input_is_left_alone_so_no_exchange_can_be_inserted() {
     let exec = plan(rate_tree(), memory_exec_partitioned(vec![vec![], vec![]]))
@@ -6251,8 +6231,6 @@ fn unequal_output_schemas_are_not_ordered_equal() {
 /// A later repeated-source enqueue failure is surfaced before any output and releases the input.
 #[tokio::test]
 async fn a_later_repeated_source_enqueue_failure_releases_the_input() {
-    use common_query::series_frame::unpack_raw_series;
-
     let schema = raw_schema();
     let chunk = series_chunk("web-1", &series_samples(1.0)[..4], false);
     let one_frame = frame_of(&schema, &chunk);
@@ -6712,7 +6690,7 @@ fn partial_plan(
     .to_execution_plan(vec![explicit(input)])
 }
 
-/// Reads the output state frames for one partition and validates their declared binding.
+/// Reads the output state frames of one partition.
 async fn state_batches(exec: &Arc<dyn ExecutionPlan>, partition: usize) -> Vec<RecordBatch> {
     exec.execute(partition, SessionContext::default().task_ctx())
         .unwrap()
@@ -7578,37 +7556,18 @@ async fn a_pending_input_does_not_hold_the_rows_a_frame_buffered() {
     let source = staged(Arc::clone(&schema), move || {
         Box::pin(
             StagedStream::new(Arc::clone(&staged_schema), batches.clone())
-                // The third read is the one that reports pending. By then the first two chunks have
-                // filled an evaluation window, so the encoder is holding rows: the boundary is met
-                // with something buffered, which is the case worth checking.
+                // By the third read, which reports pending, two chunks have filled a window.
                 .pending_after(2)
                 .counted(&staged_handed),
         )
     });
-    let tree = rate_tree();
-    let node = FusedSeries::try_new_with_format(
-        Arc::from(PROMQL),
-        tree.clone(),
-        binding(&tree),
-        vec![input_plan(schema)],
-        canonical_frame_schema(&tree),
-        FusedOutputFormat::SeriesFrame,
-    )
-    .expect("a rate tree is evaluated on a grid");
+    let node = frame_node(&rate_tree());
     let exec = plan_of(node, source).expect("the runtime executes the tree");
     let declared = exec.schema();
     let mut stream = exec
         .execute(0, SessionContext::default().task_ctx())
         .expect("the node executes");
 
-    // Poll by hand so the boundary is observable: `await` runs through the pending poll, and every
-    // later assertion would then hold whether or not the rows came out at the right moment.
-    //
-    // The pending poll is the one under test. `StagedStream` wakes itself straight after reporting
-    // pending, so a stream that answered nothing there would still be collected correctly; the only
-    // way to see the difference is to look at what that single poll returned. Two chunks have been
-    // read by then and an evaluation window is full, so the encoder is holding rows: it must answer
-    // them, not pending.
     let next = stream.next();
     futures::pin_mut!(next);
     let mut answered = match futures::poll!(next) {
@@ -7857,10 +7816,7 @@ async fn two_chains_that_close_on_one_label_set_each_keep_their_frame() {
 
 #[test]
 fn duplicate_evidence_claims_share_evidence_and_never_reissue_partitions() {
-    use std::sync::{Arc, Mutex};
-
     use super::{EvidenceClaims, claim_evidence};
-    use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
     let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
     let claims = Mutex::new(EvidenceClaims {
         evidence: None,
@@ -9303,8 +9259,7 @@ async fn assert_same_rows_per_owner(
 /// that skipped a piece, or put it on another owner, could answer neither.
 ///
 /// The router is read on its own first, so that what it hands over is checked where it decides it:
-/// the new contract is that an identity's pieces are merged *into one canonical chain* before they
-/// are published, so each label set leaves as one run of rows closed by its last row - a frame
+/// an identity's pieces are merged *into one canonical chain* before they are published, so each label set leaves as one run of rows closed by its last row - a frame
 /// encodes a merged series as one row per dense sample segment, so that run can be several rows -
 /// and the Fused above has nothing left to collect. Then the whole composition runs on the same
 /// fixtures with all three owners read at once, which is the partitioned shape it exists for, and
@@ -10225,11 +10180,8 @@ async fn a_three_owner_evaluated_router_hands_over_what_its_frames_decode_to() {
         );
         let published = published_frames(&publishing).await;
         assert_eq!(3, published.len(), "one publication per owner");
-        // The router routes by a hash of the label set, so which owners carry a series is not this
-        // test's to fix - only that every label set is published, on whichever owner owns it, and
-        // that the chunks match the frames there. A merged series whose pieces sit on disjoint grid
-        // positions is encoded as one row per dense segment, so the rows of an owner are not the
-        // count of its series and are not compared against it.
+        // Which owner carries a label set is the routing hash's choice, so only that every label
+        // set is published once and matches the frames of its owner is checked.
 
         let handing: Arc<dyn ExecutionPlan> = Arc::new(
             SeriesRepartitionExec::try_new(aliasing_producer(routed_evaluated_partitions()), 3)
