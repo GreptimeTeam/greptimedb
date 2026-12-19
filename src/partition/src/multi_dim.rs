@@ -23,7 +23,7 @@ use datafusion_expr::{ColumnarValue, Expr};
 use datafusion_physical_expr::PhysicalExpr;
 use datatypes::arrow;
 use datatypes::arrow::array::{
-    Array, BooleanArray, BooleanBufferBuilder, NullArray, RecordBatch, UInt32Array,
+    Array, BooleanArray, BooleanBufferBuilder, NullArray, RecordBatch, UInt32Array, UInt64Array,
 };
 use datatypes::arrow::buffer::BooleanBuffer;
 use datatypes::arrow::compute::prep_null_mask_filter;
@@ -32,9 +32,14 @@ use datatypes::arrow::record_batch::RecordBatchOptions;
 use datatypes::data_type::DataType as _;
 use datatypes::prelude::Value;
 use datatypes::vectors::{Helper, VectorRef};
+use mito_codec::batch_modifier::compute_tsid_array;
+use mito_codec::tsid::TsidHash;
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt, ensure};
-use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
+use store_api::metric_engine_consts::{
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
+    is_metric_engine_internal_column,
+};
 use store_api::storage::RegionNumber;
 
 use crate::PartitionRule;
@@ -84,6 +89,9 @@ pub struct MultiDimPartitionRule {
     /// [`PartitionEvalContext::FromPayload`].
     #[serde(skip)]
     eval_context: PartitionEvalContext,
+    /// Hash and name-sorted logical tag positions in `partition_columns`.
+    #[serde(skip)]
+    tsid_inputs: Option<(TsidHash, Vec<usize>)>,
 }
 
 impl MultiDimPartitionRule {
@@ -110,6 +118,7 @@ impl MultiDimPartitionRule {
             exprs,
             physical_expr_cache: RwLock::new(None),
             eval_context: PartitionEvalContext::FromPayload,
+            tsid_inputs: None,
         };
 
         if check_exprs {
@@ -124,6 +133,44 @@ impl MultiDimPartitionRule {
     pub(crate) fn with_eval_context(mut self, context: PartitionEvalContext) -> Self {
         self.eval_context = context;
         self
+    }
+
+    pub(crate) fn references_tsid(&self) -> bool {
+        self.name_to_index
+            .contains_key(DATA_SCHEMA_TSID_COLUMN_NAME)
+    }
+
+    /// Include the logical tags in the row splitter's projection, even when the
+    /// physical predicate only names the derived TSID.
+    pub(crate) fn set_tsid_inputs<'a>(
+        &mut self,
+        hash: TsidHash,
+        tags: impl Iterator<Item = &'a String>,
+    ) {
+        let mut indices = tags
+            .map(|name| {
+                if let Some(&index) = self.name_to_index.get(name) {
+                    return index;
+                }
+                let index = self.partition_columns.len();
+                self.partition_columns.push(name.clone());
+                self.name_to_index.insert(name.clone(), index);
+                index
+            })
+            .collect::<Vec<_>>();
+        indices.sort_unstable_by_key(|&i| &self.partition_columns[i]);
+        self.tsid_inputs = Some((hash, indices));
+    }
+
+    fn routing_tsids(&self, batch: &RecordBatch, hash: TsidHash, indices: &[usize]) -> UInt64Array {
+        let tags = indices
+            .iter()
+            .filter_map(|&i| {
+                let name = self.partition_columns[i].as_str();
+                batch.column_by_name(name).map(|array| (name, array))
+            })
+            .collect::<Vec<_>>();
+        compute_tsid_array(batch, tags.iter().copied(), hash)
     }
 
     pub fn exprs(&self) -> &[PartitionExpr] {
@@ -399,7 +446,7 @@ impl MultiDimPartitionRule {
         let mut fields = Vec::new();
         let mut arrays = Vec::new();
         for (name, value) in self.partition_columns.iter().zip(values) {
-            if name == DATA_SCHEMA_TABLE_ID_COLUMN_NAME {
+            if is_metric_engine_internal_column(name) {
                 continue;
             }
             let vector =
@@ -432,9 +479,11 @@ impl MultiDimPartitionRule {
         let PartitionEvalContext::WithTableId { table_id } = self.eval_context else {
             return Ok(None);
         };
-        let needs_inputs = self.partition_columns.iter().any(|name| {
-            name == DATA_SCHEMA_TABLE_ID_COLUMN_NAME || record_batch.column_by_name(name).is_none()
-        });
+        let needs_inputs = self.tsid_inputs.is_some()
+            || self.partition_columns.iter().any(|name| {
+                name == DATA_SCHEMA_TABLE_ID_COLUMN_NAME
+                    || record_batch.column_by_name(name).is_none()
+            });
         if !needs_inputs {
             return Ok(None);
         }
@@ -448,7 +497,7 @@ impl MultiDimPartitionRule {
             .iter()
             .zip(record_batch.columns())
         {
-            if field.name() != DATA_SCHEMA_TABLE_ID_COLUMN_NAME {
+            if !is_metric_engine_internal_column(field.name()) {
                 fields.push(field.clone());
                 columns.push(column.clone());
             }
@@ -460,6 +509,11 @@ impl MultiDimPartitionRule {
                     table_id;
                     record_batch.num_rows()
                 ])));
+            } else if name == DATA_SCHEMA_TSID_COLUMN_NAME
+                && let Some((hash, indices)) = &self.tsid_inputs
+            {
+                fields.push(Arc::new(Field::new(name, ArrowDataType::UInt64, false)));
+                columns.push(Arc::new(self.routing_tsids(record_batch, *hash, indices)));
             } else if record_batch.column_by_name(name).is_none() {
                 // The manager validates these columns against the logical schema.
                 // Omitted payload columns retain row routing's NULL semantics.
@@ -612,6 +666,89 @@ mod tests {
     use super::*;
     use crate::error::{self, Error};
     use crate::expr::col;
+
+    #[test]
+    fn test_logical_tsid_routing() {
+        use api::v1::helper::tag_column_schema;
+        use api::v1::value::ValueData;
+        use api::v1::{ColumnDataType, Row, Rows};
+        use datatypes::arrow::array::{ArrayRef, StringArray};
+
+        use crate::splitter::RowSplitter;
+
+        for hash in TsidHash::ALL {
+            let expected = hash.tsid_from_sorted_tags([("a", ""), ("z", "west")].into_iter());
+            let mut rule = MultiDimPartitionRule::try_new(
+                vec![
+                    DATA_SCHEMA_TABLE_ID_COLUMN_NAME.into(),
+                    DATA_SCHEMA_TSID_COLUMN_NAME.into(),
+                ],
+                vec![0, 1, 2],
+                vec![
+                    col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).lt(Value::UInt32(1029)),
+                    col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                        .gt_eq(Value::UInt32(1029))
+                        .and(col(DATA_SCHEMA_TSID_COLUMN_NAME).eq(Value::UInt64(expected))),
+                    col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                        .gt_eq(Value::UInt32(1029))
+                        .and(col(DATA_SCHEMA_TSID_COLUMN_NAME).not_eq(Value::UInt64(expected))),
+                ],
+                false,
+            )
+            .unwrap()
+            .with_eval_context(PartitionEvalContext::WithTableId { table_id: 1029 });
+            rule.set_tsid_inputs(
+                hash,
+                ["z".to_string(), "absent".to_string(), "a".to_string()].iter(),
+            );
+            let batch = RecordBatch::try_from_iter([
+                (
+                    "z",
+                    Arc::new(StringArray::from(vec!["west", "west"])) as ArrayRef,
+                ),
+                (
+                    "a",
+                    Arc::new(StringArray::from(vec![Some(""), None])) as ArrayRef,
+                ),
+                (
+                    DATA_SCHEMA_TSID_COLUMN_NAME,
+                    Arc::new(UInt64Array::from(vec![0, expected])) as ArrayRef,
+                ),
+            ])
+            .unwrap();
+            let masks = rule.split_record_batch(&batch).unwrap();
+            assert_eq!(masks[&1].array(), &BooleanArray::from(vec![true, false]));
+            assert_eq!(masks[&2].array(), &BooleanArray::from(vec![false, true]));
+
+            let rows = Rows {
+                schema: ["z", "a"]
+                    .map(|name| tag_column_schema(name, ColumnDataType::String))
+                    .to_vec(),
+                rows: [Some(""), None]
+                    .map(|value| Row {
+                        values: vec![
+                            ValueData::StringValue("west".into()).into(),
+                            value
+                                .map(|v| ValueData::StringValue(v.into()).into())
+                                .unwrap_or_default(),
+                        ],
+                    })
+                    .to_vec(),
+            };
+            let splits = RowSplitter::new(Arc::new(rule))
+                .split(rows.clone())
+                .unwrap();
+            for (i, row) in rows.rows.into_iter().enumerate() {
+                assert_eq!(
+                    splits[&(i as u32 + 1)],
+                    Rows {
+                        schema: rows.schema.clone(),
+                        rows: vec![row]
+                    }
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_partition_eval_context() {

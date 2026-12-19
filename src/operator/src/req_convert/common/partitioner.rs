@@ -1928,6 +1928,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_logical_context_routes_tsid_after_repartition() {
+        use mito_codec::tsid::TsidHash;
+
+        let tsid = || expr::col(metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME);
+        let west = TsidHash::Fxhash.tsid_from_sorted_tags([("a", "west")].into_iter());
+        let manager = create_context_fixture(
+            vec![
+                (0, Some(tsid().not_eq(DataValue::UInt64(west)))),
+                (1, Some(tsid().eq(DataValue::UInt64(west)))),
+            ],
+            &[1],
+        )
+        .await;
+        let mut info = logical_metric_table_info(1);
+        info.meta.schema = Arc::new(schema::Schema::new(vec![schema::ColumnSchema::new(
+            "a",
+            ConcreteDataType::string_datatype(),
+            true,
+        )]));
+        let partitioner = TablePartitioner::try_new(&manager, &info).await.unwrap();
+        let labels = ["east", "west"];
+        let rows = Rows {
+            schema: vec![api::v1::helper::tag_column_schema(
+                "a",
+                ColumnDataType::String,
+            )],
+            rows: labels
+                .map(|label| Row {
+                    values: vec![ValueData::StringValue(label.into()).into()],
+                })
+                .to_vec(),
+        };
+        // Both rows used to belong to region 0. A retry must split the original payload.
+        for insert in [true, false] {
+            let stale = build_row_request(rows.clone(), insert, 0, None);
+            let requests = partitioner.rebuild_write_requests(stale, &info).unwrap();
+            assert_eq!(requests.len(), 2);
+            for request in requests {
+                let (id, version, routed) = row_request_parts(&request);
+                let region = RegionId::from_u64(id).region_number();
+                assert_eq!(id, RegionId::new(info.table_id(), region).as_u64());
+                assert_eq!(version, partitioner.version(region).map(|v| v.value));
+                assert_eq!(routed.schema, rows.schema);
+                assert_eq!(
+                    routed.rows,
+                    std::slice::from_ref(&rows.rows[region as usize])
+                );
+            }
+        }
+
+        let batch = RecordBatch::try_from_iter([(
+            "a",
+            Arc::new(StringArray::from(labels.to_vec())) as datatypes::arrow::array::ArrayRef,
+        )])
+        .unwrap();
+        let requests = partitioner
+            .partition_tracked_bulk_insert_requests(batch.clone(), vec![0, 1], false)
+            .unwrap();
+        assert_eq!(requests.len(), 2);
+        for (request, owners) in requests {
+            let region = RegionId::from_u64(request.region_id).region_number() as usize;
+            assert_eq!(owners, vec![region]);
+            let Some(bulk_insert_request::Body::ArrowIpc(ipc)) = request.body else {
+                unreachable!()
+            };
+            assert_eq!(decode_ipc(&ipc), batch.slice(region, 1));
+        }
+    }
+
+    #[tokio::test]
     async fn test_logical_context_routes_mixed_partition_columns() {
         let column = || expr::col(metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME);
         let manager = create_context_fixture(

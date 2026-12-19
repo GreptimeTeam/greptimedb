@@ -17,16 +17,21 @@ use std::sync::Arc;
 
 use api::v1::Rows;
 use common_meta::cache::{TableRoute, TableRouteCacheRef};
+use common_meta::key::table_info::TableInfoManager;
 use common_meta::key::table_route::{PhysicalTableRouteValue, TableRouteManager};
 use common_meta::kv_backend::KvBackendRef;
 use common_meta::peer::Peer;
 use common_meta::rpc::router::{self, RegionRoute};
+use mito_codec::tsid::TsidHash;
 use snafu::{OptionExt, ResultExt};
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME,
+    is_metric_engine_internal_column,
 };
+use store_api::mito_engine_options::SST_FORMAT_KEY;
 use store_api::storage::{RegionId, RegionNumber};
 use table::metadata::{TableId, TableInfo};
+use tokio::sync::OnceCell;
 
 use crate::cache::{CachedPartitionInfo, PartitionInfoCacheRef, PhysicalPartitionInfo};
 use crate::error::{FindLeaderSnafu, Result};
@@ -44,6 +49,7 @@ pub type PartitionRuleManagerRef = Arc<PartitionRuleManager>;
 /// - filters (in case of select, deletion and update)
 pub struct PartitionRuleManager {
     table_route_manager: TableRouteManager,
+    table_info_manager: TableInfoManager,
     table_route_cache: TableRouteCacheRef,
     partition_info_cache: PartitionInfoCacheRef,
 }
@@ -70,6 +76,7 @@ impl PartitionRuleManager {
         partition_info_cache: PartitionInfoCacheRef,
     ) -> Self {
         Self {
+            table_info_manager: TableInfoManager::new(kv_backend.clone()),
             table_route_manager: TableRouteManager::new(kv_backend),
             table_route_cache,
             partition_info_cache,
@@ -161,31 +168,30 @@ impl PartitionRuleManager {
         &self,
         table_id: TableId,
     ) -> Result<Arc<PhysicalPartitionInfo>> {
-        let cached = self
-            .partition_info_cache
-            .get(table_id)
-            .await
-            .context(error::GetPartitionInfoSnafu)?
-            .context(error::TableRouteNotFoundSnafu { table_id })?;
-        match cached {
-            CachedPartitionInfo::Physical(info) => Ok(info),
-            CachedPartitionInfo::Logical(physical_table_id) => {
-                let cached = self
-                    .partition_info_cache
-                    .get(physical_table_id)
-                    .await
-                    .context(error::GetPartitionInfoSnafu)?
-                    .context(error::TableRouteNotFoundSnafu {
-                        table_id: physical_table_id,
-                    })?;
-                let info = cached.into_physical().context(error::UnexpectedSnafu{
-                        err_msg: format!(
-                            "Expected the physical partition info, but got logical partable route, table: {physical_table_id}"
-                        )
-                    })?;
+        Ok(self.physical_partition(table_id).await?.0)
+    }
 
-                Ok(info)
+    async fn physical_partition(
+        &self,
+        table_id: TableId,
+    ) -> Result<(Arc<PhysicalPartitionInfo>, Arc<OnceCell<TsidHash>>)> {
+        let lookup = |table_id| async move {
+            self.partition_info_cache
+                .get(table_id)
+                .await
+                .context(error::GetPartitionInfoSnafu)?
+                .context(error::TableRouteNotFoundSnafu { table_id })
+        };
+        let cached = match lookup(table_id).await? {
+            CachedPartitionInfo::Logical(id) => lookup(id).await?,
+            physical => physical,
+        };
+        match cached {
+            CachedPartitionInfo::Physical(info, hash) => Ok((info, hash)),
+            CachedPartitionInfo::Logical(id) => error::UnexpectedSnafu {
+                err_msg: format!("Expected a physical partition route, got logical table {id}"),
             }
+            .fail(),
         }
     }
 
@@ -211,9 +217,7 @@ impl PartitionRuleManager {
         &self,
         table_info: &TableInfo,
     ) -> Result<(PartitionRuleRef, HashMap<RegionNumber, Option<u64>>)> {
-        let partition_info = self
-            .find_physical_partition_info(table_info.table_id())
-            .await?;
+        let (partition_info, hash) = self.physical_partition(table_info.table_id()).await?;
         let partition_versions = partition_info
             .partitions
             .iter()
@@ -240,11 +244,35 @@ impl PartitionRuleManager {
         );
         let (partition_columns, eval_context) =
             Self::resolve_partition_columns_and_context(table_info, &exprs)?;
-        let partition_rule = Arc::new(
-            MultiDimPartitionRule::try_new(partition_columns, regions, exprs, false)?
-                .with_eval_context(eval_context),
-        ) as _;
-        Ok((partition_rule, partition_versions))
+        let mut rule = MultiDimPartitionRule::try_new(partition_columns, regions, exprs, false)?
+            .with_eval_context(eval_context);
+        if matches!(eval_context, PartitionEvalContext::WithTableId { .. })
+            && rule.references_tsid()
+        {
+            // The logical table's options do not describe the format of the stored keys.
+            let physical_id = partition_info.partitions[0].id.table_id();
+            let hash = hash
+                .get_or_try_init(|| async {
+                    let physical = self
+                        .table_info_manager
+                        .get(physical_id)
+                        .await
+                        .context(error::GetPartitionInfoSnafu)?
+                        .context(error::TableRouteNotFoundSnafu {
+                            table_id: physical_id,
+                        })?;
+                    let format = physical
+                        .table_info
+                        .meta
+                        .options
+                        .extra_options
+                        .get(SST_FORMAT_KEY);
+                    Ok::<_, error::Error>(TsidHash::from_sst_format(format.map(String::as_str)))
+                })
+                .await?;
+            rule.set_tsid_inputs(*hash, table_info.meta.row_key_column_names());
+        }
+        Ok((Arc::new(rule), partition_versions))
     }
 
     /// Find the leader of the region.
@@ -330,9 +358,9 @@ impl PartitionRuleManager {
         }
 
         // Catalog maps only physical partition columns present in the logical schema.
-        // The routing context can additionally supply __table_id.
+        // Routing supplies the table id and derives the TSID from the logical tags.
         for column in &referenced {
-            if column != DATA_SCHEMA_TABLE_ID_COLUMN_NAME
+            if !is_metric_engine_internal_column(column)
                 && table_info
                     .meta
                     .schema
