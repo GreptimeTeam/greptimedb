@@ -24,10 +24,12 @@ use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_expr::expr::NullTreatment;
 use datafusion_expr::{Expr, LogicalPlan, UserDefinedLogicalNode};
 use promql::extension_plan::{
-    EmptyMetric, FusedSeries, InstantManipulate, RangeManipulate, RawSeriesSource, SeriesDivide,
-    SeriesNormalize,
+    EmptyMetric, FusedOutputFormat, FusedSeries, InstantManipulate, RangeManipulate,
+    RawSeriesSource, SeriesDivide, SeriesNormalize,
 };
-use promql::native::plan::{AggregateStage, NativeExpr, reads_across_series};
+use promql::native::plan::{
+    AggregateStage, NativeExpr, paired_candidate_ranking, reads_across_series,
+};
 use promql::native::segment::region_local_segment;
 use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
 
@@ -281,7 +283,9 @@ impl Categorizer {
                         if op.stage == AggregateStage::Partial && !reads_across_series(input)
                 );
                 // A gather of one raw scan does not establish region-global ownership. Cross-series
-                // consumers need their existing split or frontend placement.
+                // consumers need their existing split or frontend placement. An isolated candidate
+                // ranking is not provable from its tree alone: the analyzer checks its pairing with
+                // a global ranking before admitting it.
                 if !region_local_segment(root) && !partial {
                     return Commutativity::NonCommutative;
                 }
@@ -403,6 +407,50 @@ impl Categorizer {
 
         true
     }
+}
+
+/// Whether `candidate` is the isolated candidate of the global ranking `parent`.
+///
+/// The candidate's expression shape alone is not a placement proof: it must publish an evaluated
+/// series frame to a parent fused ranking consuming it as its only input and ranking the same
+/// fixed `topk` or `bottomk` over that frame, with the same direction, grouping and `k`. A ranking
+/// without this direct paired parent stays non-commutative.
+pub(crate) fn paired_isolated_candidate(candidate: &LogicalPlan, parent: &LogicalPlan) -> bool {
+    let (LogicalPlan::Extension(candidate_ext), LogicalPlan::Extension(parent_ext)) =
+        (candidate, parent)
+    else {
+        return false;
+    };
+    let Some(candidate_fused) = candidate_ext.node.as_any().downcast_ref::<FusedSeries>() else {
+        return false;
+    };
+    let Some(parent_fused) = parent_ext.node.as_any().downcast_ref::<FusedSeries>() else {
+        return false;
+    };
+    if candidate_fused.is_canonical_producer()
+        || parent_fused.is_canonical_producer()
+        || candidate_fused.format() != FusedOutputFormat::SeriesFrame
+        || candidate_fused.binding().metric_name.is_none()
+    {
+        return false;
+    }
+    let [table_scan] = candidate_fused.children() else {
+        return false;
+    };
+    if !matches!(table_scan, LogicalPlan::TableScan(_)) {
+        return false;
+    }
+    let [child] = parent_fused.children() else {
+        return false;
+    };
+    let LogicalPlan::Extension(child_ext) = child else {
+        return false;
+    };
+    let Some(child_fused) = child_ext.node.as_any().downcast_ref::<FusedSeries>() else {
+        return false;
+    };
+    child_fused == candidate_fused
+        && paired_candidate_ranking(candidate_fused.tree().root(), parent_fused.tree().root())
 }
 
 #[cfg(test)]
@@ -808,6 +856,75 @@ mod tests {
             Categorizer::check_plan(&plan, None).unwrap(),
             Commutativity::Commutative
         ));
+    }
+
+    /// A complete `topk` over one bare scan has no paired global ranking above it, so it must not
+    /// commute to the regions: two regions ranking their own series separately could emit both a
+    /// 10 and a 9 instead of only the global 10.
+    #[test]
+    fn plain_topk_without_a_paired_global_rank_is_not_commutative() {
+        let mut stmt = native_statement();
+        stmt.expr = parser::parse("topk(1, some_metric)").unwrap();
+        let series_schema = Arc::new(SeriesSchema {
+            fields: Arc::from([FieldSpec { name: "v0".into() }]),
+            eval_grid: None,
+        });
+        let tree = compile_selectors(
+            &stmt,
+            &|_| Ok(Arc::clone(&series_schema)),
+            SeriesOrdering::Contiguous,
+            Some(FieldKind::Float),
+        )
+        .unwrap()
+        .tree;
+        let output_schema: DFSchemaRef = Arc::new(
+            DFSchema::new_with_metadata(
+                vec![
+                    (
+                        None,
+                        Arc::new(Field::new("v0", ArrowDataType::Float64, true)),
+                    ),
+                    (
+                        None,
+                        Arc::new(Field::new(
+                            "ts",
+                            ArrowDataType::Timestamp(ArrowTimeUnit::Millisecond, None),
+                            false,
+                        )),
+                    ),
+                ],
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let plan = LogicalPlan::Extension(Extension {
+            node: Arc::new(
+                FusedSeries::try_new(
+                    Arc::from("topk(1, some_metric)"),
+                    tree,
+                    FusedSeriesBinding {
+                        grid: statement_grid(&stmt).unwrap(),
+                        time_index: "ts".to_string(),
+                        tags: Vec::new(),
+                        metric_name: Some(Arc::from("some_metric")),
+                    },
+                    vec![table_scan_plan()],
+                    output_schema,
+                )
+                .unwrap(),
+            ),
+        });
+        assert!(matches!(
+            Categorizer::check_plan(&plan, None).unwrap(),
+            Commutativity::NonCommutative
+        ));
+        let analyzed = analyze(DistPlannerAnalyzer::default(), plan);
+        assert!(
+            !any_remote_input_holds(&analyzed, |plan| {
+                matches!(plan, LogicalPlan::Extension(extension) if extension.node.as_any().is::<FusedSeries>())
+            }),
+            "the unpaired ranking must stay above the regions: {analyzed}"
+        );
     }
 
     /// The region builds the node from the scan's own raw-series entrypoint, so an input that is

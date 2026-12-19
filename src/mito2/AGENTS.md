@@ -178,6 +178,8 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   The region worker owns COPY locks; task guards hold them through publication and
   installation so retries cannot race failure cleanup, including across region reopen.
   The last active or queued task removes its lock entry, including on cancellation.
+- Regions that share a `WalEntryDistributor` get no WAL entry until each has called `read` or
+  dropped its `WalEntryReceiver`, so nothing before that call may wait for another of them.
 - Sequence numbers are strictly increasing per region; dedup and snapshot reads
   depend on this. Do not change assignment lightly.
 - Manifest version is monotonic — never reset or skip it. Staging takes no version:
@@ -362,3 +364,6 @@ path entry points, or alter a persisted format (manifest, SST, WAL).
 
 A new `FileMeta` field (`sst/file.rs`) must stay optional and fail closed when
 absent, and needs manifest fixture coverage.
+
+Independent Narthex sample and index writers are exported from `access_layer`.
+`MitoEngine::ingest_narthex_group` uses the same ingest path as paired writes.

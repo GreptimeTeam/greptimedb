@@ -270,7 +270,7 @@ fn histogram_with(view: datatypes::series::histogram::HistogramView<'_>) -> Samp
 fn histogram_duplicates_compare_every_property() {
     let schema = schema(1);
     let make = |sample| RawSeriesChunk {
-        primary_key: Buffer::from(b"k".to_vec()),
+        identity: Buffer::from(b"k".to_vec()).into(),
         metric: Some(labels("v")),
         time: RawTimestamps::try_new(vec![1].into()).unwrap(),
         fields: SeriesFields::one(sample),
@@ -578,7 +578,7 @@ fn rejects_empty_and_shape_mismatch() {
     let valid = chunk(b"k", "v", vec![1], vec![vec![Some(1.)]]);
     assert!(merge_raw_identity(&schema(2), &[valid]).is_err());
     let malformed = RawSeriesChunk {
-        primary_key: Buffer::from(b"k".to_vec()),
+        identity: Buffer::from(b"k".to_vec()).into(),
         metric: Some(labels("v")),
         time: RawTimestamps::try_new(vec![1].into()).unwrap(),
         fields: SeriesFields::one(Samples::from_float(Float64Array::from(vec![
@@ -655,7 +655,7 @@ fn label_set_merge_keeps_the_smallest_key_at_a_shared_timestamp() {
     };
     for mut chunks in [pieces(), pieces().into_iter().rev().collect()] {
         let merged = merge(&mut chunks).unwrap();
-        assert_eq!(merged.primary_key.as_slice(), b"a");
+        assert_eq!(merged.identity.primary_key().unwrap().as_slice(), b"a");
         assert_eq!(merged.time.as_buffer().as_ref(), &[1, 2, 3, 4]);
         assert_eq!(
             merged
@@ -717,7 +717,7 @@ fn label_set_merge_prefers_a_live_sample_over_a_stale_marker() {
     ];
     let merged =
         merge_raw_label_set_charging(&schema, &mut chunks, &mut |_| Ok(()), &mut |_| {}).unwrap();
-    assert_eq!(merged.primary_key.as_slice(), b"a");
+    assert_eq!(merged.identity.primary_key().unwrap().as_slice(), b"a");
     let bits = |field: usize| {
         merged
             .fields
