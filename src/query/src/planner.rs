@@ -733,12 +733,14 @@ impl DfLogicalPlanner {
                 .enable_ident_normalization,
         );
         let native_requested = native_route_allowed && native_promql;
-        let plan = PromPlanner::stmt_to_plan_with_annotations(
+        let legacy_layout_only = !native_route_allowed;
+        let plan = PromPlanner::stmt_to_plan_with_annotations_and_guard(
             table_provider,
             stmt,
             &self.engine_state,
             promql_annotations,
             native_requested,
+            legacy_layout_only,
         )
         .await
         .map_err(BoxedError::new)
