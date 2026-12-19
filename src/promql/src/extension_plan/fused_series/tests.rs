@@ -9205,8 +9205,8 @@ async fn polled_partition_rows(plan: &Arc<dyn ExecutionPlan>) -> Vec<(Vec<Row>, 
     futures::future::join_all(reads).await
 }
 
-/// `over_frames` and `in_process` each run once per owner, end every owner, answer something, and
-/// answer the same rows per owner.
+/// `over_frames` and `in_process` each run once per owner and answer the same rows per owner, and
+/// `in_process` ends every owner and answers something.
 ///
 /// A row belongs to the owner the routing put its series on, and an owner answers the identities
 /// it was routed in the order they completed, which is not a promise either path makes.
@@ -9259,9 +9259,9 @@ async fn assert_same_rows_per_owner(
 /// that skipped a piece, or put it on another owner, could answer neither.
 ///
 /// The router is read on its own first, so that what it hands over is checked where it decides it:
-/// an identity's pieces are merged *into one canonical chain* before they are published, so each label set leaves as one run of rows closed by its last row - a frame
-/// encodes a merged series as one row per dense sample segment, so that run can be several rows -
-/// and the Fused above has nothing left to collect. Then the whole composition runs on the same
+/// an identity's pieces are merged *into one canonical chain* before they are published, so each
+/// label set leaves as one run of rows closed by its last row - a frame encodes a merged series as
+/// one row per dense sample segment, so that run can be several rows - and the Fused above has nothing left to collect. Then the whole composition runs on the same
 /// fixtures with all three owners read at once, which is the partitioned shape it exists for, and
 /// with the reads of `A` counted: three owners over two upstream partitions have to be one read of
 /// each partition, fanned out, rather than a re-read per owner or a gather.
@@ -10454,7 +10454,8 @@ async fn a_state_router_hands_over_the_rows_its_frames_decode_to() {
             "a state input is handed over like any other content"
         );
         // The router a `Final` puts over the published frames decodes them, so the two folds differ
-        // only in whether their input arrived as frames or as handed-over rows.
+        // only in whether their input arrived as frames or as handed-over rows. The frame branch of
+        // `execute` for a merge scan reading another process's frames cannot be built here.
         assert!(
             uses_in_process_series(&over_frames),
             "a state input is normalized onto a router, which hands its rows over"
