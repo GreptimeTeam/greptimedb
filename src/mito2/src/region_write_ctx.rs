@@ -367,6 +367,10 @@ impl RegionWriteCtx {
 
     /// Consumes mutations and bulk parts and writes them into mutable memtables one by one.
     async fn write_in_sequence_order(&mut self) {
+        #[cfg(test)]
+        if !self.bulk_parts.is_empty() {
+            test_hooks::pause_before_bulk_install(self.region_id, &self.version_control).await;
+        }
         let only_bulk = self.wal_entry.mutations.is_empty() && self.memtable_mutations.is_empty();
         let stage = if only_bulk {
             "write_bulk"
@@ -1364,26 +1368,32 @@ mod tests {
         )
     }
 
-    /// Adds a write that sets the field `v1` of one row to `value`.
+    /// Adds a write that sets the field `v1` of the rows at `timestamps` to `value`.
     fn push_value(
         ctx: &mut RegionWriteCtx,
         via: Via,
+        timestamps: &[i64],
         value: Option<f64>,
     ) -> oneshot::Receiver<Result<usize>> {
+        let num_rows = timestamps.len();
+        let ts = timestamps.iter().copied();
         let (tx, rx) = oneshot::channel();
         let tx = OptionOutputTx::from(tx);
         if let Via::Bulk = via {
             let columns: [(&str, ArrayRef); 5] = [
-                ("k0", Arc::new(StringArray::from(vec!["a"]))),
-                ("k1", Arc::new(UInt32Array::from(vec![0]))),
-                ("ts", Arc::new(TimestampMillisecondArray::from(vec![0]))),
-                ("v0", Arc::new(Int64Array::from(vec![0]))),
-                ("v1", Arc::new(Float64Array::from(vec![value]))),
+                ("k0", Arc::new(StringArray::from(vec!["a"; num_rows]))),
+                ("k1", Arc::new(UInt32Array::from(vec![0; num_rows]))),
+                (
+                    "ts",
+                    Arc::new(TimestampMillisecondArray::from_iter_values(ts)),
+                ),
+                ("v0", Arc::new(Int64Array::from(vec![0; num_rows]))),
+                ("v1", Arc::new(Float64Array::from(vec![value; num_rows]))),
             ];
             let part = BulkPart {
                 batch: DfRecordBatch::try_from_iter(columns).unwrap(),
-                min_timestamp: 0,
-                max_timestamp: 0,
+                min_timestamp: timestamps[0],
+                max_timestamp: timestamps[num_rows - 1],
                 sequence: 0,
                 min_sequence: 0,
                 timestamp_index: 2,
@@ -1391,7 +1401,7 @@ mod tests {
             };
             assert!(ctx.push_bulk(tx, part, None, false));
         } else {
-            let (ts, values) = ([0].into_iter(), [value].into_iter());
+            let values = std::iter::repeat_n(value, num_rows);
             let metadata = &ctx.version.metadata;
             let kvs = build_key_values_with_ts_seq_values(metadata, "a".into(), 0, ts, values, 0);
             let (put, skip_wal) = (OpType::Put as i32, matches!(via, Via::SkipWal));
@@ -1400,49 +1410,54 @@ mod tests {
         rx
     }
 
-    /// Returns the field `v1` of the only row in the memtable.
-    fn merged_value(ctx: &RegionWriteCtx) -> Option<f64> {
+    /// Returns the field `v1` of each row in the memtable, in the order of the timestamps.
+    fn merged_values(ctx: &RegionWriteCtx) -> Vec<Option<f64>> {
         let memtable = &ctx.version.memtables.list_memtables()[0];
         let ranges = memtable.ranges(None, RangesOptions::default()).unwrap();
         assert_eq!(1, ranges.ranges.len());
-        let mut iter = ranges.ranges[&0]
+        let batches = ranges.ranges[&0]
             .build_record_batch_iter(None, None)
             .unwrap();
-        let batch = iter.next().unwrap().unwrap();
-        assert_eq!(1, batch.num_rows());
-        assert!(iter.next().is_none());
-        let v1 = batch.column_by_name("v1").unwrap();
-        v1.as_primitive::<Float64Type>().iter().next().unwrap()
+        let mut values = Vec::new();
+        for batch in batches {
+            let batch = batch.unwrap();
+            let v1 = batch.column_by_name("v1").unwrap();
+            values.extend(v1.as_primitive::<Float64Type>());
+        }
+        values
     }
 
     /// A merge must not combine the writes before and after one that is still missing.
     #[tokio::test]
     async fn test_last_non_null_writes_keep_sequence_order() {
         for vias in [
-            [Via::Wal, Via::Wal, Via::Wal],
-            [Via::Wal, Via::SkipWal, Via::Wal],
-            [Via::SkipWal, Via::Wal, Via::SkipWal],
-            [Via::Wal, Via::Bulk, Via::Wal],
-            [Via::Bulk, Via::Wal, Via::Bulk],
-            [Via::Bulk, Via::Bulk, Via::Bulk],
+            &[Via::Wal, Via::Wal, Via::Wal][..],
+            &[Via::Wal, Via::SkipWal, Via::Wal],
+            &[Via::SkipWal, Via::Wal, Via::SkipWal],
+            &[Via::Wal, Via::Bulk, Via::Wal],
+            &[Via::Bulk, Via::Wal, Via::Bulk],
+            &[Via::Bulk, Via::Bulk, Via::Bulk],
+            &[Via::SkipWal, Via::Wal],
+            &[Via::Bulk, Via::Wal],
         ] {
             let region = new_last_non_null_region();
             let mut ctx = new_write_ctx(&region);
-            let _waiter = push_value(&mut ctx, Via::Wal, Some(0.0));
+            let _waiter = push_value(&mut ctx, Via::Wal, &[0], Some(0.0));
             ctx.write_memtables().await;
-            assert_eq!(Some(0.0), merged_value(&ctx));
+            assert_eq!([Some(0.0)], merged_values(&ctx)[..]);
 
             let mut ctx = new_write_ctx(&region);
-            let values = [Some(1.0), Some(2.0), None];
-            let waiters = vias
-                .into_iter()
-                .zip(values)
-                .map(|(via, value)| push_value(&mut ctx, via, value))
-                .collect::<Vec<_>>();
+            // The last write leaves the field null.
+            let mut waiters = Vec::new();
+            for (i, via) in vias.iter().enumerate() {
+                let value = (i + 1 < vias.len()).then_some(i as f64 + 1.0);
+                waiters.push(push_value(&mut ctx, *via, &[0], value));
+            }
             ctx.write_memtables().await;
-            assert_eq!(Some(2.0), merged_value(&ctx), "{vias:?}");
-            assert_eq!(3, ctx.put_num);
-            assert_eq!(4, region.committed_sequence());
+            let expected = Some(vias.len() as f64 - 1.0);
+            assert_eq!([expected], merged_values(&ctx)[..], "{vias:?}");
+            assert_eq!(vias.len(), ctx.put_num);
+            assert_eq!(vias.len() as u64 + 1, region.committed_sequence());
             drop(ctx);
             for waiter in waiters {
                 assert_eq!(1, waiter.await.unwrap().unwrap());
@@ -1454,39 +1469,37 @@ mod tests {
     async fn test_failed_last_non_null_write_leaves_the_others() {
         let mut ctx = new_write_ctx(&new_last_non_null_region());
         let waiters = [
-            (Via::Wal, 1.0),
-            (Via::Bulk, 2.0),
-            (Via::Wal, 3.0),
-            (Via::Wal, 4.0),
-            (Via::Bulk, 5.0),
+            (Via::Wal, &[0][..], 1.0),
+            // Fails, as no time partition can hold the timestamp.
+            (Via::Bulk, &[i64::MAX], 2.0),
+            (Via::Wal, &[1], 3.0),
+            (Via::Wal, &[0], 4.0),
+            (Via::Bulk, &[0, 2], 5.0),
         ]
-        .map(|(via, value)| push_value(&mut ctx, via, Some(value)));
-        // The second write fails, as no time partition can hold its timestamp.
-        ctx.bulk_parts[0].min_timestamp = i64::MAX;
-        ctx.bulk_parts[0].max_timestamp = i64::MAX;
+        .map(|(via, ts, value)| push_value(&mut ctx, via, ts, Some(value)));
         // The fourth write fails, as `k0` is a string.
         let rows = ctx.wal_entry.mutations[2].rows.as_mut().unwrap();
         rows.rows[0].values[0] = crate::test_util::ts_ms_value(0);
 
         ctx.write_memtables().await;
-        assert_eq!(Some(5.0), merged_value(&ctx));
+        assert_eq!([Some(5.0), Some(3.0), Some(5.0)], merged_values(&ctx)[..]);
         // Mutations are counted when they enter the context, also the failed one.
-        assert_eq!(4, ctx.put_num);
+        assert_eq!(5, ctx.put_num);
         drop(ctx);
-        let mut failed = Vec::new();
+        let mut written = Vec::new();
         for waiter in waiters {
-            failed.push(waiter.await.unwrap().is_err());
+            written.push(waiter.await.unwrap().ok());
         }
-        assert_eq!([false, true, false, true, false], failed[..]);
+        assert_eq!([Some(1), None, Some(1), None, Some(2)], written[..]);
     }
 
     #[test]
     fn test_only_last_non_null_batches_need_sequence_order() {
         for via in [Via::Wal, Via::SkipWal, Via::Bulk] {
             let mut ctx = new_write_ctx(&new_last_non_null_region());
-            let _first = push_value(&mut ctx, via, None);
+            let _first = push_value(&mut ctx, via, &[0], None);
             assert!(!ctx.needs_sequence_order(), "{via:?}");
-            let _second = push_value(&mut ctx, via, None);
+            let _second = push_value(&mut ctx, via, &[0], None);
             assert!(ctx.needs_sequence_order(), "{via:?}");
             Arc::make_mut(&mut ctx.version).options.merge_mode = Some(MergeMode::LastRow);
             assert!(!ctx.needs_sequence_order(), "{via:?}");
