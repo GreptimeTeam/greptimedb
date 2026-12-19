@@ -32,8 +32,24 @@ use crate::error::Result;
 pub struct ConstraintPruner;
 
 impl ConstraintPruner {
-    /// Returns candidate Regions using the supplied partition constraints, and also prunes hash
-    /// dimensions using equalities that apply directly to the scan.
+    /// Returns candidate Regions using only the supplied partition constraints.
+    ///
+    /// This public entry point does not require scan-local predicates. The distributed planner
+    /// supplies those separately when inferring constraints on hash dimensions.
+    pub fn prune_regions(
+        query_expressions: &[PartitionExpr],
+        partitions: &[PartitionInfo],
+        column_datatypes: HashMap<String, ConcreteDataType>,
+    ) -> Result<Vec<RegionId>> {
+        Self::prune_regions_with_scan_equalities(
+            query_expressions,
+            partitions,
+            column_datatypes,
+            &[],
+        )
+    }
+
+    /// Also prunes hash dimensions using equalities that apply directly to the scan.
     pub(crate) fn prune_regions_with_scan_equalities(
         query_expressions: &[PartitionExpr],
         partitions: &[PartitionInfo],
@@ -434,13 +450,8 @@ mod tests {
         let query_exprs = vec![col("user_id").eq(Value::Int64(150))];
         let mut column_datatypes = HashMap::default();
         column_datatypes.insert("user_id".to_string(), ConcreteDataType::int64_datatype());
-        let pruned = ConstraintPruner::prune_regions_with_scan_equalities(
-            &query_exprs,
-            &partitions,
-            column_datatypes,
-            &[],
-        )
-        .unwrap();
+        let pruned =
+            ConstraintPruner::prune_regions(&query_exprs, &partitions, column_datatypes).unwrap();
 
         // Should include Region 2, and potentially others due to conservative approach
         assert!(pruned.contains(&RegionId::new(1, 2)));
@@ -672,13 +683,8 @@ mod tests {
 
         let mut column_datatypes = HashMap::default();
         column_datatypes.insert("user_id".to_string(), ConcreteDataType::int64_datatype());
-        let pruned = ConstraintPruner::prune_regions_with_scan_equalities(
-            &query_exprs,
-            &partitions,
-            column_datatypes,
-            &[],
-        )
-        .unwrap();
+        let pruned =
+            ConstraintPruner::prune_regions(&query_exprs, &partitions, column_datatypes).unwrap();
 
         // Should include regions that can satisfy any of the values
         assert!(!pruned.is_empty());
@@ -720,13 +726,8 @@ mod tests {
         let query_exprs = vec![col("user_id").gt_eq(Value::Int64(150))];
         let mut column_datatypes = HashMap::default();
         column_datatypes.insert("user_id".to_string(), ConcreteDataType::int64_datatype());
-        let pruned = ConstraintPruner::prune_regions_with_scan_equalities(
-            &query_exprs,
-            &partitions,
-            column_datatypes,
-            &[],
-        )
-        .unwrap();
+        let pruned =
+            ConstraintPruner::prune_regions(&query_exprs, &partitions, column_datatypes).unwrap();
 
         // With constraint-based approach:
         // Region 1: [0, 100) - user_id >= 150 is not satisfiable
@@ -747,13 +748,8 @@ mod tests {
 
         let constraints = vec![];
         let column_datatypes = HashMap::default();
-        let pruned = ConstraintPruner::prune_regions_with_scan_equalities(
-            &constraints,
-            &partitions,
-            column_datatypes,
-            &[],
-        )
-        .unwrap();
+        let pruned =
+            ConstraintPruner::prune_regions(&constraints, &partitions, column_datatypes).unwrap();
 
         // No constraints should return all regions
         assert_eq!(pruned.len(), 2);
@@ -770,13 +766,8 @@ mod tests {
         let mut column_datatypes = HashMap::default();
         column_datatypes.insert("user_id".to_string(), ConcreteDataType::int64_datatype());
 
-        let pruned = ConstraintPruner::prune_regions_with_scan_equalities(
-            &query_exprs,
-            &partitions,
-            column_datatypes,
-            &[],
-        )
-        .unwrap();
+        let pruned =
+            ConstraintPruner::prune_regions(&query_exprs, &partitions, column_datatypes).unwrap();
 
         assert_eq!(
             vec![
@@ -838,13 +829,8 @@ mod tests {
         let query_exprs = vec![or_expr];
         let mut column_datatypes = HashMap::default();
         column_datatypes.insert("user_id".to_string(), ConcreteDataType::int64_datatype());
-        let pruned = ConstraintPruner::prune_regions_with_scan_equalities(
-            &query_exprs,
-            &partitions,
-            column_datatypes,
-            &[],
-        )
-        .unwrap();
+        let pruned =
+            ConstraintPruner::prune_regions(&query_exprs, &partitions, column_datatypes).unwrap();
 
         // Should match all 3 regions: 50 matches Region 1, 150 matches Region 2, 250 matches Region 3
         assert_eq!(pruned.len(), 3);
@@ -880,13 +866,8 @@ mod tests {
         let query_exprs = vec![col("user_id").eq(Value::Int64(300))];
         let mut column_datatypes = HashMap::default();
         column_datatypes.insert("user_id".to_string(), ConcreteDataType::int64_datatype());
-        let pruned = ConstraintPruner::prune_regions_with_scan_equalities(
-            &query_exprs,
-            &partitions,
-            column_datatypes,
-            &[],
-        )
-        .unwrap();
+        let pruned =
+            ConstraintPruner::prune_regions(&query_exprs, &partitions, column_datatypes).unwrap();
 
         // Should match no regions since 300 is outside both partition ranges
         assert_eq!(pruned.len(), 0);
@@ -919,13 +900,8 @@ mod tests {
         let query_exprs = vec![col("user_id").gt_eq(Value::Int64(50))];
         let mut column_datatypes = HashMap::default();
         column_datatypes.insert("user_id".to_string(), ConcreteDataType::int64_datatype());
-        let pruned = ConstraintPruner::prune_regions_with_scan_equalities(
-            &query_exprs,
-            &partitions,
-            column_datatypes,
-            &[],
-        )
-        .unwrap();
+        let pruned =
+            ConstraintPruner::prune_regions(&query_exprs, &partitions, column_datatypes).unwrap();
 
         // Region 1: [0,100) intersects with [50,∞) -> includes [50,100)
         // Region 2: [100,200) is fully contained in [50,∞)
