@@ -328,6 +328,42 @@ mod tests {
         assert_eq!(budget.retained_records(), 0);
     }
 
+    #[test]
+    fn test_unsettled_completion_entry_keeps_charges_until_last_handle_drops() {
+        let budget = MemoryBudget::new(100, 4);
+        let ReservedComponents {
+            request,
+            record,
+            completion,
+            record_slot,
+        } = budget.reserve_components(11, 13, 17).unwrap();
+        assert_eq!(budget.retained_bytes(), 41);
+        assert_eq!(budget.retained_records(), 1);
+
+        let entry = Arc::new(CompletionEntry::new(completion, record_slot));
+        drop(request);
+        drop(record);
+        assert_eq!(budget.retained_bytes(), 17);
+        assert_eq!(budget.retained_records(), 1);
+
+        let first_handle = CompletionHandle::new(Arc::clone(&entry));
+        let second_handle = CompletionHandle::new(Arc::clone(&entry));
+
+        // The entry is still unsettled. Dropping its direct owner must not
+        // release the charges while a handle keeps it alive.
+        drop(entry);
+        assert_eq!(budget.retained_bytes(), 17);
+        assert_eq!(budget.retained_records(), 1);
+
+        drop(first_handle);
+        assert_eq!(budget.retained_bytes(), 17);
+        assert_eq!(budget.retained_records(), 1);
+
+        drop(second_handle);
+        assert_eq!(budget.retained_bytes(), 0);
+        assert_eq!(budget.retained_records(), 0);
+    }
+
     #[tokio::test]
     async fn test_concurrent_settlement_publishers_publish_exactly_once() {
         let budget = MemoryBudget::new(u64::MAX, 4);
