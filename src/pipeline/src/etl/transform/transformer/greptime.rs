@@ -24,7 +24,7 @@ use api::v1::column_def::{collect_column_options, options_from_column_schema};
 use api::v1::value::ValueData;
 use api::v1::{ColumnDataType, SemanticType};
 use arrow_schema::extension::ExtensionType;
-use coerce::{coerce_columns, coerce_value};
+use coerce::{coerce_columns, coerce_f64_value, coerce_semantic_type, coerce_value};
 use common_query::prelude::{greptime_timestamp, greptime_value};
 use common_telemetry::warn;
 use datatypes::data_type::ConcreteDataType;
@@ -57,6 +57,30 @@ use crate::etl::transform::{Transform, Transforms};
 use crate::{PipelineContext, truthy, unwrap_or_continue_if_err};
 
 const DEFAULT_MAX_NESTED_LEVELS_FOR_JSON_FLATTENING: usize = 10;
+
+const ENCODED_F64_BITS_PREFIX: &str = "__greptime_pipeline_f64_bits:";
+
+/// Encodes a floating-point value bit-exactly in a form that can pass through VRL,
+/// whose float type rejects NaN.
+pub fn encode_f64_bits(value: f64) -> VrlValue {
+    VrlValue::Bytes(Bytes::from(format!(
+        "{ENCODED_F64_BITS_PREFIX}{:016x}",
+        value.to_bits()
+    )))
+}
+
+/// Decodes a value encoded by [`encode_f64_bits`], preserving its exact bit pattern.
+fn decode_f64_bits(value: &VrlValue) -> Option<f64> {
+    let VrlValue::Bytes(bytes) = value else {
+        return None;
+    };
+    let encoded = std::str::from_utf8(bytes).ok()?;
+    let bits = encoded.strip_prefix(ENCODED_F64_BITS_PREFIX)?;
+    if bits.len() != 16 {
+        return None;
+    }
+    u64::from_str_radix(bits, 16).ok().map(f64::from_bits)
+}
 
 /// Row with potentially designated table suffix.
 pub type RowWithTableSuffix = (Row, Option<String>);
@@ -227,7 +251,13 @@ impl GreptimeTransformer {
         pipeline_map: &mut VrlValue,
         is_v1: bool,
     ) -> Result<Vec<GreptimeValue>> {
-        self.transform_mut_with_schema(pipeline_map, is_v1, &SchemaInfo::default(), None)
+        self.transform_mut_with_schema(
+            pipeline_map,
+            is_v1,
+            &SchemaInfo::default(),
+            None,
+            Channel::Unknown,
+        )
     }
 
     pub(crate) fn transform_mut_with_schema(
@@ -236,6 +266,7 @@ impl GreptimeTransformer {
         is_v1: bool,
         schema_info: &SchemaInfo,
         table_suffix: Option<&str>,
+        channel: Channel,
     ) -> Result<Vec<GreptimeValue>> {
         let mut values = vec![GreptimeValue { value_data: None }; self.schema.len()];
         let mut output_index = 0;
@@ -257,7 +288,18 @@ impl GreptimeTransformer {
                         } else {
                             None
                         };
-                        let value_data = coerce_value(v, transform, json_settings.as_ref())?;
+                        let encoded_prometheus_f64 = if channel == Channel::Prometheus
+                            && coerce_semantic_type(transform) == SemanticType::Field
+                        {
+                            decode_f64_bits(v)
+                        } else {
+                            None
+                        };
+                        let value_data = if let Some(value) = encoded_prometheus_f64 {
+                            coerce_f64_value(value, transform)?
+                        } else {
+                            coerce_value(v, transform, json_settings.as_ref())?
+                        };
                         // every transform fields has only one output field
                         values[output_index] = GreptimeValue { value_data };
                     }
@@ -706,6 +748,31 @@ fn resolve_value(
 ) -> Result<()> {
     let index = schema_info.index.get(&column_name).copied();
 
+    let is_field_column = index
+        .map(|index| schema_info.schema[index].semantic_type == SemanticType::Field)
+        .unwrap_or_else(|| decide_semantic(p_ctx, &column_name) == SemanticType::Field);
+    if p_ctx.channel == Channel::Prometheus
+        && is_field_column
+        && let Some(value) = decode_f64_bits(&value)
+    {
+        resolve_schema(
+            index,
+            p_ctx,
+            &column_name,
+            &ConcreteDataType::float64_datatype(),
+            schema_info,
+        )?;
+        let value = GreptimeValue {
+            value_data: Some(ValueData::F64Value(value)),
+        };
+        if let Some(index) = index {
+            row[index] = value;
+        } else {
+            row.push(value);
+        }
+        return Ok(());
+    }
+
     let value_data = match value {
         VrlValue::Null => return Ok(()),
 
@@ -1077,6 +1144,158 @@ mod tests {
 
     use super::*;
     use crate::{Content, PipelineDefinition, identity_pipeline, parse, setup_pipeline};
+
+    #[test]
+    fn test_copied_encoded_prometheus_f64_preserves_bits()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let pipeline = parse(&Content::Yaml(
+            r#"
+version: 2
+processors:
+  - vrl:
+      source: |
+        .reading = .greptime_value
+        .
+transform:
+  - field: greptime_timestamp
+    type: epoch, millisecond
+    index: timestamp
+  - field: reading
+    type: float64
+"#,
+        ))?;
+        let (pipeline, mut schema_info, pipeline_definition, pipeline_params) =
+            setup_pipeline!(pipeline);
+        let pipeline_context =
+            PipelineContext::new(&pipeline_definition, &pipeline_params, Channel::Prometheus);
+        let stale_nan = f64::from_bits(0x7ff0_0000_0000_0002);
+        let input = VrlValue::Object(BTreeMap::from([
+            (
+                KeyString::from(greptime_timestamp()),
+                VrlValue::Integer(1000),
+            ),
+            (
+                KeyString::from(greptime_value()),
+                encode_f64_bits(stale_nan),
+            ),
+        ]));
+
+        let rows = pipeline
+            .exec_mut(input, &pipeline_context, &mut schema_info)?
+            .into_transformed()
+            .ok_or("expected transformed rows")?;
+        assert_eq!(rows.len(), 1);
+        let Some(ValueData::F64Value(value)) = &rows[0].0.values[1].value_data else {
+            return Err("expected float64 reading".into());
+        };
+        assert_eq!(value.to_bits(), stale_nan.to_bits());
+        Ok(())
+    }
+
+    #[test]
+    fn test_encoded_prometheus_f64_decodes_only_field_columns()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let pipeline_params = GreptimePipelineParams::default();
+        let pipeline_context = PipelineContext::new(
+            &PipelineDefinition::GreptimeIdentityPipeline(None),
+            &pipeline_params,
+            Channel::Prometheus,
+        );
+        let stale_nan = f64::from_bits(0x7ff0_0000_0000_0002);
+        let encoded = encode_f64_bits(stale_nan);
+        let input = VrlValue::Object(BTreeMap::from([
+            (
+                KeyString::from(greptime_timestamp()),
+                VrlValue::Integer(1000),
+            ),
+            (KeyString::from(greptime_value()), encoded.clone()),
+            (KeyString::from("host"), encoded),
+        ]));
+
+        let rows = identity_pipeline(vec![input], None, &pipeline_context)?
+            .into_values()
+            .next()
+            .ok_or("expected identity rows")?;
+        let value_index = rows
+            .schema
+            .iter()
+            .position(|column| column.column_name == greptime_value())
+            .ok_or("missing greptime_value")?;
+        let host_index = rows
+            .schema
+            .iter()
+            .position(|column| column.column_name == "host")
+            .ok_or("missing host")?;
+
+        let Some(ValueData::F64Value(value)) = &rows.rows[0].values[value_index].value_data else {
+            return Err("expected float64 greptime_value".into());
+        };
+        assert_eq!(value.to_bits(), stale_nan.to_bits());
+        assert_eq!(
+            rows.schema[host_index].semantic_type,
+            SemanticType::Tag as i32
+        );
+        let expected = format!("{ENCODED_F64_BITS_PREFIX}{:016x}", stale_nan.to_bits());
+        let Some(ValueData::StringValue(label)) = &rows.rows[0].values[host_index].value_data
+        else {
+            return Err("expected string host label".into());
+        };
+        assert_eq!(label, &expected);
+        Ok(())
+    }
+
+    #[test]
+    fn test_encoded_prometheus_f64_not_decoded_for_tag_transform()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let pipeline = parse(&Content::Yaml(
+            r#"
+version: 2
+transform:
+  - field: greptime_timestamp
+    type: epoch, millisecond
+    index: timestamp
+  - field: greptime_value
+    type: float64
+  - field: host
+    type: string
+    tag: true
+"#,
+        ))?;
+        let (pipeline, mut schema_info, pipeline_definition, pipeline_params) =
+            setup_pipeline!(pipeline);
+        let pipeline_context =
+            PipelineContext::new(&pipeline_definition, &pipeline_params, Channel::Prometheus);
+        let stale_nan = f64::from_bits(0x7ff0_0000_0000_0002);
+        let encoded = encode_f64_bits(stale_nan);
+        let input = VrlValue::Object(BTreeMap::from([
+            (
+                KeyString::from(greptime_timestamp()),
+                VrlValue::Integer(1000),
+            ),
+            (KeyString::from(greptime_value()), encoded.clone()),
+            (KeyString::from("host"), encoded),
+        ]));
+
+        let rows = pipeline
+            .exec_mut(input, &pipeline_context, &mut schema_info)?
+            .into_transformed()
+            .ok_or("expected transformed rows")?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            pipeline.schemas().ok_or("missing transform schema")?[2].semantic_type,
+            SemanticType::Tag as i32
+        );
+        let Some(ValueData::F64Value(value)) = &rows[0].0.values[1].value_data else {
+            return Err("expected float64 greptime_value".into());
+        };
+        assert_eq!(value.to_bits(), stale_nan.to_bits());
+        let expected = format!("{ENCODED_F64_BITS_PREFIX}{:016x}", stale_nan.to_bits());
+        let Some(ValueData::StringValue(label)) = &rows[0].0.values[2].value_data else {
+            return Err("expected string host label".into());
+        };
+        assert_eq!(label, &expected);
+        Ok(())
+    }
 
     #[test]
     fn test_auto_transform_existing_json_column()
