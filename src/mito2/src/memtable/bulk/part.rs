@@ -391,6 +391,11 @@ impl BulkPart {
 /// every this many keeps the count near `compact_threshold / 64 + 64` or below.
 const UNORDERED_COALESCE_PARTS: usize = 64;
 
+/// Default row count below which a memtable buffers a part in an [UnorderedPart].
+pub(crate) const UNORDERED_PART_THRESHOLD: usize = 1024;
+/// Default row count at which a memtable sorts the rows of an [UnorderedPart] into one part.
+pub(crate) const UNORDERED_PART_COMPACT_THRESHOLD: usize = 4096;
+
 /// A collection of small unordered bulk parts.
 /// Used to batch small parts together before merging them into a sorted part.
 pub struct UnorderedPart {
@@ -410,9 +415,9 @@ pub struct UnorderedPart {
     max_sequence: u64,
     /// Minimum sequence lower bound across all parts.
     min_sequence: SequenceNumber,
-    /// Row count threshold for accepting parts (default: 1024).
+    /// Row count threshold for accepting parts (default: [UNORDERED_PART_THRESHOLD]).
     threshold: usize,
-    /// Row count threshold for compacting (default: 4096).
+    /// Row count threshold for compacting (default: [UNORDERED_PART_COMPACT_THRESHOLD]).
     compact_threshold: usize,
 }
 
@@ -434,8 +439,8 @@ impl UnorderedPart {
             max_timestamp: i64::MIN,
             max_sequence: 0,
             min_sequence: SequenceNumber::MAX,
-            threshold: 1024,
-            compact_threshold: 4096,
+            threshold: UNORDERED_PART_THRESHOLD,
+            compact_threshold: UNORDERED_PART_COMPACT_THRESHOLD,
         }
     }
 
@@ -673,6 +678,8 @@ pub struct BulkPartConverter {
     has_pre_encoded_keys: bool,
     /// Builders for non-primary key columns.
     value_builder: ValueBuilder,
+    /// Size of the rows appended so far.
+    num_bytes: usize,
     /// Builders for individual primary key columns.
     /// The order of builders is the same as the order of primary key columns in the region metadata.
     primary_key_column_builders: Vec<PrimaryKeyColumnBuilder>,
@@ -719,12 +726,18 @@ impl BulkPartConverter {
             key_array_builder: PrimaryKeyArrayBuilder::new(),
             has_pre_encoded_keys: false,
             value_builder: ValueBuilder::new(region_metadata, capacity),
+            num_bytes: 0,
             primary_key_column_builders,
             min_ts: i64::MAX,
             max_ts: i64::MIN,
             max_sequence: SequenceNumber::MIN,
             min_sequence: SequenceNumber::MAX,
         }
+    }
+
+    /// Returns the approximate size of the rows appended so far.
+    pub(crate) fn num_bytes(&self) -> usize {
+        self.num_bytes
     }
 
     /// Appends a [KeyValues] into the converter.
@@ -762,6 +775,7 @@ impl BulkPartConverter {
                 self.key_array_builder
                     .append(encoded)
                     .context(ComputeArrowSnafu)?;
+                self.num_bytes += encoded.len();
                 self.has_pre_encoded_keys = true;
             } else {
                 return error::InvalidRecordBatchSnafu {
@@ -778,6 +792,11 @@ impl BulkPartConverter {
             self.key_array_builder
                 .append(&self.key_buf)
                 .context(ComputeArrowSnafu)?;
+            self.num_bytes += self.key_buf.len();
+            if !self.primary_key_column_builders.is_empty() {
+                // The columns of the key are stored as well.
+                self.num_bytes += self.key_buf.len();
+            }
         };
 
         // If storing primary key columns, append values to individual builders
@@ -792,7 +811,8 @@ impl BulkPartConverter {
         }
 
         // Pushes other columns.
-        self.value_builder.push(
+        self.num_bytes += size_of::<i64>() + size_of::<SequenceNumber>() + size_of::<u8>();
+        self.num_bytes += self.value_builder.push(
             kv.timestamp(),
             kv.sequence(),
             kv.op_type() as u8,
@@ -2832,6 +2852,10 @@ mod tests {
 
         converter.append_key_values(&key_values1).unwrap();
         converter.append_key_values(&key_values2).unwrap();
+
+        // The key twice, two fields, the timestamp, the sequence and the operation.
+        let row_bytes = 2 * converter.key_buf.len() + 2 * 8 + 8 + 8 + 1;
+        assert_eq!(3 * row_bytes, converter.num_bytes());
 
         let bulk_part = converter.convert().unwrap();
 

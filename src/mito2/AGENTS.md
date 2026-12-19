@@ -56,6 +56,7 @@ worker and may change the partition expression meanwhile, but not the columns. T
 expire while a write is in flight; applying the write checks it. Until it is applied, a write's
 estimated size counts toward the engine's rejection limit, its region's stall and rejection limits
 and, for a staging region, the staging limit.
+Bulk memtables take the writes of a context in sequence order, as a merge must not miss one.
 
 When reconstructing primary key bytes, follow the writer's ordering. Mito encodes
 raw tags in declared primary key order. Metric-engine sparse keys encode table ID

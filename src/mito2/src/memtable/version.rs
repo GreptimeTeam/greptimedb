@@ -267,6 +267,10 @@ impl MutableMemtables {
         self.partitions.write_bulk(part)
     }
 
+    pub(crate) fn partitions(&self) -> &TimePartitions {
+        &self.partitions
+    }
+
     /// Returns whether all mutable time partitions are empty.
     pub(crate) fn is_empty(&self) -> bool {
         self.partitions.is_empty()
