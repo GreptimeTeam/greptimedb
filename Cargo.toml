@@ -61,6 +61,7 @@ members = [
     "src/mito-codec",
     "src/mito2",
     "src/object-store",
+    "src/opendal-secure-fs",
     "src/operator",
     "src/partition",
     "src/pipeline",
@@ -219,6 +220,7 @@ object-pool = "0.5"
 object_store_opendal = { git = "https://github.com/GreptimeTeam/opendal.git", rev = "052842496c2a907367e1017f07464a8291a488a7" }
 once_cell = "1.18"
 # Same version as `opendal` in src/object-store/Cargo.toml.
+opendal-core = "0.60.0"
 opendal-service-azure-common = "0.60.0"
 # Wait for https://github.com/databendlabs/opensrv/pull/81
 opensrv-mysql = { git = "https://github.com/GreptimeTeam/opensrv", rev = "1f3d88ccaafb5721be6cfcc3ccbca48642426119" }

@@ -238,7 +238,11 @@ class UncoveredChangeTests(ScopeTestCase):
 
     def test_exempt_trees_do_not_widen(self):
         plan = self.plan(
-            [file_entry("src/promql/src/lib.rs"), file_entry("src/flow/src/lib.rs")]
+            [
+                file_entry("src/promql/src/lib.rs"),
+                file_entry("src/flow/src/lib.rs"),
+                file_entry("src/opendal-secure-fs/src/lib.rs"),
+            ]
         )
         self.assertFalse(plan["full"])
         for entry in plan["suites"].values():
@@ -370,6 +374,7 @@ class StaticDecisionTests(ScopeTestCase):
 # the always-run floor, or reaches CI that is not gated here.
 UNMAPPED_CRATES = {
     "src/flow": "flow execution is covered by rust.yml and sqlness",
+    "src/opendal-secure-fs": "standalone service tests run in rust.yml; no integration consumers yet",
     "src/promql": "PromQL execution is covered by rust.yml and sqlness",
     "tests-fuzz": "in ALWAYS_RUN",
     "tests-integration": "in ALWAYS_RUN",

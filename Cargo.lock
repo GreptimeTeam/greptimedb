@@ -10224,6 +10224,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "opendal-secure-fs"
+version = "1.4.0-beta.1"
+dependencies = [
+ "cap-std",
+ "opendal-core",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "opendal-service-azblob"
 version = "0.60.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
