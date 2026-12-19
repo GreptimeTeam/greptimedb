@@ -362,11 +362,8 @@ async fn test_relational_external_table_filter_pushdown() {
             .collect()
     }
 
-    // Pushable: `id = 2`, `id >= 2`, `id IN (1, 3)`, and `name = 'bob'` all
-    // become a remote WHERE and must still return exact rows. The `name`
-    // column is case-insensitive and holds both 'bob' and 'Bob', so
-    // `name = 'bob'` returning only `bob` proves the local (case-sensitive)
-    // filter still re-applies on top of the pushed remote filter.
+    // Pushable: `id = 2`, `id >= 2`, and `id IN (1, 3)` become a remote WHERE
+    // and must still return exact rows.
     assert_eq!(
         ids(
             &mut conn,
@@ -391,6 +388,12 @@ async fn test_relational_external_table_filter_pushdown() {
         .await,
         vec![1, 3]
     );
+
+    // Non-pushable (string comparisons — including `=` — are rejected for
+    // string columns, `= NULL` for three-valued logic): they stay local and
+    // must still be exact. The `name` column is case-insensitive and holds
+    // both 'bob' and 'Bob', so the local filter makes `name = 'bob'` return
+    // only `bob` while `name <> 'bob'` also matches 'Bob'.
     assert_eq!(
         ids(
             &mut conn,
@@ -399,9 +402,6 @@ async fn test_relational_external_table_filter_pushdown() {
         .await,
         vec![2]
     );
-
-    // Non-pushable (`name <> ...` is rejected for string columns, `= NULL` for
-    // three-valued logic): they stay local and must still be exact.
     assert_eq!(
         ids(
             &mut conn,
@@ -426,10 +426,12 @@ async fn test_relational_external_table_filter_pushdown() {
         vec![2, 4]
     );
 
-    // Non-ASCII string literals must not be pushed down: the frozen schema does
-    // not retain the source charset, so a latin1 column cannot represent '😀'
-    // and MySQL would abort the statement with error 3988. Skipping pushdown
-    // lets the local filter return the correct (empty / partial) rows.
+    // String literals must not be pushed down at all: the frozen schema does
+    // not retain the source charset/collation, so a bound literal cannot be
+    // guaranteed representable and MySQL would abort the statement with error
+    // 3988 (a non-ASCII literal on a latin1 column, or even an ASCII literal
+    // on a 7-bit national charset). Skipping pushdown lets the local filter
+    // return the correct (empty / partial) rows.
     assert!(
         ids(
             &mut conn,

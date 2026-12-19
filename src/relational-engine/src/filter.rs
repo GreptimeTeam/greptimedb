@@ -109,6 +109,10 @@ fn translate_cmp(left: &Expr, op: Operator, right: &Expr, schema: &Schema) -> Op
     };
 
     let data_type = column_data_type(column, schema)?;
+    // String comparisons are deferred; see `is_string_type`.
+    if is_string_type(&data_type) {
+        return None;
+    }
     let op = if flipped { op.swap()? } else { op };
     let cmp_op = match op {
         Operator::Eq => CmpOp::Eq,
@@ -128,10 +132,6 @@ fn translate_cmp(left: &Expr, op: Operator, right: &Expr, schema: &Schema) -> Op
     }
 
     if is_non_finite_float(&literal) {
-        return None;
-    }
-
-    if !cmp_op_allowed(cmp_op, &data_type) {
         return None;
     }
 
@@ -166,6 +166,10 @@ fn translate_in_list(list: &InList, schema: &Schema) -> Option<SqlPred> {
         return None;
     };
     let data_type = column_data_type(column, schema)?;
+    // String `IN` is deferred; see `is_string_type`.
+    if is_string_type(&data_type) {
+        return None;
+    }
 
     // `col IN ()` is a syntax error; DataFusion usually constant-folds it away,
     // but reject it defensively.
@@ -206,17 +210,21 @@ fn column_data_type(column: &Column, schema: &Schema) -> Option<ConcreteDataType
         .map(|column_schema| column_schema.data_type.clone())
 }
 
-/// The superset invariant, applied per comparison operator and column type.
+/// Whether a frozen column type is a string.
 ///
-/// A predicate may only be pushed when its remote result is a superset of the
-/// local result. For a `_ci`-collated string column, `=` is a superset but
-/// `<>` and the ordering comparisons are not (they drop rows), so only `Eq` is
-/// allowed; every other frozen column type keeps all six comparisons.
-fn cmp_op_allowed(op: CmpOp, data_type: &ConcreteDataType) -> bool {
-    match data_type {
-        ConcreteDataType::String(_) => matches!(op, CmpOp::Eq),
-        _ => true,
-    }
+/// String comparisons and `IN` are deliberately not pushed down: the frozen
+/// schema keeps only the GreptimeDB type, not the remote column's charset or
+/// collation, so a bound string literal cannot be guaranteed representable in
+/// the remote column. MySQL converts the parameter from the connection charset
+/// to the column charset at execution, and when the literal is not
+/// representable — a non-ASCII literal on a `latin1` column, or even an ASCII
+/// literal on a 7-bit national charset such as `swe7` — it aborts the whole
+/// statement with error 3988, which Inexact pushdown cannot recover from.
+/// `IS [NOT] NULL` carries no literal and stays pushable; re-enabling string
+/// comparisons needs a follow-up that pins the literal side to a NO PAD binary
+/// collation (DuckDB's approach).
+fn is_string_type(data_type: &ConcreteDataType) -> bool {
+    matches!(data_type, ConcreteDataType::String(_))
 }
 
 fn is_non_finite_float(literal: &Value) -> bool {
@@ -364,20 +372,13 @@ mod tests {
     }
 
     #[test]
-    fn test_translate_string_column_only_eq() {
+    fn test_translate_string_column_cmp_is_deferred() {
         let schema = schema();
-        // `=` is a superset for a `_ci`-collated string column, so it is pushed.
-        assert_eq!(
-            translate(&col("name").eq(lit("alice")), &schema),
-            Some(cmp(
-                "name",
-                ConcreteDataType::string_datatype(),
-                CmpOp::Eq,
-                Value::from("alice")
-            ))
-        );
-        // `<>` and the ordering comparisons drop rows under `_ci` collation, so
-        // they must be rejected (left to the local filter).
+        // String comparisons are deferred regardless of operator: the frozen
+        // schema drops the remote charset/collation, so a bound literal cannot
+        // be guaranteed representable (MySQL error 3988, unrecoverable for
+        // Inexact pushdown). The predicate stays local.
+        assert_eq!(translate(&col("name").eq(lit("alice")), &schema), None);
         assert_eq!(translate(&col("name").not_eq(lit("alice")), &schema), None);
         assert_eq!(translate(&col("name").lt(lit("alice")), &schema), None);
         assert_eq!(translate(&col("name").gt(lit("alice")), &schema), None);
@@ -434,6 +435,15 @@ mod tests {
                 data_type: ConcreteDataType::int64_datatype(),
                 literals: vec![Value::Int64(1), Value::Int64(2)],
             })
+        );
+
+        // String IN is deferred for the same charset reason as string `=`.
+        assert_eq!(
+            translate(
+                &col("name").in_list(vec![lit("alice"), lit("bob")], false),
+                &schema
+            ),
+            None
         );
 
         // `NOT IN` is not in the whitelist.
@@ -494,7 +504,7 @@ mod tests {
     #[test]
     fn test_translate_and_or_recursion() {
         let schema = schema();
-        let and = col("id").eq(lit(5i64)).and(col("name").eq(lit("alice")));
+        let and = col("id").eq(lit(5i64)).and(col("id").gt(lit(3i64)));
         assert_eq!(
             translate(&and, &schema),
             Some(SqlPred::And(vec![
@@ -505,10 +515,10 @@ mod tests {
                     Value::Int64(5)
                 ),
                 cmp(
-                    "name",
-                    ConcreteDataType::string_datatype(),
-                    CmpOp::Eq,
-                    Value::from("alice")
+                    "id",
+                    ConcreteDataType::int64_datatype(),
+                    CmpOp::Gt,
+                    Value::Int64(3)
                 ),
             ]))
         );
@@ -551,5 +561,43 @@ mod tests {
         assert_eq!(translate(&lit(5i64), &schema), None);
         assert_eq!(translate(&col("id"), &schema), None);
         assert_eq!(translate(&col("name").like(lit("a%")), &schema), None);
+    }
+
+    #[test]
+    fn test_translate_binary_column_is_pushed() {
+        // Binary columns are charset-free and byte-exact, so `=` and `IN` stay
+        // pushable even though string columns are deferred.
+        let schema = Schema::new(vec![ColumnSchema::new(
+            "payload",
+            ConcreteDataType::binary_datatype(),
+            false,
+        )]);
+        let literal = Expr::Literal(ScalarValue::Binary(Some(vec![0u8, 1, 255])), None);
+
+        let eq = translate(&col("payload").eq(literal.clone()), &schema);
+        match eq {
+            Some(SqlPred::Cmp {
+                column,
+                data_type,
+                op,
+                literal: Value::Binary(_),
+            }) => {
+                assert_eq!(column, "payload");
+                assert_eq!(data_type, ConcreteDataType::binary_datatype());
+                assert_eq!(op, CmpOp::Eq);
+            }
+            other => panic!("expected a pushable binary comparison, got {other:?}"),
+        }
+
+        let in_list = translate(&col("payload").in_list(vec![literal], false), &schema);
+        match in_list {
+            Some(SqlPred::In {
+                column, data_type, ..
+            }) => {
+                assert_eq!(column, "payload");
+                assert_eq!(data_type, ConcreteDataType::binary_datatype());
+            }
+            other => panic!("expected a pushable binary IN, got {other:?}"),
+        }
     }
 }

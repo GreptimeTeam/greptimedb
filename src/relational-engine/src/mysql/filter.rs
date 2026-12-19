@@ -77,33 +77,31 @@ pub(crate) fn build_where(filters: &[Expr], schema: &Schema) -> (Option<String>,
 fn render(pred: &SqlPred, out: &mut String, params: &mut Vec<MySqlValue>) -> bool {
     match pred {
         SqlPred::And(children) => {
-            let mut parts = Vec::with_capacity(children.len());
-            for child in children {
-                let mut part = String::new();
-                if !render(child, &mut part, params) {
+            for (i, child) in children.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(" AND ");
+                }
+                if matches!(child, SqlPred::Or(_)) {
+                    out.push('(');
+                }
+                if !render(child, out, params) {
                     return false;
                 }
-                // SQL precedence: AND binds tighter than OR, so an `Or` child
-                // of an `And` needs parentheses.
                 if matches!(child, SqlPred::Or(_)) {
-                    parts.push(format!("({part})"));
-                } else {
-                    parts.push(part);
+                    out.push(')');
                 }
             }
-            out.push_str(&parts.join(" AND "));
             true
         }
         SqlPred::Or(children) => {
-            let mut parts = Vec::with_capacity(children.len());
-            for child in children {
-                let mut part = String::new();
-                if !render(child, &mut part, params) {
+            for (i, child) in children.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(" OR ");
+                }
+                if !render(child, out, params) {
                     return false;
                 }
-                parts.push(part);
             }
-            out.push_str(&parts.join(" OR "));
             true
         }
         SqlPred::Cmp {
@@ -159,13 +157,14 @@ fn op_str(op: CmpOp) -> &'static str {
 }
 
 /// Encodes a literal as a bound parameter for the binary protocol, keyed by the
-/// column type. Returns `None` for a type mismatch, a type not pushed in phase 1
-/// (`Date`/`Timestamp`/`Time`/`Json`/collections), or a non-ASCII string literal
-/// (which the remote column's charset may not be able to represent).
+/// column type. Returns `None` for a type mismatch or a type not pushed in phase
+/// 1 (`String`/`Date`/`Timestamp`/`Time`/`Json`/collections). String columns are
+/// rejected by the translator ([`crate::filter::translate`]) before this is
+/// called, because their remote charset/collation is not known.
 fn scalar_to_param(literal: &Value, data_type: &ConcreteDataType) -> Option<MySqlValue> {
     use ConcreteDataType::{
-        Binary, Boolean, Decimal128, Float32, Float64, Int8, Int16, Int32, Int64, String, UInt8,
-        UInt16, UInt32, UInt64,
+        Binary, Boolean, Decimal128, Float32, Float64, Int8, Int16, Int32, Int64, UInt8, UInt16,
+        UInt32, UInt64,
     };
 
     match (data_type, literal) {
@@ -183,19 +182,6 @@ fn scalar_to_param(literal: &Value, data_type: &ConcreteDataType) -> Option<MySq
         // The binary protocol transports a DECIMAL as its string bytes.
         (Decimal128(_), Value::Decimal128(v)) => {
             Some(MySqlValue::Bytes(v.to_string().into_bytes()))
-        }
-        (String(_), Value::String(v)) => {
-            let s = v.as_utf8();
-            // A non-ASCII literal may not be representable in the remote
-            // column's charset (the frozen schema does not retain it): MySQL
-            // would abort the whole statement with error 3988, which Inexact
-            // pushdown cannot recover from. Skip it and let the local filter
-            // evaluate the predicate.
-            if s.is_ascii() {
-                Some(MySqlValue::Bytes(s.as_bytes().to_vec()))
-            } else {
-                None
-            }
         }
         (Binary(_), Value::Binary(v)) => Some(MySqlValue::Bytes(v.to_vec())),
         _ => None,
@@ -232,13 +218,9 @@ mod tests {
             scalar_to_param(&Value::UInt64(42), &ConcreteDataType::uint64_datatype()),
             Some(MySqlValue::UInt(42))
         );
+        // A literal that does not match the column type is not encoded.
         assert_eq!(
-            scalar_to_param(&Value::from("paid"), &ConcreteDataType::string_datatype()),
-            Some(MySqlValue::Bytes(b"paid".to_vec()))
-        );
-        // Type mismatch: an Int64 literal on a String column must not be encoded.
-        assert_eq!(
-            scalar_to_param(&Value::Int64(1), &ConcreteDataType::string_datatype()),
+            scalar_to_param(&Value::Int64(1), &ConcreteDataType::float64_datatype()),
             None
         );
         // Unsupported type: Date/Timestamp are not pushed in phase 1.
@@ -246,55 +228,6 @@ mod tests {
             scalar_to_param(&Value::Null, &ConcreteDataType::date_datatype()),
             None
         );
-    }
-
-    #[test]
-    fn test_scalar_to_param_rejects_non_ascii_string() {
-        // ASCII strings stay bound parameters.
-        assert_eq!(
-            scalar_to_param(&Value::from("abc"), &ConcreteDataType::string_datatype()),
-            Some(MySqlValue::Bytes(b"abc".to_vec()))
-        );
-        // A non-ASCII literal may not be representable in the remote column's
-        // charset (MySQL error 3988); it must be skipped so the local filter
-        // evaluates it.
-        assert_eq!(
-            scalar_to_param(&Value::from("😀"), &ConcreteDataType::string_datatype()),
-            None
-        );
-        assert_eq!(
-            scalar_to_param(&Value::from("café"), &ConcreteDataType::string_datatype()),
-            None
-        );
-    }
-
-    #[test]
-    fn test_render_skips_non_ascii_string_eq_and_in() {
-        // `s = '😀'` must not be pushed.
-        let pred = SqlPred::Cmp {
-            column: "s".to_string(),
-            data_type: ConcreteDataType::string_datatype(),
-            op: CmpOp::Eq,
-            literal: Value::from("😀"),
-        };
-        let mut sql = String::new();
-        let mut params = Vec::new();
-        assert!(!render(&pred, &mut sql, &mut params));
-        assert!(sql.is_empty());
-        assert!(params.is_empty());
-
-        // `s IN ('abc', '😀')` must be skipped as a whole once any literal is
-        // non-ASCII.
-        let pred = SqlPred::In {
-            column: "s".to_string(),
-            data_type: ConcreteDataType::string_datatype(),
-            literals: vec![Value::from("abc"), Value::from("😀")],
-        };
-        let mut sql = String::new();
-        let mut params = Vec::new();
-        assert!(!render(&pred, &mut sql, &mut params));
-        assert!(sql.is_empty());
-        assert!(params.is_empty());
     }
 
     #[test]
@@ -312,14 +245,14 @@ mod tests {
         assert_eq!(params, vec![MySqlValue::Int(5)]);
 
         let pred = SqlPred::In {
-            column: "status".to_string(),
-            data_type: ConcreteDataType::string_datatype(),
-            literals: vec![Value::from("paid"), Value::from("shipped")],
+            column: "id".to_string(),
+            data_type: ConcreteDataType::int64_datatype(),
+            literals: vec![Value::Int64(1), Value::Int64(2)],
         };
         let mut sql = String::new();
         let mut params = Vec::new();
         assert!(render(&pred, &mut sql, &mut params));
-        assert_eq!(sql, "`status` IN (?, ?)");
+        assert_eq!(sql, "`id` IN (?, ?)");
         assert_eq!(params.len(), 2);
 
         let pred = SqlPred::IsNull("note".to_string());
@@ -369,23 +302,21 @@ mod tests {
 
         let schema = Schema::new(vec![
             ColumnSchema::new("user_id", ConcreteDataType::int64_datatype(), false),
-            ColumnSchema::new("status", ConcreteDataType::string_datatype(), false),
+            ColumnSchema::new("code", ConcreteDataType::int64_datatype(), false),
         ]);
 
-        // DataFusion splits `user_id = 5 AND (status = 'paid' OR status =
-        // 'shipped')` into two filters before the scan; the top-level OR
-        // conjunct must keep its parentheses when joined with AND, or the
-        // remote WHERE parses as `(user_id = ? AND status = ?) OR status = ?`.
+        // DataFusion splits `user_id = 5 AND (code = 1 OR code = 2)` into two
+        // filters before the scan; the top-level OR conjunct must keep its
+        // parentheses when joined with AND, or the remote WHERE parses as
+        // `(user_id = ? AND code = ?) OR code = ?`.
         let filters = vec![
             col("user_id").eq(lit(5i64)),
-            col("status")
-                .eq(lit("paid"))
-                .or(col("status").eq(lit("shipped"))),
+            col("code").eq(lit(1i64)).or(col("code").eq(lit(2i64))),
         ];
         let (where_clause, params) = build_where(&filters, &schema);
         assert_eq!(
             where_clause.as_deref(),
-            Some("`user_id` = ? AND (`status` = ? OR `status` = ?)")
+            Some("`user_id` = ? AND (`code` = ? OR `code` = ?)")
         );
         assert_eq!(params.len(), 3);
     }
