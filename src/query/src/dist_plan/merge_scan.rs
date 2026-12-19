@@ -52,7 +52,7 @@ use datafusion_common::{DFSchemaRef, DataFusionError, Result, Statistics};
 use datafusion_expr::{Expr, Extension, FetchType, LogicalPlan, UserDefinedLogicalNodeCore};
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalSortExpr};
 use datatypes::extension::json::is_any_json_extension_type;
-use datatypes::series::frame::{SeriesFrameDeclaration, SeriesIdentityEncoding};
+use datatypes::series::frame::SeriesFrameDeclaration;
 use futures_util::StreamExt;
 use greptime_proto::v1::region::RegionRequestHeader;
 use meter_core::data::ReadItem;
@@ -963,10 +963,6 @@ impl MergeScanExec {
         let metric = self.scan_metric.clone();
         let arrow_schema = self.arrow_schema.clone();
         let remote_schema = self.remote_schema.clone();
-        let raw_source = matches!(
-            &self.plan,
-            LogicalPlan::Extension(extension) if extension.node.as_any().is::<RawSeriesSource>()
-        );
         let query_ctx = self.query_ctx.clone();
         let sub_stage_metrics_moved = self.sub_stage_metrics.clone();
         let partition_metrics_moved = self.partition_metrics.clone();
@@ -996,9 +992,6 @@ impl MergeScanExec {
             &captured_remote_dyn_filters,
         );
         // The query's own bound on region reads in flight; see [`RegionReadLimiter`].
-        let region_identity = context
-            .session_config()
-            .get_extension::<promql::extension_plan::RawRegionIdentity>();
         let region_read_limiter = context
             .session_config()
             .get_extension::<RegionReadLimiter>();
@@ -1176,23 +1169,12 @@ impl MergeScanExec {
                     subscriber_rollback.disarm();
                 }
                 let mut advertised_schema = stream.schema().arrow_schema().clone();
-                // Explicit raw identities are opaque after the interleaved merge.
-                // Validate the physical declaration before dropping transport metadata.
-                let expected = if raw_source {
-                    SeriesIdentityEncoding::from_schema(&advertised_schema)
-                        .declare(remote_schema.clone())
-                } else {
-                    remote_schema.clone()
-                };
                 validate_remote_schema(
-                    expected.as_ref(),
+                    remote_schema.as_ref(),
                     advertised_schema.as_ref(),
                     "advertised remote stream",
                 )
                 .inspect_err(|_| record_merge_scan_schema_error())?;
-                if raw_source && let Some(identity) = &region_identity {
-                    identity.observe(SeriesIdentityEncoding::from_schema(&advertised_schema))?;
-                }
                 let do_get_cost = select_target_cost + do_get_start.elapsed();
 
                 if let Some(remote_dyn_filter_registry_lease) =
@@ -1251,7 +1233,7 @@ impl MergeScanExec {
                     let df_batch = batch.into_df_record_batch();
                     if !Arc::ptr_eq(&advertised_schema, df_batch.schema_ref()) {
                         validate_remote_schema(
-                            expected.as_ref(),
+                            remote_schema.as_ref(),
                             df_batch.schema_ref().as_ref(),
                             "remote record batch",
                         )
@@ -5057,6 +5039,48 @@ mod tests {
         check_metric_fragments("collision").await;
     }
 
+    #[tokio::test]
+    async fn raw_identity_mismatch_in_first_region_fails() {
+        use datafusion_expr::Extension;
+        let source = LogicalPlan::Extension(Extension {
+            node: Arc::new(raw_metric_source()),
+        });
+        let key = Arc::new(source.schema().as_arrow().clone());
+        let metric = frame::SeriesIdentityEncoding::MetricId.declare(key.clone());
+        let region = RegionId::new(1024, 1);
+        for (planned, actual) in [(&key, &metric), (&metric, &key)] {
+            let batch = DfRecordBatch::new_empty(actual.clone());
+            let response = RecordBatch::from_df_record_batch(
+                Arc::new(Schema::try_from(actual.clone()).unwrap()),
+                batch,
+            );
+            let exec = MergeScanExec::new(
+                &SessionStateBuilder::new().build(),
+                TableName::new("c", "s", "t"),
+                vec![region],
+                source.clone(),
+                planned,
+                Arc::new(TestRegionQueryHandler::new([(region, response)])),
+                QueryContext::arc(),
+                1,
+                None,
+                false,
+            )
+            .unwrap();
+            let err = datafusion::physical_plan::collect(
+                Arc::new(exec),
+                Arc::new(TaskContext::default()),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("advertised remote stream series frame schema mismatch"),
+                "{err}"
+            );
+        }
+    }
+
     async fn check_metric_fragments(remote_name: &str) {
         use arrow::ipc::reader::StreamReader;
         use arrow::ipc::writer::StreamWriter;
@@ -5067,8 +5091,8 @@ mod tests {
         let source = LogicalPlan::Extension(Extension {
             node: Arc::new(raw_metric_source()),
         });
-        let planned = Arc::new(source.schema().as_arrow().clone());
-        let advertised = SeriesIdentityEncoding::MetricId.declare(planned.clone());
+        let advertised = frame::SeriesIdentityEncoding::MetricId
+            .declare(Arc::new(source.schema().as_arrow().clone()));
         let id = MetricSeriesId {
             table_id: 42,
             tsid: 7,
@@ -5100,7 +5124,7 @@ mod tests {
             TableName::new("c", "s", "t"),
             regions.to_vec(),
             source,
-            &planned,
+            &advertised,
             Arc::new(TestRegionQueryHandler::new([
                 (regions[0], response(local)),
                 (regions[1], response(remote)),

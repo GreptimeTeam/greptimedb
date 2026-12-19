@@ -5407,7 +5407,6 @@ async fn dropping_unpolled_route_future_ends_outputs_and_cancels_peer() {
         receivers.push(Some(receiver));
     }
     let shared = Arc::new(SharedExecution {
-        region_identity: Default::default(),
         read: InputRead::Frames,
         running: Mutex::new(Running {
             receivers,
@@ -5523,7 +5522,6 @@ async fn unpolled_route_drop_preserves_an_already_elected_failure() {
             receivers.push(Some(receiver));
         }
         Arc::new(SharedExecution {
-            region_identity: Default::default(),
             read: InputRead::Frames,
             running: Mutex::new(Running {
                 receivers,
@@ -5690,7 +5688,6 @@ async fn sibling_failure_aborts_budget_yielded_route_and_releases_prefix() {
     let inputs = Inputs::new(Arc::clone(&ending), 2, Weak::<SharedExecution>::new());
     let (sender, receiver) = mpsc::unbounded_channel();
     let shared = Arc::new(SharedExecution {
-        region_identity: Default::default(),
         read: InputRead::Frames,
         running: Mutex::new(Running {
             receivers: vec![Some(receiver)],
@@ -7455,7 +7452,11 @@ async fn raw_identity_groups_by_primary_key_not_labels() {
 }
 
 #[test]
-fn colliding_metric_fragments_keep_first_labels_and_count_rows() {
+fn metric_collision_releases_discarded_chunks_and_counts_rows() {
+    use datatypes::series::raw::MetricSeriesId;
+    let pool = Arc::new(GreedyMemoryPool::new(1024));
+    let context = task_context(&pool);
+    let reserve = || MemoryConsumer::new("raw").register(&context.runtime_env().memory_pool);
     let a = raw_chunk("k", Some(raw_metric("a")), &[1], vec![Some(1.0)], true);
     let b = raw_chunk(
         "k",
@@ -7465,26 +7466,39 @@ fn colliding_metric_fragments_keep_first_labels_and_count_rows() {
         true,
     );
     let c = raw_chunk("k", Some(raw_metric("a")), &[4], vec![Some(4.0)], true);
-    for (mut chunks, expected, count) in [
+    for (chunks, kept, dropped) in [
         (vec![a.clone(), b.clone(), c.clone()], "a", 3),
-        (vec![b.clone(), a.clone(), c.clone()], "b", 2),
-        (vec![a.clone(), c], "a", 0),
+        (vec![b, a.clone(), c.clone()], "b", 2),
+        (vec![a, c], "a", 0),
     ] {
-        let labels = chunks[0].metric.clone().unwrap();
-        assert_eq!(
-            retain_matching_labels(&mut chunks, &labels, true).unwrap(),
-            count
-        );
-        assert_eq!(chunks.len(), if expected == "a" { 2 } else { 1 });
+        let mut group = PendingGroup {
+            fragments: vec![],
+            raw_chunks: vec![],
+            charges: vec![],
+            received: vec![],
+            metadata: reserve(),
+        };
+        let counter = &crate::metrics::TSID_COLLISION_SAMPLES_DROPPED;
+        let before = counter.get();
+        for mut chunk in chunks {
+            chunk.identity = SeriesIdentity::Metric(MetricSeriesId {
+                table_id: 42,
+                tsid: 7,
+            });
+            let charge = reserve();
+            charge.try_grow(1).unwrap();
+            group.push_raw(chunk, charge, false);
+        }
+        assert_eq!(counter.get() - before, dropped);
+        assert_eq!(group.raw_chunks.len(), if kept == "a" { 2 } else { 1 });
+        assert_eq!(pool.reserved(), group.raw_chunks.len());
         assert!(
-            chunks
+            group
+                .raw_chunks
                 .iter()
-                .all(|chunk| chunk.metric == Some(raw_metric(expected)))
+                .all(|chunk| chunk.metric == Some(raw_metric(kept)))
         );
     }
-    let mut missing = vec![a, b];
-    missing[1].metric = None;
-    assert!(retain_matching_labels(&mut missing, &raw_metric("a"), true).is_err());
 }
 
 #[tokio::test]
@@ -7513,7 +7527,7 @@ async fn raw_pieces_of_one_key_must_agree_on_labels() {
     assert!(
         error
             .to_string()
-            .contains("disagree on their explicit labels")
+            .contains("raw identity chunks have different or missing labels")
     );
 }
 

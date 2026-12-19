@@ -142,7 +142,6 @@ use datafusion::physical_plan::{
     Partitioning, PlanProperties, RecordBatchStream, SendableRecordBatchStream,
 };
 use datatypes::series::aggregate_state::AggregateStateSchema;
-use datatypes::series::frame::SeriesIdentityEncoding;
 use datatypes::series::frame::{
     FrameContent, FrameLabelMode, LabelDecodeSpec, SeriesFrameDeclaration, SeriesFrameDecoder,
 };
@@ -165,25 +164,6 @@ use crate::native::execute::{field_segments, merge_workspace_bytes, operand_chun
 use crate::native::state::{StateChunk, state_bytes, state_row_of};
 use crate::source::{merge_raw_identity_charging, merge_raw_label_set_charging};
 use datatypes::series::samples::DenseSamplesRef;
-
-/// Identity advertised by the regions of one raw repartition execution.
-/// MergeScan validates each stream, then presents its keys as opaque bytes.
-/// Keep the encoding local to this execution so equal-length primary keys
-/// from other tables never inherit the metric collision policy.
-#[derive(Default)]
-pub struct RawRegionIdentity(std::sync::OnceLock<SeriesIdentityEncoding>);
-
-impl RawRegionIdentity {
-    /// Record the validated encoding before forwarding a region's first batch.
-    pub fn observe(&self, encoding: SeriesIdentityEncoding) -> DataFusionResult<()> {
-        if *self.0.get_or_init(|| encoding) != encoding {
-            return Err(DataFusionError::Execution(
-                "inconsistent raw series identity across regions".into(),
-            ));
-        }
-        Ok(())
-    }
-}
 
 /// Selects the key used to route a series to an output partition.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1201,7 +1181,6 @@ impl Stream for ChunkOutputStream {
 /// owns lives while any of them does - which is what makes it survive the plan - and what stops it is
 /// [`Running::claimed`] and [`Running::remaining`] both reaching zero, or the state itself going away.
 struct SharedExecution {
-    region_identity: Arc<RawRegionIdentity>,
     /// The queues, the tasks filling them, and how many of the execution's outputs the read still has.
     running: Mutex<Running>,
     /// How the read ended, and the failure it owes its outputs if it failed.
@@ -1278,25 +1257,6 @@ impl SharedExecution {
         } else {
             None
         };
-        let region_identity = Arc::new(RawRegionIdentity::default());
-        let raw_context = (content == FrameContent::Raw
-            && declared_ordering == SeriesOrdering::Interleaved
-            && hand_over.is_none())
-        .then(|| {
-            Arc::new(TaskContext::new(
-                context.task_id(),
-                context.session_id(),
-                context
-                    .session_config()
-                    .clone()
-                    .with_extension(region_identity.clone()),
-                context.scalar_functions().clone(),
-                context.higher_order_functions().clone(),
-                context.aggregate_functions().clone(),
-                context.window_functions().clone(),
-                context.runtime_env(),
-            ))
-        });
         let mut streams = Vec::with_capacity(partitions);
         for child_partition in 0..partitions {
             streams.push(routed_input(
@@ -1307,7 +1267,7 @@ impl SharedExecution {
                 state.as_ref(),
                 declared_ordering,
                 child_partition,
-                raw_context.as_ref().unwrap_or(context),
+                context,
             )?);
         }
         let mut senders = Vec::with_capacity(routing.outputs);
@@ -1319,7 +1279,6 @@ impl SharedExecution {
         }
         let ending = Arc::new(Mutex::new(Ending::default()));
         let shared = Arc::new_cyclic(|weak| SharedExecution {
-            region_identity,
             read,
             running: Mutex::new(Running {
                 receivers,
@@ -2709,6 +2668,24 @@ struct PendingGroup {
     metadata: MemoryReservation,
 }
 
+impl PendingGroup {
+    fn push_raw(&mut self, chunk: RawSeriesChunk, charge: MemoryReservation, by_label_set: bool) {
+        // Keep the first labels for a metric ID. Rejecting a chunk here also
+        // releases its reservation without waiting for the group to finish.
+        if !by_label_set
+            && matches!(chunk.identity, SeriesIdentity::Metric(_))
+            && let Some(first) = self.raw_chunks.first()
+            && let (Some(kept), Some(incoming)) = (&first.metric, &chunk.metric)
+            && kept != incoming
+        {
+            crate::metrics::TSID_COLLISION_SAMPLES_DROPPED.inc_by(chunk.time.len() as u64);
+            return;
+        }
+        self.raw_chunks.push(chunk);
+        self.charges.push(charge);
+    }
+}
+
 /// Whether this owner may publish `group` now.
 ///
 /// A key-then-time raw frame promises its keys arrive in order, and this owner publishes in key
@@ -3031,30 +3008,6 @@ impl RepartitionStream {
     }
 }
 
-/// Region-local chains are already validated. Keep the first label set for
-/// a colliding metric ID and count discarded rows before timestamp merging.
-fn retain_matching_labels(
-    chunks: &mut Vec<RawSeriesChunk>,
-    labels: &SeriesLabels,
-    metric_id: bool,
-) -> DataFusionResult<u64> {
-    let mut dropped = 0;
-    for chunk in chunks.iter() {
-        if chunk.metric.as_ref() != Some(labels) {
-            if !metric_id || chunk.metric.is_none() {
-                return Err(DataFusionError::Execution(
-                    "raw identity pieces disagree on their explicit labels".to_string(),
-                ));
-            }
-            dropped += chunk.time.len() as u64;
-        }
-    }
-    if dropped != 0 {
-        chunks.retain(|chunk| chunk.metric.as_ref() == Some(labels));
-    }
-    Ok(dropped)
-}
-
 impl RepartitionStream {
     /// Publishes one complete raw identity.
     ///
@@ -3062,25 +3015,14 @@ impl RepartitionStream {
     /// interleaved input, pieces are retained until every input reaches normal EOF. The workspace
     /// reconstruction needs is charged as it runs and rides with the output until the packer
     /// hands the batch off, like any other owner output.
-    fn finish_raw_group(&mut self, mut group: PendingGroup) -> DataFusionResult<()> {
-        let labels = group
-            .raw_chunks
-            .first()
-            .and_then(|chunk| chunk.metric.clone())
-            .ok_or_else(|| {
-                DataFusionError::Execution("raw identity has no explicit labels".to_string())
-            })?;
-        if group.raw_chunks.len() > 1 {
-            let metric_id = matches!(group.raw_chunks[0].identity, SeriesIdentity::Metric(_))
-                || self.lease.shared.region_identity.0.get()
-                    == Some(&SeriesIdentityEncoding::MetricId);
-            let dropped = retain_matching_labels(&mut group.raw_chunks, &labels, metric_id)?;
-            if dropped != 0 {
-                crate::metrics::TSID_COLLISION_SAMPLES_DROPPED.inc_by(dropped);
-            }
-        }
+    fn finish_raw_group(&mut self, group: PendingGroup) -> DataFusionResult<()> {
         if group.raw_chunks.len() == 1 {
             let mut chunk = group.raw_chunks.into_iter().next().expect("one raw chunk");
+            if chunk.metric.is_none() {
+                return Err(DataFusionError::Execution(
+                    "raw identity has no explicit labels".into(),
+                ));
+            }
             chunk.is_last = true;
             self.output.push_back(ReadySeries {
                 series: ReadyOutput::Raw(chunk),
@@ -3406,8 +3348,7 @@ impl Stream for RepartitionStream {
                                 }
                                 RoutedChain::Raw(chain) => {
                                     for (chunk, charge) in chain {
-                                        group.raw_chunks.push(chunk);
-                                        group.charges.push(charge);
+                                        group.push_raw(chunk, charge, this.by_label_set);
                                     }
                                 }
                             }
