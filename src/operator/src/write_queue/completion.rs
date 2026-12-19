@@ -544,7 +544,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_concurrent_wait_and_settlement_do_not_lose_the_wakeup() {
+    async fn test_same_task_wait_and_settlement_interleaving_does_not_lose_the_wakeup() {
         let budget = MemoryBudget::new(u64::MAX, 4);
         let (entry, handle) = completion_entry(&budget);
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -556,5 +556,32 @@ mod tests {
         });
 
         assert_eq!(result, CompletionWait::Settled(FinalSettlement::Applied));
+    }
+
+    #[tokio::test]
+    async fn test_wait_is_woken_by_settlement_from_another_thread() {
+        let budget = MemoryBudget::new(u64::MAX, 4);
+        let (entry, handle) = completion_entry(&budget);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let wake_flag = Arc::new(CountingWaker(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&wake_flag));
+
+        let mut wait = Box::pin(handle.wait(deadline));
+        // A `Pending` result is returned only after the `Notified` waiter has
+        // been enabled and the entry has been observed unsettled, so the
+        // publisher thread starts only after this registration is complete.
+        assert_eq!(poll_wait(wait.as_mut(), &waker), Poll::Pending);
+        assert!(!wake_flag.0.load(Ordering::SeqCst));
+
+        let publisher = std::thread::spawn(move || {
+            entry.settle(FinalSettlement::Applied).unwrap();
+        });
+        publisher.join().expect("publisher thread joined");
+
+        assert!(wake_flag.0.load(Ordering::SeqCst));
+        assert_eq!(
+            poll_wait(wait.as_mut(), &waker),
+            Poll::Ready(CompletionWait::Settled(FinalSettlement::Applied))
+        );
     }
 }
