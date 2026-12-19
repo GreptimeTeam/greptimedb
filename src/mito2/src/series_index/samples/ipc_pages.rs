@@ -46,15 +46,12 @@ use crate::series_index::samples::{
     Manifest, MetricSeriesId, codec, encode_metric_prefix, invalid, require,
 };
 
+#[cfg(test)]
+mod legacy;
+
 pub(super) const PAGE_ROWS: usize = 1024;
-#[cfg(test)]
-const KEY_BYTES: usize = 64 * 1024;
-#[cfg(test)]
-const KEY_COUNT: usize = 128;
 const TARGET_SAMPLE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SAMPLE_BYTES: usize = 128 * 1024 * 1024;
-#[cfg(test)]
-const MAX_KEY_AREA_BYTES: usize = 64 * 1024 * 1024;
 
 fn failure(error: impl std::fmt::Display) -> crate::error::Error {
     invalid(format!("sample IPC: {error}"))
@@ -94,38 +91,42 @@ pub(super) struct Run {
     pub(super) end: u16,
 }
 
-struct Chunk {
-    first: u16,
-    offset: u64,
-    stored: u32,
-    decoded: u32,
+struct PageRuns {
+    runs: Vec<Run>,
+    new_series: u64,
+    // Historical IPC pages store compressed sparse keys before the directory.
+    key_area: Vec<u8>,
+}
+
+fn write_runs(directory: &mut Vec<u8>, runs: &[Run], frame_count: u16) {
+    directory.clear();
+    directory.extend((runs.len() as u16).to_le_bytes());
+    directory.extend(frame_count.to_le_bytes());
+    for run in runs {
+        directory.extend(run.id.table_id.to_le_bytes());
+        directory.extend(run.id.tsid.to_le_bytes());
+        directory.extend(run.end.to_le_bytes());
+    }
 }
 
 pub(super) struct Encoder {
     options: IpcWriteOptions,
     ipc: IpcWriteContext,
     dictionaries: DictionaryTracker,
-    #[cfg(test)]
-    key_compressor: zstd::bulk::Compressor<'static>,
     directory_compressor: zstd::bulk::Compressor<'static>,
     raw: Vec<u8>,
     stored: Vec<u8>,
-    key_area: Vec<u8>,
-    #[cfg(test)]
-    previous_key: Vec<u8>,
     previous_id: Option<MetricSeriesId>,
+    pub(super) sample_bytes_limit: usize,
     #[cfg(test)]
-    pub(super) by_id: bool,
-    #[cfg(test)]
-    pub(crate) sample_bytes_limit: usize,
+    pub(super) legacy: Option<legacy::KeyEncoder>,
 }
 
 pub(super) struct EncodedPage {
     pub(super) new_series: u64,
     pub(super) runs: Vec<Run>,
     pub(super) sample: EncodedData,
-    pub(super) key_area: Vec<u8>,
-    pub(super) directory: Vec<u8>,
+    pub(super) footer: Vec<u8>,
     pub(super) group: Group,
 }
 
@@ -135,19 +136,13 @@ impl Encoder {
             options: IpcWriteOptions::default(),
             ipc: IpcWriteContext::default(),
             dictionaries: DictionaryTracker::new(false),
-            #[cfg(test)]
-            key_compressor: zstd::bulk::Compressor::new(1).map_err(failure)?,
             directory_compressor: zstd::bulk::Compressor::new(1).map_err(failure)?,
             raw: Vec::new(),
             stored: Vec::new(),
-            key_area: Vec::new(),
-            #[cfg(test)]
-            previous_key: Vec::new(),
             previous_id: None,
-            #[cfg(test)]
-            by_id: true,
-            #[cfg(test)]
             sample_bytes_limit: MAX_SAMPLE_BYTES,
+            #[cfg(test)]
+            legacy: None,
         })
     }
 
@@ -167,31 +162,6 @@ impl Encoder {
         first: usize,
         start: u64,
     ) -> Result<Option<EncodedPage>> {
-        #[cfg(test)]
-        let by_id = self.by_id;
-        #[cfg(not(test))]
-        let by_id = true;
-        let mut runs = Vec::<Run>::new();
-        if by_id {
-            let ids = super::SampleIds::new(keys)?;
-            let mut row = first;
-            while row < first + samples.num_rows() {
-                let (id, end) = ids.run(row, first + samples.num_rows())?;
-                require(
-                    runs.last().is_none_or(|last| last.id < id),
-                    "unsorted IPC page IDs",
-                )?;
-                runs.push(Run {
-                    id,
-                    end: (end - first) as u16,
-                });
-                row = end;
-            }
-            require(
-                self.previous_id.is_none_or(|id| id <= runs[0].id),
-                "unsorted IPC page boundary",
-            )?;
-        }
         let (dictionaries, data) = IpcDataGenerator::default()
             .encode(
                 samples,
@@ -204,42 +174,19 @@ impl Encoder {
         let metadata_len = data.ipc_message.len();
         let body_offset = 8 + metadata_len.next_multiple_of(8);
         let size = body_offset + data.arrow_data.len();
-        #[cfg(not(test))]
-        let sample_bytes_limit = MAX_SAMPLE_BYTES;
-        #[cfg(test)]
-        let sample_bytes_limit = self.sample_bytes_limit;
-        if size > sample_bytes_limit {
+        if size > self.sample_bytes_limit {
             return Ok(None);
         }
-        let payload_end = start + size as u64;
-        self.key_area.clear();
-        #[cfg(not(test))]
-        let chunks: Vec<Chunk> = Vec::new();
-        #[cfg(test)]
-        let chunks = if by_id {
-            Vec::new()
-        } else {
-            let Some(chunks) = self.legacy_chunks(keys, first, samples.num_rows(), &mut runs)?
-            else {
-                return Ok(None);
-            };
-            chunks
+        let Some(PageRuns {
+            runs,
+            new_series,
+            mut key_area,
+        }) = self.encode_runs(keys, first, samples.num_rows())?
+        else {
+            return Ok(None);
         };
-        let key_end = payload_end + self.key_area.len() as u64;
-        self.raw.clear();
-        self.raw.extend((runs.len() as u16).to_le_bytes());
-        self.raw.extend((chunks.len() as u16).to_le_bytes());
-        for run in &runs {
-            self.raw.extend(run.id.table_id.to_le_bytes());
-            self.raw.extend(run.id.tsid.to_le_bytes());
-            self.raw.extend(run.end.to_le_bytes());
-        }
-        for c in &chunks {
-            self.raw.extend(c.first.to_le_bytes());
-            self.raw.extend(c.offset.to_le_bytes());
-            self.raw.extend(c.stored.to_le_bytes());
-            self.raw.extend(c.decoded.to_le_bytes());
-        }
+        let payload_end = start + size as u64;
+        let key_end = payload_end + key_area.len() as u64;
         let (payload, bytes) = metadata::pack_page_into(
             &mut self.directory_compressor,
             &self.raw,
@@ -261,16 +208,11 @@ impl Encoder {
             min,
             max,
         };
-        // A page split can cut a run in two. Count its ID only on the first page.
-        let new_series = runs.len() as u64 - u64::from(self.previous_id == Some(bounds.first));
-        if by_id {
-            self.previous_id = Some(bounds.last);
-        }
+        key_area.extend_from_slice(bytes);
         Ok(Some(EncodedPage {
             new_series,
             sample: data,
-            key_area: std::mem::take(&mut self.key_area),
-            directory: bytes.to_vec(),
+            footer: key_area,
             group: Group {
                 start,
                 rows: samples.num_rows() as u64,
@@ -284,79 +226,46 @@ impl Encoder {
             runs,
         }))
     }
-    /// Construct full-key runs only for historical IPC fixtures.
-    #[cfg(test)]
-    fn legacy_chunks(
+
+    fn encode_runs(
         &mut self,
         keys: &dyn Array,
         first: usize,
         rows: usize,
-        runs: &mut Vec<Run>,
-    ) -> Result<Option<Vec<Chunk>>> {
+    ) -> Result<Option<PageRuns>> {
         let ids = super::SampleIds::new(keys)?;
-        let mut keys_in_page = Vec::<(&[u8], u16)>::new();
-        for row in first..first + rows {
-            let key = ids.bytes(row)?;
-            let end = (row - first + 1) as u16;
-            match keys_in_page.last_mut() {
-                Some((last, count)) if *last == key => *count = end,
-                Some((last, _)) if *last > key => return Err(invalid("unsorted IPC page keys")),
-                _ => keys_in_page.push((key, end)),
-            }
+        #[cfg(test)]
+        if let Some(legacy) = &mut self.legacy {
+            return legacy.encode(&ids, first, rows, &mut self.raw);
+        }
+
+        let mut runs = Vec::<Run>::new();
+        let mut row = first;
+        while row < first + rows {
+            let (id, end) = ids.run(row, first + rows)?;
+            require(
+                runs.last().is_none_or(|last| last.id < id),
+                "unsorted IPC page IDs",
+            )?;
+            runs.push(Run {
+                id,
+                end: (end - first) as u16,
+            });
+            row = end;
         }
         require(
-            self.previous_key.as_slice() <= keys_in_page[0].0,
+            self.previous_id.is_none_or(|id| id <= runs[0].id),
             "unsorted IPC page boundary",
         )?;
-        let mut chunks = Vec::new();
-        runs.reserve(keys_in_page.len());
-        let mut offset = 0;
-        while offset < keys_in_page.len() {
-            self.raw.clear();
-            let first = offset;
-            while let Some(&(key, end)) = keys_in_page.get(offset) {
-                require(
-                    key.len() <= MAX_SPARSE_KEY_BYTES,
-                    "IPC key exceeds byte limit",
-                )?;
-                if first != offset
-                    && (offset - first == KEY_COUNT || self.raw.len() + key.len() + 4 > KEY_BYTES)
-                {
-                    break;
-                }
-                self.raw.extend((key.len() as u32).to_le_bytes());
-                self.raw.extend_from_slice(key);
-                runs.push(Run {
-                    id: super::series_id(key)?,
-                    end,
-                });
-                offset += 1;
-            }
-            self.stored.clear();
-            self.stored
-                .reserve(zstd::zstd_safe::compress_bound(self.raw.len()));
-            self.key_compressor
-                .compress_to_buffer(&self.raw, &mut self.stored)
-                .map_err(failure)?;
-            chunks.push(Chunk {
-                first: first as u16,
-                offset: self.key_area.len() as u64,
-                stored: self.stored.len() as u32,
-                decoded: self.raw.len() as u32,
-            });
-            if self.key_area.len() + self.stored.len() > MAX_KEY_AREA_BYTES {
-                return Ok(None);
-            }
-            self.key_area.extend_from_slice(&self.stored);
-        }
-        self.previous_key.clear();
-        self.previous_key
-            .extend_from_slice(keys_in_page.last().unwrap().0);
-        Ok(Some(chunks))
-    }
-
-    pub(super) fn recycle_key_area(&mut self, bytes: Vec<u8>) {
-        self.key_area = bytes;
+        // A page split can cut a run in two. Count its ID only on the first page.
+        let new_series = runs.len() as u64 - u64::from(self.previous_id == Some(runs[0].id));
+        self.previous_id = runs.last().map(|run| run.id);
+        write_runs(&mut self.raw, &runs, 0);
+        Ok(Some(PageRuns {
+            runs,
+            new_series,
+            key_area: Vec::new(),
+        }))
     }
 }
 

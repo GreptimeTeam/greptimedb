@@ -15,6 +15,7 @@
 //! Streaming sample writing with bounded blocks and owned outputs.
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -38,8 +39,6 @@ use crate::error::{ComputeArrowSnafu, Result, SerdeJsonSnafu};
 use crate::series_index::artifact_writer::Outputs;
 use crate::series_index::columnar::writer::{ColumnarWriter, timestamp_values};
 use crate::series_index::format::FormatWriter;
-#[cfg(test)]
-use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::bulk::NarthexBulkPart;
 use crate::series_index::samples::histogram::ChunkBound;
 use crate::series_index::samples::ipc_pages;
@@ -54,6 +53,9 @@ use crate::sst::file::{NarthexSamplePartMeta, NarthexSamplesMeta};
 use crate::sst::location::narthex_part_path;
 
 use crate::sst::DEFAULT_WRITE_BUFFER_SIZE;
+
+#[cfg(test)]
+mod legacy;
 
 /// Both destinations receive exactly the same file framing and codec output.
 enum Destination {
@@ -239,9 +241,8 @@ pub(crate) struct SamplesWriter {
     output_buffer: SampleBuffer,
     scratch: BlockScratch,
     descriptor: DescriptorScratch,
-    /// Canonical sparse key of the series that owns `rows` and `last`.
     #[cfg(test)]
-    series_key: Option<ExactSeriesKey>,
+    legacy: Option<legacy::BlockKeys>,
     rows: Vec<Row>,
     /// Field values of `rows`, one entry per manifest field.
     fields: Vec<PendingField>,
@@ -255,31 +256,9 @@ pub(crate) struct SamplesWriter {
     groups: Vec<metadata::Group>,
     group_rows: u64,
     group_blocks: u64,
-    /// Exact keys for the active group. Pending blocks reference offsets
-    /// within this buffer until the final payload position is known.
-    keys: Vec<u8>,
     failed: bool,
 }
 impl SamplesWriter {
-    /// Generates historical fixtures for compatibility and corruption tests.
-    #[cfg(test)]
-    pub(super) fn legacy(
-        options: ColumnarSamplesFormat,
-        metadata: RegionMetadataRef,
-        store: ObjectStore,
-        prefix: &str,
-        file_id: FileId,
-    ) -> Result<Self> {
-        let mut writer = Self::new(options, metadata, store, prefix, file_id)?;
-        writer.manifest.schema.layout = if let Some(encoder) = &mut writer.ipc_encoder {
-            encoder.by_id = false;
-            SamplesLayout::ArrowIpc
-        } else {
-            SamplesLayout::SeriesBlocks
-        };
-        Ok(writer)
-    }
-
     pub(crate) fn set_upload(&mut self, upload: crate::cache::write_cache::NarthexUpload) {
         if let Destination::Store { outputs, .. } = &mut self.outputs {
             outputs.upload = Some(upload);
@@ -375,7 +354,7 @@ impl SamplesWriter {
             scratch: BlockScratch::default(),
             descriptor: DescriptorScratch::default(),
             #[cfg(test)]
-            series_key: None,
+            legacy: None,
             rows: Vec::new(),
             fields: pending_fields,
             last: None,
@@ -388,7 +367,6 @@ impl SamplesWriter {
             groups: Vec::new(),
             group_rows: 0,
             group_blocks: 0,
-            keys: Vec::new(),
             failed: false,
         })
     }
@@ -442,11 +420,6 @@ impl SamplesWriter {
             blocks,
             fields: self.manifest.schema.fields,
         }))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_ipc_sample_bytes_limit(&mut self, limit: usize) {
-        self.ipc_encoder.as_mut().unwrap().sample_bytes_limit = limit;
     }
 
     /// Distinct series emitted so far, including the current open block.
@@ -602,13 +575,9 @@ impl SamplesWriter {
                 .write(&mut self.outputs, &page.sample.arrow_data)
                 .await?;
             self.output_buffer
-                .write(&mut self.outputs, &page.key_area)
-                .await?;
-            self.output_buffer
-                .write(&mut self.outputs, &page.directory)
+                .write(&mut self.outputs, &page.footer)
                 .await?;
             self.num_series += page.new_series;
-            encoder.recycle_key_area(page.key_area);
             offset += rows;
             self.groups.push(page.group);
             self.position = end;
@@ -684,33 +653,22 @@ impl SamplesWriter {
                 let seq = sequence.value(i);
                 let op = operations.value(i);
                 require(op <= 1, "unknown sample operation")?;
-                let previous = self.last.map(|(previous, _, _)| previous);
-                let new_series = previous != Some(id);
+                let order = self
+                    .last
+                    .map_or(Ordering::Less, |(previous, _, _)| previous.cmp(&id));
                 #[cfg(test)]
-                let legacy = !self.manifest.schema.layout.by_id();
-                #[cfg(test)]
-                let new_series = if legacy {
-                    let key = ids.bytes(i)?;
-                    self.series_key
-                        .as_ref()
-                        .is_none_or(|current| current.bytes() != key)
-                } else {
-                    new_series
+                let order = match &self.legacy {
+                    Some(keys) => keys.compare(ids.bytes(i)?),
+                    None => order,
                 };
+                require(
+                    order != Ordering::Greater,
+                    "sample input is not sorted by primary key",
+                )?;
+                let new_series = order == Ordering::Less;
                 self.num_series += u64::from(new_series);
-                if let Some((previous, last_time, last_seq)) = self.last {
+                if let Some((_, last_time, last_seq)) = self.last {
                     if new_series {
-                        let ordered = previous < id;
-                        #[cfg(test)]
-                        let ordered = if legacy {
-                            let key = ids.bytes(i)?;
-                            self.series_key
-                                .as_ref()
-                                .is_some_and(|prior| prior.bytes() < key)
-                        } else {
-                            ordered
-                        };
-                        require(ordered, "sample input is not sorted by primary key")?;
                         self.flush_block().await?;
                         self.ordinal = 0;
                     } else {
@@ -724,8 +682,8 @@ impl SamplesWriter {
                     series.push(id, if new_series { ids.bytes(i)? } else { &[] }, time)?;
                 }
                 #[cfg(test)]
-                if legacy && new_series {
-                    self.series_key = ExactSeriesKey::from_prevalidated_sparse_key(ids.bytes(i)?);
+                if new_series && let Some(keys) = &mut self.legacy {
+                    keys.start_series(ids.bytes(i)?);
                 }
                 let mut bounds = self.histogram_bounds(&fields, i);
                 if self.rows.len() == self.options.block_rows
@@ -788,18 +746,23 @@ impl SamplesWriter {
             })
             .collect()
     }
+    /// Pending group bytes and the current series key length. ID-only blocks
+    /// store the ID in the descriptor and need no separate key storage.
+    fn key_sizes(&self) -> (u64, u64) {
+        #[cfg(test)]
+        if let Some(keys) = &self.legacy {
+            return keys.sizes();
+        }
+        (0, 0)
+    }
+
     async fn flush_block(&mut self) -> Result<()> {
         if self.rows.is_empty() {
             return Ok(());
         }
-        #[cfg(not(test))]
-        let key_len = 0;
-        #[cfg(test)]
-        let key_len = self.series_key.as_ref().map_or(0, |key| key.bytes().len());
         let mut block = encode_block(
             &self.rows,
             &self.fields,
-            key_len,
             &self.manifest,
             self.ordinal,
             &mut self.compressor,
@@ -807,22 +770,19 @@ impl SamplesWriter {
         )?;
         self.rows.clear();
         self.fields.iter_mut().for_each(PendingField::clear);
-        let key_len = key_len as u64;
         self.ordinal = self
             .ordinal
             .checked_add(1)
             .ok_or_else(|| invalid("sample ordinal overflow"))?;
         let size = metadata::descriptor_bytes(block.columns.len());
-        // The descriptor carries a fixed-size key reference, not the key, so this bound is a
-        // function of the field count only: a key longer than a whole metadata page is no
-        // longer a build failure, and only a narrower configured page can reject a descriptor.
         require(
             size + 12 <= self.options.page_bytes,
             "sample descriptor exceeds leaf limit",
         )?;
         let budget = self.options.metadata_bytes as u64;
         let new_series = block.ordinal == 0;
-        let pending = self.descriptor_bytes as u64 + self.keys.len() as u64;
+        let (key_bytes, key_len) = self.key_sizes();
+        let pending = self.descriptor_bytes as u64 + key_bytes;
         // Prefer a series boundary after three quarters of the budget; a long series
         // may continue into the next group when the hard budget or leaf fanout is reached.
         let projected = pending + size as u64 + if new_series { key_len } else { 0 };
@@ -857,18 +817,8 @@ impl SamplesWriter {
             .await?;
 
         #[cfg(test)]
-        if !self.manifest.schema.layout.by_id() {
-            if !new_series && let Some(previous) = self.leaves.last().and_then(|leaf| leaf.last()) {
-                block.key = previous.key;
-            } else {
-                let key = self
-                    .series_key
-                    .as_ref()
-                    .ok_or_else(|| invalid("sample block has no series key"))?
-                    .bytes();
-                block.key.offset = self.keys.len() as u64;
-                self.keys.extend_from_slice(key);
-            }
+        if let Some(keys) = &mut self.legacy {
+            block.key = keys.reference()?;
         }
         if self.leaves.is_empty() || self.leaf_bytes + size > self.options.page_bytes {
             self.leaves.push(Vec::new());
@@ -885,7 +835,7 @@ impl SamplesWriter {
             .last_mut()
             .ok_or_else(|| invalid("missing sample leaf"))?
             .push(block);
-        if self.position.saturating_add(self.keys.len() as u64) >= self.options.part_bytes {
+        if self.position.saturating_add(self.key_sizes().0) >= self.options.part_bytes {
             self.finish_part().await?;
         }
         Ok(())
@@ -912,16 +862,8 @@ impl SamplesWriter {
         }
         let payload_end = self.position;
         let logical_key_end = payload_end
-            .checked_add(self.keys.len() as u64)
+            .checked_add(self.key_sizes().0)
             .ok_or_else(|| invalid("sample key offset overflow"))?;
-        #[cfg(not(test))]
-        let frames = Vec::new();
-        #[cfg(test)]
-        let frames = if self.manifest.schema.layout.by_id() {
-            Vec::new()
-        } else {
-            super::key_pages::encode(&self.keys, &mut self.compressor)?
-        };
         if let Destination::Memory { blocks, parts, .. } = &mut self.outputs {
             blocks.extend(
                 self.leaves
@@ -931,18 +873,20 @@ impl SamplesWriter {
                     .map(|block| (parts.len(), block)),
             );
         }
-        self.keys.clear();
-        let key_end = payload_end
-            .checked_add(frames.len() as u64)
-            .ok_or_else(|| invalid("sample key area overflow"))?;
-        self.output_buffer.write(&mut self.outputs, &frames).await?;
-        self.position = key_end;
-        let mut children = Vec::with_capacity(self.leaves.len());
-        for mut leaf in std::mem::take(&mut self.leaves) {
-            for block in &mut leaf {
-                // All relative offsets lie within the key buffer whose end was checked above.
+        #[cfg(test)]
+        if let Some(keys) = &mut self.legacy {
+            let frames = keys.finish_group(&mut self.compressor)?;
+            self.output_buffer.write(&mut self.outputs, &frames).await?;
+            self.position = payload_end
+                .checked_add(frames.len() as u64)
+                .ok_or_else(|| invalid("sample key area overflow"))?;
+            for block in self.leaves.iter_mut().flatten() {
                 block.key.offset += payload_end;
             }
+        }
+        let key_end = self.position;
+        let mut children = Vec::with_capacity(self.leaves.len());
+        for leaf in std::mem::take(&mut self.leaves) {
             children.push(self.write_page(Page::Leaf(leaf)).await?);
         }
         let depth = if children.len() == 1 { 1 } else { 2 };
@@ -1031,6 +975,29 @@ impl SamplesWriter {
 
 #[cfg(test)]
 impl SamplesWriter {
+    /// Generates historical fixtures for compatibility and corruption tests.
+    pub(super) fn legacy(
+        options: ColumnarSamplesFormat,
+        metadata: RegionMetadataRef,
+        store: ObjectStore,
+        prefix: &str,
+        file_id: FileId,
+    ) -> Result<Self> {
+        let mut writer = Self::new(options, metadata, store, prefix, file_id)?;
+        writer.manifest.schema.layout = if let Some(encoder) = &mut writer.ipc_encoder {
+            encoder.legacy = Some(Default::default());
+            SamplesLayout::ArrowIpc
+        } else {
+            writer.legacy = Some(Default::default());
+            SamplesLayout::SeriesBlocks
+        };
+        Ok(writer)
+    }
+
+    pub(crate) fn set_ipc_sample_bytes_limit(&mut self, limit: usize) {
+        self.ipc_encoder.as_mut().unwrap().sample_bytes_limit = limit;
+    }
+
     /// The current part's accounting, for the rollover tests: `(position, counted key bytes,
     /// blocks in the current group, finished parts)`.
     ///
@@ -1039,7 +1006,7 @@ impl SamplesWriter {
     pub(super) fn part_accounting(&self) -> (u64, u64, u64, usize) {
         (
             self.position,
-            self.keys.len() as u64,
+            self.key_sizes().0,
             self.group_blocks,
             self.outputs.part_count(),
         )
@@ -1071,7 +1038,6 @@ const MIN_SHUFFLED_FLOAT_ROWS: usize = 32;
 fn encode_block(
     rows: &[Row],
     fields: &[PendingField],
-    key_len: usize,
     manifest: &Manifest,
     ordinal: u64,
     compressor: &mut zstd::bulk::Compressor<'_>,
@@ -1087,8 +1053,7 @@ fn encode_block(
         id: first.id,
         key: KeyRef {
             offset: 0,
-            length: u32::try_from(key_len)
-                .map_err(|_| invalid("sample series key exceeds 4 GiB"))?,
+            length: 0,
         },
         min: first.time,
         max: last.time,
