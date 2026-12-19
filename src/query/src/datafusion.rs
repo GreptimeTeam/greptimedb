@@ -62,6 +62,7 @@ use futures_util::StreamExt;
 use session::context::{QueryContextRef, QueryMemoryScope};
 use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use sqlparser::ast::AnalyzeFormat;
+use store_api::storage::ScanReadPolicy;
 use table::TableRef;
 use table::metadata::TableId;
 use table::requests::{DeleteRequest, InsertRequest};
@@ -91,12 +92,13 @@ use crate::metrics::{
 };
 use crate::optimizer::expr_depth;
 use crate::options::FLOW_ID;
-use crate::options::{FLOW_MAX_MEMORY_BYTES, ScheduledTimeExtension};
+use crate::options::{FLOW_MAX_MEMORY_BYTES, ScheduledTimeExtension, scan_read_policy};
 use crate::physical_wrapper::PhysicalPlanWrapperRef;
 use crate::planner::{DfLogicalPlanner, LogicalPlanner};
 use crate::query_engine::bounded_memory_pool;
 use crate::query_engine::{DescribeResult, QueryEngineContext, QueryEngineState};
 use crate::region_query::RegionReadLimiter;
+use crate::table_progress::{TableProgress, TableWatermarkStream, merge_partitions};
 use crate::{QueryEngine, metrics};
 
 /// Query parallelism hint key.
@@ -1876,6 +1878,27 @@ impl QueryExecutor for DatafusionQueryEngine {
         let exec_timer = metrics::EXEC_PLAN_ELAPSED.start_timer();
         let task_ctx = ctx.build_task_ctx();
         let span = Span::current();
+
+        if scan_read_policy(&query_ctx) == ScanReadPolicy::BulkOnce
+            && let Some(progress) = TableProgress::of(plan)
+        {
+            let (df_stream, watermark) = merge_partitions(plan, task_ctx, progress)?;
+            let mut stream = RecordBatchStreamAdapter::try_new_with_span(df_stream, span)
+                .context(error::ConvertDfRecordBatchStreamSnafu)
+                .map_err(BoxedError::new)
+                .context(QueryExecutionSnafu)?;
+            stream.set_metrics2(plan.clone());
+            stream.set_query_load_region_id(query_load_region_id(plan));
+            stream.set_query_stat_counters(query_stat_counters(plan));
+            stream.set_explain_verbose(explain_verbose);
+            let stream = OnDone::new(Box::pin(stream), move || {
+                exec_timer.stop_and_record();
+            });
+            return Ok(Box::pin(TableWatermarkStream::new(
+                Box::pin(stream),
+                watermark,
+            )));
+        }
 
         match plan.properties().output_partitioning().partition_count() {
             0 => {

@@ -417,9 +417,65 @@ pub struct ScannerProperties {
     query_load_region_id: Option<RegionId>,
     /// Counters that should receive query-load metrics for this scanner.
     query_stat_counters: Option<RegionQueryStatCounters>,
+    /// Set if the identifiers of the ranges are in the order of their smallest keys.
+    table_progress: Option<Arc<TableScanProgress>>,
+}
+
+/// Reports which tables of a physical metric region a scan has passed.
+///
+/// The scanner numbers its ranges in the order of their smallest primary keys, which
+/// start with a table id, and returns the rows of each range in key order.
+#[derive(Debug)]
+pub struct TableScanProgress {
+    /// Lower bound of the table ids in each range, by range identifier.
+    first_tables: Vec<u32>,
+    /// Lower bound of the table ids that each partition still returns.
+    bounds: Mutex<Vec<u32>>,
+}
+
+impl TableScanProgress {
+    /// Creates the progress of a scan from the first table of each range, which must be
+    /// in ascending order.
+    pub fn new(first_tables: Vec<u32>) -> Self {
+        debug_assert!(first_tables.is_sorted());
+        Self {
+            first_tables,
+            bounds: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Records that `partition` is about to return rows of `table`, that the rows after
+    /// them in the same range are not below, and that the range `next` follows, if any.
+    pub fn advance(&self, partition: usize, table: u32, next: Option<usize>) {
+        let next = next.map_or(u32::MAX, |range| {
+            self.first_tables.get(range).copied().unwrap_or(0)
+        });
+        let mut bounds = self.bounds.lock().unwrap();
+        if bounds.len() <= partition {
+            bounds.resize(partition + 1, 0);
+        }
+        bounds[partition] = table.min(next);
+    }
+
+    /// Returns a table id that no later row of `partition` is below.
+    pub fn lower_bound(&self, partition: usize) -> u32 {
+        let bounds = self.bounds.lock().unwrap();
+        bounds.get(partition).copied().unwrap_or(0)
+    }
 }
 
 impl ScannerProperties {
+    /// Sets the progress of a scanner whose ranges are numbered in key order.
+    pub fn with_table_progress(mut self, progress: Option<Arc<TableScanProgress>>) -> Self {
+        self.table_progress = progress;
+        self
+    }
+
+    /// Returns the progress of a scanner whose ranges are numbered in key order.
+    pub fn table_progress(&self) -> Option<&Arc<TableScanProgress>> {
+        self.table_progress.as_ref()
+    }
+
     /// Sets append mode for scanner.
     pub fn with_append_mode(mut self, append_mode: bool) -> Self {
         self.append_mode = append_mode;
@@ -491,6 +547,7 @@ impl ScannerProperties {
             logical_region: false,
             query_load_region_id: None,
             query_stat_counters: None,
+            table_progress: None,
         }
     }
 
@@ -1261,6 +1318,24 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn test_table_scan_progress_is_a_lower_bound() {
+        let progress = TableScanProgress::new(vec![1, 3, 7]);
+        // A partition that has not returned anything may return any table.
+        assert_eq!(progress.lower_bound(1), 0);
+        for (table, next, bound) in [
+            (1, Some(1), 1),
+            // The next range starts over at a smaller table.
+            (5, Some(1), 3),
+            (3, Some(2), 3),
+            (9, None, 9),
+        ] {
+            progress.advance(1, table, next);
+            assert_eq!(progress.lower_bound(1), bound);
+        }
+        assert_eq!(progress.lower_bound(0), 0);
+    }
 
     #[test]
     fn test_metadata_aggr_partition_range_assignment() {
