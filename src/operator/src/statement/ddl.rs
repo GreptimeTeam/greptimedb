@@ -2995,6 +2995,7 @@ fn validate_and_normalize_annotations(
         }
         .build(),
         e @ (CheckError::InvalidColumnList
+        | CheckError::MetricPhysicalTableConflict
         | CheckError::PartitionMetadataConflict
         | CheckError::TimeIndexConflict) => InvalidPartitionRuleSnafu {
             reason: e.to_string(),
@@ -4526,6 +4527,29 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
                         .contains("expects a positive integer")
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_create_metric_physical_table_repartition_hints() {
+        let count = table::requests::REPARTITION_PARTITION_NUM_HINT_KEY;
+        let mut expr = create_expr_from_sql(&format!(
+            "CREATE TABLE metrics (host STRING, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host))
+             ENGINE=metric WITH ('physical_metric_table' = '', '{count}' = '8')"
+        ));
+        let info = create_table_info(&expr, vec![]).unwrap();
+        assert_eq!(info.meta.options.extra_options[count], "8");
+
+        for hint in ["host", "__table_id", "__tsid", "__table_id,__tsid"] {
+            expr.table_options
+                .insert(REPARTITION_COLUMN_HINT_KEY.into(), hint.into());
+            let err = create_table_info(&expr, vec![]).unwrap_err();
+            assert!(matches!(err, error::Error::InvalidPartitionRule { .. }));
+            assert_eq!(
+                common_error::status_code::StatusCode::InvalidArguments,
+                common_error::ext::ErrorExt::status_code(&err)
+            );
+            assert!(err.to_string().contains("the system manages"), "{err}");
         }
     }
 

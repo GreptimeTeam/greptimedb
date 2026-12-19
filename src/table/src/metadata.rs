@@ -31,7 +31,7 @@ use datatypes::schema::{
 use derive_builder::Builder;
 use serde::{Deserialize, Deserializer, Serialize};
 use snafu::{OptionExt, ResultExt, ensure};
-use store_api::metric_engine_consts::{PHYSICAL_TABLE_METADATA_KEY, PRIMARY_KEY_ENCODING};
+use store_api::metric_engine_consts::PRIMARY_KEY_ENCODING;
 use store_api::mito_engine_options::{
     APPEND_MODE_KEY, AUTO_FLUSH_INTERVAL_KEY, COMPACTION_EXPERIMENTAL_OUTPUT_PARALLELISM,
     COMPACTION_TYPE, COMPACTION_TYPE_TWCS, MAX_ROW_GROUP_ROW_COUNT, MERGE_MODE_KEY,
@@ -501,7 +501,7 @@ impl TableMeta {
             .build()
         })?;
         let cx = AnnotationContext {
-            data_model: self.options.data_model(),
+            options: &self.options,
             schema: &self.schema,
             partition_key_indices: &self.partition_key_indices,
         };
@@ -1507,10 +1507,7 @@ impl TableInfo {
 
     /// Returns true when the table is the metric engine's physical table.
     pub fn is_physical_table(&self) -> bool {
-        self.meta
-            .options
-            .extra_options
-            .contains_key(PHYSICAL_TABLE_METADATA_KEY)
+        self.meta.options.is_physical_table()
     }
 
     /// Ordinary Mito tables accept sparse keys directly. The metric engine encodes its own keys.
@@ -1756,6 +1753,7 @@ mod tests {
         ColumnSchema, FulltextAnalyzer, FulltextBackend, Schema, SchemaBuilder,
     };
     use datatypes::types::JsonType;
+    use store_api::metric_engine_consts::{METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY};
 
     use super::*;
     use crate::Error;
@@ -2468,6 +2466,56 @@ mod tests {
                 .get(REPARTITION_COLUMN_HINT_KEY)
                 .map(String::as_str)
         );
+    }
+
+    #[test]
+    fn test_metric_physical_table_repartition_hints() {
+        let column = REPARTITION_COLUMN_HINT_KEY;
+        let count = REPARTITION_PARTITION_NUM_HINT_KEY;
+        // Older tables may already carry a column hint.
+        let options =
+            TableOptions::try_from_iter([(PHYSICAL_TABLE_METADATA_KEY, ""), (column, "col1")])
+                .unwrap();
+        let meta = TableMetaBuilder::empty()
+            .schema(Arc::new(new_test_schema()))
+            .primary_key_indices(vec![0])
+            .engine(METRIC_ENGINE_NAME)
+            .next_column_id(3)
+            .options(options)
+            .build()
+            .unwrap();
+
+        let set = |key: &str, value: &str| AlterKind::SetAnnotations {
+            family: AnnotationFamily::RepartitionHint,
+            options: vec![(key.to_string(), value.to_string())],
+        };
+        for hint in ["col1", "__table_id", "__tsid", "__table_id,__tsid"] {
+            let err = meta
+                .builder_with_alter_kind("t", &set(column, hint))
+                .err()
+                .unwrap();
+            assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+            assert!(err.to_string().contains("the system manages"), "{err}");
+        }
+
+        let updated = meta
+            .builder_with_alter_kind("t", &set(count, "8"))
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(updated.options.extra_options[column], "col1");
+
+        let unset = AlterKind::UnsetAnnotations {
+            family: AnnotationFamily::RepartitionHint,
+            keys: vec![column.to_string()],
+        };
+        let cleaned = updated
+            .builder_with_alter_kind("t", &unset)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(!cleaned.options.extra_options.contains_key(column));
+        assert_eq!(cleaned.options.extra_options[count], "8");
     }
 
     #[test]
