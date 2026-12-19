@@ -166,6 +166,18 @@ pub enum Error {
         err: String,
     },
 
+    #[snafu(display(
+        "Non-NULL default is not allowed on primary key column `{}` of sparse Mito table `{}`; omit the default or use DEFAULT NULL",
+        column,
+        table
+    ))]
+    SparseMitoTagDefault {
+        table: String,
+        column: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Missing time index column in table: {}", table_name))]
     MissingTimeIndexColumn {
         table_name: String,
@@ -227,7 +239,8 @@ impl ErrorExt for Error {
             Error::RemoveColumnInIndex { .. }
             | Error::RemovePartitionColumn { .. }
             | Error::BuildColumnDescriptor { .. }
-            | Error::InvalidAlterRequest { .. } => StatusCode::InvalidArguments,
+            | Error::InvalidAlterRequest { .. }
+            | Error::SparseMitoTagDefault { .. } => StatusCode::InvalidArguments,
             Error::CastDefaultValue { source, .. } => source.status_code(),
             Error::TablesRecordBatch { .. } => StatusCode::Unexpected,
             Error::ColumnExists { .. } => StatusCode::TableColumnExists,
