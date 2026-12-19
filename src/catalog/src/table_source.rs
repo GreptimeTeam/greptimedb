@@ -33,11 +33,9 @@ use table::TableRef;
 
 use crate::CatalogManagerRef;
 use crate::error::{
-    CastManagerSnafu, DecodePlanSnafu, GetViewCacheSnafu, ProjectViewColumnsSnafu,
-    QueryAccessDeniedSnafu, Result, TableNotExistSnafu, ViewInfoNotFoundSnafu,
-    ViewPlanColumnsChangedSnafu,
+    DecodePlanSnafu, GetViewCacheSnafu, ProjectViewColumnsSnafu, QueryAccessDeniedSnafu, Result,
+    TableNotExistSnafu, ViewInfoNotFoundSnafu, ViewPlanColumnsChangedSnafu,
 };
-use crate::kvbackend::KvBackendCatalogManager;
 
 pub struct DfTableSourceProvider {
     catalog_manager: CatalogManagerRef,
@@ -150,13 +148,8 @@ impl DfTableSourceProvider {
     }
 
     async fn create_view_provider(&self, table: &TableRef) -> Result<Arc<dyn TableProvider>> {
-        let catalog_manager = self
+        let view_info = self
             .catalog_manager
-            .as_any()
-            .downcast_ref::<KvBackendCatalogManager>()
-            .context(CastManagerSnafu)?;
-
-        let view_info = catalog_manager
             .view_info_cache()?
             .get(table.table_info().ident.table_id)
             .await
@@ -229,8 +222,21 @@ mod tests {
     use session::context::QueryContext;
 
     use super::*;
+    use crate::CatalogManagerRef;
+    use crate::error::Error;
     use crate::kvbackend::KvBackendCatalogManagerBuilder;
     use crate::memory::MemoryCatalogManager;
+
+    #[test]
+    fn test_catalog_without_query_extensions() {
+        let manager: CatalogManagerRef = MemoryCatalogManager::with_default_setup();
+        assert!(manager.partition_rule_manager().is_none());
+        assert!(manager.information_schema_extension().is_none());
+        assert!(matches!(
+            manager.view_info_cache(),
+            Err(Error::CastManager { .. })
+        ));
+    }
 
     #[test]
     fn test_validate_table_ref() {

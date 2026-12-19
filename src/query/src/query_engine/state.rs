@@ -789,9 +789,7 @@ fn register_pg_catalog_compat(ctx: &SessionContext) {
 
 fn inspect_query_extension(catalog_manager: &CatalogManagerRef) -> Option<InformationExtensionRef> {
     catalog_manager
-        .as_any()
-        .downcast_ref::<catalog::kvbackend::KvBackendCatalogManager>()
-        .map(|catalog| catalog.information_extension())
+        .information_schema_extension()
         .filter(|extension| extension.supports_inspect_query_plan())
 }
 

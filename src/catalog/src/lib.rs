@@ -18,14 +18,17 @@ use std::sync::Arc;
 
 use api::v1::CreateTableExpr;
 use common_catalog::consts::system_schema_name;
+use common_meta::cache::ViewInfoCacheRef;
 use futures::future::BoxFuture;
 use futures_util::stream::BoxStream;
+use partition::manager::PartitionRuleManagerRef;
 use session::context::QueryContext;
 use table::TableRef;
 use table::metadata::{TableId, TableInfoRef};
 use table::table_name::TableName;
 
 use crate::error::Result;
+use crate::information_schema::InformationExtensionRef;
 
 mod batch_scan;
 pub mod error;
@@ -46,6 +49,21 @@ pub mod table_source;
 #[async_trait::async_trait]
 pub trait CatalogManager: Send + Sync {
     fn as_any(&self) -> &dyn Any;
+
+    /// Provides partition rules for distributed join planning when available.
+    fn partition_rule_manager(&self) -> Option<PartitionRuleManagerRef> {
+        None
+    }
+
+    /// Provides region statistics and datanode inspection for query planning.
+    fn information_schema_extension(&self) -> Option<InformationExtensionRef> {
+        None
+    }
+
+    /// Returns the cache used to resolve stored view definitions.
+    fn view_info_cache(&self) -> Result<ViewInfoCacheRef> {
+        error::CastManagerSnafu.fail()
+    }
 
     async fn catalog_names(&self) -> Result<Vec<String>>;
 
