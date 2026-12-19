@@ -225,7 +225,7 @@ impl GreptimeRequestHandler {
     pub(crate) async fn put_record_batches(
         &self,
         stream: PutRecordBatchRequestStream,
-        result_sender: mpsc::Sender<TonicResult<DoPutResponse>>,
+        result_sender: mpsc::UnboundedSender<TonicResult<DoPutResponse>>,
         query_ctx: QueryContextRef,
     ) {
         let handler = self.handler.clone();
@@ -247,14 +247,10 @@ impl GreptimeRequestHandler {
                     }
                 }
 
-                // Waiting on a full channel stops reading requests until the client
-                // reads responses. Dropping instead hides the outcome, an error
-                // included, and the stream would then end with OK.
-                if result_sender
-                    .send(result.map_err(Status::from))
-                    .await
-                    .is_err()
-                {
+                // Unbounded so that a client which reads responses late neither loses
+                // them, an error included, nor stops this loop from reading requests.
+                // Each entry is a small ack for a batch already written.
+                if result_sender.send(result.map_err(Status::from)).is_err() {
                     warn!(r#""DoPut" client maybe unreachable, abort handling its message"#);
                     break;
                 }
@@ -772,7 +768,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_put_record_batches_keeps_responses_when_client_reads_late() {
+    async fn test_put_record_batches_does_not_wait_for_a_late_reader() {
         // More responses than the channel holds, ending with an error the client must see.
         let ok_responses = 40;
         let exhausted = Arc::new(Notify::new());
@@ -793,13 +789,15 @@ mod tests {
         )
         .await
         .unwrap();
-        let (tx, mut rx) = mpsc::channel(32);
+        let (tx, mut rx) = mpsc::unbounded_channel();
         handler
             .put_record_batches(requests, tx, QueryContext::arc())
             .await;
 
-        // Give the producer time to run past the channel capacity before the client reads.
-        let _ = timeout(Duration::from_millis(200), exhausted.notified()).await;
+        // A client that writes the whole stream before reading must not stall the handler.
+        timeout(Duration::from_secs(5), exhausted.notified())
+            .await
+            .expect("the handler waited for the client to read responses");
 
         let mut ok_ids = Vec::new();
         let mut errors = Vec::new();

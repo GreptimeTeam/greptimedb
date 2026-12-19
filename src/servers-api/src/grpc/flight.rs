@@ -49,7 +49,7 @@ use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use table::requests::AUTO_CREATE_TABLE_KEY;
 use table::table_name::TableName;
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::error::{InvalidParameterSnafu, InvalidQuerySnafu, Result, ToJsonSnafu};
@@ -251,9 +251,8 @@ impl FlightCraft for GreptimeRequestHandler {
     /// Writes the record batches of the stream and returns an initial ack followed by one
     /// response per batch.
     ///
-    /// Clients must read the response stream concurrently with writing. While the response
-    /// channel is full, the handler stops reading request batches, so a client that writes
-    /// the whole stream before reading any response can stall.
+    /// Responses queue until the client reads them, so a client that writes the whole
+    /// stream before reading any response does not stall the handler.
     async fn do_put(
         &self,
         request: Request<Streaming<FlightData>>,
@@ -272,8 +271,7 @@ impl FlightCraft for GreptimeRequestHandler {
         }
         context_auth::check_auth(self.user_provider.clone(), &headers, query_ctx.clone()).await?;
 
-        const MAX_PENDING_RESPONSES: usize = 32;
-        let (tx, rx) = mpsc::channel::<TonicResult<DoPutResponse>>(MAX_PENDING_RESPONSES);
+        let (tx, rx) = mpsc::unbounded_channel::<TonicResult<DoPutResponse>>();
 
         let stream = PutRecordBatchRequestStream::new(
             stream,
@@ -283,10 +281,10 @@ impl FlightCraft for GreptimeRequestHandler {
         )
         .await?;
         // Ack immediately when stream is created successfully (in Init state)
-        let _ = tx.send(Ok(DoPutResponse::new(0, 0, 0.0))).await;
+        let _ = tx.send(Ok(DoPutResponse::new(0, 0, 0.0)));
         self.put_record_batches(stream, tx, query_ctx).await;
 
-        let response = ReceiverStream::new(rx)
+        let response = UnboundedReceiverStream::new(rx)
             .and_then(|response| {
                 future::ready({
                     serde_json::to_vec(&response)
