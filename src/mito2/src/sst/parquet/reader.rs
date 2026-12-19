@@ -188,13 +188,25 @@ macro_rules! handle_index_error {
     };
 }
 
-/// Selects `rows`, offsets in the file, in the row groups `kept` holds. Row
-/// groups are split by the row count each actually has; `kept` is only asked
-/// which row groups it holds, as it assumes they all have the size of the first.
+/// Whether every row group but the last has the row count of the first.
+fn has_uniform_row_groups(parquet_meta: &ParquetMetaData) -> bool {
+    let row_groups = parquet_meta.row_groups();
+    let Some((_, init)) = row_groups.split_last() else {
+        return true;
+    };
+    init.iter()
+        .all(|row_group| row_group.num_rows() == row_groups[0].num_rows())
+        && row_groups
+            .last()
+            .is_some_and(|last| last.num_rows() <= row_groups[0].num_rows())
+}
+
+/// Selects `rows`, offsets in the file, in the row groups `kept` holds, or in
+/// all of them. Row groups are split by the row count each actually has.
 fn exact_row_selection(
     rows: &RoaringBitmap,
     parquet_meta: &ParquetMetaData,
-    kept: &RowGroupSelection,
+    kept: Option<&RowGroupSelection>,
 ) -> RowGroupSelection {
     let mut start = 0u64;
     let mut max_len = 0;
@@ -213,7 +225,9 @@ fn exact_row_selection(
                 }
             }
         }
-        if !row_group_ranges.is_empty() && kept.contains_non_empty_row_group(row_group) {
+        if !row_group_ranges.is_empty()
+            && kept.is_none_or(|kept| kept.contains_non_empty_row_group(row_group))
+        {
             ranges.push((row_group, row_group_ranges));
         }
         max_len = max_len.max(len as usize);
@@ -1015,6 +1029,14 @@ impl ParquetReaderBuilder {
         // Compute skip_fields once for all pruning operations
         let skip_fields = self.pre_filter_mode.skip_fields();
 
+        // Min-max pruning sizes every row group like the first, so it can't
+        // tell which proven rows a row group holds otherwise.
+        if let Some(rows) = &self.exact_rows
+            && !has_uniform_row_groups(parquet_meta)
+        {
+            return exact_row_selection(rows, parquet_meta, None);
+        }
+
         let mut output = self
             .row_groups_by_minmax(
                 read_format,
@@ -1031,7 +1053,7 @@ impl ParquetReaderBuilder {
         // The proven rows already answer the term filters; other filters are
         // applied to the rows read.
         if let Some(rows) = &self.exact_rows {
-            return exact_row_selection(rows, parquet_meta, &output);
+            return exact_row_selection(rows, parquet_meta, Some(&output));
         }
 
         self.prune_row_groups_by_inverted_index(
@@ -4929,8 +4951,7 @@ mod tests {
 
         assert!(should_read_pk_as_binary_with_limit(&meta, 1024));
     }
-    #[test]
-    fn test_exact_row_selection_uses_actual_row_group_sizes() {
+    fn parquet_meta_with_row_groups(lens: &[i32]) -> ParquetMetaData {
         let schema = Arc::new(Schema::new(vec![datatypes::arrow::datatypes::Field::new(
             "v",
             DataType::Int32,
@@ -4938,22 +4959,27 @@ mod tests {
         )]));
         let mut bytes = Vec::new();
         let mut writer = ArrowWriter::try_new(&mut bytes, schema.clone(), None).unwrap();
-        for len in [3, 5, 2] {
+        for &len in lens {
             let values = datatypes::arrow::array::Int32Array::from_iter_values(0..len);
             let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
             writer.write(&batch).unwrap();
             writer.flush().unwrap();
         }
         writer.close().unwrap();
-        let parquet_meta = parquet::file::metadata::ParquetMetaDataReader::new()
+        parquet::file::metadata::ParquetMetaDataReader::new()
             .parse_and_finish(&bytes::Bytes::from(bytes))
-            .unwrap();
+            .unwrap()
+    }
 
+    #[test]
+    fn test_exact_row_selection_uses_actual_row_group_sizes() {
+        let parquet_meta = parquet_meta_with_row_groups(&[3, 5, 2]);
+        assert!(!has_uniform_row_groups(&parquet_meta));
         let rows = RoaringBitmap::from_iter([1, 2, 3, 7, 8, 9]);
         // Sized by the first row group, so row group 1 seems to end at its
         // third row, before row 7.
         let mut kept = RowGroupSelection::new(3, 10);
-        let selection = exact_row_selection(&rows, &parquet_meta, &kept);
+        let selection = exact_row_selection(&rows, &parquet_meta, Some(&kept));
         let selected: Vec<_> = selection
             .iter()
             .map(|(row_group, selection)| (*row_group, selection.clone()))
@@ -4978,8 +5004,28 @@ mod tests {
         );
 
         kept.remove_row_group(1);
-        let selection = exact_row_selection(&rows, &parquet_meta, &kept);
+        let selection = exact_row_selection(&rows, &parquet_meta, Some(&kept));
         let row_groups: Vec<_> = selection.iter().map(|(row_group, _)| *row_group).collect();
         assert_eq!(row_groups, vec![0, 2]);
+
+        // Sized by a larger first row group, min-max pruning sees two row
+        // groups, so the reader selects without it.
+        let parquet_meta = parquet_meta_with_row_groups(&[5, 3, 2]);
+        assert!(!has_uniform_row_groups(&parquet_meta));
+        let selection = exact_row_selection(&RoaringBitmap::from_iter([9]), &parquet_meta, None);
+        let selected: Vec<_> = selection
+            .iter()
+            .map(|(row_group, selection)| (*row_group, selection.clone()))
+            .collect();
+        assert_eq!(
+            selected,
+            vec![(
+                2,
+                RowSelection::from(vec![RowSelector::skip(1), RowSelector::select(1)])
+            )]
+        );
+        assert!(has_uniform_row_groups(&parquet_meta_with_row_groups(&[
+            3, 3, 2
+        ])));
     }
 }
