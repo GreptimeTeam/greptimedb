@@ -188,9 +188,14 @@ macro_rules! handle_index_error {
     };
 }
 
-/// Selects `rows`, offsets in the file, by the row count each row group
-/// actually has.
-fn exact_row_selection(rows: &RoaringBitmap, parquet_meta: &ParquetMetaData) -> RowGroupSelection {
+/// Selects `rows`, offsets in the file, in the row groups `kept` holds. Row
+/// groups are split by the row count each actually has; `kept` is only asked
+/// which row groups it holds, as it assumes they all have the size of the first.
+fn exact_row_selection(
+    rows: &RoaringBitmap,
+    parquet_meta: &ParquetMetaData,
+    kept: &RowGroupSelection,
+) -> RowGroupSelection {
     let mut start = 0u64;
     let mut max_len = 0;
     let mut ranges = Vec::new();
@@ -208,7 +213,7 @@ fn exact_row_selection(rows: &RoaringBitmap, parquet_meta: &ParquetMetaData) -> 
                 }
             }
         }
-        if !row_group_ranges.is_empty() {
+        if !row_group_ranges.is_empty() && kept.contains_non_empty_row_group(row_group) {
             ranges.push((row_group, row_group_ranges));
         }
         max_len = max_len.max(len as usize);
@@ -1023,6 +1028,11 @@ impl ParquetReaderBuilder {
         if output.is_empty() {
             return output;
         }
+        // The proven rows already answer the term filters; other filters are
+        // applied to the rows read.
+        if let Some(rows) = &self.exact_rows {
+            return exact_row_selection(rows, parquet_meta, &output);
+        }
 
         self.prune_row_groups_by_inverted_index(
             read_format.metadata(),
@@ -1059,9 +1069,6 @@ impl ParquetReaderBuilder {
             skip_fields,
         )
         .await;
-        if let Some(rows) = &self.exact_rows {
-            output = output.intersect(&exact_row_selection(rows, parquet_meta));
-        }
         output
     }
 
@@ -4943,7 +4950,10 @@ mod tests {
             .unwrap();
 
         let rows = RoaringBitmap::from_iter([1, 2, 3, 7, 8, 9]);
-        let selection = exact_row_selection(&rows, &parquet_meta);
+        // Sized by the first row group, so row group 1 seems to end at its
+        // third row, before row 7.
+        let mut kept = RowGroupSelection::new(3, 10);
+        let selection = exact_row_selection(&rows, &parquet_meta, &kept);
         let selected: Vec<_> = selection
             .iter()
             .map(|(row_group, selection)| (*row_group, selection.clone()))
@@ -4966,5 +4976,10 @@ mod tests {
                 (2, RowSelection::from(vec![RowSelector::select(2)])),
             ]
         );
+
+        kept.remove_row_group(1);
+        let selection = exact_row_selection(&rows, &parquet_meta, &kept);
+        let row_groups: Vec<_> = selection.iter().map(|(row_group, _)| *row_group).collect();
+        assert_eq!(row_groups, vec![0, 2]);
     }
 }

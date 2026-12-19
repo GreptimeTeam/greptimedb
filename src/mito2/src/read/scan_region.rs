@@ -506,7 +506,7 @@ impl ScanRegion {
         self.version.options.append_mode
             && self.request.series_row_selector.is_none()
             && !(self.experimental_metadata_aggr
-                && (self.request.select_term_rows
+                && (aggr::term_column(&self.version.metadata, &self.request).is_some()
                     || aggr::counts_term_rows(&self.version.metadata, &self.request)))
             && (self.request.distribution.is_none()
                 || self.request.distribution == Some(TimeSeriesDistribution::TimeWindowed))

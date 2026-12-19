@@ -292,7 +292,12 @@ pub(crate) async fn term_rows(input: &ScanInput, request: &ScanRequest) -> Optio
 
 /// Returns the column of the term filters whose rows `request` asks to select.
 pub(crate) fn term_column(metadata: &RegionMetadata, request: &ScanRequest) -> Option<ColumnId> {
-    if !request.select_term_rows {
+    // A row selector or limit applies to each branch on its own.
+    if !request.select_term_rows
+        || request.series_row_selector.is_some()
+        || request.limit.is_some()
+        || request.sst_min_sequence.is_some()
+    {
         return None;
     }
     let terms = AggrFilters::new(metadata, &request.filters)?.terms?;

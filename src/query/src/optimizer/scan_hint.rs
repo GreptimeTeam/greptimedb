@@ -28,6 +28,7 @@ use datafusion_expr::expr::{NullTreatment, Sort};
 use datafusion_expr::{Expr, LogicalPlan, utils};
 use datafusion_optimizer::{OptimizerConfig, OptimizerRule};
 use datatypes::arrow::datatypes::{DataType, TimeUnit as ArrowTimeUnit};
+use datatypes::schema::FulltextBackend;
 use promql::extension_plan::{
     FusedSeries, InstantManipulate, RawSeriesSource, SeriesDivide, SeriesNormalize,
 };
@@ -240,7 +241,15 @@ impl ScanHintRule {
     /// `COUNT(*)` or a projection of other columns needs no text values.
     fn set_select_term_rows_hint(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         let input = match &plan {
-            LogicalPlan::Projection(projection) => &projection.input,
+            // The physical rule maps only plain columns onto the proven scan.
+            LogicalPlan::Projection(projection)
+                if projection
+                    .expr
+                    .iter()
+                    .all(|expr| matches!(expr, Expr::Column(_))) =>
+            {
+                &projection.input
+            }
             LogicalPlan::Aggregate(aggregate) if !aggregate.group_expr.is_empty() => {
                 &aggregate.input
             }
@@ -268,6 +277,21 @@ impl ScanHintRule {
                     utils::expr_to_columns(&alias.expr, &mut filtered)?;
                 }
             }
+        }
+        // Only lowered native postings select rows; leave other scans alone.
+        let metadata = provider.region_metadata();
+        let has_postings = filtered.iter().any(|column| {
+            metadata
+                .column_by_name(&column.name)
+                .and_then(|column| column.column_schema.fulltext_options().ok().flatten())
+                .is_some_and(|options| {
+                    options.enable
+                        && options.backend != FulltextBackend::Bloom
+                        && !options.case_sensitive
+                })
+        });
+        if !has_postings {
+            return Ok(Transformed::no(plan));
         }
         let mut referenced = HashSet::default();
         for expr in plan.expressions() {

@@ -865,6 +865,16 @@ async fn check_fulltext_term_selection(frontend: &Instance) {
             "SELECT ts FROM {t} WHERE matches_term(lower(msg), 'error') AND host = 'z' ORDER BY ts",
             true,
         ),
+        // Only z/3500 of the indexed file passes both the terms and the time.
+        (
+            "SELECT host, ts FROM {t} WHERE matches(msg, 'error -disk') AND ts > 2000 ORDER BY host, ts",
+            true,
+        ),
+        // The top rows come from the memtable and the indexed file.
+        (
+            "SELECT host, ts FROM {t} WHERE matches_term(lower(msg), 'error') ORDER BY ts DESC, host LIMIT 3",
+            true,
+        ),
         (
             "SELECT host, ts FROM {t} WHERE matches_term(lower(msg), 'missing') ORDER BY host, ts",
             true,
@@ -876,6 +886,10 @@ async fn check_fulltext_term_selection(frontend: &Instance) {
         ),
         (
             "SELECT host, ts FROM {t} WHERE matches_term(lower(msg), 'error') AND code > 4 ORDER BY host, ts",
+            false,
+        ),
+        (
+            "SELECT upper(host) AS h FROM {t} WHERE matches_term(lower(msg), 'error') ORDER BY h",
             false,
         ),
     ] {
@@ -895,4 +909,12 @@ async fn check_fulltext_term_selection(frontend: &Instance) {
             .any(|line| line.contains("SeqScan:") && !line.contains("msg"));
         assert_eq!(text_free_scan, selected, "{sql}: {plan}");
     }
+
+    // Without postings the grouped scan keeps its per-series layout.
+    let plan = explain_count(
+        frontend,
+        "SELECT host, count(*) FROM ft_sel_truth WHERE matches_term(lower(msg), 'error') GROUP BY host ORDER BY host",
+    )
+    .await;
+    assert!(plan.contains("SeriesScan:"), "{plan}");
 }
