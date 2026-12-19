@@ -190,7 +190,9 @@ use crate::request::{RegionEditKind, RegionEditRequest, WorkerRequest};
 use crate::sst::FormatType;
 use crate::sst::file::{FileMeta, RegionFileId, RegionIndexId};
 use crate::sst::file_ref::FileReferenceManagerRef;
+use crate::sst::index::handler::IndexKindProviderRef;
 use crate::sst::index::intermediate::IntermediateManager;
+use crate::sst::index::kind::{ExtensionIndexKind, IndexKind};
 use crate::sst::index::puffin_manager::PuffinManagerFactory;
 use crate::sst::index::sketch_reader::SketchReadHandlerRef;
 use crate::sst::location::region_dir_from_table_dir;
@@ -262,6 +264,7 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
         // so the engine (and thus the GC worker) can fire `on_region_gc`.
         let region_hook = self.plugins.get::<RegionHookRef>();
         let sketch_read_handler = self.plugins.get::<SketchReadHandlerRef>();
+        let index_provider = self.plugins.get::<IndexKindProviderRef>();
         let workers = WorkerGroup::start(
             self.data_home,
             config.clone(),
@@ -299,6 +302,7 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
             scan_memory_tracker,
             region_hook,
             sketch_read_handler,
+            index_provider,
             heartbeat_request: Arc::new(Notify::new()),
             #[cfg(feature = "enterprise")]
             extension_range_provider_factory: None,
@@ -369,6 +373,16 @@ impl MitoEngine {
 
     pub fn mito_config(&self) -> &MitoConfig {
         &self.inner.config
+    }
+
+    /// Returns whether the configured writer provides this extension index.
+    pub fn supports_extension_index(&self, kind: ExtensionIndexKind) -> bool {
+        self.inner.index_provider.as_ref().is_some_and(|provider| {
+            provider
+                .handlers()
+                .iter()
+                .any(|handler| handler.kinds().contains(&IndexKind::Extension(kind)))
+        })
     }
 
     pub fn cache_manager(&self) -> CacheManagerRef {
@@ -1187,6 +1201,7 @@ struct EngineInner {
     /// to fire [`RegionHook::on_region_gc`].
     region_hook: Option<RegionHookRef>,
     sketch_read_handler: Option<SketchReadHandlerRef>,
+    index_provider: Option<IndexKindProviderRef>,
     /// Asks the heartbeat task of the node to send a heartbeat now, see
     /// [MitoEngine::heartbeat_request].
     heartbeat_request: Arc<Notify>,
@@ -2439,6 +2454,7 @@ impl MitoEngine {
                 scan_memory_tracker,
                 region_hook: None,
                 sketch_read_handler: None,
+                index_provider: None,
                 heartbeat_request: Arc::new(Notify::new()),
                 #[cfg(feature = "enterprise")]
                 extension_range_provider_factory: None,
