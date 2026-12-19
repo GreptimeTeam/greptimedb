@@ -43,7 +43,7 @@ use store_api::logstore::provider::Provider;
 use store_api::metadata::RegionMetadataRef;
 use store_api::metrics::{REGION_QUERY_CPU_TIME, REGION_QUERY_SCANNED_BYTES};
 use store_api::region_engine::{
-    RegionManifestInfo, RegionRole, RegionStatistic, SettableRegionRoleState,
+    RegionManifestInfo, RegionRole, RegionStatistic, SettableRegionRoleState, SplitPhase,
 };
 use store_api::region_info::RegionInfoEntry;
 use store_api::region_request::{PathType, StagingPartitionDirective};
@@ -54,7 +54,7 @@ use tokio_util::sync::CancellationToken;
 pub use utils::*;
 
 use crate::access_layer::AccessLayerRef;
-use crate::compaction::CompactionStateRef;
+use crate::compaction::{CompactionGuard, CompactionStateRef};
 use crate::engine::region_hook::{PendingManifestHook, RegionHookRef};
 use crate::error::{
     CatchupAbandonedSnafu, CompactionCancelledSnafu, EndStagingSnafu, Error,
@@ -526,6 +526,34 @@ impl StagingPartitionInfo {
     }
 }
 
+/// A snapshot is valid only for this instance and the immediately following staging session.
+#[derive(Debug)]
+pub(crate) struct PreparedSplit {
+    pub(crate) targets: [RegionId; 2],
+    started_at: Instant,
+    session: u64,
+    baseline: std::sync::OnceLock<Arc<RegionManifest>>,
+    /// A lost reply must not start another upload after the targets have consumed the delta.
+    pub(crate) delta_paths: tokio::sync::OnceCell<HashMap<RegionId, String>>,
+}
+
+#[derive(Debug)]
+struct PrivateSplit {
+    session: u64,
+    source: Option<RegionId>,
+    /// Only the delta can be retried. Its committed metadata lives in the manifest.
+    delta_files: Option<Arc<[FileId]>>,
+}
+
+pub(crate) enum SplitRemap {
+    Prepare(Arc<PreparedSplit>),
+    Cutover {
+        split: Arc<PreparedSplit>,
+        session: u64,
+        baseline: Arc<RegionManifest>,
+    },
+}
+
 /// Outcome of [MitoRegion::reenter_staging].
 pub(crate) enum StagingReentry {
     /// The region stays staging with the same directive and a raised fence.
@@ -753,6 +781,162 @@ impl MitoRegion {
         (self.is_staging() && !fence.stopped).then_some(fence.staging_session)
     }
 
+    /// Called before registration. Only the first staging session of this fresh
+    /// instance accepts private imports; a reopen cannot infer a session from SSTs.
+    pub(crate) fn init_private_split(&self) -> Result<()> {
+        self.set_entering_staging()?;
+        self.finish_entering_staging(StagingPartitionInfo::from_partition_directive(
+            StagingPartitionDirective::RejectAllWrites,
+        ))?;
+        let mut fence = self.manifest_ctx.promotion_fence.lock().unwrap();
+        fence.private_split = Some(PrivateSplit {
+            session: fence.staging_session,
+            source: None,
+            delta_files: None,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn is_private_split(&self) -> bool {
+        let fence = self.manifest_ctx.promotion_fence.lock().unwrap();
+        !fence.stopped && self.is_staging() && fence.is_private_session()
+    }
+
+    /// Binds the base to its source. A retry may only reuse the delta published
+    /// by that source in this staging session.
+    pub(crate) fn bind_private_split_source(
+        &self,
+        source: RegionId,
+        phase: SplitPhase,
+    ) -> Result<Option<Arc<[FileId]>>> {
+        let mut fence = self.manifest_ctx.promotion_fence.lock().unwrap();
+        let region_id = self.region_id;
+        ensure!(
+            !fence.stopped && self.is_staging() && fence.is_private_session(),
+            RegionBusySnafu { region_id }
+        );
+        let split = fence
+            .private_split
+            .as_mut()
+            .context(RegionBusySnafu { region_id })?;
+        if phase == SplitPhase::Base && split.source.is_none() {
+            split.source = Some(source);
+        }
+        ensure!(
+            split.source == Some(source),
+            crate::error::InvalidRequestSnafu {
+                region_id,
+                reason: "Private split source changed",
+            }
+        );
+        Ok(split.delta_files.clone())
+    }
+
+    /// Called under the manifest write lock, only after publishing the delta.
+    pub(crate) fn record_private_split_delta(&self, files: Arc<[FileId]>) {
+        let mut fence = self.manifest_ctx.promotion_fence.lock().unwrap();
+        if fence.is_private_session()
+            && let Some(split) = &mut fence.private_split
+        {
+            split.delta_files = Some(files);
+        }
+    }
+
+    /// The base acquires the compaction guard. The delta must reuse the prepared
+    /// session, never pause compaction again after a rollback.
+    pub(crate) fn start_split_remap(
+        &self,
+        targets: [RegionId; 2],
+        guard: Option<CompactionGuard>,
+    ) -> Result<SplitRemap> {
+        let region_id = self.region_id;
+        let mut fence = self.manifest_ctx.promotion_fence.lock().unwrap();
+        ensure!(
+            !fence.stopped && self.is_writable() && self.manifest_ctx.has_valid_leader_lease(),
+            RegionBusySnafu { region_id }
+        );
+        ensure!(
+            self.is_staging() == guard.is_none(),
+            crate::error::InvalidRequestSnafu {
+                region_id,
+                reason: "Split phase does not match the source state",
+            }
+        );
+        let Some(guard) = guard else {
+            let session = fence.staging_session;
+            let (split, baseline) = fence
+                .prepared_split
+                .as_ref()
+                .filter(|(split, _)| split.targets == targets && split.session == session)
+                .and_then(|(split, _)| Some((split.clone(), split.baseline.get()?.clone())))
+                .context(crate::error::InvalidRequestSnafu {
+                    region_id,
+                    reason: "Missing prepared split for this staging session",
+                })?;
+            return Ok(SplitRemap::Cutover {
+                split,
+                session,
+                baseline,
+            });
+        };
+
+        ensure!(
+            fence
+                .prepared_split
+                .as_ref()
+                .is_none_or(|(split, _)| split.targets != targets),
+            crate::error::InvalidRequestSnafu {
+                region_id,
+                reason: "Split already prepared for these targets",
+            }
+        );
+        let split = Arc::new(PreparedSplit {
+            targets,
+            started_at: Instant::now(),
+            session: fence.staging_session + 1,
+            baseline: std::sync::OnceLock::new(),
+            delta_paths: tokio::sync::OnceCell::new(),
+        });
+        let previous = fence.prepared_split.replace((split.clone(), guard));
+        self.manifest_ctx
+            .preparing_split
+            .store(true, Ordering::Release);
+        drop(fence);
+        drop(previous);
+
+        // A rollback restores ordinary Leader grants, which release the guard even
+        // before staging. A committed source loses its route and closes instead.
+        Ok(SplitRemap::Prepare(split))
+    }
+
+    /// Publishes the snapshot only once both staging blobs have been written.
+    pub(crate) fn finish_split_prepare(
+        &self,
+        split: &Arc<PreparedSplit>,
+        snapshot: Arc<RegionManifest>,
+    ) -> Result<()> {
+        let fence = self.manifest_ctx.promotion_fence.lock().unwrap();
+        ensure!(
+            !fence.stopped
+                && self.state() == RegionRoleState::Leader(RegionLeaderState::Writable)
+                && self.manifest_ctx.has_valid_leader_lease()
+                && fence.staging_session + 1 == split.session
+                && fence
+                    .prepared_split
+                    .as_ref()
+                    .is_some_and(|(current, _)| Arc::ptr_eq(current, split)),
+            RegionBusySnafu {
+                region_id: self.region_id
+            }
+        );
+        split.baseline.set(snapshot).map_err(|_| {
+            RegionBusySnafu {
+                region_id: self.region_id,
+            }
+            .build()
+        })
+    }
+
     /// Returns whether background flush triggers must skip the region: a staging region keeps
     /// its rows in the WAL until staging ends, and a region that awaits its Leader lease cannot
     /// commit a flush yet.
@@ -931,7 +1115,9 @@ impl MitoRegion {
             return StagingReentry::NotStaging;
         }
         let info = self.manifest_ctx.staging_partition_info();
-        if info.as_ref().map(|info| &info.partition_directive) != Some(partition_directive) {
+        if fence.is_private_session()
+            || info.as_ref().map(|info| &info.partition_directive) != Some(partition_directive)
+        {
             return StagingReentry::Conflicts(info);
         }
         fence.staging_started_at = Instant::now();
@@ -1667,6 +1853,21 @@ impl MitoRegion {
         Ok(pending)
     }
 
+    /// Private targets activate by lease rather than by committing a staged edit.
+    /// Only that first promotion owns cleanup; a subsequent session owns its own blobs.
+    pub(crate) fn finish_private_split(self: &Arc<Self>) {
+        let mut fence = self.manifest_ctx.promotion_fence.lock().unwrap();
+        if !fence.is_private_session() || self.is_staging() {
+            return;
+        }
+        fence.private_split = None;
+        drop(fence);
+        let region = self.clone();
+        common_runtime::spawn_global(async move {
+            region.clear_ended_staging().await;
+        });
+    }
+
     /// Clears the staging directory after staging ended, unless the region was closed (it may be
     /// open again by now) or a new staging has begun.
     async fn clear_ended_staging(&self) {
@@ -1954,6 +2155,8 @@ pub(crate) struct ManifestContext {
     /// Decides whether a promotion to Leader applies. The lock covers checking or changing it and
     /// the role change.
     promotion_fence: Mutex<PromotionFence>,
+    /// Keeps the normal Leader heartbeat lock-free outside split preparation.
+    preparing_split: AtomicBool,
     /// When a catchup last made the region writable, in the unit of [Deadline], until a Leader
     /// lease of a heartbeat sent after it applies (or a StagingLeader lease, on a node whose
     /// writes need a lease); 0 otherwise. While it is set, the region keeps
@@ -2006,10 +2209,13 @@ impl ManifestContext {
             file_metadata_interner: manager.file_metadata_interner().clone(),
             manifest_manager: tokio::sync::RwLock::new(manager),
             state: AtomicCell::new(ManifestState::new(state)),
+            preparing_split: AtomicBool::new(false),
             promotion_fence: Mutex::new(PromotionFence {
                 downgrade_started_at: Instant::now(),
                 staging_started_at: Instant::now(),
                 staging_session: 0,
+                prepared_split: None,
+                private_split: None,
                 reload_pending: false,
                 catching_up: false,
                 stopped: false,
@@ -2892,7 +3098,10 @@ impl ManifestContext {
         // The final flush of a downgrading leader must not start cleanup after the downgrade
         // checkpoint barrier, nor may a region that awaits its Leader lease and may not own the
         // region yet.
+        // Prepare snapshots the outstanding checkpoint under the same manager lock.
+        // Flush must keep committing deltas without starting another publication.
         let allow_checkpoint = !is_staging
+            && !self.preparing_split.load(Ordering::Acquire)
             && self.current_state() != RegionRoleState::Leader(RegionLeaderState::Downgrading)
             && !awaited_leader_lease;
         let version = self
@@ -3162,6 +3371,23 @@ impl ManifestContext {
         issued_at: Instant,
         region_id: RegionId,
     ) -> LeaderLeasePromotion {
+        // The source route grants only StagingLeader before Prepare and until
+        // cutover. A later ordinary Leader grant means the source survived an
+        // abort. Do not let a pre-Prepare heartbeat release a new pause.
+        if self.preparing_split.load(Ordering::Acquire) {
+            let mut fence = self.promotion_fence.lock().unwrap();
+            if fence
+                .prepared_split
+                .as_ref()
+                .is_some_and(|(s, _)| issued_at >= s.started_at)
+            {
+                let abandoned = fence.prepared_split.take();
+                self.preparing_split.store(false, Ordering::Release);
+                drop(fence);
+                drop(abandoned);
+                info!("Released split preparation fence, region: {region_id}");
+            }
+        }
         // A writable leader that received its Leader lease needs no change and takes no lock. One
         // that awaits it takes the lock, so a catchup either demotes it first or finds the wait
         // ended, see `begin_catchup`; a staging leader is promoted below.
@@ -3480,6 +3706,14 @@ impl ManifestContext {
 
 pub(crate) type ManifestContextRef = Arc<ManifestContext>;
 
+impl PromotionFence {
+    fn is_private_session(&self) -> bool {
+        self.private_split
+            .as_ref()
+            .is_some_and(|s| s.session == self.staging_session)
+    }
+}
+
 /// The state that decides whether a promotion to Leader applies.
 #[derive(Debug)]
 struct PromotionFence {
@@ -3497,6 +3731,10 @@ struct PromotionFence {
     /// Identifies each staging entry even if the clock has not advanced. A direct promotion to
     /// StagingLeader starts a new session without changing the heartbeat fence above.
     staging_session: u64,
+    // The background uploader may outlive the attempt. Only this instance,
+    // not the upload task, owns the pause until rollback or retirement.
+    prepared_split: Option<(Arc<PreparedSplit>, CompactionGuard)>,
+    private_split: Option<PrivateSplit>,
     /// Whether another writer advanced the manifest, so this instance stays a Follower until a
     /// reload replaces it.
     reload_pending: bool,

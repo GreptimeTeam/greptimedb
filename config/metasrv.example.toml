@@ -77,6 +77,14 @@ selector = "round_robin"
 ## - Using shared storage (e.g., s3).
 enable_region_failover = false
 
+## Prepare both new regions before switching writes during a one-to-two split.
+## Experimental. Requires shared storage, local Raft Engine WAL, and a Mito Parquet table.
+## Enable only after upgrading every metasrv, datanode and compaction worker.
+## Each split allocates two new region IDs. Disabling only affects future splits.
+## Do not downgrade while any target still references inherited source SSTs:
+## older readers do not preserve their row sequence order.
+experimental_enable_private_split = false
+
 ## The delay before starting region failure detection.
 ## This delay helps prevent Metasrv from triggering unnecessary region failovers before all Datanodes are fully started.
 ## Especially useful when the cluster is not deployed with GreptimeDB Operator and maintenance mode is not enabled.

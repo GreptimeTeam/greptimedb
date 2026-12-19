@@ -449,6 +449,7 @@ async fn test_local_remap_rechecks_lease_before_upload(#[case] expire: bool) {
     let request = RemapManifestsRequest {
         validate_only: false,
         use_remap_staging_blob: false,
+        split_phase: None,
         region_id: REGION_ID,
         input_regions: vec![REGION_ID],
         region_mapping: [(REGION_ID, vec![REGION_ID])].into(),

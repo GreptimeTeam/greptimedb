@@ -35,6 +35,7 @@ use common_meta::cache_invalidator::CacheInvalidatorRef;
 use common_meta::ddl::DdlContext;
 use common_meta::ddl::allocator::region_routes::RegionRoutesAllocatorRef;
 use common_meta::ddl::allocator::wal_options::WalOptionsAllocatorRef;
+use common_meta::ddl::drop_table::executor::DropTableExecutor;
 use common_meta::ddl_manager::{RepartitionProcedureFactory, RepartitionSource};
 use common_meta::instruction::CacheIdent;
 use common_meta::key::table_info::TableInfoValue;
@@ -53,6 +54,7 @@ use common_procedure::{
     StringKey,
 };
 use common_telemetry::{error, warn};
+use common_wal::options::WalOptions;
 use partition::expr::PartitionExpr;
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt};
@@ -61,16 +63,22 @@ use table::table_name::TableName;
 
 use crate::error::{self, Result};
 use crate::event::repartition::{REPARTITION_EVENT_TYPE, RepartitionEvent};
+use crate::metasrv::SelectorContext;
 use crate::procedure::repartition::collect::ProcedureMeta;
 use crate::procedure::repartition::deallocate_region::DeallocateRegion;
+use crate::procedure::repartition::dispatch::CollectPrivateSplit;
 use crate::procedure::repartition::gc_requirement::RepartitionGcRequirementManagerRef;
+use crate::procedure::repartition::group::sync_region::request_heartbeats;
 use crate::procedure::repartition::group::{
     Context as RepartitionGroupContext, RepartitionGroupProcedure, region_routes,
 };
 use crate::procedure::repartition::plan::RepartitionPlanEntry;
 use crate::procedure::repartition::repartition_start::{RepartitionFrom, RepartitionStart};
 use crate::procedure::repartition::update_partition_metadata::PartitionMetadataUpdate;
-use crate::procedure::repartition::utils::{is_group_committed, rollback_group_metadata_routes};
+use crate::procedure::repartition::utils::{
+    build_split_metadata_txn, is_group_committed, is_private_split_committed,
+    rollback_group_metadata_routes, update_split_metadata,
+};
 use crate::service::mailbox::MailboxRef;
 
 #[cfg(test)]
@@ -144,8 +152,16 @@ impl PersistentContext {
 }
 
 #[derive(Clone)]
+struct PrivateSplitOptions {
+    // Gates new plans only. A recovered plan still needs placement even if disabled.
+    enabled: bool,
+    placement: SelectorContext,
+}
+
+#[derive(Clone)]
 pub struct Context {
     pub affinity_resolver: Option<AffinityResolverRef>,
+    private_split_options: Option<PrivateSplitOptions>,
     pub affinity_fallback: AffinityFallback,
     pub persistent_ctx: PersistentContext,
     pub volatile_ctx: VolatileContext,
@@ -248,6 +264,7 @@ impl Context {
     ) -> Self {
         Self {
             affinity_resolver: ddl_ctx.affinity_resolver.clone(),
+            private_split_options: None,
             affinity_fallback: ddl_ctx.affinity_fallback,
             persistent_ctx,
             table_metadata_manager: ddl_ctx.table_metadata_manager.clone(),
@@ -538,6 +555,7 @@ impl RepartitionProcedure {
             || self.state.as_any().is::<allocate_region::AllocateRegion>()
             || self.state.as_any().is::<dispatch::Dispatch>()
             || self.state.as_any().is::<collect::Collect>()
+            || self.state.as_any().is::<CollectPrivateSplit>()
     }
 
     /// Returns the plans whose group committed according to `region_routes`. Rollback leaves
@@ -610,7 +628,7 @@ impl RepartitionProcedure {
         Ok(())
     }
 
-    async fn rollback_partition_metadata(&mut self, some_group_kept: bool) -> Result<()> {
+    async fn rollback_partition_metadata(&self, some_group_kept: bool) -> Result<()> {
         let Some(update) = self
             .context
             .persistent_ctx
@@ -645,6 +663,42 @@ impl RepartitionProcedure {
         Ok(())
     }
 
+    async fn cleanup_private_targets(&self, routes: &[RegionRoute]) -> Result<()> {
+        let ctx = &self.context;
+        let table_id = ctx.persistent_ctx.table_id;
+        let table = TableName {
+            catalog_name: ctx.persistent_ctx.catalog_name.clone(),
+            schema_name: ctx.persistent_ctx.schema_name.clone(),
+            table_name: ctx.persistent_ctx.table_name.clone(),
+        };
+        DeallocateRegion::deallocate_regions(
+            &ctx.node_manager,
+            &ctx.leader_region_registry,
+            table.clone(),
+            table_id,
+            routes,
+        )
+        .await?;
+
+        // After a restart the private region may already have closed for lack
+        // of a lease. DROP then sees RegionNotFound, leaving its directory behind.
+        let info = ctx.get_table_info_value().await?;
+        let wal_options = routes
+            .iter()
+            .map(|r| (r.region.id.region_number(), WalOptions::RaftEngine))
+            .collect();
+        DropTableExecutor::new(table, table_id, false)
+            .on_cleanup_regions_offline(
+                &ctx.node_manager,
+                &ctx.leader_region_registry,
+                &info.table_info,
+                routes,
+                &wal_options,
+            )
+            .await
+            .context(error::DeallocateRegionsSnafu { table_id })
+    }
+
     async fn rollback_inner(&mut self, procedure_ctx: &ProcedureContext) -> Result<()> {
         if !self.should_rollback() {
             return Ok(());
@@ -656,6 +710,61 @@ impl RepartitionProcedure {
 
         let table_route_value = self.context.get_table_route_value().await?;
         let original_region_routes = region_routes(table_id, table_route_value.get_inner_ref())?;
+        if let Some(split) = self.state.as_any().downcast_ref::<CollectPrivateSplit>() {
+            let source = self.context.persistent_ctx.plans[0].source_regions[0].region_id();
+            if is_private_split_committed(original_region_routes, source, &split.target_routes)? {
+                drop(_guard);
+                self.context.invalidate_table_cache().await?;
+                return split
+                    .open_published_targets(&self.context, original_region_routes)
+                    .await;
+            }
+
+            // Advance the version even if the staging marker is still in flight.
+            // No assignment or WAL option changes when restoring the source.
+            let mut restored = original_region_routes.clone();
+            for route in &mut restored {
+                if route.region.id == source {
+                    route.clear_leader_staging();
+                }
+            }
+            let restored = table_route_value
+                .update(restored)
+                .context(error::TableMetadataManagerSnafu)?;
+            let manager = &self.context.table_metadata_manager;
+            let (route_txn, _) = manager
+                .table_route_manager()
+                .table_route_storage()
+                .build_update_txn(table_id, &table_route_value, &restored)
+                .context(error::TableMetadataManagerSnafu)?;
+            // The empty destination sets are dropped-region tombstones. GC can
+            // reclaim both directories even if a target peer never comes back.
+            let txn = build_split_metadata_txn(manager, table_id, route_txn, |mapping| {
+                for route in &split.target_routes {
+                    mapping.src_to_dst.entry(route.region.id).or_default();
+                }
+            })
+            .await?;
+            update_split_metadata(manager, table_id, txn).await?;
+            if let Some(route) = original_region_routes
+                .iter()
+                .find(|r| r.region.id == source)
+            {
+                request_heartbeats(
+                    &self.context.mailbox,
+                    &self.context.server_addr,
+                    std::slice::from_ref(route),
+                );
+            }
+            self.rollback_partition_metadata(false).await?;
+            drop(_guard);
+            self.context.invalidate_table_cache().await?;
+            // Both tombstones are durable. An offline target must not block source recovery.
+            if let Err(err) = self.cleanup_private_targets(&split.target_routes).await {
+                warn!(err; "Failed to clean up private split targets during rollback, table_id: {}, regions: {:?}", table_id, self.context.persistent_ctx.plans[0].allocated_region_ids);
+            }
+            return Ok(());
+        }
         let committed = self.committed_plan_indices(original_region_routes);
         let rollback_plan_indices = self.rollback_plan_indices(&committed);
         let plans = &self.context.persistent_ctx.plans;
@@ -799,11 +908,18 @@ impl Procedure for RepartitionProcedure {
 
 pub struct DefaultRepartitionProcedureFactory {
     mailbox: MailboxRef,
+    private_split_options: Option<PrivateSplitOptions>,
     server_addr: String,
     gc_requirement_manager: RepartitionGcRequirementManagerRef,
 }
 
 impl DefaultRepartitionProcedureFactory {
+    /// Configures admission for new splits and placement for both new and recovered plans.
+    pub(crate) fn with_private_split(mut self, enabled: bool, placement: SelectorContext) -> Self {
+        self.private_split_options = Some(PrivateSplitOptions { enabled, placement });
+        self
+    }
+
     pub fn new(
         mailbox: MailboxRef,
         server_addr: String,
@@ -813,6 +929,7 @@ impl DefaultRepartitionProcedureFactory {
             mailbox,
             server_addr,
             gc_requirement_manager,
+            private_split_options: None,
         }
     }
 }
@@ -924,16 +1041,16 @@ impl RepartitionProcedureFactory for DefaultRepartitionProcedureFactory {
             .collect::<Result<Vec<_>>>()
             .map_err(BoxedError::new)?;
 
-        let procedure = RepartitionProcedure::new(
-            from,
-            to_exprs,
-            Context::new(
+        let context = Context {
+            private_split_options: self.private_split_options.clone(),
+            ..Context::new(
                 ddl_ctx,
                 self.mailbox.clone(),
                 self.server_addr.clone(),
                 persistent_ctx,
-            ),
-        );
+            )
+        };
+        let procedure = RepartitionProcedure::new(from, to_exprs, context);
 
         Ok(Box::new(procedure))
     }
@@ -944,6 +1061,7 @@ impl RepartitionProcedureFactory for DefaultRepartitionProcedureFactory {
         procedure_manager: &ProcedureManagerRef,
     ) -> std::result::Result<(), BoxedError> {
         // Registers the repartition procedure loader.
+        let private_split_options = self.private_split_options.clone();
         let mailbox = self.mailbox.clone();
         let server_addr = self.server_addr.clone();
         let moved_ddl_ctx = ddl_ctx.clone();
@@ -951,11 +1069,14 @@ impl RepartitionProcedureFactory for DefaultRepartitionProcedureFactory {
             .register_loader(
                 RepartitionProcedure::TYPE_NAME,
                 Box::new(move |json| {
-                    let mailbox = mailbox.clone();
-                    let server_addr = server_addr.clone();
-                    let ddl_ctx = moved_ddl_ctx.clone();
-                    let factory = move |persistent_ctx| {
-                        Context::new(&ddl_ctx, mailbox, server_addr, persistent_ctx)
+                    let factory = |persistent_ctx| Context {
+                        private_split_options: private_split_options.clone(),
+                        ..Context::new(
+                            &moved_ddl_ctx,
+                            mailbox.clone(),
+                            server_addr.clone(),
+                            persistent_ctx,
+                        )
                     };
                     RepartitionProcedure::from_json(json, factory).map(|p| Box::new(p) as _)
                 }),

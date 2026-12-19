@@ -1751,6 +1751,11 @@ impl EngineInner {
         let query_start = Instant::now();
         // Reading a region doesn't need to go through the region worker thread.
         let region = self.find_region(region_id)?;
+        // A private target can have a durable base without the final delta.
+        ensure!(
+            !region.is_staging() || !region.is_private_split(),
+            crate::error::RegionBusySnafu { region_id }
+        );
         let version_data = region.version_control.current();
         let version = version_data.version;
         version.ensure_no_pending_tails()?;
@@ -1936,6 +1941,9 @@ impl EngineInner {
     /// staging, downgrading or follower region) sends it, so the Leader lease a writable leader
     /// receives with every heartbeat, which changes no state, sends none.
     fn notify_if_became_writable(&self, region: &MitoRegionRef, replaced: Option<RegionRoleState>) {
+        if replaced.is_some_and(RegionRoleState::in_staging_session) {
+            region.finish_private_split();
+        }
         if replaced.is_some_and(|state| !state.can_replay_tails()) && region.can_replay_tails() {
             self.workers.notify_writable(region);
         }

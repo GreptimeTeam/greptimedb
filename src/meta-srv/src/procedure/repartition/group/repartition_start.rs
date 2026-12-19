@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ensure};
 
 use crate::error::{self, Result};
+use crate::procedure::repartition::allocate_region::AllocateRegion;
 use crate::procedure::repartition::group::repartition_end::RepartitionEnd;
 use crate::procedure::repartition::group::sync_region::SyncRegion;
 use crate::procedure::repartition::group::update_metadata::UpdateMetadata;
@@ -30,7 +31,7 @@ use crate::procedure::repartition::group::{
     Context, GroupId, GroupPrepareResult, State, region_routes,
 };
 use crate::procedure::repartition::plan::{SourceRegionDescriptor, TargetRegionDescriptor};
-use crate::procedure::repartition::utils::is_group_committed;
+use crate::procedure::repartition::utils::{is_group_committed, is_private_split_committed};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RepartitionStart;
@@ -174,12 +175,47 @@ impl State for RepartitionStart {
             );
             return Ok((Box::new(RepartitionEnd), Status::executing(false)));
         }
-        let group_prepare_result = Self::ensure_route_present(
+        let private = ctx.persistent_ctx.is_private_split();
+        let mut group_prepare_result = Self::ensure_route_present(
             group_id,
             region_routes,
             &ctx.persistent_ctx.sources,
-            &ctx.persistent_ctx.targets,
+            if private {
+                &[]
+            } else {
+                &ctx.persistent_ctx.targets
+            },
         )?;
+        if private {
+            let split =
+                ctx.volatile_ctx
+                    .private_split
+                    .as_mut()
+                    .context(error::UnexpectedSnafu {
+                        violated: "Cannot redispatch a partially applied private split",
+                    })?;
+            split.check_version(&table_route_value, false)?;
+            ensure!(
+                group_prepare_result.source_routes[0].leader_state.is_none()
+                    && !is_private_split_committed(
+                        region_routes,
+                        group_prepare_result.central_region,
+                        &split.target_routes,
+                    )?,
+                error::UnexpectedSnafu {
+                    violated: "Private split requires a writable source and fresh targets",
+                }
+            );
+            AllocateRegion::allocate_regions(
+                &ctx.node_manager,
+                &split.table_info,
+                &split.target_routes,
+                &split.wal_options,
+                true,
+            )
+            .await?;
+            group_prepare_result.target_routes = std::mem::take(&mut split.target_routes);
+        }
         ctx.persistent_ctx.group_prepare_result = Some(group_prepare_result);
         debug!(
             "Repartition group {}: captured {} sources, {} targets",

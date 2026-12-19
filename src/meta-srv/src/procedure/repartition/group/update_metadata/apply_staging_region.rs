@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 
 use common_error::ext::BoxedError;
-use common_meta::rpc::router::RegionRoute;
+use common_meta::rpc::router::{LeaderState, RegionRoute};
 use common_telemetry::{error, info};
 use snafu::{OptionExt, ResultExt};
 
@@ -92,6 +92,26 @@ impl UpdateMetadata {
         let group_id = ctx.persistent_ctx.group_id;
         let current_table_route_value = ctx.get_table_route_value().await?;
         let region_routes = region_routes(table_id, current_table_route_value.get_inner_ref())?;
+        if ctx.persistent_ctx.is_private_split() {
+            let split =
+                ctx.volatile_ctx
+                    .private_split
+                    .as_ref()
+                    .context(error::UnexpectedSnafu {
+                        violated: "Private split lost its preparation",
+                    })?;
+            split.check_version(&current_table_route_value, false)?;
+            let source = ctx.persistent_ctx.sources[0].region_id();
+            // Only change the lease role. The source still owns its original
+            // partition for reads and writes throughout Prepare.
+            return ctx
+                .table_metadata_manager
+                .update_leader_region_status(table_id, &current_table_route_value, |route| {
+                    (route.region.id == source).then_some(Some(LeaderState::Staging))
+                })
+                .await
+                .context(error::TableMetadataManagerSnafu);
+        }
         let new_region_routes = Self::apply_staging_region_routes(
             group_id,
             &ctx.persistent_ctx.sources,

@@ -2325,30 +2325,15 @@ impl EnterStagingRequest {
 
 /// This request is used as part of the region repartition.
 ///
-/// After a region has entered staging mode with a new partition expression
-/// expression) and a separate process (for example, `remap_manifests`) has
-/// generated the new file assignments for the staging region, this request
-/// applies that generated manifest to the region.
-///
-/// In practice, this means:
-/// - The `partition_expr` identifies the staging partition expression that the manifest
-///   was generated for.
-/// - `central_region_id` specifies which region holds the staging blob storage
-///   where the manifest was written during the `remap_manifests` operation.
-/// - `manifest_path` is the relative path within the central region's staging
-///   blob storage to fetch the generated manifest.
-///
-/// It should typically be called **after** the staging region has been
-/// initialized by [`EnterStagingRequest`] and the new file layout has been
-/// computed, to finalize the repartition operation.
+/// Ordinary repartition reads from the central region. A private split writes each
+/// pass to the unpublished target's staging directory so rollback owns its cleanup.
 #[derive(Debug, Clone)]
 pub struct ApplyStagingManifestRequest {
     /// The partition expression of the staging region.
     pub partition_expr: String,
-    /// The region that stores the staging manifests in its staging blob storage.
+    /// Region that generated the inventory. For a private split this identifies the source.
     pub central_region_id: RegionId,
-    /// The relative path to the staging manifest within the central region's
-    /// staging blob storage.
+    /// Relative path within the staging blob storage.
     pub manifest_path: String,
 }
 

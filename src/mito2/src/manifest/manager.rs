@@ -906,6 +906,18 @@ impl RegionManifestManager {
         self.staged = StagedActions::default();
     }
 
+    /// Fence an encoder that hasn't published yet. If publication has started, the caller
+    /// must wait for cleanup, but need not hold the manifest lock while doing so.
+    pub(crate) fn checkpoint_barrier(&self) -> impl Future<Output = ()> + Send + use<> {
+        let pending = (!self.checkpointer.try_cancel_before_publication())
+            .then(|| self.pending_checkpoint_completion());
+        async move {
+            if let Some(done) = pending {
+                done.await;
+            }
+        }
+    }
+
     /// Cancels a checkpoint still in preparation and waits out any publication and cleanup.
     pub(crate) async fn cancel_pending_checkpoint(&mut self) {
         // A cancelled encoder can finish in the background. It can no longer write or

@@ -352,6 +352,9 @@ pub struct MetasrvOptions {
     pub selector: SelectorType,
     /// Whether to enable region failover.
     pub enable_region_failover: bool,
+    /// Prepare a one-to-two split in unpublished regions before fencing the source.
+    /// Enable only after every datanode has been upgraded.
+    pub experimental_enable_private_split: bool,
     /// The base heartbeat interval.
     ///
     /// This value is used to calculate the distributed time constants for components.
@@ -443,6 +446,10 @@ impl fmt::Debug for MetasrvOptions {
             .field("selector", &self.selector)
             .field("enable_region_failover", &self.enable_region_failover)
             .field(
+                "experimental_enable_private_split",
+                &self.experimental_enable_private_split,
+            )
+            .field(
                 "allow_region_failover_on_local_wal",
                 &self.allow_region_failover_on_local_wal,
             )
@@ -523,6 +530,7 @@ impl Default for MetasrvOptions {
             backend_tls: Some(TlsOption::prefer()),
             selector: SelectorType::default(),
             enable_region_failover: false,
+            experimental_enable_private_split: false,
             heartbeat_interval: distributed_time_constants::BASE_HEARTBEAT_INTERVAL,
             region_failure_detector_initialization_delay: Duration::from_secs(10 * 60),
             allow_region_failover_on_local_wal: false,

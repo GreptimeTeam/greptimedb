@@ -730,6 +730,17 @@ fn test_load_metasrv_example_config() {
 }
 
 #[test]
+fn test_load_metasrv_private_split_config() {
+    let old: MetasrvOptions = toml::from_str("").unwrap();
+    assert!(!old.experimental_enable_private_split);
+    let enabled: MetasrvOptions =
+        toml::from_str("experimental_enable_private_split = true").unwrap();
+    assert!(enabled.experimental_enable_private_split);
+    let serialized = toml::to_string(&enabled).unwrap();
+    assert!(serialized.contains("experimental_enable_private_split = true"));
+}
+
+#[test]
 fn test_load_metasrv_soft_drop_config() {
     let config = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(

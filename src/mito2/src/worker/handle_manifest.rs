@@ -26,6 +26,7 @@ use common_telemetry::{debug, info, warn};
 use snafu::{OptionExt, ResultExt};
 use store_api::logstore::LogStore;
 use store_api::metadata::RegionMetadataRef;
+use store_api::region_engine::SplitPhase;
 use store_api::storage::{RegionId, SequenceNumber};
 
 use crate::cache::preload::{AddedPreloadFile, schedule_edit_preloads};
@@ -35,13 +36,13 @@ use crate::error::{
     RejectWriteInStagingSnafu, Result,
 };
 use crate::manifest::action::{
-    RegionChange, RegionEdit, RegionMetaAction, RegionMetaActionList, RegionTruncate, TruncateKind,
-    WalRecoveryEdit,
+    RegionChange, RegionEdit, RegionManifest, RegionMetaAction, RegionMetaActionList,
+    RegionTruncate, TruncateKind, WalRecoveryEdit,
 };
 use crate::memtable::MemtableBuilderProvider;
 use crate::region::opener::{sanitize_region_options, version_builder_from_manifest_fields};
 use crate::region::options::RegionOptions;
-use crate::region::version::VersionControlRef;
+use crate::region::version::{Version, VersionBuilder, VersionControlRef};
 use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState, parse_partition_expr};
 use crate::request::{
     BackgroundNotify, BuildIndexRequest, DdlRequest, DiscardUnflushedResult, OptionOutputTx,
@@ -1012,6 +1013,153 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     }
 }
 
+/// Publishes one additive split pass without leaving RejectAllWrites. No other
+/// edits run on a fresh private target, so even an empty edit advances its phase.
+pub(crate) async fn apply_private_split_edit(
+    region: &MitoRegionRef,
+    source: RegionId,
+    phase: SplitPhase,
+    staged: RegionManifest,
+) -> Result<()> {
+    let region_id = region.region_id;
+    let ctx = &region.manifest_ctx;
+    let mut manager = ctx.manifest_manager.write().await;
+    let manifest = manager
+        .committed_manifest_if_certain()
+        .context(RegionBusySnafu { region_id })?;
+    let expected = match phase {
+        SplitPhase::Base => store_api::MIN_VERSION,
+        SplitPhase::Delta => store_api::MIN_VERSION + 1,
+    };
+    let published = region.bind_private_split_source(source, phase)?;
+    if phase == SplitPhase::Delta
+        && let Some(ids) = published
+    {
+        // A subset of the committed files is not enough: that would also
+        // accept an omitted delta file or a base file substituted for it.
+        snafu::ensure!(
+            manifest.manifest_version == expected + 1
+                && manifest.committed_sequence == staged.committed_sequence
+                && ids.len() == staged.files.len()
+                && ids.iter().all(|id| {
+                    staged
+                        .files
+                        .get(id)
+                        .is_some_and(|incoming| manifest.files.get(id) == Some(incoming))
+                }),
+            crate::error::InvalidRequestSnafu {
+                region_id,
+                reason: "Conflicting private split delta retry",
+            }
+        );
+        snafu::ensure!(
+            region.is_private_split() && ctx.has_valid_leader_lease(),
+            RegionBusySnafu { region_id }
+        );
+        return Ok(());
+    }
+    snafu::ensure!(
+        manifest.manifest_version == expected,
+        crate::error::InvalidRequestSnafu {
+            region_id,
+            reason: "Stale or duplicate private split edit",
+        }
+    );
+
+    // Keep the lock through publication. The version and manifest each retain
+    // their file references, but only the manifest needs an edit vector.
+    let target = region.clone();
+    let (edit, version) = common_runtime::spawn_blocking_compact(move || {
+        prepare_private_split_edit(&target, &manifest, staged)
+    })
+    .await
+    .context(crate::error::JoinSnafu)??;
+    snafu::ensure!(
+        ctx.has_valid_leader_lease() && region.is_private_split(),
+        RegionBusySnafu { region_id }
+    );
+    let delta_files = (phase == SplitPhase::Delta)
+        .then(|| edit.files_to_add.iter().map(|file| file.file_id).collect());
+    let committed_sequence = edit.committed_sequence;
+    let actions = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit));
+    let pending = match ctx.update_locked(&mut manager, actions, false).await {
+        Ok(pending) => pending,
+        Err(error) => {
+            if error.may_have_persisted_manifest_update() && !ctx.is_reload_pending() {
+                ctx.fence_for_reload(&mut manager, region_id).await;
+            }
+            return Err(error);
+        }
+    };
+    region
+        .version_control
+        .install_version(version, committed_sequence);
+    if let Some(files) = delta_files {
+        region.record_private_split_delta(files);
+    }
+    drop(manager);
+    pending.fire().await;
+
+    snafu::ensure!(
+        region.is_private_split() && ctx.has_valid_leader_lease(),
+        RegionBusySnafu { region_id }
+    );
+    Ok(())
+}
+
+/// One source and an empty destination let both passes keep the same timeline.
+/// Files the source had already imported must keep their admission barriers.
+fn prepare_private_split_edit(
+    region: &MitoRegionRef,
+    manifest: &RegionManifest,
+    staged: RegionManifest,
+) -> Result<(RegionEdit, Version)> {
+    let region_id = region.region_id;
+    let frontier = staged
+        .committed_sequence
+        .filter(|seq| *seq >= manifest.flushed_sequence && *seq < SequenceNumber::MAX)
+        .context(crate::error::InvalidRequestSnafu {
+            region_id,
+            reason: "Invalid private split sequence frontier",
+        })?;
+    let version = region.version();
+    version.options.validate_file_formats(
+        region_id,
+        staged.files.values().map(AsRef::as_ref),
+        std::iter::empty(),
+    )?;
+    let mut edit = RegionEdit {
+        files_to_add: Vec::with_capacity(staged.files.len()),
+        flushed_sequence: Some(frontier),
+        committed_sequence: Some(frontier),
+        ..Default::default()
+    };
+    for (id, file) in staged.files {
+        snafu::ensure!(
+            id == file.file_id
+                && file.region_id != region_id
+                && file.region_id.table_id() == region_id.table_id()
+                && file::is_supported_level(file.level)
+                && !manifest.files.contains_key(&id)
+                && file.sequence.is_some_and(|seq| seq.get() <= frontier),
+            crate::error::InvalidRequestSnafu {
+                region_id,
+                reason: format!("Invalid or conflicting private split file {id}"),
+            }
+        );
+        edit.files_to_add.push(file);
+    }
+    region.manifest_ctx.intern_edit_partition_exprs(&mut edit);
+    let mut builder = VersionBuilder::from_version(version).flushed_sequence(frontier);
+    if !edit.files_to_add.is_empty() {
+        builder = builder.add_files(
+            region.file_purger.clone(),
+            edit.files_to_add.iter().cloned(),
+        );
+    }
+    Ok((edit, builder.build()))
+}
+
 /// Prepares the edit and returns the newly ingested Parquet bytes to count after publication.
 fn prepare_region_edit(
     region: &MitoRegionRef,
@@ -1079,10 +1227,16 @@ fn prepare_region_edit(
         if let Some(visible) = visible {
             let existing = visible.meta_ref();
             file.row_sequence_provenance = existing.row_sequence_provenance;
-            if matches!(file.format, file::FileFormat::NarthexSamples(_)) {
+            // A reused split target gets its own inventory back. Giving an old SST a
+            // new barrier could make it beat a later local overwrite or delete.
+            let narthex = matches!(file.format, file::FileFormat::NarthexSamples(_));
+            if !external || narthex {
                 file.sequence = existing.sequence;
+                file.inherits_source_sequence = existing.inherits_source_sequence;
                 file.preserve_row_sequence = existing.preserve_row_sequence;
-                file.dedup_marker_trusted = existing.dedup_marker_trusted;
+                if narthex {
+                    file.dedup_marker_trusted = existing.dedup_marker_trusted;
+                }
                 return true;
             }
         } else if external {
@@ -1101,6 +1255,7 @@ fn prepare_region_edit(
             }
         }
         assigns_sequence = true;
+        file.inherits_source_sequence = false;
         file.sequence = next_sequence.and_then(NonZeroU64::new);
         file.preserve_row_sequence = false;
         file.dedup_marker_trusted = !external && file.dedup_marker_trusted;
@@ -1248,6 +1403,7 @@ mod tests {
             FileMeta {
                 region_id,
                 file_id,
+                inherits_source_sequence: true,
                 row_sequence_provenance: Some(RowSequenceProvenance::Original),
                 ..Default::default()
             }
@@ -1266,6 +1422,7 @@ mod tests {
         )
         .unwrap();
         assert!(!proved(&external), "an external caller proves nothing");
+        assert!(!external.files_to_add[0].inherits_source_sequence);
         assert!(original.has_original_row_sequences());
         assert!(original.sequence.is_none());
 
@@ -1283,6 +1440,10 @@ mod tests {
         assert!(
             proved(&inventory),
             "a staging or copy route keeps the proof its inventory states"
+        );
+        assert!(
+            !inventory.files_to_add[0].inherits_source_sequence,
+            "a newly imported SST does not inherit the sender's sequence domain"
         );
         assert_eq!(
             allocation,

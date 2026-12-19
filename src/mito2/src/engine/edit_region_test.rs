@@ -1255,6 +1255,7 @@ async fn test_region_edit_clears_preserve_row_sequence() {
     let mut edit = test_region_edit(region.region_id, file_id);
     // The caller claims the file preserves per-row sequences...
     edit.files_to_add[0].make_mut().preserve_row_sequence = true;
+    edit.files_to_add[0].make_mut().inherits_source_sequence = true;
 
     engine.edit_region(region.region_id, edit).await.unwrap();
 
@@ -1269,6 +1270,7 @@ async fn test_region_edit_clears_preserve_row_sequence() {
         .unwrap()
         .1;
     assert!(!file.meta_ref().preserve_row_sequence);
+    assert!(!file.meta_ref().inherits_source_sequence);
     assert_eq!(Some(1), file.meta_ref().sequence.map(|s| s.get()));
 }
 

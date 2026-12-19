@@ -28,11 +28,13 @@ use common_telemetry::tracing_context::TracingContext;
 use futures::future::{join_all, try_join_all};
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt, ensure};
+use store_api::region_engine::SplitPhase;
 use store_api::region_request::RegionFlushReason;
 use store_api::storage::RegionId;
 
 use crate::error::{self, Error, Result};
 use crate::handler::HeartbeatMailbox;
+use crate::procedure::repartition::group::apply_staging_manifest::ApplyStagingManifest;
 use crate::procedure::repartition::group::remap_manifest::RemapManifest;
 use crate::procedure::repartition::group::utils::{
     HandleMultipleResult, group_region_routes_by_peer, handle_multiple_results,
@@ -59,11 +61,12 @@ impl State for EnterStagingRegion {
             ctx.update_flush_pending_deallocate_regions_elapsed(timer.elapsed());
         }
 
-        {
-            let timer = Instant::now();
-            self.enter_staging_regions(ctx).await?;
-            ctx.update_enter_staging_region_elapsed(timer.elapsed());
+        if ctx.persistent_ctx.is_private_split() {
+            self.prepare_base(ctx).await?;
         }
+        let timer = Instant::now();
+        self.enter_staging_regions(ctx).await?;
+        ctx.update_enter_staging_region_elapsed(timer.elapsed());
 
         Ok((Box::new(RemapManifest), Status::executing(true)))
     }
@@ -93,8 +96,11 @@ impl EnterStagingRegion {
             })
             .collect::<Result<HashMap<_, _>>>()?;
         // Safety: `leader_peer` is set for all region routes, checked in `repartition_start`.
-        let target_region_routes_by_peer =
-            group_region_routes_by_peer(&prepare_result.target_routes);
+        let target_region_routes_by_peer = if targets.is_empty() {
+            HashMap::new()
+        } else {
+            group_region_routes_by_peer(&prepare_result.target_routes)
+        };
         let mut instructions = HashMap::with_capacity(target_region_routes_by_peer.len());
         for (peer, region_ids) in target_region_routes_by_peer {
             let enter_staging_regions = region_ids
@@ -132,12 +138,23 @@ impl EnterStagingRegion {
         Ok(instructions)
     }
 
+    async fn prepare_base(&self, ctx: &mut Context) -> Result<()> {
+        RemapManifest::remap(ctx, Some(SplitPhase::Base)).await?;
+        ApplyStagingManifest.apply_staging_manifests(ctx).await
+    }
+
     async fn enter_staging_regions(&self, ctx: &mut Context) -> Result<()> {
         let table_id = ctx.persistent_ctx.table_id;
         let group_id = ctx.persistent_ctx.group_id;
         // Safety: the group prepare result is set in the RepartitionStart state.
         let prepare_result = ctx.persistent_ctx.group_prepare_result.as_ref().unwrap();
-        let targets = &ctx.persistent_ctx.targets;
+        // Private targets already reject writes and contain their final expression.
+        // Only the retiring source needs an EnterStaging RPC, after the base import.
+        let targets: &[TargetRegionDescriptor] = if ctx.persistent_ctx.is_private_split() {
+            &[]
+        } else {
+            &ctx.persistent_ctx.targets
+        };
         let instructions = Self::build_enter_staging_instructions(
             group_id,
             prepare_result,
