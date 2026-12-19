@@ -442,11 +442,7 @@ impl RegionWriteCtx {
             let mut num_bytes = 0;
             let mut mutations = vec![kvs];
             while small && num_rows < shared_rows {
-                num_bytes += estimated_bytes(&mutations[mutations.len() - 1]);
-                if num_bytes >= MAX_SHARED_BYTES {
-                    break;
-                }
-                let can_take = |data: &WriteData| match data {
+                let can_take = |(_, _, data): &(_, _, WriteData)| match data {
                     WriteData::Mutation(kvs) if small_rows(data).is_some() => {
                         any_partition
                             || mutable_memtable
@@ -455,9 +451,14 @@ impl RegionWriteCtx {
                     }
                     _ => false,
                 };
-                let Some((_, notify, WriteData::Mutation(kvs))) =
-                    writes.next_if(|(_, _, data)| can_take(data))
-                else {
+                if !writes.peek().is_some_and(can_take) {
+                    break;
+                }
+                num_bytes += estimated_bytes(&mutations[mutations.len() - 1]);
+                if num_bytes >= MAX_SHARED_BYTES {
+                    break;
+                }
+                let Some((_, notify, WriteData::Mutation(kvs))) = writes.next() else {
                     break;
                 };
                 num_rows += kvs.num_rows();
@@ -2411,15 +2412,19 @@ mod tests {
     async fn test_finish_waits_for_the_helper_of_a_helper() {
         let installer = Arc::new(PartInstaller::default());
         let cloned = installer.clone();
-        let helper = common_runtime::spawn_blocking_global(move || {
-            // Starts the second helper once `finish` waits for this one.
-            while !cloned.state.lock().unwrap().helpers.is_empty() {
-                std::thread::yield_now();
-            }
-            let second = common_runtime::spawn_blocking_global(|| panic!("second helper"));
-            cloned.state.lock().unwrap().helpers.push(second);
-        });
-        installer.state.lock().unwrap().helpers.push(helper);
+        {
+            let mut state = installer.state.lock().unwrap();
+            state
+                .helpers
+                .push(common_runtime::spawn_blocking_global(move || {
+                    // Starts the second helper once `finish` waits for this one.
+                    while !cloned.state.lock().unwrap().helpers.is_empty() {
+                        std::thread::yield_now();
+                    }
+                    let second = common_runtime::spawn_blocking_global(|| panic!("second helper"));
+                    cloned.state.lock().unwrap().helpers.push(second);
+                }));
+        }
         installer.finish(vec![]).await;
     }
 

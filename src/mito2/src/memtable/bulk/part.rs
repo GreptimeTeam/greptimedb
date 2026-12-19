@@ -678,7 +678,7 @@ pub struct BulkPartConverter {
     has_pre_encoded_keys: bool,
     /// Builders for non-primary key columns.
     value_builder: ValueBuilder,
-    /// Size of the encoded keys and the field values appended so far.
+    /// Size of the rows appended so far.
     num_bytes: usize,
     /// Builders for individual primary key columns.
     /// The order of builders is the same as the order of primary key columns in the region metadata.
@@ -735,7 +735,7 @@ impl BulkPartConverter {
         }
     }
 
-    /// Returns the approximate size of the keys and the field values appended so far.
+    /// Returns the approximate size of the rows appended so far.
     pub(crate) fn num_bytes(&self) -> usize {
         self.num_bytes
     }
@@ -811,6 +811,7 @@ impl BulkPartConverter {
         }
 
         // Pushes other columns.
+        self.num_bytes += size_of::<i64>() + size_of::<SequenceNumber>() + size_of::<u8>();
         self.num_bytes += self.value_builder.push(
             kv.timestamp(),
             kv.sequence(),
@@ -2845,6 +2846,10 @@ mod tests {
 
         converter.append_key_values(&key_values1).unwrap();
         converter.append_key_values(&key_values2).unwrap();
+
+        // The key twice, two fields, the timestamp, the sequence and the operation.
+        let row_bytes = 2 * converter.key_buf.len() + 2 * 8 + 8 + 8 + 1;
+        assert_eq!(3 * row_bytes, converter.num_bytes());
 
         let bulk_part = converter.convert().unwrap();
 

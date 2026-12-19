@@ -1216,7 +1216,10 @@ mod tests {
             let starts = matching.chain(missing).map(|start| start.value());
             starts.sorted().collect::<Vec<_>>()
         };
-        assert_eq!(vec![0, 99000], find(vec![1, 99001]));
+        // Returns all of 16 partitions, but only those with rows of 17.
+        let starts: Vec<_> = (0..16).map(|second| second * 1000).collect();
+        assert_eq!(starts, find(vec![1, 15001]));
+        assert_eq!(vec![0, 16000], find(vec![1, 16001]));
         assert_eq!(vec![0, 99000, 200000], find(vec![1, 99001, 200001]));
         // Only the second of two adjacent partitions is missing.
         assert_eq!(vec![99000, 100000], find(vec![99001, 100001]));
