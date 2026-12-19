@@ -37,7 +37,7 @@ use store_api::region_engine::RawLabelSource;
 
 use crate::extension_plan::{
     FieldKind, FusedOutputFormat, FusedSeries, FusedSeriesBinding, InputLocality, RawSeriesSource,
-    input_locality, tree_source_fields,
+    RowSeriesSource, input_locality, tree_source_fields,
 };
 use crate::native::plan::native_tree_supported;
 use crate::native::plan::{
@@ -757,10 +757,20 @@ fn is_raw_series_source(plan: &LogicalPlan) -> bool {
     }
 }
 
-/// Whether `plan` is a discovered selector's [`RawSeriesSource`], or the `Union` of several. It is
-/// used as is: wrapping it in another source is refused by the physical planner.
+/// Whether `plan` is a discovered selector's [`RawSeriesSource`] or [`RowSeriesSource`], or the
+/// `Union` of several. It is used as is: wrapping it in another source is refused by the physical
+/// planner.
 fn is_sourced_plan(plan: &LogicalPlan) -> bool {
-    matches!(plan, LogicalPlan::Union(_)) || is_raw_series_source(plan)
+    matches!(plan, LogicalPlan::Union(_))
+        || is_raw_series_source(plan)
+        || is_row_series_source(plan)
+}
+
+fn is_row_series_source(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Extension(extension) => extension.node.as_any().is::<RowSeriesSource>(),
+        _ => false,
+    }
 }
 
 fn find_input_node(node: &NativeNode, source_index: usize) -> Option<&BoundInput> {
@@ -1300,6 +1310,7 @@ pub fn segment_tree(
 mod tests {
     use std::sync::Arc;
 
+    use datafusion::logical_expr::{EmptyRelation, Union};
     use datatypes::series::SeriesOrdering;
     use datatypes::series::samples::{FieldSpec, SeriesSchema};
     use datatypes::series::time::{EvalGrid, GridSpec};
@@ -1360,6 +1371,118 @@ mod tests {
             },
             output,
         }
+    }
+
+    fn empty_input() -> LogicalPlan {
+        LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(DFSchema::empty()),
+        })
+    }
+
+    fn row_source() -> LogicalPlan {
+        LogicalPlan::Extension(Extension {
+            node: Arc::new(
+                RowSeriesSource::try_new(
+                    Arc::from("cpu"),
+                    vec!["host".to_string()],
+                    "ts".to_string(),
+                    vec!["value".to_string()],
+                    empty_input(),
+                )
+                .unwrap(),
+            ),
+        })
+    }
+
+    fn raw_source() -> LogicalPlan {
+        LogicalPlan::Extension(Extension {
+            node: Arc::new(
+                RawSeriesSource::try_new(
+                    Arc::from("cpu"),
+                    vec!["host".to_string()],
+                    vec!["value".to_string()],
+                    empty_input(),
+                )
+                .unwrap(),
+            ),
+        })
+    }
+
+    fn segment_over(child: LogicalPlan, grid: &Arc<EvalGrid>) -> LogicalPlan {
+        let raw = NativeType::Samples(Arc::new(SeriesSchema {
+            fields: vec![FieldSpec {
+                name: Arc::from("value"),
+            }]
+            .into(),
+            eval_grid: None,
+        }));
+        let source = NativeNode {
+            expr: NativeExpr::Input(BoundInput {
+                output: raw.clone(),
+                source_index: 0,
+                ordering: SeriesOrdering::Contiguous,
+                time_unit: Default::default(),
+            }),
+            output: raw,
+        };
+        let node = selection(source, evaluated(grid));
+        let (plan, _) = build_evaluated_segment(
+            Arc::from("value"),
+            &node,
+            std::slice::from_ref(&child),
+            &[vec!["host".to_string()]],
+            &[Some(0)],
+            &[(
+                Some(Arc::from("cpu")),
+                "ts".to_string(),
+                vec!["host".to_string()],
+            )],
+            grid,
+            "ts",
+            FieldKind::Float,
+            |_, tags| Some(tags.first()?.clone()),
+            |_, fields| fields.to_vec(),
+        )
+        .expect("the segment builds");
+        plan
+    }
+
+    fn segment_child(plan: LogicalPlan) -> LogicalPlan {
+        let LogicalPlan::Extension(extension) = plan else {
+            panic!("the segment is a FusedSeries extension");
+        };
+        let fused = extension
+            .node
+            .as_any()
+            .downcast_ref::<FusedSeries>()
+            .expect("the segment is a FusedSeries");
+        let [child] = fused.children() else {
+            panic!("the segment has one source");
+        };
+        child.clone()
+    }
+
+    #[test]
+    fn a_sourced_plan_is_not_wrapped_in_another_source() {
+        let grid = grid();
+        let row = row_source();
+        let raw = raw_source();
+        let union = LogicalPlan::Union(
+            Union::try_new(vec![Arc::new(row.clone()), Arc::new(row.clone())]).unwrap(),
+        );
+        let table = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: true,
+            schema: Arc::new(DFSchema::empty()),
+        });
+        assert!(is_sourced_plan(&row));
+        assert!(is_sourced_plan(&raw));
+        assert!(is_sourced_plan(&union));
+        assert!(!is_sourced_plan(&table));
+
+        assert_eq!(segment_child(segment_over(row.clone(), &grid)), row);
+        assert_eq!(segment_child(segment_over(raw.clone(), &grid)), raw);
+        assert_eq!(segment_child(segment_over(union.clone(), &grid)), union);
     }
 
     #[test]
