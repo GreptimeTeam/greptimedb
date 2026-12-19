@@ -195,7 +195,7 @@ pub(crate) async fn write_merged_series_index(
             "Skipping merged series-index sidecar for region {region_id}, file_id {output_file_id}: {error}"
         );
         let mut indexer = crate::sst::index::Indexer::default();
-        let Some(mut new_index) = narthex::merge_series(
+        let mut new_index = match narthex::merge_series(
             layer,
             cache,
             metadata,
@@ -204,13 +204,23 @@ pub(crate) async fn write_merged_series_index(
             scope.as_ref(),
             &mut indexer,
         )
-        .await?
-        else {
-            indexer.abort().await;
-            return Ok(None);
+        .await
+        {
+            Ok(Some(index)) => index,
+            Ok(None) => {
+                indexer.abort().await;
+                return Ok(None);
+            }
+            Err(error) => {
+                indexer.abort().await;
+                return Err(error);
+            }
         };
-        if let Some(expires_at_millis) = expires_at_millis {
-            ensure_not_expired(region_id, expires_at_millis)?;
+        if let Some(expires_at_millis) = expires_at_millis
+            && let Err(error) = ensure_not_expired(region_id, expires_at_millis)
+        {
+            indexer.abort().await;
+            return Err(error);
         }
         new_index.partition_expr = scope;
         return Ok(Some(new_index));
@@ -228,7 +238,7 @@ pub(crate) async fn write_merged_series_index(
         output_id,
     )
     .await;
-    let Some(mut new_index) = narthex::merge_series(
+    let mut new_index = match narthex::merge_series(
         layer,
         cache,
         metadata,
@@ -237,13 +247,23 @@ pub(crate) async fn write_merged_series_index(
         scope.as_ref(),
         &mut indexer,
     )
-    .await?
-    else {
-        indexer.abort().await;
-        return Ok(None);
+    .await
+    {
+        Ok(Some(index)) => index,
+        Ok(None) => {
+            indexer.abort().await;
+            return Ok(None);
+        }
+        Err(error) => {
+            indexer.abort().await;
+            return Err(error);
+        }
     };
-    if let Some(expires_at_millis) = expires_at_millis {
-        ensure_not_expired(region_id, expires_at_millis)?;
+    if let Some(expires_at_millis) = expires_at_millis
+        && let Err(error) = ensure_not_expired(region_id, expires_at_millis)
+    {
+        indexer.abort().await;
+        return Err(error);
     }
     new_index.partition_expr = scope;
     let output = narthex::finalize_series_index(layer, output_id, &mut indexer).await;
@@ -308,6 +328,8 @@ pub(crate) fn validate_merge_input(
             reason: "Series-index merge requires exactly four inputs",
         }
     );
+    let scope: Option<PartitionExprRef> =
+        parse_partition_expr(metadata.partition_expr.as_deref())?.map(Into::into);
     let mut file_ids = HashSet::with_capacity(input.inputs.len());
     let mut region_file_ids = HashSet::with_capacity(input.inputs.len());
     for file in &input.inputs {
@@ -325,6 +347,13 @@ pub(crate) fn validate_merge_input(
             InvalidRequestSnafu {
                 region_id: target_region_id,
                 reason: "Series-index merge input is not a complete Narthex series index",
+            }
+        );
+        ensure!(
+            file.partition_expr == scope,
+            InvalidRequestSnafu {
+                region_id: target_region_id,
+                reason: "Series-index merge input partition scope does not match the target",
             }
         );
         ensure!(
@@ -405,21 +434,20 @@ where
             reason: "Series-index merge output time range does not cover its inputs",
         }
     );
+    let scope = parse_partition_expr(manifest.metadata.partition_expr.as_deref())?.map(Into::into);
+    ensure!(
+        new_index.partition_expr == scope,
+        InvalidRequestSnafu {
+            region_id: target_region_id,
+            reason: "Series-index merge output has an unexpected partition scope",
+        }
+    );
     if new_index.exists_index() {
         ensure!(
             new_index.index_file_size > 0,
             InvalidRequestSnafu {
                 region_id: target_region_id,
                 reason: "Series-index merge output advertises an empty sidecar",
-            }
-        );
-        let scope =
-            parse_partition_expr(manifest.metadata.partition_expr.as_deref())?.map(Into::into);
-        ensure!(
-            new_index.partition_expr == scope,
-            InvalidRequestSnafu {
-                region_id: target_region_id,
-                reason: "Series-index merge output sketch has an unexpected partition scope",
             }
         );
         let mut advertised = HashSet::new();
