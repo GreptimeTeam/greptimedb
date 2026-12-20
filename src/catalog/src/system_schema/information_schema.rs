@@ -29,6 +29,7 @@ mod region_info;
 pub mod region_peers;
 mod region_statistics;
 pub mod schemata;
+mod session_variables;
 mod ssts;
 pub mod statistics;
 mod table_constraints;
@@ -69,6 +70,8 @@ pub use table_names::*;
 use views::InformationSchemaViews;
 
 use self::columns::InformationSchemaColumns;
+use self::session_variables::InformationSchemaSessionVariables;
+pub use self::session_variables::{QueryOptionValueProvider, QueryOptionValueProviderRef};
 use crate::CatalogManager;
 use crate::error::Error;
 use crate::process_manager::ProcessManagerRef;
@@ -92,6 +95,7 @@ use crate::system_schema::information_schema::table_semantics::InformationSchema
 use crate::system_schema::information_schema::tables::InformationSchemaTables;
 use crate::system_schema::memory_table::MemoryTable;
 pub(crate) use crate::system_schema::predicate::Predicates;
+use crate::system_schema::utils::query_option_value_provider;
 use crate::system_schema::visibility::{
     MetadataResource, bind_caller_scan, project_listing, restrict_resource_table,
 };
@@ -135,6 +139,7 @@ lazy_static! {
         TABLE_PRIVILEGES,
         GLOBAL_STATUS,
         SESSION_STATUS,
+        SESSION_VARIABLES,
         PLUGINS,
         USER_PRIVILEGES,
         PROCESSLIST,
@@ -497,6 +502,14 @@ fn metadata_listing(name: &str) -> Option<MetadataListingFactory> {
                 catalog, manager, ctx,
             ))
         }),
+        // Reports the caller's session rather than catalog rows, but needs the
+        // same execution-time context so EXECUTE sees the live session.
+        SESSION_VARIABLES => Some(|_, manager, ctx| {
+            Arc::new(InformationSchemaSessionVariables::new(
+                ctx,
+                query_option_value_provider(&manager),
+            ))
+        }),
         _ => None,
     }
 }
@@ -657,6 +670,7 @@ mod tests {
             CHARACTER_SETS,
             COLLATIONS,
             COLLATION_CHARACTER_SET_APPLICABILITY,
+            SESSION_VARIABLES,
             "future_public_table",
         ];
 
@@ -697,7 +711,7 @@ mod tests {
             // An extension replacing a built-in supplies the replacement table's scope.
             let provider = provider.with_extra_table_factories(factories.clone());
             let expected_count =
-                45 + usize::from(with_process_manager) + usize::from(cfg!(feature = "enterprise"))
+                46 + usize::from(with_process_manager) + usize::from(cfg!(feature = "enterprise"))
                     - if catalog == DEFAULT_CATALOG_NAME {
                         0
                     } else {

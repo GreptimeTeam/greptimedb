@@ -4206,7 +4206,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn merge_scan_times_count_partitions_dropped_before_ready() {
         let region = RegionId::new(1024, 0);
         let batch = record_batch(
@@ -4229,15 +4229,17 @@ mod tests {
 
         let mut stream = exec.execute(0, Arc::new(TaskContext::default())).unwrap();
         let waited = Duration::from_millis(30);
-        tokio::time::timeout(waited, stream.next())
-            .await
-            .unwrap_err();
+        // PartitionTimer starts on the first poll, while the region request is pending.
+        let mut next = stream.next();
+        assert!(futures::poll!(&mut next).is_pending());
+        tokio::time::advance(waited).await;
+        assert!(futures::poll!(next).is_pending());
         drop(stream);
 
         let metrics = exec.metrics().unwrap().aggregate_by_name();
         for name in ["ready_time", "first_consume_time", "finish_time"] {
             let time = Duration::from_nanos(metrics.sum_by_name(name).unwrap().as_usize() as u64);
-            assert!(time >= waited, "{name}: {time:?}");
+            assert_eq!(time, waited, "{name}");
         }
     }
 
@@ -5867,7 +5869,9 @@ mod tests {
     fn merge_scan_reports_region_query_load_on_drop() {
         use store_api::metrics::{REGION_QUERY_CPU_TIME, REGION_QUERY_SCANNED_BYTES};
 
-        let region_id = RegionId::new(1024, 10002);
+        // Each query-load test uses a distinct table ID because the region
+        // counters are process-global and tests can run concurrently.
+        let region_id = RegionId::new(7001, 10002);
         let region_id_label = region_id.to_string();
         let labels = [&region_id_label];
         let _ = REGION_QUERY_CPU_TIME.remove_label_values(&labels);
@@ -5931,8 +5935,8 @@ mod tests {
     fn merge_scan_reports_query_load_with_metrics_region_id() {
         use store_api::metrics::{REGION_QUERY_CPU_TIME, REGION_QUERY_SCANNED_BYTES};
 
-        let logical_region_id = RegionId::new(1024, 10002);
-        let physical_region_id = RegionId::new(1024, 1);
+        let logical_region_id = RegionId::new(7002, 10002);
+        let physical_region_id = RegionId::new(7002, 1);
         let logical_region_id_label = logical_region_id.to_string();
         let physical_region_id_label = physical_region_id.to_string();
         let logical_labels = [&logical_region_id_label];
