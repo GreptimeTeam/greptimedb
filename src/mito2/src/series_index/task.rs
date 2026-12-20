@@ -1817,6 +1817,7 @@ fn is_skippable_publish_error(error: &Error) -> bool {
         Error::EditRegion { source, .. } => is_skippable_publish_error(source),
         Error::CompactionCancelled { .. }
         | Error::SeriesIndexMergeExpired { .. }
+        | Error::SeriesIndexPublicationRejected { .. }
         | Error::RegionBusy { .. }
         | Error::RegionState { .. }
         | Error::RegionNotFound { .. }
@@ -3153,5 +3154,20 @@ mod tests {
                 .is_err()
         );
         engine.stop().await.unwrap();
+    }
+
+    #[test]
+    fn test_publication_rejection_skips_instead_of_failing() {
+        // Manifest conflicts (input replaced, schema changed, staging entered) are
+        // retryable: they must not suppress the region until the next periodic pass.
+        let error = crate::error::SeriesIndexPublicationRejectedSnafu {
+            region_id: RegionId::new(1024, 0),
+            reason: "input index changed",
+        }
+        .build();
+        assert!(matches!(
+            classify_publish_error(error),
+            AttemptOutcome::Skipped(_)
+        ));
     }
 }
