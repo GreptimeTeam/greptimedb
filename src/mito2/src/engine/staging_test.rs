@@ -318,7 +318,7 @@ async fn test_staging_reject_all_writes_rejects_put_and_bulk() {
         .handle_request(
             region_id,
             RegionRequest::EnterStaging(EnterStagingRequest {
-                requirements: store_api::region_request::RegionRequirements::empty(),
+                requirements: RegionRequirements::empty(),
                 partition_directive: StagingPartitionDirective::RejectAllWrites,
             }),
         )
@@ -408,7 +408,7 @@ async fn test_staging_write_partition_expr_version_with_format(flat_format: bool
         .handle_request(
             region_id,
             RegionRequest::EnterStaging(EnterStagingRequest {
-                requirements: store_api::region_request::RegionRequirements::empty(),
+                requirements: RegionRequirements::empty(),
                 partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
                     partition_expr.clone(),
                 ),
@@ -615,7 +615,7 @@ async fn test_staging_manifest_directory_with_format(flat_format: bool) {
         .handle_request(
             region_id,
             RegionRequest::EnterStaging(EnterStagingRequest {
-                requirements: store_api::region_request::RegionRequirements::empty(),
+                requirements: RegionRequirements::empty(),
                 partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
                     partition_expr.clone(),
                 ),
@@ -653,7 +653,7 @@ async fn test_staging_manifest_directory_with_format(flat_format: bool) {
         .handle_request(
             region_id,
             RegionRequest::EnterStaging(EnterStagingRequest {
-                requirements: store_api::region_request::RegionRequirements::empty(),
+                requirements: RegionRequirements::empty(),
                 partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
                     partition_expr.clone(),
                 ),
@@ -667,7 +667,7 @@ async fn test_staging_manifest_directory_with_format(flat_format: bool) {
         .handle_request(
             region_id,
             RegionRequest::EnterStaging(EnterStagingRequest {
-                requirements: store_api::region_request::RegionRequirements::empty(),
+                requirements: RegionRequirements::empty(),
                 partition_directive: StagingPartitionDirective::UpdatePartitionExpr("".to_string()),
             }),
         )
@@ -731,7 +731,7 @@ async fn test_staging_exit_success_with_manifests_with_format(flat_format: bool)
         .handle_request(
             region_id,
             RegionRequest::EnterStaging(EnterStagingRequest {
-                requirements: store_api::region_request::RegionRequirements::empty(),
+                requirements: RegionRequirements::empty(),
                 partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
                     partition_expr.clone(),
                 ),
@@ -1054,7 +1054,7 @@ async fn test_enter_staging_writes_partition_expr_change_action_with_format(flat
         .handle_request(
             region_id,
             RegionRequest::EnterStaging(EnterStagingRequest {
-                requirements: store_api::region_request::RegionRequirements::empty(),
+                requirements: RegionRequirements::empty(),
                 partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
                     partition_expr.clone(),
                 ),
@@ -1115,7 +1115,7 @@ async fn test_staging_exit_conflict_partition_expr_change_and_change_with_format
         .handle_request(
             region_id,
             RegionRequest::EnterStaging(EnterStagingRequest {
-                requirements: store_api::region_request::RegionRequirements::empty(),
+                requirements: RegionRequirements::empty(),
                 partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
                     partition_expr.clone(),
                 ),
@@ -1220,7 +1220,7 @@ async fn test_write_stall_on_enter_staging_with_format(flat_format: bool) {
             .handle_request(
                 region_id,
                 RegionRequest::EnterStaging(EnterStagingRequest {
-                    requirements: store_api::region_request::RegionRequirements::empty(),
+                    requirements: RegionRequirements::empty(),
                     partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
                         partition_expr.clone(),
                     ),
@@ -1285,7 +1285,7 @@ async fn test_demotion_before_enter_staging_result_clears_partition_info() {
             .handle_request(
                 region_id,
                 RegionRequest::EnterStaging(EnterStagingRequest {
-                    requirements: store_api::region_request::RegionRequirements::empty(),
+                    requirements: RegionRequirements::empty(),
                     partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
                         default_partition_expr(),
                     ),
@@ -1570,7 +1570,7 @@ async fn test_enter_staging_error(env: &mut TestEnv, flat_format: bool) {
         .handle_request(
             region_id,
             RegionRequest::EnterStaging(EnterStagingRequest {
-                requirements: store_api::region_request::RegionRequirements::empty(),
+                requirements: RegionRequirements::empty(),
                 partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
                     partition_expr.clone(),
                 ),
@@ -1613,7 +1613,7 @@ pub(crate) async fn enter_staging(engine: &MitoEngine, region_id: RegionId) {
         .handle_request(
             region_id,
             RegionRequest::EnterStaging(EnterStagingRequest {
-                requirements: store_api::region_request::RegionRequirements::empty(),
+                requirements: RegionRequirements::empty(),
                 partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
                     float_range_expr("field_0", 0., 100.).as_json_str().unwrap(),
                 ),
@@ -2412,7 +2412,7 @@ async fn test_stale_staging_edit_rejected_after_close_time_flush_fails() {
         .handle_request(
             region_id,
             RegionRequest::EnterStaging(EnterStagingRequest {
-                requirements: store_api::region_request::RegionRequirements::empty(),
+                requirements: RegionRequirements::empty(),
                 partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
                     float_range_expr("field_0", 0., 50.).as_json_str().unwrap(),
                 ),
