@@ -39,24 +39,21 @@ pub(crate) enum CompletionWait {
     Timeout,
 }
 
-/// Keeps one observer attached to a record's completion state.
+/// An observer of one record's completion state.
 ///
-/// A handle only observes settlement and cannot publish one. It is not
-/// `Clone`: multiple concurrent waiters share one handle by reference, or
-/// through an `Arc`. The handle retains the entry through
-/// `Arc<CompletionEntry>` but not the record or its payload charge.
+/// A handle is not `Clone`; concurrent waiters share one handle by reference or
+/// through an `Arc`.
 pub(crate) struct CompletionHandle {
     entry: Arc<CompletionEntry>,
 }
 
-/// The completion state shared by the queue owner and every observer of one
-/// record. The entry owns the completion and record-slot charge guards.
+/// The completion state of one record, shared by its owner and every observer.
 pub(crate) struct CompletionEntry {
     state: Mutex<Option<CompletionState>>,
     notify: Notify,
-    /// Holds the completion charge; released when the entry drops.
+    /// The retained completion charge.
     _completion_charge: ChargeGuard,
-    /// Holds the record-slot charge; released when the entry drops.
+    /// The retained record-slot charge.
     _record_slot: ChargeGuard,
     /// Runs once after an unsettled observation releases the state lock and
     /// before `observe` returns `None`. Tests use it to interleave a
@@ -65,12 +62,7 @@ pub(crate) struct CompletionEntry {
     after_observe_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
-/// The single terminal settlement and its publication instant, which observers
-/// use to classify the settlement against their completion deadline.
-///
-/// The settlement and instant are published together in the entry's state-lock
-/// critical section, making the instant the settlement's logical linearization
-/// point.
+/// The published settlement and its publication instant.
 #[derive(Debug, Clone, Copy)]
 struct CompletionState {
     settlement: FinalSettlement,
@@ -112,14 +104,9 @@ impl CompletionEntry {
 
     /// Publishes the single terminal state.
     ///
-    /// The settlement and its publication instant are written in the same
-    /// state-lock critical section, so publication time and state become visible
-    /// to waiters together; observers classify the settlement against their
-    /// completion deadline using this publication instant. The critical section
-    /// samples the clock only when no explicit instant is provided and replaces
-    /// one `Option` value; it allocates nothing and runs no user callback.
-    /// Notification happens after the lock is released, so a woken waiter can
-    /// take the lock in `observe` without waiting on the publishing thread.
+    /// When `settled_at` is `None`, the publication instant is sampled inside
+    /// the state-lock critical section. The critical section only replaces the
+    /// `Option` value; it allocates nothing and runs no user callback.
     fn store(
         &self,
         settlement: FinalSettlement,
@@ -159,11 +146,9 @@ impl CompletionEntry {
     /// while the caller should keep waiting.
     ///
     /// The state read and deadline check run in one state-lock critical
-    /// section. If a settlement is present, it is classified by the
-    /// publication instant stored with it. If none is present, the current-time
-    /// deadline check also happens under that lock; a settlement published
-    /// later records its own instant under the same lock and is classified by
-    /// that instant, not by this earlier check.
+    /// section. An unsettled observation that later races with publication is
+    /// classified by the settlement's recorded publication instant on the next
+    /// observation.
     fn observe(&self, completion_deadline: Instant) -> Option<CompletionWait> {
         let state = self.state.lock();
         if let Some(settled) = *state {
@@ -200,9 +185,7 @@ impl CompletionHandle {
     /// expires.
     ///
     /// Returns the [`CompletionWait`] result defined by the
-    /// [completion contract](crate::write_queue#completion). Waiting only
-    /// observes completion state: it does not settle, cancel or otherwise
-    /// change the entry's lifetime.
+    /// [completion contract](crate::write_queue#completion).
     pub(crate) async fn wait(&self, completion_deadline: Instant) -> CompletionWait {
         loop {
             let notified = self.entry.notify.notified();
@@ -481,6 +464,57 @@ mod tests {
             handle.wait(Instant::now() + Duration::from_secs(60)).await,
             CompletionWait::Settled(FinalSettlement::Applied)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wait_times_out_when_settlement_published_after_deadline_notifies_it() {
+        let time_to_deadline = Duration::from_secs(1);
+
+        // A settlement whose publication instant is exactly at the deadline is
+        // not timely, as is one whose publication instant is later. In both
+        // cases the wait is pending when time reaches the deadline, and
+        // publication wakes it through notification.
+        for settled_after_deadline in [Duration::ZERO, Duration::from_nanos(1)] {
+            let budget = MemoryBudget::new(u64::MAX, 4);
+            let (entry, handle) = completion_entry(&budget);
+            let deadline = Instant::now() + time_to_deadline;
+            let settled_at = deadline + settled_after_deadline;
+            let wake_flag = Arc::new(WakeFlag(AtomicBool::new(false)));
+            let waker = Waker::from(Arc::clone(&wake_flag));
+
+            let mut wait = Box::pin(handle.wait(deadline));
+            assert_eq!(poll_wait(wait.as_mut(), &waker), Poll::Pending);
+
+            tokio::time::advance(time_to_deadline).await;
+            // The first wake-up must come from the deadline timer.
+            assert!(
+                wake_flag.0.load(Ordering::SeqCst),
+                "deadline timer did not wake the waiter"
+            );
+            // Reset the flag so the subsequent wake-up is attributable only to
+            // the settlement notification.
+            wake_flag.0.store(false, Ordering::SeqCst);
+
+            // The publisher runs on another thread and uses `settle_at` to
+            // supply the logical publication instant. This checks deadline
+            // classification of that instant, not when the OS thread runs.
+            let publisher = std::thread::spawn(move || {
+                entry
+                    .settle_at(FinalSettlement::Applied, settled_at)
+                    .expect("entry is unpublished");
+            });
+            publisher.join().expect("publisher thread failed");
+            // The notification wakes the registered waiter even though it has
+            // not been polled since the deadline wake-up.
+            assert!(
+                wake_flag.0.load(Ordering::SeqCst),
+                "settlement notification did not wake the waiter"
+            );
+            assert_eq!(
+                poll_wait(wait.as_mut(), &waker),
+                Poll::Ready(CompletionWait::Timeout)
+            );
+        }
     }
 
     #[tokio::test]

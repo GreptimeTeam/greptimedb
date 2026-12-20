@@ -51,6 +51,13 @@
 //! settlement independently against its own completion deadline. The
 //! completion deadline is independent of the record's retry deadline.
 //!
+//! The settlement state is mutex-protected, and recording the settlement and
+//! its publication instant in one state-lock critical section is the
+//! publication's linearization point. A waiter registers for notification
+//! before observing the state. Publication notifies waiters only after
+//! releasing the state lock, so a woken waiter can observe the state without
+//! waiting for the publisher.
+//!
 //! A wait wakes to re-check the entry's settlement state; the notification is
 //! not the settlement result. Timing out or cancelling a wait only ends that
 //! wait operation and leaves the entry's settlement state unchanged for other
@@ -59,7 +66,8 @@
 //! The completion entry owns the completion charge and the record-slot charge
 //! passed when it is created, and releases them when its last owner is
 //! dropped. A retained [`CompletionHandle`](completion::CompletionHandle) keeps
-//! both accounted after the record itself is settled.
+//! both accounted after the record itself is settled. Waiting does not change
+//! this ownership or resource lifetime.
 //!
 //! # Memory accounting
 //!
