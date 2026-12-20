@@ -780,21 +780,20 @@ fn group_writes(
     else {
         return (None, separate_groups(writes));
     };
-    let keeps_order = starts.is_sorted();
+    let is_sorted = starts.is_sorted();
     let mut writes = starts
         .into_iter()
         .zip(writes)
         .enumerate()
         .collect::<Vec<_>>();
     writes.sort_by_key(|(_, (start, _))| *start);
+    let positions = (!is_sorted).then(|| writes.iter().map(|(position, _)| *position).collect());
 
     let enough_rows = enough_rows(small_rows);
-    let mut positions = Vec::with_capacity(writes.len());
     let mut groups = Vec::with_capacity(writes.len());
     // The partition, the rows and the bytes of the last group of mutations.
     let mut open: Option<(Timestamp, usize, usize)> = None;
-    for (position, (start, write)) in writes {
-        positions.push(position);
+    for (_, (start, write)) in writes {
         let kvs = match write {
             Write::Mutation(kvs) => kvs,
             Write::Bulk(part) => {
@@ -818,7 +817,7 @@ fn group_writes(
             open = Some((start, num_rows, num_bytes));
         }
     }
-    ((!keeps_order).then_some(positions), groups)
+    (positions, groups)
 }
 
 /// Estimates the size of a mutation from up to 8 of its rows, as one task does this for the whole
