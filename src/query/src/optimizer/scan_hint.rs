@@ -68,8 +68,9 @@ impl OptimizerRule for ScanHintRule {
 }
 
 /// Returns the scan under `[empty projection] -> filter -> [projection]`
-/// when the filter is a conjunction of `matches_term` calls or disjunctions
-/// of them, each possibly negated, with at least one positive conjunct. The projection under the filter may only hold
+/// when the filter is a conjunction of `matches_term` calls, negated calls,
+/// and disjunctions of calls, with at least one conjunct not negated. The
+/// projection under the filter may only hold
 /// columns and `lower(column)`, which common subexpression elimination
 /// extracts from several calls on one column. The engine and the physical
 /// rule check the exact shape of each call.
@@ -143,7 +144,7 @@ impl ScanHintRule {
 
     /// Limits metadata preparation to ungrouped `COUNT(*)` / `COUNT(ts)` /
     /// `MIN(ts)` / `MAX(ts)` aggregates directly over a scan, and `COUNT(*)`
-    /// over a `matches_term` conjunction on the scan (see
+    /// over `matches_term` filters on the scan (see
     /// [`scan_under_term_filter`]). The cloned provider keeps the hint local
     /// to this use-site. Other residual filters, joins, limits and computed
     /// projections are deliberately excluded.

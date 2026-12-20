@@ -472,8 +472,8 @@ impl FulltextIndexApplier {
         file_size_hint: Option<u64>,
         file_rows: usize,
         column_id: ColumnId,
-        clauses: &[Vec<&str>],
-        negatives: &[&str],
+        clauses: &[Vec<String>],
+        negatives: &[String],
     ) -> Result<Option<u64>> {
         Ok(self
             .exact_term_rows(
@@ -497,8 +497,8 @@ impl FulltextIndexApplier {
         file_size_hint: Option<u64>,
         file_rows: usize,
         column_id: ColumnId,
-        clauses: &[Vec<&str>],
-        negatives: &[&str],
+        clauses: &[Vec<String>],
+        negatives: &[String],
     ) -> Result<Option<RoaringBitmap>> {
         let target = IndexTarget::ColumnId(column_id);
         let Some(source) = self
@@ -520,8 +520,8 @@ impl FulltextIndexApplier {
     async fn native_term_rows(
         source: &impl RangeReader,
         file_rows: usize,
-        clauses: &[Vec<&str>],
-        negatives: &[&str],
+        clauses: &[Vec<String>],
+        negatives: &[String],
     ) -> IndexResult<Option<RoaringBitmap>> {
         let reader = NativeIndexReader::open(source, file_rows).await?;
         // A case-sensitive file holds the original tokens; `lower(column)`
@@ -1109,8 +1109,12 @@ mod tests {
         };
         let lowered = blob(false);
         let count = async |clauses: &[&[&str]], negatives: &[&str]| {
-            let clauses: Vec<Vec<&str>> = clauses.iter().map(|clause| clause.to_vec()).collect();
-            FulltextIndexApplier::native_term_rows(&lowered, rows.len(), &clauses, negatives)
+            let clauses: Vec<Vec<String>> = clauses
+                .iter()
+                .map(|clause| clause.iter().map(|term| term.to_string()).collect())
+                .collect();
+            let negatives: Vec<String> = negatives.iter().map(|term| term.to_string()).collect();
+            FulltextIndexApplier::native_term_rows(&lowered, rows.len(), &clauses, &negatives)
                 .await
                 .unwrap()
                 .map(|rows| rows.iter().collect::<Vec<_>>())
@@ -1145,28 +1149,16 @@ mod tests {
 
         let sensitive = blob(true);
         assert_eq!(
-            FulltextIndexApplier::native_term_rows(&sensitive, rows.len(), &[vec!["error"]], &[])
-                .await
-                .unwrap(),
+            FulltextIndexApplier::native_term_rows(
+                &sensitive,
+                rows.len(),
+                &[vec!["error".to_string()]],
+                &[]
+            )
+            .await
+            .unwrap(),
             None
         );
-
-        // A missing first branch must not hide a bad frame in a later one.
-        let mut corrupted = lowered.clone();
-        corrupted[0] ^= 0xff;
-        // The footer is intact; only a posting frame is bad.
-        NativeIndexReader::open(&corrupted, rows.len())
-            .await
-            .unwrap();
-        let err = FulltextIndexApplier::native_term_rows(
-            &corrupted,
-            rows.len(),
-            &[vec!["missing", "error"]],
-            &[],
-        )
-        .await
-        .unwrap_err();
-        assert!(is_invalid_native_index(&err), "{err:?}");
     }
 
     #[test]

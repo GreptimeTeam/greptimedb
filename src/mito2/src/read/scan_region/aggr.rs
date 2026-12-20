@@ -179,8 +179,6 @@ async fn count_term_rows(
         .column_by_name(&terms.column)?
         .column_id;
     let applier = input.fulltext_index_appliers.iter().flatten().next();
-    let clauses = terms.clauses();
-    let negatives: Vec<_> = terms.negatives.iter().map(String::as_str).collect();
     let counts: Vec<_> = futures::stream::iter(classification.exact.iter().copied())
         .map(|index| {
             let file = &input.files[index];
@@ -192,8 +190,8 @@ async fn count_term_rows(
                         Some(file.meta_ref().index_file_size()),
                         file.num_rows(),
                         column_id,
-                        &clauses,
-                        &negatives,
+                        &terms.clauses,
+                        &terms.negatives,
                     );
                     async move {
                         count.await.unwrap_or_else(|err| {
@@ -288,16 +286,14 @@ impl TermDecision {
     pub(crate) async fn rows(&self, file: &FileHandle) -> Option<Arc<RoaringBitmap>> {
         let cell = self.rows.get(&file.file_id().file_id())?;
         cell.get_or_init(|| async {
-            let clauses = self.terms.clauses();
-            let negatives: Vec<_> = self.terms.negatives.iter().map(String::as_str).collect();
             self.applier
                 .exact_term_rows(
                     file.index_id(),
                     Some(file.meta_ref().index_file_size()),
                     file.num_rows(),
                     self.column_id,
-                    &clauses,
-                    &negatives,
+                    &self.terms.clauses,
+                    &self.terms.negatives,
                 )
                 .await
                 .unwrap_or_else(|err| {
@@ -822,13 +818,6 @@ impl TermFormula {
         }
         Some(())
     }
-
-    fn clauses(&self) -> Vec<Vec<&str>> {
-        self.clauses
-            .iter()
-            .map(|clause| clause.iter().map(String::as_str).collect())
-            .collect()
-    }
 }
 
 /// A disjunction of term calls on one column, or its negation.
@@ -839,8 +828,9 @@ struct TermClause<'a> {
 }
 
 /// Parses `[NOT] (t1 OR t2 ...)` where each `t` is a [`term_call`] on the
-/// same column. A negated term inside a disjunction is rejected: the rows it
-/// matches include NULL text, which postings don't hold.
+/// same column. A negated term inside a disjunction is rejected: it would
+/// need the complement of a posting, which includes NULL rows that SQL `NOT`
+/// excludes.
 fn term_clause(expr: &Expr) -> Option<TermClause<'_>> {
     let (negated, expr) = match expr {
         Expr::Not(inner) => (true, inner.as_ref()),
@@ -1654,7 +1644,6 @@ mod tests {
             vec![term("k0", "")],
             vec![term("k0", "a"), term("k0", "a b")],
             vec![not(term("k0", "a").or(term("k0", "b")))],
-            // A negated term inside a disjunction matches NULL text.
             vec![term("k0", "a").or(not(term("k0", "b")))],
             vec![term("k0", "a").or(term("v0", "b"))],
             vec![term("k0", "a").or(col("k0").eq(lit("x")))],
