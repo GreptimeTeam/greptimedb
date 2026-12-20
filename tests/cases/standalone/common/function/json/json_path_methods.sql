@@ -19,6 +19,12 @@ SELECT ts,
        json_to_string(json_path_query_first(j, '$.values[last / 2]')) AS middle_item
 FROM json_path_samples ORDER BY ts;
 
+SELECT ts,
+       json_path_match(j, '$.baseline.boolean()', params) AS active,
+       json_to_string(json_path_query_array(j, '$.values[*] ? (@.string() starts with "1").string()')) AS starting_with_one,
+       json_to_string(json_path_query_first(j, '$delta.string()', params)) AS delta_text
+FROM json_path_samples ORDER BY ts;
+
 ADMIN FLUSH_TABLE('json_path_samples');
 
 SELECT ts,
@@ -32,6 +38,13 @@ FROM json_path_samples ORDER BY ts;
 SELECT ts,
        json_path_exists(j, '$.values[*] ? ((@.number() > 0) is unknown)', params) AS invalid_sample,
        json_path_match(j, '$.values.size() / $.baseline > 0', params) AS positive_ratio
+FROM json_path_samples ORDER BY ts;
+
+-- Boolean and string methods accept typed and unexpanded scalars.
+SELECT ts,
+       json_path_match(j, '$.baseline.boolean()', params) AS active,
+       json_to_string(json_path_query_array(j, '$.values[*] ? (@.string() starts with "1").string()')) AS starting_with_one,
+       json_to_string(json_path_query_first(j, '$delta.string()', params)) AS delta_text
 FROM json_path_samples ORDER BY ts;
 
 DROP TABLE json_path_samples;
@@ -55,6 +68,14 @@ SELECT json_to_string(json_path_query_first(
 SELECT json_path_exists(parse_json('[1,"bad"]'), '$[*].integer()', parse_json('{}')) AS found,
        json_path_match(parse_json('[1,"bad"]'), 'strict exists($[*].integer())', parse_json('{}')) AS strict_result,
        json_path_exists(parse_json('[1]'), '$[0,1/0]', parse_json('{}')) AS first_bound;
+
+SELECT json_to_string(json_path_query_array(parse_json('["y","TR","off",0,2,false]'), '$.boolean()')) AS flags,
+       json_to_string(json_path_query_array(parse_json('["yes","o",null,"2",-1]'), '$[*] ? ((@.boolean() == true) is unknown)')) AS invalid_flags,
+       json_to_string(json_path_query_first(parse_json('9007199254740993'), '($/2).string()')) AS exact_text;
+
+SELECT json_path_query_first(parse_json('"o"'), '$.boolean()');
+
+SELECT json_path_query_first(parse_json('null'), '$.string()');
 
 SELECT json_path_query_first(parse_json('1'), 'strict $.size()');
 

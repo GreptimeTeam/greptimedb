@@ -13,7 +13,7 @@
 // limitations under the License.
 
 mod access;
-mod numeric;
+mod item;
 mod parser;
 mod predicate;
 
@@ -33,7 +33,7 @@ use regex::Regex;
 use snafu::Snafu;
 
 use crate::function::Function;
-use crate::scalars::json::json_path_query::numeric::{Method, Operator};
+use crate::scalars::json::json_path_query::item::{Method, Operator};
 
 /// Consumes an ordered SQL/JSON item sequence without converting items to SQL scalars.
 #[derive(Debug, Clone, Copy)]
@@ -311,7 +311,7 @@ enum PathError {
     #[snafu(display("{reason}"))]
     Structural { reason: String },
     #[snafu(display("{reason}"))]
-    Numeric { reason: &'static str },
+    Item { reason: &'static str },
     #[snafu(display("{reason}"))]
     Parameters { reason: String },
     #[snafu(display("expected a single Boolean result"))]
@@ -937,6 +937,104 @@ mod tests {
             assert_eq!(
                 query(doc, path, JsonPathQuery::Array).as_deref(),
                 Some(expected),
+                "{doc} {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_scalar_conversions() {
+        for (doc, path, expected) in [
+            (
+                r#"[true,false,0,1,-2,2147483647,-2147483648]"#,
+                "$.boolean()",
+                "[true,false,false,true,true,true,true]",
+            ),
+            (
+                r#"["t","Tr","TRU","true","Y","ye","YES","on","1"]"#,
+                "$.boolean()",
+                "[true,true,true,true,true,true,true,true,true]",
+            ),
+            (
+                r#"["F","fa","FAL","fals","false","n","no","of","OFF","0"]"#,
+                "$.boolean()",
+                "[false,false,false,false,false,false,false,false,false,false]",
+            ),
+            (
+                r#"["no",0,true,"YES",null,{},"unknown"]"#,
+                "$[*] ? (@.boolean() == true)",
+                r#"[true,"YES"]"#,
+            ),
+            (
+                r#"[true,2.5,-42,"abc","a\nb"]"#,
+                "$.string()",
+                r#"["true","2.5","-42","abc","a\nb"]"#,
+            ),
+            (
+                "9007199254740993",
+                "($/2).string()",
+                r#"["4503599627370496.5"]"#,
+            ),
+            (r#"["yes","bad"]"#, "exists($.boolean())", "[true]"),
+            (
+                r#"["yes","bad"]"#,
+                "strict exists($[*].boolean())",
+                "[null]",
+            ),
+            (
+                r#"[1,false,null,{}]"#,
+                "$[*] ? ((@.string() == \"x\") is unknown)",
+                "[null,{}]",
+            ),
+            (
+                r#"{"boolean":"OFF"}"#,
+                "$.boolean.boolean().string()",
+                r#"["false"]"#,
+            ),
+        ] {
+            assert_eq!(
+                query(doc, path, JsonPathQuery::Array).as_deref(),
+                Some(expected),
+                "{doc} {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_invalid_scalar_conversions() {
+        for doc in [
+            r#""o""#,
+            r#"" t ""#,
+            r#""2""#,
+            r#""""#,
+            "1.5",
+            "2147483648",
+            "-2147483649",
+            "null",
+            "{}",
+            "[[true]]",
+        ] {
+            assert_eq!(
+                query(doc, "exists($.boolean())", JsonPathQuery::Array).as_deref(),
+                Some("[null]"),
+                "{doc}"
+            );
+        }
+        for (doc, path) in [
+            ("[true]", "strict $.boolean()"),
+            ("[1]", "strict $.string()"),
+            ("null", "$.string()"),
+            ("{}", "$.string()"),
+            (r#"["yes","bad"]"#, "$.boolean()"),
+        ] {
+            let doc = doc.parse::<OwnedJsonb>().unwrap();
+            assert!(
+                matches!(
+                    QueryPath::parse(path)
+                        .unwrap()
+                        .query(doc.as_raw(), None, JsonPathQuery::First),
+                    Err(PathError::Item { .. })
+                ),
                 "{doc} {path}"
             );
         }

@@ -25,6 +25,8 @@ use crate::scalars::json::json_path_query::{
 pub(crate) enum Method {
     Type,
     Size,
+    Boolean,
+    String,
     Abs,
     Ceiling,
     Floor,
@@ -45,10 +47,10 @@ pub(crate) enum Operator {
     Remainder,
 }
 
-const INVALID_NUMBER: PathError = PathError::Numeric {
+const INVALID_NUMBER: PathError = PathError::Item {
     reason: "expected a finite number in decimal range",
 };
-const OVERFLOW: PathError = PathError::Numeric {
+const OVERFLOW: PathError = PathError::Item {
     reason: "numeric result out of range",
 };
 
@@ -148,7 +150,7 @@ impl Evaluation<'_> {
                 Operator::Subtract => result.checked_sub(right),
                 Operator::Multiply => result.checked_mul(right),
                 Operator::Divide | Operator::Remainder if right.is_zero() => {
-                    return Err(PathError::Numeric {
+                    return Err(PathError::Item {
                         reason: "division by zero",
                     });
                 }
@@ -163,7 +165,7 @@ impl Evaluation<'_> {
     fn single_number(&mut self, expr: &Expression, scope: Scope<'_>) -> EvalResult<Decimal> {
         let items = self.operands(expr, scope)?;
         let [item] = items.as_slice() else {
-            return Err(PathError::Numeric {
+            return Err(PathError::Item {
                 reason: "arithmetic requires a single numeric operand",
             });
         };
@@ -173,7 +175,7 @@ impl Evaluation<'_> {
             .ok_or(INVALID_NUMBER)
     }
 
-    /// Unlike numeric methods, type and size inspect the input itself in both modes.
+    /// Unlike conversion methods, type and size inspect the input itself in both modes.
     pub(crate) fn method(
         &mut self,
         method: Method,
@@ -214,10 +216,54 @@ impl Evaluation<'_> {
     }
 }
 
+/// PostgreSQL accepts unambiguous prefixes, but not `o` (on/off) or
+/// surrounding whitespace in a JSON string.
+fn boolean_text(text: &str) -> Option<bool> {
+    if text.len() > 5 {
+        return None;
+    }
+    match text.to_ascii_lowercase().as_str() {
+        "true" | "tru" | "tr" | "t" | "yes" | "ye" | "y" | "on" | "1" => Some(true),
+        "false" | "fals" | "fal" | "fa" | "f" | "no" | "n" | "off" | "of" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 impl Method {
     fn convert(self, item: RawJsonb<'_>) -> EvalResult<OwnedJsonb> {
         let number = item.as_number()?;
         let converted = match self {
+            Self::Boolean => {
+                // PostgreSQL parses the numeric spelling as int4, without the
+                // rounding performed by .integer(). Strings use Boolean syntax.
+                let value = if let Some(b) = item.as_bool()? {
+                    Some(b)
+                } else if let Some(n) = number {
+                    n.to_string().parse::<i32>().ok().map(|v| v != 0)
+                } else {
+                    item.as_str()?.and_then(|s| boolean_text(&s))
+                }
+                .ok_or(PathError::Item {
+                    reason: "invalid input for boolean()",
+                })?;
+                return Ok(jsonb::to_owned_jsonb(&value)?);
+            }
+            Self::String => {
+                if item.is_string()? {
+                    return Ok(item.to_owned());
+                }
+                // Format the number directly; serde_json rounds binary decimals via f64.
+                let text = if let Some(n) = number {
+                    n.to_string()
+                } else if let Some(b) = item.as_bool()? {
+                    b.to_string()
+                } else {
+                    return Err(PathError::Item {
+                        reason: "string() requires a string, Boolean or number",
+                    });
+                };
+                return Ok(Value::from(text.as_str()).to_vec().into());
+            }
             Self::Integer | Self::Bigint => {
                 // PostgreSQL rounds numeric inputs, but strings must be integer syntax.
                 let n = if let Some(n) = number {
@@ -225,7 +271,7 @@ impl Method {
                 } else {
                     item.as_str()?.and_then(|s| s.trim().parse::<i64>().ok())
                 }
-                .ok_or(PathError::Numeric {
+                .ok_or(PathError::Item {
                     reason: "invalid or out-of-range integer",
                 })?;
                 if matches!(self, Self::Integer) && i32::try_from(n).is_err() {

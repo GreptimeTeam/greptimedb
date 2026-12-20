@@ -33,6 +33,22 @@ FROM json_path_samples ORDER BY ts;
 | 1970-01-01T00:00:00.005 |   |                                                       |          |             |
 +-------------------------+---+-------------------------------------------------------+----------+-------------+
 
+SELECT ts,
+       json_path_match(j, '$.baseline.boolean()', params) AS active,
+       json_to_string(json_path_query_array(j, '$.values[*] ? (@.string() starts with "1").string()')) AS starting_with_one,
+       json_to_string(json_path_query_first(j, '$delta.string()', params)) AS delta_text
+FROM json_path_samples ORDER BY ts;
+
++-------------------------+--------+-------------------+------------+
+| ts                      | active | starting_with_one | delta_text |
++-------------------------+--------+-------------------+------------+
+| 1970-01-01T00:00:00.001 | true   | ["10","12","15"]  | "3"        |
+| 1970-01-01T00:00:00.002 | true   | []                | "1"        |
+| 1970-01-01T00:00:00.003 | false  | []                | "1"        |
+| 1970-01-01T00:00:00.004 | true   | []                | "1"        |
+| 1970-01-01T00:00:00.005 |        |                   |            |
++-------------------------+--------+-------------------+------------+
+
 ADMIN FLUSH_TABLE('json_path_samples');
 
 +----------------------------------------+
@@ -73,6 +89,23 @@ FROM json_path_samples ORDER BY ts;
 | 1970-01-01T00:00:00.004 | false          |                |
 | 1970-01-01T00:00:00.005 |                |                |
 +-------------------------+----------------+----------------+
+
+-- Boolean and string methods accept typed and unexpanded scalars.
+SELECT ts,
+       json_path_match(j, '$.baseline.boolean()', params) AS active,
+       json_to_string(json_path_query_array(j, '$.values[*] ? (@.string() starts with "1").string()')) AS starting_with_one,
+       json_to_string(json_path_query_first(j, '$delta.string()', params)) AS delta_text
+FROM json_path_samples ORDER BY ts;
+
++-------------------------+--------+-------------------+------------+
+| ts                      | active | starting_with_one | delta_text |
++-------------------------+--------+-------------------+------------+
+| 1970-01-01T00:00:00.001 | true   | ["10","12","15"]  | "3"        |
+| 1970-01-01T00:00:00.002 | true   | []                | "1"        |
+| 1970-01-01T00:00:00.003 | false  | []                | "1"        |
+| 1970-01-01T00:00:00.004 | true   | []                | "1"        |
+| 1970-01-01T00:00:00.005 |        |                   |            |
++-------------------------+--------+-------------------+------------+
 
 DROP TABLE json_path_samples;
 
@@ -121,6 +154,24 @@ SELECT json_path_exists(parse_json('[1,"bad"]'), '$[*].integer()', parse_json('{
 +-------+---------------+-------------+
 | true  |               | true        |
 +-------+---------------+-------------+
+
+SELECT json_to_string(json_path_query_array(parse_json('["y","TR","off",0,2,false]'), '$.boolean()')) AS flags,
+       json_to_string(json_path_query_array(parse_json('["yes","o",null,"2",-1]'), '$[*] ? ((@.boolean() == true) is unknown)')) AS invalid_flags,
+       json_to_string(json_path_query_first(parse_json('9007199254740993'), '($/2).string()')) AS exact_text;
+
++------------------------------------+----------------+----------------------+
+| flags                              | invalid_flags  | exact_text           |
++------------------------------------+----------------+----------------------+
+| [true,true,false,false,true,false] | ["o",null,"2"] | "4503599627370496.5" |
++------------------------------------+----------------+----------------------+
+
+SELECT json_path_query_first(parse_json('"o"'), '$.boolean()');
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "$.boolean()": invalid input for boolean()
+
+SELECT json_path_query_first(parse_json('null'), '$.string()');
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "$.string()": string() requires a string, Boolean or number
 
 SELECT json_path_query_first(parse_json('1'), 'strict $.size()');
 

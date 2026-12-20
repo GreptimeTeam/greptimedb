@@ -17,7 +17,7 @@ use arrow::datatypes::Decimal128Type;
 use datafusion_common::{Result, exec_datafusion_err, exec_err};
 use regex::RegexBuilder;
 
-use crate::scalars::json::json_path_query::numeric::{self, Method, Operator};
+use crate::scalars::json::json_path_query::item::{self, Method, Operator};
 use crate::scalars::json::json_path_query::{
     Accessor, Comparison, Expression, Index, Levels, Predicate, QueryPath, Source, Subscript,
 };
@@ -273,7 +273,7 @@ impl Parser<'_> {
         {
             let token = self.number_token();
             Expression::Literal(
-                numeric::literal(token)
+                item::literal(token)
                     .ok_or_else(|| exec_datafusion_err!("invalid numeric literal"))?,
             )
         } else {
@@ -341,6 +341,8 @@ impl Parser<'_> {
         Ok(match name.to_ascii_lowercase().as_str() {
             "type" => Method::Type,
             "size" => Method::Size,
+            "boolean" => Method::Boolean,
+            "string" => Method::String,
             "floor" => Method::Floor,
             "ceiling" => Method::Ceiling,
             "abs" => Method::Abs,

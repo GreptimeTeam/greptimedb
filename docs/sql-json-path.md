@@ -99,11 +99,24 @@ In lax mode `exists(path)` and the three-argument `json_path_exists` stop after 
 
 Arithmetic uses the workspace's `rust_decimal` with checked operations, a 96-bit coefficient and up to 28 fractional digits, not PostgreSQL's arbitrary-precision `numeric`. Inexact operations such as division can round differently. Stored floats enter arithmetic through their shortest round-tripping decimal representation. Results use existing binary JSON numbers; trailing decimal zeroes are not preserved. The existing `json_to_string` serializer converts decimals to `f64`, which can lose precision: `9007199254740993 / 2` is exactly `4503599627370496.5` in binary JSON but displays as `4503599627370497.0`. Pass the binary result directly into subsequent queries. No global precision feature is enabled.
 
+## Sixth milestone: Boolean and string conversions
+
+- `.boolean()` accepts Booleans, signed 32-bit integer spellings (zero is false), and case-insensitive Boolean strings. Strings accept `true`, `false`, `yes`, `no`, `on`, `off`, their unambiguous prefixes, and `1` or `0`. `"o"`, `" true "` and `"2"` are invalid. Unlike `.integer()`, the method does not round fractions.
+- `.string()` preserves strings and formats Booleans and numbers as JSON strings. It does not serialize objects, arrays or JSON null. It formats binary decimals directly, so `($/2).string()` on `9007199254740993` returns `"4503599627370496.5"`. The spelling is based on the stored number, not necessarily the original text. Scale and exponent notation may differ from PostgreSQL, which can also affect `.boolean()` on whole-valued decimals.
+- Both methods unwrap one array level in lax mode. Conversion errors become unknown inside predicates, just like numeric errors.
+
+```sql
+SELECT json_to_string(json_path_query_array(
+    parse_json('["yes", 0, true, "bad", null]'), '$[*] ? (@.boolean() == true).string()'
+)); -- ["yes","true"]
+```
+
 ## Follow-up milestones
 
-1. Add Boolean, string and object methods. Treat timezone-dependent date/time conversions separately from immutable functions. Add optional `silent`, and plan `@?` and `@@` with PostgreSQL's operator-specific error suppression.
-2. Add the set-returning `json_path_query` using row expansion, not a scalar array alias. Address SQL-standard `JSON_EXISTS`, `JSON_VALUE`, `JSON_QUERY` and `JSON_TABLE` separately: they need SQL grammar, `PASSING`, result coercion, wrappers and `ON EMPTY`/`ON ERROR` policies.
-3. Benchmark and optimize exact paths, streaming first-match evaluation where safe, and typed projection plus remainder lookup. Check projection pruning, mixed `json_get` expressions and distributed execution before enabling pushdown.
+1. Add optional `silent` as a fourth argument, then plan `@?` and `@@` with PostgreSQL's operator-specific error suppression. Preserve the completed prefix, not just the error: on `[1,"bad",2]`, PostgreSQL 18.7 with `strict $[*].number()` and `silent => true` returns `[1]` for the array query, `1` for first and SQL `NULL` for existence. This requires ordered evaluation through the final step before visiting the next item. Invalid variables, syntax and resource limits must still fail.
+2. Add `.keyvalue()` after defining object identity across duplicate selections and generated objects. On `[{"x":1},{"x":1}]`, `$[1,0,1].keyvalue().id` must repeat the first ID in the third position and use a different second ID. PostgreSQL uses storage-specific offsets; content equality alone cannot distinguish identical siblings. Treat timezone-dependent date/time conversions separately from immutable functions.
+3. Add the set-returning `json_path_query` using row expansion, not a scalar array alias. Address SQL-standard `JSON_EXISTS`, `JSON_VALUE`, `JSON_QUERY` and `JSON_TABLE` separately: they need SQL grammar, `PASSING`, result coercion, wrappers and `ON EMPTY`/`ON ERROR` policies.
+4. Benchmark and optimize exact paths, streaming first-match evaluation where safe, and typed projection plus remainder lookup. Check projection pruning, mixed `json_get` expressions and distributed execution before enabling pushdown.
 
 ## Verification
 

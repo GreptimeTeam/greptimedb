@@ -17,7 +17,7 @@ use jsonb::{OwnedJsonb, RawJsonb};
 
 use crate::scalars::json::json_path_query::{
     Accessor, Comparison, EvalResult, Evaluation, Expression, PathError, Predicate, Scope, Source,
-    numeric,
+    item,
 };
 
 // None is SQL/JSON unknown. Only a top-level predicate materializes it as JSON null.
@@ -27,9 +27,9 @@ impl Evaluation<'_> {
     pub(crate) fn test(&mut self, predicate: &Predicate, scope: Scope<'_>) -> EvalResult<Truth> {
         self.charge(1)?;
         match self.test_inner(predicate, scope) {
-            // Structural and numeric errors are unknown at the innermost predicate.
+            // Structural, arithmetic and conversion errors become unknown here.
             // Invalid parameters, evaluation limits and corrupt data still fail.
-            Err(PathError::Structural { .. } | PathError::Numeric { .. }) => Ok(None),
+            Err(PathError::Structural { .. } | PathError::Item { .. }) => Ok(None),
             result => result,
         }
     }
@@ -102,7 +102,7 @@ impl Evaluation<'_> {
             Source::Computed(inner) => {
                 if let Expression::Unary { negative, operand } = inner.as_ref() {
                     for mut item in self.operands(operand, scope)? {
-                        numeric::sign(&mut item, *negative)?;
+                        item::sign(&mut item, *negative)?;
                         if self.probe(item, steps, scope)? {
                             return Ok(true);
                         }
