@@ -37,6 +37,7 @@ use datafusion_common::{DataFusionError, TableReference};
 use datafusion_expr::{Extension, LogicalPlan, UserDefinedLogicalNode};
 use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr};
 use datatypes::prelude::ConcreteDataType;
+use datatypes::series::frame::SeriesIdentityEncoding;
 use datatypes::value::Value;
 use partition::expr::{Operand, PartitionExpr, RestrictedOp};
 use partition::function::IcebergHash;
@@ -165,6 +166,7 @@ struct RegionReadPlan {
     regions: Vec<RegionId>,
     series_disjoint: bool,
     route_layout: RouteLayout,
+    raw_identity: Option<SeriesIdentityEncoding>,
 }
 
 /// The partition layout captured by a scan's table metadata, including physical
@@ -317,16 +319,8 @@ impl ExtensionPlanner for DistExtensionPlanner {
         // slot at execution time, encodes the bound join once and ships it to the regions.
         if let Some(broadcast_join) = node.as_any().downcast_ref::<MaterializeBroadcastJoin>() {
             let remote_input = broadcast_join.remote_input();
-            // `MaterializedInput` is a leaf, so the probe fragment is the only scan of the
-            // template: routing and pruning only look at the probe side, because a plan with two
-            // inputs clears the extracted predicates.
-            //
-            // The plan to route with is the probe's merge scan input, not the fragment the
-            // regions run: the fragment carries the shell of the probe side, whose predicates
-            // name the columns of the boundary (a filter on a renamed partition column, for
-            // instance), while pruning matches bare column names against the physical table and
-            // would keep the wrong regions. An ordinary `MergeScan` of the same side routes on
-            // exactly this plan, so the broadcast stage keeps the same region set.
+            // Route on the same input as the probe's ordinary `MergeScan`. The join template
+            // has two inputs, and the probe fragment may carry extra filters above the scan.
             let routing_plan = broadcast_join.probe_routing();
             let Some(table_name) = Self::extract_full_table_name(routing_plan)? else {
                 return Err(DataFusionError::Plan(
@@ -427,6 +421,10 @@ impl ExtensionPlanner for DistExtensionPlanner {
 
         // TODO(ruihang): generate different execution plans for different variant merge operation
         let schema = merge_scan.schema().as_arrow();
+        let raw_schema = route_plan
+            .raw_identity
+            .map(|identity| identity.declare(Arc::new(schema.clone())));
+        let schema = raw_schema.as_deref().unwrap_or(schema);
         let session_state = session
             .as_any()
             .downcast_ref::<SessionState>()
@@ -744,7 +742,39 @@ impl DistExtensionPlanner {
                 )
                 .await
             };
+        // Logical metric tables inherit the identity layout of their physical data region.
+        let raw_identity = if matches!(logical_plan, LogicalPlan::Extension(extension)
+            if extension.node.as_any().is::<promql::extension_plan::RawSeriesSource>())
+        {
+            let physical = if physical_table_id == table_info.table_id() {
+                table_info
+            } else {
+                self.catalog_manager
+                    .table_info_by_id(physical_table_id)
+                    .await
+                    .context(CatalogSnafu)?
+                    .with_context(|| TableNotFoundSnafu {
+                        table: physical_table_id.to_string(),
+                    })?
+            };
+            Some(
+                if physical
+                    .meta
+                    .options
+                    .extra_options
+                    .get(store_api::mito_engine_options::SST_FORMAT_KEY)
+                    .is_some_and(|format| format == "narthex")
+                {
+                    SeriesIdentityEncoding::MetricId
+                } else {
+                    SeriesIdentityEncoding::PrimaryKey
+                },
+            )
+        } else {
+            None
+        };
         Ok(RegionReadPlan {
+            raw_identity,
             regions,
             series_disjoint,
             route_layout,
@@ -1310,6 +1340,7 @@ mod tests {
                 physical_partition_keys,
                 table_route,
                 stale_partition_cache,
+                None,
             )
             .await;
         (planner, filtered_probe_plan(table_source), table_name)
@@ -1348,6 +1379,7 @@ mod tests {
             physical_partition_keys,
             TableRouteValue::physical(routes),
             None,
+            None,
         )
         .await
     }
@@ -1357,13 +1389,21 @@ mod tests {
         physical_partition_keys: Vec<usize>,
         table_route: TableRouteValue,
         stale_partition_cache: Option<PhysicalPartitionInfo>,
+        format: Option<&str>,
     ) -> (DistExtensionPlanner, Arc<DefaultTableSource>, TableName) {
-        let physical_info = table_info(
+        let mut physical_info = table_info(
             PHYSICAL_TABLE_ID,
             "physical",
             &["host", "rack", DATA_SCHEMA_TABLE_ID_COLUMN_NAME],
             physical_partition_keys,
         );
+        if let Some(format) = format {
+            physical_info
+                .meta
+                .options
+                .extra_options
+                .insert("sst_format".into(), format.into());
+        }
         let logical_partition_keys = physical_info
             .meta
             .partition_column_names()
@@ -1495,6 +1535,107 @@ mod tests {
                     .and(partition_col("rack").gt_eq(Value::String("n".into()))),
             ),
         ]
+    }
+
+    #[tokio::test]
+    async fn raw_identity_uses_physical_table_format() {
+        use datatypes::series::frame::SeriesIdentityEncoding;
+        use promql::extension_plan::RawSeriesSource;
+        for (format, expected) in [
+            (None, SeriesIdentityEncoding::PrimaryKey),
+            (Some("narthex"), SeriesIdentityEncoding::MetricId),
+        ] {
+            let (planner, source, name) = planner_and_source_for_routes_with_partition_cache(
+                &["host"],
+                vec![0],
+                TableRouteValue::physical(vec![region_route(1, None)]),
+                None,
+                format,
+            )
+            .await;
+            let raw = RawSeriesSource::try_new(
+                Arc::from("logical"),
+                vec!["host".into()],
+                vec!["value".into()],
+                filtered_probe_plan(source),
+            )
+            .unwrap();
+            let plan = LogicalPlan::Extension(datafusion_expr::Extension {
+                node: Arc::new(raw),
+            });
+            let route = planner.get_region_plan(&name, &plan).await.unwrap();
+            assert_eq!(route.raw_identity, Some(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn range_pruning_ignores_filters_above_projection_or_limit() {
+        let (planner, source, table_name) = planner_and_source(
+            &["host", "rack"],
+            vec![0, 1],
+            physical_partition_expressions(),
+        )
+        .await;
+        let scan = LogicalPlanBuilder::scan("logical", source, None).unwrap();
+        let renamed = scan
+            .clone()
+            .project(vec![df_col("rack").alias("host")])
+            .unwrap();
+        let limited = scan.limit(0, Some(1)).unwrap();
+
+        for input in [renamed, limited] {
+            let plan = input
+                .filter(df_col("host").eq(lit("zzz")))
+                .unwrap()
+                .build()
+                .unwrap();
+            let (regions, _) = planner.get_regions(&table_name, &plan).await.unwrap();
+            assert_all_logical_regions(regions);
+        }
+    }
+
+    #[tokio::test]
+    async fn range_pruning_keeps_inner_filter_below_projection_and_limit() {
+        let (planner, source, table_name) = planner_and_source(
+            &["host", "rack"],
+            vec![0, 1],
+            physical_partition_expressions(),
+        )
+        .await;
+        // Only the inner host = 'a' constrains the partition key. The outer host is rack.
+        let plan = LogicalPlanBuilder::from(filtered_probe_plan(source))
+            .project(vec![df_col("rack").alias("host")])
+            .unwrap()
+            .limit(0, Some(1))
+            .unwrap()
+            .filter(df_col("host").eq(lit("zzz")))
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let (regions, _) = planner.get_regions(&table_name, &plan).await.unwrap();
+        assert_eq!(regions, vec![RegionId::new(LOGICAL_TABLE_ID, 1)]);
+    }
+
+    #[tokio::test]
+    async fn range_pruning_keeps_scan_filters_below_fetch() {
+        let (planner, source, table_name) =
+            planner_and_source(&["host"], vec![0, 1], physical_partition_expressions()).await;
+        let plan = LogicalPlanBuilder::scan_with_filters_fetch(
+            "logical",
+            source,
+            None,
+            vec![df_col("host").eq(lit("a"))],
+            Some(1),
+        )
+        .unwrap()
+        .filter(df_col("host").eq(lit("zzz")))
+        .unwrap()
+        .build()
+        .unwrap();
+
+        let (regions, _) = planner.get_regions(&table_name, &plan).await.unwrap();
+        assert_eq!(regions, vec![RegionId::new(LOGICAL_TABLE_ID, 1)]);
     }
 
     #[tokio::test]
@@ -2034,13 +2175,8 @@ mod tests {
         assert_eq!(vec![RegionId::new(LOGICAL_TABLE_ID, 1)], regions);
     }
 
-    /// The shell of the probe fragment must not select the regions. The fragment is what the
-    /// regions run, so its predicates are written against the columns of the boundary: a filter
-    /// on a renamed partition column (`host` here, the boundary's `k` of the review, carrying the
-    /// data of the fixture's `rack`) is matched by bare name against the physical table, which
-    /// reads two of the three regions and silently drops the rows of the third. An ordinary
-    /// `MergeScan` of the same side routes on its own input, so the broadcast stage routes on the
-    /// probe's merge scan input and keeps the same, full region set.
+    /// The broadcast stage must route on the probe's original merge scan input even when
+    /// the fragment sent to the regions carries an additional selective filter.
     #[tokio::test]
     async fn broadcast_region_pruning_ignores_the_probe_shell() {
         let (planner, table_source, table_name) = planner_and_source(
@@ -2055,12 +2191,11 @@ mod tests {
                 .unwrap()
                 .build()
                 .unwrap();
-        // The fragment the regions run: the shell of the probe side above the scan, renaming
-        // `rack` to the partition column `host` and filtering on the alias.
+        // Filter on the original column so the fragment alone still prunes a region.
         let probe = LogicalPlanBuilder::from(routing_plan.clone())
-            .project(vec![df_col("rack").alias("host")])
-            .unwrap()
             .filter(df_col("host").eq(lit("zzz")))
+            .unwrap()
+            .project(vec![df_col("rack").alias("host")])
             .unwrap()
             .build()
             .unwrap();

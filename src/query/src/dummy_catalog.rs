@@ -636,7 +636,7 @@ pub type TableProviderFactoryRef = Arc<dyn TableProviderFactory>;
 
 /// A dummy catalog manager that always returns empty results.
 ///
-/// Used to fill the arg of `QueryEngineFactory::new_with_plugins` in datanode.
+/// Used to fill the arg of `QueryEngineFactory::try_new_with_plugins` in datanode.
 pub struct DummyCatalogManager;
 
 impl DummyCatalogManager {

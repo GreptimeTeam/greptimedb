@@ -23,14 +23,15 @@ use parquet::arrow::ArrowWriter;
 use parquet::arrow::async_writer::AsyncFileWriter;
 use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::errors::ParquetError;
-use parquet::file::properties::WriterProperties;
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 use snafu::{IntoError, ResultExt, ensure};
 use tokio_util::sync::CancellationToken;
 
-use crate::DEFAULT_WRITE_BUFFER_SIZE;
 use crate::error::{self, Result};
-use crate::packed_writer::{PackedTableWriter, upload_retained_bytes};
+use crate::packed_writer::{
+    PackedTableWriter, max_retained_bytes, split_chunks, upload_chunk_bytes, upload_retained_bytes,
+};
 
 /// Destination creation policy; conditional failures never authorize path deletion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +41,11 @@ pub enum ParquetCreationPolicy {
 }
 
 /// Limits for one Parquet file. Flush thresholds are not hard memory caps.
+///
+/// The writer keeps the statistics and page indexes of all row groups until the file is
+/// finished. A file with limits has statistics only for numbers and times, so that this
+/// memory depends on the number of pages and not on the values. Truncated statistics do
+/// not ensure that, since Parquet keeps a largest value that it cannot shorten.
 #[derive(Clone, Copy, Debug)]
 pub struct ParquetWriterLimits {
     /// Maximum rows in a row group.
@@ -90,7 +96,7 @@ impl ParquetFileWriter {
         limits: Option<ParquetWriterLimits>,
         creation: ParquetCreationPolicy,
     ) -> Result<Self> {
-        let encoder = build_encoder(schema, limits, path)?;
+        let encoder = build_encoder(schema, limits, FloatEncoding::Dictionary, path)?;
         Ok(Self {
             encoder: Some(encoder),
             output: ParquetOutput::open(store, path, concurrency, creation).await?,
@@ -106,7 +112,12 @@ impl ParquetFileWriter {
         packed: PackedTableWriter,
     ) -> Result<Self> {
         Ok(Self {
-            encoder: Some(build_encoder(schema, limits, packed.path())?),
+            encoder: Some(build_encoder(
+                schema,
+                limits,
+                FloatEncoding::Dictionary,
+                packed.path(),
+            )?),
             output: ParquetOutput::packed(packed),
             rows: 0,
             limits,
@@ -224,7 +235,7 @@ impl ParquetOutput {
         let writer = store
             .writer_with(path)
             .concurrent(concurrency)
-            .chunk(DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize)
+            .chunk(upload_chunk_bytes(&store))
             .if_not_exists(creation == ParquetCreationPolicy::IfNotExists)
             .await
             .context(error::WriteObjectSnafu { path })?;
@@ -260,8 +271,16 @@ impl ParquetOutput {
                 store,
                 self.creation == ParquetCreationPolicy::IfNotExists,
                 self.written,
-                DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize,
+                upload_chunk_bytes(store),
             ),
+        }
+    }
+
+    /// Returns the most bytes that [`Self::buffered_bytes`] reports from now on.
+    pub(crate) fn max_retained_bytes(&self) -> usize {
+        match &self.sink {
+            ParquetSink::Packed(packed) => packed.max_retained_bytes(),
+            ParquetSink::Object { store, .. } => max_retained_bytes(store),
         }
     }
 
@@ -269,12 +288,17 @@ impl ParquetOutput {
         let len = bytes.len() as u64;
         match &mut self.sink {
             ParquetSink::Packed(packed) => packed.write(bytes).await?,
-            ParquetSink::Object { writer, .. } => {
-                let chunk = DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize;
-                // Slices retain the complete encoded allocation until its last submission.
-                for offset in (0..bytes.len()).step_by(chunk) {
+            ParquetSink::Object { writer, store } => {
+                let chunk_bytes = upload_chunk_bytes(store);
+                let retained_bytes = upload_retained_bytes(
+                    store,
+                    self.creation == ParquetCreationPolicy::IfNotExists,
+                    self.written + len,
+                    chunk_bytes,
+                );
+                for chunk in split_chunks(bytes, self.written, chunk_bytes, retained_bytes) {
                     writer
-                        .write(bytes.slice(offset..(offset + chunk).min(bytes.len())))
+                        .write(chunk)
                         .await
                         .context(error::WriteObjectSnafu { path: &self.path })?;
                 }
@@ -330,10 +354,18 @@ impl ParquetOutput {
     }
 }
 
+/// How the floating point columns of a file are encoded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FloatEncoding {
+    Dictionary,
+    ByteStreamSplit,
+}
+
 /// Builds the encoder that defines the Parquet encoding of every export file.
 pub(crate) fn build_encoder<W: Write + Send + Default>(
     schema: SchemaRef,
     limits: Option<ParquetWriterLimits>,
+    floats: FloatEncoding,
     path: &str,
 ) -> Result<ArrowWriter<W>> {
     let mut props = WriterProperties::builder()
@@ -349,7 +381,14 @@ pub(crate) fn build_encoder<W: Write + Send + Default>(
         );
         props = props
             .set_max_row_group_row_count(Some(limits.row_group_rows))
-            .set_max_row_group_bytes(None);
+            .set_max_row_group_bytes(None)
+            .set_statistics_enabled(EnabledStatistics::None);
+        for field in schema.fields() {
+            if field.data_type().is_primitive() {
+                let column = ColumnPath::new(vec![field.name().clone()]);
+                props = props.set_column_statistics_enabled(column, EnabledStatistics::Page);
+            }
+        }
     }
     for field in schema.fields() {
         if matches!(field.data_type(), DataType::Timestamp(_, _)) {
@@ -357,6 +396,11 @@ pub(crate) fn build_encoder<W: Write + Send + Default>(
             props = props
                 .set_column_dictionary_enabled(column.clone(), false)
                 .set_column_encoding(column, Encoding::DELTA_BINARY_PACKED);
+        } else if floats == FloatEncoding::ByteStreamSplit && field.data_type().is_floating() {
+            let column = ColumnPath::new(vec![field.name().clone()]);
+            props = props
+                .set_column_dictionary_enabled(column.clone(), false)
+                .set_column_encoding(column, Encoding::BYTE_STREAM_SPLIT);
         }
     }
     let encoder = ArrowWriter::try_new(W::default(), schema, Some(props.build()))
@@ -417,6 +461,7 @@ mod tests {
 
     use super::*;
     use crate::file_format::parquet::stream_to_parquet;
+    use crate::packed_writer::FS_WRITE_BYTES;
 
     fn batch() -> RecordBatch {
         RecordBatch::try_from_iter([
@@ -605,7 +650,7 @@ mod tests {
         writer.write(batch.clone(), None).await.unwrap();
         writer.finish(None).await.unwrap();
         let sizes = observations.lock().unwrap().write_sizes.clone();
-        let limit = DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize;
+        let limit = FS_WRITE_BYTES;
         assert!(sizes.iter().sum::<usize>() > limit);
         assert!(sizes.iter().all(|size| *size <= limit), "{sizes:?}");
         let actual = read(&store, "large.parquet")
@@ -648,6 +693,12 @@ mod tests {
             assert_eq!(reader.metadata().num_row_groups(), 2);
             for group in reader.metadata().row_groups() {
                 assert_eq!(group.num_rows(), 2);
+                assert!(
+                    group
+                        .columns()
+                        .iter()
+                        .all(|column| column.statistics().is_some())
+                );
                 let encodings = group.column(1).encodings().collect::<Vec<_>>();
                 assert!(encodings.contains(&Encoding::DELTA_BINARY_PACKED));
                 assert!(!encodings.contains(&Encoding::RLE_DICTIONARY));

@@ -457,9 +457,6 @@ impl MysqlInstanceShim {
                 debug!("Mysql execute replaced query: {}", query);
                 self.do_query(&query, query_ctx.clone()).await
             }
-            _ => {
-                return error::PrepareStatementNotFoundSnafu { name: stmt_key }.fail();
-            }
         };
 
         Ok(outputs)

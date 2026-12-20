@@ -55,7 +55,7 @@ pub(super) struct Outputs {
 }
 impl Outputs {
     pub(super) async fn open(&mut self, path: String) -> Result<()> {
-        let output_start = std::time::Instant::now();
+        let _timer = timer(OPEN);
         require(self.active.is_none(), "artifact output already open")?;
         let path = if self.upload.is_some() {
             WriteCache::narthex_stage(&path)
@@ -82,11 +82,10 @@ impl Outputs {
             .await
             .context(JoinSnafu)??,
         );
-        add_elapsed(OPEN, output_start.elapsed());
         Ok(())
     }
     pub(super) async fn write(&mut self, bytes: Buffer) -> Result<()> {
-        let output_start = std::time::Instant::now();
+        let _timer = timer(WRITE);
         self.active
             .as_mut()
             .and_then(|f| f.writer.as_mut())
@@ -94,11 +93,10 @@ impl Outputs {
             .write(bytes)
             .await
             .context(OpenDalSnafu)?;
-        add_elapsed(WRITE, output_start.elapsed());
         Ok(())
     }
     pub(super) async fn close(&mut self, kind: FileType) -> Result<()> {
-        let output_start = std::time::Instant::now();
+        let _timer = timer(CLOSE);
         let file = self
             .active
             .as_mut()
@@ -115,7 +113,6 @@ impl Outputs {
             upload.upload_closed(path, kind).await?;
         }
         self.active = None;
-        add_elapsed(CLOSE, output_start.elapsed());
         Ok(())
     }
     pub(crate) async fn commit(&mut self) {
@@ -188,8 +185,9 @@ impl Drop for Outputs {
     }
 }
 
-pub(crate) const SERIES: usize = 0;
-pub(crate) const SAMPLES: usize = 1;
+// Samples can append to the series index. Both writers can issue output calls.
+pub(crate) const SAMPLES: usize = 0;
+pub(crate) const SERIES: usize = 1;
 const OPEN: usize = 2;
 const WRITE: usize = 3;
 const CLOSE: usize = 4;
@@ -198,36 +196,50 @@ const CLOSE: usize = 4;
 tokio::task_local! {
     static PAIR_CLOCK: std::cell::Cell<[std::time::Duration; 5]>;
 }
-fn add_elapsed(slot: usize, elapsed: std::time::Duration) {
-    let _ = PAIR_CLOCK.try_with(|clock| {
-        let mut times = clock.get();
-        times[slot] += elapsed;
-        clock.set(times);
-    });
+
+pub(crate) struct StageTimer {
+    slot: usize,
+    start: std::time::Instant,
+    nested: std::time::Duration,
 }
-fn io_time() -> std::time::Duration {
+
+fn nested_time(slot: usize, times: &[std::time::Duration; 5]) -> std::time::Duration {
+    if slot < OPEN {
+        times[slot + 1..].iter().sum()
+    } else {
+        std::time::Duration::ZERO
+    }
+}
+
+// Charge only exclusive time, including when an output call returns an error.
+pub(crate) fn timer(slot: usize) -> Option<StageTimer> {
     PAIR_CLOCK
-        .try_with(|clock| clock.get()[OPEN..].iter().sum())
-        .unwrap_or_default()
+        .try_with(|clock| StageTimer {
+            slot,
+            nested: nested_time(slot, &clock.get()),
+            start: std::time::Instant::now(),
+        })
+        .ok()
 }
-pub(crate) async fn component<T>(slot: usize, work: impl Future<Output = T>) -> T {
-    let io_start = io_time();
-    let start = std::time::Instant::now();
-    let result = work.await;
-    add_elapsed(
-        slot,
-        start
-            .elapsed()
-            .saturating_sub(io_time().saturating_sub(io_start)),
-    );
-    result
+
+impl Drop for StageTimer {
+    fn drop(&mut self) {
+        let elapsed = self.start.elapsed();
+        let _ = PAIR_CLOCK.try_with(|clock| {
+            let mut times = clock.get();
+            let nested = nested_time(self.slot, &times) - self.nested;
+            times[self.slot] += elapsed.saturating_sub(nested);
+            clock.set(times);
+        });
+    }
 }
+
 pub(crate) async fn measure_pair<T>(work: impl Future<Output = T>) -> T {
     static SECONDS: std::sync::LazyLock<prometheus::HistogramVec> =
         std::sync::LazyLock::new(|| {
             prometheus::register_histogram_vec!(
                 "greptime_narthex_pair_stage_seconds",
-                "FE pair wall time. Component times exclude nested output calls.",
+                "FE pair wall time. Stage times exclude nested calls.",
                 &["stage"],
                 prometheus::exponential_buckets(0.00001, 2.0, 24).unwrap()
             )
@@ -239,7 +251,7 @@ pub(crate) async fn measure_pair<T>(work: impl Future<Output = T>) -> T {
             let value = work.await;
             let elapsed = start.elapsed();
             let times = PAIR_CLOCK.with(|clock| clock.get());
-            for (stage, duration) in ["series", "samples", "open", "write", "close"]
+            for (stage, duration) in ["samples", "series", "open", "write", "close"]
                 .into_iter()
                 .zip(times)
             {
@@ -293,18 +305,62 @@ mod tests {
     #[tokio::test]
     async fn pair_io_times_are_isolated_across_interleaved_futures() {
         use std::time::Duration;
-        let measure = |ms| {
+        let measure = |slot| {
             measure_pair(async move {
-                assert_eq!(io_time(), Duration::ZERO);
-                add_elapsed(WRITE, Duration::from_millis(ms));
-                tokio::task::yield_now().await;
-                assert_eq!(io_time(), Duration::from_millis(ms));
+                assert_eq!(PAIR_CLOCK.with(|clock| clock.get()), [Duration::ZERO; 5]);
+                {
+                    let _timer = timer(slot);
+                    tokio::task::yield_now().await;
+                }
+                let mut times = PAIR_CLOCK.with(|clock| clock.get());
+                assert!(times[slot] > Duration::ZERO);
+                times[slot] = Duration::ZERO;
+                assert_eq!(times, [Duration::ZERO; 5]);
             })
         };
-        tokio::join!(measure(3), measure(7));
-        // Ordinary single-output writes can run outside the pair scope.
-        add_elapsed(OPEN, Duration::from_secs(1));
-        assert_eq!(io_time(), Duration::ZERO);
+        tokio::join!(measure(OPEN), measure(WRITE));
+        assert!(timer(OPEN).is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_output_is_charged_before_propagating_the_error() {
+        use crate::test_util::FailedWriter;
+        use object_store::layers::mock::MockLayerBuilder;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let layer = MockLayerBuilder::default()
+            .writer_factory(Arc::new(|_, _, _| {
+                Box::new(FailedWriter(object_store::ErrorKind::Unexpected))
+            }))
+            .build()
+            .unwrap();
+        let store = ObjectStore::new(object_store::services::Memory::default())
+            .unwrap()
+            .layer(layer);
+        measure_pair(async {
+            for slot in [WRITE, CLOSE] {
+                let mut outputs = Outputs {
+                    store: store.clone(),
+                    active: None,
+                    paths: Vec::new(),
+                    committed: false,
+                    upload: None,
+                };
+                outputs.open(format!("series-{slot}")).await.unwrap();
+                let result = if slot == WRITE {
+                    outputs
+                        .write(vec![0; DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize + 1].into())
+                        .await
+                } else {
+                    outputs.close(FileType::Series(0)).await
+                };
+                assert!(result.is_err());
+                assert!(PAIR_CLOCK.with(|clock| clock.get())[slot] > Duration::ZERO);
+                outputs.cleanup().await.unwrap();
+            }
+        })
+        .await;
     }
 
     #[tokio::test]

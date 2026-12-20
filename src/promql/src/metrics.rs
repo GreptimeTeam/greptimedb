@@ -16,6 +16,11 @@ use lazy_static::lazy_static;
 use prometheus::*;
 
 lazy_static! {
+    /// Count rows omitted when different label sets share a Narthex ID.
+    pub static ref TSID_COLLISION_SAMPLES_DROPPED: IntCounter = register_int_counter!(
+        "greptime_promql_narthex_tsid_collision_samples_dropped_total",
+        "Sample rows dropped while merging conflicting labels for a Narthex ID",
+    ).unwrap();
     /// Counter for the number of series processed per query.
     pub static ref PROMQL_SERIES_COUNT: Histogram = register_histogram!(
         "greptime_promql_series_count",

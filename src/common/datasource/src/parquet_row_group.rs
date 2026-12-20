@@ -16,31 +16,36 @@
 //!
 //! A [`RowGroupEncoder`] encodes row groups on any thread and in any order. The
 //! [`RowGroupFile`] it was opened with splices them in ordinal order, so an open
-//! file holds no encoder. The output is identical to
-//! [`ParquetFileWriter`](crate::parquet_writer::ParquetFileWriter)'s for the same
-//! row groups.
+//! file holds no encoder. Strings in dictionaries are encoded by their runs of equal
+//! values, mostly distinct floats are split into streams of bytes, and other columns are
+//! encoded like by [`ParquetFileWriter`](crate::parquet_writer::ParquetFileWriter).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
+use std::ops::Range;
 use std::sync::Arc;
 
-use arrow::datatypes::SchemaRef;
+use arrow::array::{Array, ArrayRef, AsArray, UInt32Array};
+use arrow::datatypes::{DataType, FieldRef, Float32Type, Float64Type, SchemaRef, UInt32Type};
 use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
 use object_store::ObjectStore;
 use parquet::arrow::arrow_writer::{
-    ArrowColumnChunk, ArrowRowGroupWriterFactory, InMemoryPageStore, PageKey, PageStore,
-    PageStoreArgs, PageStoreFactory, compute_leaves,
+    ArrowColumnChunk, ArrowColumnWriter, ArrowRowGroupWriterFactory, InMemoryPageStore, PageKey,
+    PageStore, PageStoreArgs, PageStoreFactory, compute_leaves,
 };
 use parquet::errors::ParquetError;
 use parquet::file::writer::SerializedFileWriter;
-use snafu::{IntoError, ResultExt, ensure};
+use parquet::schema::types::SchemaDescPtr;
+use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{self, Result};
 use crate::packed_writer::{PackedTableWriter, WRITE_BYTES};
+use crate::parquet_run_column::{RunColumnChunk, RunColumnWriter};
 use crate::parquet_writer::{
-    ParquetCreationPolicy, ParquetOutput, ParquetWriterLimits, build_encoder, check_cancelled,
+    FloatEncoding, ParquetCreationPolicy, ParquetOutput, ParquetWriterLimits, build_encoder,
+    check_cancelled,
 };
 
 /// One encoded row group, ready to be pushed into its [`RowGroupFile`].
@@ -49,15 +54,37 @@ pub struct EncodedRowGroup {
     pub ordinal: usize,
     pub rows: u64,
     /// Column chunks in leaf order.
-    pub chunks: Vec<ArrowColumnChunk>,
+    chunks: Vec<ColumnChunk>,
     /// Encoded size of all column chunks, which is also the memory their pages use.
     pub encoded_bytes: usize,
+}
+
+enum ColumnChunk {
+    Arrow(ArrowColumnChunk),
+    Runs(RunColumnChunk),
+}
+
+/// Writes one leaf column.
+enum ColumnWriter {
+    Arrow(ArrowColumnWriter),
+    Runs(RunColumnWriter),
+}
+
+#[cfg(test)]
+impl EncodedRowGroup {
+    pub(crate) fn has_run_columns(&self) -> bool {
+        let mut chunks = self.chunks.iter();
+        chunks.any(|chunk| matches!(chunk, ColumnChunk::Runs(_)))
+    }
 }
 
 /// Encodes row groups of one file. Clones share the same immutable state.
 #[derive(Clone)]
 pub struct RowGroupEncoder {
     factory: Arc<ArrowRowGroupWriterFactory>,
+    columns: SchemaDescPtr,
+    /// Creates the writers of floating point columns with mostly distinct values.
+    split_factory: Arc<ArrowRowGroupWriterFactory>,
     schema: SchemaRef,
     path: Arc<str>,
     limits: Option<ParquetWriterLimits>,
@@ -69,6 +96,24 @@ impl RowGroupEncoder {
         &self.path
     }
 
+    /// Starts the row group at `ordinal`, whose rows are then written batch by batch.
+    pub fn start(&self, ordinal: usize) -> Result<RowGroupBatchWriter> {
+        let writers = self
+            .factory
+            .create_column_writers(ordinal)
+            .context(error::WriteParquetSnafu { path: &*self.path })?;
+        Ok(RowGroupBatchWriter {
+            writers: writers.into_iter().map(ColumnWriter::Arrow).collect(),
+            columns: self.columns.clone(),
+            split_factory: self.split_factory.clone(),
+            ordinal,
+            rows: 0,
+            schema: self.schema.clone(),
+            path: self.path.clone(),
+            limits: self.limits,
+        })
+    }
+
     /// Encodes `batches` as the row group at `ordinal`. This is CPU-bound, so
     /// async callers run it on a blocking runtime.
     pub fn encode(
@@ -77,66 +122,248 @@ impl RowGroupEncoder {
         batches: Vec<RecordBatch>,
         cancellation: Option<&CancellationToken>,
     ) -> Result<EncodedRowGroup> {
-        let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+        let mut writer = self.start(ordinal)?;
+        for batch in batches {
+            writer.write_batch(&batch, cancellation)?;
+        }
+        writer.finish(cancellation)
+    }
+}
+
+/// One row group that is encoded while its batches arrive, so that a caller needs
+/// to hold only one batch at a time. This is CPU-bound, so async callers run it on
+/// a blocking runtime. After an error the row group can only be dropped.
+pub struct RowGroupBatchWriter {
+    /// Column writers in leaf order.
+    writers: Vec<ColumnWriter>,
+    columns: SchemaDescPtr,
+    split_factory: Arc<ArrowRowGroupWriterFactory>,
+    ordinal: usize,
+    rows: usize,
+    schema: SchemaRef,
+    path: Arc<str>,
+    limits: Option<ParquetWriterLimits>,
+}
+
+impl RowGroupBatchWriter {
+    /// Encodes the rows of `batch`.
+    pub fn write_batch(
+        &mut self,
+        batch: &RecordBatch,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<()> {
         ensure!(
-            self.limits
-                .is_none_or(|limits| rows <= limits.row_group_rows),
-            error::ParquetWriterResourceSnafu {
-                reason: "Parquet row group exceeds its row limit"
+            batch.num_columns() == self.schema.fields().len(),
+            error::InvalidRowGroupSnafu {
+                path: &*self.path,
+                reason: format!(
+                    "expected {} columns, got {}",
+                    self.schema.fields().len(),
+                    batch.num_columns()
+                ),
             }
         );
-        let mut writers = self
-            .factory
-            .create_column_writers(ordinal)
-            .context(error::WriteParquetSnafu { path: &*self.path })?;
-        for batch in batches {
+        let rows = self
+            .rows
+            .checked_add(batch.num_rows())
+            .filter(|rows| {
+                self.limits
+                    .is_none_or(|limits| *rows <= limits.row_group_rows)
+            })
+            .context(error::ParquetWriterResourceSnafu {
+                reason: "Parquet row group exceeds its row limit",
+            })?;
+        if self.rows == 0 {
+            self.choose_float_encoding(batch)?;
+        }
+        let mut writers = self.writers.iter_mut().zip(self.columns.columns());
+        let mut runs = KeyRuns::default();
+        for (field, column) in self.schema.fields().iter().zip(batch.columns()) {
             ensure!(
-                batch.num_columns() == self.schema.fields().len(),
+                field.is_nullable() || column.logical_null_count() == 0,
                 error::InvalidRowGroupSnafu {
                     path: &*self.path,
-                    reason: format!(
-                        "expected {} columns, got {}",
-                        self.schema.fields().len(),
-                        batch.num_columns()
-                    ),
+                    reason: format!("column '{}' is not nullable", field.name()),
                 }
             );
-            let mut writers = writers.iter_mut();
-            for (field, column) in self.schema.fields().iter().zip(batch.columns()) {
-                ensure!(
-                    field.is_nullable() || column.logical_null_count() == 0,
-                    error::InvalidRowGroupSnafu {
-                        path: &*self.path,
-                        reason: format!("column '{}' is not nullable", field.name()),
-                    }
-                );
-                let leaves = compute_leaves(field, column)
+            check_cancelled(cancellation)?;
+            if !column.data_type().is_nested()
+                && let Some((writer, descr)) = writers.next()
+            {
+                // Files without limits have statistics of strings, see `build_encoder`.
+                if self.rows == 0
+                    && self.limits.is_some()
+                    && RunColumnWriter::supports(descr, column)
+                {
+                    *writer = RunColumnWriter::try_new(descr.clone())
+                        .map(ColumnWriter::Runs)
+                        .context(error::WriteParquetSnafu { path: &*self.path })?;
+                }
+                write_column(writer, field, column, &mut runs)
                     .context(error::WriteParquetSnafu { path: &*self.path })?;
-                for (leaf, writer) in leaves.iter().zip(&mut writers) {
-                    check_cancelled(cancellation)?;
+                continue;
+            }
+            let leaves = compute_leaves(field, column)
+                .context(error::WriteParquetSnafu { path: &*self.path })?;
+            for (leaf, (writer, _)) in leaves.iter().zip(&mut writers) {
+                check_cancelled(cancellation)?;
+                if let ColumnWriter::Arrow(writer) = writer {
                     writer
                         .write(leaf)
                         .context(error::WriteParquetSnafu { path: &*self.path })?;
                 }
             }
         }
-        let mut chunks = Vec::with_capacity(writers.len());
+        self.rows = rows;
+        Ok(())
+    }
+
+    /// Replaces the writers of the columns whose values in the first `batch` are mostly
+    /// distinct.
+    fn choose_float_encoding(&mut self, batch: &RecordBatch) -> Result<()> {
+        let mut split_writers = None;
+        let mut leaf = 0;
+        for (field, column) in self.schema.fields().iter().zip(batch.columns()) {
+            if has_mostly_distinct_floats(column) {
+                let writers = match &mut split_writers {
+                    Some(writers) => writers,
+                    None => {
+                        let writers = self
+                            .split_factory
+                            .create_column_writers(self.ordinal)
+                            .context(error::WriteParquetSnafu { path: &*self.path })?;
+                        let writers = writers.into_iter().map(ColumnWriter::Arrow);
+                        split_writers.insert(writers.collect::<Vec<_>>())
+                    }
+                };
+                std::mem::swap(&mut self.writers[leaf], &mut writers[leaf]);
+            }
+            leaf += leaf_count(field.data_type());
+        }
+        Ok(())
+    }
+
+    /// Returns the memory that the column writers report for their buffers and pages.
+    pub fn memory_size(&self) -> usize {
+        self.writers
+            .iter()
+            .map(|writer| match writer {
+                ColumnWriter::Arrow(writer) => writer.memory_size(),
+                ColumnWriter::Runs(writer) => writer.memory_size(),
+            })
+            .sum()
+    }
+
+    /// Closes the column writers and returns the encoded row group.
+    pub fn finish(self, cancellation: Option<&CancellationToken>) -> Result<EncodedRowGroup> {
+        let mut chunks = Vec::with_capacity(self.writers.len());
         let mut encoded_bytes = 0;
-        for writer in writers {
+        for writer in self.writers {
             check_cancelled(cancellation)?;
-            let chunk = writer
-                .close()
-                .context(error::WriteParquetSnafu { path: &*self.path })?;
-            encoded_bytes += chunk.close().bytes_written as usize;
-            chunks.push(chunk);
+            let chunk = match writer {
+                ColumnWriter::Arrow(writer) => writer.close().map(|chunk| {
+                    encoded_bytes += chunk.close().bytes_written as usize;
+                    ColumnChunk::Arrow(chunk)
+                }),
+                ColumnWriter::Runs(writer) => writer.close().map(|chunk| {
+                    encoded_bytes += chunk.bytes_written();
+                    ColumnChunk::Runs(chunk)
+                }),
+            };
+            chunks.push(chunk.context(error::WriteParquetSnafu { path: &*self.path })?);
         }
         Ok(EncodedRowGroup {
-            ordinal,
-            rows: rows as u64,
+            ordinal: self.ordinal,
+            rows: self.rows as u64,
             chunks,
             encoded_bytes,
         })
     }
+}
+
+/// Runs of equal dictionary keys. The tags of a scan share one array of keys, so they
+/// are found once for all tags.
+#[derive(Default)]
+struct KeyRuns {
+    /// Start and length of the keys that `runs` belong to.
+    keys: Option<(*const u32, usize, bool)>,
+    runs: Vec<Range<usize>>,
+}
+
+impl KeyRuns {
+    /// Returns the runs of `keys`. All keys must be alive while this value is used.
+    fn of(&mut self, keys: &UInt32Array) -> &[Range<usize>] {
+        let values = keys.values();
+        let nullable = keys.null_count() > 0;
+        let id = (values.as_ptr(), values.len(), nullable);
+        if nullable || self.keys != Some(id) {
+            self.keys = Some(id);
+            self.runs.clear();
+            let mut start = 0;
+            for row in 1..=values.len() {
+                if row == values.len()
+                    || values[row] != values[start]
+                    || (nullable && keys.is_valid(row) != keys.is_valid(start))
+                {
+                    self.runs.push(start..row);
+                    start = row;
+                }
+            }
+        }
+        &self.runs
+    }
+}
+
+/// Writes a column without nested values.
+fn write_column(
+    writer: &mut ColumnWriter,
+    field: &FieldRef,
+    column: &ArrayRef,
+    runs: &mut KeyRuns,
+) -> parquet::errors::Result<()> {
+    match writer {
+        ColumnWriter::Arrow(writer) => {
+            for leaf in compute_leaves(field, column)? {
+                writer.write(&leaf)?;
+            }
+            Ok(())
+        }
+        ColumnWriter::Runs(writer) => {
+            let dictionary = column.as_dictionary_opt::<UInt32Type>();
+            let runs = dictionary.map(|dictionary| runs.of(dictionary.keys()));
+            writer.write(column, runs.unwrap_or_default())
+        }
+    }
+}
+
+/// Returns the number of Parquet columns that store values of `data_type`.
+fn leaf_count(data_type: &DataType) -> usize {
+    match data_type {
+        DataType::Struct(fields) => fields.iter().map(|f| leaf_count(f.data_type())).sum(),
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _) => leaf_count(field.data_type()),
+        _ => 1,
+    }
+}
+
+/// Samples floating point values across `column`. Returns whether most are distinct.
+fn has_mostly_distinct_floats(column: &ArrayRef) -> bool {
+    const SAMPLES: usize = 2048;
+    let rows = (0..column.len()).step_by(column.len().div_ceil(SAMPLES).max(1));
+    let rows = rows.filter(|row| column.is_valid(*row));
+    let values: Vec<u64> = if let Some(values) = column.as_primitive_opt::<Float64Type>() {
+        rows.map(|row| values.value(row).to_bits()).collect()
+    } else if let Some(values) = column.as_primitive_opt::<Float32Type>() {
+        rows.map(|row| values.value(row).to_bits().into()).collect()
+    } else {
+        return false;
+    };
+    let distinct = values.iter().collect::<HashSet<_>>().len();
+    distinct * 2 > values.len()
 }
 
 /// Assembles encoded row groups into one Parquet file.
@@ -211,6 +438,12 @@ impl RowGroupFile {
     /// exceeds the reorder limit.
     pub fn next_ordinal(&self) -> usize {
         self.next_ordinal
+    }
+
+    /// Returns the most encoded bytes the file retains from now on, without pending row
+    /// groups. This shrinks once a packed file outgrows its pack, and never grows.
+    pub fn max_retained_bytes(&self) -> usize {
+        self.output.max_retained_bytes()
     }
 
     /// Appends `group` and any pending successors, or holds it until its
@@ -403,11 +636,19 @@ fn build_row_group_encoder(
     limits: Option<ParquetWriterLimits>,
     path: &str,
 ) -> Result<(SerializedFileWriter<PartBuffer>, RowGroupEncoder)> {
-    let (file_writer, factory) = build_encoder(schema.clone(), limits, path)?
+    let (file_writer, factory) =
+        build_encoder(schema.clone(), limits, FloatEncoding::Dictionary, path)?
+            .into_serialized_writer()
+            .context(error::WriteParquetSnafu { path })?;
+    let split = FloatEncoding::ByteStreamSplit;
+    let (_, split_factory) = build_encoder::<Vec<u8>>(schema.clone(), limits, split, path)?
         .into_serialized_writer()
         .context(error::WriteParquetSnafu { path })?;
+    let pages = Arc::new(CompactPageStoreFactory);
     let encoder = RowGroupEncoder {
-        factory: Arc::new(factory.with_page_store_factory(Arc::new(CompactPageStoreFactory))),
+        columns: Arc::new(file_writer.schema_descr().clone()),
+        factory: Arc::new(factory.with_page_store_factory(pages.clone())),
+        split_factory: Arc::new(split_factory.with_page_store_factory(pages)),
         schema,
         path: path.into(),
         limits,
@@ -422,7 +663,10 @@ fn append_row_group(
 ) -> parquet::errors::Result<()> {
     let mut row_group = file_writer.next_row_group()?;
     for chunk in group.chunks {
-        chunk.append_to_row_group(&mut row_group)?;
+        match chunk {
+            ColumnChunk::Arrow(chunk) => chunk.append_to_row_group(&mut row_group)?,
+            ColumnChunk::Runs(chunk) => chunk.append_to_row_group(&mut row_group)?,
+        }
     }
     row_group.close()?;
     // The writer buffers small writes, which would hide them from the caller.
@@ -446,7 +690,6 @@ mod tests {
     use super::*;
     use crate::packed_snapshot::{ObjectKind, PACK_INDEX_FILE, PackIndex};
     use crate::packed_writer::{PackedWriter, PackedWriterRef};
-    use crate::parquet_writer::ParquetFileWriter;
 
     const ROWS: usize = 100;
 
@@ -529,6 +772,85 @@ mod tests {
         (row_groups, batches)
     }
 
+    #[tokio::test]
+    async fn only_distinct_floats_are_split() {
+        use arrow::array::{Float32Array, Float64Array, ListArray, StructArray};
+        use parquet::basic::Encoding;
+
+        const ROWS: usize = 5000;
+        let lists = (0..ROWS).map(|row| Some([Some(row as i64), None]));
+        let lists = ListArray::from_iter_primitive::<arrow::datatypes::Int64Type, _, _>(lists);
+        let lists = Arc::new(lists) as ArrayRef;
+        // A column with two leaves.
+        let nested = StructArray::try_from(vec![("a", lists.clone()), ("b", lists)]).unwrap();
+        let distinct = (0..ROWS).map(|row| match row % 10 {
+            0 => None,
+            1 => Some(f64::from_bits(0x7ff8_0000_0000_0000 + row as u64)),
+            _ => Some((row as f64).sqrt()),
+        });
+        // Runs of equal values, like an idle counter, and few values in any order.
+        let runs = (0..ROWS).map(|row| (row / 500) as f64);
+        let few = (0..ROWS).map(|row| (row * 7919 % 100) as f64 / 4.0);
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            ("nested", Arc::new(nested) as ArrayRef, true),
+            (
+                "distinct",
+                Arc::new(distinct.collect::<Float64Array>()),
+                true,
+            ),
+            ("runs", Arc::new(runs.collect::<Float64Array>()), true),
+            ("few", Arc::new(few.collect::<Float64Array>()), true),
+            (
+                "distinct32",
+                Arc::new(
+                    (0..ROWS)
+                        .map(|row| Some(row as f32))
+                        .collect::<Float32Array>(),
+                ),
+                true,
+            ),
+            ("null", Arc::new(Float64Array::new_null(ROWS)), true),
+        ])
+        .unwrap();
+
+        let store = memory_store();
+        let (mut file, encoder) = RowGroupFile::open_with_creation(
+            batch.schema(),
+            store.clone(),
+            "file.parquet",
+            None,
+            0,
+            ParquetCreationPolicy::Overwrite,
+        )
+        .await
+        .unwrap();
+        // The first batch decides for the whole row group.
+        let batches = vec![batch.clone(), batch.clone()];
+        let group = encoder.encode(0, batches, None).unwrap();
+        file.push_encoded(group, None).await.unwrap();
+        file.finish(None).await.unwrap();
+
+        let bytes = store.read("file.parquet").await.unwrap().to_bytes();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes.clone()).unwrap();
+        let row_group = reader.metadata().row_group(0);
+        let split = row_group.columns().iter().map(|column| {
+            column
+                .encodings()
+                .any(|encoding| encoding == Encoding::BYTE_STREAM_SPLIT)
+        });
+        assert_eq!(
+            split.collect::<Vec<_>>(),
+            [false, false, true, false, false, true, false]
+        );
+        let (_, written) = read(bytes);
+        let written = arrow::compute::concat_batches(&batch.schema(), &written).unwrap();
+        for (column, expected) in written.columns().iter().zip(batch.columns()) {
+            for start in [0, ROWS] {
+                assert_eq!(column.slice(start, ROWS).to_data(), expected.to_data());
+            }
+        }
+    }
+
     fn memory_store() -> ObjectStore {
         ObjectStore::new(object_store::services::Memory::default()).unwrap()
     }
@@ -584,37 +906,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn out_of_order_row_groups_match_the_sequential_writer() {
+    async fn row_groups_may_arrive_out_of_order() {
         let store = memory_store();
-        let mut sequential = ParquetFileWriter::open(
-            schema(),
-            store.clone(),
-            "sequential.parquet",
-            1,
-            Some(limits()),
-        )
-        .await
-        .unwrap();
-        for group in 0..3 {
-            sequential.write(batch(group, true), None).await.unwrap();
+        let mut files = Vec::new();
+        for ordinals in [[0, 1, 2], [2, 0, 1]] {
+            let (mut file, encoder) = open(&store, 1).await;
+            for ordinal in ordinals {
+                // A row group may arrive as several batches.
+                let rows = batch(ordinal, true);
+                let mut writer = encoder.start(ordinal).unwrap();
+                for (offset, len) in [(0, 30), (30, 1), (31, ROWS - 31)] {
+                    writer.write_batch(&rows.slice(offset, len), None).unwrap();
+                }
+                let group = writer.finish(None).unwrap();
+                file.push_encoded(group, None).await.unwrap();
+            }
+            assert_eq!(file.next_ordinal(), 3);
+            file.finish(None).await.unwrap();
+            files.push(store.read("file.parquet").await.unwrap().to_bytes());
         }
-        sequential.finish(None).await.unwrap();
-
-        let (mut file, encoder) = open(&store, 1).await;
-        for ordinal in [2, 0, 1] {
-            // A row group may arrive as several batches.
-            let rows = batch(ordinal, true);
-            let batches = vec![rows.slice(0, 30), rows.slice(30, ROWS - 30)];
-            let group = encoder.encode(ordinal, batches, None).unwrap();
-            file.push_encoded(group, None).await.unwrap();
-        }
-        assert_eq!(file.next_ordinal(), 3);
-        file.finish(None).await.unwrap();
-
-        let bytes = store.read("file.parquet").await.unwrap().to_bytes();
-        let expected = store.read("sequential.parquet").await.unwrap().to_bytes();
-        assert!(bytes == expected, "files differ");
-        let (row_groups, actual) = read(bytes);
+        assert!(files[0] == files[1], "files differ");
+        let (row_groups, actual) = read(files.remove(0));
         assert_eq!(row_groups, 3);
         let expected = [0, 1, 2].map(|group| batch(group, false));
         assert_eq!(
@@ -749,9 +1061,11 @@ mod tests {
     #[tokio::test]
     async fn encoder_rejects_row_groups_the_file_cannot_hold() {
         let (_file, encoder) = open(&memory_store(), 0).await;
-        let batches = vec![batch(0, true), batch(1, true).slice(0, 1)];
+        let mut writer = encoder.start(0).unwrap();
+        writer.write_batch(&batch(0, true), None).unwrap();
+        // The batch that crosses the limit is rejected, whatever came before it.
         assert!(matches!(
-            encoder.encode(0, batches, None),
+            writer.write_batch(&batch(1, true).slice(0, 1), None),
             Err(error::Error::ParquetWriterResource { .. })
         ));
         let batch = batch(0, true).project(&[0, 1]).unwrap();
@@ -759,6 +1073,54 @@ mod tests {
             encoder.encode(0, vec![batch], None),
             Err(error::Error::InvalidRowGroup { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn tags_with_different_keys_have_their_own_runs() {
+        let tag = |run: usize| {
+            let values = (0..ROWS).map(|row| format!("value-{}", row / run));
+            let values = values.collect::<Vec<_>>();
+            values
+                .iter()
+                .map(|value| Some(value.as_str()))
+                .collect::<DictionaryArray<UInt32Type>>()
+        };
+        let short = tag(3);
+        // Like a Metric scan, two tags share the keys of `short`.
+        let shared = short.with_values(Arc::new(StringArray::from_iter_values(
+            (0..short.values().len()).map(|value| format!("other-{value}")),
+        )));
+        let columns: [ArrayRef; 4] = [
+            Arc::new(short),
+            Arc::new(tag(10)),
+            Arc::new(shared),
+            Arc::new(tag(1)),
+        ];
+        let names = ["a", "b", "c", "d"];
+        let batch = RecordBatch::try_from_iter(names.into_iter().zip(columns)).unwrap();
+        let fields = names.map(|name| Field::new(name, DataType::Utf8, true));
+        let store = memory_store();
+        let (mut file, encoder) = RowGroupFile::open_with_creation(
+            Arc::new(Schema::new(fields.to_vec())),
+            store.clone(),
+            "file.parquet",
+            Some(limits()),
+            0,
+            ParquetCreationPolicy::Overwrite,
+        )
+        .await
+        .unwrap();
+        let batches = vec![batch.slice(0, 41), batch.slice(41, ROWS - 41)];
+        let group = encoder.encode(0, batches, None).unwrap();
+        file.push_encoded(group, None).await.unwrap();
+        file.finish(None).await.unwrap();
+        let bytes = store.read("file.parquet").await.unwrap().to_bytes();
+        let (_, restored) = read(bytes);
+        let restored = arrow::compute::concat_batches(&restored[0].schema(), &restored).unwrap();
+        for (expected, restored) in batch.columns().iter().zip(restored.columns()) {
+            let expected = arrow::compute::cast(expected, &DataType::Utf8).unwrap();
+            assert_eq!(&expected, restored);
+        }
     }
 
     #[tokio::test]
@@ -851,8 +1213,23 @@ mod tests {
             .unwrap();
         file.push_encoded(group, Some(&token)).await.unwrap();
         let group = encoder.encode(1, vec![batch(1, true)], None).unwrap();
+        let mut writing = encoder.start(2).unwrap();
+        let rows = batch(2, true);
+        writing
+            .write_batch(&rows.slice(0, 50), Some(&token))
+            .unwrap();
+        let mut closing = encoder.start(3).unwrap();
+        closing.write_batch(&batch(3, true), Some(&token)).unwrap();
 
         token.cancel();
+        assert!(matches!(
+            writing.write_batch(&rows.slice(50, 50), Some(&token)),
+            Err(error::Error::ParquetWriteCancelled {})
+        ));
+        assert!(matches!(
+            closing.finish(Some(&token)),
+            Err(error::Error::ParquetWriteCancelled {})
+        ));
         assert!(matches!(
             encoder.encode(2, vec![batch(2, true)], Some(&token)),
             Err(error::Error::ParquetWriteCancelled {})
