@@ -314,7 +314,7 @@ struct LokiJsonParser {
 
 struct JsonStreamParser {
     stream_index: usize,
-    lines: std::vec::IntoIter<(usize, VrlValue)>,
+    lines: std::iter::Enumerate<std::vec::IntoIter<VrlValue>>,
     labels: BTreeMap<String, String>,
 }
 
@@ -385,26 +385,29 @@ fn parse_json_stream(stream_index: usize, stream: VrlValue) -> Result<JsonStream
             VrlValue::Float(value) => value.to_string(),
             VrlValue::Boolean(value) => value.to_string(),
             VrlValue::Null => "null".to_string(),
+            // Loki stores object and array label values as their raw JSON text.
+            VrlValue::Object(_) | VrlValue::Array(_) => match serde_json::to_string(&value) {
+                Ok(text) => text,
+                Err(_) => {
+                    return invalid_loki_payload(format!(
+                        "stream {stream_index} label `{key}` value is not serializable"
+                    ));
+                }
+            },
             // serde_json never yields other value kinds (e.g. Timestamp or Regex).
-            _ => {
+            value => {
                 return invalid_loki_payload(format!(
-                    "stream {stream_index} label `{key}` value is an object or array"
+                    "stream {stream_index} label `{key}` value has unsupported type {}",
+                    value.kind_str()
                 ));
             }
         };
         labels.insert(key, value);
     }
 
-    // Loki skips null entries inside `values`; keep the original line indices.
-    let lines = lines
-        .into_iter()
-        .enumerate()
-        .filter(|(_, line)| !matches!(line, VrlValue::Null))
-        .collect::<Vec<_>>();
-
     Ok(JsonStreamParser {
         stream_index,
-        lines: lines.into_iter(),
+        lines: lines.into_iter().enumerate(),
         labels,
     })
 }
@@ -439,15 +442,15 @@ fn parse_json_line(
         ));
     };
 
-    let Some(line_value) = line.pop_front() else {
-        return invalid_loki_payload(format!(
-            "stream {stream_index} line {line_index} has fewer than two elements"
-        ));
-    };
-    let VrlValue::Bytes(line_text) = line_value else {
-        return invalid_loki_payload(format!(
-            "stream {stream_index} line {line_index} body is not a string"
-        ));
+    // Loki accepts a bare `[timestamp]` entry and stores an empty line.
+    let line_text = match line.pop_front() {
+        None => Bytes::new(),
+        Some(VrlValue::Bytes(line_text)) => line_text,
+        Some(_) => {
+            return invalid_loki_payload(format!(
+                "stream {stream_index} line {line_index} body is not a string"
+            ));
+        }
     };
 
     let structured_metadata = line.pop_front();
@@ -475,6 +478,11 @@ impl Iterator for LokiJsonParser {
         loop {
             if let Some(stream) = self.current_stream.as_mut() {
                 if let Some((line_index, line)) = stream.lines.next() {
+                    // Loki skips null entries inside `values`; the original line
+                    // index is preserved by the enumeration.
+                    if matches!(line, VrlValue::Null) {
+                        continue;
+                    }
                     return Some(parse_json_line(
                         stream.stream_index,
                         line_index,
@@ -1193,7 +1201,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_json_parser_rejects_malformed_streams_and_lines() {
-        let cases: [(&str, &[u8]); 11] = [
+        let cases: [(&str, &[u8]); 9] = [
             ("stream is not an object", br#"{"streams":[1]}"#),
             (
                 "stream labels are missing",
@@ -1212,8 +1220,8 @@ mod tests {
                 br#"{"streams":[{"stream":{"job":"a"},"values":["line"]}]}"#,
             ),
             (
-                "line has fewer than two elements",
-                br#"{"streams":[{"stream":{"job":"a"},"values":[["1700000000000000000"]]}]}"#,
+                "line is an empty array",
+                br#"{"streams":[{"stream":{"job":"a"},"values":[[]]}]}"#,
             ),
             (
                 "timestamp is not a string",
@@ -1226,14 +1234,6 @@ mod tests {
             (
                 "line body is not a string",
                 br#"{"streams":[{"stream":{"job":"a"},"values":[["1700000000000000000",{}]]}]}"#,
-            ),
-            (
-                "label value is an object",
-                br#"{"streams":[{"stream":{"job":{"name":"api"}},"values":[["1700000000000000000","x"]]}]}"#,
-            ),
-            (
-                "label value is an array",
-                br#"{"streams":[{"stream":{"job":["api"]},"values":[["1700000000000000000","x"]]}]}"#,
             ),
         ];
 
@@ -1252,7 +1252,7 @@ mod tests {
             JSON_CONTENT_TYPE.clone(),
             "custom_loki".to_string(),
             Bytes::from_static(
-                br#"{"streams":[{"stream":{"job":"api","code":200,"ok":true},"values":[["1700000000000000000","x"]]}]}"#,
+                br#"{"streams":[{"stream":{"job":"api","code":200,"ok":true,"obj":{"a":1},"arr":[1,2]},"values":[["1700000000000000000","x"]]}]}"#,
             ),
             &ServerMemoryLimiter::default(),
         )
@@ -1270,6 +1270,11 @@ mod tests {
         assert_eq!(row_string_value(row, column_index("code")), Some("200"));
         assert_eq!(row_string_value(row, column_index("ok")), Some("true"));
         assert_eq!(row_string_value(row, column_index("job")), Some("api"));
+        assert_eq!(
+            row_string_value(row, column_index("obj")),
+            Some(r#"{"a":1}"#)
+        );
+        assert_eq!(row_string_value(row, column_index("arr")), Some("[1,2]"));
     }
 
     #[tokio::test]
@@ -1304,6 +1309,24 @@ mod tests {
             assert_eq!(row_string_value(&rows.rows[0], 1), Some("valid"));
             assert_eq!(row_string_value(&rows.rows[0], 3), Some("api"));
         }
+    }
+
+    #[tokio::test]
+    async fn test_json_parser_accepts_bare_timestamp_entry_as_empty_line() {
+        let request = build_loki_raw_insert_request(
+            JSON_CONTENT_TYPE.clone(),
+            "custom_loki".to_string(),
+            Bytes::from_static(
+                br#"{"streams":[{"stream":{"job":"api"},"values":[["1700000000000000000"]]}]}"#,
+            ),
+            &ServerMemoryLimiter::default(),
+        )
+        .await
+        .unwrap();
+
+        let rows = request.rows.unwrap();
+        assert_eq!(rows.rows.len(), 1);
+        assert_eq!(row_string_value(&rows.rows[0], 1), Some(""));
     }
 
     #[tokio::test]
