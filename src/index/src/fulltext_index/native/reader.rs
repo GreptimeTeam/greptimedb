@@ -14,7 +14,6 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::ops::Range;
 
 use bytes::Bytes;
@@ -262,10 +261,11 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             return Ok(Some(candidates));
         }
 
-        // Pairs narrow the candidates of the segments that have them, and
-        // decide a phrase of two words.
-        // Rows of each distinct pair by segment, looked up when first needed.
-        let mut pair_rows = HashMap::new();
+        // A segment that has the pair of a two-word phrase decides it. Other
+        // segments are checked by positions, or by scanning the rows with all
+        // the words, whichever reads fewer rows.
+        let pair = (words.len() == 2).then(|| pair_keys[0]);
+        let mut pair_rows: Option<Vec<RoaringBitmap>> = None;
         let mut found = RoaringBitmap::new();
         let mut unchecked = RoaringBitmap::new();
         let mut unchecked_segments = Vec::new();
@@ -275,41 +275,32 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             for other in &word_rows[1..] {
                 rows &= &other[segment];
             }
-            let mut decided = false;
-            for (i, &(first, separator, second)) in pair_keys.iter().enumerate() {
-                if rows.is_empty() {
-                    break;
-                }
-                let (first_rows, second_rows) = (&word_rows[slots[i]], &word_rows[slots[i + 1]]);
-                if !bounds.has(&first_rows[segment], &second_rows[segment]) {
-                    continue;
-                }
-                let pair = match pair_rows.entry((first, separator, second)) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => {
+            if rows.is_empty() {
+                continue;
+            }
+            if let Some((first, separator, second)) = pair {
+                let (first_rows, second_rows) = (&word_rows[slots[0]], &word_rows[slots[1]]);
+                if bounds.has(&first_rows[segment], &second_rows[segment]) {
+                    if pair_rows.is_none() {
                         let key = pair_key(first, separator, second, false);
-                        let mut pair = self.rows_by_segment(key.as_bytes()).await?;
+                        let mut rows = self.rows_by_segment(key.as_bytes()).await?;
                         let key = pair_key(first, separator, second, true);
                         for posting in self.lookup(key.as_bytes(), false).await? {
                             let s = posting.segment;
-                            pair[s] = (&first_rows[s] & &second_rows[s]) - posting.rows;
+                            rows[s] = (&first_rows[s] & &second_rows[s]) - posting.rows;
                         }
-                        entry.insert(pair)
+                        pair_rows = Some(rows);
                     }
-                };
-                rows &= &pair[segment];
-                decided |= words.len() == 2;
+                    found |= &pair_rows.as_ref().unwrap()[segment];
+                    continue;
+                }
             }
-            if decided || rows.is_empty() {
-                found |= rows;
-            } else {
-                unchecked |= rows;
-                unchecked_segments.push(segment);
-                walk_rows += word_rows
-                    .iter()
-                    .map(|rows| rows[segment].len())
-                    .sum::<u64>();
-            }
+            unchecked |= rows;
+            unchecked_segments.push(segment);
+            walk_rows += word_rows
+                .iter()
+                .map(|rows| rows[segment].len())
+                .sum::<u64>();
         }
         if unchecked.is_empty() {
             return Ok(Some(found));

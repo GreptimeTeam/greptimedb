@@ -572,8 +572,6 @@ async fn pairs_decide_two_word_phrases() {
         ("code error", vec![2, 6, 7]),
         ("full error", vec![5]),
         ("error disk", vec![]),
-        // Rows with both pairs have them apart.
-        ("error code error", vec![]),
     ] {
         assert_eq!(
             reader.phrase(phrase).await.unwrap(),
@@ -581,7 +579,9 @@ async fn pairs_decide_two_word_phrases() {
             "{phrase}"
         );
     }
+    // Longer phrases and segments without the pair need positions.
     assert_eq!(reader.phrase("disk full").await.unwrap(), None);
+    assert_eq!(reader.phrase("error code error").await.unwrap(), None);
     reader.max_walk_rows_per_candidate = u64::MAX;
     assert_eq!(
         reader.phrase("disk full").await.unwrap(),
