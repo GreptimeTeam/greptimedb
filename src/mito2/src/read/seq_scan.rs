@@ -156,7 +156,7 @@ impl SeqScan {
     }
 
     /// Keeps the original deduplication groups when removing exact files.
-    fn residual_scanner(&self, remaining_file_indices: &[usize]) -> Option<RegionScannerRef> {
+    fn residual_scanner(&self, remaining_file_indices: &[usize]) -> Option<Self> {
         let input = &self.stream_ctx.input;
         let num_memtables = input.num_memtables();
         let mut mapping: Vec<_> = (0..num_memtables).map(Some).collect();
@@ -176,12 +176,11 @@ impl SeqScan {
             .iter()
             .filter_map(|range| range.remap_sources(&mapping, &residual))
             .collect();
-        let part = Self::with_stream_ctx(StreamContext::with_ranges(
+        Some(Self::with_stream_ctx(StreamContext::with_ranges(
             residual,
             ranges,
             self.stream_ctx.query_start,
-        ));
-        Some(self.as_part(part))
+        )))
     }
 
     /// Builds a stream for the query.
@@ -743,12 +742,13 @@ impl RegionScanner for SeqScan {
         if self.properties.distinguish_partition_range {
             return None;
         }
-        let residual =
+        let mut residual =
             self.residual_scanner(&self.statistics_split.as_ref()?.remaining_file_indices)?;
         let plan = self.statistics_split.take()?;
+        residual.term_selection = plan.term_selection;
         Some(StatisticsSplit {
             stats: plan.stats,
-            residual,
+            residual: self.as_part(residual),
         })
     }
 

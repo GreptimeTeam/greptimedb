@@ -4028,6 +4028,52 @@ async fn test_metadata_aggr_counts_term_postings() {
         proven_rows += decision.rows(file).await.unwrap().len();
     }
     assert_eq!(proven_rows, 6);
+
+    // A count over a time range that covers the third file and cuts the
+    // second counts the third from metadata and selects the rows of the
+    // second; neither part reads the third.
+    let input = crate::read::scan_region::ScanRegion::new(
+        region.version(),
+        region.access_layer.clone(),
+        ScanRequest {
+            filters: vec![term("error"), col("ts").gt_eq(ts(5000))],
+            projection: Some(vec![metadata.column_index_by_name("field_0").unwrap()]),
+            metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+            select_term_rows: true,
+            ..Default::default()
+        },
+        crate::cache::CacheStrategy::EnableAll(cache.clone()),
+    )
+    .with_experimental_metadata_aggr(true)
+    .scan_input()
+    .await
+    .unwrap();
+    assert!(input.term_selection.is_none());
+    let split = input.statistics_split.unwrap();
+    assert_eq!(split.stats.exact_rows, Some(1));
+    let [remaining] = split.remaining_file_indices[..] else {
+        unreachable!("{:?}", split.remaining_file_indices)
+    };
+    let selection = split.term_selection.unwrap();
+    let file_id = |file: &crate::sst::file::FileHandle| file.file_id();
+    assert_eq!(
+        selection
+            .proven
+            .files
+            .iter()
+            .map(file_id)
+            .collect::<Vec<_>>(),
+        vec![input.files[remaining].file_id()]
+    );
+    assert_eq!(
+        selection
+            .residual
+            .files
+            .iter()
+            .map(file_id)
+            .collect::<Vec<_>>(),
+        vec![input.files[remaining].file_id()]
+    );
 }
 
 /// A file whose postings fail to read once is left to the residual part for

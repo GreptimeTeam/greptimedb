@@ -67,14 +67,24 @@ impl OptimizerRule for ScanHintRule {
     }
 }
 
-/// Returns the scan under `[empty projection] -> filter -> [projection]`
-/// when the filter is a conjunction of `matches_term` calls, negated calls,
-/// and disjunctions of calls, with at least one conjunct not negated. The
-/// projection under the filter may only hold
-/// columns and `lower(column)`, which common subexpression elimination
-/// extracts from several calls on one column. The engine and the physical
-/// rule check the exact shape of each call.
-fn scan_under_term_filter(input: &LogicalPlan) -> Option<&datafusion_expr::TableScan> {
+/// A filter over a scan, `[empty projection] -> filter -> [projection] ->
+/// scan`, whose conjuncts include `matches_term` calls, negated calls, and
+/// disjunctions of calls, with at least one of them not negated. The
+/// projection under the filter may only hold columns and `lower(column)`,
+/// which common subexpression elimination extracts from several calls on one
+/// column. The engine and the physical rule check the exact shape of each
+/// call.
+struct TermFilter<'a> {
+    filter: &'a datafusion_expr::Filter,
+    scan: &'a datafusion_expr::TableScan,
+    /// Columns the calls read, with the aliases they read through.
+    term_columns: HashSet<String>,
+    /// Whether the filter has other conjuncts. They neither call
+    /// `matches_term` nor read a term column.
+    has_others: bool,
+}
+
+fn term_filter(input: &LogicalPlan) -> Option<TermFilter<'_>> {
     let input = match input {
         LogicalPlan::Projection(projection) if projection.expr.is_empty() => {
             projection.input.as_ref()
@@ -84,22 +94,7 @@ fn scan_under_term_filter(input: &LogicalPlan) -> Option<&datafusion_expr::Table
     let LogicalPlan::Filter(filter) = input else {
         return None;
     };
-    let is_terms = |expr: &Expr| {
-        utils::split_binary(expr, Operator::Or)
-            .iter()
-            .all(|expr| matches!(expr, Expr::ScalarFunction(f) if f.name() == "matches_term"))
-    };
-    let conjuncts = utils::split_conjunction(&filter.predicate);
-    if !conjuncts
-        .iter()
-        .any(|expr| !matches!(expr, Expr::Not(_)) && is_terms(expr))
-        || !conjuncts.iter().all(|expr| match expr {
-            Expr::Not(inner) => is_terms(inner),
-            expr => is_terms(expr),
-        })
-    {
-        return None;
-    }
+    let mut aliases = HashMap::new();
     let input = match filter.input.as_ref() {
         LogicalPlan::Projection(projection)
             if projection.expr.iter().all(|expr| match expr {
@@ -112,14 +107,68 @@ fn scan_under_term_filter(input: &LogicalPlan) -> Option<&datafusion_expr::Table
                 _ => false,
             }) =>
         {
+            for expr in &projection.expr {
+                if let Expr::Alias(alias) = expr {
+                    aliases.insert(alias.name.as_str(), alias.expr.as_ref());
+                }
+            }
             projection.input.as_ref()
         }
         input => input,
     };
-    match input {
-        LogicalPlan::TableScan(scan) => Some(scan),
-        _ => None,
+    let LogicalPlan::TableScan(scan) = input else {
+        return None;
+    };
+    let is_term =
+        |expr: &Expr| matches!(expr, Expr::ScalarFunction(f) if f.name() == "matches_term");
+    let column_names = |expr: &Expr| -> Result<HashSet<String>> {
+        let mut columns = HashSet::default();
+        utils::expr_to_columns(expr, &mut columns)?;
+        let mut names = HashSet::default();
+        for column in columns {
+            if let Some(aliased) = aliases.get(column.name.as_str()) {
+                let mut inner = HashSet::default();
+                utils::expr_to_columns(aliased, &mut inner)?;
+                names.extend(inner.into_iter().map(|column: Column| column.name));
+            }
+            names.insert(column.name);
+        }
+        Ok(names)
+    };
+    let mut positive = false;
+    let mut term_columns = HashSet::default();
+    let mut others = Vec::new();
+    for expr in utils::split_conjunction(&filter.predicate) {
+        let (negated, inner) = match expr {
+            Expr::Not(inner) => (true, inner.as_ref()),
+            expr => (false, expr),
+        };
+        if utils::split_binary(inner, Operator::Or)
+            .into_iter()
+            .all(is_term)
+        {
+            positive |= !negated;
+            term_columns.extend(column_names(inner).ok()?);
+        } else {
+            others.push(expr);
+        }
     }
+    if !positive {
+        return None;
+    }
+    for expr in &others {
+        if expr.exists(|expr| Ok(is_term(expr))).ok()?
+            || !column_names(expr).ok()?.is_disjoint(&term_columns)
+        {
+            return None;
+        }
+    }
+    Some(TermFilter {
+        filter,
+        scan,
+        term_columns,
+        has_others: !others.is_empty(),
+    })
 }
 
 /// Replaces the table scan at the bottom of a single-input chain.
@@ -144,8 +193,8 @@ impl ScanHintRule {
 
     /// Limits metadata preparation to ungrouped `COUNT(*)` / `COUNT(ts)` /
     /// `MIN(ts)` / `MAX(ts)` aggregates directly over a scan, and `COUNT(*)`
-    /// over `matches_term` filters on the scan (see
-    /// [`scan_under_term_filter`]). The cloned provider keeps the hint local
+    /// over a filter of only `matches_term` conditions on the scan (see
+    /// [`TermFilter`]). The cloned provider keeps the hint local
     /// to this use-site. Other residual filters, joins, limits and computed
     /// projections are deliberately excluded.
     fn set_metadata_aggr_hint(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
@@ -154,8 +203,8 @@ impl ScanHintRule {
         };
         let (scan, term_filtered) = match aggregate.input.as_ref() {
             LogicalPlan::TableScan(scan) => (scan, false),
-            input => match scan_under_term_filter(input) {
-                Some(scan) => (scan, true),
+            input => match term_filter(input).filter(|term| !term.has_others) {
+                Some(term) => (term.scan, true),
                 None => return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate))),
             },
         };
@@ -244,8 +293,9 @@ impl ScanHintRule {
     }
 
     /// Asks the engine to read the rows of a `matches_term` filter from
-    /// postings when `plan` reads no column the filter reads. A grouped
-    /// `COUNT(*)` or a projection of other columns needs no text values.
+    /// postings when `plan` reads no column the calls read (see
+    /// [`TermFilter`]). An aggregate or a projection of other columns needs
+    /// no text values.
     fn set_select_term_rows_hint(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         let input = match &plan {
             // The physical rule maps only plain columns onto the proven scan.
@@ -257,18 +307,14 @@ impl ScanHintRule {
             {
                 &projection.input
             }
-            LogicalPlan::Aggregate(aggregate) if !aggregate.group_expr.is_empty() => {
-                &aggregate.input
-            }
+            LogicalPlan::Aggregate(aggregate) => &aggregate.input,
             _ => return Ok(Transformed::no(plan)),
         };
-        let LogicalPlan::Filter(filter) = input.as_ref() else {
+        let Some(term) = term_filter(input).filter(|term| term.scan.fetch.is_none()) else {
             return Ok(Transformed::no(plan));
         };
-        let Some(scan) = scan_under_term_filter(input).filter(|scan| scan.fetch.is_none()) else {
-            return Ok(Transformed::no(plan));
-        };
-        let Some(provider) = scan
+        let Some(provider) = term
+            .scan
             .source
             .downcast_ref::<DefaultTableSource>()
             .and_then(|source| source.table_provider.downcast_ref::<DummyTableProvider>())
@@ -276,20 +322,11 @@ impl ScanHintRule {
         else {
             return Ok(Transformed::no(plan));
         };
-        let mut filtered = HashSet::default();
-        utils::expr_to_columns(&filter.predicate, &mut filtered)?;
-        if let LogicalPlan::Projection(projection) = filter.input.as_ref() {
-            for expr in &projection.expr {
-                if let Expr::Alias(alias) = expr {
-                    utils::expr_to_columns(&alias.expr, &mut filtered)?;
-                }
-            }
-        }
         // Only lowered native postings select rows; leave other scans alone.
         let metadata = provider.region_metadata();
-        let has_postings = filtered.iter().any(|column| {
+        let has_postings = term.term_columns.iter().any(|name| {
             metadata
-                .column_by_name(&column.name)
+                .column_by_name(name)
                 .and_then(|column| column.column_schema.fulltext_options().ok().flatten())
                 .is_some_and(|options| {
                     options.enable
@@ -304,18 +341,15 @@ impl ScanHintRule {
         for expr in plan.expressions() {
             utils::expr_to_columns(&expr, &mut referenced)?;
         }
-        if referenced.is_empty()
-            || referenced.iter().any(|column: &Column| {
-                filtered
-                    .iter()
-                    .any(|filtered: &Column| filtered.name == column.name)
-            })
+        if referenced
+            .iter()
+            .any(|column: &Column| term.term_columns.contains(&column.name))
         {
             return Ok(Transformed::no(plan));
         }
         let provider = provider.clone_for_scan();
         provider.with_select_term_rows();
-        let mut scan = scan.clone();
+        let mut scan = term.scan.clone();
         scan.source = std::sync::Arc::new(DefaultTableSource::new(std::sync::Arc::new(provider)));
         let input = replace_scan(input, LogicalPlan::TableScan(scan))?;
         Ok(Transformed::yes(
@@ -324,7 +358,8 @@ impl ScanHintRule {
     }
 
     /// Tells the engine the first `fetch` rows by time index a sort keeps of
-    /// a `matches_term` filter over the scan (see [`scan_under_term_filter`]),
+    /// a filter of only `matches_term` conditions over the scan (see
+    /// [`TermFilter`]),
     /// so it can skip reading the other columns of rows that can't be among
     /// them. The engine takes the scan's filters as the whole predicate, so
     /// every conjunct of the filter must be one the scan received.
@@ -352,10 +387,9 @@ impl ScanHintRule {
             }
             _ => &sort.input,
         };
-        let LogicalPlan::Filter(filter) = input.as_ref() else {
-            return Ok(Transformed::no(plan));
-        };
-        let Some(scan) = scan_under_term_filter(input).filter(|scan| scan.fetch.is_none()) else {
+        let Some(TermFilter { filter, scan, .. }) =
+            term_filter(input).filter(|term| !term.has_others && term.scan.fetch.is_none())
+        else {
             return Ok(Transformed::no(plan));
         };
         let Some(provider) = scan

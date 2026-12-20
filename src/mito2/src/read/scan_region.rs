@@ -749,12 +749,33 @@ impl ScanRegion {
             }
         }
         if let Some(reader) = proven_reader
-            && input.statistics_split.is_none()
             && !input.requires_narthex_preparation()
-            && let Some(decision) = aggr::TermDecision::new(&input, &self.request)
         {
-            input.term_selection =
-                TermSelectionPlan::new(&input, Arc::new(decision), reader).map(Box::new);
+            match input.statistics_split.take() {
+                Some(mut split) => {
+                    // Files counted from metadata are read by neither part.
+                    let files = split
+                        .remaining_file_indices
+                        .iter()
+                        .map(|&index| input.files[index].clone())
+                        .collect();
+                    split.term_selection = input
+                        .with_sources(files, input.memtables.clone())
+                        .and_then(|remaining| {
+                            let decision = aggr::TermDecision::new(&remaining, &self.request)?;
+                            TermSelectionPlan::new(&remaining, Arc::new(decision), reader)
+                        })
+                        .map(Box::new);
+                    input.statistics_split = Some(split);
+                }
+                None => {
+                    input.term_selection = aggr::TermDecision::new(&input, &self.request)
+                        .and_then(|decision| {
+                            TermSelectionPlan::new(&input, Arc::new(decision), reader)
+                        })
+                        .map(Box::new);
+                }
+            }
         }
         if self.experimental_metadata_aggr
             && input.term_selection.is_none()
@@ -1114,7 +1135,7 @@ pub(crate) struct ProvenReader {
 }
 
 impl TermSelectionPlan {
-    fn new(
+    pub(crate) fn new(
         input: &ScanInput,
         decision: Arc<aggr::TermDecision>,
         reader: ProvenReader,

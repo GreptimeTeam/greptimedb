@@ -17,11 +17,12 @@
 
 use std::sync::Arc;
 
-use datafusion_common::Result;
+use datafusion_common::arrow::datatypes::{Schema, SchemaRef};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion_common::{Result, internal_err};
 use datafusion_expr::{Expr, Operator};
-use datafusion_physical_expr::PhysicalExpr;
+use datafusion_physical_expr::{PhysicalExpr, conjunction};
 use datafusion_physical_optimizer::PhysicalOptimizerRule;
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::expressions::Column;
@@ -33,19 +34,18 @@ use datafusion_physical_plan::union::UnionExec;
 use crate::table::scan::{PartialStatAggrRule, RegionScanExec};
 
 /// Replaces `[projection] -> filter -> [projection] -> scan`, where the filter
-/// is exactly the scan's `matches_term` filters and no output column reads the
-/// filtered column, with the union of a scan of the rows the engine proved
-/// from postings and the original plan over the remaining sources.
+/// holds the scan's `matches_term` filters and no output column or other
+/// condition of the filter reads the filtered column, with the union of a
+/// scan of the rows the engine proved from postings, filtered by the other
+/// conditions, and the original plan over the remaining sources.
 #[derive(Debug, Default)]
 pub struct TermSelectionRule;
 
 impl TermSelectionRule {
-    /// Returns the column the scan's term filters read.
-    fn term_column(scan: &RegionScanExec) -> Option<String> {
+    /// Returns the column the term filters among `filters` read.
+    fn term_column(filters: &[Expr]) -> Option<String> {
         let mut name: Option<String> = None;
-        for expr in scan
-            .request()
-            .filters
+        for expr in filters
             .iter()
             .flat_map(datafusion_expr::utils::split_conjunction)
         {
@@ -57,6 +57,9 @@ impl TermSelectionRule {
                 let Expr::ScalarFunction(func) = expr else {
                     continue;
                 };
+                if func.name() != "matches_term" {
+                    continue;
+                }
                 let Some(Expr::ScalarFunction(lower)) = func.args.first() else {
                     return None;
                 };
@@ -71,7 +74,19 @@ impl TermSelectionRule {
         name
     }
 
-    fn rewrite(plan: Arc<dyn ExecutionPlan>) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    /// Splits the scan of a statistics split's residual, which doesn't carry
+    /// the `filters` pushed to the scan it replaced.
+    pub(super) fn select_residual(
+        plan: Arc<dyn ExecutionPlan>,
+        filters: &[Expr],
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        Self::rewrite(plan, Some(filters)).data()
+    }
+
+    fn rewrite(
+        plan: Arc<dyn ExecutionPlan>,
+        filters: Option<&[Expr]>,
+    ) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
         let projection = plan.downcast_ref::<ProjectionExec>();
         let filter = match projection {
             Some(projection) => projection.input().downcast_ref::<FilterExec>(),
@@ -95,16 +110,37 @@ impl TermSelectionRule {
             };
             child = next;
         };
-        if !PartialStatAggrRule::is_term_filter(scan, &chain, filter.predicate()) {
-            return Ok(Transformed::no(plan));
-        }
-        let Some(term_column) = Self::term_column(scan) else {
+        let filters = filters.unwrap_or(&scan.request().filters);
+        let scan_schema = scan.schema();
+        let Some(rest) = PartialStatAggrRule::term_filter_rest(
+            filters,
+            &scan_schema,
+            &chain,
+            filter.predicate(),
+        ) else {
             return Ok(Transformed::no(plan));
         };
-
-        // The scan column and output name of every output column.
+        let Some(term_column) = Self::term_column(filters) else {
+            return Ok(Transformed::no(plan));
+        };
+        // The proven scan reads the scan's columns except the term column.
+        let proven_schema: SchemaRef = Arc::new(Schema::new(
+            scan_schema
+                .fields()
+                .iter()
+                .filter(|field| *field.name() != term_column)
+                .cloned()
+                .collect::<Vec<_>>(),
+        ));
+        let Some(rest) = rest
+            .into_iter()
+            .map(|expr| onto_scan(expr, &chain, 0, &proven_schema))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(Transformed::no(plan));
+        };
         let input_schema = filter.input().schema();
-        let mut columns = Vec::new();
+        let mut outputs = Vec::new();
         for (i, field) in plan.schema().fields().iter().enumerate() {
             let index = match projection {
                 Some(projection) => match projection.expr()[i].expr.downcast_ref::<Column>() {
@@ -119,39 +155,68 @@ impl TermSelectionRule {
                 .map_or(index, |projection| projection[index]);
             let expr: Arc<dyn PhysicalExpr> =
                 Arc::new(Column::new(input_schema.field(index).name(), index));
-            let Some(name) = PartialStatAggrRule::source_expr(&expr, &chain, 0)
-                .filter(|(_, level)| *level == chain.len())
-                .and_then(|(expr, _)| expr.downcast_ref::<Column>())
-                .map(|column| column.name().to_string())
-                .filter(|name| *name != term_column)
-            else {
+            let Some(expr) = onto_scan(&expr, &chain, 0, &proven_schema) else {
                 return Ok(Transformed::no(plan));
             };
-            columns.push((name, field.name().clone()));
-        }
-        if columns.is_empty() {
-            return Ok(Transformed::no(plan));
+            outputs.push((expr, field.name().clone()));
         }
 
         let Some((proven, residual)) = scan.take_term_selection()? else {
             return Ok(Transformed::no(plan));
         };
-        let proven: Arc<dyn ExecutionPlan> = Arc::new(proven);
-        let proven_schema = proven.schema();
-        let exprs = columns
-            .into_iter()
-            .map(|(name, alias)| {
-                let column: Arc<dyn PhysicalExpr> =
-                    Arc::new(Column::new(&name, proven_schema.index_of(&name)?));
-                Ok((column, alias))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let proven: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(exprs, proven)?);
+        let mut proven: Arc<dyn ExecutionPlan> = Arc::new(proven);
+        if !proven
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name())
+            .eq(proven_schema.fields().iter().map(|field| field.name()))
+        {
+            return internal_err!(
+                "proven scan schema {:?} is not the scan schema without {term_column}",
+                proven.schema()
+            );
+        }
+        if !rest.is_empty() {
+            proven = Arc::new(FilterExec::try_new(conjunction(rest), proven)?);
+        }
+        let proven: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(outputs, proven)?);
         let residual = PartialStatAggrRule::replace_scan(&plan, Arc::new(residual))?;
         Ok(Transformed::yes(UnionExec::try_new(vec![
             proven, residual,
         ])?))
     }
+}
+
+/// Rewrites `expr`, evaluated on the output of `chain[level]`, onto `schema`,
+/// which holds scan columns by name. Returns `None` if it reads a column
+/// `schema` doesn't hold.
+fn onto_scan(
+    expr: &Arc<dyn PhysicalExpr>,
+    chain: &[&dyn ExecutionPlan],
+    level: usize,
+    schema: &SchemaRef,
+) -> Option<Arc<dyn PhysicalExpr>> {
+    if expr.is::<Column>() {
+        let (source, level) = PartialStatAggrRule::source_expr(expr, chain, level)?;
+        return match source.downcast_ref::<Column>() {
+            Some(column) if level == chain.len() => Some(Arc::new(Column::new(
+                column.name(),
+                schema.index_of(column.name()).ok()?,
+            ))),
+            Some(_) => None,
+            None => onto_scan(source, chain, level, schema),
+        };
+    }
+    let children = expr
+        .children()
+        .into_iter()
+        .map(|child| onto_scan(child, chain, level, schema))
+        .collect::<Option<Vec<_>>>()?;
+    if children.is_empty() {
+        return Some(expr.clone());
+    }
+    expr.clone().with_new_children(children).ok()
 }
 
 impl PhysicalOptimizerRule for TermSelectionRule {
@@ -160,7 +225,7 @@ impl PhysicalOptimizerRule for TermSelectionRule {
         plan: Arc<dyn ExecutionPlan>,
         _: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        plan.transform_up(Self::rewrite).data()
+        plan.transform_up(|plan| Self::rewrite(plan, None)).data()
     }
 
     fn name(&self) -> &str {

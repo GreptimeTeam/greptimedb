@@ -670,52 +670,82 @@ async fn check_fulltext_term_counts(frontend: &Instance) {
             ),
         )
         .await;
+        execute_sql(frontend, &format!("ADMIN FLUSH_TABLE('{table}')")).await;
+        execute_sql(
+            frontend,
+            &format!("INSERT INTO {table} VALUES ('a', 6000, 'error'), ('z', 6000, 'disk error')"),
+        )
+        .await;
     }
 
-    // (filter, whether the postings answer the flushed files)
-    for (filter, counted) in [
-        ("matches_term(lower(msg), 'error')", true),
-        ("matches(msg, 'Error')", true),
-        ("matches(msg, 'error -disk')", true),
+    // (filter, whether the postings count the flushed files, whether the
+    // proven rows of the files they don't count are read)
+    for (filter, counted, selected) in [
+        ("matches_term(lower(msg), 'error')", true, false),
+        ("matches(msg, 'Error')", true, false),
+        ("matches(msg, 'error -disk')", true, false),
         (
             "matches_term(lower(msg), 'error') AND matches_term(lower(msg), 'disk')",
             true,
+            false,
         ),
-        ("matches_term(lower(msg), 'error') AND ts >= 0", true),
-        ("matches_term(lower(msg), 'missing')", true),
-        ("matches_term(lower(msg), 'error') AND host = 'a'", true),
-        ("matches(msg, 'error disk')", true),
+        ("matches_term(lower(msg), 'error') AND ts >= 0", true, false),
+        ("matches_term(lower(msg), 'missing')", true, false),
+        (
+            "matches_term(lower(msg), 'error') AND host = 'a'",
+            true,
+            false,
+        ),
+        ("matches(msg, 'error disk')", true, false),
         (
             "matches_term(lower(msg), 'warn') OR matches_term(lower(msg), 'retry')",
             true,
+            false,
         ),
         (
             "(matches_term(lower(msg), 'warn') OR matches_term(lower(msg), 'missing')) \
              AND NOT matches_term(lower(msg), 'full')",
             true,
+            false,
         ),
         (
             "matches_term(lower(msg), 'terror') \
              AND NOT (matches_term(lower(msg), 'disk') OR matches_term(lower(msg), 'ok'))",
             true,
+            false,
         ),
-        // Partial time coverage, a negation alone or inside a disjunction,
-        // disjunctions with other conditions, and terms that are not single
-        // tokens are scanned.
-        ("matches_term(lower(msg), 'error') AND ts >= 2000", false),
+        // Files cut by the time range are counted from their proven rows.
+        (
+            "matches_term(lower(msg), 'error') AND ts >= 2000",
+            true,
+            true,
+        ),
+        (
+            "matches(msg, 'error -disk') AND ts >= 2000 AND ts < 3000",
+            false,
+            true,
+        ),
+        // A negation alone or inside a disjunction, disjunctions with other
+        // conditions, and terms that are not single tokens are scanned.
         (
             "matches_term(lower(msg), 'error') OR NOT matches_term(lower(msg), 'disk')",
             false,
+            false,
         ),
-        ("matches_term(lower(msg), 'error') OR host = 'a'", false),
+        (
+            "matches_term(lower(msg), 'error') OR host = 'a'",
+            false,
+            false,
+        ),
         (
             "(matches_term(lower(msg), 'error') AND matches_term(lower(msg), 'disk')) \
              OR matches_term(lower(msg), 'warn')",
             false,
+            false,
         ),
-        ("NOT matches_term(lower(msg), 'error')", false),
-        ("matches_term(lower(msg), 'error_code')", false),
-        ("matches_term(msg, 'error')", false),
+        ("NOT matches_term(lower(msg), 'error')", false, false),
+        ("matches_term(lower(msg), 'error_code')", false, false),
+        ("matches_term(msg, 'error')", false, false),
     ] {
         let truth = count_rows(
             frontend,
@@ -730,6 +760,7 @@ async fn check_fulltext_term_counts(frontend: &Instance) {
             counted,
             "{sql}: {plan}"
         );
+        assert_eq!(plan.contains("UnionExec"), selected, "{sql}: {plan}");
     }
 
     // Postings count overwritten rows, so tables that deduplicate don't count.
@@ -852,11 +883,12 @@ async fn test_fulltext_term_selection_disabled() {
 /// memtables.
 async fn check_fulltext_term_selection(frontend: &Instance) {
     for (table, indexed) in [("ft_sel", true), ("ft_sel_truth", false)] {
+        let skipping = if indexed { "SKIPPING INDEX" } else { "" };
         execute_sql(
             frontend,
             &format!(
                 "CREATE TABLE {table} (
-                    host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, msg STRING, code INT
+                    host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, msg STRING, code INT {skipping}
                 ) PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
                 ENGINE=mito WITH (append_mode = 'true')"
             ),
@@ -951,7 +983,52 @@ async fn check_fulltext_term_selection(frontend: &Instance) {
              ORDER BY host, ts",
             true,
         ),
+        // Conditions on other columns filter the proven rows.
+        (
+            "SELECT host, ts FROM {t} WHERE matches_term(lower(msg), 'error') AND code > 4 ORDER BY host, ts",
+            true,
+        ),
+        (
+            "SELECT host, ts FROM {t} WHERE matches(msg, 'error disk') \
+             AND (code > 6 OR host = 'b') AND code IS NOT NULL ORDER BY host, ts",
+            true,
+        ),
+        (
+            "SELECT host, ts FROM {t} WHERE matches_term(lower(msg), 'error') AND code = 7 ORDER BY host, ts",
+            true,
+        ),
+        (
+            "SELECT host, max(code) AS m FROM {t} WHERE matches_term(lower(msg), 'disk') \
+             AND ts >= 2000 AND code < 9 GROUP BY host ORDER BY host",
+            true,
+        ),
+        (
+            "SELECT count(*) FROM {t} WHERE matches_term(lower(msg), 'error') AND code > 4",
+            true,
+        ),
+        (
+            "SELECT count(*) FROM {t} WHERE matches_term(lower(msg), 'error') AND ts >= 2500",
+            true,
+        ),
+        (
+            "SELECT count(code) AS c FROM {t} WHERE matches_term(lower(msg), 'error') AND host <> 'a'",
+            true,
+        ),
         // The text column is read, or the filter is not only terms.
+        (
+            "SELECT host, ts FROM {t} WHERE matches_term(lower(msg), 'error') \
+             AND (code > 4 OR msg = 'error') ORDER BY host, ts",
+            false,
+        ),
+        (
+            "SELECT host, ts FROM {t} WHERE matches_term(lower(msg), 'error') \
+             AND msg LIKE '%disk%' ORDER BY host, ts",
+            false,
+        ),
+        (
+            "SELECT count(msg) AS c FROM {t} WHERE matches_term(lower(msg), 'error')",
+            false,
+        ),
         (
             "SELECT host, ts FROM {t} WHERE matches_term(lower(msg), 'error') \
              OR NOT matches_term(lower(msg), 'disk') ORDER BY host, ts",
@@ -959,10 +1036,6 @@ async fn check_fulltext_term_selection(frontend: &Instance) {
         ),
         (
             "SELECT host, msg FROM {t} WHERE matches_term(lower(msg), 'error') ORDER BY host, ts",
-            false,
-        ),
-        (
-            "SELECT host, ts FROM {t} WHERE matches_term(lower(msg), 'error') AND code > 4 ORDER BY host, ts",
             false,
         ),
         (
@@ -1100,6 +1173,13 @@ async fn check_fulltext_time_topk(frontend: &Instance) {
         ),
         // The file with host 'b' isn't narrowed.
         (format!("{term} AND host = 'a'"), "ts DESC LIMIT 2", None),
+        // The newest proven rows of the file with hosts 'a' and 'b' are of
+        // host 'b', so narrowing to them would drop a/96000.
+        (
+            format!("{term} AND host <> 'b'"),
+            "ts DESC, host LIMIT 2",
+            Some(false),
+        ),
         (
             format!("{term} AND ts >= 50000"),
             "ts DESC, host LIMIT 3",
