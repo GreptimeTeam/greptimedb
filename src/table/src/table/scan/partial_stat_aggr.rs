@@ -893,7 +893,7 @@ mod tests {
                 or(not(leaf("b")).unwrap(), not(leaf("c")).unwrap())
             )
         ));
-        // A negated clause alone would match NULL text.
+        // A posting complement would include NULL rows.
         assert!(!matches(&[(true, vec!["a"])], &not(leaf("a")).unwrap()));
     }
 
