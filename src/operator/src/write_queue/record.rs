@@ -180,11 +180,12 @@ pub(crate) enum RecordCharge {
 /// request allocation drops before its shared guards and request charge.
 #[must_use = "dropping this handle releases the retained request and its charges"]
 pub(crate) struct RetainedRequest {
-    /// Dropped before the shared guards and request charge.
+    /// Owns the original request allocation transferred from [`Record`].
     request: Arc<RegionRequest>,
-    /// Clones of the record's shared guards.
+    /// Keeps the record's guarded allocations charged while this handle
+    /// exists.
     _shared: Vec<SharedCharge>,
-    /// The guard supplied to [`Record::retain_request`], released last.
+    /// Keeps the request charge reserved while this handle exists.
     _request_charge: ChargeGuard,
 }
 
@@ -212,13 +213,10 @@ impl RetainedRequest {
 
     /// Returns the retained region request payload.
     ///
-    /// The borrow transfers neither ownership nor charge responsibility, clones
-    /// no shared guard, and does not extend a shared-guard lifetime. The borrow
-    /// lifetime is distinct from the underlying `Arc<RegionRequest>` allocation:
-    /// a ref-counted handle derived from the request, such as a `bytes::Bytes`
-    /// clone, can outlive the borrow.
-    ///
-    /// A derived handle must not outlive this handle unless its owner keeps its
+    /// The borrow transfers neither ownership nor charge responsibility and
+    /// does not clone or extend a shared-guard lifetime. A ref-counted handle
+    /// derived from the request, such as a `bytes::Bytes` clone, can outlive
+    /// the borrow; it must not outlive this handle unless its owner keeps its
     /// own matching [`SharedCharge`] covering the shared allocation alive for
     /// as long as the handle can access it.
     pub(crate) fn request(&self) -> &RegionRequest {
