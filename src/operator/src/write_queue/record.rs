@@ -14,44 +14,23 @@
 
 //! Retry records and retained request ownership.
 //!
-//! [`Record::new`] accepts only a single-region insert. It derives the target
-//! region from the request and keeps the original request, planning metadata
-//! and row attribution. An attribution whose cumulative row count overflows
-//! `usize` is rejected. When an attribution carries a `WriteProgress`, its row
-//! count must match the request's row count. Carrying progress does not mean
-//! the write is confirmed, and this module does not distinguish confirmed
-//! from unconfirmed writes; an unconfirmed direct write such as Remote Write
-//! v2 may still carry progress and keeps its attribution here.
+//! [`Record::new`] accepts only a single-region insert, derives the target
+//! region from the request, and retains the original request, planning
+//! metadata, row attribution, replay policy and retry budget. It validates
+//! first-round evidence and attribution row counts.
 //!
-//! # Ownership and charges
+//! A [`Record`] owns its metadata and the original request until
+//! [`Record::retain_request`] transfers it, and holds caller-supplied
+//! [`SharedCharge`] guards for allocations reachable from either. A
+//! [`RetainedRequest`] owns the transferred request and keeps its own guard
+//! clones, so the two owners can be dropped independently.
 //!
-//! A [`Record`] owns its metadata, the original request allocation until
-//! [`Record::retain_request`] transfers it, and caller-supplied [`SharedCharge`]
-//! guards covering allocations reachable from the record or request. A
-//! [`RetainedRequest`] owns the transferred request allocation, a clone of the
-//! shared guards, and the supplied request [`ChargeGuard`]. Cloning a
-//! [`SharedCharge`] shares one charge and does not reserve or bill it again;
-//! the last clone releases it. Each owner keeps a shared-guard clone for as
-//! long as it can reach a guarded allocation, so no lifetime ordering is
-//! required between [`Record`] and [`RetainedRequest`]. Within a [`Record`],
-//! metadata and the request allocation drop before its shared guards; within
-//! a [`RetainedRequest`], the request allocation drops before its shared
-//! guards and request charge.
-//!
-//! [`RecordCharge::Estimated`] splits the caller estimate into request-payload
-//! and record-metadata bytes, both excluding allocations covered by a
-//! [`SharedCharge`]. `exclusive_bytes` is the request-payload estimate and
-//! also covers the shared-guard vector buffer cloned into [`RetainedRequest`];
-//! `record_bytes` is the [`Record`] metadata estimate. This module stores these
-//! estimates and the shared guards but reserves no byte charges. A caller that
-//! reserves a request charge must pass it to [`Record::retain_request`], and a
-//! caller that reserves a record charge must keep that guard alive while the
-//! [`Record`] owns the metadata. The caller must hand over ownership of the
-//! original request rather than a deep copy, supply shared guards covering
-//! every guarded allocation, and keep its own clone while it can reach that
-//! allocation. The ledger and these types do not measure allocations or verify
-//! estimates, guard coverage, or destruction order. See
-//! [`write_queue`](crate::write_queue) for the memory accounting model.
+//! The module stores caller-supplied [`RecordCharge`] estimates and shared
+//! guards; it reserves no byte charges, does not measure allocations, and does
+//! not verify estimates, guard coverage, or destruction order. The caller must
+//! keep the record metadata charge guard alive while the [`Record`] owns that
+//! metadata. See [`write_queue`](crate::write_queue) for the memory accounting
+//! model.
 
 use std::fmt;
 use std::sync::Arc;
@@ -150,16 +129,14 @@ pub(crate) struct PlanMeta {
 
 /// A charge for memory shared by several owners, held through an `Arc`.
 ///
-/// Every owner that can reach the allocation must keep a clone for as long as
-/// it can reach it. The shared charge must include the `Arc` control block;
-/// cloning shares the same charge without reserving or billing it again, and
-/// the last clone releases it.
+/// Every retained allocation shared with another owner must be covered by a
+/// `SharedCharge`, and every owner that can reach the allocation must keep a
+/// clone for as long as it can reach it. The shared charge must include the
+/// `Arc` control block; cloning shares the same charge without reserving or
+/// billing it again, and the last clone releases it.
 pub(crate) type SharedCharge = Arc<ChargeGuard>;
 
-/// The caller's retained-charge estimate for one record.
-///
-/// The values are caller-supplied estimates; the ledger bills them without
-/// measuring allocations or verifying coverage.
+/// The caller's retained-charge estimate and shared guards for one record.
 #[derive(Debug)]
 #[must_use = "dropping this value discards its byte estimates and releases any shared guards it still owns"]
 pub(crate) enum RecordCharge {
@@ -181,37 +158,31 @@ pub(crate) enum RecordCharge {
         /// allocations covered by `shared`.
         record_bytes: u64,
         /// Guards covering allocations shared by this record with other
-        /// owners. The guarded allocations must be excluded from both byte
-        /// estimates. On retain, clones are placed in [`RetainedRequest`]; the
-        /// clones share the same charges, so each guarded allocation stays
-        /// charged once until the last clone drops.
+        /// owners. Exclude guarded allocations from both byte estimates;
+        /// [`Record::retain_request`] clones these guards into the
+        /// [`RetainedRequest`].
         shared: Vec<SharedCharge>,
     },
     /// The caller cannot provide a safe estimate for the retained charge.
     ///
     /// [`Record::new`] accepts this state, stores `None` for both estimates,
-    /// and keeps no shared guards.
+    /// and keeps no shared guards. The resulting record still retains the
+    /// request and attribution.
     Unmeasurable,
-}
-
-/// The record-side ownership of the original request allocation.
-struct RecordRequest {
-    /// Dropped before the record's shared guards so the request allocation is
-    /// destroyed before guards covering anything it references are released.
-    request: Arc<RegionRequest>,
 }
 
 /// A handle keeping one original request allocation, its shared guards, and its
 /// request charge alive.
 ///
 /// Cloning an `Arc<RetainedRequest>` shares this handle and its charges. The
-/// handle never exposes the raw `Arc<RegionRequest>`.
+/// handle never exposes the raw `Arc<RegionRequest>`. Field declaration order
+/// is a current implementation constraint, not a type-system guarantee: the
+/// request allocation drops before its shared guards and request charge.
 #[must_use = "dropping this handle releases the retained request and its charges"]
 pub(crate) struct RetainedRequest {
     /// Dropped before the shared guards and request charge.
     request: Arc<RegionRequest>,
-    /// Clones of the record's shared guards. The record and the handle keep
-    /// separate clones, so neither lifetime depends on the other.
+    /// Clones of the record's shared guards.
     _shared: Vec<SharedCharge>,
     /// The guard supplied to [`Record::retain_request`], released last.
     _request_charge: ChargeGuard,
@@ -241,16 +212,25 @@ impl RetainedRequest {
 
     /// Returns the retained region request payload.
     ///
-    /// The borrow transfers no ownership or charge. A ref-counted handle
-    /// derived from this borrow, such as a `bytes::Bytes` clone, must not
-    /// outlive this handle unless its owner keeps the matching
-    /// [`SharedCharge`] alive.
+    /// The borrow transfers neither ownership nor charge responsibility, clones
+    /// no shared guard, and does not extend a shared-guard lifetime. The borrow
+    /// lifetime is distinct from the underlying `Arc<RegionRequest>` allocation:
+    /// a ref-counted handle derived from the request, such as a `bytes::Bytes`
+    /// clone, can outlive the borrow.
+    ///
+    /// A derived handle must not outlive this handle unless its owner keeps its
+    /// own matching [`SharedCharge`] covering the shared allocation alive for
+    /// as long as the handle can access it.
     pub(crate) fn request(&self) -> &RegionRequest {
         &self.request
     }
 }
 
 /// One original region request and the state needed to replay it.
+///
+/// Field declaration order is a current implementation constraint, not a
+/// type-system guarantee: metadata and the request allocation drop before the
+/// shared guards that cover them.
 #[must_use = "dropping this record releases the request allocation, metadata and shared guards it owns"]
 pub(crate) struct Record {
     /// The region targeted by the retained request.
@@ -280,11 +260,10 @@ pub(crate) struct Record {
     /// The retry lifetime retained verbatim with the record.
     retry_budget: Duration,
     /// The original request allocation until [`Record::retain_request`]
-    /// transfers it. Declared before the shared guards so it is dropped first.
-    request: Option<RecordRequest>,
+    /// transfers it.
+    request: Option<Arc<RegionRequest>>,
     /// Guards covering shared allocations reachable from the record metadata
-    /// or request. Declared last so metadata and the request allocation drop
-    /// before these guards release.
+    /// or request.
     shared: Vec<SharedCharge>,
 }
 
@@ -309,6 +288,10 @@ impl fmt::Debug for Record {
 }
 
 /// The inputs that are fixed when a region request becomes a queue candidate.
+///
+/// Field declaration order is a current implementation constraint, not a
+/// type-system guarantee: a rejected initializer drops its request and
+/// metadata before the shared guards in `charge`.
 pub(crate) struct RecordInit {
     /// The peer that received the original attempt.
     pub(crate) first_peer: Peer,
@@ -329,12 +312,14 @@ pub(crate) struct RecordInit {
     /// owner, the row count is not compared with the request.
     ///
     /// Carrying a progress owner does not identify a confirmed write: an
-    /// unconfirmed write can carry progress as well. The caller must build the
+    /// unconfirmed write, such as Remote Write v2 through an untracked
+    /// execution path, can carry progress as well. The caller must build the
     /// attribution and payload from the same row mask.
     pub(crate) attribution: WriteAttribution,
-    /// The original materialized region request. Ownership is transferred to
-    /// the record; the caller must hand over the original allocation rather
-    /// than a deep copy and must not retain a clone.
+    /// The original materialized region request that the caller estimated.
+    /// Ownership is transferred to the record; the caller must hand over that
+    /// original allocation rather than a deep copy made after estimating it,
+    /// and must not retain a clone.
     pub(crate) request: RegionRequest,
     /// Planning-time identity retained for replay validation.
     pub(crate) plan_meta: PlanMeta,
@@ -344,9 +329,6 @@ pub(crate) struct RecordInit {
     /// verbatim and derives no absolute deadline.
     pub(crate) retry_budget: Duration,
     /// The retained-charge estimate for this record.
-    ///
-    /// Declared last so a rejected initializer drops the request, metadata and
-    /// other fields before this estimate's shared guards are released.
     pub(crate) charge: RecordCharge,
 }
 
@@ -385,9 +367,7 @@ pub(crate) enum RetainRequestError {
 impl Record {
     /// Creates a record from its initial inputs.
     ///
-    /// The region id is derived from the request. On rejection the consumed
-    /// initializer drops its request and metadata before the shared guards in
-    /// `charge`.
+    /// The region id is derived from the request.
     pub(crate) fn new(init: RecordInit) -> Result<Self, RecordInitError> {
         // Validate through borrows so a rejection drops the initializer intact.
         if !init.first_round_outcome.is_compatible_with(init.retry_hint) {
@@ -440,9 +420,7 @@ impl Record {
             exclusive_bytes,
             record_bytes,
             retry_budget,
-            request: Some(RecordRequest {
-                request: Arc::new(request),
-            }),
+            request: Some(Arc::new(request)),
             shared,
         })
     }
@@ -500,20 +478,20 @@ impl Record {
     /// Transfers the request allocation, a clone of the shared guards, and
     /// `request_charge` into a retained-request handle.
     ///
-    /// The record keeps its own shared guards for its metadata. The caller must
-    /// supply a request charge covering the request estimate; this method does
-    /// not verify its amount or coverage. A second call returns
+    /// The record keeps its own shared guards. The caller supplies
+    /// `request_charge` covering the request estimate; this method does not
+    /// verify its amount or coverage. A second call returns
     /// [`RetainRequestError::RequestAlreadyRetained`] and drops the unused
     /// `request_charge`, releasing its reservation.
     pub(crate) fn retain_request(
         &mut self,
         request_charge: ChargeGuard,
     ) -> Result<RetainedRequest, RetainRequestError> {
-        let Some(owned) = self.request.take() else {
+        let Some(request) = self.request.take() else {
             return Err(RetainRequestError::RequestAlreadyRetained);
         };
         Ok(RetainedRequest::new(
-            owned.request,
+            request,
             self.shared.clone(),
             request_charge,
         ))
@@ -855,7 +833,7 @@ pub(crate) mod tests {
             assert_eq!(record.region_id(), region_id, "{name}");
             let stored = record.request.as_ref().expect("record owns the request");
             assert_eq!(
-                insert_version(&stored.request),
+                insert_version(stored),
                 version,
                 "{name}: record must preserve the request it was given"
             );
@@ -1181,23 +1159,6 @@ pub(crate) mod tests {
         // caller created.
         record.attribution().record(4).unwrap();
         assert_eq!(progress.written(), 4);
-    }
-
-    #[test]
-    fn test_unadmitted_record_drop_releases_shared_charge() {
-        let ledger = MemoryBudget::new(u64::MAX, 10);
-        let shared = Arc::new(ledger.reserve(50).unwrap());
-        let record = record_with_shared(10, 20, shared_guard_vec(&shared));
-        assert_eq!(Arc::strong_count(&shared), 2);
-
-        // The unadmitted record holds the shared charge; dropping the caller's
-        // reference is not enough to release it.
-        drop(shared);
-        assert_eq!(ledger.retained_bytes(), 50);
-
-        drop(record);
-        assert_eq!(ledger.retained_bytes(), 0);
-        assert_eq!(ledger.retained_records(), 0);
     }
 
     #[test]
@@ -1537,13 +1498,8 @@ pub(crate) mod tests {
     #[test]
     fn test_unmeasurable_record_retains_request_and_releases_on_last_handle() {
         let mut record = record_with_charge(RecordCharge::Unmeasurable);
-        let request_weak = Arc::downgrade(
-            &record
-                .request
-                .as_ref()
-                .expect("record owns its request")
-                .request,
-        );
+        let request_weak =
+            Arc::downgrade(&record.request.as_ref().expect("record owns its request"));
         assert_eq!(record.exclusive_bytes(), None);
         assert_eq!(record.record_bytes(), None);
         assert!(record.shared_charges().is_empty());

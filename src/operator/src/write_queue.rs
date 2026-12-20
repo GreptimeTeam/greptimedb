@@ -47,13 +47,17 @@
 //! or underestimated retained allocation is not detected by the ledger and
 //! can cause actual retained memory to exceed the configured limit.
 //!
-//! Allocator metadata, usable-size and size-class rounding, container spare
-//! capacity, and timer-heap entries, channel buffers and per-task allocations
-//! added by a later scheduler or worker are outside the estimate: components
-//! that add those costs account for their own memory when they are added, and
-//! the budget reserves no placeholder for storage that does not exist yet.
-//! Callers must size retained buffers by capacity and estimate conservatively,
-//! because admission cannot verify them.
+//! Allocator metadata, usable-size and size-class rounding are outside the
+//! estimate. Container spare capacity and per-node overhead are outside the
+//! estimate only for containers owned by the queue store itself, such as a
+//! queue store's `VecDeque` or `HashMap` index; callers must size retained
+//! buffers by retained capacity, including any spare capacity. Timer-heap
+//! entries, channel buffers and per-task allocations added by a later
+//! scheduler or worker are also outside the estimate: components that add
+//! those costs account for their own memory when they are added, and the
+//! budget reserves no placeholder for storage that does not exist yet.
+//! Because sizes are layout estimates, the budget can reject earlier than the
+//! actual retained bytes require.
 //!
 //! An allocation shared by several owners is charged once through one guard
 //! that all owners share. The charge is not rebilled when the guard is cloned,
