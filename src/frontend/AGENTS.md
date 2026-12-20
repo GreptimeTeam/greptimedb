@@ -57,8 +57,8 @@ including caches owned by pipeline and protocol handlers.
   `PromQueryInterceptor::pre_execute_exemplars`. Exact metric selectors project
   the union of current logical-table tags; broad or unresolved selectors retain
   all tags. Responses report only public labels: series that share a label set
-  merge into one entry, while the stored source IDs stay in the observation key
-  so distinct stored rows are not deduplicated against each other.
+  merge into one entry, and observations are deduplicated by timestamp, value
+  bits and exemplar labels, matching Prometheus duplicate semantics.
   The process ticket retains the configured slow-query timer through collection;
   its query text includes the expression and inclusive nanosecond scan bounds.
 - **Logical-table batch DDL** (`instance.rs`): dedicated SQL handler → bounded

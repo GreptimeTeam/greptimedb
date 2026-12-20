@@ -5693,34 +5693,9 @@ async fn test_exemplar_source_tag_reconciliation() {
         .unwrap();
     // Dropping the source prunes its tags; with the stored IDs gone from the
     // labels, the two pruned `first` series share one label set and merge into
-    // a single entry, keeping both observations.
-    let mut pruned = before.clone();
-    for series in &mut pruned {
-        series.series_labels.remove("first_only");
-        series.series_labels.remove("later");
-    }
-    pruned.sort_by(|a, b| a.series_labels.cmp(&b.series_labels));
-    let mut merged: Vec<servers::exemplar::query::Series> = Vec::new();
-    for series in pruned {
-        if let Some(last) = merged.last_mut()
-            && last.series_labels == series.series_labels
-        {
-            last.exemplars.extend(series.exemplars);
-            last.exemplars.sort_by(|a, b| {
-                a.labels
-                    .cmp(&b.labels)
-                    .then(a.timestamp.total_cmp(&b.timestamp))
-            });
-            continue;
-        }
-        merged.push(series);
-    }
-    assert_eq!(merged, after);
-    assert_eq!(
-        after.len(),
-        2,
-        "series that share a public label set merge into one entry"
-    );
+    // a single entry. Their observations differ only in exemplar labels, so
+    // both survive.
+    assert_eq!(after.len(), 2);
     let first = after
         .iter()
         .find(|series| {
@@ -5728,9 +5703,22 @@ async fn test_exemplar_source_tag_reconciliation() {
         })
         .unwrap();
     assert_eq!(
-        first.exemplars.len(),
-        2,
-        "both pruned observations survive the merge"
+        first.exemplars,
+        vec![
+            servers::exemplar::query::Observation {
+                labels: BTreeMap::from([("trace_id".into(), "trace".to_string())]),
+                value: "1".into(),
+                timestamp: 0.001,
+            },
+            servers::exemplar::query::Observation {
+                labels: BTreeMap::from([
+                    ("later".into(), "present".to_string()),
+                    ("trace_id".into(), "trace".to_string()),
+                ]),
+                value: "1".into(),
+                timestamp: 0.001,
+            },
+        ]
     );
     let filtered = frontend
         .query_exemplars(
