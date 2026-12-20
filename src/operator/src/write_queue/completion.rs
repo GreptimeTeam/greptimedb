@@ -165,7 +165,7 @@ impl CompletionEntry {
 
         #[cfg(test)]
         {
-            // Drop the lock first so a test publisher can settle while the
+            // Drop the lock first so the test hook can settle while the
             // waiter is between the state check and waiting on the
             // notification.
             drop(state);
@@ -188,12 +188,10 @@ impl CompletionHandle {
     /// [completion contract](crate::write_queue#completion).
     pub(crate) async fn wait(&self, completion_deadline: Instant) -> CompletionWait {
         loop {
+            // Create `notified` before reading the state: it receives every
+            // `notify_waiters` call made after its creation, so a settlement
+            // published after the read still wakes this wait.
             let notified = self.entry.notify.notified();
-            tokio::pin!(notified);
-            // Register before reading the state: a settlement published after
-            // the read but before the select would otherwise notify a waiter
-            // that is not yet registered, and the wake-up would be lost.
-            notified.as_mut().enable();
 
             if let Some(wait) = self.entry.observe(completion_deadline) {
                 return wait;
@@ -203,7 +201,7 @@ impl CompletionHandle {
             // Both arms resume the loop so the next iteration observes and
             // classifies the entry again.
             tokio::select! {
-                _ = notified.as_mut() => {}
+                _ = notified => {}
                 _ = sleep => {}
             }
         }
@@ -369,23 +367,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_wait_observes_settlement_published_before_deadline() {
-        let budget = MemoryBudget::new(u64::MAX, 4);
-        let (entry, handle) = completion_entry(&budget);
-        let now = Instant::now();
-        let deadline = now + Duration::from_secs(60);
-
-        entry
-            .settle_at(FinalSettlement::Applied, now)
-            .expect("entry is unpublished");
-
-        assert_eq!(
-            handle.wait(deadline).await,
-            CompletionWait::Settled(FinalSettlement::Applied)
-        );
-    }
-
-    #[tokio::test]
     async fn test_wait_observes_settlement_published_before_deadline_even_if_wait_starts_late() {
         let budget = MemoryBudget::new(u64::MAX, 4);
         let (entry, handle) = completion_entry(&budget);
@@ -504,61 +485,27 @@ mod tests {
         let (entry, handle) = completion_entry(&budget);
         let deadline = Instant::now() + Duration::from_secs(60);
 
-        // The hook pauses the waiter after `observe` has checked the entry as
-        // unsettled and released its lock, before `wait` starts awaiting
-        // `notified`. The publisher settles only after that check and releases
-        // the waiter only after the notification has been sent. Blocking
-        // channels release the other side on panic instead of deadlocking the
-        // test like a barrier. Both receive timeouts only guard failure paths,
-        // such as the hook not running or the publisher failing; they do not
-        // order the normal path.
-        let (observed_tx, observed_rx) = std::sync::mpsc::channel();
-        let (settled_tx, settled_rx) = std::sync::mpsc::channel();
-        // Record hook errors instead of panicking inside `poll_wait`, so the
-        // test still joins the publisher and propagates its panic, if any.
-        let hook_result = Arc::new(Mutex::new(None::<Result<(), String>>));
-        let hook_result_writer = Arc::clone(&hook_result);
+        // The hook runs after `observe` has checked the entry as unsettled and
+        // released its lock, so it publishes a settlement before `wait`
+        // starts awaiting `notified`. `notified` was created before `observe`,
+        // and `notify_waiters` notifies every `Notified` created before the
+        // call, so the settlement is not lost: the first poll returns `Ready`
+        // instead of parking until the deadline.
+        let weak_entry = Arc::downgrade(&entry);
         entry.set_after_observe_hook(move || {
-            let result = observed_tx
-                .send(())
-                .map_err(|_| "publisher stopped before receiving the observation".to_owned())
-                .and_then(|()| {
-                    settled_rx
-                        .recv_timeout(Duration::from_secs(5))
-                        .map_err(|err| {
-                            format!("publisher did not publish the settlement notification: {err}")
-                        })
-                });
-            *hook_result_writer.lock() = Some(result);
-        });
-
-        let publisher_entry = Arc::clone(&entry);
-        let publisher = std::thread::spawn(move || {
-            observed_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("waiter reported an unsettled observation");
-            publisher_entry
+            weak_entry
+                .upgrade()
+                .expect("the entry is alive while the wait is being polled")
                 .settle(FinalSettlement::Applied)
                 .expect("entry is unpublished");
-            settled_tx.send(()).expect("waiter is waiting");
         });
 
         let wake_flag = Arc::new(WakeFlag(AtomicBool::new(false)));
         let waker = Waker::from(Arc::clone(&wake_flag));
         let mut wait = Box::pin(handle.wait(deadline));
 
-        // `notified` was enabled before `observe`, so the notification sent
-        // while the waiter was paused is not lost: the first poll observes the
-        // settlement instead of parking until the deadline.
-        let result = poll_wait(wait.as_mut(), &waker);
-        publisher.join().expect("publisher thread failed");
-        hook_result
-            .lock()
-            .take()
-            .expect("after-observe hook did not run")
-            .expect("publisher did not publish the settlement notification");
         assert_eq!(
-            result,
+            poll_wait(wait.as_mut(), &waker),
             Poll::Ready(CompletionWait::Settled(FinalSettlement::Applied))
         );
     }
