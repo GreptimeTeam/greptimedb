@@ -1339,28 +1339,6 @@ fn evaluated_sparse_runs_share_row_preserve_gaps_and_finality() {
 }
 
 #[test]
-fn measure_row_counts_the_stored_hidden_identity_label_and_value() {
-    let metric = metric(Some("cpu"), &[("host", "a")]);
-    let row = |metric: SeriesLabels| FrameRow {
-        key: None,
-        metric: Some(metric),
-        is_last: true,
-        time: RowTime::Spans(vec![GridSpan::new(0, 1)]),
-        payload: RowPayload::Samples(vec![Samples::from_float(Float64Array::from(vec![Some(
-            1.0,
-        )]))]),
-        bytes: 0,
-    };
-    let baseline = measure_row(&row(metric.clone())).unwrap();
-    let mut hidden_metric = metric;
-    hidden_metric.set_hidden_identity(Some(Arc::from("hidden-1")));
-    assert_eq!(
-        measure_row(&row(hidden_metric)).unwrap(),
-        baseline + 16 + crate::series::HIDDEN_SERIES_IDENTITY_LABEL.len() + "hidden-1".len()
-    );
-}
-
-#[test]
 fn evaluated_incremental_measure_matches_full_measure_at_exact_byte_budget() {
     let base = test_schema(&["value"]);
     let schema = SeriesSchema {

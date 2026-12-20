@@ -22,12 +22,12 @@ use std::sync::Arc;
 use datafusion::arrow::array::builder::NullBufferBuilder;
 use datafusion::arrow::array::{Array, Float64Array, UInt32Array};
 use datafusion::error::{DataFusionError, Result};
+use datatypes::series::SeriesLabels;
 use datatypes::series::histogram::{HistogramBatch, HistogramBatchBuilder};
 use datatypes::series::samples::{
     DenseSamplesRef, HistogramSamples, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
 };
 use datatypes::series::time::{EvalGrid, GridRange, GridSpan, TimeAxis};
-use datatypes::series::{HIDDEN_SERIES_IDENTITY_LABEL, SeriesLabels};
 
 use crate::histogram_eval::float_histogram::FloatHistogram;
 
@@ -50,8 +50,16 @@ pub(crate) fn series_bytes(series: &Series) -> usize {
             segments.saturating_mul(std::mem::size_of::<Samples>() + std::mem::size_of::<usize>()),
         )
         .saturating_add(fields_bytes(&series.fields))
+        .saturating_add(series.metric.name().map_or(0, str::len))
         .saturating_add(std::mem::size_of_val(series.metric.tags()))
-        .saturating_add(series.metric.logical_byte_size())
+        .saturating_add(
+            series
+                .metric
+                .tags()
+                .iter()
+                .map(|tag| tag.name.len() + tag.value.len())
+                .sum::<usize>(),
+        )
 }
 
 pub(crate) fn fields_bytes(fields: &SeriesFields) -> usize {
@@ -563,24 +571,6 @@ pub(crate) fn label_set(metric: &SeriesLabels) -> LabelSet {
         .collect()
 }
 
-/// The label set that keeps stored series apart: [`label_set`] plus the hidden storage identity.
-///
-/// Internal routing and merging use this; PromQL matching and output use [`label_set`].
-pub(crate) fn identity_label_set(metric: &SeriesLabels) -> LabelSet {
-    let hidden = metric.hidden_identity().map(|hidden| {
-        (
-            Arc::<str>::from(HIDDEN_SERIES_IDENTITY_LABEL),
-            Arc::<str>::from(hidden),
-        )
-    });
-    let mut labels = label_set(metric);
-    if let Some(hidden) = hidden {
-        labels.push(hidden);
-        labels.sort();
-    }
-    labels
-}
-
 /// Merges series that share a label set into one, as Prometheus does after a function that
 /// rewrites labels or drops `__name__`. Errors when two of them hold the same field at one point.
 ///
@@ -594,7 +584,7 @@ pub fn merge_same_labelset(schema: &Arc<SeriesSchema>, series: Vec<Series>) -> R
     let mut groups: HashMap<LabelSet, Vec<usize>> = HashMap::with_capacity(series.len());
     let mut collided = false;
     for (index, series) in series.iter().enumerate() {
-        match groups.entry(identity_label_set(&series.metric)) {
+        match groups.entry(label_set(&series.metric)) {
             Entry::Occupied(mut entry) => {
                 entry.get_mut().push(index);
                 collided = true;
@@ -715,7 +705,6 @@ fn merge_field(
                 if value.is_some() {
                     let labels: Vec<_> = labels
                         .iter()
-                        .filter(|(name, _)| name.as_ref() != HIDDEN_SERIES_IDENTITY_LABEL)
                         .map(|(name, value)| format!("{name}=\"{value}\""))
                         .collect();
                     return Err(DataFusionError::Execution(format!(

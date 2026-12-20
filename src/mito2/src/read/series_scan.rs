@@ -936,10 +936,6 @@ impl RegionScanner for SeriesScan {
         self.properties.set_logical_region(logical_region);
     }
 
-    fn set_logical_primary_key_columns(&mut self, columns: Arc<[store_api::storage::ColumnId]>) {
-        self.properties.set_logical_primary_key_columns(columns);
-    }
-
     fn set_query_load_region_id(&mut self, region_id: store_api::storage::RegionId) {
         self.properties.set_query_load_region_id(region_id);
     }

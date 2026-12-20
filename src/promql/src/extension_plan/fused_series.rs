@@ -91,13 +91,12 @@ use datatypes::series::frame::{
     FrameContent, FrameLabelMode, SeriesFrameDeclaration, aggregate_state_frame_schema,
 };
 use datatypes::series::histogram::{BucketSideView, HistogramView};
-use datatypes::series::raw::{RawSeriesChunk, SeriesIdentity};
+use datatypes::series::raw::RawSeriesChunk;
 use datatypes::series::samples::{DenseSamplesRef, FieldSpec, SampleRef, Samples, SeriesSchema};
 use datatypes::series::time::{EvalGrid, GridSpec};
 use futures::stream::SelectAll;
 use futures::{Stream, StreamExt, TryStreamExt};
 use store_api::region_engine::RawLabelSource;
-use store_api::storage::ColumnId;
 use table::table::scan::SeriesScanExec;
 
 use crate::evaluated::EvaluatedChunk;
@@ -2114,8 +2113,6 @@ pub struct FusedSeriesExec {
     format: FusedOutputFormat,
     /// Whether this node is a partition-local canonical producer.
     canonical_producer: bool,
-    /// Whether a raw source's physical key has a column its bound labels do not report.
-    hidden_identity_sources: Vec<bool>,
     /// This node's partitioning, emission and boundedness.
     properties: Arc<PlanProperties>,
 }
@@ -2184,13 +2181,10 @@ pub fn keys_survive_metadata_drop<'a, 'b>(
 
 /// Whether a drop that removes only the metadata labels keeps stored series apart.
 ///
-/// `logical_tags` are the tag names every stored series of the scan reports, and `key_columns` are
-/// the columns the scan keys one series by. Range windows remove `__name__`, `__type__` and
-/// `__unit__` and leave every ordinary tag value, empty values included, so a nullable ordinary key
-/// column holding `NULL` in one series and `''` in another stays distinct. A metadata-named key
-/// column folds two stored series even when the scan does not report it as a label, so neither a
-/// reported tag nor a key column may be a metadata label. A kernel that drops empty label values as
-/// well needs [`keys_survive_metadata_drop`].
+/// Range windows remove `__name__`, `__type__` and `__unit__` and leave every ordinary tag value,
+/// empty values included, so a nullable key column holding `NULL` in one series and `''` in
+/// another stays distinct. A kernel that drops empty label values as well needs
+/// [`keys_survive_metadata_drop`].
 pub fn metadata_labels_keep_keys_apart<'a, 'b>(
     logical_tags: impl IntoIterator<Item = &'a str>,
     key_columns: impl IntoIterator<Item = &'b ColumnSchema>,
@@ -2203,12 +2197,8 @@ pub fn metadata_labels_keep_keys_apart<'a, 'b>(
 }
 
 impl StoredSeriesLabels {
-    /// The labels `label_source` proves, limiting the key columns to `logical_key_columns` when
-    /// the scan states which physical columns its logical metric region keys its rows by.
-    fn of_with_key_columns(
-        label_source: &RawLabelSource,
-        logical_key_columns: Option<&[ColumnId]>,
-    ) -> Option<Self> {
+    /// The labels `label_source` proves about every stored series it reads.
+    fn of(label_source: &RawLabelSource) -> Option<Self> {
         // A `PrimaryKey` binding names one metric, which is what makes the name a name-dropping node
         // removes constant over the series below it.
         let RawLabelSource::PrimaryKey {
@@ -2219,13 +2209,6 @@ impl StoredSeriesLabels {
         else {
             return None;
         };
-        let key_columns = physical_metadata
-            .primary_key_columns()
-            .filter(|column| {
-                logical_key_columns.is_none_or(|keys| keys.contains(&column.column_id))
-            })
-            .map(|column| &column.column_schema)
-            .collect::<Vec<_>>();
         Some(Self {
             tags: logical_tags
                 .iter()
@@ -2233,11 +2216,15 @@ impl StoredSeriesLabels {
                 .collect(),
             keys_survive_metadata_drop: keys_survive_metadata_drop(
                 logical_tags.iter().map(|tag| tag.name.as_ref()),
-                key_columns.iter().copied(),
+                physical_metadata
+                    .primary_key_columns()
+                    .map(|column| &column.column_schema),
             ),
             metadata_labels_keep_keys_apart: metadata_labels_keep_keys_apart(
                 logical_tags.iter().map(|tag| tag.name.as_ref()),
-                key_columns.iter().copied(),
+                physical_metadata
+                    .primary_key_columns()
+                    .map(|column| &column.column_schema),
             ),
         })
     }
@@ -2260,11 +2247,10 @@ impl StoredSeriesLabels {
 /// read.
 ///
 /// `labels` states what the scan below the tree proves about those labels. A range window such as
-/// `rate` drops only the metadata labels, and a native histogram map drops only the metric name;
-/// both keep empty tag values, so they keep two series apart exactly when
-/// [`metadata_labels_keep_keys_apart`] holds for the scan. `timestamp`, a math map, a parameterized
-/// map, and an arithmetic or `bool` scalar broadcast drop empty tag values with the name, so they
-/// need [`keys_survive_metadata_drop`] to hold for the scan.
+/// `rate` drops only the metadata labels and keeps empty tag values, so it keeps two series apart
+/// exactly when [`metadata_labels_keep_keys_apart`] holds for the scan. `timestamp`, a math or
+/// histogram map, a parameterized map, and an arithmetic or `bool` scalar broadcast drop empty
+/// tag values with the name, so they need [`keys_survive_metadata_drop`] to hold for the scan.
 ///
 /// Everything else answers one series per group or set it names, or pairs several inputs, so an
 /// identity above it is not an identity of what it read.
@@ -2311,21 +2297,19 @@ fn preserves_partition_identity(node: &NativeNode, labels: Option<&StoredSeriesL
 
 /// Whether a point-wise map keeps every series it reads apart, given what the scan states.
 ///
-/// A math kernel drops empty label values with the metadata, while a histogram kernel drops only
-/// the metric name and keeps empty values: a nullable key still tells stored series apart for the
-/// histogram map. A label rewrite writes a destination of its own: a label no series carries cannot
-/// make two of them equal, so writing one keeps them apart, while writing a label some series
-/// carries - or a metadata label, `__name__` among them - can fold two series into one label set.
-/// `None` when the input's labels are not derivable, because a destination that may already be
-/// carried proves nothing.
+/// A math kernel drops the metric name and a histogram kernel drops the name alone, so both need the
+/// proof a name-dropping window needs. A label rewrite writes a destination of its own: a label no
+/// series carries cannot make two of them equal, so writing one keeps them apart, while writing a
+/// label some series carries - or a metadata label, `__name__` among them - can fold two series into
+/// one label set. `None` when the input's labels are not derivable, because a destination that may
+/// already be carried proves nothing.
 fn map_preserves_partition_identity(
     input: &NativeNode,
     op: &BoundMap,
     labels: Option<&StoredSeriesLabels>,
 ) -> bool {
     let mut carried = labels.map(|labels| labels.tags.to_vec());
-    let mut drops_metadata_labels = false;
-    let mut drops_empty_values = false;
+    let mut drops_metadata = false;
     for operation in op.ops.iter() {
         match operation {
             MapOp::Label(rewrite) => {
@@ -2344,15 +2328,10 @@ fn map_preserves_partition_identity(
                     carried.push(Arc::from(destination));
                 }
             }
-            MapOp::Math(_) => {
-                drops_metadata_labels = true;
-                drops_empty_values = true;
-            }
-            MapOp::Histogram(_) => drops_metadata_labels = true,
+            MapOp::Math(_) | MapOp::Histogram(_) => drops_metadata = true,
         }
     }
-    (!drops_metadata_labels || labels.is_some_and(|labels| labels.metadata_labels_keep_keys_apart))
-        && (!drops_empty_values || labels.is_some_and(|labels| labels.keys_survive_metadata_drop))
+    (!drops_metadata || labels.is_some_and(|labels| labels.keys_survive_metadata_drop))
         && preserves_partition_identity(input, labels)
 }
 
@@ -2394,10 +2373,7 @@ fn broadcast_preserves_partition_identity(
 /// derived from user tags; within one logical table, distinct series are distinguished by their
 /// user-visible primary-key columns. Requiring all of those columns prevents distinct stored series
 /// from collapsing onto one output identity.
-fn bound_tags_cover_primary_key(
-    label_source: &RawLabelSource,
-    logical_key_columns: Option<&[ColumnId]>,
-) -> bool {
+fn bound_tags_cover_primary_key(label_source: &RawLabelSource) -> bool {
     let RawLabelSource::PrimaryKey {
         physical_metadata,
         logical_tags,
@@ -2413,60 +2389,10 @@ fn bound_tags_cover_primary_key(
     let table_id = store_api::storage::consts::ReservedColumnId::table_id();
     let tsid = store_api::storage::consts::ReservedColumnId::tsid();
     physical_metadata.primary_key_columns().all(|column| {
-        let key_of_this_metric =
-            logical_key_columns.is_none_or(|keys| keys.contains(&column.column_id));
-        !key_of_this_metric
-            || column.column_id == table_id
+        column.column_id == table_id
             || column.column_id == tsid
             || bound_ids.contains(&column.column_id)
     })
-}
-
-fn scan_logical_key_columns(plan: &dyn ExecutionPlan) -> Option<Vec<ColumnId>> {
-    if let Some(scan) = plan.downcast_ref::<SeriesScanExec>() {
-        return scan.logical_primary_key_columns().map(<[ColumnId]>::to_vec);
-    }
-    if let Some(source) = plan.downcast_ref::<RawSeriesSourceExec>() {
-        let children = source.children();
-        return scan_logical_key_columns(children.first()?.as_ref());
-    }
-    if let Some(cooperative) = plan.downcast_ref::<CooperativeExec>() {
-        let children = cooperative.children();
-        return scan_logical_key_columns(children.first()?.as_ref());
-    }
-    None
-}
-
-fn hidden_physical_key(input: &dyn ExecutionPlan, label_source: &RawLabelSource) -> bool {
-    let logical_keys = scan_logical_key_columns(input);
-    matches!(label_source, RawLabelSource::PrimaryKey { .. })
-        && !bound_tags_cover_primary_key(label_source, logical_keys.as_deref())
-}
-
-fn hidden_identity_value(identity: &SeriesIdentity) -> String {
-    match identity {
-        SeriesIdentity::Metric(id) => format!("{}:{}", id.table_id, id.tsid),
-        SeriesIdentity::PrimaryKey(key) => {
-            use std::fmt::Write as _;
-
-            let mut value = String::with_capacity(key.len().saturating_mul(2));
-            for byte in key.iter() {
-                let _ = write!(value, "{byte:02x}");
-            }
-            value
-        }
-    }
-}
-
-fn add_hidden_series_identity(mut chunk: RawSeriesChunk) -> Result<RawSeriesChunk, BoxedError> {
-    let Some(metric) = chunk.metric.as_mut() else {
-        return Ok(chunk);
-    };
-    if metric.hidden_identity().is_some() {
-        return Ok(chunk);
-    }
-    metric.set_hidden_identity(Some(Arc::from(hidden_identity_value(&chunk.identity))));
-    Ok(chunk)
 }
 
 /// What the plan below a fused node proves about the series it hands over.
@@ -2483,13 +2409,8 @@ enum InputProof {
 fn complete_series_input(plan: &dyn ExecutionPlan) -> Option<InputProof> {
     if let Some(scan) = plan.downcast_ref::<SeriesScanExec>() {
         let binding = scan.scan_binding();
-        let logical_keys = scan.logical_primary_key_columns();
-        return bound_tags_cover_primary_key(binding, logical_keys).then(|| {
-            InputProof::Scan(StoredSeriesLabels::of_with_key_columns(
-                binding,
-                logical_keys,
-            ))
-        });
+        return bound_tags_cover_primary_key(binding)
+            .then(|| InputProof::Scan(StoredSeriesLabels::of(binding)));
     }
     if let Some(source) = plan.downcast_ref::<RawSeriesSourceExec>() {
         // The provenance flag only says the child is a SeriesScanExec; it does not say the bound
@@ -2712,10 +2633,6 @@ impl FusedSeriesExec {
                 }
             }
         }
-        let hidden_identity_sources = inputs
-            .iter()
-            .map(|(input, label_source, _)| hidden_physical_key(input.as_ref(), label_source))
-            .collect();
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(output_schema.clone()),
             Partitioning::UnknownPartitioning(partition_count),
@@ -2758,7 +2675,6 @@ impl FusedSeriesExec {
             properties,
             format,
             canonical_producer,
-            hidden_identity_sources,
         })
     }
 
@@ -3075,19 +2991,11 @@ impl FusedSeriesExec {
                     FusedInputKind::Raw | FusedInputKind::Evaluated => None,
                 };
                 let series = Arc::clone(&self.series_schemas[source]);
-                let hidden_identity = self.hidden_identity_sources[source];
                 streams.push(
                     chunks
                         .map(move |item| {
                             item.and_then(|chunk| {
-                                in_process_feed(
-                                    source,
-                                    kind,
-                                    &series,
-                                    state.as_ref(),
-                                    hidden_identity,
-                                    chunk,
-                                )
+                                in_process_feed(source, kind, &series, state.as_ref(), chunk)
                             })
                         })
                         .boxed(),
@@ -3145,20 +3053,12 @@ impl FusedSeriesExec {
                         unpack_raw_series(frames, Some(Arc::clone(&self.series_schemas[source])))?;
                     let raw = materialize_raw_labels(raw)
                         .map_err(|error| DataFusionError::External(Box::new(error)))?;
-                    let hidden_identity = self.hidden_identity_sources[source];
                     streams.push(
                         raw.map(move |item| {
-                            item.and_then(|chunk| {
-                                let chunk = if hidden_identity {
-                                    add_hidden_series_identity(chunk)?
-                                } else {
-                                    chunk
-                                };
-                                Ok(FusedFeed {
-                                    source,
-                                    charge: None,
-                                    chunk: FusedChunk::Raw(chunk),
-                                })
+                            item.map(|chunk| FusedFeed {
+                                source,
+                                charge: None,
+                                chunk: FusedChunk::Raw(chunk),
                             })
                         })
                         .boxed(),
@@ -3335,19 +3235,11 @@ fn in_process_feed(
     kind: FusedInputKind,
     series: &Arc<SeriesSchema>,
     state: Option<&Arc<AggregateStateSchema>>,
-    hidden_identity: bool,
     handed: HandedSeriesChunk,
 ) -> Result<FusedFeed, BoxedError> {
     let (chunk, charge) = handed.into_parts();
     let chunk = match (kind, chunk) {
-        (FusedInputKind::Raw, SeriesChunk::Raw(chunk)) => {
-            let chunk = if hidden_identity {
-                add_hidden_series_identity(chunk)?
-            } else {
-                chunk
-            };
-            FusedChunk::Raw(chunk)
-        }
+        (FusedInputKind::Raw, SeriesChunk::Raw(chunk)) => FusedChunk::Raw(chunk),
         (FusedInputKind::Evaluated, SeriesChunk::Evaluated(chunk)) => FusedChunk::Evaluated(chunk),
         (FusedInputKind::AggregateState, SeriesChunk::State(chunk)) => {
             let Some(binding) = state else {

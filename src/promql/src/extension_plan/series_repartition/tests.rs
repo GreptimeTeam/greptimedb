@@ -58,7 +58,6 @@ use store_api::region_engine::RawLabelSource;
 use super::*;
 use crate::extension_plan::series_execution::series_execution_plan;
 use crate::extension_plan::test_util::prepare_test_data;
-use crate::grid_series::label_set;
 use crate::grid_series::render_label_set;
 use crate::native::execute::merge_workspace_bytes;
 use crate::vector_match::MatchingLabels;
@@ -7952,20 +7951,6 @@ async fn a_merged_field_is_charged_what_the_queue_holds_once_the_merge_charge_is
     drop(receiver);
     drop(inner);
     assert_eq!(0, pool.reserved(), "the finished read holds nothing");
-}
-
-#[test]
-fn raw_chunk_slice_bytes_charges_the_stored_hidden_identity_label_and_value() {
-    let baseline = raw_chunk("k", Some(raw_metric("h")), &[1], vec![Some(1.)], true);
-    let mut labels = raw_metric("h");
-    labels.set_hidden_identity(Some(Arc::from("hidden-1")));
-    let hidden = raw_chunk("k", Some(labels), &[1], vec![Some(1.)], true);
-    assert_eq!(
-        raw_chunk_slice_bytes(&hidden).unwrap(),
-        raw_chunk_slice_bytes(&baseline).unwrap()
-            + datatypes::series::HIDDEN_SERIES_IDENTITY_LABEL.len()
-            + "hidden-1".len()
-    );
 }
 
 #[test]

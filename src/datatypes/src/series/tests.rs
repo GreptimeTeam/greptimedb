@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use super::{HIDDEN_SERIES_IDENTITY_LABEL, Label, LabelStorage, SeriesLabels};
+use super::{Label, LabelStorage, SeriesLabels};
 
 fn label(name: &str, value: &str) -> Label {
     Label {
@@ -336,72 +336,4 @@ fn detached_batch_labels_release_the_batch() {
         panic!("expected owned labels")
     };
     assert!(Arc::ptr_eq(a, b));
-}
-
-#[test]
-fn logical_byte_size_counts_the_stored_hidden_identity_label_and_value() {
-    let baseline = SeriesLabels::try_new(
-        Some(Arc::from("cpu")),
-        vec![label("host", "a"), label("job", "x")],
-    )
-    .unwrap();
-    let mut hidden = baseline.clone();
-    hidden.set_hidden_identity(Some(Arc::from("hidden-1")));
-    assert_eq!(
-        hidden.logical_byte_size(),
-        baseline.logical_byte_size() + HIDDEN_SERIES_IDENTITY_LABEL.len() + "hidden-1".len()
-    );
-}
-
-#[test]
-fn hidden_identity_is_not_a_label_and_survives_label_operations() {
-    let mut metric = SeriesLabels::try_new(
-        Some(Arc::from("cpu")),
-        vec![label("host", "a"), label("job", "x")],
-    )
-    .unwrap();
-    metric.set_hidden_identity(Some(Arc::from("hidden-1")));
-    assert_eq!(metric.hidden_identity(), Some("hidden-1"));
-    assert_eq!(metric.tags().len(), 2);
-    assert_eq!(metric.get(HIDDEN_SERIES_IDENTITY_LABEL), None);
-
-    let decoded = SeriesLabels::try_new(
-        Some(Arc::from("cpu")),
-        vec![
-            label("host", "a"),
-            label(HIDDEN_SERIES_IDENTITY_LABEL, "hidden-2"),
-        ],
-    )
-    .unwrap();
-    assert_eq!(decoded.hidden_identity(), Some("hidden-2"));
-    assert_eq!(decoded.tags(), &[label("host", "a")]);
-
-    metric.keep_only(&["host"]);
-    assert_eq!(metric.hidden_identity(), Some("hidden-1"));
-    metric.set("zone", Arc::from("z")).unwrap();
-    metric
-        .set(HIDDEN_SERIES_IDENTITY_LABEL, Arc::from("leak"))
-        .unwrap();
-    assert_eq!(metric.get("zone"), Some("z"));
-    assert_eq!(metric.get(HIDDEN_SERIES_IDENTITY_LABEL), None);
-    assert_eq!(metric.hidden_identity(), Some("hidden-1"));
-    metric.remove(HIDDEN_SERIES_IDENTITY_LABEL);
-    assert_eq!(metric.hidden_identity(), Some("hidden-1"));
-
-    let same_visible = SeriesLabels::try_new(
-        Some(Arc::from("cpu")),
-        vec![label("host", "a"), label("zone", "z")],
-    )
-    .unwrap();
-    assert_ne!(metric, same_visible);
-    let encoded = serde_json::to_string(&metric).unwrap();
-    let round: SeriesLabels = serde_json::from_str(&encoded).unwrap();
-    assert_eq!(round, metric);
-    assert_eq!(round.hidden_identity(), Some("hidden-1"));
-    assert!(
-        round
-            .tags()
-            .iter()
-            .all(|tag| tag.name.as_ref() != HIDDEN_SERIES_IDENTITY_LABEL)
-    );
 }

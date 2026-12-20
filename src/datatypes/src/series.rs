@@ -65,26 +65,16 @@ pub struct Label {
     pub value: Arc<str>,
 }
 
-/// The wire label carrying a series' hidden storage identity through evaluated frames.
-///
-/// It is not a PromQL label: [`SeriesLabels::tags`], [`SeriesLabels::get`] and every label
-/// operation treat it as absent. It stays with the series only so internal routing and merging can
-/// keep stored series whose visible labels are equal apart.
-pub const HIDDEN_SERIES_IDENTITY_LABEL: &str = "__greptime_hidden_series_identity";
-
 /// The PromQL-visible labels of one series: an optional metric name (`__name__`)
 /// plus its name-sorted ordinary labels.
 ///
 /// The metric name is only the `__name__` value (see [`Self::name`]); this type is
 /// the whole label set a PromQL series shows. It is neither a canonical
 /// matching/grouping identity nor a storage identity (read key / primary key).
-/// [`Self::hidden_identity`] carries the storage identity internally without
-/// entering the visible labels.
 #[derive(Clone, Debug)]
 pub struct SeriesLabels {
     name: Option<Arc<str>>,
     tags: LabelStorage,
-    hidden_identity: Option<Arc<str>>,
 }
 
 impl serde::Serialize for SeriesLabels {
@@ -92,17 +82,7 @@ impl serde::Serialize for SeriesLabels {
         &self,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
-        match &self.hidden_identity {
-            None => (&self.name, self.tags()).serialize(serializer),
-            Some(hidden) => {
-                let mut tags = self.tags().to_vec();
-                tags.push(Label {
-                    name: Arc::from(HIDDEN_SERIES_IDENTITY_LABEL),
-                    value: Arc::clone(hidden),
-                });
-                (&self.name, tags).serialize(serializer)
-            }
-        }
+        (&self.name, self.tags()).serialize(serializer)
     }
 }
 impl<'de> serde::Deserialize<'de> for SeriesLabels {
@@ -237,7 +217,7 @@ impl BatchLabels {
 
 impl PartialEq for SeriesLabels {
     fn eq(&self, other: &Self) -> bool {
-        if self.name != other.name || self.hidden_identity != other.hidden_identity {
+        if self.name != other.name {
             return false;
         }
         if let (LabelStorage::Batch(a), LabelStorage::Batch(b)) = (&self.tags, &other.tags)
@@ -253,16 +233,12 @@ impl Eq for SeriesLabels {}
 impl std::hash::Hash for SeriesLabels {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         std::hash::Hash::hash(&self.name, state);
-        std::hash::Hash::hash(&self.hidden_identity, state);
         std::hash::Hash::hash(self.tags(), state);
     }
 }
 
 impl SeriesLabels {
     /// Creates a metric name, sorting labels and rejecting duplicates or `__name__` tags.
-    ///
-    /// A reserved [`HIDDEN_SERIES_IDENTITY_LABEL`] tag is lifted into the hidden identity and
-    /// never becomes a visible label.
     pub fn try_new(name: Option<Arc<str>>, mut tags: Vec<Label>) -> Result<Self> {
         tags.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         if tags.iter().any(|tag| tag.name.as_ref() == "__name__") {
@@ -271,17 +247,9 @@ impl SeriesLabels {
         if tags.windows(2).any(|pair| pair[0].name == pair[1].name) {
             return invalid_series("duplicate label name");
         }
-        let hidden_identity = tags
-            .iter()
-            .find(|tag| tag.name.as_ref() == HIDDEN_SERIES_IDENTITY_LABEL)
-            .map(|tag| Arc::clone(&tag.value));
-        if hidden_identity.is_some() {
-            tags.retain(|tag| tag.name.as_ref() != HIDDEN_SERIES_IDENTITY_LABEL);
-        }
         Ok(Self {
             name,
             tags: LabelStorage::Owned(tags.into()),
-            hidden_identity,
         })
     }
 
@@ -290,43 +258,11 @@ impl SeriesLabels {
         self.name.as_deref()
     }
 
-    /// Returns the hidden storage identity carried for internal routing, never a PromQL label.
-    pub fn hidden_identity(&self) -> Option<&str> {
-        self.hidden_identity.as_deref()
-    }
-
-    /// Sets or clears the hidden storage identity.
-    pub fn set_hidden_identity(&mut self, value: Option<Arc<str>>) {
-        self.hidden_identity = value;
-    }
-
-    /// Returns whether any labels or the hidden identity are present.
-    pub(crate) fn stored_tag_count(&self) -> usize {
-        self.tags().len() + usize::from(self.hidden_identity.is_some())
-    }
-
-    /// Iterates the visible tags followed by the hidden identity tag, as stored on the wire.
-    pub(crate) fn stored_tags(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.tags()
-            .iter()
-            .map(|tag| (tag.name.as_ref(), tag.value.as_ref()))
-            .chain(
-                self.hidden_identity
-                    .as_deref()
-                    .map(|hidden| (HIDDEN_SERIES_IDENTITY_LABEL, hidden)),
-            )
-    }
-
-    /// Returns the bytes of the metric name, ordinary label strings and the hidden identity.
+    /// Returns the bytes of the metric name and ordinary label strings.
     pub fn logical_byte_size(&self) -> usize {
-        let hidden_bytes = self.hidden_identity.as_deref().map_or(0, |hidden| {
-            HIDDEN_SERIES_IDENTITY_LABEL
-                .len()
-                .saturating_add(hidden.len())
-        });
-        let base = self.name().map_or(0, str::len).saturating_add(hidden_bytes);
+        let name_bytes = self.name().map_or(0, str::len);
         match &self.tags {
-            LabelStorage::Owned(tags) => tags.iter().fold(base, |bytes, tag| {
+            LabelStorage::Owned(tags) => tags.iter().fold(name_bytes, |bytes, tag| {
                 bytes
                     .saturating_add(tag.name.len())
                     .saturating_add(tag.value.len())
@@ -336,7 +272,7 @@ impl SeriesLabels {
                     .batch
                     .columns
                     .iter()
-                    .fold(base, |bytes, (name, column)| {
+                    .fold(name_bytes, |bytes, (name, column)| {
                         labels
                             .batch
                             .value(*column, labels.row)
@@ -370,7 +306,6 @@ impl SeriesLabels {
         Self {
             name: self.name.clone(),
             tags: LabelStorage::Owned(tags),
-            hidden_identity: self.hidden_identity.clone(),
         }
     }
 
@@ -390,15 +325,11 @@ impl SeriesLabels {
                 row,
                 materialized: OnceLock::new(),
             })),
-            hidden_identity: None,
         })
     }
 
     /// Returns a label value, distinguishing absence from an empty value.
     pub fn get(&self, label: &str) -> Option<&str> {
-        if label == HIDDEN_SERIES_IDENTITY_LABEL {
-            return None;
-        }
         if label == "__name__" {
             self.name()
         } else if let LabelStorage::Batch(labels) = &self.tags {
@@ -418,9 +349,6 @@ impl SeriesLabels {
 
     /// Sets the metric name or an ordinary label, preserving other shared labels.
     pub fn set(&mut self, label: &str, value: Arc<str>) -> Result<()> {
-        if label == HIDDEN_SERIES_IDENTITY_LABEL {
-            return Ok(());
-        }
         if label == "__name__" {
             self.name = Some(value);
             return Ok(());
@@ -451,9 +379,6 @@ impl SeriesLabels {
 
     /// Removes a label or clears the metric name.
     pub fn remove(&mut self, label: &str) {
-        if label == HIDDEN_SERIES_IDENTITY_LABEL {
-            return;
-        }
         if label == "__name__" {
             self.name = None;
         } else if let Ok(index) = self

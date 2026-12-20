@@ -108,9 +108,7 @@ pub fn fused_output_tags(node: &NativeNode, source_tags: &[Vec<String>]) -> Opti
                             tags.push(destination.to_string());
                         }
                     }
-                    MapOp::Math(_) => tags = without_metadata_labels(tags),
-                    // A native histogram kernel drops only the metric name.
-                    MapOp::Histogram(_) => tags.retain(|tag| tag != METRIC_NAME),
+                    MapOp::Math(_) | MapOp::Histogram(_) => tags = without_metadata_labels(tags),
                 }
             }
             Some(tags)

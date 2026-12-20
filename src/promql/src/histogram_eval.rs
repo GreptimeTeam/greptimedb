@@ -41,7 +41,7 @@ pub(crate) use aggregate::{HistogramAggregate, sum_or_avg};
 use crate::go_format::format_open_metrics_float;
 use crate::go_sort;
 use crate::grid_series::{
-    GridSeriesBuilder, LabelSet, METADATA_LABELS, external, identity_label_set, merge_same_labelset,
+    GridSeriesBuilder, LabelSet, METADATA_LABELS, external, label_set, merge_same_labelset,
 };
 use crate::map::validate_grid_series;
 
@@ -124,7 +124,7 @@ pub(crate) fn evaluate_histograms_with_annotations(
     let mut index: HashMap<LabelSet, usize> = HashMap::new();
     let mut groups: Vec<Group<'_>> = Vec::new();
     let mut group_of = |metric: SeriesLabels| {
-        *index.entry(identity_label_set(&metric)).or_insert_with(|| {
+        *index.entry(label_set(&metric)).or_insert_with(|| {
             groups.push(Group::new(metric));
             groups.len() - 1
         })

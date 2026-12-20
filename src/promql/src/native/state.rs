@@ -173,8 +173,16 @@ pub(crate) fn state_row_bytes(row: &crate::aggregate::state::StateRow) -> usize 
         )
         .saturating_add(
             row.metric
-                .logical_byte_size()
-                .saturating_add(size_of_val(row.metric.tags())),
+                .name()
+                .map_or(0, str::len)
+                .saturating_add(size_of_val(row.metric.tags()))
+                .saturating_add(
+                    row.metric
+                        .tags()
+                        .iter()
+                        .map(|tag| tag.name.len().saturating_add(tag.value.len()))
+                        .sum::<usize>(),
+                ),
         )
         .saturating_add(
             row.time
@@ -209,8 +217,17 @@ pub(crate) fn state_bytes(chunk: &StateChunk) -> usize {
         let runs = series.time.runs().count();
         let labels = series
             .metric
-            .logical_byte_size()
-            .saturating_add(size_of_val(series.metric.tags()));
+            .name()
+            .map_or(0, str::len)
+            .saturating_add(size_of_val(series.metric.tags()))
+            .saturating_add(
+                series
+                    .metric
+                    .tags()
+                    .iter()
+                    .map(|tag| tag.name.len().saturating_add(tag.value.len()))
+                    .sum::<usize>(),
+            );
         let fields = series
             .states
             .capacity()

@@ -15550,21 +15550,6 @@ fn partial_final_matches_complete_over_concatenated_input() {
 }
 
 #[test]
-fn raw_chunk_bytes_count_the_stored_hidden_identity_label_and_value() {
-    let schema = raw_schema();
-    let baseline = raw_chunk_of(&schema, b"k", metric(), &[1], &[1.0], true);
-    let mut labels = metric();
-    labels.set_hidden_identity(Some(Arc::from("hidden-1")));
-    let hidden = raw_chunk_of(&schema, b"k", labels, &[1], &[1.0], true);
-    assert_eq!(
-        raw_bytes(&hidden),
-        raw_bytes(&baseline)
-            + datatypes::series::HIDDEN_SERIES_IDENTITY_LABEL.len()
-            + "hidden-1".len()
-    );
-}
-
-#[test]
 fn exporting_a_partial_charges_the_fold_and_the_groups_it_builds() {
     use crate::aggregate::{AggregateOp, FloatAggregator};
 

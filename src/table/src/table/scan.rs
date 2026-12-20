@@ -754,8 +754,6 @@ impl RegionScanExec {
                     ordering,
                 )?);
         let partition_count = scanner.properties().num_partitions().max(1);
-        let logical_primary_key_columns =
-            scanner.properties().logical_primary_key_columns().cloned();
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(arrow_schema.clone()),
             Partitioning::UnknownPartitioning(partition_count),
@@ -767,7 +765,6 @@ impl RegionScanExec {
             scan: self,
             label_source: frame_labels,
             scan_binding: label_source,
-            logical_primary_key_columns,
             series_schema: schema,
             arrow_schema,
             ordering,
@@ -782,10 +779,6 @@ pub struct SeriesScanExec {
     label_source: RawLabelSource,
     scan: Arc<RegionScanExec>,
     scan_binding: RawLabelSource,
-    /// Physical primary-key columns of the logical metric region this scan reads, when the
-    /// scanner states them. Columns outside this set are absent from every row of the logical
-    /// metric and cannot distinguish its series.
-    logical_primary_key_columns: Option<Arc<[ColumnId]>>,
     series_schema: Arc<SeriesSchema>,
     arrow_schema: ArrowSchemaRef,
     ordering: SeriesOrdering,
@@ -819,12 +812,6 @@ impl SeriesScanExec {
     pub fn label_source(&self) -> &RawLabelSource {
         &self.label_source
     }
-
-    /// Returns the physical primary-key columns the logical metric region declares, when known.
-    pub fn logical_primary_key_columns(&self) -> Option<&[ColumnId]> {
-        self.logical_primary_key_columns.as_deref()
-    }
-
     pub fn series_schema(&self) -> &Arc<SeriesSchema> {
         &self.series_schema
     }

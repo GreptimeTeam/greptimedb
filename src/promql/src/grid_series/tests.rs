@@ -188,62 +188,6 @@ fn merge_treats_empty_label_values_as_absent() {
 }
 
 #[test]
-fn series_bytes_counts_the_stored_hidden_identity_label_and_value() {
-    let schema = grid_schema(1, 4);
-    let labels = Labels::from([("job".to_string(), "x".to_string())]);
-    let baseline = series_of(&schema, &labels, &Points::from([(0, 1f64.to_bits())])).unwrap();
-    let mut hidden = baseline.clone();
-    hidden
-        .metric
-        .set_hidden_identity(Some(Arc::from("hidden-1")));
-    assert_eq!(
-        super::series_bytes(&hidden),
-        super::series_bytes(&baseline)
-            + datatypes::series::HIDDEN_SERIES_IDENTITY_LABEL.len()
-            + "hidden-1".len()
-    );
-}
-
-#[test]
-fn merge_keeps_distinct_hidden_identities_apart() {
-    let schema = grid_schema(1, 4);
-    let labels = Labels::from([("job".to_string(), "x".to_string())]);
-    let hidden = |identity: &str, point: usize, value: f64| {
-        let mut series =
-            series_of(&schema, &labels, &Points::from([(point, value.to_bits())])).unwrap();
-        series.metric.set_hidden_identity(Some(Arc::from(identity)));
-        series
-    };
-    // Two stored series that share every visible label hold distinct hidden identities, so one
-    // point carrying both values is two series rather than a duplicate label set.
-    let merged = merge_same_labelset(
-        &schema,
-        vec![hidden("left", 0, 1.0), hidden("right", 0, 2.0)],
-    )
-    .unwrap();
-    assert_eq!(2, merged.len());
-    assert_eq!(
-        merged
-            .iter()
-            .map(|series| series.metric.hidden_identity())
-            .collect::<Vec<_>>(),
-        vec![Some("left"), Some("right")]
-    );
-
-    // Fragments of one hidden identity still merge into one series.
-    let merged = merge_same_labelset(
-        &schema,
-        vec![hidden("left", 0, 1.0), hidden("left", 2, 3.0)],
-    )
-    .unwrap();
-    assert_eq!(1, merged.len());
-    assert_eq!(
-        points_of(&merged[0]),
-        Points::from([(0, 1f64.to_bits()), (2, 3f64.to_bits())])
-    );
-}
-
-#[test]
 fn merge_keeps_every_row_of_many_disjoint_members() {
     const MEMBERS: usize = 64;
     let schema = grid_schema(1, (2 * MEMBERS) as u64);

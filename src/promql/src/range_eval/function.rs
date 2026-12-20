@@ -134,29 +134,6 @@ impl RangeFunction {
         .find(|function| function.name() == name)
     }
 
-    /// Whether evaluating this function over a window holding native histograms can record
-    /// Prometheus warnings or infos through the annotation collector.
-    pub(crate) fn records_histogram_annotations(self) -> bool {
-        matches!(
-            self,
-            Self::Rate
-                | Self::Increase
-                | Self::Delta
-                | Self::Irate
-                | Self::Idelta
-                | Self::AvgOverTime
-                | Self::MinOverTime
-                | Self::MaxOverTime
-                | Self::SumOverTime
-                | Self::StddevOverTime
-                | Self::StdvarOverTime
-                | Self::QuantileOverTime(_)
-                | Self::Deriv
-                | Self::PredictLinear(_)
-                | Self::DoubleExponentialSmoothing { .. }
-        )
-    }
-
     /// Whether a window holding native histograms can answer with one; every other function
     /// reduces it to a float.
     pub(crate) fn yields_histograms(self) -> bool {

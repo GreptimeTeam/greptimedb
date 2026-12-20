@@ -85,7 +85,7 @@ use store_api::region_engine::RawLabelSource;
 
 use crate::parser::AliasExpr;
 use crate::promql::error::{
-    CatalogSnafu, DataFusionPlanningSnafu, NativeDeclinedSnafu, Result, TimeIndexNotFoundSnafu,
+    DataFusionPlanningSnafu, NativeDeclinedSnafu, Result, TimeIndexNotFoundSnafu,
     UnsupportedExprSnafu,
 };
 use crate::promql::native_compile::{
@@ -436,42 +436,21 @@ impl PromPlanner {
         let table = self.table_from_source(&scan.source)?;
         let table_meta = &table.table_info().meta;
         let partitioned = table_meta.partition_column_names().next().is_some();
-        // A metric logical table's scan is rewritten to its shared physical table, whose primary
-        // key also carries columns other logical metrics use. Columns this logical table does
-        // not declare hold no value in its rows, so only its own primary key decides identity;
-        // nullability comes from the physical schema, where every storage tag is nullable.
-        let logical_key_meta = if has_verified_metric_rewrite {
-            let table_ref = self.table_ref()?;
-            let provider = self
-                .table_provider
-                .resolve_table(table_ref)
-                .await
-                .context(CatalogSnafu)?;
-            let logical_table = self.table_from_source(&provider)?;
-            Some(logical_table.table_info())
-        } else {
-            None
-        };
-        let key_meta = logical_key_meta
-            .as_ref()
-            .map_or(table_meta, |info| &info.meta);
-        let key_columns = key_meta.primary_key_indices.iter().map(|index| {
-            let logical = &key_meta.schema.column_schemas()[*index];
-            table_meta
-                .schema
-                .column_schema_by_name(&logical.name)
-                .unwrap_or(logical)
-        });
-        let key_columns = key_columns.collect::<Vec<_>>();
         // When false, a metadata drop over this table is unproved and only counted
         // (`UNPROVED_LABELSET_CHECK_NULLABLE_KEY`); nothing is collected for it.
         let keys_survive = keys_survive_metadata_drop(
             tags.iter().map(String::as_str),
-            key_columns.iter().copied(),
+            table_meta
+                .primary_key_indices
+                .iter()
+                .map(|index| &table_meta.schema.column_schemas()[*index]),
         );
         let metadata_labels_keep_keys_apart = metadata_labels_keep_keys_apart(
             tags.iter().map(String::as_str),
-            key_columns.iter().copied(),
+            table_meta
+                .primary_key_indices
+                .iter()
+                .map(|index| &table_meta.schema.column_schemas()[*index]),
         );
         // Checked here because a physical-planning refusal is an error, not a fallback. A
         // file-engine table reads through a `RowSeriesSource`, which sorts its rows into series; a
@@ -1951,43 +1930,41 @@ impl PromPlanner {
                 .await?;
         // The compiler assigns a distinct source index to each selector occurrence. Fetch
         // the routing fact once per table, before folding the tree from those occurrences.
-        let placement = if spans_regions
-            && !partial_candidate
-            && let Some(kind @ (FieldKind::Float | FieldKind::Histogram)) = statement_kind
-        {
-            let mut routes = vec![SelectorRoute::default(); prepared.len()];
-            let mut tables = HashMap::new();
-            for (input, (scan, _, metric, _, _, _, split, keys)) in
-                compiled.inputs.iter().zip(&prepared)
-            {
-                let LogicalPlan::TableScan(table) = scan else {
-                    continue;
-                };
-                if *split || metric.is_none() {
-                    continue;
+        let placement =
+            if spans_regions && !partial_candidate && statement_kind == Some(FieldKind::Float) {
+                let mut routes = vec![SelectorRoute::default(); prepared.len()];
+                let mut tables = HashMap::new();
+                for (input, (scan, _, metric, _, _, _, split, keys)) in
+                    compiled.inputs.iter().zip(&prepared)
+                {
+                    let LogicalPlan::TableScan(table) = scan else {
+                        continue;
+                    };
+                    if *split || metric.is_none() {
+                        continue;
+                    }
+                    let proved = if let Some(proved) = tables.get(&table.table_name) {
+                        *proved
+                    } else {
+                        let proved = self
+                            .routes_keep_series_in_one_region(scan, query_engine_state)
+                            .await?;
+                        tables.insert(table.table_name.clone(), proved);
+                        proved
+                    };
+                    routes[input.source_index] = SelectorRoute {
+                        whole_series: proved,
+                        keys: *keys,
+                    };
                 }
-                let proved = if let Some(proved) = tables.get(&table.table_name) {
-                    *proved
+                if routes.iter().any(|route| route.whole_series) {
+                    regional_placement(&tree, &routes).context(DataFusionPlanningSnafu)?
                 } else {
-                    let proved = self
-                        .routes_keep_series_in_one_region(scan, query_engine_state)
-                        .await?;
-                    tables.insert(table.table_name.clone(), proved);
-                    proved
-                };
-                routes[input.source_index] = SelectorRoute {
-                    whole_series: proved,
-                    keys: *keys,
-                };
-            }
-            if routes.iter().any(|route| route.whole_series) {
-                regional_placement(&tree, &routes, kind).context(DataFusionPlanningSnafu)?
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            };
         let window_on_regions = single_bare_scan
             && !required_placement
             && placement.as_ref().is_some_and(RegionalPlacement::at_root);
@@ -4205,7 +4182,7 @@ mod tests {
                 whole_series: true,
                 keys: KeyDropSafety::Injective,
             }];
-            let placement = regional_placement(&tree, &routes, FieldKind::Float)
+            let placement = regional_placement(&tree, &routes)
                 .unwrap()
                 .unwrap_or_else(|| panic!("`{query}` has a proven instant prefix"));
             assert!(

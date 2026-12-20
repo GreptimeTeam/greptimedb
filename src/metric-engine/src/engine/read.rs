@@ -25,7 +25,7 @@ use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder, RegionMetadataR
 use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
 use store_api::region_engine::{RegionEngine, RegionScannerRef};
 use store_api::sketch::{SketchReader, SketchRequest, SketchResponse};
-use store_api::storage::{ColumnId, RegionId, ScanRequest, SequenceNumber};
+use store_api::storage::{RegionId, ScanRequest, SequenceNumber};
 
 use crate::engine::{MetricEngine, MetricEngineInner};
 use crate::error::{
@@ -98,77 +98,30 @@ impl MetricEngineInner {
             .start_timer();
 
         // PromQL scans physical regions with a table-ID filter to access `__tsid`.
-        let logical_table_id = request
+        let logical_region = request
             .filters
             .iter()
             .flat_map(logical_expr::utils::split_conjunction)
-            .find_map(|expr| {
+            .any(|expr| {
                 let Expr::BinaryExpr(expr) = expr else {
-                    return None;
+                    return false;
                 };
-                if expr.op != Operator::Eq {
-                    return None;
-                }
-                match (expr.left.as_ref(), expr.right.as_ref()) {
-                    (
-                        Expr::Column(column),
-                        Expr::Literal(ScalarValue::UInt32(Some(table_id)), _),
+                expr.op == Operator::Eq
+                    && matches!(
+                        (expr.left.as_ref(), expr.right.as_ref()),
+                        (Expr::Column(column), Expr::Literal(ScalarValue::UInt32(Some(_)), _))
+                            | (Expr::Literal(ScalarValue::UInt32(Some(_)), _), Expr::Column(column))
+                            if column.name == DATA_SCHEMA_TABLE_ID_COLUMN_NAME
                     )
-                    | (
-                        Expr::Literal(ScalarValue::UInt32(Some(table_id)), _),
-                        Expr::Column(column),
-                    ) if column.name == DATA_SCHEMA_TABLE_ID_COLUMN_NAME => Some(*table_id),
-                    _ => None,
-                }
             });
         let mut scanner = self
             .mito
             .handle_query(region_id, request)
             .await
             .context(MitoReadOperationSnafu)?;
-        scanner.set_logical_region(logical_table_id.is_some());
-        if let Some(table_id) = logical_table_id {
-            let logical_region_id = RegionId::new(table_id, region_id.region_number());
-            self.bind_logical_primary_key_columns(
-                &mut scanner,
-                utils::to_data_region_id(region_id),
-                logical_region_id,
-            )
-            .await;
-        }
+        scanner.set_logical_region(logical_region);
 
         Ok(scanner)
-    }
-
-    /// Tells the scanner which primary-key columns the logical metric region keys its rows by.
-    async fn bind_logical_primary_key_columns(
-        &self,
-        scanner: &mut RegionScannerRef,
-        data_region_id: RegionId,
-        logical_region_id: RegionId,
-    ) {
-        let owned = self
-            .state
-            .read()
-            .unwrap()
-            .get_physical_region_id(logical_region_id)
-            .is_some_and(|physical| utils::to_data_region_id(physical) == data_region_id);
-        if !owned {
-            return;
-        }
-        let Ok(columns) = self
-            .load_logical_columns(data_region_id, logical_region_id)
-            .await
-        else {
-            return;
-        };
-        let columns: Arc<[ColumnId]> = columns
-            .iter()
-            .filter(|column| column.semantic_type == SemanticType::Tag)
-            .map(|column| column.column_id)
-            .collect::<Vec<_>>()
-            .into();
-        scanner.set_logical_primary_key_columns(columns);
     }
 
     async fn read_logical_region(
@@ -191,8 +144,6 @@ impl MetricEngineInner {
             .await
             .context(MitoReadOperationSnafu)?;
         scanner.set_logical_region(true);
-        self.bind_logical_primary_key_columns(&mut scanner, data_region_id, logical_region_id)
-            .await;
         scanner.set_query_load_region_id(data_region_id);
 
         Ok(scanner)
@@ -1440,212 +1391,5 @@ mod test {
             ["a-one".to_string(), "a-two".to_string()].into()
         );
         assert_eq!(last_markers, 2);
-    }
-
-    #[tokio::test]
-    async fn test_foreign_logical_scan_does_not_poison_logical_columns_cache() {
-        let env = TestEnv::new().await;
-        let physical_a = RegionId::new(1, 2);
-        let physical_b = RegionId::new(2, 2);
-        let logical_a = RegionId::new(11, 2);
-        let logical_b = RegionId::new(12, 2);
-        env.create_physical_region(physical_a, "foreign_cache_a", vec![])
-            .await;
-        env.create_physical_region(physical_b, "foreign_cache_b", vec![])
-            .await;
-        let create = |tags: &[&str], physical: RegionId, table_dir: &str| {
-            RegionRequest::Create(create_logical_region_request(tags, physical, table_dir))
-        };
-        env.metric()
-            .handle_request(logical_a, create(&["job"], physical_a, "foreign_cache_a_a"))
-            .await
-            .unwrap();
-        env.metric()
-            .handle_request(logical_b, create(&["job"], physical_b, "foreign_cache_b_b"))
-            .await
-            .unwrap();
-
-        let put = |schema: Vec<ColumnSchema>, rows: Vec<Row>| {
-            RegionRequest::Put(RegionPutRequest {
-                skip_wal: false,
-                rows: Rows { schema, rows },
-                hint: None,
-                partition_expr_version: None,
-            })
-        };
-        let one_row = |ts: i64, value: f64, job: &str| Row {
-            values: vec![
-                Value {
-                    value_data: Some(ValueData::TimestampMillisecondValue(ts)),
-                },
-                Value {
-                    value_data: Some(ValueData::F64Value(value)),
-                },
-                Value {
-                    value_data: Some(ValueData::StringValue(job.to_string())),
-                },
-            ],
-        };
-        async fn scan_rows(
-            env: &TestEnv,
-            region_id: RegionId,
-            filters: Vec<Expr>,
-        ) -> (bool, Option<Arc<[ColumnId]>>, usize) {
-            let mut scanner = env
-                .metric()
-                .handle_query(
-                    region_id,
-                    ScanRequest {
-                        filters,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
-            let is_logical = scanner.properties().is_logical_region();
-            let logical_columns = scanner.properties().logical_primary_key_columns().cloned();
-            let partitions = scanner.properties().partitions.len().max(1);
-            let rows = count_scanner_rows(&mut scanner, partitions).await;
-            (is_logical, logical_columns, rows)
-        }
-        let foreign = |table_id: u32| {
-            vec![
-                logical_expr::col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).eq(logical_expr::lit(table_id)),
-            ]
-        };
-        let invalidate = || {
-            env.metric()
-                .inner
-                .state
-                .write()
-                .unwrap()
-                .invalid_logical_regions_cache([logical_a, logical_b]);
-        };
-
-        // A physical scan whose table-id filter names a logical region on another physical
-        // region must not publish an empty snapshot for that logical region.
-        invalidate();
-        let (is_logical, logical_columns, rows) =
-            scan_rows(&env, physical_b, foreign(logical_a.table_id())).await;
-        assert!(is_logical);
-        assert!(logical_columns.is_none());
-        assert_eq!(0, rows);
-        assert!(
-            !env.metric()
-                .inner
-                .state
-                .read()
-                .unwrap()
-                .logical_columns()
-                .contains_key(&logical_a)
-        );
-
-        // INSERT/SELECT on the owning region after CREATE still loads its own columns.
-        env.metric()
-            .handle_request(
-                logical_a,
-                put(
-                    test_util::row_schema_with_tags(&["job"]),
-                    vec![one_row(1, 10.0, "a-creator")],
-                ),
-            )
-            .await
-            .unwrap();
-        let (_, logical_columns, rows) = scan_rows(&env, logical_a, vec![]).await;
-        assert!(logical_columns.is_some_and(|columns| !columns.is_empty()));
-        assert_eq!(1, rows);
-
-        // The other physical table behaves the same on its own cache miss.
-        invalidate();
-        let (_, logical_columns, rows) =
-            scan_rows(&env, physical_a, foreign(logical_b.table_id())).await;
-        assert!(logical_columns.is_none());
-        assert_eq!(0, rows);
-        assert!(
-            !env.metric()
-                .inner
-                .state
-                .read()
-                .unwrap()
-                .logical_columns()
-                .contains_key(&logical_b)
-        );
-        env.metric()
-            .handle_request(
-                logical_b,
-                put(
-                    test_util::row_schema_with_tags(&["job"]),
-                    vec![one_row(10, 20.0, "b-creator")],
-                ),
-            )
-            .await
-            .unwrap();
-        let (_, logical_columns, rows) = scan_rows(&env, logical_b, vec![]).await;
-        assert!(logical_columns.is_some_and(|columns| !columns.is_empty()));
-        assert_eq!(1, rows);
-
-        // ALTER invalidates the cache; a foreign scan in between must not poison the fresh load.
-        for (logical, other, tag, ts, value) in [
-            (logical_a, physical_b, "extra", 2, 11.0),
-            (logical_b, physical_a, "other", 11, 21.0),
-        ] {
-            env.metric()
-                .handle_request(
-                    logical,
-                    RegionRequest::Alter(alter_logical_region_add_tag_columns(300, &[tag])),
-                )
-                .await
-                .unwrap();
-            invalidate();
-            let (_, logical_columns, rows) =
-                scan_rows(&env, other, foreign(logical.table_id())).await;
-            assert!(logical_columns.is_none());
-            assert_eq!(0, rows);
-            assert!(
-                !env.metric()
-                    .inner
-                    .state
-                    .read()
-                    .unwrap()
-                    .logical_columns()
-                    .contains_key(&logical)
-            );
-            env.metric()
-                .handle_request(
-                    logical,
-                    put(
-                        test_util::row_schema_with_tags(&["job", tag]),
-                        vec![Row {
-                            values: vec![
-                                Value {
-                                    value_data: Some(ValueData::TimestampMillisecondValue(ts)),
-                                },
-                                Value {
-                                    value_data: Some(ValueData::F64Value(value)),
-                                },
-                                Value {
-                                    value_data: Some(ValueData::StringValue(
-                                        "altered-job".to_string(),
-                                    )),
-                                },
-                                Value {
-                                    value_data: Some(ValueData::StringValue(
-                                        "altered-tag".to_string(),
-                                    )),
-                                },
-                            ],
-                        }],
-                    ),
-                )
-                .await
-                .unwrap();
-            let (_, logical_columns, rows) = scan_rows(&env, logical, vec![]).await;
-            let logical_columns = logical_columns.expect("owning logical scan has key columns");
-            assert!(
-                logical_columns.len() >= 2,
-                "altered tag is part of the logical key: {logical_columns:?}"
-            );
-            assert_eq!(2, rows);
-        }
     }
 }

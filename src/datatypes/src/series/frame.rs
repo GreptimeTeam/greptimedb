@@ -1792,14 +1792,13 @@ fn measure_row(row: &FrameRow) -> Result<usize> {
             checked_offset(name.len())?;
             bytes = add_checked(bytes, name.len())?;
         }
-        let tag_count = metric.stored_tag_count();
-        checked_offset(tag_count)?;
-        bytes = add_checked(bytes, mul_checked(tag_count, 16)?)?;
+        checked_offset(metric.tags().len())?;
+        bytes = add_checked(bytes, mul_checked(metric.tags().len(), 16)?)?;
         let mut names = 0usize;
         let mut values = 0usize;
-        for (name, value) in metric.stored_tags() {
-            names = add_checked(names, name.len())?;
-            values = add_checked(values, value.len())?;
+        for label in metric.tags() {
+            names = add_checked(names, label.name.len())?;
+            values = add_checked(values, label.value.len())?;
         }
         checked_offset(names)?;
         checked_offset(values)?;
@@ -2268,10 +2267,10 @@ fn assemble_frame_batch(
                 .metric
                 .as_ref()
                 .ok_or_else(|| err("explicit labels missing"))?;
-            label_lengths.push(metric.stored_tag_count());
-            for (name, value) in metric.stored_tags() {
-                tag_names.push(name);
-                tag_values.push(value);
+            label_lengths.push(metric.tags().len());
+            for label in metric.tags() {
+                tag_names.push(label.name.as_ref());
+                tag_values.push(label.value.as_ref());
             }
         }
         let labels = struct_array(
