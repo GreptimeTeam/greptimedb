@@ -1511,13 +1511,6 @@ impl EncodedBulkPart {
         })
     }
 
-    pub(crate) fn primary_keys(&self) -> Option<crate::memtable::BoxedPrimaryKeyIterator> {
-        match &self.payload {
-            EncodedBulkPayload::Narthex(part) => Some(part.primary_keys()),
-            EncodedBulkPayload::Parquet(_) => None,
-        }
-    }
-
     pub(crate) fn read(
         &self,
         context: BulkIterContextRef,
@@ -1697,9 +1690,8 @@ impl BulkPartEncoder {
                 }
                 metrics.raw_size += record_batch_estimated_size(&batch);
                 var_len_bytes += var_len_value_bytes(&batch);
-                total_rows += batch.num_rows();
                 let start = Instant::now();
-                part.push_memory(&batch)?;
+                total_rows += part.push_memory(&batch)?;
                 metrics.write_cost += start.elapsed();
             }
             if total_rows == 0 {
@@ -2331,25 +2323,39 @@ pub(crate) fn bulk_primary_keys(
         } else {
             (column.as_any().downcast_ref::<BinaryArray>()?.clone(), None)
         };
+    // Narthex discovery can borrow the original buffers. Only read the fixed
+    // prefix to skip repetitions, even when the dictionary repeats a value.
+    let buffer = datatypes::arrow::buffer::ScalarBuffer::<u8>::from(values.values().clone());
+    let data = bytes::Bytes::from_owner(buffer);
     let rows = batch.num_rows();
     let mut row = 0;
     Some(Box::new(std::iter::from_fn(move || {
         if row == rows {
             return None;
         }
-        let value = |row| {
-            values.value(
-                indices
-                    .as_ref()
-                    .map_or(row, |keys| keys.value(row) as usize),
-            )
+        let index = |row| {
+            indices
+                .as_ref()
+                .map_or(row, |keys| keys.value(row) as usize)
         };
-        let bytes = value(row);
+        let first = index(row);
+        let id =
+            mito_codec::row_converter::sparse::read_prevalidated_series_ids(values.value(first));
         row += 1;
-        while row < rows && value(row) == bytes {
+        while row < rows {
+            let next = index(row);
+            if next != first
+                && (id.is_none()
+                    || mito_codec::row_converter::sparse::read_prevalidated_series_ids(
+                        values.value(next),
+                    ) != id)
+            {
+                break;
+            }
             row += 1;
         }
-        Some(bytes::Bytes::copy_from_slice(bytes))
+        let offsets = values.value_offsets();
+        Some(data.slice(offsets[first] as usize..offsets[first + 1] as usize))
     })))
 }
 

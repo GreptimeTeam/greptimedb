@@ -1158,10 +1158,6 @@ struct EncodedBulkRangeIterBuilder {
 }
 
 impl IterBuilder for EncodedBulkRangeIterBuilder {
-    fn primary_keys(&self) -> Option<crate::memtable::BoxedPrimaryKeyIterator> {
-        self.part.primary_keys()
-    }
-
     fn build(&self, _metrics: Option<MemScanMetrics>) -> Result<BoxedBatchIterator> {
         UnsupportedOperationSnafu {
             err_msg: "BatchIterator is not supported for encoded bulk memtable",

@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Float64Array, Float64Builder, TimestampMillisecondArray};
@@ -194,12 +193,6 @@ fn last_two_samples(values: &Float64Array, offset: usize, len: usize) -> Option<
         }
     }
     None
-}
-
-impl<const IS_RATE: bool> Display for IDelta<IS_RATE> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "PromQL Idelta Function (is_rate: {IS_RATE})",)
-    }
 }
 
 #[cfg(test)]

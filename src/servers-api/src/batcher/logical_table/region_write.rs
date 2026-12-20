@@ -22,7 +22,6 @@ use arrow::compute;
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use catalog::CatalogManagerRef;
-use common_error::ext::BoxedError;
 use common_grpc::error::Error as GrpcError;
 use common_grpc::flight;
 use common_query::WriteProgress;
@@ -70,44 +69,16 @@ pub trait PhysicalFlushPartitionProvider: Send + Sync {
 /// Dispatches the region requests produced by a physical flush.
 #[async_trait]
 pub trait PhysicalFlushWriteDispatcher: Send + Sync {
-    /// Dispatches one physical flush together, sharing routing refreshes across its writes.
-    async fn dispatch(&self, requests: Vec<RegionRequest>) -> Result<usize>;
-
+    /// Dispatches one physical flush together, sharing routing refreshes across its writes,
+    /// and reports the progress of each of the `inputs` requests that own the writes.
+    ///
+    /// Returns exactly `inputs` entries indexed by owner, with `WriteProgress::default()` for
+    /// an owner that has no writes; the caller indexes the result by owner.
     async fn dispatch_tracked(
         &self,
         requests: Vec<TrackedWrite>,
         inputs: usize,
-    ) -> Vec<WriteProgress> {
-        let mut progress = vec![WriteProgress::default(); inputs];
-        let total = requests.iter().map(|r| r.owners.len()).sum::<usize>();
-        let owners = requests
-            .iter()
-            .flat_map(|r| r.owners.iter().copied())
-            .collect::<Vec<_>>();
-        match self
-            .dispatch(requests.into_iter().map(|r| r.request).collect())
-            .await
-        {
-            Ok(rows) if rows == total => {
-                for owner in owners {
-                    progress[owner].affected_rows += 1;
-                }
-            }
-            Ok(_) => {
-                return vec![
-                    WriteProgress::failed(BoxedError::new(
-                        error::InternalSnafu {
-                            err_msg: "Unattributable physical write acknowledgement"
-                        }
-                        .build()
-                    ));
-                    inputs
-                ];
-            }
-            Err(error) => return vec![WriteProgress::failed(BoxedError::new(error)); inputs],
-        }
-        progress
-    }
+    ) -> Vec<WriteProgress>;
 }
 
 #[derive(Clone)]
@@ -180,17 +151,6 @@ impl PhysicalFlushWriteDispatcher for WriteDispatcherPhysicalFlushAdapter {
                 ),
             )
             .await
-    }
-    async fn dispatch(&self, requests: Vec<RegionRequest>) -> Result<usize> {
-        self.write_dispatcher
-            .dispatch_with_metrics(
-                requests,
-                metrics::PENDING_ROWS_BATCH_FLUSH_STAGE_ELAPSED
-                    .with_label_values(&["flush_write_region"]),
-            )
-            .await
-            .context(error::CommonMetaSnafu)
-            .map(|response| response.affected_rows)
     }
 }
 

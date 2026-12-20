@@ -12,6 +12,7 @@ insert/delete routing.
 | Area | Path | Entry point |
 | --- | --- | --- |
 | Statements | `src/operator/src/statement.rs`, `src/operator/src/statement/` | `StatementExecutor` and per-statement handlers |
+| Logical table export | `src/operator/src/statement/export_logical_tables.rs`, `src/operator/src/statement/export_logical_tables/` | One unordered physical scan to one file per table; see `exporter.rs` for table states and `memory.rs` for the waiting rules |
 | Inserts | `src/operator/src/insert.rs`, `src/operator/src/bulk_insert.rs` | Insert, auto-create/alter, routing, dispatch |
 | Deletes | `src/operator/src/delete.rs` | Delete conversion and dispatch |
 | Write dispatch | `src/operator/src/write_dispatcher.rs` | Shared insert/delete/bulk dispatch, bounded retries, route refresh and write request rebuilding |
