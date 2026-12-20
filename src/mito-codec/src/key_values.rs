@@ -56,7 +56,7 @@ impl KeyValues {
     }
 
     /// Returns a key value iterator.
-    pub fn iter(&self) -> impl Iterator<Item = KeyValue<'_>> {
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = KeyValue<'_>> {
         let rows = self.mutation.rows.as_ref().unwrap();
         let schema = &rows.schema;
         rows.rows.iter().enumerate().map(|(idx, row)| {
