@@ -504,7 +504,7 @@ impl RegionOpener {
             storage_stats: Default::default(),
             region_stats: RegionStats::new(),
             compaction_progress: Default::default(),
-            progress_gate: Default::default(),
+            progress_gate: crate::region::progress_gate(region_id),
             stats: self.stats,
         });
         region.install_compaction_progress_hook();
@@ -760,7 +760,7 @@ impl RegionOpener {
                 .into(),
             region_stats: RegionStats::new(),
             compaction_progress: Default::default(),
-            progress_gate: Default::default(),
+            progress_gate: crate::region::progress_gate(region_id),
             stats: self.stats.clone(),
         };
 

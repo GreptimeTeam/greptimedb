@@ -277,7 +277,11 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   static region does no progress work. Metadata regions (`PathType::Metadata`)
   stay out of the cache, gauge and inspection scan. Inspection recomputes the
   detail under the same per-region gate, so a region never computes twice at
-  once. Do not add periodic progress sweeps or TTL timers.
+  once. The gate is shared per region id and its guard covers the blocking
+  work, so a cancelled query or a reopened instance cannot overlap a
+  computation. Retries require a newer layout event, and a compaction plan
+  defers refreshes only until that plan is released. Do not add periodic
+  progress sweeps or TTL timers.
 - Explicit truncate (`worker/handle_truncate.rs`): `All` removes all data;
   `ByTimeRanges` removes fully contained files. Stale compaction results must
   not reinstate truncated inputs.

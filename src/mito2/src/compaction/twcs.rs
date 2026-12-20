@@ -1652,7 +1652,14 @@ pub(crate) fn sample_window_progress(
 
         // File reduction reports every input a reduction could merge, not only
         // the candidate the scheduler would pick first.
-        let reductions = layout_reduction_inputs(&picker, &visible, state, mapper, region_sequence);
+        let reductions = layout_reduction_inputs(
+            &picker,
+            &visible,
+            &window.unavailable_files,
+            state,
+            mapper,
+            region_sequence,
+        );
         for file in reductions {
             entry.pending_reduction = true;
             if pending.insert(file.file_id()) {
@@ -1674,6 +1681,7 @@ pub(crate) fn sample_window_progress(
 fn layout_reduction_inputs(
     picker: &TwcsPicker,
     visible: &[FileHandle],
+    unavailable: &[FileHandle],
     state: ProgressWindowState,
     mapper: &PrimaryKeyRangeMapper,
     region_sequence: u64,
@@ -1685,6 +1693,7 @@ fn layout_reduction_inputs(
     } else {
         picker.inactive_window_l1_merge_trigger
     };
+    // Only these files may be merge inputs.
     let mergeable = visible
         .iter()
         .filter(|file| picker.fits_append_size_limit(file))
@@ -1698,9 +1707,17 @@ fn layout_reduction_inputs(
     if l1_files.len() < trigger || l1_files.len() < 2 {
         return Vec::new();
     }
+    // Exempt and expired peers stay out of the inputs but keep guarding them:
+    // a merge whose outputs would span such a file is not legal.
+    let excluded = visible
+        .iter()
+        .filter(|file| !picker.fits_append_size_limit(file))
+        .chain(unavailable)
+        .cloned()
+        .collect::<Vec<_>>();
 
     let marked = if active {
-        units::active_l1_reduction_files(&l1_files, mapper, picker.pick_limits())
+        units::active_l1_reduction_files(&l1_files, &excluded, mapper, picker.pick_limits())
     } else {
         let quiet = is_quiet_window(visible, region_sequence);
         let options = ClosedMergeOptions {
@@ -1709,10 +1726,12 @@ fn layout_reduction_inputs(
             allow_conflicts: !settling,
             allow_unbalanced: quiet && !settling,
         };
-        let mut marked = units::closed_merge_reduction_files(&mergeable, mapper, options);
+        let mut marked =
+            units::closed_merge_reduction_files(&mergeable, &excluded, mapper, options);
         if picker.merge_mode != MergeMode::LastNonNull {
             marked.extend(units::small_l1_reduction_files(
                 &mergeable,
+                &excluded,
                 mapper,
                 picker.pick_limits(),
             ));
@@ -1722,7 +1741,11 @@ fn layout_reduction_inputs(
 
     visible
         .iter()
-        .filter(|file| file.level() == 1 && marked.contains(&file.file_id()))
+        .filter(|file| {
+            file.level() == 1
+                && picker.fits_append_size_limit(file)
+                && marked.contains(&file.file_id())
+        })
         .cloned()
         .collect()
 }
@@ -2550,10 +2573,6 @@ mod tests {
             .collect()
     }
 
-    fn key(bytes: &[u8]) -> Option<(bytes::Bytes, bytes::Bytes)> {
-        pk_range(bytes, bytes)
-    }
-
     #[test]
     fn test_layout_conflicts_matches_pairwise_overlap() {
         let mapper = primary_key_mapper_for_test();
@@ -2596,7 +2615,6 @@ mod tests {
                 );
             }
         }
-        let _ = key;
     }
 
     #[test]
@@ -2749,6 +2767,51 @@ mod tests {
         assert!(window.pending_reduction);
         assert_eq!(8, window.pending_files);
         assert_eq!(160, window.pending_bytes);
+    }
+
+    #[tokio::test]
+    async fn test_progress_reduction_respects_exempt_peers() {
+        // Two small files whose union spans a large append-exempt peer: the
+        // picker refuses that merge, so the layout must not report it.
+        let small = |start: i64, size: u64| {
+            new_file_handle_with_size_sequence_and_primary_key_range(
+                FileId::random(),
+                start,
+                start + 10,
+                1,
+                1,
+                size,
+                None,
+            )
+        };
+        let region = compaction_region_with_ssts(
+            [
+                small(0, 20).meta_ref().clone(),
+                small(20, 20).meta_ref().clone(),
+                // Larger than the output budget, so append mode skips it.
+                new_file_handle_with_size_and_sequence(FileId::random(), 0, 30, 1, 2, 1_000)
+                    .meta_ref()
+                    .clone(),
+            ],
+            Duration::from_secs(3600),
+        )
+        .await;
+        let mut options = progress_options(2, 2, Some(512));
+        options.append_mode = true;
+        let progress = sample_window_progress(
+            &options,
+            Some(Duration::from_secs(1)),
+            region.current_version.ssts.levels(),
+            &primary_key_mapper_for_test(),
+            TimeToLive::Forever,
+            Timestamp::new_millisecond(100),
+        );
+        assert_eq!(1, progress.len());
+        let window = &progress[0];
+        // The exempt file keeps its bytes but is never pending itself.
+        assert_eq!(3, window.total_files);
+        assert!(!window.pending_reduction);
+        assert_eq!(0, window.pending_files);
     }
 
     #[tokio::test]

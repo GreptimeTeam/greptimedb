@@ -258,14 +258,24 @@ pub(crate) fn pick_small_l1(
     })
 }
 
+/// Work admitted while covering a window's reduction candidates.
+///
+/// A dense window has no materialized conflict graph, so the layout view bounds
+/// how many candidate intervals it admits instead of repeating the picker's
+/// conflict checks without limit. When the budget runs out the remaining
+/// candidates are reported as pending, so a bounded pass never claims
+/// convergence it did not check.
+const REDUCTION_COVERAGE_BUDGET: usize = 4096;
+
 /// Returns every file of the active window a file reduction could merge.
 ///
-/// All admitted intervals contribute, not only the one the scheduler would
-/// pick first, so the layout view reports the whole reducible set. The
-/// interval admission rules match [`pick_active_l1`], including its
-/// single-file fallback.
+/// All admitted intervals contribute, not only the one the scheduler would pick
+/// first, so the layout view reports the whole reducible set. The interval
+/// admission rules match [`pick_active_l1`], including its single-file
+/// fallback.
 pub(crate) fn active_l1_reduction_files(
     l1_files: &[FileHandle],
+    excluded_peers: &[FileHandle],
     mapper: &PrimaryKeyRangeMapper,
     options: PickLimits,
 ) -> HashSet<RegionFileId> {
@@ -278,36 +288,89 @@ pub(crate) fn active_l1_reduction_files(
     split_oversized_units(&mut units, l1_files, &extents, options.max_input_files);
     sort_units(&mut units);
     let mut marked = HashSet::new();
-    mark_reducing_intervals(&units, l1_files, options, &mut marked);
-    if marked.is_empty() {
+    let mut budget = REDUCTION_COVERAGE_BUDGET;
+    for_each_interval(&units, &[], options.max_input_files, |range, stats| {
+        if budget == 0 {
+            return;
+        }
+        budget -= 1;
+        if !admits_active_reduction(stats, options) {
+            return;
+        }
+        mark_admitted(
+            &units[range.clone()],
+            l1_files,
+            excluded_peers,
+            mapper,
+            &mut marked,
+        );
+    });
+    if budget == 0 {
         split_oversized_units(&mut units, l1_files, &extents, 1);
         sort_units(&mut units);
-        mark_reducing_intervals(&units, l1_files, options, &mut marked);
+        mark_all(&units, l1_files, &mut marked);
+        return marked;
+    }
+    if marked.is_empty() {
+        // The picker retries with single-file units when no grouped interval
+        // qualifies.
+        split_oversized_units(&mut units, l1_files, &extents, 1);
+        sort_units(&mut units);
+        let mut fallback_budget = REDUCTION_COVERAGE_BUDGET;
+        for_each_interval(&units, &[], options.max_input_files, |range, stats| {
+            if fallback_budget == 0 {
+                return;
+            }
+            fallback_budget -= 1;
+            if !admits_active_reduction(stats, options) {
+                return;
+            }
+            mark_admitted(
+                &units[range.clone()],
+                l1_files,
+                excluded_peers,
+                mapper,
+                &mut marked,
+            );
+        });
+        if fallback_budget == 0 {
+            mark_all(&units, l1_files, &mut marked);
+        }
     }
     marked
 }
 
-/// Marks the files of every interval that [`pick_reducing_interval_where`]
-/// would admit for a file reduction.
-fn mark_reducing_intervals(
+/// Reduction admission of one active-window interval, as in [`pick_active_l1`].
+fn admits_active_reduction(stats: &IntervalStats<'_>, options: PickLimits) -> bool {
+    let reduction = stats
+        .num_files
+        .saturating_sub(options.predicted_outputs(stats));
+    stats.num_files >= 2
+        && reduction > 0
+        && options.within_reduction_cost(stats.size, reduction)
+        && stats.largest_file_size <= stats.size - stats.largest_file_size
+}
+
+/// Marks an admitted interval's inputs.
+///
+/// An interval whose outputs would span a file kept out of the inputs, such as
+/// an append-exempt or expired peer, is not legal and stays unmarked. This is
+/// the same check the picker applies before scheduling.
+fn mark_admitted(
     units: &[Unit],
     files: &[FileHandle],
-    options: PickLimits,
+    excluded_peers: &[FileHandle],
+    mapper: &PrimaryKeyRangeMapper,
     marked: &mut HashSet<RegionFileId>,
 ) {
-    for_each_interval(units, &[], options.max_input_files, |range, stats| {
-        let reduction = stats
-            .num_files
-            .saturating_sub(options.predicted_outputs(stats));
-        if stats.num_files < 2
-            || reduction == 0
-            || !options.within_reduction_cost(stats.size, reduction)
-            || stats.largest_file_size > stats.size - stats.largest_file_size
-        {
-            return;
-        }
-        mark_units(&units[range], files, marked);
-    });
+    let inputs = collect_inputs(units, files);
+    if !excluded_peers.is_empty() && !avoids_excluded_peers(&inputs, excluded_peers.iter(), mapper)
+    {
+        return;
+    }
+    for file in inputs {
+        marked.insert(file.file_id());
+    }
 }
 
 fn mark_units(units: &[Unit], files: &[FileHandle], marked: &mut HashSet<RegionFileId>) {
@@ -318,15 +381,20 @@ fn mark_units(units: &[Unit], files: &[FileHandle], marked: &mut HashSet<RegionF
     }
 }
 
+fn mark_all(units: &[Unit], files: &[FileHandle], marked: &mut HashSet<RegionFileId>) {
+    mark_units(units, files, marked);
+}
+
 /// Returns every file of an inactive or settling window that a closed merge
 /// could reduce.
 ///
 /// The admission rules match [`pick_closed_merge_by_class`]: an interval must
 /// remove files within the rewrite budget, honour the window's conflict policy,
-/// and add no conflicts of its own. Reducing intervals skip the dominance
-/// check, exactly as the picker does.
+/// and add no conflicts of its own. A dense window falls back to single-file
+/// units, like the picker, and keeps its balance guard.
 pub(crate) fn closed_merge_reduction_files(
     files: &[FileHandle],
+    excluded_peers: &[FileHandle],
     mapper: &PrimaryKeyRangeMapper,
     options: ClosedMergeOptions,
 ) -> HashSet<RegionFileId> {
@@ -334,7 +402,9 @@ pub(crate) fn closed_merge_reduction_files(
     let extents = extents_of(files, mapper);
     let index = ExtentIndex::new(&extents);
     let mut marked = HashSet::new();
-    let mut units = match conflict_units(files, &extents, &index, CONFLICT_GRAPH_BUDGET) {
+    let mut budget = REDUCTION_COVERAGE_BUDGET;
+
+    match conflict_units(files, &extents, &index, CONFLICT_GRAPH_BUDGET) {
         Some(mut units) => {
             close_units(&mut units, &extents, &index);
             split_oversized_units(&mut units, files, &extents, limits.max_input_files);
@@ -344,53 +414,81 @@ pub(crate) fn closed_merge_reduction_files(
                 return marked;
             };
             for_each_interval(&units, &pairs, limits.max_input_files, |range, stats| {
+                if budget == 0 {
+                    return;
+                }
+                budget -= 1;
                 if !admits_reduction(
                     stats,
                     &units[range.clone()],
-                    limits,
                     &options,
                     &extents,
                     &index,
+                    false,
                 ) {
                     return;
                 }
-                mark_units(&units[range], files, &mut marked);
+                mark_admitted(
+                    &units[range.clone()],
+                    files,
+                    excluded_peers,
+                    mapper,
+                    &mut marked,
+                );
             });
+            if budget == 0 {
+                mark_all(&units, files, &mut marked);
+            }
             return marked;
         }
-        None => single_file_units(files, &extents),
-    };
-    sort_units(&mut units);
-    // A dense window only materializes a bounded fallback in the picker, so the
-    // layout view marks the same admissible intervals of the split units.
-    for_each_interval(&units, &[], limits.max_input_files, |range, stats| {
-        if !admits_reduction(
-            stats,
-            &units[range.clone()],
-            limits,
-            &options,
-            &extents,
-            &index,
-        ) {
-            return;
+        None => {
+            let mut units = single_file_units(files, &extents);
+            sort_units(&mut units);
+            for_each_interval(&units, &[], limits.max_input_files, |range, stats| {
+                if budget == 0 {
+                    return;
+                }
+                budget -= 1;
+                if !admits_reduction(
+                    stats,
+                    &units[range.clone()],
+                    &options,
+                    &extents,
+                    &index,
+                    true,
+                ) {
+                    return;
+                }
+                mark_admitted(
+                    &units[range.clone()],
+                    files,
+                    excluded_peers,
+                    mapper,
+                    &mut marked,
+                );
+            });
+            if budget == 0 {
+                mark_all(&units, files, &mut marked);
+            }
+            marked
         }
-        if !is_admissible_dense_interval(&units[range.clone()], &extents, &index, options) {
-            return;
-        }
-        mark_units(&units[range], files, &mut marked);
-    });
-    marked
+    }
 }
 
 /// Whether an interval admits a file reduction under the closed merge policy.
+///
+/// This is the picker's admission without the dominant-run check, which only
+/// applies to pure overlap merges. A dense window also needs the balance guard
+/// because its fallback starts from [`pick_reducing_interval_where`].
 fn admits_reduction(
     stats: &IntervalStats<'_>,
     units: &[Unit],
-    limits: PickLimits,
     options: &ClosedMergeOptions,
     extents: &[Extent],
     index: &ExtentIndex<'_>,
+    dense: bool,
 ) -> bool {
+    let limits = options.limits;
     let outputs = limits.predicted_outputs(stats);
     if outputs > stats.num_files + 1 {
         return false;
@@ -405,12 +503,32 @@ fn admits_reduction(
     if stats.conflicts > 0 && !options.allow_conflicts {
         return false;
     }
+    if dense && stats.largest_file_size > stats.size - stats.largest_file_size {
+        // The dense fallback starts from `pick_reducing_interval_where`, which
+        // rejects an interval dominated by one file.
+        return false;
+    }
     units.len() == 1 || adds_no_conflicts(units, extents, index, outputs)
+}
+
+/// Exercises the dense fallback's admission on one interval.
+#[cfg(test)]
+pub(crate) fn dense_interval_admitted_for_test(
+    files: &[FileHandle],
+    mapper: &PrimaryKeyRangeMapper,
+    options: ClosedMergeOptions,
+) -> bool {
+    let extents = extents_of(files, mapper);
+    let index = ExtentIndex::new(&extents);
+    let units = single_file_units(files, &extents);
+    let stats = interval_stats_exact(&units, &extents);
+    admits_reduction(&stats, &units, &options, &extents, &index, true)
 }
 
 /// Returns every file of a window that the small-file fallback could merge.
 pub(crate) fn small_l1_reduction_files(
     files: &[FileHandle],
+    excluded_peers: &[FileHandle],
     mapper: &PrimaryKeyRangeMapper,
     limits: PickLimits,
 ) -> HashSet<RegionFileId> {
@@ -441,7 +559,13 @@ pub(crate) fn small_l1_reduction_files(
         if !adds_no_conflicts(&units[range.clone()], &extents, &index, 1) {
             return;
         }
-        mark_units(&units[range], files, &mut marked);
+        mark_admitted(
+            &units[range.clone()],
+            files,
+            excluded_peers,
+            mapper,
+            &mut marked,
+        );
     });
     marked
 }
@@ -1500,6 +1624,28 @@ mod tests {
             allow_conflicts: true,
             allow_unbalanced: false,
         }
+    }
+
+    #[test]
+    fn test_dense_admission_requires_balance_and_progress() {
+        let mapper = primary_key_mapper_for_test();
+        let options = ClosedMergeOptions {
+            limits: PickLimits {
+                max_output_file_size: Some(16),
+                max_input_files: 16,
+            },
+            allow_file_reduction: true,
+            allow_conflicts: true,
+            allow_unbalanced: false,
+        };
+        // A dominant file cannot be rewritten for its small peer.
+        let skewed = vec![file(0, 100, b"a", b"z", 10), file(0, 100, b"a", b"z", 1)];
+        assert!(!dense_interval_admitted_for_test(&skewed, &mapper, options));
+        // Balanced peers that remove a file are admitted.
+        let balanced = vec![file(0, 100, b"a", b"z", 4), file(0, 100, b"m", b"z", 4)];
+        assert!(dense_interval_admitted_for_test(
+            &balanced, &mapper, options
+        ));
     }
 
     #[test]

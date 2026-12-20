@@ -49,8 +49,11 @@ use crate::wal::EntryId;
 /// Why an install can change the published layout progress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProgressChange {
-    /// The installed files changed.
+    /// The installed files changed. A completed older sample may still publish.
     Layout,
+    /// The installed files changed under conditions that make an older sample
+    /// misleading, such as a partial truncate.
+    Invalidate,
     /// The rules that judge the layout changed.
     Policy,
     /// The layout is known to be empty.
@@ -207,6 +210,7 @@ impl VersionControl {
         purger: FilePurgerRef,
     ) {
         let version = self.current().version;
+        let current_window = version.compaction_time_window;
         let builder = VersionBuilder::from_version(version);
         let committed_sequence = edit.as_ref().and_then(|e| e.committed_sequence);
         let mut change = None;
@@ -214,8 +218,12 @@ impl VersionControl {
             if edit.has_file_changes() {
                 change = Some(ProgressChange::Layout);
             }
-            if edit.compaction_time_window.is_some() {
-                change.get_or_insert(ProgressChange::Policy);
+            if let Some(window) = edit.compaction_time_window {
+                if Some(window) != current_window {
+                    // A new window re-groups every file, so an older sample
+                    // computed with the previous width is misleading.
+                    change = Some(ProgressChange::Policy);
+                }
             }
             builder.apply_edit(edit, purger)
         } else {
@@ -331,7 +339,7 @@ impl VersionControl {
         let version = self.current().version;
         let change = match &truncate_kind {
             TruncateKind::All { .. } => ProgressChange::Reset,
-            TruncateKind::Partial { .. } => ProgressChange::Layout,
+            TruncateKind::Partial { .. } => ProgressChange::Invalidate,
         };
 
         match truncate_kind {

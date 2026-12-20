@@ -55,6 +55,24 @@ use store_api::storage::RegionId;
 use crate::error::{GetSchemaMetadataSnafu, Result, TimeoutSnafu};
 use crate::sst::file::{FileHandle, FileMeta, Level};
 
+/// Drops an inherited window value that cannot be represented as whole seconds.
+///
+/// Regions opened before the one-second minimum was enforced may still inherit
+/// such a value. Removing only that key keeps the remaining trigger options.
+fn sanitize_unrepresentable_window(map: &mut HashMap<String, String>) {
+    let key = store_api::mito_engine_options::TWCS_TIME_WINDOW;
+    let unrepresentable = map.get(key).is_some_and(|value| {
+        humantime::parse_duration(value)
+            .map(|window| window < std::time::Duration::from_secs(1))
+            .unwrap_or(true)
+    });
+    if unrepresentable && map.remove(key).is_some() {
+        debug!(
+            "Ignoring an inherited compaction window below one second; the window is inferred again"
+        );
+    }
+}
+
 /// Finds compaction options and TTL together with a single metadata fetch to reduce RTT.
 pub(crate) async fn find_dynamic_options(
     region_id: RegionId,
@@ -109,6 +127,9 @@ pub(crate) async fn find_dynamic_options(
             if map.contains_key(TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM) {
                 map.remove(TWCS_TRIGGER_FILE_NUM);
             }
+            // A window this release cannot represent must not discard the
+            // other inherited options; drop only the unusable value.
+            sanitize_unrepresentable_window(&mut map);
             if map.is_empty() {
                 region_options.compaction.clone()
             } else {
@@ -176,4 +197,44 @@ pub(crate) fn format_panic_reason(payload: &(dyn Any + Send + 'static)) -> Strin
 /// A rewrite is balanced when the peers contribute at least the largest input size.
 pub(crate) fn bytes_balanced(largest: u128, total: u128) -> bool {
     largest <= total - largest
+}
+
+#[cfg(test)]
+mod progress_option_tests {
+    use std::collections::HashMap;
+
+    use super::sanitize_unrepresentable_window;
+
+    #[test]
+    fn test_unrepresentable_inherited_window_keeps_siblings() {
+        let mut map = HashMap::from([
+            (
+                "compaction.twcs.time_window".to_string(),
+                "500ms".to_string(),
+            ),
+            (
+                "compaction.twcs.active_window.l1_merge_trigger".to_string(),
+                "32".to_string(),
+            ),
+        ]);
+        sanitize_unrepresentable_window(&mut map);
+        // Only the unusable window is dropped, so the trigger survives.
+        assert!(!map.contains_key("compaction.twcs.time_window"));
+        assert_eq!(
+            Some(&"32".to_string()),
+            map.get("compaction.twcs.active_window.l1_merge_trigger")
+        );
+
+        let mut valid =
+            HashMap::from([("compaction.twcs.time_window".to_string(), "2h".to_string())]);
+        sanitize_unrepresentable_window(&mut valid);
+        assert_eq!(
+            Some(&"2h".to_string()),
+            valid.get("compaction.twcs.time_window")
+        );
+
+        let mut empty = HashMap::from([("compaction.twcs.time_window".to_string(), String::new())]);
+        sanitize_unrepresentable_window(&mut empty);
+        assert!(empty.is_empty());
+    }
 }
