@@ -367,10 +367,14 @@ mod tests {
         let budget = MemoryBudget::new(u64::MAX, 4);
         let (entry, handle) = completion_entry(&budget);
         let base = Instant::now();
-        let early_deadline = base + Duration::from_secs(1);
-        let settled_at = base + Duration::from_secs(2);
-        let late_deadline = base + Duration::from_secs(3);
-        assert!(early_deadline < settled_at && settled_at < late_deadline);
+        let early_deadline = base
+            .checked_sub(Duration::from_secs(2))
+            .expect("test instant should have sufficient history");
+        let settled_at = base
+            .checked_sub(Duration::from_secs(1))
+            .expect("test instant should have sufficient history");
+        let late_deadline = base + Duration::from_secs(1);
+        assert!(early_deadline < settled_at && settled_at <= base && base < late_deadline);
 
         let settlement = FinalSettlement::ObservedFailure;
         entry
@@ -402,7 +406,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_wait_observes_on_time_settlement_after_deadline() {
+    async fn test_wait_observes_settlement_published_before_deadline_even_if_wait_starts_late() {
         let budget = MemoryBudget::new(u64::MAX, 4);
         let (entry, handle) = completion_entry(&budget);
 
@@ -427,7 +431,10 @@ mod tests {
     #[tokio::test]
     async fn test_wait_times_out_for_settlement_published_at_or_after_deadline() {
         let budget = MemoryBudget::new(u64::MAX, 8);
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let now = Instant::now();
+        let deadline = now
+            .checked_sub(Duration::from_secs(2))
+            .expect("test instant should have sufficient history");
 
         // A settlement published exactly at the deadline is not strictly
         // before it, so it is not timely.
@@ -461,6 +468,10 @@ mod tests {
         // No settlement is published while the wait is parked, so only the
         // timer arm can resume it when the paused clock reaches the deadline.
         tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(
+            wake_flag.0.load(Ordering::SeqCst),
+            "deadline timer did not wake the waiter"
+        );
         assert_eq!(
             poll_wait(wait.as_mut(), &waker),
             Poll::Ready(CompletionWait::Timeout)
