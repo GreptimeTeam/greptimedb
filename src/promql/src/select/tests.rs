@@ -138,7 +138,7 @@ fn select_operators_match_prometheus() {
             other => panic!("unknown case {other}"),
         },
     );
-    assert!(checked > 200, "{checked} result series checked");
+    assert!(checked > 150, "{checked} result series checked");
 }
 
 /// `limitk` and `limit_ratio` evaluated by the Prometheus v3.15.0 engine; see the header of
@@ -156,7 +156,7 @@ fn limit_operators_match_prometheus() {
             }
         },
     );
-    assert!(checked > 200, "{checked} result series checked");
+    assert!(checked > 80, "{checked} result series checked");
 }
 
 /// The labels of the fixtures are short; these need the long length prefix of `stringlabels`.

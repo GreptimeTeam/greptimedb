@@ -996,34 +996,11 @@ impl PromPlanner {
                     let count_value_exprs = prev_field_exprs
                         .iter()
                         .map(|expr| {
-                            let value = match expr {
-                                DfExpr::Column(column) => {
-                                    let value = DfExpr::Column(column.clone());
-                                    // `prom_float_to_string` formats exactly like Prometheus,
-                                    // while arrow's `Float64 -> Utf8` cast would render `1.0`.
-                                    let value = if matches!(
-                                        builder.schema().field_with_unqualified_name(&column.name),
-                                        Ok(field) if field.data_type() == &ArrowDataType::Float64
-                                    ) {
-                                        value
-                                    } else {
-                                        DfExpr::Cast(Cast::new(
-                                            Box::new(value),
-                                            ArrowDataType::Float64,
-                                        ))
-                                    };
-                                    DfExpr::ScalarFunction(ScalarFunction {
-                                        func: Arc::new(PromqlFloatToString::scalar_udf()),
-                                        args: vec![value],
-                                    })
-                                }
-                                // The value is already formatted (e.g. a native histogram is
-                                // converted to its string form by the aggregation), and the
-                                // aggregate output names it by its schema name.
-                                _ => DfExpr::Column(Column::from_name(
-                                    expr.schema_name().to_string(),
-                                )),
-                            };
+                            // The value is already formatted by the aggregation (a float through
+                            // `prom_float_to_string`, a native histogram through its string
+                            // form), and the aggregate output names it by its schema name.
+                            let value =
+                                DfExpr::Column(Column::from_name(expr.schema_name().to_string()));
                             DfExpr::Alias(Alias::new(value, label_qualifier.clone(), label))
                         })
                         .collect::<Vec<_>>();
@@ -3730,7 +3707,6 @@ impl PromPlanner {
                     | "quantile_over_time"
                     | "predict_linear"
                     | "double_exponential_smoothing"
-                    | "holt_winters"
             )
         {
             return Ok(None);
@@ -4060,7 +4036,7 @@ impl PromPlanner {
                     ScalarFunc::Udf(Arc::new(PredictLinear::scalar_udf()))
                 }
             }
-            "double_exponential_smoothing" | "holt_winters" => {
+            "double_exponential_smoothing" => {
                 if all_field_columns_are_native_histogram_ranges {
                     ScalarFunc::Udf(native_histogram_drop_udf(func.name))
                 } else {

@@ -20,12 +20,14 @@ The caller must wait for deletion to finish before copying a retired UUID back
 into the destination region.
 
 Flush publishes samples and their series files together. Sample compaction and
-series-file merging rewrite their own files independently. Prepared scans
-assume live series files contain all live series IDs and read the union of
-series files whose time bounds overlap the assigned sample SSTs.
-If an applicable index is missing or unreadable, legacy samples can supply
-labels from their sparse key frames. ID-only samples require the series index.
-Sample reads determine row visibility.
+series-file merging rewrite their own files independently. TTL can retire an
+expired index only if it ends before every visible sample SST starts.
+
+Prepared scans discover persisted series only from indexes whose time bounds
+overlap the assigned sample SSTs. With no such index, a scan finds no persisted
+series. This can happen after an empty partition rebuild even while sample
+SSTs remain. An unreadable index fails the scan. Memtables supply their own
+labels. Sample reads determine row visibility.
 
 The reader supplies null for newly added nullable labels absent from the
 build-time dictionary.
