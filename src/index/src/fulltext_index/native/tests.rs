@@ -155,6 +155,7 @@ async fn row_budget_counts_positions() {
         Err(Error::RowOverBudget { .. })
     ));
     // Repeats of one word fit after dedup and keep their order.
+    let mut writer = NativeIndexWriter::new(false, MIN_TERM_BUDGET).with_positions();
     writer.push(&"b c ".repeat(30_000)).unwrap();
     let blob = writer.finish().unwrap();
     let reader = NativeIndexReader::open(&blob, 1).await.unwrap();
