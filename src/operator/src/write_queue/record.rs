@@ -25,12 +25,11 @@
 //! [`RetainedRequest`] owns the transferred request and keeps its own guard
 //! clones, so the two owners can be dropped independently.
 //!
-//! The module stores caller-supplied [`RecordCharge`] estimates and shared
+//! The module accepts caller-supplied [`RecordCharge`] estimates and shared
 //! guards; it reserves no byte charges, does not measure allocations, and does
-//! not verify estimates, guard coverage, or destruction order. The caller must
-//! keep the record metadata charge guard alive while the [`Record`] owns that
-//! metadata. See [`write_queue`](crate::write_queue) for the memory accounting
-//! model.
+//! not verify estimates or guard coverage. The caller must keep the record
+//! metadata charge guard alive while the [`Record`] owns that metadata. See
+//! [`write_queue`](crate::write_queue) for the memory accounting model.
 
 use std::fmt;
 use std::sync::Arc;
