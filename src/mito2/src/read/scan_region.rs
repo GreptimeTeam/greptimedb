@@ -639,7 +639,8 @@ impl ScanRegion {
         self.cache_strategy = self
             .cache_strategy
             .with_read_policy(self.request.read_policy);
-        let (non_field_filters, field_filters) = self.partition_by_field_filters();
+        let (non_field_filters, field_filters) =
+            self.partition_by_field_filters(&self.request.filters);
         let inverted_index_appliers = [
             self.build_invereted_index_applier(&non_field_filters),
             self.build_invereted_index_applier(&field_filters),
@@ -819,10 +820,17 @@ impl ScanRegion {
         } else {
             mapper
         };
+        // Without the term filters, so the proven files' term postings aren't
+        // looked up again for pruning.
+        let (non_field_filters, field_filters) = self.partition_by_field_filters(&filters);
         Ok(Some(ProvenReader {
             predicate,
             read_cols,
             mapper: Arc::new(mapper),
+            fulltext_index_appliers: [
+                self.build_fulltext_index_applier(&non_field_filters),
+                self.build_fulltext_index_applier(&field_filters),
+            ],
         }))
     }
 
@@ -970,7 +978,7 @@ impl ScanRegion {
 
     /// Partitions filters into two groups: non-field filters and field filters.
     /// Returns `(non_field_filters, field_filters)`.
-    fn partition_by_field_filters(&self) -> (Vec<Expr>, Vec<Expr>) {
+    fn partition_by_field_filters(&self, filters: &[Expr]) -> (Vec<Expr>, Vec<Expr>) {
         let field_columns = self
             .version
             .metadata
@@ -980,7 +988,7 @@ impl ScanRegion {
 
         let mut columns = HashSet::new();
 
-        self.request.filters.iter().cloned().partition(|expr| {
+        filters.iter().cloned().partition(|expr| {
             columns.clear();
             // `expr_to_columns` won't return error.
             if expr_to_columns(expr, &mut columns).is_err() {
@@ -1132,6 +1140,7 @@ pub(crate) struct ProvenReader {
     predicate: PredicateGroup,
     read_cols: ReadColumns,
     mapper: Arc<FlatProjectionMapper>,
+    fulltext_index_appliers: [Option<FulltextIndexApplierRef>; 2],
 }
 
 impl TermSelectionPlan {
@@ -1145,6 +1154,7 @@ impl TermSelectionPlan {
         proven.predicate = reader.predicate;
         proven.read_cols = reader.read_cols;
         proven.mapper = reader.mapper;
+        proven.fulltext_index_appliers = reader.fulltext_index_appliers;
         proven.term_role = Some(aggr::TermRole::Proven(decision.clone()));
         let mut residual = input.with_sources(input.files.clone(), input.memtables.clone())?;
         residual.term_role = Some(aggr::TermRole::Residual(decision));

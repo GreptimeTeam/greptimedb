@@ -1077,9 +1077,19 @@ async fn check_fulltext_term_selection(frontend: &Instance) {
     .data
     .pretty_print()
     .await;
-    let bloom_filtered: usize = plan
+    let proven_scans: Vec<_> = plan
         .lines()
         .filter(|line| line.contains("SeqScan:") && !line.contains("msg"))
+        .collect();
+    // The proven terms aren't looked up again for pruning.
+    assert!(
+        proven_scans
+            .iter()
+            .all(|line| !line.contains("fulltext_index_cache")),
+        "{plan}"
+    );
+    let bloom_filtered: usize = proven_scans
+        .iter()
         .flat_map(|line| line.split("\"rows_bloom_filtered\":").skip(1))
         .map(|rest| {
             rest.split(|c: char| !c.is_ascii_digit())
