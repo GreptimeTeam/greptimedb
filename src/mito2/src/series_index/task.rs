@@ -296,6 +296,7 @@ pub(crate) fn spawn_series_index_tasks(
             deferred_wakes: HashMap::new(),
             drivers: FuturesUnordered::new(),
             dispatch_semaphore,
+            waits_for_local_slot: false,
             next_attempt_id: 1,
             receiver,
             interval,
@@ -385,6 +386,11 @@ struct SeriesIndexTask {
     deferred_wakes: HashMap<RegionId, DeferredWake>,
     drivers: FuturesUnordered<JoinHandle<DriverCompletion>>,
     dispatch_semaphore: Arc<Semaphore>,
+    /// Whether the ready queue waits for this worker's only local execution slot.
+    ///
+    /// A driver frees that slot and reports its completion, so the event loop gains
+    /// nothing from awaiting a dispatch permit while this is set.
+    waits_for_local_slot: bool,
     next_attempt_id: u64,
     receiver: Receiver<SeriesIndexCommand>,
     interval: Duration,
@@ -674,6 +680,10 @@ fn select_merge(
         .plugins
         .get::<RemoteJobSchedulerRef>()
         .is_some_and(|scheduler| scheduler.series_index_merger().is_some());
+    // A region whose own options decide the compaction strategy never asks the table,
+    // so a remote merge disabled there is final for this attempt.
+    let options_decide_local =
+        options.compaction_override && !options.compaction.remote_compaction();
     Ok(Some(SelectedMerge {
         rank,
         inputs,
@@ -683,7 +693,7 @@ fn select_merge(
         plan,
         scope,
         remote_eligible,
-        local_execution: !remote_eligible || !remote_capable,
+        local_execution: !remote_eligible || !remote_capable || options_decide_local,
     }))
 }
 
@@ -706,7 +716,7 @@ impl SeriesIndexTask {
                 break;
             }
             let drivers_branch = !self.drivers.is_empty();
-            let permit_branch = !self.ready.is_empty();
+            let permit_branch = self.awaits_dispatch_permit();
             enum Event {
                 Command(Option<SeriesIndexCommand>),
                 Driver(Option<std::result::Result<DriverCompletion, JoinError>>),
@@ -800,7 +810,19 @@ impl SeriesIndexTask {
         self.ready_triggers.insert(region_id, wake);
     }
 
+    /// Whether the event loop can await a node-wide dispatch permit for the ready queue.
+    ///
+    /// A region parked on this worker's local execution slot is released by a driver
+    /// completion. Awaiting the dispatch permit for it would only re-acquire and drop
+    /// that permit in a loop without making progress.
+    fn awaits_dispatch_permit(&self) -> bool {
+        !self.ready.is_empty() && !self.waits_for_local_slot
+    }
+
     fn try_schedule_ready(&mut self, mut permit: Option<OwnedSemaphorePermit>) {
+        // An earlier pass may have parked the queue on the local slot. Retry it once and
+        // park again if the slot is still busy.
+        self.waits_for_local_slot = false;
         while self.resources.state.is_running() {
             let Some(region_id) = self.ready.pop_front() else {
                 break;
@@ -911,9 +933,11 @@ impl SeriesIndexTask {
                     Err(_) => {
                         // This worker's only slot is busy. Keep the region queued instead
                         // of parking a driver that holds neither permit, so the node-wide
-                        // dispatch permit still bounds the attempts in flight.
+                        // dispatch permit still bounds the attempts in flight. The driver
+                        // holding the slot reports its completion, which resumes the queue.
                         drop(dispatch_permit);
                         self.requeue(region_id, wake);
+                        self.waits_for_local_slot = true;
                         break;
                     }
                 }
@@ -2173,6 +2197,7 @@ mod tests {
             deferred_wakes: HashMap::new(),
             drivers: FuturesUnordered::new(),
             dispatch_semaphore: Arc::new(Semaphore::new(1)),
+            waits_for_local_slot: false,
             next_attempt_id: 1,
             receiver,
             interval,
@@ -2442,6 +2467,11 @@ mod tests {
             1,
             "a queued local attempt must not hold a node-wide dispatch permit"
         );
+        assert!(task.waits_for_local_slot);
+        assert!(
+            !task.awaits_dispatch_permit(),
+            "a queue parked on the local slot must not await the dispatch permit again"
+        );
 
         drop(busy);
         task.try_schedule_ready(None);
@@ -2456,6 +2486,97 @@ mod tests {
             "the dispatched attempt holds its dispatch permit"
         );
         let _ = tokio::time::timeout(Duration::from_secs(10), task.drivers.next()).await;
+        engine.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_region_options_that_forbid_remote_merge_reserve_the_local_slot() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let plugins = remote_plugins(Arc::new(RejectingMerger {
+            kind: SubmissionFailure::Rejected,
+            calls: calls.clone(),
+        }));
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine_with_plugins(
+                MitoConfig {
+                    experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                    schedule_compaction_after_edit: false,
+                    ..Default::default()
+                },
+                plugins.clone(),
+            )
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        // `compaction.type` makes the region options authoritative, so this region never
+        // asks the table for its compaction options and stays local for good.
+        let mut create = sparse_metric_create_request("narthex");
+        create
+            .options
+            .insert("compaction.type".to_string(), "twcs".to_string());
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+        let version = region.version();
+        assert!(version.options.compaction_override);
+        assert!(!version.options.compaction.remote_compaction());
+        drop(version);
+        let edit = RegionEdit {
+            series_indexes_to_add: (0..MERGE_FAN_IN)
+                .map(|_| {
+                    FileMeta {
+                        region_id,
+                        file_id: FileId::random(),
+                        file_size: 1024,
+                        time_range: (
+                            common_time::Timestamp::new_second(0),
+                            common_time::Timestamp::new_second(0),
+                        ),
+                        ..Default::default()
+                    }
+                    .into()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        region
+            .manifest_ctx
+            .update_manifest(
+                RegionLeaderState::Writable,
+                RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
+                false,
+            )
+            .await
+            .unwrap();
+        region.apply_published_edit(edit, &[]).await;
+
+        let (state, receiver) = SeriesIndexTaskState::new(0, 8);
+        let regions = Arc::new(RegionMap::default());
+        regions.insert_region(region.clone());
+        let resources = SeriesTaskResources {
+            worker_id: 0,
+            write_cache: None,
+            regions,
+            schema_metadata_manager: env.get_schema_metadata_manager(),
+            state: Arc::new(state),
+            registry: Arc::new(IndexRegistry::from_config(&MitoConfig::default(), None).unwrap()),
+            plugins,
+            unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
+            local_semaphore: Arc::new(Semaphore::new(1)),
+            periodic_maintenance_runs: AtomicUsize::new(0),
+        };
+        let selected = select_merge(&resources, &region, MaintenanceTrigger::Periodic, None)
+            .unwrap()
+            .unwrap();
+        assert!(selected.remote_eligible);
+        assert!(
+            selected.local_execution,
+            "a region whose own options forbid remote merging must reserve the local slot"
+        );
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
+        drop(receiver);
         engine.stop().await.unwrap();
     }
 
