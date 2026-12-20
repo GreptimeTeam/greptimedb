@@ -1,0 +1,107 @@
+-- The document and variables are independent JSON2 columns.
+CREATE TABLE json_path_events (
+    ts TIMESTAMP TIME INDEX,
+    j JSON2(max_auto_expanded_paths=0, threshold BIGINT),
+    params JSON2
+) WITH (append_mode='true');
+
+Affected Rows: 0
+
+INSERT INTO json_path_events VALUES
+    (1, '{"threshold":100,"spans":[{"name":"http.get","duration":101,"status":"error"},{"name":"http.put","duration":80,"status":"ok"},{"name":"db","duration":130,"status":"error"}]}', '{"min":90,"prefix":"http"}'),
+    (2, '{"threshold":10,"spans":[{"name":"read","duration":40,"status":null},{"name":"write","duration":"unknown"}]}', '{"min":25,"prefix":"re"}'),
+    (3, '{"threshold":1,"spans":[]}', '{}'),
+    (4, '{"threshold":1,"spans":[{"name":"rpc","duration":2}]}', NULL),
+    (5, NULL, '{"min":1}');
+
+Affected Rows: 5
+
+SELECT ts,
+       json_to_string(json_path_query_array(j, '$.spans[*] ? (@.duration > $.threshold && @.status == "error").name')) AS failed,
+       json_to_string(json_path_query_first(j, '$.spans[*] ? (@.duration >= $min && @.name starts with $prefix).name', params)) AS picked
+FROM json_path_events ORDER BY ts;
+
++-------------------------+-------------------+------------+
+| ts                      | failed            | picked     |
++-------------------------+-------------------+------------+
+| 1970-01-01T00:00:00.001 | ["http.get","db"] | "http.get" |
+| 1970-01-01T00:00:00.002 | []                | "read"     |
+| 1970-01-01T00:00:00.003 | []                |            |
+| 1970-01-01T00:00:00.004 | []                |            |
+| 1970-01-01T00:00:00.005 |                   |            |
++-------------------------+-------------------+------------+
+
+ADMIN FLUSH_TABLE('json_path_events');
+
++---------------------------------------+
+| ADMIN FLUSH_TABLE('json_path_events') |
++---------------------------------------+
+| 0                                     |
++---------------------------------------+
+
+SELECT ts,
+       json_to_string(json_path_query_array(j, '$.spans[*] ? (@.duration > $.threshold && @.status == "error").name')) AS failed,
+       json_to_string(json_path_query_first(j, '$.spans[*] ? (@.duration >= $min && @.name starts with $prefix).name', params)) AS picked
+FROM json_path_events ORDER BY ts;
+
++-------------------------+-------------------+------------+
+| ts                      | failed            | picked     |
++-------------------------+-------------------+------------+
+| 1970-01-01T00:00:00.001 | ["http.get","db"] | "http.get" |
+| 1970-01-01T00:00:00.002 | []                | "read"     |
+| 1970-01-01T00:00:00.003 | []                |            |
+| 1970-01-01T00:00:00.004 | []                |            |
+| 1970-01-01T00:00:00.005 |                   |            |
++-------------------------+-------------------+------------+
+
+-- Keep false and unknown as a single JSON item, not an empty sequence.
+SELECT ts,
+       json_to_string(json_path_query_array(j, '$.spans[*].duration > 100')) AS slow,
+       json_to_string(json_path_query_first(j, 'exists($.spans[*] ? (@.status == null))')) AS has_null,
+       json_to_string(json_path_query_array(j, '$.spans[*] ? ((@.duration < 0) is unknown).name')) AS non_numeric
+FROM json_path_events ORDER BY ts;
+
++-------------------------+---------+----------+-------------+
+| ts                      | slow    | has_null | non_numeric |
++-------------------------+---------+----------+-------------+
+| 1970-01-01T00:00:00.001 | [true]  | false    | []          |
+| 1970-01-01T00:00:00.002 | [null]  | true     | ["write"]   |
+| 1970-01-01T00:00:00.003 | [false] | false    | []          |
+| 1970-01-01T00:00:00.004 | [false] | false    | []          |
+| 1970-01-01T00:00:00.005 |         |          |             |
++-------------------------+---------+----------+-------------+
+
+SELECT ts FROM json_path_events
+WHERE json_path_query_first(j, '$.spans[*] ? (@.name like_regex "^HTTP" flag "i")') IS NOT NULL
+ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
++-------------------------+
+
+DROP TABLE json_path_events;
+
+Affected Rows: 0
+
+SELECT json_to_string(json_path_query_array(parse_json('[1,2,3,4,5]'), '$[*] ? (@ >= $min && @ <= $max)', parse_json('{"min":2,"max":4}'))) AS in_range;
+
++----------+
+| in_range |
++----------+
+| [2,3,4]  |
++----------+
+
+SELECT json_path_query_first(parse_json('{}'), '$.a == $missing');
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "$.a == $missing": undefined JSONPath variable "missing"
+
+SELECT json_path_query_array(parse_json('{}'), '$', parse_json('[]'));
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "$": variables must be a JSON object
+
+SELECT json_path_query_array(parse_json('{}'), '$.missing ? (@ > )');
+
+Error: 3001(EngineExecuteQuery), Execution error: Invalid JSONPath "$.missing ? (@ > )": expected a path or JSON scalar
+

@@ -31,17 +31,33 @@ Start with `$`, `.key`, `."quoted key"`, `.*`, `[*]`, a single zero-based index 
 
 1. **Storage.** `src/datatypes/src/vectors/json/builder.rs` splits v2 objects between typed Arrow children and a Parquet Variant remainder. An invalid Arrow child does not establish absence: explicit JSON nulls are preserved in the remainder. `JsonArray::project_to_v2` in `src/datatypes/src/vectors/json/array.rs` reconstructs the logical document. A path must not expose the reserved remainder field or invent JSON nulls for absent keys. The input is the **stored logical document**, not the original SQL string: `fill_missing_type_hints` in `src/datatypes/src/json.rs` inserts JSON nulls for absent declared paths on ingestion. Given `JSON2(meta.id BIGINT)` and `{"meta":{}}`, `$.meta.id` therefore matches JSON null while `$.meta.tag` matches nothing.
 2. **Planning.** `src/query/src/datafusion/json_expr_planner.rs` lowers dot access to `json_get` and infers scalar types. That is useful for a single typed projection, but loses presence and cardinality for a general path. Keep the new calls as ordinary scalar UDFs registered in `src/common/function/src/scalars/json.rs`. Accept the unresolved JSON2 struct during planning. `JsonTypeConcretizeRule` requests the whole column as `JsonNativeType::Variant` for a direct column argument outside `json_get`. `JsonSchemaConcretizeRule` describes complete JSON2 values crossing MergeScan as `Binary`.
-3. **Execution.** Evaluate over this existing logical binary input, not the physical storage struct. Use the pinned `jsonb` parser for accessor syntax and binary operations for traversal. Compile a constant path once per batch. Keep the ordered sequence separate from its consumer. Do not round-trip through JSON text or change the behavior of the existing JSONB `json_path_exists` and `json_path_match` functions.
+3. **Execution.** Evaluate over this existing logical binary input, not the physical storage struct. Use the pinned `jsonb` parser for subscript syntax and binary operations for traversal. A separate expression parser handles SQL/JSON filters, predicates and variables. Compile a constant path once per batch. Keep the ordered sequence separate from its consumer. Do not round-trip through JSON text or change the behavior of the existing JSONB `json_path_exists` and `json_path_match` functions.
 4. **Tradeoff.** A full-document scan has a cost, but a projected scalar alone cannot distinguish missing keys from JSON null or implement implicit unwrapping. Optimize only after establishing correctness. The earlier `feature/sql-json-path` prototype used `sql-json-path` with a text conversion to SIMD JSON. Reconsider an external evaluator for predicates only after checking numeric precision, error handling and the effects of workspace-wide serde features.
+
+## Second milestone: filters and predicates
+
+Both functions take an optional third argument, a JSON object of variables. Bind them as `$name` or `$"quoted name"`. An SQL null argument produces SQL `NULL`. A non-object argument or reference to an undefined variable raises an error. `$` remains the root inside filters; `@` denotes the candidate of the innermost filter. In lax mode a filter unwraps its input array by one level. Only true passes a filter.
+
+```sql
+SELECT json_to_string(json_path_query_array(
+    j, '$.spans[*] ? (@.duration > $min && @.status == "error").name',
+    parse_json('{"min":1000}')
+)) FROM traces;
+```
+
+- Use `==`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `&&`, `||`, `!`, `exists(path)` and `(predicate) is unknown`. AND binds tighter than OR. JSON null compares equal to itself. Other mismatched types produce unknown, as do strict structural errors inside a predicate.
+- Comparisons test pairs from two sequences. A true pair takes precedence over unknown in lax mode, but unknown takes precedence in strict mode. With no pairs the result is false.
+- A top-level predicate always produces **one** JSON item: true, false or null. For example, `json_path_query_array(parse_json('[1]'), '$[*] > 2')` returns `[false]`; the path `$[*] ? (@ > 2)` returns `[]` instead.
+- String predicates support `starts with` and `like_regex` with flags `i`, `m`, `s` and `q`. Patterns compile with Rust `regex`, not PostgreSQL's POSIX engine. Use JSON escapes in string literals. Expression nesting is limited to 16 levels; steps and Boolean chains are iterative.
 
 ## Follow-up milestones
 
 1. Extend the path grammar with ordered subscript lists, computed indexes and PostgreSQL recursive descent (`.**` with optional depth bounds). Bound expansion and nesting. Add differential tests against PostgreSQL, including duplicates in lax mode.
-2. Add `@`, named variables, nested filters, comparison and Boolean expressions, `exists`, `is unknown`, `starts with` and `like_regex`. Keep three-valued predicates distinct from sequences: `false` is still one item. Only true passes a filter. Compare explicit JSON null as a value. Reconcile existing `json_path_exists` and `json_path_match` behavior without changing legacy JSONB queries silently.
-3. Add arithmetic, `.type()`, `.size()`, conversions, numeric, string and object methods. Treat timezone-dependent date/time conversions separately from immutable functions. Add optional `vars` and `silent`, and plan `@?` and `@@` with PostgreSQL's operator-specific error suppression.
+2. Reconcile existing `json_path_exists` and `json_path_match` behavior without changing legacy JSONB queries silently.
+3. Add arithmetic, `.type()`, `.size()`, conversions, numeric, string and object methods. Treat timezone-dependent date/time conversions separately from immutable functions. Add optional `silent`, and plan `@?` and `@@` with PostgreSQL's operator-specific error suppression.
 4. Add the set-returning `json_path_query` using row expansion, not a scalar array alias. Address SQL-standard `JSON_EXISTS`, `JSON_VALUE`, `JSON_QUERY` and `JSON_TABLE` separately: they need SQL grammar, `PASSING`, result coercion, wrappers and `ON EMPTY`/`ON ERROR` policies.
 5. Benchmark and optimize exact paths, streaming first-match evaluation where safe, and typed projection plus remainder lookup. Check projection pruning, mixed `json_get` expressions and distributed execution before enabling pushdown.
 
 ## Verification
 
-Run `cargo nextest run -p common-function` and `cargo sqlness bare -t json_path_query`. For a PostgreSQL reference, substitute `jsonb_path_query_array` and `jsonb_path_query_first` on equivalent `jsonb` documents; compare JSON values rather than serialized whitespace. The accessor examples were cross-checked against PostgreSQL 18.7. Verify the SQL results for typed and remainder fields before and after flush, SQL nulls, explicit JSON nulls, missing fields, array and object traversal, and strict errors. Keep legacy JSON cases passing. No storage format, protocol or configuration changes are required.
+Run `cargo nextest run -p common-function` and `cargo sqlness bare -t 'json_path_(query|filter)'`. For a PostgreSQL reference, substitute `jsonb_path_query_array` and `jsonb_path_query_first` on equivalent `jsonb` documents; compare JSON values rather than serialized whitespace. The accessor examples were cross-checked against PostgreSQL 18.7. Verify the SQL results for typed and remainder fields before and after flush, SQL nulls, explicit JSON nulls, missing fields, array and object traversal, and strict errors. Keep legacy JSON cases passing. No storage format, protocol or configuration changes are required.
