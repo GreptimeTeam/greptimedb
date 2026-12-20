@@ -53,7 +53,7 @@
 //!
 //! The settlement state is mutex-protected, and recording the settlement and
 //! its publication instant in one state-lock critical section is the
-//! publication's linearization point. A waiter registers for notification
+//! publication's linearization point. A waiter creates its notification future
 //! before observing the state. Publication notifies waiters only after
 //! releasing the state lock, so a woken waiter can observe the state without
 //! waiting for the publisher.

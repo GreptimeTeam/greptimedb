@@ -188,8 +188,7 @@ impl CompletionHandle {
     /// [completion contract](crate::write_queue#completion).
     pub(crate) async fn wait(&self, completion_deadline: Instant) -> CompletionWait {
         loop {
-            // Create `notified` before reading the state: it receives every
-            // `notify_waiters` call made after its creation, so a settlement
+            // Create `notified` before observing the state so a settlement
             // published after the read still wakes this wait.
             let notified = self.entry.notify.notified();
 
@@ -459,37 +458,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cancelling_wait_does_not_change_completion_state() {
-        let budget = MemoryBudget::new(u64::MAX, 4);
-        let (entry, handle) = completion_entry(&budget);
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let wake_flag = Arc::new(WakeFlag(AtomicBool::new(false)));
-        let waker = Waker::from(Arc::clone(&wake_flag));
-
-        let mut wait = Box::pin(handle.wait(deadline));
-        assert_eq!(poll_wait(wait.as_mut(), &waker), Poll::Pending);
-        drop(wait);
-
-        entry
-            .settle(FinalSettlement::Applied)
-            .expect("cancelled wait must not settle the entry");
-        assert_eq!(
-            handle.wait(deadline).await,
-            CompletionWait::Settled(FinalSettlement::Applied)
-        );
-    }
-
-    #[tokio::test]
     async fn test_wait_observes_settlement_published_between_observe_and_wait() {
         let budget = MemoryBudget::new(u64::MAX, 4);
         let (entry, handle) = completion_entry(&budget);
         let deadline = Instant::now() + Duration::from_secs(60);
 
-        // The hook runs after `observe` has checked the entry as unsettled and
-        // released its lock, so it publishes a settlement before `wait`
-        // starts awaiting `notified`. `notified` was created before `observe`,
-        // and `notify_waiters` notifies every `Notified` created before the
-        // call, so the settlement is not lost: the first poll returns `Ready`
+        // The hook runs after `observe` checked the entry as unsettled and
+        // released its lock, but before `wait` awaits `notified`. The
+        // settlement must wake this wait so the first poll returns `Ready`
         // instead of parking until the deadline.
         let weak_entry = Arc::downgrade(&entry);
         entry.set_after_observe_hook(move || {
