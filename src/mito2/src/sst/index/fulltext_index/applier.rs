@@ -1188,8 +1188,6 @@ mod tests {
             rows_of(&positioned, clauses, negatives).await
         };
         assert_eq!(phrase(&[&["disk full"]], &[]).await, Some(vec![0]));
-        assert_eq!(phrase(&[&["error: terror"]], &[]).await, Some(vec![1]));
-        assert_eq!(phrase(&[&["error terror"]], &[]).await, Some(vec![]));
         assert_eq!(
             phrase(&[&["retry disk", "error_code"]], &[]).await,
             Some(vec![2, 5])

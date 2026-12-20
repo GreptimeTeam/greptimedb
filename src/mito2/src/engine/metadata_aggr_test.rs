@@ -3814,10 +3814,6 @@ async fn test_metadata_aggr_counts_term_postings() {
         // Memtable.
         "error disk",
         "fine",
-        // Memtable after positions are enabled.
-        "error disk",
-        "error  disk",
-        "disk error disk",
     ];
     let put = async |start: usize, end: usize| {
         let mut rows = build_rows(start, end);
@@ -4078,38 +4074,169 @@ async fn test_metadata_aggr_counts_term_postings() {
             .collect::<Vec<_>>(),
         vec![input.files[remaining].file_id()]
     );
+}
 
-    // Enabling positions rebuilds the three files; a phrase is then counted
-    // from them, and the memtable rows are scanned.
+/// A phrase is counted and selected from the file written with positions;
+/// the file written before they were enabled is left to the residual scan.
+#[tokio::test]
+async fn test_metadata_aggr_phrase_in_mixed_files() {
+    use api::v1::value::ValueData;
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::{ColumnSchema, FulltextBackend, FulltextOptions};
+    use store_api::region_request::{AlterKind, RegionAlterRequest, SetIndexOption};
+
+    use crate::test_util::{build_rows, flush_region, put_rows, rows_schema};
+
+    let mut env = TestEnv::new().await;
+    // Built on flush, so enabling positions doesn't rebuild the first file.
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_metadata_aggr: true,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    env.get_schema_metadata_manager()
+        .register_region_table_info(
+            region_id.table_id(),
+            "phrase_count",
+            "greptime",
+            "public",
+            None,
+            env.get_kv_backend(),
+        )
+        .await;
+    let mut request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .build();
+    request.column_metadatas[1].column_schema =
+        ColumnSchema::new("field_0", ConcreteDataType::string_datatype(), true);
     let options = FulltextOptions {
         enable: true,
         backend: FulltextBackend::Tantivy,
-        positions: true,
         ..Default::default()
     };
+    request.column_metadatas[1]
+        .column_schema
+        .set_fulltext_options(&options)
+        .unwrap();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    let texts = [
+        // Without positions.
+        "could not connect",
+        "could  not",
+        "not could",
+        // With positions.
+        "Could Not open",
+        "could-not",
+        "x could not y",
+        // Memtable.
+        "could not",
+        "fine",
+    ];
+    let put = async |start: usize, end: usize| {
+        let mut rows = build_rows(start, end);
+        for (row, text) in rows.iter_mut().zip(&texts[start..end]) {
+            row.values[1] = api::v1::Value {
+                value_data: Some(ValueData::StringValue(text.to_string())),
+            };
+        }
+        put_rows(
+            &engine,
+            region_id,
+            api::v1::Rows {
+                schema: schema.clone(),
+                rows,
+            },
+        )
+        .await;
+    };
+    put(0, 3).await;
+    flush_region(&engine, region_id, None).await;
     engine
         .handle_request(
             region_id,
-            RegionRequest::Alter(store_api::region_request::RegionAlterRequest {
-                kind: store_api::region_request::AlterKind::SetIndexes {
-                    options: vec![store_api::region_request::SetIndexOption::Fulltext {
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: AlterKind::SetIndexes {
+                    options: vec![SetIndexOption::Fulltext {
                         column_name: "field_0".to_string(),
-                        options,
+                        options: options.with_positions(true).unwrap(),
                     }],
                 },
             }),
         )
         .await
         .unwrap();
-    listener.wait_finish(6).await;
-    put(10, 13).await;
-    let (plan, rows) = count(
-        vec![term("error disk")],
-        "SELECT count(*) FROM t WHERE matches_term(lower(field_0), 'error disk')",
+    put(3, 6).await;
+    flush_region(&engine, region_id, None).await;
+    put(6, 8).await;
+
+    let phrase = matches_term_udf().call(vec![
+        datafusion::functions::string::lower().call(vec![col("field_0")]),
+        lit("could not"),
+    ]);
+    let cache = Arc::new(
+        crate::cache::CacheManager::builder()
+            .index_metadata_size(1 << 20)
+            .index_content_size(1 << 20)
+            .index_content_page_size(64)
+            .puffin_metadata_size(1 << 20)
+            .build(),
+    );
+    let region = engine.get_region(region_id).unwrap();
+    let scan_region = |request: ScanRequest| {
+        crate::read::scan_region::ScanRegion::new(
+            region.version(),
+            region.access_layer.clone(),
+            request,
+            crate::cache::CacheStrategy::EnableAll(cache.clone()),
+        )
+        .with_experimental_metadata_aggr(true)
+    };
+
+    let request = ScanRequest {
+        filters: vec![phrase.clone()],
+        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+        ..Default::default()
+    };
+    let scanner = scan_region(request.clone()).region_scanner().await.unwrap();
+    let (plan, count) = sql_aggregate_on(
+        scanner,
+        request,
+        "SELECT count(*) FROM t WHERE matches_term(lower(field_0), 'could not')",
     )
     .await;
     assert!(plan.contains("PartialStatAggrExec: exact_rows=2"), "{plan}");
-    assert_eq!(rows, 4);
+    assert_eq!(count, ScalarValue::Int64(Some(4)));
+
+    let metadata = region.version().metadata.clone();
+    let input = scan_region(ScanRequest {
+        filters: vec![phrase],
+        projection: Some(vec![metadata.column_index_by_name("ts").unwrap()]),
+        select_term_rows: true,
+        ..Default::default()
+    })
+    .scan_input()
+    .await
+    .unwrap();
+    let selection = input.term_selection.unwrap();
+    let Some(crate::read::scan_region::aggr::TermRole::Proven(decision)) =
+        &selection.proven.term_role
+    else {
+        unreachable!()
+    };
+    let mut files = decision.files().to_vec();
+    files.sort_by_key(|file| file.time_range().0);
+    let mut rows = Vec::new();
+    for file in &files {
+        rows.push(decision.rows(file).await.map(|rows| rows.len()));
+    }
+    assert_eq!(rows, vec![None, Some(2)]);
 }
 
 /// A file whose postings fail to read once is left to the residual part for
