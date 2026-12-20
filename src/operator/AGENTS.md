@@ -33,6 +33,13 @@ It must not depend on `write_dispatcher` or `write_queue`.
 Queue-specific ownership, accounting and settlement contracts live in
 `write_queue` and its submodules; shared request facts remain in `write_request`.
 
+`write_queue` is a foundation layer only. Within it, `completion` publishes a
+record's terminal settlement once and lets observers wait for it, depending on
+the lower `ledger` and `settlement` layers. `completion` does not depend on the
+`record` layer or any admission ownership layer, and lower layers never depend
+on the layers above them.
+See `write_queue.rs` for the accounting and settlement contracts.
+
 ## Change coupling
 
 - New statement kinds usually touch parser/AST handling, frontend permission
