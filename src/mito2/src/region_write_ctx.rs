@@ -1771,25 +1771,32 @@ mod tests {
             let (tx, rx) = std::sync::mpsc::channel();
             let rx = Arc::new(std::sync::Mutex::new(rx));
             let installed = rx.clone();
-            // Item 1 waits until the others are installed, which must not happen if `in_order`.
-            let wait = Duration::from_millis(if in_order { 100 } else { 10_000 });
+            let num_prepared = Arc::new(AtomicU64::new(0));
+            let prepared_before = num_prepared.clone();
             let prepare = move |item| {
-                let next = || rx.lock().unwrap().recv_timeout(wait).ok();
-                let others = std::iter::from_fn(next).take(if item == 1 { 2 } else { 0 });
-                (item, others.count())
+                // Item 1 is ready last: once the others are installed, or after they had the time to.
+                if item == 1 {
+                    let rx = rx.lock().unwrap();
+                    if in_order {
+                        rx.recv_timeout(Duration::from_millis(100)).unwrap_err();
+                    } else {
+                        rx.recv_timeout(Duration::from_secs(60)).unwrap();
+                        rx.recv_timeout(Duration::from_secs(60)).unwrap();
+                    }
+                }
+                num_prepared.fetch_add(1, Ordering::SeqCst);
+                item
             };
-            let install = move |(item, others)| {
+            let install = move |item| {
+                let all_prepared = prepared_before.load(Ordering::SeqCst) == 3;
                 tx.send(item).unwrap();
-                vec![(item, others)]
+                [(item, all_prepared)]
             };
             let results = prepare_and_install(vec![0, 1, 2], in_order, prepare, install).await;
-            let others = if in_order { 0 } else { 2 };
-            assert_eq!(vec![(0, 0), (1, others), (2, 0)], results);
+            assert_eq!(vec![(0, in_order), (1, true), (2, in_order)], results);
             let expected = if in_order { vec![0, 1, 2] } else { vec![1] };
-            assert_eq!(
-                expected,
-                installed.lock().unwrap().try_iter().collect::<Vec<_>>()
-            );
+            let installed = installed.lock().unwrap();
+            assert_eq!(expected, installed.try_iter().collect::<Vec<_>>());
         }
     }
 
@@ -1885,6 +1892,7 @@ mod tests {
             assert!(!ctx.needs_batch());
             let _second = push_value(&mut ctx, Via::Bulk, &[0], None);
             assert_eq!(expected, ctx.needs_batch(), "{mode:?}");
+            assert_eq!(mode == MergeMode::LastNonNull, ctx.needs_sequence_order());
         }
     }
 

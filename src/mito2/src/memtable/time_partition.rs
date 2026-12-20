@@ -1332,7 +1332,7 @@ mod tests {
         // No time partition can hold this timestamp.
         check(None, &[i64::MIN]);
 
-        // A timestamp in another unit, or without a value, has no time partition either.
+        // No writes share a part if a timestamp has another unit or no value.
         for value in [Some(ValueData::TimestampSecondValue(1)), None] {
             let timestamps = [1000, 1001];
             let mut kvs = memtable_util::build_key_values(&metadata, "a".into(), 0, &timestamps, 0);
