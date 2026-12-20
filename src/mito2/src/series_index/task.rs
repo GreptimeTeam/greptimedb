@@ -67,9 +67,9 @@ use crate::series_index::{
 };
 use crate::sst::FormatType;
 use crate::sst::file::{FileHandle, FileMeta, PartitionExprRef, RegionFileId};
-use crate::sst::index::IndexBuildType;
 use crate::sst::index::handler::PlanContext;
 use crate::sst::index::registry::{IndexBuildPlan, IndexRegistryRef};
+use crate::sst::index::{IndexBuildType, Indexer};
 use crate::sst::narthex;
 use crate::time_provider::TimeProviderRef;
 use crate::wal::EntryId;
@@ -247,6 +247,8 @@ struct SeriesTaskResources {
     plugins: Plugins,
     unknown_file_lingering_time: Duration,
     local_semaphore: Arc<Semaphore>,
+    /// Node-wide limit shared by every worker's series-index attempt.
+    dispatch_semaphore: Arc<Semaphore>,
     #[cfg(test)]
     periodic_maintenance_runs: AtomicUsize,
 }
@@ -277,6 +279,7 @@ pub(crate) fn spawn_series_index_tasks(
         plugins,
         unknown_file_lingering_time,
         local_semaphore: Arc::new(Semaphore::new(1)),
+        dispatch_semaphore: dispatch_semaphore.clone(),
         #[cfg(test)]
         periodic_maintenance_runs: AtomicUsize::new(0),
     });
@@ -1314,7 +1317,7 @@ async fn fence_after_commit_panic(
 async fn run_attempt(
     resources: Arc<SeriesTaskResources>,
     attempt: MergeAttempt,
-    _dispatch_permit: OwnedSemaphorePermit,
+    dispatch_permit: OwnedSemaphorePermit,
 ) -> AttemptOutcome {
     attempt.state.mark_started();
     if let Err(error) = ensure_live_attempt(&resources, &attempt) {
@@ -1353,13 +1356,13 @@ async fn run_attempt(
             return classify_live_error(error);
         }
         if !compaction.remote_compaction() {
-            return run_local(resources, attempt).await;
+            return run_local(resources, attempt, dispatch_permit).await;
         }
         let mut options = attempt.options.clone();
         options.compaction = compaction;
         (options.compaction.fallback_to_local(), options)
     } else {
-        return run_local(resources, attempt).await;
+        return run_local(resources, attempt, dispatch_permit).await;
     };
 
     let window = resources.unknown_file_lingering_time;
@@ -1370,7 +1373,7 @@ async fn run_attempt(
         }
         .build();
         if fallback_to_local {
-            return run_local(resources, attempt).await;
+            return run_local(resources, attempt, dispatch_permit).await;
         }
         return AttemptOutcome::Failed(error);
     }
@@ -1379,7 +1382,7 @@ async fn run_attempt(
     let deadline = Instant::from_std(deadline_std);
     if Instant::now() >= deadline {
         if fallback_to_local {
-            return run_local(resources, attempt).await;
+            return run_local(resources, attempt, dispatch_permit).await;
         }
         return AttemptOutcome::Skipped(SeriesIndexMergeExpiredSnafu { region_id }.build());
     }
@@ -1411,7 +1414,7 @@ async fn run_attempt(
         .as_ref()
         .and_then(|scheduler| scheduler.series_index_merger())
     else {
-        return run_local(resources, attempt).await;
+        return run_local(resources, attempt, dispatch_permit).await;
     };
     let result = tokio::select! {
         biased;
@@ -1450,7 +1453,7 @@ async fn run_attempt(
                 warn!(
                     "Remote series-index submission rejected for region {region_id}: {reason}; retrying locally"
                 );
-                run_local(resources, attempt).await
+                run_local(resources, attempt, dispatch_permit).await
             } else {
                 AttemptOutcome::Failed(
                     crate::error::RemoteCompactionSnafu {
@@ -1484,8 +1487,17 @@ async fn run_attempt(
     }
 }
 
-async fn run_local(resources: Arc<SeriesTaskResources>, attempt: MergeAttempt) -> AttemptOutcome {
+async fn run_local(
+    resources: Arc<SeriesTaskResources>,
+    attempt: MergeAttempt,
+    dispatch_permit: OwnedSemaphorePermit,
+) -> AttemptOutcome {
     let cancellation = attempt.state.cancel_token();
+    // A queued local merge must not hold the node-wide slot: drop it while waiting
+    // for this worker's single merge slot, then take it back so local and remote
+    // merges share one node-wide limit. Waiting is bounded per worker, so a permit
+    // that is released here is always reclaimed by an attempt that can run.
+    drop(dispatch_permit);
     let local_permit = tokio::select! {
         biased;
         _ = cancellation.cancelled() => return AttemptOutcome::Skipped(CompactionCancelledSnafu.build()),
@@ -1498,26 +1510,67 @@ async fn run_local(resources: Arc<SeriesTaskResources>, attempt: MergeAttempt) -
         drop(local_permit);
         return classify_live_error(error);
     }
-    let result = tokio::select! {
+    let _dispatch_permit = tokio::select! {
         biased;
         _ = cancellation.cancelled() => {
             drop(local_permit);
             return AttemptOutcome::Skipped(CompactionCancelledSnafu.build());
         }
-        result = merge_local_series(&resources, &attempt) => result,
+        permit = resources.dispatch_semaphore.clone().acquire_owned() => match permit {
+            Ok(permit) => permit,
+            Err(_) => {
+                drop(local_permit);
+                return AttemptOutcome::Skipped(WorkerStoppedSnafu { id: resources.worker_id }.build());
+            }
+        }
+    };
+    let written = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => {
+            drop(local_permit);
+            return AttemptOutcome::Skipped(CompactionCancelledSnafu.build());
+        }
+        written = write_local_series(&resources, &attempt) => written,
+    };
+    let (file, indexer) = match written {
+        Ok(LocalSeriesWrite::Written(file, indexer)) => (file, indexer),
+        Ok(LocalSeriesWrite::Empty) => {
+            drop(local_permit);
+            return publish_attempt(resources, attempt, Vec::new(), PublicationSource::Local).await;
+        }
+        Err(error) => {
+            drop(local_permit);
+            return AttemptOutcome::Failed(error);
+        }
+    };
+    // Nothing cancels the finalization below: `merge_series` already committed the
+    // series object, and the publication cleanup handles only exist after it.
+    // Dropping this future here would leave the object unpublished and untracked.
+    let additions = match finish_local_series(&attempt, file, indexer).await {
+        Ok(additions) => additions,
+        Err(error) => {
+            drop(local_permit);
+            return AttemptOutcome::Failed(error);
+        }
     };
     drop(local_permit);
-    let additions = match result {
-        Ok(additions) => additions,
-        Err(error) => return AttemptOutcome::Failed(error),
-    };
     publish_attempt(resources, attempt, additions, PublicationSource::Local).await
 }
 
-async fn merge_local_series(
+/// Outcome of writing the merged series file before its sidecar is finalized.
+enum LocalSeriesWrite {
+    /// The file exists; dropping its indexer before finalization leaks the file.
+    Written(FileMeta, Indexer),
+    /// No series belongs to this partition, so the writer is discarded.
+    Empty,
+}
+
+/// Writes the merged series file. This is the only cancellable part of a local
+/// merge, and the writer aborts its own object when the future is dropped.
+async fn write_local_series(
     resources: &SeriesTaskResources,
     attempt: &MergeAttempt,
-) -> Result<Vec<FileMeta>> {
+) -> Result<LocalSeriesWrite> {
     let region_id = attempt.region.region_id;
     let layer = &attempt.region.access_layer;
     let id = RegionFileId::new(region_id, FileId::random());
@@ -1544,50 +1597,63 @@ async fn merge_local_series(
         &mut indexer,
     )
     .await;
-    let mut additions = Vec::new();
     match result {
         Ok(Some(mut file)) => {
             file.partition_expr = attempt.scope.clone();
-            let output = narthex::finalize_series_index(layer, id, &mut indexer).await;
-            let apply_result = if output.entries.is_empty() {
-                Ok(())
-            } else {
-                output.apply_to(&mut file)
-            };
-            let result = apply_result.and_then(|_| {
-                indexer
-                    .check_success()
-                    .context(BuildIndexAsyncSnafu { region_id })?;
-                ensure!(
-                    series_index_file_current(
-                        &attempt.metadata,
-                        &attempt.options.index_options,
-                        &attempt.plan,
-                        &attempt.scope,
-                        &file,
-                    ),
-                    UnexpectedSnafu {
-                        reason: format!("incomplete series index coverage for region {region_id}")
-                    }
-                );
-                Ok(())
-            });
-            if let Err(error) = result {
-                FileHandle::new(file, attempt.region.file_purger.clone()).mark_deleted();
-                return Err(error);
-            }
-            additions.push(file);
+            Ok(LocalSeriesWrite::Written(file, indexer))
         }
-        Ok(None) => indexer.abort().await,
+        Ok(None) => {
+            indexer.abort().await;
+            Ok(LocalSeriesWrite::Empty)
+        }
         Err(error) => {
             indexer.abort().await;
             SERIES_INDEX_FAILURES_TOTAL
                 .with_label_values(&["merge", "write"])
                 .inc();
-            return Err(error);
+            Err(error)
         }
     }
-    Ok(additions)
+}
+
+/// Finalizes and validates the sidecar of a written series file, or releases the
+/// file when the result cannot be published.
+async fn finish_local_series(
+    attempt: &MergeAttempt,
+    mut file: FileMeta,
+    mut indexer: Indexer,
+) -> Result<Vec<FileMeta>> {
+    let region_id = attempt.region.region_id;
+    let layer = &attempt.region.access_layer;
+    let output = narthex::finalize_series_index(layer, file.file_id(), &mut indexer).await;
+    let apply_result = if output.entries.is_empty() {
+        Ok(())
+    } else {
+        output.apply_to(&mut file)
+    };
+    let result = apply_result.and_then(|_| {
+        indexer
+            .check_success()
+            .context(BuildIndexAsyncSnafu { region_id })?;
+        ensure!(
+            series_index_file_current(
+                &attempt.metadata,
+                &attempt.options.index_options,
+                &attempt.plan,
+                &attempt.scope,
+                &file,
+            ),
+            UnexpectedSnafu {
+                reason: format!("incomplete series index coverage for region {region_id}")
+            }
+        );
+        Ok(())
+    });
+    if let Err(error) = result {
+        FileHandle::new(file, attempt.region.file_purger.clone()).mark_deleted();
+        return Err(error);
+    }
+    Ok(vec![file])
 }
 
 async fn publish_attempt(
@@ -2113,6 +2179,7 @@ mod tests {
             plugins: Plugins::new(),
             unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
             local_semaphore: Arc::new(Semaphore::new(1)),
+            dispatch_semaphore: Arc::new(Semaphore::new(1)),
             periodic_maintenance_runs: AtomicUsize::new(0),
         });
         let mut task = test_series_index_task(resources, receiver, Duration::from_secs(60));
@@ -2224,6 +2291,7 @@ mod tests {
             plugins,
             unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
             local_semaphore: Arc::new(Semaphore::new(1)),
+            dispatch_semaphore: Arc::new(Semaphore::new(1)),
             periodic_maintenance_runs: AtomicUsize::new(0),
         });
         let mut task = test_series_index_task(resources, receiver, Duration::from_secs(3600));
@@ -2354,6 +2422,7 @@ mod tests {
             plugins,
             unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
             local_semaphore: Arc::new(Semaphore::new(1)),
+            dispatch_semaphore: Arc::new(Semaphore::new(1)),
             periodic_maintenance_runs: AtomicUsize::new(0),
         });
         let mut task = test_series_index_task(resources, receiver, Duration::from_secs(3600));
@@ -2389,6 +2458,7 @@ mod tests {
             plugins: Plugins::new(),
             unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
             local_semaphore: Arc::new(Semaphore::new(1)),
+            dispatch_semaphore: Arc::new(Semaphore::new(1)),
             periodic_maintenance_runs: AtomicUsize::new(0),
         });
         let task = test_series_index_task(resources.clone(), receiver, Duration::from_secs(30));
@@ -3169,5 +3239,127 @@ mod tests {
             classify_publish_error(error),
             AttemptOutcome::Skipped(_)
         ));
+    }
+
+    /// A local merge queued behind its worker's single slot must not hold the
+    /// node-wide dispatch permit: another worker's attempt has to be able to start.
+    #[tokio::test]
+    async fn test_queued_local_merge_releases_the_node_dispatch_permit() {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                schedule_compaction_after_edit: false,
+                experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Create(sparse_metric_create_request("narthex")),
+            )
+            .await
+            .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+        let edit = RegionEdit {
+            series_indexes_to_add: (0..MERGE_FAN_IN)
+                .map(|_| {
+                    FileMeta {
+                        region_id,
+                        file_id: FileId::random(),
+                        file_size: 1024,
+                        time_range: (
+                            common_time::Timestamp::new_second(0),
+                            common_time::Timestamp::new_second(0),
+                        ),
+                        ..Default::default()
+                    }
+                    .into()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        region
+            .manifest_ctx
+            .update_manifest(
+                RegionLeaderState::Writable,
+                RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
+                false,
+            )
+            .await
+            .unwrap();
+        region.apply_published_edit(edit, &[]).await;
+
+        let (state, _receiver) = SeriesIndexTaskState::new(0, 8);
+        let regions = Arc::new(RegionMap::default());
+        regions.insert_region(region.clone());
+        let dispatch = Arc::new(Semaphore::new(1));
+        let resources = Arc::new(SeriesTaskResources {
+            worker_id: 0,
+            write_cache: None,
+            regions,
+            schema_metadata_manager: env.get_schema_metadata_manager(),
+            state: Arc::new(state),
+            registry: Arc::new(IndexRegistry::from_config(&MitoConfig::default(), None).unwrap()),
+            plugins: Plugins::new(),
+            unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
+            local_semaphore: Arc::new(Semaphore::new(1)),
+            dispatch_semaphore: dispatch.clone(),
+            periodic_maintenance_runs: AtomicUsize::new(0),
+        });
+        let SelectedMerge {
+            inputs,
+            metadata,
+            truncated,
+            options,
+            plan,
+            scope,
+            ..
+        } = select_merge(&resources, &region, MaintenanceTrigger::Periodic, None)
+            .unwrap()
+            .expect("the four seeded indexes are mergeable");
+        let attempt = MergeAttempt {
+            attempt_id: 1,
+            region: region.clone(),
+            metadata,
+            truncated,
+            inputs,
+            options,
+            plan,
+            scope,
+            remote_eligible: false,
+            state: CancellableTaskState::new(),
+        };
+
+        // Occupy this worker's only local merge slot, then start an attempt that
+        // holds the node-wide permit it was spawned with.
+        let local_permit = resources
+            .local_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let spawn_permit = dispatch.clone().try_acquire_owned().unwrap();
+        let driver =
+            common_runtime::spawn_compact(run_local(resources.clone(), attempt, spawn_permit));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while dispatch.available_permits() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a local merge waiting for its worker slot must release the node-wide permit");
+        assert!(!driver.is_finished());
+
+        drop(local_permit);
+        let outcome = tokio::time::timeout(Duration::from_secs(30), driver)
+            .await
+            .unwrap()
+            .unwrap();
+        // The seeded files do not exist, so only the permit accounting is asserted.
+        assert!(!matches!(outcome, AttemptOutcome::Published));
+        assert_eq!(1, dispatch.available_permits());
+        engine.stop().await.unwrap();
     }
 }
