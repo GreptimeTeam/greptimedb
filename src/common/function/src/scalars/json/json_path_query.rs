@@ -19,7 +19,7 @@ mod predicate;
 use std::fmt::{self, Display};
 use std::sync::{Arc, LazyLock};
 
-use arrow::array::{Array, AsArray, BinaryViewBuilder};
+use arrow::array::{Array, AsArray, BinaryViewArray, BooleanArray};
 use arrow::compute;
 use arrow_schema::{DataType, Field, FieldRef};
 use datafusion_common::{Result, exec_datafusion_err, plan_err};
@@ -66,84 +66,142 @@ impl Function for JsonPathQuery {
     }
 
     fn return_type(&self, types: &[DataType]) -> Result<DataType> {
-        let json = |t: &DataType| {
-            matches!(
-                t,
-                DataType::Binary
-                    | DataType::LargeBinary
-                    | DataType::BinaryView
-                    | DataType::Struct(_)
-                    | DataType::Null
-            )
-        };
-        if let [doc, path, vars @ ..] = types
-            && json(doc)
-            && (path.is_string() || *path == DataType::Null)
-            && vars.len() <= 1
-            && vars.iter().all(json)
-        {
-            Ok(DataType::BinaryView)
-        } else {
-            plan_err!(
-                "{} expects a JSON value, a string path and an optional JSON variables object",
-                self.name()
-            )
-        }
+        validate_types(self.name(), types)?;
+        Ok(DataType::BinaryView)
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs<'_>) -> Result<FieldRef> {
-        if args.arg_fields.iter().any(|field| {
-            matches!(field.data_type(), DataType::Struct(_)) && !is_json2_extension_type(field)
-        }) {
-            return plan_err!("{} expects JSON2, not a plain struct", self.name());
-        }
-        let types = args
-            .arg_fields
-            .iter()
-            .map(|field| field.data_type().clone())
-            .collect::<Vec<_>>();
-        Ok(Arc::new(Field::new(
-            self.name(),
-            self.return_type(&types)?,
-            true,
-        )))
+        path_field(self.name(), args, DataType::BinaryView)
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
-        let (docs, paths, vars) = match arrays.as_slice() {
-            [docs, paths] => (docs, paths, None),
-            [docs, paths, vars] => (docs, paths, Some(vars)),
-            _ => {
-                return datafusion_common::exec_err!(
-                    "{} expects two or three arguments",
-                    self.name()
-                );
-            }
+        let output: BinaryViewArray = map_paths(self.name(), args, |path, root, vars| {
+            path.query(root, vars, *self)
+        })?;
+        Ok(ColumnarValue::Array(Arc::new(output)))
+    }
+}
+
+/// Three-argument overloads opt in to SQL/JSON. The two-argument calls still
+/// use their original JSONB parser, coercions and error policies.
+#[derive(Clone, Copy)]
+pub(crate) enum JsonPathCheck {
+    Exists,
+    Match,
+}
+
+impl JsonPathCheck {
+    /// Preserves all legacy signatures, including their coercion order.
+    pub(crate) fn signature(legacy: Signature) -> Signature {
+        let mut types = match legacy.type_signature {
+            TypeSignature::OneOf(types) => types,
+            other => vec![other],
         };
-        // JsonTypeConcretizeRule requests a complete Variant for a bare JSON2 column.
-        let docs = compute::cast(docs, &DataType::BinaryView)?;
-        let paths = compute::cast(paths, &DataType::Utf8View)?;
-        let vars = vars
-            .map(|v| compute::cast(v, &DataType::BinaryView))
-            .transpose()?;
-        let mut output = BinaryViewBuilder::with_capacity(docs.len());
-        let mut cached = None;
-        for (row, (doc, path)) in docs
-            .as_binary_view()
-            .iter()
-            .zip(paths.as_string_view().iter())
-            .enumerate()
-        {
+        types.push(TypeSignature::Any(3));
+        Signature::one_of(types, legacy.volatility)
+    }
+
+    /// Only the new overload needs to validate unresolved JSON2 fields.
+    pub(crate) fn return_field(name: &str, args: ReturnFieldArgs<'_>) -> Result<FieldRef> {
+        if args.arg_fields.len() == 2 {
+            Ok(Arc::new(Field::new(name, DataType::Boolean, true)))
+        } else {
+            path_field(name, args, DataType::Boolean)
+        }
+    }
+
+    /// Applies the Boolean consumer to each SQL/JSON sequence in the batch.
+    pub(crate) fn invoke(self, name: &str, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let output: BooleanArray = map_paths(name, args, |path, root, vars| {
+            self.consume(&path.items(root, vars)?)
+        })?;
+        Ok(ColumnarValue::Array(Arc::new(output)))
+    }
+
+    fn consume(self, items: &[OwnedJsonb]) -> EvalResult<Option<bool>> {
+        match (self, items) {
+            (Self::Exists, _) => Ok(Some(!items.is_empty())),
+            (Self::Match, [item]) if item.as_raw().is_null()? => Ok(None),
+            (Self::Match, [item]) => item
+                .as_raw()
+                .as_bool()?
+                .map(Some)
+                .ok_or(PathError::ExpectedBoolean),
+            (Self::Match, _) => Err(PathError::ExpectedBoolean),
+        }
+    }
+}
+
+fn validate_types(name: &str, types: &[DataType]) -> Result<()> {
+    let json = |t: &DataType| {
+        matches!(
+            t,
+            DataType::Binary
+                | DataType::LargeBinary
+                | DataType::BinaryView
+                | DataType::Struct(_)
+                | DataType::Null
+        )
+    };
+    if let [doc, path, vars @ ..] = types
+        && json(doc)
+        && (path.is_string() || *path == DataType::Null)
+        && vars.len() <= 1
+        && vars.iter().all(json)
+    {
+        Ok(())
+    } else {
+        plan_err!(
+            "{name} expects a JSON value, a string path and an optional JSON variables object"
+        )
+    }
+}
+
+fn path_field(name: &str, args: ReturnFieldArgs<'_>, output: DataType) -> Result<FieldRef> {
+    if args.arg_fields.iter().any(|field| {
+        matches!(field.data_type(), DataType::Struct(_)) && !is_json2_extension_type(field)
+    }) {
+        return plan_err!("{name} expects JSON2, not a plain struct");
+    }
+    let types = args
+        .arg_fields
+        .iter()
+        .map(|field| field.data_type().clone())
+        .collect::<Vec<_>>();
+    validate_types(name, &types)?;
+    Ok(Arc::new(Field::new(name, output, true)))
+}
+
+fn map_paths<T, A: FromIterator<Option<T>>>(
+    name: &str,
+    args: ScalarFunctionArgs,
+    consume: impl Fn(&QueryPath, RawJsonb<'_>, Option<RawJsonb<'_>>) -> EvalResult<Option<T>>,
+) -> Result<A> {
+    let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+    let (docs, paths, vars) = match arrays.as_slice() {
+        [docs, paths] => (docs, paths, None),
+        [docs, paths, vars] => (docs, paths, Some(vars)),
+        _ => {
+            return datafusion_common::exec_err!("{name} expects two or three arguments");
+        }
+    };
+    // JsonTypeConcretizeRule requests a complete Variant for a bare JSON2 column.
+    let docs = compute::cast(docs, &DataType::BinaryView)?;
+    let paths = compute::cast(paths, &DataType::Utf8View)?;
+    let vars = vars
+        .map(|v| compute::cast(v, &DataType::BinaryView))
+        .transpose()?;
+    let mut cached = None;
+    docs.as_binary_view()
+        .iter()
+        .zip(paths.as_string_view().iter())
+        .enumerate()
+        .map(|(row, (doc, path))| {
             let (Some(doc), Some(path)) = (doc, path) else {
-                output.append_null();
-                continue;
+                return Ok(None);
             };
             let parameters = match &vars {
-                Some(array) if array.is_null(row) => {
-                    output.append_null();
-                    continue;
-                }
+                Some(array) if array.is_null(row) => return Ok(None),
                 Some(array) => Some(RawJsonb::new(array.as_binary_view().value(row))),
                 None => None,
             };
@@ -152,13 +210,10 @@ impl Function for JsonPathQuery {
                 Some((previous, compiled)) if *previous == path => compiled,
                 _ => &cached.insert((path, QueryPath::parse(path)?)).1,
             };
-            let item = compiled
-                .query(RawJsonb::new(doc), parameters, *self)
-                .map_err(|e| exec_datafusion_err!("Failed to evaluate JSONPath {path:?}: {e}"))?;
-            output.append_option(item);
-        }
-        Ok(ColumnarValue::Array(Arc::new(output.finish())))
-    }
+            consume(compiled, RawJsonb::new(doc), parameters)
+                .map_err(|e| exec_datafusion_err!("Failed to evaluate JSONPath {path:?}: {e}"))
+        })
+        .collect()
 }
 
 struct QueryPath {
@@ -229,6 +284,8 @@ enum PathError {
     Structural { reason: String },
     #[snafu(display("{reason}"))]
     Parameters { reason: String },
+    #[snafu(display("expected a single Boolean result"))]
+    ExpectedBoolean,
     #[snafu(display("JSONPath evaluation limit exceeded"))]
     Limit,
     #[snafu(context(false), display("{source}"))]
@@ -253,12 +310,7 @@ struct Evaluation<'a> {
 }
 
 impl QueryPath {
-    fn query(
-        &self,
-        root: RawJsonb<'_>,
-        vars: Option<RawJsonb<'_>>,
-        result: JsonPathQuery,
-    ) -> EvalResult<Option<OwnedJsonb>> {
+    fn items(&self, root: RawJsonb<'_>, vars: Option<RawJsonb<'_>>) -> EvalResult<Vec<OwnedJsonb>> {
         if let Some(vars) = vars
             && !vars.is_object()?
         {
@@ -277,7 +329,16 @@ impl QueryPath {
             current: root,
             descended: false,
         };
-        let items = evaluation.evaluate(&self.expression, scope)?;
+        evaluation.evaluate(&self.expression, scope)
+    }
+
+    fn query(
+        &self,
+        root: RawJsonb<'_>,
+        vars: Option<RawJsonb<'_>>,
+        result: JsonPathQuery,
+    ) -> EvalResult<Option<OwnedJsonb>> {
+        let items = self.items(root, vars)?;
         match result {
             JsonPathQuery::First => Ok(items.into_iter().next()),
             JsonPathQuery::Array => Ok(Some(OwnedJsonb::build_array(
@@ -776,6 +837,53 @@ mod tests {
             assert!(
                 path.query(root.as_raw(), None, JsonPathQuery::First)
                     .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn test_boolean_consumers() {
+        let doc = r#"[false,null,true,1]"#.parse::<OwnedJsonb>().unwrap();
+        let vars = r#"{"limit":5}"#.parse::<OwnedJsonb>().unwrap();
+        for (path, exists, truth) in [
+            ("$[0]", true, Some(false)),
+            ("$[1]", true, None),
+            ("$[2]", true, Some(true)),
+            ("$[3] > $limit", true, Some(false)),
+            ("strict $[4] == 1", true, None),
+            ("exists($[4])", true, Some(false)),
+        ] {
+            let items = QueryPath::parse(path)
+                .unwrap()
+                .items(doc.as_raw(), Some(vars.as_raw()))
+                .unwrap();
+            assert_eq!(
+                JsonPathCheck::Exists.consume(&items).unwrap(),
+                Some(exists),
+                "{path}"
+            );
+            assert_eq!(
+                JsonPathCheck::Match.consume(&items).unwrap(),
+                truth,
+                "{path}"
+            );
+        }
+        for (path, exists) in [("$[4]", false), ("$[3]", true), ("$[0,2]", true)] {
+            let items = QueryPath::parse(path)
+                .unwrap()
+                .items(doc.as_raw(), None)
+                .unwrap();
+            assert_eq!(
+                JsonPathCheck::Exists.consume(&items).unwrap(),
+                Some(exists),
+                "{path}"
+            );
+            assert!(
+                matches!(
+                    JsonPathCheck::Match.consume(&items),
+                    Err(PathError::ExpectedBoolean)
+                ),
+                "{path}"
             );
         }
     }
