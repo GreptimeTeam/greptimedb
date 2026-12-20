@@ -20,7 +20,7 @@ use std::sync::Arc;
 use datafusion_common::Result;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion_expr::Expr;
+use datafusion_expr::{Expr, Operator};
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_optimizer::PhysicalOptimizerRule;
 use datafusion_physical_plan::ExecutionPlan;
@@ -53,17 +53,19 @@ impl TermSelectionRule {
                 Expr::Not(inner) => inner.as_ref(),
                 expr => expr,
             };
-            let Expr::ScalarFunction(func) = expr else {
-                continue;
-            };
-            let Some(Expr::ScalarFunction(lower)) = func.args.first() else {
-                return None;
-            };
-            let [Expr::Column(column)] = lower.args.as_slice() else {
-                return None;
-            };
-            if name.get_or_insert_with(|| column.name.clone()) != &column.name {
-                return None;
+            for expr in datafusion_expr::utils::split_binary(expr, Operator::Or) {
+                let Expr::ScalarFunction(func) = expr else {
+                    continue;
+                };
+                let Some(Expr::ScalarFunction(lower)) = func.args.first() else {
+                    return None;
+                };
+                let [Expr::Column(column)] = lower.args.as_slice() else {
+                    return None;
+                };
+                if name.get_or_insert_with(|| column.name.clone()) != &column.name {
+                    return None;
+                }
             }
         }
         name

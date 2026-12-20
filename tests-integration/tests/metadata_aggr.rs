@@ -684,10 +684,35 @@ async fn check_fulltext_term_counts(frontend: &Instance) {
         ("matches_term(lower(msg), 'error') AND ts >= 0", true),
         ("matches_term(lower(msg), 'missing')", true),
         ("matches_term(lower(msg), 'error') AND host = 'a'", true),
-        // Disjunctions, partial time coverage, a negation alone, and terms
-        // that are not single tokens are scanned.
-        ("matches(msg, 'error disk')", false),
+        ("matches(msg, 'error disk')", true),
+        (
+            "matches_term(lower(msg), 'warn') OR matches_term(lower(msg), 'retry')",
+            true,
+        ),
+        (
+            "(matches_term(lower(msg), 'warn') OR matches_term(lower(msg), 'missing')) \
+             AND NOT matches_term(lower(msg), 'full')",
+            true,
+        ),
+        (
+            "matches_term(lower(msg), 'terror') \
+             AND NOT (matches_term(lower(msg), 'disk') OR matches_term(lower(msg), 'ok'))",
+            true,
+        ),
+        // Partial time coverage, a negation alone or inside a disjunction,
+        // disjunctions with other conditions, and terms that are not single
+        // tokens are scanned.
         ("matches_term(lower(msg), 'error') AND ts >= 2000", false),
+        (
+            "matches_term(lower(msg), 'error') OR NOT matches_term(lower(msg), 'disk')",
+            false,
+        ),
+        ("matches_term(lower(msg), 'error') OR host = 'a'", false),
+        (
+            "(matches_term(lower(msg), 'error') AND matches_term(lower(msg), 'disk')) \
+             OR matches_term(lower(msg), 'warn')",
+            false,
+        ),
         ("NOT matches_term(lower(msg), 'error')", false),
         ("matches_term(lower(msg), 'error_code')", false),
         ("matches_term(msg, 'error')", false),
@@ -916,7 +941,22 @@ async fn check_fulltext_term_selection(frontend: &Instance) {
             "SELECT host, ts FROM {t} WHERE matches_term(lower(msg), 'missing') ORDER BY host, ts",
             true,
         ),
+        (
+            "SELECT host, ts FROM {t} WHERE matches(msg, 'warn retry') ORDER BY host, ts",
+            true,
+        ),
+        (
+            "SELECT host, ts FROM {t} WHERE (matches_term(lower(msg), 'warn') \
+             OR matches_term(lower(msg), 'terror')) AND NOT matches_term(lower(msg), 'disk') \
+             ORDER BY host, ts",
+            true,
+        ),
         // The text column is read, or the filter is not only terms.
+        (
+            "SELECT host, ts FROM {t} WHERE matches_term(lower(msg), 'error') \
+             OR NOT matches_term(lower(msg), 'disk') ORDER BY host, ts",
+            false,
+        ),
         (
             "SELECT host, msg FROM {t} WHERE matches_term(lower(msg), 'error') ORDER BY host, ts",
             false,
@@ -1051,6 +1091,11 @@ async fn check_fulltext_time_topk(frontend: &Instance) {
         (
             "matches(msg, 'error -disk')".to_string(),
             "ts DESC, host LIMIT 1",
+            Some(true),
+        ),
+        (
+            "matches_term(lower(msg), 'ok') OR matches_term(lower(msg), 'retry')".to_string(),
+            "ts DESC, host LIMIT 3",
             Some(true),
         ),
         // The file with host 'b' isn't narrowed.

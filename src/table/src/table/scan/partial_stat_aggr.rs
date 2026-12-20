@@ -34,9 +34,10 @@ use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, Tre
 use datafusion_common::{DataFusionError, Result, ScalarValue};
 use datafusion_datasource::memory::MemorySourceConfig;
 use datafusion_execution::TaskContext;
-use datafusion_expr::{AggregateUDF, Expr};
+use datafusion_expr::{AggregateUDF, Expr, Operator};
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion_physical_expr::expressions::NotExpr;
+use datafusion_physical_expr::utils::split_disjunction;
 use datafusion_physical_expr::{
     EquivalenceProperties, PhysicalExpr, ScalarFunctionExpr, split_conjunction,
 };
@@ -227,9 +228,14 @@ impl PartialStatAggrRule {
             .filters
             .iter()
             .flat_map(datafusion_expr::utils::split_conjunction)
-            .any(|expr| match expr {
-                Expr::Not(inner) => matches!(inner.as_ref(), Expr::ScalarFunction(_)),
-                expr => matches!(expr, Expr::ScalarFunction(_)),
+            .any(|expr| {
+                let expr = match expr {
+                    Expr::Not(inner) => inner.as_ref(),
+                    expr => expr,
+                };
+                datafusion_expr::utils::split_binary(expr, Operator::Or)
+                    .iter()
+                    .any(|expr| matches!(expr, Expr::ScalarFunction(_)))
             })
     }
 
@@ -276,41 +282,51 @@ impl PartialStatAggrRule {
         Self::is_term_filter(scan, &chain, filter.predicate()).then_some(scan)
     }
 
-    /// Whether `predicate` is the conjunction of the scan's function filters,
-    /// each a `[NOT] matches_term(lower(column), literal)`, with nothing else:
-    /// any other condition would be dropped with the filter. Other pushed
-    /// filters are applied by the scan itself.
+    /// Whether `predicate` is the conjunction of the scan's term clauses, each
+    /// a disjunction of `matches_term(lower(column), literal)` calls, possibly
+    /// negated, with nothing else: any other condition would be dropped with
+    /// the filter. Other pushed filters are applied by the scan itself.
+    /// Clauses and the calls within one match in any order.
     pub(super) fn is_term_filter(
         scan: &RegionScanExec,
         chain: &[&dyn ExecutionPlan],
         predicate: &Arc<dyn PhysicalExpr>,
     ) -> bool {
-        let mut leaves = Vec::new();
+        let mut clauses = Vec::new();
         for expr in &scan.request().filters {
             for expr in datafusion_expr::utils::split_conjunction(expr) {
-                match expr {
-                    Expr::ScalarFunction(func) => leaves.push((false, func)),
-                    Expr::Not(inner) => match inner.as_ref() {
-                        Expr::ScalarFunction(func) => leaves.push((true, func)),
-                        _ => return false,
-                    },
-                    _ => {}
+                let (negated, expr) = match expr {
+                    Expr::Not(inner) => (true, inner.as_ref()),
+                    expr => (false, expr),
+                };
+                let calls: Option<Vec<_>> =
+                    datafusion_expr::utils::split_binary(expr, Operator::Or)
+                        .into_iter()
+                        .map(|expr| match expr {
+                            Expr::ScalarFunction(func) => Some(func),
+                            _ => None,
+                        })
+                        .collect();
+                match calls {
+                    Some(calls) => clauses.push((negated, calls)),
+                    None if negated => return false,
+                    None => {}
                 }
             }
         }
         let conjuncts = split_conjunction(predicate);
-        if conjuncts.len() != leaves.len() || leaves.iter().all(|(negated, _)| *negated) {
+        if conjuncts.len() != clauses.len() || clauses.iter().all(|(negated, _)| *negated) {
             return false;
         }
         let mut used = vec![false; conjuncts.len()];
-        for (negated, func) in leaves {
+        for (negated, calls) in clauses {
             let found = conjuncts.iter().enumerate().position(|(i, conjunct)| {
-                let leaf = match conjunct.downcast_ref::<NotExpr>() {
+                let clause = match conjunct.downcast_ref::<NotExpr>() {
                     Some(not) if negated => not.arg(),
                     None if !negated => *conjunct,
                     _ => return false,
                 };
-                !used[i] && Self::is_term_leaf(scan, chain, func, leaf)
+                !used[i] && Self::is_term_clause(scan, chain, &calls, clause)
             });
             let Some(i) = found else {
                 return false;
@@ -318,6 +334,28 @@ impl PartialStatAggrRule {
             used[i] = true;
         }
         true
+    }
+
+    /// Whether the physical disjunction `predicate` is exactly the logical
+    /// `calls`, in any order.
+    fn is_term_clause(
+        scan: &RegionScanExec,
+        chain: &[&dyn ExecutionPlan],
+        calls: &[&datafusion_expr::expr::ScalarFunction],
+        predicate: &Arc<dyn PhysicalExpr>,
+    ) -> bool {
+        let disjuncts = split_disjunction(predicate);
+        if disjuncts.len() != calls.len() {
+            return false;
+        }
+        let mut used = vec![false; disjuncts.len()];
+        calls.iter().all(|func| {
+            let found = disjuncts
+                .iter()
+                .enumerate()
+                .position(|(i, leaf)| !used[i] && Self::is_term_leaf(scan, chain, func, leaf));
+            found.map(|i| used[i] = true).is_some()
+        })
     }
 
     /// Whether the physical `predicate` is the logical `func`, which must be
