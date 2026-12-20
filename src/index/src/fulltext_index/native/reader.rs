@@ -242,7 +242,6 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
                 })
             })
             .collect();
-        // Rows of each distinct word by segment.
         let mut word_rows = Vec::with_capacity(distinct.len());
         let mut candidates = RoaringBitmap::new();
         for (i, word) in distinct.iter().enumerate() {

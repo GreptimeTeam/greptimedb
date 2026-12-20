@@ -64,6 +64,7 @@ pub struct NativeIndexWriter {
     directories: Vec<u8>,
     pub(super) common_terms: usize,
     pub(super) pair_min_rows: u32,
+    pub(super) rebuild_tokens: usize,
 }
 
 /// In-memory terms of the current segment, with a map and a `push` loop per
@@ -174,6 +175,7 @@ impl NativeIndexWriter {
             directories: Vec::new(),
             common_terms: COMMON_TERMS,
             pair_min_rows: PAIR_MIN_ROWS,
+            rebuild_tokens: REBUILD_TOKENS,
         }
     }
 
@@ -374,6 +376,7 @@ impl NativeIndexWriter {
                     row_tokens: &row_tokens,
                     first_row,
                     pair_rows: self.pair_min_rows,
+                    rebuild_tokens: self.rebuild_tokens,
                 };
                 let common_rows = pairs.common_rows(self.common_terms);
                 let pairs = pairs.build(common_rows)?;
@@ -525,6 +528,16 @@ fn compress_frame(
     seal_frame(out, start, base)
 }
 
+/// Tokens of the rows rebuilt at once to find pairs.
+const REBUILD_TOKENS: usize = 1 << 20;
+
+/// The positions of a term not rebuilt yet.
+struct Cursor<'a> {
+    term: u32,
+    positions: &'a [u8],
+    rows: std::iter::Peekable<roaring::bitmap::Iter<'a>>,
+}
+
 /// A term of a segment with its rows and, if recorded, positions.
 type SegmentTerm = (Box<str>, RoaringBitmap, Option<Vec<u8>>);
 
@@ -536,6 +549,7 @@ struct PairBuilder<'a> {
     row_tokens: &'a [u32],
     first_row: u32,
     pair_rows: u32,
+    rebuild_tokens: usize,
 }
 
 impl PairBuilder<'_> {
@@ -578,74 +592,113 @@ impl PairBuilder<'_> {
         {
             return Ok(Vec::new());
         }
-        let mut offsets = Vec::with_capacity(self.row_tokens.len() + 1);
-        offsets.push(0usize);
-        for &count in self.row_tokens {
-            offsets.push(offsets.last().unwrap() + count as usize);
-        }
-        // The term and following separator of every token of the segment,
-        // or NONE for terms that are in no pair.
+        let mut cursors: Vec<_> = self
+            .terms
+            .iter()
+            .enumerate()
+            .filter(|(_, (term, rows, _))| self.pairs_term(term, rows))
+            .map(|(term, (_, rows, positions))| Cursor {
+                term: term as u32,
+                positions: positions.as_deref().unwrap_or_default(),
+                rows: rows.iter().peekable(),
+            })
+            .collect();
+        let mut pairs: HashMap<(u32, u16, u32), RoaringBitmap, ahash::RandomState> =
+            HashMap::default();
+        // Rows of each pair in a chunk, collected as a list: pushing ascending
+        // rows into a bitmap container scans it for its maximum each time.
+        let mut chunk_pairs: HashMap<(u32, u16, u32), Vec<u32>, ahash::RandomState> =
+            HashMap::default();
+        // The term and following separator of every token of a chunk of whole
+        // rows, or NONE for terms that are in no pair. Chunks bound this memory,
+        // which the budget does not charge. The pair bitmaps are not charged
+        // either; they have at most one row per pair of adjacent tokens.
         const NONE: u32 = u32::MAX;
-        let tokens = *offsets.last().unwrap();
-        let mut term_at = vec![NONE; tokens];
-        let mut separator_at = vec![0u16; tokens];
-        for (term, (key, rows, positions)) in self.terms.iter().enumerate() {
-            if !self.pairs_term(key, rows) {
-                continue;
+        let mut term_at = Vec::new();
+        let mut separator_at = Vec::new();
+        let mut offsets = Vec::new();
+        let mut start = 0;
+        while start < self.row_tokens.len() {
+            offsets.clear();
+            offsets.push(0usize);
+            let mut end = start;
+            while end < self.row_tokens.len()
+                && (end == start || *offsets.last().unwrap() < self.rebuild_tokens)
+            {
+                offsets.push(offsets.last().unwrap() + self.row_tokens[end] as usize);
+                end += 1;
             }
-            let mut positions = positions.as_deref().unwrap_or_default();
-            let mut rows = rows.iter();
-            let mut row = 0..0;
-            let mut ordinal = 0usize;
-            while !positions.is_empty() {
-                let entry = read_varint(&mut positions)?;
-                let separator = read_varint(&mut positions)?;
-                if entry & 1 == 1 {
-                    let index = rows
-                        .next()
-                        .and_then(|row| row.checked_sub(self.first_row))
-                        .ok_or_else(|| invalid("positions past the posting"))?
-                        as usize;
-                    row = offsets[index]..offsets[index + 1];
-                    ordinal = (entry >> 1) as usize;
-                } else {
-                    ordinal += (entry >> 1) as usize;
-                }
-                let slot = row.start + ordinal;
-                if slot >= row.end {
-                    return Err(invalid("ordinal past the row"));
-                }
-                term_at[slot] = term as u32;
-                // Separator ids are below 1 << 16 (see MAX_SEPARATORS).
-                separator_at[slot] = separator as u16;
-            }
-        }
-        // Rows of each pair, collected as a list: pushing ascending rows into
-        // a bitmap container scans it for its maximum each time.
-        let mut pairs: HashMap<(u32, u16, u32), Vec<u32>, ahash::RandomState> = HashMap::default();
-        for (index, window) in offsets.windows(2).enumerate() {
-            let row = self.first_row + index as u32;
-            for slot in window[0]..window[1].saturating_sub(1) {
-                let (first, second) = (term_at[slot], term_at[slot + 1]);
-                let separator = separator_at[slot];
-                if first == NONE
-                    || second == NONE
-                    || u32::from(separator) < SEPARATOR_FIRST_ID
-                    || rows_of[first as usize].max(rows_of[second as usize]) < common_rows
-                {
-                    continue;
-                }
-                let rows = pairs.entry((first, separator, second)).or_default();
-                if rows.last() != Some(&row) {
-                    rows.push(row);
+            let tokens = *offsets.last().unwrap();
+            term_at.clear();
+            term_at.resize(tokens, NONE);
+            separator_at.clear();
+            separator_at.resize(tokens, 0u16);
+            let row_index = |row: u32| (row - self.first_row) as usize;
+            for cursor in &mut cursors {
+                let mut row = None;
+                let mut ordinal = 0usize;
+                while !cursor.positions.is_empty() {
+                    let mut positions = cursor.positions;
+                    let entry = read_varint(&mut positions)?;
+                    if entry & 1 == 1 {
+                        let index = cursor
+                            .rows
+                            .peek()
+                            .map(|&row| row_index(row))
+                            .ok_or_else(|| invalid("positions past the posting"))?;
+                        if index >= end {
+                            break;
+                        }
+                        if index < start {
+                            return Err(invalid("positions out of order"));
+                        }
+                        cursor.rows.next();
+                        row = Some(offsets[index - start]..offsets[index - start + 1]);
+                        ordinal = (entry >> 1) as usize;
+                    } else {
+                        ordinal += (entry >> 1) as usize;
+                    }
+                    let separator = read_varint(&mut positions)?;
+                    cursor.positions = positions;
+                    let row = row
+                        .as_ref()
+                        .ok_or_else(|| invalid("positions without a row"))?;
+                    let slot = row.start + ordinal;
+                    if slot >= row.end {
+                        return Err(invalid("ordinal past the row"));
+                    }
+                    term_at[slot] = cursor.term;
+                    // Separator ids are below 1 << 16 (see MAX_SEPARATORS).
+                    separator_at[slot] = separator as u16;
                 }
             }
+            for (index, window) in offsets.windows(2).enumerate() {
+                let row = self.first_row + (start + index) as u32;
+                for slot in window[0]..window[1].saturating_sub(1) {
+                    let (first, second) = (term_at[slot], term_at[slot + 1]);
+                    let separator = separator_at[slot];
+                    if first == NONE
+                        || second == NONE
+                        || u32::from(separator) < SEPARATOR_FIRST_ID
+                        || rows_of[first as usize].max(rows_of[second as usize]) < common_rows
+                    {
+                        continue;
+                    }
+                    let rows = chunk_pairs.entry((first, separator, second)).or_default();
+                    if rows.last() != Some(&row) {
+                        rows.push(row);
+                    }
+                }
+            }
+            for (pair, rows) in chunk_pairs.drain() {
+                *pairs.entry(pair).or_default() |= RoaringBitmap::from_sorted_iter(rows)
+                    .map_err(|_| invalid("pair rows out of order"))?;
+            }
+            start = end;
         }
         pairs
             .into_iter()
             .map(|((first, separator, second), rows)| {
-                let rows = RoaringBitmap::from_sorted_iter(rows)
-                    .map_err(|_| invalid("pair rows out of order"))?;
                 let separator =
                     &self.separators[(u32::from(separator) - SEPARATOR_FIRST_ID) as usize];
                 let (first, second) = (&self.terms[first as usize], &self.terms[second as usize]);

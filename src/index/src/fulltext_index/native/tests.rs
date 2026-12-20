@@ -349,6 +349,8 @@ async fn phrase_matches_like_matches_term_with(
         // Phrases of two words that are not common are checked by positions.
         writer.common_terms = 3;
         writer.pair_min_rows = 2;
+        // Rows are rebuilt a few at a time.
+        writer.rebuild_tokens = 7;
     } else {
         writer.pair_min_rows = u32::MAX;
     }
@@ -522,6 +524,9 @@ async fn pairs_decide_two_word_phrases() {
         "disk full error",
         "code error",
         "code error",
+        // `rare` has too few rows for pairs, so this row is checked by
+        // positions.
+        "error rare",
     ];
     let mut writer = NativeIndexWriter::with_positions(false, MAX_TERM_BUDGET);
     // `error` is the only common word; every word has enough rows for a pair.
@@ -577,6 +582,10 @@ async fn pairs_decide_two_word_phrases() {
         reader.phrase("disk full").await.unwrap(),
         Some(RoaringBitmap::from_iter([3, 4, 5]))
     );
+    assert_eq!(
+        reader.phrase("error rare").await.unwrap(),
+        Some(RoaringBitmap::from_iter([8]))
+    );
 
     // A segment whose words are too rare has no pairs, so its rows are
     // checked by positions.
@@ -594,7 +603,7 @@ async fn pairs_decide_two_word_phrases() {
         .unwrap();
     assert_eq!(
         reader.phrase("error code").await.unwrap(),
-        Some(RoaringBitmap::from_iter([0, 8]))
+        Some(RoaringBitmap::from_iter([0, 9]))
     );
     reader.max_walk_rows_per_candidate = 0;
     assert_eq!(reader.phrase("error code").await.unwrap(), None);
