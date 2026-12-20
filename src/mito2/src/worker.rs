@@ -1438,9 +1438,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.regions.insert_region(region.clone());
         region.activate_region_manifest_size_metric();
         region.activate_region_compaction_progress_metric();
-        // The initial sample is computed in the background; reads report
-        // nothing until it lands.
-        region.schedule_compaction_progress_refresh();
+        // An empty region converges without a scan; otherwise the initial
+        // sample is computed in the background and reads report nothing until
+        // it lands.
+        region.resolve_empty_compaction_progress();
         // A create can open an existing region as a writable leader.
         self.maybe_replay_tails(region.region_id);
     }

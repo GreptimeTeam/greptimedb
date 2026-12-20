@@ -226,6 +226,17 @@ pub fn validate_database_option_value(
     key: &str,
     value: Option<&str>,
 ) -> std::result::Result<(), &'static str> {
+    // Window alignment only has second resolution, so a smaller window cannot
+    // be represented and must be rejected instead of rounded to zero.
+    if key == TWCS_TIME_WINDOW {
+        return match value {
+            None | Some("") => Ok(()),
+            Some(value) => match humantime::parse_duration(value) {
+                Ok(window) if window >= std::time::Duration::from_secs(1) => Ok(()),
+                _ => Err("expected a duration of at least 1s"),
+            },
+        };
+    }
     if key == INGEST_ROWS_RATE_LIMIT_KEY {
         return value
             .and_then(|value| value.parse::<u64>().ok())
@@ -1178,6 +1189,27 @@ mod tests {
         assert!(validate_database_option(INGEST_ROWS_RATE_LIMIT_KEY));
         assert!(validate_database_option("ingest_rows_rate_limit"));
         assert!(!validate_database_option("foo"));
+    }
+
+    #[test]
+    fn test_database_window_needs_at_least_one_second() {
+        // Window alignment has second resolution only, so smaller values are
+        // rejected for database level configuration as well.
+        for window in ["0s", "500ms", "999ms", "abc"] {
+            assert!(
+                validate_database_option_value(TWCS_TIME_WINDOW, Some(window)).is_err(),
+                "{window}"
+            );
+        }
+        for window in ["1s", "1500ms", "1h", "2d"] {
+            assert!(
+                validate_database_option_value(TWCS_TIME_WINDOW, Some(window)).is_ok(),
+                "{window}"
+            );
+        }
+        // Unsetting the option is always valid.
+        assert!(validate_database_option_value(TWCS_TIME_WINDOW, None).is_ok());
+        assert!(validate_database_option_value(TWCS_TIME_WINDOW, Some("")).is_ok());
     }
 
     #[test]

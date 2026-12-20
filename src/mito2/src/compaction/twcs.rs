@@ -1668,9 +1668,9 @@ pub(crate) fn sample_window_progress(
 
 /// Returns every level-1 input a file reduction could merge in this window.
 ///
-/// Candidates are consumed one at a time so the union reflects repeated
-/// merges: each round removes its inputs from the pool, exactly like a later
-/// compaction would.
+/// Every admitted interval contributes, so the layout reports the whole
+/// reducible set rather than the one candidate the scheduler would pick first.
+/// No outputs are simulated: a later round is a later layout.
 fn layout_reduction_inputs(
     picker: &TwcsPicker,
     visible: &[FileHandle],
@@ -1685,64 +1685,46 @@ fn layout_reduction_inputs(
     } else {
         picker.inactive_window_l1_merge_trigger
     };
-    let quiet = is_quiet_window(visible, region_sequence);
-
-    let mut inputs = Vec::new();
-    let mut seen = HashSet::new();
-    let mut remaining = visible.to_vec();
-    loop {
-        let l1_files = remaining
-            .iter()
-            .filter(|file| file.level() == 1 && picker.fits_append_size_limit(file))
-            .count();
-        if l1_files < trigger || l1_files < 2 {
-            break;
-        }
-        let pick = if active {
-            let available = remaining
-                .iter()
-                .filter(|file| file.level() == 1 && picker.fits_append_size_limit(file))
-                .cloned()
-                .collect::<Vec<_>>();
-            units::pick_active_l1(&available, mapper, picker.pick_limits())
-        } else {
-            let options = ClosedMergeOptions {
-                limits: picker.closed_merge_limits(),
-                allow_file_reduction: true,
-                allow_conflicts: !settling,
-                allow_unbalanced: quiet && !settling,
-            };
-            let [reduction, _] = units::pick_closed_merge_by_class(&remaining, mapper, options);
-            reduction.or_else(|| {
-                // Owned merges need conflict-free inputs, so the fallback stays
-                // available in every window state.
-                (picker.merge_mode != MergeMode::LastNonNull)
-                    .then(|| units::pick_small_l1(&remaining, mapper, picker.pick_limits()))
-                    .flatten()
-            })
-        };
-        let Some(pick) = pick else {
-            break;
-        };
-        if pick.inputs.is_empty() {
-            break;
-        }
-        let removed = pick
-            .inputs
-            .iter()
-            .map(FileHandle::file_id)
-            .collect::<HashSet<_>>();
-        for file in pick.inputs {
-            if seen.insert(file.file_id()) {
-                inputs.push(file);
-            }
-        }
-        remaining.retain(|file| !removed.contains(&file.file_id()));
-        if remaining.is_empty() {
-            break;
-        }
+    let mergeable = visible
+        .iter()
+        .filter(|file| picker.fits_append_size_limit(file))
+        .cloned()
+        .collect::<Vec<_>>();
+    let l1_files = mergeable
+        .iter()
+        .filter(|file| file.level() == 1)
+        .cloned()
+        .collect::<Vec<_>>();
+    if l1_files.len() < trigger || l1_files.len() < 2 {
+        return Vec::new();
     }
-    inputs
+
+    let marked = if active {
+        units::active_l1_reduction_files(&l1_files, mapper, picker.pick_limits())
+    } else {
+        let quiet = is_quiet_window(visible, region_sequence);
+        let options = ClosedMergeOptions {
+            limits: picker.closed_merge_limits(),
+            allow_file_reduction: true,
+            allow_conflicts: !settling,
+            allow_unbalanced: quiet && !settling,
+        };
+        let mut marked = units::closed_merge_reduction_files(&mergeable, mapper, options);
+        if picker.merge_mode != MergeMode::LastNonNull {
+            marked.extend(units::small_l1_reduction_files(
+                &mergeable,
+                mapper,
+                picker.pick_limits(),
+            ));
+        }
+        marked
+    };
+
+    visible
+        .iter()
+        .filter(|file| file.level() == 1 && marked.contains(&file.file_id()))
+        .cloned()
+        .collect()
 }
 
 /// Primary key bound of a file, with unknown bounds ordered at the extremes.
@@ -1844,13 +1826,17 @@ fn layout_conflicts(files: &[FileHandle], mapper: &PrimaryKeyRangeMapper) -> Vec
     let mut above = vec![0u64; files.len()];
     let mut by_upper = valid.clone();
     by_upper.sort_unstable_by(|&a, &b| upper(a).cmp(&upper(b)));
+    let mut by_lower_sorted = valid.clone();
+    by_lower_sorted.sort_unstable_by(|&a, &b| lower(a).cmp(&lower(b)));
     let mut start_tree = EndpointCounts::new(endpoints.len());
     let mut end_tree = EndpointCounts::new(endpoints.len());
     let mut inserted = 0;
+    // Queries advance by upper bound; the pool grows in lower bound order, so
+    // the insertion predicate stays monotone within the pool.
     for &i in &by_upper {
         let hi = upper(i);
-        while inserted < by_upper.len() {
-            let j = by_upper[inserted];
+        while inserted < by_lower_sorted.len() {
+            let j = by_lower_sorted[inserted];
             let lo = lower(j);
             let include = match hi {
                 PkBound::PosInf => true,
@@ -1872,15 +1858,15 @@ fn layout_conflicts(files: &[FileHandle], mapper: &PrimaryKeyRangeMapper) -> Vec
     // Second sweep: count peers entirely below this file's lower bound. They
     // were counted above without sharing a key with this file.
     let mut below = vec![0u64; files.len()];
-    let mut by_lower = valid.clone();
-    by_lower.sort_unstable_by(|&a, &b| lower(a).cmp(&lower(b)));
     let mut start_below = EndpointCounts::new(endpoints.len());
     let mut end_below = EndpointCounts::new(endpoints.len());
     let mut inserted = 0;
-    for &i in &by_lower {
+    // The second sweep queries in lower bound order and inserts from the pool
+    // ordered by upper bound.
+    for &i in &by_lower_sorted {
         let lo = lower(i);
-        while inserted < by_lower.len() {
-            let j = by_lower[inserted];
+        while inserted < by_upper.len() {
+            let j = by_upper[inserted];
             let include = match (lo, upper(j)) {
                 (PkBound::NegInf, _) => false,
                 (PkBound::Key(lo), PkBound::Key(hi)) => hi < lo,
@@ -2539,6 +2525,138 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    /// Deterministic generator for layout conflict cases.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next_in(&mut self, bound: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) % bound
+        }
+    }
+
+    fn naive_conflicts(files: &[FileHandle], mapper: &PrimaryKeyRangeMapper) -> Vec<bool> {
+        let extents = files
+            .iter()
+            .map(|file| units::Extent::of_file(file, mapper))
+            .collect::<Vec<_>>();
+        (0..extents.len())
+            .map(|i| (0..extents.len()).any(|j| i != j && extents[i].conflicts(&extents[j])))
+            .collect()
+    }
+
+    fn key(bytes: &[u8]) -> Option<(bytes::Bytes, bytes::Bytes)> {
+        pk_range(bytes, bytes)
+    }
+
+    #[test]
+    fn test_layout_conflicts_matches_pairwise_overlap() {
+        let mapper = primary_key_mapper_for_test();
+        let mut rng = Lcg(0x5eed);
+        for count in [2_usize, 3, 5, 8, 13] {
+            for _ in 0..40 {
+                let files = (0..count)
+                    .map(|_| {
+                        let start = rng.next_in(6) as i64;
+                        let end = start + 1 + rng.next_in(5) as i64;
+                        let range = match rng.next_in(5) {
+                            // Unknown bounds conflict with every time overlap.
+                            0 => None,
+                            _ => {
+                                let low = b'a' + rng.next_in(4) as u8;
+                                let high = low + rng.next_in(2) as u8;
+                                Some((low, high))
+                            }
+                        };
+                        let range = range.and_then(|(low, high)| pk_range(&[low], &[high]));
+                        let base = new_file_handle_with_size_and_sequence(
+                            FileId::random(),
+                            start * 100,
+                            end * 100,
+                            1,
+                            1,
+                            10,
+                        );
+                        FileHandle::new_with_primary_key_range(
+                            base.meta_ref().clone(),
+                            crate::test_util::new_noop_file_purger(),
+                            range,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    naive_conflicts(&files, &mapper),
+                    layout_conflicts(&files, &mapper),
+                    "{count} files"
+                );
+            }
+        }
+        let _ = key;
+    }
+
+    #[test]
+    fn test_layout_conflicts_marks_nested_and_crossing_ranges() {
+        // A and B do not overlap each other, but both overlap C, so all three
+        // files are conflicting.
+        let file = |low: &[u8], high: &[u8]| {
+            let base = new_file_handle_with_size_and_sequence(FileId::random(), 0, 1_000, 1, 1, 10);
+            FileHandle::new_with_primary_key_range(
+                base.meta_ref().clone(),
+                crate::test_util::new_noop_file_purger(),
+                pk_range(low, high),
+            )
+        };
+        let files = [file(b"a", b"b"), file(b"c", b"d"), file(b"a", b"e")];
+        let mapper = primary_key_mapper_for_test();
+        assert_eq!(vec![true, true, true], layout_conflicts(&files, &mapper));
+
+        // Touching time ranges do not overlap at all.
+        let touching = [
+            new_file_handle_with_size_and_sequence(FileId::random(), 0, 1_000, 1, 1, 10),
+            new_file_handle_with_size_and_sequence(FileId::random(), 1_000, 2_000, 1, 2, 10),
+        ];
+        assert_eq!(vec![false, false], layout_conflicts(&touching, &mapper));
+    }
+
+    #[tokio::test]
+    async fn test_progress_reduction_covers_more_than_one_interval() {
+        // Seventeen equal files exceed the sixteen-file input limit of one
+        // merge, so two overlapping intervals are needed to cover them all.
+        let files = (0..17)
+            .map(|index| {
+                // Keep every file in one window so the union covers a single
+                // window's reducible set.
+                let start = index * 10;
+                new_file_handle_with_size_and_sequence(
+                    FileId::random(),
+                    start,
+                    start + 10,
+                    1,
+                    index as u64 + 1,
+                    20,
+                )
+                .meta_ref()
+                .clone()
+            })
+            .collect::<Vec<_>>();
+        let region = compaction_region_with_ssts(files, Duration::from_secs(3600)).await;
+        let options = progress_options(2, 2, Some(4096));
+        let progress = sample_window_progress(
+            &options,
+            Some(Duration::from_secs(1)),
+            region.current_version.ssts.levels(),
+            &primary_key_mapper_for_test(),
+            TimeToLive::Forever,
+            Timestamp::new_millisecond(2_000),
+        );
+        assert_eq!(1, progress.len());
+        assert!(progress[0].pending_reduction);
+        assert_eq!(17, progress[0].pending_files);
     }
 
     #[tokio::test]

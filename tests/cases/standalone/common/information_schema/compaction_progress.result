@@ -100,6 +100,21 @@ WHERE table_id = (SELECT table_id FROM information_schema.tables
 | sample | true       | active       | true         | true   | true           | l0_merge       | false     |
 +--------+------------+--------------+--------------+--------+----------------+----------------+-----------+
 
+-- The published summary follows the layout event, so a heartbeat sample sees
+-- the same pending window as the detail above once it has propagated.
+-- SQLNESS SLEEP 2s
+SELECT compaction_progress
+FROM information_schema.region_statistics
+WHERE table_id = (SELECT table_id FROM information_schema.tables
+                  WHERE table_schema = 'public' AND table_name = 'progress_demo')
+  AND region_role = 'Leader';
+
++---------------------+
+| compaction_progress |
++---------------------+
+| 0.0                 |
++---------------------+
+
 -- A strict-window merge rewrites the window into one level-1 file.
 ADMIN COMPACT_TABLE(
     'progress_demo',
@@ -125,6 +140,19 @@ WHERE table_id = (SELECT table_id FROM information_schema.tables
 +--------+--------------+----------+---------------+----------------+-----------+---------------------+
 | sample | active       | 0        | 0             | none           | true      | 1.0                 |
 +--------+--------------+----------+---------------+----------------+-----------+---------------------+
+
+-- SQLNESS SLEEP 2s
+SELECT compaction_progress
+FROM information_schema.region_statistics
+WHERE table_id = (SELECT table_id FROM information_schema.tables
+                  WHERE table_schema = 'public' AND table_name = 'progress_demo')
+  AND region_role = 'Leader';
+
++---------------------+
+| compaction_progress |
++---------------------+
+| 1.0                 |
++---------------------+
 
 DROP TABLE progress_demo;
 

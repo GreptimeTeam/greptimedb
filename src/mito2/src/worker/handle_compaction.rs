@@ -19,6 +19,7 @@ use store_api::logstore::LogStore;
 use store_api::region_request::RegionCompactRequest;
 use store_api::storage::RegionId;
 
+use crate::compaction::CompactionState;
 use crate::compaction::{CompactionPickFinished, CompactionTransition};
 use crate::config::IndexBuildMode;
 use crate::error::{RegionNotFoundSnafu, StaleCompactionExecutionSnafu};
@@ -91,6 +92,9 @@ impl<S> RegionWorkerLoop<S> {
                         }
                         let progress =
                             made_progress(edit.files_to_add.len(), edit.files_to_remove.len());
+                        // A batch publishes several units; defer the layout
+                        // refresh so they coalesce into one computation.
+                        region.defer_compaction_progress();
                         self.apply_published_edit(&region, edit.clone(), &[]).await;
                         if remote {
                             record_remote_l0_inputs(&edit);
@@ -101,6 +105,7 @@ impl<S> RegionWorkerLoop<S> {
                             plan_id,
                             Ok(progress),
                         );
+                        self.resume_compaction_progress_if_idle(&region);
                         let files_to_index = edit
                             .files_to_add
                             .into_iter()
@@ -124,6 +129,7 @@ impl<S> RegionWorkerLoop<S> {
                     Err(err) => {
                         self.compaction_scheduler
                             .on_unit_finished(region_id, plan_id, Err(err));
+                        self.resume_compaction_progress_if_idle(&region);
                     }
                 }
                 let _ = applied.send(());
@@ -142,6 +148,7 @@ impl<S> RegionWorkerLoop<S> {
                     )
                     .await;
                 self.listener.on_compaction_result_notified(region_id).await;
+                self.resume_compaction_progress_if_idle(&region);
                 match transition {
                     CompactionTransition::AutomaticFollowupScheduled => {
                         region.update_schedule_compaction_millis()
@@ -177,6 +184,7 @@ impl<S> RegionWorkerLoop<S> {
                 self.schema_metadata_manager.clone(),
             )
             .await;
+        self.resume_compaction_progress_if_idle(&region);
         match transition {
             CompactionTransition::AutomaticFollowupScheduled => {
                 // There will be a followup compaction so we need to update the
@@ -192,6 +200,17 @@ impl<S> RegionWorkerLoop<S> {
                     self.handle_ddl_requests(&mut pending_ddls).await;
                 }
             }
+        }
+    }
+
+    /// Ends a compaction batch's progress deferral once the region is idle.
+    ///
+    /// Units publish independently, so the layout refresh waits until no cycle
+    /// is live instead of running once per unit.
+    fn resume_compaction_progress_if_idle(&self, region: &MitoRegionRef) {
+        let (active, pending) = CompactionState::current(&region.compaction_state);
+        if active.is_none() && pending.is_none() {
+            region.resume_compaction_progress();
         }
     }
 
@@ -260,6 +279,7 @@ impl<S> RegionWorkerLoop<S> {
             request.edit.files_to_remove.len(),
         );
 
+        region.defer_compaction_progress();
         self.apply_published_edit(&region, request.edit.clone(), &[])
             .await;
 
@@ -301,6 +321,7 @@ impl<S> RegionWorkerLoop<S> {
                 made_progress,
             )
             .await;
+        self.resume_compaction_progress_if_idle(&region);
         match transition {
             CompactionTransition::AutomaticFollowupScheduled => {
                 region.update_schedule_compaction_millis();

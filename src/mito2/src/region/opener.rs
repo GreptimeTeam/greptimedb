@@ -504,6 +504,7 @@ impl RegionOpener {
             storage_stats: Default::default(),
             region_stats: RegionStats::new(),
             compaction_progress: Default::default(),
+            progress_gate: Default::default(),
             stats: self.stats,
         });
         region.install_compaction_progress_hook();
@@ -759,6 +760,7 @@ impl RegionOpener {
                 .into(),
             region_stats: RegionStats::new(),
             compaction_progress: Default::default(),
+            progress_gate: Default::default(),
             stats: self.stats.clone(),
         };
 
@@ -930,6 +932,20 @@ pub(crate) fn sanitize_open_request_options(options: &mut HashMap<String, String
     if append_mode_enabled && options.remove("merge_mode").is_some() {
         common_telemetry::warn!(
             "Ignoring merge_mode in open request options because append_mode is enabled"
+        );
+    }
+
+    // Windows persisted before the one-second minimum was enforced cannot be
+    // represented as whole seconds any more. Treat them as unconfigured instead
+    // of failing to open the region.
+    let window_key = store_api::mito_engine_options::TWCS_TIME_WINDOW;
+    let sub_second = options
+        .get(window_key)
+        .and_then(|value| humantime::parse_duration(value).ok())
+        .is_some_and(|window| window < std::time::Duration::from_secs(1));
+    if sub_second && options.remove(window_key).is_some() {
+        common_telemetry::warn!(
+            "Ignoring a stored compaction window below one second; the window is inferred again"
         );
     }
 }
@@ -1657,6 +1673,13 @@ fn maybe_preload_sst_meta_cache(
                 }
             }
         }
+        // Backfilling a missing primary key range changes the overlap verdicts
+        // without installing a new version, so the batch reports whether it
+        // hydrated anything and the layout progress refreshes once.
+        let missing_before = files
+            .iter()
+            .filter(|file| file.raw_primary_key_range().is_none())
+            .count();
         let preloading_start = Instant::now();
         let loaded = preload_sst_meta_cache_for_files(
             region_id,
@@ -1666,9 +1689,16 @@ fn maybe_preload_sst_meta_cache(
             path_type,
             object_store,
             region_metadata,
-            files,
+            files.clone(),
         )
         .await;
+        let missing_after = files
+            .iter()
+            .filter(|file| file.raw_primary_key_range().is_none())
+            .count();
+        if missing_before > missing_after {
+            region.schedule_compaction_progress_refresh();
+        }
         let preloading_cost = preloading_start.elapsed();
 
         if loaded > 0 {

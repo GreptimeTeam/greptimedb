@@ -25,7 +25,6 @@
 
 use std::time::Duration;
 
-use common_time::timestamp::TimeUnit;
 use common_time::{TimeToLive, Timestamp};
 use store_api::compaction_progress::{
     CompactionProgressEntry, CompactionProgressKind, PendingReason, WindowState, progress_ratio,
@@ -36,7 +35,7 @@ use store_api::storage::RegionId;
 use crate::error::Result;
 use crate::region::options::RegionOptions;
 use crate::series_index;
-use crate::sst::version::{LevelMeta, SstVersion};
+use crate::sst::version::SstVersion;
 
 /// Inputs that decide the layout verdicts.
 ///
@@ -82,39 +81,52 @@ impl TrackProgress {
     }
 }
 
-/// Layout progress of one region at one sampling time.
-#[derive(Debug)]
-pub(crate) struct RegionProgress {
-    /// One entry per sample window and series index bucket.
-    pub(crate) windows: Vec<CompactionProgressEntry>,
+/// Published summary of the layout. The background refresh stores only this.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ProgressSummary {
     /// Sample track totals.
     pub(crate) sample: TrackProgress,
     /// Series index track totals.
     pub(crate) index: TrackProgress,
-    /// Whether the region holds any series index byte.
-    pub(crate) has_series_index: bool,
     /// Weighted progress of both tracks.
     pub(crate) overall: f64,
-    /// Earliest instant at which a visible file may expire, in milliseconds.
-    pub(crate) expires_at_millis: Option<i64>,
 }
 
-/// Computes the progress of one SST version.
-///
-/// `with_reservations` samples the compaction reservations of sample windows.
-/// The heartbeat and gauge paths skip them because the published number only
-/// needs the layout, and the extra atomic reads would repeat per region.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn compute_progress(
-    region_id: RegionId,
+impl ProgressSummary {
+    /// Summary of a region that holds nothing to compact.
+    pub(crate) fn converged() -> Self {
+        Self {
+            sample: TrackProgress::default(),
+            index: TrackProgress::default(),
+            overall: 1.0,
+        }
+    }
+
+    /// Series index progress, absent when the region holds no index byte.
+    pub(crate) fn series_index(&self) -> Option<f64> {
+        (self.index.total_bytes > 0).then(|| self.index.progress())
+    }
+}
+
+impl Default for ProgressSummary {
+    fn default() -> Self {
+        Self::converged()
+    }
+}
+
+/// Layout of one SST version before it is summarized or exposed as rows.
+struct LayoutProgress {
+    sample_windows: Vec<crate::compaction::twcs::WindowProgress>,
+    buckets: Vec<series_index::IndexBucketProgress>,
+}
+
+/// Evaluates the layout once; both the summary and the inspection rows read it.
+fn evaluate_layout(
     ssts: &SstVersion,
     metadata: &RegionMetadata,
     policy: &ProgressPolicy,
-    node_id: Option<u64>,
-    region_role: &str,
     now: Timestamp,
-    with_reservations: bool,
-) -> Result<RegionProgress> {
+) -> Result<LayoutProgress> {
     let mapper = ssts.primary_key_mapper();
     let levels = ssts.levels();
     let sample_windows = crate::compaction::twcs::sample_window_progress(
@@ -125,10 +137,65 @@ pub(crate) fn compute_progress(
         policy.ttl,
         now,
     );
+    let buckets = series_index::index_bucket_progress(
+        levels.iter().flat_map(|level| level.files()),
+        ssts.series_indexes().values(),
+        metadata.partition_expr.as_deref(),
+        policy.ttl,
+        now,
+    )?;
+    Ok(LayoutProgress {
+        sample_windows,
+        buckets,
+    })
+}
 
-    let mut windows = Vec::with_capacity(sample_windows.len());
+/// Computes the published summary of one SST version.
+///
+/// The background refresh uses this entry point: it never builds inspection
+/// rows, region role strings or compaction reservations.
+pub(crate) fn compute_summary(
+    ssts: &SstVersion,
+    metadata: &RegionMetadata,
+    policy: &ProgressPolicy,
+    now: Timestamp,
+) -> Result<ProgressSummary> {
+    let layout = evaluate_layout(ssts, metadata, policy, now)?;
     let mut sample = TrackProgress::default();
-    for window in sample_windows {
+    for window in &layout.sample_windows {
+        sample.total_bytes = sample.total_bytes.saturating_add(window.total_bytes);
+        sample.pending_bytes = sample.pending_bytes.saturating_add(window.pending_bytes);
+    }
+    let mut index = TrackProgress::default();
+    for bucket in &layout.buckets {
+        index.total_bytes = index.total_bytes.saturating_add(bucket.total_bytes);
+        index.pending_bytes = index.pending_bytes.saturating_add(bucket.pending_bytes);
+    }
+    let overall = overall_progress(&sample, &index);
+    Ok(ProgressSummary {
+        sample,
+        index,
+        overall,
+    })
+}
+
+/// Computes the inspection rows of one SST version.
+///
+/// It also samples the compaction reservations, so a window reports whether a
+/// plan currently holds one of its inputs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_entries(
+    region_id: RegionId,
+    ssts: &SstVersion,
+    metadata: &RegionMetadata,
+    policy: &ProgressPolicy,
+    node_id: Option<u64>,
+    region_role: &str,
+    now: Timestamp,
+) -> Result<Vec<CompactionProgressEntry>> {
+    let layout = evaluate_layout(ssts, metadata, policy, now)?;
+    let mut entries = Vec::with_capacity(layout.sample_windows.len() + layout.buckets.len());
+    for window in layout.sample_windows {
         let reason = if window.expired {
             PendingReason::TtlExpired
         } else if window.pending_l0 {
@@ -145,9 +212,7 @@ pub(crate) fn compute_progress(
             crate::compaction::twcs::ProgressWindowState::Settling => WindowState::Settling,
             crate::compaction::twcs::ProgressWindowState::Inactive => WindowState::Inactive,
         };
-        sample.total_bytes = sample.total_bytes.saturating_add(window.total_bytes);
-        sample.pending_bytes = sample.pending_bytes.saturating_add(window.pending_bytes);
-        windows.push(CompactionProgressEntry {
+        entries.push(CompactionProgressEntry {
             region_id,
             table_id: region_id.table_id(),
             node_id,
@@ -164,31 +229,11 @@ pub(crate) fn compute_progress(
             pending_files: window.pending_files,
             pending_bytes: window.pending_bytes,
             pending_reason: reason,
-            is_compacting: with_reservations.then_some(window.is_compacting),
+            is_compacting: Some(window.is_compacting),
             region_role: region_role.into(),
         });
     }
-    // Either track can need a recompute when a file expires, and an index also
-    // becomes unprotected once the oldest sample advances, so the earliest
-    // instant of both tracks schedules the next refresh.
-    let expires_at_millis = match (
-        next_sample_expiry(levels, policy.ttl, now),
-        next_index_expiry(ssts, policy.ttl, now),
-    ) {
-        (Some(sample), Some(index)) => Some(sample.min(index)),
-        (sample, index) => sample.or(index),
-    };
-
-    let mut index = TrackProgress::default();
-    let mut has_series_index = false;
-    let buckets = series_index::index_bucket_progress(
-        levels.iter().flat_map(|level| level.files()),
-        ssts.series_indexes().values(),
-        metadata.partition_expr.as_deref(),
-        policy.ttl,
-        now,
-    )?;
-    for bucket in buckets {
+    for bucket in layout.buckets {
         let reason = if bucket.expired {
             PendingReason::TtlExpired
         } else if bucket.pending_merge {
@@ -196,10 +241,7 @@ pub(crate) fn compute_progress(
         } else {
             PendingReason::None
         };
-        index.total_bytes = index.total_bytes.saturating_add(bucket.total_bytes);
-        index.pending_bytes = index.pending_bytes.saturating_add(bucket.pending_bytes);
-        has_series_index |= bucket.total_bytes > 0;
-        windows.push(CompactionProgressEntry {
+        entries.push(CompactionProgressEntry {
             region_id,
             table_id: region_id.table_id(),
             node_id,
@@ -226,16 +268,7 @@ pub(crate) fn compute_progress(
             region_role: region_role.into(),
         });
     }
-
-    let overall = overall_progress(&sample, &index);
-    Ok(RegionProgress {
-        windows,
-        sample,
-        index,
-        has_series_index,
-        overall,
-        expires_at_millis,
-    })
+    Ok(entries)
 }
 
 /// Weighted progress: each non-empty track contributes half its own share.
@@ -246,48 +279,6 @@ pub(crate) fn overall_progress(sample: &TrackProgress, index: &TrackProgress) ->
         (false, true) => index.progress(),
         (true, true) => 0.5 * sample.progress() + 0.5 * index.progress(),
     }
-}
-
-/// Earliest instant at which a visible series index may expire.
-fn next_index_expiry(ssts: &SstVersion, ttl: TimeToLive, now: Timestamp) -> Option<i64> {
-    let TimeToLive::Duration(duration) = ttl else {
-        return None;
-    };
-    let ttl_millis: i64 = duration.as_millis().try_into().ok()?;
-    let now_millis = now.convert_to(TimeUnit::Millisecond)?.value();
-    ssts.series_indexes()
-        .values()
-        .filter_map(|file| {
-            file.time_range()
-                .1
-                .convert_to(TimeUnit::Millisecond)
-                .map(|end| end.value())
-        })
-        .map(|end| end.saturating_add(ttl_millis).saturating_add(1))
-        .min()
-        .map(|next| next.max(now_millis))
-}
-
-/// Earliest instant at which a visible sample may expire.
-fn next_sample_expiry(levels: &[LevelMeta], ttl: TimeToLive, now: Timestamp) -> Option<i64> {
-    let TimeToLive::Duration(duration) = ttl else {
-        return None;
-    };
-    let ttl_millis: i64 = duration.as_millis().try_into().ok()?;
-    let now_millis = now.convert_to(TimeUnit::Millisecond)?.value();
-    levels
-        .iter()
-        .flat_map(|level| level.files())
-        .filter(|file| !file.is_expired(&now, &ttl))
-        .filter_map(|file| {
-            file.time_range()
-                .1
-                .convert_to(TimeUnit::Millisecond)
-                .map(|end| end.value())
-        })
-        .map(|end| end.saturating_add(ttl_millis).saturating_add(1))
-        .min()
-        .map(|next| next.max(now_millis))
 }
 
 #[cfg(test)]

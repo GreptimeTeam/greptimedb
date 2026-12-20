@@ -269,6 +269,15 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
 - Loaded regions have resident compaction state, including `Idle` and handed-off
   DDLs. Publish create/open/catchup results through the worker's `register_region`;
   only close/drop unregisters them. See `compaction/scheduler/state.rs`.
+- Compaction progress (`compaction/progress.rs`, `region.rs`) is event driven. A
+  `VersionControl` install hook fires only for file, window or option changes;
+  regions coalesce changes and run at most one background computation, deferring
+  while a compaction batch publishes its units. Time passing never schedules a
+  recompute, so the published summary is as fresh as the last layout event and a
+  static region does no progress work. Metadata regions (`PathType::Metadata`)
+  stay out of the cache, gauge and inspection scan. Inspection recomputes the
+  detail under the same per-region gate, so a region never computes twice at
+  once. Do not add periodic progress sweeps or TTL timers.
 - Explicit truncate (`worker/handle_truncate.rs`): `All` removes all data;
   `ByTimeRanges` removes fully contained files. Stale compaction results must
   not reinstate truncated inputs.

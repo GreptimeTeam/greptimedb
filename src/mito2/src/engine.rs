@@ -170,10 +170,10 @@ use crate::config::{MitoConfig, ScanMemoryMode};
 use crate::engine::index_snapshot::MitoIndexSnapshot;
 use crate::engine::puffin_index::{IndexEntryContext, collect_index_entries_from_puffin};
 use crate::error::{
-    EngineStoppedSnafu, IncrementalQueryStaleSnafu, InvalidRequestSnafu, JoinSnafu,
-    ListNodeWalSnafu, MitoManifestInfoSnafu, RecvSnafu, RegionNotFoundSnafu,
-    RemoteWalUnsupportedSnafu, Result, SequenceRangeUnsupportedSnafu, SerdeJsonSnafu,
-    SerializeColumnMetadataSnafu, SnapshotFenceStaleSnafu,
+    EngineStoppedSnafu, IncrementalQueryStaleSnafu, InvalidRequestSnafu, ListNodeWalSnafu,
+    MitoManifestInfoSnafu, RecvSnafu, RegionNotFoundSnafu, RemoteWalUnsupportedSnafu, Result,
+    SequenceRangeUnsupportedSnafu, SerdeJsonSnafu, SerializeColumnMetadataSnafu,
+    SnapshotFenceStaleSnafu,
 };
 #[cfg(feature = "enterprise")]
 use crate::extension::BoxedExtensionRangeProviderFactory;
@@ -631,12 +631,6 @@ impl MitoEngine {
                 return false;
             }
             MitoRegion::refresh_storage_stats(&region);
-            // Database-level options change without installing a region
-            // version, so re-resolve them while the sweep already visits every
-            // live region. Regions with local options return immediately.
-            if let Some(region) = region.upgrade() {
-                region.recheck_progress_policy_in_background();
-            }
         }
         running()
     }
@@ -1218,15 +1212,9 @@ impl MitoEngine {
                 }) {
                     continue;
                 }
-                let prepared = region.clone();
-                let computed = common_runtime::spawn_blocking_compact(move || {
-                    prepared.compaction_progress_entries(node_id)
-                })
-                .await
-                .context(JoinSnafu);
-                let entries = match computed {
-                    Ok(Ok(entries)) => entries,
-                    Ok(Err(error)) | Err(error) => {
+                let entries = match region.compaction_progress_entries(node_id).await {
+                    Ok(entries) => entries,
+                    Err(error) => {
                         yield Err(error);
                         return;
                     }

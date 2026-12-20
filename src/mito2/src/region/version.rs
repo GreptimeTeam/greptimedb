@@ -46,8 +46,19 @@ use crate::wal::EntryId;
 ///
 /// It manages metadata in a copy-on-write fashion. Any modification to a region's metadata
 /// will generate a new [Version].
+/// Why an install can change the published layout progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProgressChange {
+    /// The installed files changed.
+    Layout,
+    /// The rules that judge the layout changed.
+    Policy,
+    /// The layout is known to be empty.
+    Reset,
+}
+
 /// Hook woken after a layout-changing install.
-type InstallHook = Arc<dyn Fn() + Send + Sync>;
+type InstallHook = Arc<dyn Fn(ProgressChange) + Send + Sync>;
 
 /// Hook storage that keeps region dumps free of closure internals.
 #[derive(Default)]
@@ -93,15 +104,15 @@ impl VersionControl {
     ///
     /// Only the first hook wins; a region instance installs it once, right
     /// after it becomes shared.
-    pub(crate) fn set_install_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+    pub(crate) fn set_install_hook(&self, hook: InstallHook) {
         let _ = self.install_hook.0.set(hook);
     }
 
     /// Wakes the layout progress refresh. Callers must have dropped the data
     /// lock; the hook only schedules work.
-    fn notify_install(&self) {
+    fn notify_install(&self, change: ProgressChange) {
         if let Some(hook) = self.install_hook.0.get() {
-            hook();
+            hook(change);
         }
     }
 
@@ -183,7 +194,7 @@ impl VersionControl {
         let mut version_data = self.data.write().unwrap();
         version_data.version = new_version;
         drop(version_data);
-        self.notify_install();
+        self.notify_install(ProgressChange::Policy);
     }
 
     /// Apply edit to current version.
@@ -198,7 +209,14 @@ impl VersionControl {
         let version = self.current().version;
         let builder = VersionBuilder::from_version(version);
         let committed_sequence = edit.as_ref().and_then(|e| e.committed_sequence);
+        let mut change = None;
         let builder = if let Some(edit) = edit {
+            if edit.has_file_changes() {
+                change = Some(ProgressChange::Layout);
+            }
+            if edit.compaction_time_window.is_some() {
+                change.get_or_insert(ProgressChange::Policy);
+            }
             builder.apply_edit(edit, purger)
         } else {
             builder
@@ -216,7 +234,9 @@ impl VersionControl {
             .max(version_data.committed_sequence);
         version_data.version = new_version;
         drop(version_data);
-        self.notify_install();
+        if let Some(change) = change {
+            self.notify_install(change);
+        }
     }
 
     /// Mark all opened files as deleted and set the delete marker in [VersionControlData]
@@ -234,7 +254,7 @@ impl VersionControl {
             Arc::new(VersionBuilder::new(version.metadata.clone(), new_mutable).build());
         data.version = new_version;
         drop(data);
-        self.notify_install();
+        self.notify_install(ProgressChange::Reset);
     }
 
     /// Alter schema of the region.
@@ -258,7 +278,7 @@ impl VersionControl {
         let mut version_data = self.data.write().unwrap();
         version_data.version = new_version;
         drop(version_data);
-        self.notify_install();
+        self.notify_install(ProgressChange::Policy);
     }
 
     /// Alter metadata of the region without rebuilding memtables.
@@ -273,7 +293,7 @@ impl VersionControl {
         let mut version_data = self.data.write().unwrap();
         version_data.version = new_version;
         drop(version_data);
-        self.notify_install();
+        self.notify_install(ProgressChange::Policy);
     }
 
     /// Alter schema and format of the region.
@@ -303,12 +323,16 @@ impl VersionControl {
         let mut version_data = self.data.write().unwrap();
         version_data.version = new_version;
         drop(version_data);
-        self.notify_install();
+        self.notify_install(ProgressChange::Policy);
     }
 
     /// Truncate current version.
     pub(crate) fn truncate(&self, truncate_kind: TruncateKind, series_indexes: Vec<RegionFileId>) {
         let version = self.current().version;
+        let change = match &truncate_kind {
+            TruncateKind::All { .. } => ProgressChange::Reset,
+            TruncateKind::Partial { .. } => ProgressChange::Layout,
+        };
 
         match truncate_kind {
             TruncateKind::All {
@@ -342,7 +366,7 @@ impl VersionControl {
                 self.data.write().unwrap().version = Arc::new(builder.build());
             }
         };
-        self.notify_install();
+        self.notify_install(change);
     }
 
     /// Discards all memtables while preserving persisted SST files.
@@ -373,7 +397,7 @@ impl VersionControl {
         version_data.last_sequence = version_data.last_sequence.max(version.flushed_sequence);
         version_data.version = version;
         drop(version_data);
-        self.notify_install();
+        self.notify_install(ProgressChange::Layout);
     }
 
     fn new_mutable_from_version(

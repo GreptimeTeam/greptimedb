@@ -35,6 +35,15 @@ WHERE table_id = (SELECT table_id FROM information_schema.tables
                   WHERE table_schema = 'public' AND table_name = 'progress_demo')
   AND kind = 'sample';
 
+-- The published summary follows the layout event, so a heartbeat sample sees
+-- the same pending window as the detail above once it has propagated.
+-- SQLNESS SLEEP 2s
+SELECT compaction_progress
+FROM information_schema.region_statistics
+WHERE table_id = (SELECT table_id FROM information_schema.tables
+                  WHERE table_schema = 'public' AND table_name = 'progress_demo')
+  AND region_role = 'Leader';
+
 -- A strict-window merge rewrites the window into one level-1 file.
 ADMIN COMPACT_TABLE(
     'progress_demo',
@@ -48,5 +57,12 @@ FROM information_schema.compaction_progress
 WHERE table_id = (SELECT table_id FROM information_schema.tables
                   WHERE table_schema = 'public' AND table_name = 'progress_demo')
   AND kind = 'sample';
+
+-- SQLNESS SLEEP 2s
+SELECT compaction_progress
+FROM information_schema.region_statistics
+WHERE table_id = (SELECT table_id FROM information_schema.tables
+                  WHERE table_schema = 'public' AND table_name = 'progress_demo')
+  AND region_role = 'Leader';
 
 DROP TABLE progress_demo;

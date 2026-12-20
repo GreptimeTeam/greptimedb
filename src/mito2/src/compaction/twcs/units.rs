@@ -59,12 +59,13 @@
 //! random windows with outputs written under these rules.
 
 use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::ops::Range;
 
 use bytes::Bytes;
 use common_time::Timestamp;
 
-use crate::sst::file::FileHandle;
+use crate::sst::file::{FileHandle, RegionFileId};
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 
 /// An L1 file reduction may rewrite at most this many output files' worth of
@@ -255,6 +256,194 @@ pub(crate) fn pick_small_l1(
         units: units.len(),
         dense_fallback: false,
     })
+}
+
+/// Returns every file of the active window a file reduction could merge.
+///
+/// All admitted intervals contribute, not only the one the scheduler would
+/// pick first, so the layout view reports the whole reducible set. The
+/// interval admission rules match [`pick_active_l1`], including its
+/// single-file fallback.
+pub(crate) fn active_l1_reduction_files(
+    l1_files: &[FileHandle],
+    mapper: &PrimaryKeyRangeMapper,
+    options: PickLimits,
+) -> HashSet<RegionFileId> {
+    let extents = extents_of(l1_files, mapper);
+    let index = ExtentIndex::new(&extents);
+    let mut units = match conflict_units(l1_files, &extents, &index, CONFLICT_GRAPH_BUDGET) {
+        Some(units) => units,
+        None => single_file_units(l1_files, &extents),
+    };
+    split_oversized_units(&mut units, l1_files, &extents, options.max_input_files);
+    sort_units(&mut units);
+    let mut marked = HashSet::new();
+    mark_reducing_intervals(&units, l1_files, options, &mut marked);
+    if marked.is_empty() {
+        split_oversized_units(&mut units, l1_files, &extents, 1);
+        sort_units(&mut units);
+        mark_reducing_intervals(&units, l1_files, options, &mut marked);
+    }
+    marked
+}
+
+/// Marks the files of every interval that [`pick_reducing_interval_where`]
+/// would admit for a file reduction.
+fn mark_reducing_intervals(
+    units: &[Unit],
+    files: &[FileHandle],
+    options: PickLimits,
+    marked: &mut HashSet<RegionFileId>,
+) {
+    for_each_interval(units, &[], options.max_input_files, |range, stats| {
+        let reduction = stats
+            .num_files
+            .saturating_sub(options.predicted_outputs(stats));
+        if stats.num_files < 2
+            || reduction == 0
+            || !options.within_reduction_cost(stats.size, reduction)
+            || stats.largest_file_size > stats.size - stats.largest_file_size
+        {
+            return;
+        }
+        mark_units(&units[range], files, marked);
+    });
+}
+
+fn mark_units(units: &[Unit], files: &[FileHandle], marked: &mut HashSet<RegionFileId>) {
+    for unit in units {
+        for &index in &unit.files {
+            marked.insert(files[index].file_id());
+        }
+    }
+}
+
+/// Returns every file of an inactive or settling window that a closed merge
+/// could reduce.
+///
+/// The admission rules match [`pick_closed_merge_by_class`]: an interval must
+/// remove files within the rewrite budget, honour the window's conflict policy,
+/// and add no conflicts of its own. Reducing intervals skip the dominance
+/// check, exactly as the picker does.
+pub(crate) fn closed_merge_reduction_files(
+    files: &[FileHandle],
+    mapper: &PrimaryKeyRangeMapper,
+    options: ClosedMergeOptions,
+) -> HashSet<RegionFileId> {
+    let limits = options.limits;
+    let extents = extents_of(files, mapper);
+    let index = ExtentIndex::new(&extents);
+    let mut marked = HashSet::new();
+    let mut units = match conflict_units(files, &extents, &index, CONFLICT_GRAPH_BUDGET) {
+        Some(mut units) => {
+            close_units(&mut units, &extents, &index);
+            split_oversized_units(&mut units, files, &extents, limits.max_input_files);
+            sort_units(&mut units);
+            let Some(pairs) = split_conflicts(&units, &extents, &index, CONFLICT_GRAPH_BUDGET)
+            else {
+                return marked;
+            };
+            for_each_interval(&units, &pairs, limits.max_input_files, |range, stats| {
+                if !admits_reduction(
+                    stats,
+                    &units[range.clone()],
+                    limits,
+                    &options,
+                    &extents,
+                    &index,
+                ) {
+                    return;
+                }
+                mark_units(&units[range], files, &mut marked);
+            });
+            return marked;
+        }
+        None => single_file_units(files, &extents),
+    };
+    sort_units(&mut units);
+    // A dense window only materializes a bounded fallback in the picker, so the
+    // layout view marks the same admissible intervals of the split units.
+    for_each_interval(&units, &[], limits.max_input_files, |range, stats| {
+        if !admits_reduction(
+            stats,
+            &units[range.clone()],
+            limits,
+            &options,
+            &extents,
+            &index,
+        ) {
+            return;
+        }
+        if !is_admissible_dense_interval(&units[range.clone()], &extents, &index, options) {
+            return;
+        }
+        mark_units(&units[range], files, &mut marked);
+    });
+    marked
+}
+
+/// Whether an interval admits a file reduction under the closed merge policy.
+fn admits_reduction(
+    stats: &IntervalStats<'_>,
+    units: &[Unit],
+    limits: PickLimits,
+    options: &ClosedMergeOptions,
+    extents: &[Extent],
+    index: &ExtentIndex<'_>,
+) -> bool {
+    let outputs = limits.predicted_outputs(stats);
+    if outputs > stats.num_files + 1 {
+        return false;
+    }
+    let reduction = stats.num_files.saturating_sub(outputs);
+    let reduces_files = reduction > 0
+        && (options.allow_file_reduction || stats.conflicts > 0)
+        && limits.within_reduction_cost(stats.size, reduction);
+    if !reduces_files {
+        return false;
+    }
+    if stats.conflicts > 0 && !options.allow_conflicts {
+        return false;
+    }
+    units.len() == 1 || adds_no_conflicts(units, extents, index, outputs)
+}
+
+/// Returns every file of a window that the small-file fallback could merge.
+pub(crate) fn small_l1_reduction_files(
+    files: &[FileHandle],
+    mapper: &PrimaryKeyRangeMapper,
+    limits: PickLimits,
+) -> HashSet<RegionFileId> {
+    let mut marked = HashSet::new();
+    let Some(max_output) = limits.max_output_file_size.filter(|size| *size > 0) else {
+        return marked;
+    };
+    let extents = extents_of(files, mapper);
+    let mut units = single_file_units(files, &extents);
+    units.retain(|unit| {
+        let file = &files[unit.files[0]];
+        file.level() == 1 && file.size() <= max_output / SMALL_L1_SIZE_FACTOR
+    });
+    sort_units(&mut units);
+    let index = ExtentIndex::new(&extents);
+    for_each_interval(&units, &[], limits.max_input_files, |range, stats| {
+        let reduction = stats
+            .num_files
+            .saturating_sub(limits.predicted_outputs(stats));
+        if stats.num_files < 2
+            || reduction == 0
+            || !limits.within_reduction_cost(stats.size, reduction)
+            || stats.largest_file_size > stats.size - stats.largest_file_size
+            || stats.size > max_output
+        {
+            return;
+        }
+        if !adds_no_conflicts(&units[range.clone()], &extents, &index, 1) {
+            return;
+        }
+        mark_units(&units[range], files, &mut marked);
+    });
+    marked
 }
 
 /// A candidate admitted on a partial conflict graph is safe if no excluded
