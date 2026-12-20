@@ -285,8 +285,7 @@ impl TimePartitions {
 
     /// Returns the start of the time partition of the rows if they are all in the same one.
     pub(crate) fn partition_start(&self, kvs: &KeyValues) -> Option<Timestamp> {
-        // Safety: We checked the schema in the write request.
-        let timestamp = |kv: KeyValue| kv.timestamp().try_into_timestamp().unwrap().unwrap();
+        let timestamp = |kv: KeyValue| kv.timestamp().try_into_timestamp().ok()?;
         self.common_partition_start(kvs.iter().map(timestamp))
     }
 
@@ -296,17 +295,21 @@ impl TimePartitions {
         // Safety: The time index is a timestamp column.
         let time_type = time_index.data_type.as_timestamp().unwrap();
         let bounds = [part.min_timestamp, part.max_timestamp];
-        self.common_partition_start(bounds.into_iter().map(|ts| time_type.create_timestamp(ts)))
+        let timestamps = bounds.map(|ts| Some(time_type.create_timestamp(ts)));
+        self.common_partition_start(timestamps.into_iter())
     }
 
     fn common_partition_start(
         &self,
-        mut timestamps: impl Iterator<Item = Timestamp>,
+        timestamps: impl Iterator<Item = Option<Timestamp>>,
     ) -> Option<Timestamp> {
-        let start = partition_start_timestamp(timestamps.next()?, self.part_duration)?;
+        // The conversion takes the value of a timestamp without its unit.
+        let unit = self.metadata.time_index_type().unit();
+        let mut timestamps = timestamps.map(|ts| ts.filter(|ts| ts.unit() == unit));
+        let start = partition_start_timestamp(timestamps.next()??, self.part_duration)?;
         let range = PartTimeRange::from_start_duration(start, self.part_duration)?;
         timestamps
-            .all(|ts| range.contains_timestamp(ts))
+            .all(|ts| ts.is_some_and(|ts| range.contains_timestamp(ts)))
             .then_some(start)
     }
 
@@ -359,7 +362,8 @@ impl TimePartitions {
         converter.convert()
     }
 
-    /// Converts a bulk part if the memtables use bulk insert. Returns `None` if it has no rows.
+    /// Converts a bulk part if the memtables use bulk insert, and returns `None` if such a part has
+    /// no rows. Other memtables take the part as it is.
     fn convert_bulk(&self, part: BulkPart) -> Result<Option<BulkPart>> {
         let Some(bulk_schema) = &self.bulk_schema else {
             return Ok(Some(part));
@@ -943,6 +947,7 @@ mod tests {
     use std::sync::Arc;
 
     use api::v1::SemanticType;
+    use api::v1::value::ValueData;
     use datatypes::arrow::array::{ArrayRef, StringArray, TimestampMillisecondArray};
     use datatypes::arrow::datatypes::{DataType, Field, Schema};
     use datatypes::arrow::record_batch::RecordBatch;
@@ -1326,6 +1331,16 @@ mod tests {
         check(None, &[1000, 2000, 1001]);
         // No time partition can hold this timestamp.
         check(None, &[i64::MIN]);
+
+        // A timestamp in another unit, or without a value, has no time partition either.
+        for value in [Some(ValueData::TimestampSecondValue(1)), None] {
+            let timestamps = [1000, 1001];
+            let mut kvs = memtable_util::build_key_values(&metadata, "a".into(), 0, &timestamps, 0);
+            assert!(partitions.partition_start(&kvs).is_some());
+            let rows = &mut kvs.mutation.rows.as_mut().unwrap().rows;
+            rows[1].values[2].value_data = value;
+            assert_eq!(None, partitions.partition_start(&kvs));
+        }
     }
 
     #[test]

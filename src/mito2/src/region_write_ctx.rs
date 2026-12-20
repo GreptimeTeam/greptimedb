@@ -786,8 +786,10 @@ fn group_writes(
         .zip(writes)
         .enumerate()
         .collect::<Vec<_>>();
-    writes.sort_by_key(|(_, (start, _))| *start);
-    let positions = (!is_sorted).then(|| writes.iter().map(|(position, _)| *position).collect());
+    let positions = (!is_sorted).then(|| {
+        writes.sort_by_key(|(_, (start, _))| *start);
+        writes.iter().map(|(position, _)| *position).collect()
+    });
 
     let enough_rows = enough_rows(small_rows);
     let mut groups = Vec::with_capacity(writes.len());
@@ -1899,8 +1901,8 @@ mod tests {
         let timestamps = (0..20_000).rev().collect::<Vec<_>>();
         let slow = push_value(&mut ctx, Via::Wal, &timestamps, Some(2.0));
         let last = push_value(&mut ctx, Via::Wal, &[0], None);
-        // No time partition can hold the timestamp.
-        let failed = push_value(&mut ctx, Via::Bulk, &[i64::MAX], None);
+        // No time partition can hold the last timestamp, so the memtable must not get the row at 0.
+        let failed = push_value(&mut ctx, Via::Bulk, &[0, i64::MAX], Some(3.0));
         ctx.write_memtables().await;
 
         let memtable = &ctx.version.memtables.list_memtables()[0];
