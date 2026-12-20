@@ -33,6 +33,7 @@ use crate::error::{
 };
 use crate::information_schema::{
     DatanodeInspectKind, DatanodeInspectRequest, InformationExtensionRef,
+    QueryOptionValueProviderRef,
 };
 use crate::kvbackend::KvBackendCatalogManager;
 use crate::system_schema::semantic_graph::EntityGraphProviderRef;
@@ -129,6 +130,18 @@ pub fn entity_graph_provider(
         .as_any()
         .downcast_ref::<KvBackendCatalogManager>()
         .and_then(|manager| manager.entity_graph_provider()))
+}
+
+/// Returns the `query.*` option resolver, or `None` before the frontend injects
+/// it; `information_schema.session_variables` then omits those options.
+pub fn query_option_value_provider(
+    catalog_manager: &Weak<dyn CatalogManager>,
+) -> Option<QueryOptionValueProviderRef> {
+    catalog_manager
+        .upgrade()?
+        .as_any()
+        .downcast_ref::<KvBackendCatalogManager>()?
+        .query_option_value_provider()
 }
 
 /// Try to get the `[InformationExtension]` from `[CatalogManager]` weak reference.
