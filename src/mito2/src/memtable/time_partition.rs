@@ -230,7 +230,7 @@ impl TimePartitions {
 
         Self {
             inner: Mutex::new(inner),
-            part_duration: part_duration.unwrap_or(INITIAL_TIME_WINDOW),
+            part_duration: whole_seconds(part_duration.unwrap_or(INITIAL_TIME_WINDOW)),
             metadata,
             builder,
             primary_key_codec,
@@ -518,7 +518,7 @@ impl TimePartitions {
     /// Forks latest partition and updates the partition duration if `part_duration` is Some.
     pub fn fork(&self, metadata: &RegionMetadataRef, part_duration: Option<Duration>) -> Self {
         // Fall back to the existing partition duration.
-        let part_duration = part_duration.unwrap_or(self.part_duration);
+        let part_duration = whole_seconds(part_duration.unwrap_or(self.part_duration));
 
         let mut inner = self.inner.lock().unwrap();
         let latest_part = inner
@@ -672,10 +672,8 @@ impl TimePartitions {
             .unwrap()
             .value()
             .div_euclid(part_duration_sec);
-        let bucket_num = (end_bucket - start_bucket + 1) as usize;
-
-        let num_timestamps = ts_array.len();
-        let missing = if bucket_num <= num_timestamps {
+        let num_timestamps = ts_array.len() as u64;
+        let missing = if end_bucket.abs_diff(start_bucket) < num_timestamps {
             (start_bucket..=end_bucket)
                 .filter_map(|start_sec| {
                     let Some(timestamp) = start_sec
@@ -825,6 +823,11 @@ impl TimePartitions {
     pub(crate) fn series_count(&self) -> usize {
         self.inner.lock().unwrap().series_count()
     }
+}
+
+/// Partitions start at whole seconds, so their duration is a whole number of seconds and at least one.
+fn whole_seconds(duration: Duration) -> Duration {
+    Duration::from_secs(duration.as_secs().max(1))
 }
 
 /// Computes the start timestamp of the partition for `ts`.
@@ -1216,12 +1219,37 @@ mod tests {
         });
         let metadata = Arc::new(builder.build().unwrap());
         let builder = Arc::new(TimeSeriesMemtableBuilder::default());
-        let partitions = TimePartitions::new(metadata, builder, 0, None);
-        let array: ArrayRef = Arc::new(TimestampSecondArray::from(vec![i64::MIN]));
-        let min = Timestamp::new_second(i64::MIN);
-        partitions
-            .find_partitions_by_time_range(&array, &[], min, min)
-            .unwrap_err();
+        let find = |part_duration: Option<Duration>, min: i64, max: i64| {
+            let partitions =
+                TimePartitions::new(metadata.clone(), builder.clone(), 0, part_duration);
+            let array: ArrayRef = Arc::new(TimestampSecondArray::from(vec![min, max]));
+            let (min, max) = (Timestamp::new_second(min), Timestamp::new_second(max));
+            let found = partitions.find_partitions_by_time_range(&array, &[], min, max);
+            found.map(|(_, missing)| missing)
+        };
+        find(None, i64::MIN, i64::MIN).unwrap_err();
+        // The number of partitions in between doesn't fit in an `i64`.
+        let expected = [i64::MIN, i64::MAX].map(Timestamp::new_second);
+        let second = Some(Duration::from_secs(1));
+        assert_eq!(expected.to_vec(), find(second, i64::MIN, i64::MAX).unwrap());
+    }
+
+    #[test]
+    fn test_part_duration_is_whole_seconds() {
+        let metadata = memtable_util::metadata_for_test();
+        let builder = Arc::new(BulkMemtableBuilder::default());
+        for (millis, expected) in [(0, 1), (500, 1), (1500, 1), (2000, 2)] {
+            let part_duration = Some(Duration::from_millis(millis));
+            let partitions =
+                TimePartitions::new(metadata.clone(), builder.clone(), 0, part_duration);
+            let kvs = memtable_util::build_key_values(&metadata, "a".into(), 0, &[1200, 2200], 0);
+            partitions.write(&kvs).unwrap();
+            assert_eq!(2, partitions.num_rows());
+            let forked = partitions.fork(&metadata, part_duration);
+            for partitions in [partitions, forked] {
+                assert_eq!(Duration::from_secs(expected), partitions.part_duration());
+            }
+        }
     }
 
     /// A single write installs the rows of each partition before it creates the next one.
