@@ -663,7 +663,12 @@ impl TimePartitions {
         let part_duration = self.part_duration_or_default();
         let timestamp_unit = self.metadata.time_index_type().unit();
 
-        let part_duration_sec = part_duration.as_secs() as i64;
+        let part_duration_sec = i64::try_from(part_duration.as_secs())
+            .ok()
+            .with_context(|| InvalidRequestSnafu {
+                region_id: self.metadata.region_id,
+                reason: format!("Time window out of range: {part_duration:?}"),
+            })?;
         // SAFETY: Timestamps won't overflow when converting to Second.
         let start_bucket = min
             .convert_to(TimeUnit::Second)
@@ -829,9 +834,9 @@ impl TimePartitions {
 }
 
 /// Returns the duration of the time partitions for a time window. They start at whole seconds, so it
-/// is a whole number of seconds and at least one. It also fits in an `i64`.
+/// is a whole number of seconds and at least one.
 pub(crate) fn whole_seconds(time_window: Duration) -> Duration {
-    Duration::from_secs(time_window.as_secs().clamp(1, i64::MAX as u64))
+    Duration::from_secs(time_window.as_secs().max(1))
 }
 
 /// Computes the start timestamp of the partition for `ts`.
@@ -1232,6 +1237,7 @@ mod tests {
             found.map(|(_, missing)| missing)
         };
         find(None, i64::MIN, i64::MIN).unwrap_err();
+        find(Some(Duration::MAX), 0, 2).unwrap_err();
         // The number of partitions in between doesn't fit in an `i64`.
         let expected = [i64::MIN, i64::MAX].map(Timestamp::new_second);
         let second = Some(Duration::from_secs(1));
@@ -1258,7 +1264,7 @@ mod tests {
         assert_eq!((1, 0), write(Duration::from_millis(1500)));
         assert_eq!((2, 0), write(Duration::from_secs(2)));
         // No time partition can be so long.
-        assert_eq!((i64::MAX as u64, 1), write(Duration::MAX));
+        assert_eq!((u64::MAX, 1), write(Duration::MAX));
     }
 
     /// A single write installs the rows of each partition before it creates the next one.
@@ -1276,7 +1282,7 @@ mod tests {
         assert_eq!(2, partitions.num_rows());
     }
 
-    /// The parts of a batch only enter the memtables once all rows have a partition.
+    /// A write of a batch installs none of its rows if one of them has no valid partition.
     #[test]
     fn test_failed_write_of_a_batch_leaves_an_empty_partition() {
         let metadata = memtable_util::metadata_for_test();

@@ -620,7 +620,7 @@ async fn convert_and_install(
     writes: Vec<Write>,
     in_order: bool,
 ) -> Vec<Option<Arc<Error>>> {
-    let mut errors = vec![None; writes.len()];
+    let num_writes = writes.len();
     let (positions, groups) = if let Some(num_rows) = rows_to_share(&writes, &metadata) {
         let mutable = mutable.clone();
         common_runtime::spawn_blocking_global(move || {
@@ -629,15 +629,18 @@ async fn convert_and_install(
         .await
         .unwrap()
     } else {
-        separate_groups(writes)
+        (None, separate_groups(writes))
     };
 
     let prepare = move |group| match group {
         Group::Mutations(group) => mutable.partitions().prepare_mutations(&group, &bulk_schema),
         Group::Bulk(part) => mutable.partitions().prepare_bulk(part),
     };
-    let install = |prepared: PreparedWrites| prepared.install().collect();
-    let results = prepare_and_install(groups, in_order, prepare, install).await;
+    let results = prepare_and_install(groups, in_order, prepare, PreparedWrites::install).await;
+    let Some(positions) = positions else {
+        return results;
+    };
+    let mut errors = vec![None; num_writes];
     for (position, err) in positions.into_iter().zip(results) {
         errors[position] = err;
     }
@@ -647,16 +650,16 @@ async fn convert_and_install(
 /// Calls `prepare` with each item concurrently and `install` with each outcome. If `in_order` is
 /// true, it installs in the order of the items, once all are ready. Returns the results in the order
 /// of the items.
-async fn prepare_and_install<T, P, R>(
+async fn prepare_and_install<T, P, I>(
     items: Vec<T>,
     in_order: bool,
     prepare: impl Fn(T) -> P + Clone + Send + 'static,
-    install: impl Fn(P) -> Vec<R> + Clone + Send + 'static,
-) -> Vec<R>
+    install: impl Fn(P) -> I + Clone + Send + 'static,
+) -> Vec<I::Item>
 where
     T: Send + 'static,
     P: Send + 'static,
-    R: Send + 'static,
+    I: IntoIterator<Item: Send> + 'static,
 {
     if in_order {
         let prepared = run_all(items, prepare).await;
@@ -666,8 +669,8 @@ where
         .await
         .unwrap()
     } else {
-        let results = run_all(items, move |item| install(prepare(item))).await;
-        results.into_iter().flatten().collect()
+        let write = move |item| install(prepare(item)).into_iter().collect::<Vec<_>>();
+        run_all(items, write).await.into_iter().flatten().collect()
     }
 }
 
@@ -740,19 +743,18 @@ fn rows_to_share(writes: &[Write], metadata: &RegionMetadataRef) -> Option<usize
     can_share.then_some(num_rows)
 }
 
-/// Returns the same as [group_writes] if no writes share a part.
-fn separate_groups(writes: Vec<Write>) -> (Vec<usize>, Vec<Group>) {
+/// Returns a group for each write in the same order.
+fn separate_groups(writes: Vec<Write>) -> Vec<Group> {
     let group = |write| match write {
         Write::Mutation(kvs) => Group::Mutations(vec![kvs]),
         Write::Bulk(part) => Group::Bulk(part),
     };
-    let positions = (0..writes.len()).collect();
-    (positions, writes.into_iter().map(group).collect())
+    writes.into_iter().map(group).collect()
 }
 
 /// Puts small mutations to the same time partition into one [Group::Mutations]. The small mutations
-/// have `small_rows` rows in total. Returns the positions of the grouped writes in `writes` and the
-/// groups.
+/// have `small_rows` rows in total. Returns the positions of the grouped writes in `writes`, or
+/// `None` if they keep their order, and the groups.
 ///
 /// Converting each mutation alone takes a task per mutation, and a memtable buffers the small parts
 /// and sorts their rows again.
@@ -763,7 +765,7 @@ fn group_writes(
     writes: Vec<Write>,
     small_rows: usize,
     partitions: &TimePartitions,
-) -> (Vec<usize>, Vec<Group>) {
+) -> (Option<Vec<usize>>, Vec<Group>) {
     let partition_start = |write: &Write| match write {
         Write::Mutation(kvs) => partitions.partition_start(kvs),
         Write::Bulk(part) => partitions.bulk_partition_start(part),
@@ -774,7 +776,7 @@ fn group_writes(
         .map(partition_start)
         .collect::<Option<Vec<_>>>()
     else {
-        return separate_groups(writes);
+        return (None, separate_groups(writes));
     };
     let mut writes = starts
         .into_iter()
@@ -813,7 +815,7 @@ fn group_writes(
             open = Some((start, num_rows, num_bytes));
         }
     }
-    (positions, groups)
+    (Some(positions), groups)
 }
 
 /// Estimates the size of a mutation from up to 8 of its rows, as one task does this for the whole
@@ -1770,7 +1772,12 @@ mod tests {
             let prepare = move |item| {
                 let next = || rx.lock().unwrap().recv_timeout(wait).ok();
                 let others = std::iter::from_fn(next).take(if item == 1 { 2 } else { 0 });
-                (item, others.count())
+                let others = others.count();
+                if item == 1 {
+                    // Gives the tasks of the others time to complete.
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                (item, others)
             };
             let install = move |(item, others)| {
                 tx.send(item).unwrap();
@@ -1784,6 +1791,28 @@ mod tests {
                 expected,
                 installed.lock().unwrap().try_iter().collect::<Vec<_>>()
             );
+        }
+    }
+
+    /// A panic while a write is converted shows whether the part of another one waited for it.
+    #[tokio::test]
+    async fn test_last_non_null_parts_wait_for_the_others() {
+        for (mode, expected) in [(MergeMode::LastRow, 2), (MergeMode::LastNonNull, 1)] {
+            let region = new_last_non_null_region();
+            let mut ctx = new_write_ctx(&region);
+            let _waiter = push_value(&mut ctx, Via::Wal, &[0], Some(0.0));
+            ctx.write_memtables().await;
+
+            let mut ctx = new_write_ctx(&region);
+            Arc::make_mut(&mut ctx.version).options.merge_mode = Some(mode);
+            let _first = push_value(&mut ctx, Via::Bulk, &[0], Some(1.0));
+            let _second = push_value(&mut ctx, Via::Wal, &[0], Some(2.0));
+            let rows = ctx.wal_entry.mutations[0].rows.as_mut().unwrap();
+            rows.rows[0].values.clear();
+            let write = tokio::spawn(async move { ctx.write_memtables().await });
+            assert!(write.await.unwrap_err().is_panic());
+            let memtables = region.current().version.memtables.list_memtables();
+            assert_eq!(expected, memtables[0].stats().num_rows(), "{mode:?}");
         }
     }
 
@@ -1960,11 +1989,14 @@ mod tests {
     fn groups(metadata: &RegionMetadataRef, writes: Vec<Write>) -> Vec<Vec<usize>> {
         let builder = Arc::new(MergingMemtableBuilder);
         let partitions = TimePartitions::new(metadata.clone(), builder, 0, None);
+        let num_writes = writes.len();
         let (positions, groups) = match rows_to_share(&writes, metadata) {
             Some(num_rows) => group_writes(writes, num_rows, &partitions),
-            None => separate_groups(writes),
+            None => (None, separate_groups(writes)),
         };
-        let mut positions = positions.into_iter();
+        let mut positions = positions
+            .unwrap_or_else(|| (0..num_writes).collect())
+            .into_iter();
         let groups = groups.iter().map(|group| match group {
             Group::Mutations(group) => positions.by_ref().take(group.len()).collect(),
             Group::Bulk(_) => positions.by_ref().take(1).collect(),
