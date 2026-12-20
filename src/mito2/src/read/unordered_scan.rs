@@ -35,6 +35,7 @@ use store_api::region_engine::{
 
 use crate::error::{PartitionOutOfRangeSnafu, Result};
 use crate::read::pruner::{PartitionPruner, Pruner};
+use crate::read::read_ahead::read_ahead_enabled;
 #[cfg(test)]
 use crate::read::scan_region::ScanInput;
 use crate::read::scan_region::StreamContext;
@@ -48,7 +49,22 @@ use crate::read::{ScannerMetrics, scan_util};
 /// Scans a region without providing any output ordering guarantee.
 ///
 /// Only an append only table should use this scanner.
+///
+/// Batches from different sources in one scan don't share a schema. Memtable batches
+/// keep the full flat layout, ending with the time index, `__primary_key`,
+/// `__sequence`, and `__op_type`. With [ScanInput::skip_fixed_columns] set, SST batches
+/// of flat files with dense primary keys that need no schema compatibility hold only
+/// the projected columns; other SST batches keep the full layout, and
+/// `FlatReadFormat::has_fixed_columns` tells which. The projected columns keep their
+/// positions in both, and
+/// [FlatProjectionMapper](crate::read::flat_projection::FlatProjectionMapper) gives every
+/// batch the same output schema, so stages before it must not read the trailing columns
+/// by position. `MitoEngine::scan_batch` keeps the full layout through
+/// `ScanRegion::keep_fixed_columns`.
 pub struct UnorderedScan {
+    /// Whether `prepare` replaced the ranges with ones that are not a regrouping of the
+    /// ranges the scanner was built with. Once set it stays set.
+    ranges_narrowed: bool,
     /// Properties of the scanner.
     properties: ScannerProperties,
     /// Context of streams.
@@ -63,13 +79,7 @@ impl UnorderedScan {
     /// Creates a new [UnorderedScan].
     pub(crate) fn new(stream_ctx: StreamContext) -> Self {
         let input = &stream_ctx.input;
-        let mut properties = ScannerProperties::default()
-            .with_append_mode(input.append_mode)
-            .with_total_rows(input.total_rows())
-            .with_total_rows_is_exact(input.append_mode && input.total_rows_is_exact());
-        if let Some(counters) = input.query_stat_counters.clone() {
-            properties.set_query_stat_counters(counters);
-        }
+        let mut properties = input.scanner_properties();
         let stream_ctx = Arc::new(stream_ctx);
         properties.partitions = vec![stream_ctx.partition_ranges()];
 
@@ -78,6 +88,7 @@ impl UnorderedScan {
         let pruner = Arc::new(Pruner::new(stream_ctx.clone(), num_workers));
 
         Self {
+            ranges_narrowed: false,
             properties,
             stream_ctx,
             pruner,
@@ -273,7 +284,11 @@ impl UnorderedScan {
         // then the ref count won't be decremented.
         // This is a rare case and keeping all remaining entries still uses less memory than a per partition cache.
         pruner.add_partition_ranges(&part_ranges);
-        let partition_pruner = Arc::new(PartitionPruner::new(pruner, &part_ranges));
+        let mut partition_pruner = PartitionPruner::new(pruner, &part_ranges);
+        if read_ahead_enabled(&stream_ctx.input) {
+            partition_pruner = partition_pruner.with_read_ahead(true);
+        }
+        let partition_pruner = Arc::new(partition_pruner);
 
         let stream = try_stream! {
             part_metrics.on_first_poll();
@@ -335,7 +350,7 @@ impl RegionScanner for UnorderedScan {
     }
 
     fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
-        self.properties.prepare(request);
+        self.ranges_narrowed |= !self.properties.prepare(request);
 
         Ok(())
     }
@@ -360,14 +375,29 @@ impl RegionScanner for UnorderedScan {
         predicate.is_some()
     }
 
+    fn time_range_fingerprints(
+        &self,
+        ranges: &[(common_time::Timestamp, common_time::Timestamp)],
+    ) -> Vec<store_api::region_engine::TimeRangeRows> {
+        if self.ranges_narrowed {
+            return vec![store_api::region_engine::TimeRangeRows::Unknown; ranges.len()];
+        }
+        self.stream_ctx.time_range_fingerprints(ranges)
+    }
+
     fn add_dyn_filter_to_predicate(
         &mut self,
         filter_exprs: Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>,
     ) -> Vec<bool> {
-        self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs)
+        let matched = self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs);
+        if matched.iter().copied().any(std::convert::identity) {
+            self.properties.mask_for_dyn_filters();
+        }
+        matched
     }
 
     fn reset_state(&mut self) {
+        self.properties.clear_dyn_filters_mask();
         self.stream_ctx.input.predicate.clear_dyn_filters();
         let num_workers = common_stat::get_total_cpu_cores().max(1);
         self.pruner = Arc::new(Pruner::new(self.stream_ctx.clone(), num_workers));
@@ -389,20 +419,8 @@ impl RegionScanner for UnorderedScan {
 
 impl DisplayAs for UnorderedScan {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(
-            f,
-            "UnorderedScan: region={}, ",
-            self.stream_ctx.input.mapper.metadata().region_id
-        )?;
-        match t {
-            DisplayFormatType::Default | DisplayFormatType::TreeRender => {
-                self.stream_ctx.format_for_explain(false, f)
-            }
-            DisplayFormatType::Verbose => {
-                self.stream_ctx.format_for_explain(true, f)?;
-                self.metrics_list.format_verbose_metrics(f)
-            }
-        }
+        self.stream_ctx
+            .format_scan(self, &self.metrics_list, None, t, f)
     }
 }
 

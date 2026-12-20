@@ -12,9 +12,15 @@ on:
 
 name: Build API docs
 
+# Least-privilege default for every job; jobs that need more grant it explicitly.
+permissions:
+  contents: read
+
 jobs:
   apidoc:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # github-pages-deploy-action pushes to gh-pages with GITHUB_TOKEN.
     steps:
     - uses: actions/checkout@v4
       with:

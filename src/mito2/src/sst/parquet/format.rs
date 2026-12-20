@@ -230,7 +230,7 @@ pub(crate) fn column_null_counts(
 /// Maps a scalar root to its physical leaf. Nested roots have no root-level
 /// statistics, even with one leaf: child null counts do not describe parents.
 /// All row groups of a file share the same schema.
-fn scalar_leaf_index(schema: &SchemaDescriptor, root_index: usize) -> Option<usize> {
+pub(crate) fn scalar_leaf_index(schema: &SchemaDescriptor, root_index: usize) -> Option<usize> {
     if !schema
         .root_schema()
         .get_fields()
@@ -628,6 +628,27 @@ pub(crate) struct FormatProjection {
 }
 
 impl FormatProjection {
+    /// Drops the time index and internal columns appended after the projected
+    /// columns, so batches hold only the projected columns. Returns false and keeps
+    /// them if the projection includes the time index.
+    pub(crate) fn drop_fixed_columns(&mut self) -> bool {
+        let num_read = self.parquet_read_cols.columns().len();
+        let Some(num_projected) = num_read.checked_sub(FIXED_POS_COLUMN_NUM) else {
+            return false;
+        };
+        if self
+            .column_id_to_projected_index
+            .values()
+            .any(|index| *index >= num_projected)
+        {
+            return false;
+        }
+        self.parquet_read_cols = ParquetReadColumns::from_deduped(
+            self.parquet_read_cols.columns()[..num_projected].to_vec(),
+        );
+        true
+    }
+
     /// Computes the projection.
     ///
     /// `id_to_index` is a mapping from column id to the index of the column in the SST.
@@ -855,8 +876,11 @@ pub(crate) fn parquet_row_group_time_range(
         }
     };
 
-    debug_assert!(min >= file_meta.time_range.0.value() && min <= file_meta.time_range.1.value());
-    debug_assert!(max >= file_meta.time_range.0.value() && max <= file_meta.time_range.1.value());
+    // The cached footer may have come from an offline replacement whose
+    // current statistics do not fit the old manifest bounds.
+    if min > max || min < file_meta.time_range.0.value() || max > file_meta.time_range.1.value() {
+        return None;
+    }
     let unit = file_meta.time_range.0.unit();
 
     Some((Timestamp::new(min, unit), Timestamp::new(max, unit)))

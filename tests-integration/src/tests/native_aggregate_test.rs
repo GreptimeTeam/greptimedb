@@ -29,13 +29,13 @@
 //! neither run is the other's oracle.
 //!
 //! The native run plans two trees, and both are checked in the plans the engines really executed.
-//! Both halves of the split live in the frontend one: the Partial `FusedSeriesExec` reads the
-//! regions' raw frames through a `SeriesRepartitionExec` that routes whole series by their stored key
-//! out to the four partitions the execution was asked for - or, for a per-series segment the
-//! analyzer accepts instead, the region's `SeriesScanExec` itself, which is already that wide - and
-//! the Final `FusedSeriesExec` above it reads that state through a second `SeriesRepartitionExec`
-//! that gathers each group's contributions where they are folded. The raw `SeriesScanExec` behind the
-//! producer's merge is in the separately captured region physical plan. The fused node publishes the
+//! A splittable aggregate runs its Partial `FusedSeriesExec` in the region tree, beside the
+//! region's `SeriesScanExec`, which is already as wide as the four partitions the execution was
+//! asked for; the Final `FusedSeriesExec` in the frontend tree reads that state through the
+//! `MergeScanExec`, routed by a `SeriesRepartitionExec` that gathers each group's contributions
+//! where they are folded, or directly when one owner folds everything. A producer the analyzer keeps
+//! above the regions instead reads the regions' raw frames through a `SeriesRepartitionExec` that
+//! routes whole series by their stored key, and its Final reads it in the same frontend tree. The fused node publishes the
 //! values it folded from them; the metric is read after the result stream was drained, the only point
 //! at which it is complete. Both trees are checked independently through [`PhysicalPlanWrapper`],
 //! which both query engines install, so what is checked is the plan that ran rather than a re-plan
@@ -252,10 +252,10 @@ impl PhysicalPlanWrapper for NativePlanObserver {
     }
 }
 
-/// The native nodes one query's captured plans hold: Partial producers and Final merges. Both halves
-/// of a split aggregate are planned in the frontend tree above the region boundary, so a Final reads
-/// the Partial producer itself through its own state router; [`assert_finalize_routes_partial_state`]
-/// matches the two by identity, and the producer's typed state-frame schema is checked separately.
+/// The native nodes one query's captured plans hold, from the frontend and the region trees: Partial
+/// producers and Final merges. [`assert_finalize_routes_partial_state`] matches a Final to a
+/// producer in its own tree by identity, and to a producer on the regions by the state-frame schema
+/// the merge scan delivers.
 #[derive(Default)]
 struct NativeCapture {
     fused: Vec<Arc<dyn ExecutionPlan>>,
@@ -1629,16 +1629,16 @@ fn through_cooperative(node: &Arc<dyn ExecutionPlan>) -> &Arc<dyn ExecutionPlan>
     }
 }
 
-/// Asserts the frontend Final folds the Partial producer's state through its own state router.
+/// Asserts the frontend Final folds the Partial producer's state.
 ///
 /// A split aggregate exports one `Partial` state per group per owner, and the `Final` half finishes
 /// every group's contributions where they meet, so the Final's physical planning routes its state
 /// input: to a single owner when it folds one group or one histogram's bounds
-/// (`histogram_quantile` over a `le`-only grouping), and out to the session's width otherwise. Both
-/// halves of the split are planned in the frontend, and the region boundary is planned under the
-/// producer, so the Final's router reads the captured Partial producer itself - not a region merge
-/// scan - and the producer keeps the width its raw-frame router gave it. The router re-declares the
-/// Partial state frame and routes canonical labels, never raw keys.
+/// (`histogram_quantile` over a `le`-only grouping), and out to the session's width otherwise. The
+/// router re-declares the Partial state frame and routes canonical labels, never raw keys. It reads
+/// the producer itself when both halves are in the frontend tree, and the region `MergeScanExec`
+/// when the producer runs on the regions; a single-partition merge scan already has one owner and
+/// needs no router.
 /// Whether `node` reads the series scan itself: its only input is the region-local scan or the
 /// raw-frame router that widens it to the owner width.
 ///
@@ -1806,33 +1806,50 @@ fn assert_finalize_routes_partial_state(
         "{context}: Final node must have one input:\n{plan}"
     );
     let input = through_cooperative(children[0]);
-    assert!(
-        input.is::<SeriesRepartitionExec>(),
-        "{context}: the {stage} Final must route the Partial state through `SeriesRepartitionExec`, \
-         got `{}`:\n{plan}",
-        input.name()
-    );
-    let repartition = input
-        .downcast_ref::<SeriesRepartitionExec>()
-        .expect("the Final's input is a SeriesRepartitionExec");
-    assert_eq!(
-        owners,
-        repartition.outputs(),
-        "{context}: the {stage} Final's state router must publish {owners} owner(s):\n{plan}"
-    );
-    assert_eq!(
-        owners,
-        input.properties().output_partitioning().partition_count(),
-        "{context}: the {stage} Final's state router must declare {owners} partition(s):\n{plan}"
-    );
-    assert!(
-        matches!(
-            repartition.routing_policy(),
-            SeriesRouting::CanonicalLabels | SeriesRouting::CanonicalLabelsExcept(_)
+    // A distributed plan runs the Partial on the regions, so the state arrives through
+    // `MergeScanExec`; with one region its single partition already has one owner.
+    let (repartition, routed) = match input.downcast_ref::<SeriesRepartitionExec>() {
+        Some(repartition) => {
+            let routed = repartition.children();
+            assert_eq!(
+                1,
+                routed.len(),
+                "{context}: the state router must have one input:\n{plan}"
+            );
+            (Some(repartition), through_cooperative(routed[0]))
+        }
+        None => (None, input),
+    };
+    match repartition {
+        Some(repartition) => {
+            assert_eq!(
+                owners,
+                repartition.outputs(),
+                "{context}: the {stage} Final's state router must publish {owners} owner(s):\n{plan}"
+            );
+            assert_eq!(
+                owners,
+                input.properties().output_partitioning().partition_count(),
+                "{context}: the {stage} Final's state router must declare {owners} partition(s):\n{plan}"
+            );
+            assert!(
+                matches!(
+                    repartition.routing_policy(),
+                    SeriesRouting::CanonicalLabels | SeriesRouting::CanonicalLabelsExcept(_)
+                ),
+                "{context}: aggregate state must be routed by canonical labels, got {:?}:\n{plan}",
+                repartition.routing_policy()
+            );
+        }
+        None => assert!(
+            routed.is::<MergeScanExec>()
+                && expect_single_owner
+                && routed.properties().output_partitioning().partition_count() == 1,
+            "{context}: the {stage} Final must route the Partial state through \
+             `SeriesRepartitionExec`, got `{}`:\n{plan}",
+            routed.name()
         ),
-        "{context}: aggregate state must be routed by canonical labels, got {:?}:\n{plan}",
-        repartition.routing_policy()
-    );
+    }
     assert_eq!(
         owners,
         finalize
@@ -1841,34 +1858,41 @@ fn assert_finalize_routes_partial_state(
             .partition_count(),
         "{context}: the {stage} Final must have {owners} partition(s):\n{plan}"
     );
-    let routed = repartition.children();
-    assert_eq!(
-        1,
-        routed.len(),
-        "{context}: the state router must have one input:\n{plan}"
-    );
-    let partial = through_cooperative(routed[0]);
-    assert!(
-        partial.is::<FusedSeriesExec>(),
-        "{context}: the {stage} Final's state router must read the Partial producer itself, got \
-         `{}`:\n{plan}",
-        partial.name()
-    );
-    assert!(
-        Arc::ptr_eq(partial, producer),
-        "{context}: the {stage} Final must fold the captured Partial producer, not a node from \
-         another tree:\n{plan}"
-    );
+    if routed.is::<MergeScanExec>() {
+        assert_eq!(
+            producer.schema(),
+            routed.schema(),
+            "{context}: the merge scan must deliver the region's Partial state-frame schema:\n{plan}"
+        );
+    } else {
+        assert!(
+            routed.is::<FusedSeriesExec>(),
+            "{context}: the {stage} Final's state router must read the Partial producer itself, \
+             got `{}`:\n{plan}",
+            routed.name()
+        );
+        assert!(
+            Arc::ptr_eq(routed, producer),
+            "{context}: the {stage} Final must fold the captured Partial producer, not a node \
+             from another tree:\n{plan}"
+        );
+    }
     assert_eq!(
         SCAN_PARTITIONS,
-        partial.properties().output_partitioning().partition_count(),
+        producer
+            .properties()
+            .output_partitioning()
+            .partition_count(),
         "{context}: the Partial producer must fold on the {SCAN_PARTITIONS} scan partitions:\n{plan}"
     );
-    assert_eq!(
-        producer.schema(),
-        repartition.schema(),
-        "{context}: the state router must preserve the Partial state-frame schema:\n{plan}"
-    );
+
+    if let Some(repartition) = repartition {
+        assert_eq!(
+            producer.schema(),
+            repartition.schema(),
+            "{context}: the state router must preserve the Partial state-frame schema:\n{plan}"
+        );
+    }
 
     let producer_schema = producer.schema();
     let producer_plan = NodeDisplay(producer.as_ref()).to_string();
@@ -1997,7 +2021,11 @@ async fn check_split_case(
     }
 }
 
-/// Checks a split across two independently scanned sources.
+/// Checks two independently scanned sources whose aggregates each split across their region
+/// boundary.
+///
+/// Each operand runs its own `Partial` producer on its source's regions and finishes in its own
+/// frontend `Final`, and the frontend binary divides the two finished answers.
 async fn check_two_source_segregation(
     instance: &Arc<Instance>,
     observer: &NativePlanObserver,
@@ -2044,97 +2072,241 @@ async fn check_two_source_segregation(
     assert_eq!(
         2,
         parent_plan.children().len(),
-        "`{query}`: frontend fused parent must have two source segments:\n{parent_display}"
+        "`{query}`: the frontend fused parent must divide the two operands:\n{parent_display}"
     );
-    // The parent joins the two sources' answers by label, and each answer is a chain of fused
-    // pieces: the piece that reads that source's scan, plus whatever the canonical pass put between
-    // it and the parent (#10412 collects the metadata drop a nullable key cannot prove). How many
-    // pieces a chain has is the placement's decision, so what is pinned is what cannot vary: the
-    // parent joins two *different* sources, and each source is read by one piece.
+    // Each operand is its own split aggregate: the parent divides two finished answers, and each
+    // answer is the `Final` fold over that source's `Partial` state.
     let parent_tree = own_tree(parent_plan);
+    assert!(
+        parent_tree.contains("Binary: /"),
+        "`{query}`: the fused parent must divide the two operand answers:\n{parent_tree}"
+    );
     for (index, source) in [0usize, 1].into_iter().enumerate() {
         assert!(
             parent_tree.contains(&format!("Input: evaluated samples source={source}")),
             "`{query}`: operand {index} must be its own source's answer:\n{parent_tree}"
         );
     }
-    // Each operand is compiled as its own native tree, and a tree numbers its sources from zero, so
-    // a reader's text cannot say which operand it belongs to - its chain can. What is pinned is that
-    // every operand's scan is read by exactly one piece, which is one reader per operand the parent
-    // names above.
-    let readers: Vec<&Arc<dyn ExecutionPlan>> = capture
+    // Each operand is compiled as its own native tree, so a tree numbers its source from zero and
+    // cannot say which operand it belongs to; what pins the split is that each operand's scan is
+    // read by exactly one `Partial` producer, and its fold names the subtree it folds.
+    let producers: Vec<Arc<dyn ExecutionPlan>> = capture
         .fused
         .iter()
         .filter(|node| reads_raw_scan(node))
+        .cloned()
         .collect();
     assert_eq!(
         2,
-        readers.len(),
-        "`{query}`: each operand is read by one piece, but {} do; plans: {:#?}",
-        readers.len(),
+        producers.len(),
+        "`{query}`: each operand must run one Partial producer over its own source, but {} do; \
+         plans: {:#?}",
+        producers.len(),
         capture.fused.iter().map(own_tree).collect::<Vec<_>>()
     );
-    assert!(
-        capture.finalize.is_empty(),
-        "`{query}`: two-source native execution must not create a frontend merge; parent:\n{parent_display}"
-    );
-    // The figures belong to the piece that reads each source: that is the piece whose tree folds the
-    // series the scan returned, whatever sits between it and the parent.
-    let segments: Vec<&Arc<dyn ExecutionPlan>> = readers;
+    let producer_trees: Vec<String> = producers.iter().map(own_tree).collect();
+    let counter_index = producer_trees
+        .iter()
+        .position(|tree| {
+            tree.contains("Aggregate: sum by [] partial")
+                && tree.contains("Window: rate [300000ms]")
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "`{query}`: the counter operand must fold rate in a `sum by []` Partial; \
+                 producers: {producer_trees:#?}"
+            )
+        });
+    let gauge_index = producer_trees
+        .iter()
+        .enumerate()
+        .find(|(index, tree)| {
+            *index != counter_index
+                && tree.contains("Aggregate: sum by [] partial")
+                && !tree.contains("Window: rate")
+        })
+        .map(|(index, _)| index)
+        .unwrap_or_else(|| {
+            panic!(
+                "`{query}`: the gauge operand must fold its source in a `sum by []` Partial; \
+                 producers: {producer_trees:#?}"
+            )
+        });
     assert_eq!(
         2,
-        segments.len(),
-        "`{query}`: expected one reader per source; parent:\n{parent_display}"
+        capture.finalize.len(),
+        "`{query}`: each source's Partial state must finish in its own frontend Final, but the \
+         plans that ran held {} fused producers and {} frontend merges; finals: {:#?}",
+        capture.fused.len(),
+        capture.finalize.len(),
+        capture.finalize.iter().map(own_tree).collect::<Vec<_>>()
     );
-    let mut vectors = Vec::with_capacity(segments.len());
-    for (index, segment) in segments.iter().enumerate() {
+    // An operand may reach the division directly or through one unary `SeriesRepartitionExec`
+    // wrapping its Final.
+    let parent_children: Vec<Arc<dyn ExecutionPlan>> = parent_plan
+        .children()
+        .into_iter()
+        .map(|child| {
+            let child = through_cooperative(child);
+            let wrapped = child.children();
+            if child.is::<SeriesRepartitionExec>() && wrapped.len() == 1 {
+                Arc::clone(through_cooperative(wrapped[0]))
+            } else {
+                Arc::clone(child)
+            }
+        })
+        .collect();
+    assert_eq!(
+        2,
+        parent_children.len(),
+        "`{query}`: the fused parent must divide two operands:\n{parent_display}"
+    );
+    assert!(
+        !Arc::ptr_eq(&parent_children[0], &parent_children[1]),
+        "`{query}`: the two operands must be distinct Finals:\n{parent_display}"
+    );
+    for (index, child) in parent_children.iter().enumerate() {
+        assert!(
+            capture
+                .finalize
+                .iter()
+                .any(|finalize| Arc::ptr_eq(finalize, child)),
+            "`{query}`: operand {index} must be one of the two frontend Finals; parent:\n\
+             {parent_display}"
+        );
+    }
+    let mut merge_scans: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(parent_children.len());
+    for (index, (name, producer_index)) in [("counter", counter_index), ("gauge", gauge_index)]
+        .into_iter()
+        .enumerate()
+    {
+        let finalize = &parent_children[index];
+        let producer = &producers[producer_index];
+        let final_tree = own_tree(finalize);
+        assert!(
+            finalize.downcast_ref::<FusedSeriesExec>().is_some()
+                && final_tree.contains("Aggregate: sum by [] final")
+                && final_tree.contains("Input: aggregate state"),
+            "`{query}`: operand {index} (`{name}`) must finish its source's Partial state in its \
+             own `sum by []` Final before the division; its tree:\n{final_tree}"
+        );
+        assert_finalize_routes_partial_state(
+            finalize,
+            producer,
+            true,
+            &format!("native `{query}` {name} Final"),
+        );
+        let final_values = fused_node_metric_per_partition(
+            finalize,
+            ROOT_OUTPUT_VALUES_METRIC,
+            &format!("native `{query}` {name} Final"),
+        );
+        common_telemetry::info!(
+            "`{query}` {name} Final per-partition `{ROOT_OUTPUT_VALUES_METRIC}` counts: \
+             {final_values:?}"
+        );
         assert_eq!(
             1,
-            segment.children().len(),
-            "`{query}`: the piece the parent reads must have one input; its tree:\n{}",
-            own_tree(segment)
+            final_values.iter().flatten().sum::<usize>(),
+            "`{query}`: the {name} Final must answer its source's one sum value before the \
+             division; its tree:\n{final_tree}"
         );
-        let readers = fused_pieces_below(segment)
+        let children = finalize.children();
+        assert_eq!(
+            1,
+            children.len(),
+            "`{query}`: the {name} Final must read one state input; its tree:\n{final_tree}"
+        );
+        let merge = Arc::clone(through_cooperative(children[0]));
+        assert!(
+            merge.as_ref().downcast_ref::<MergeScanExec>().is_some(),
+            "`{query}`: the {name} Final must read its region's state through a \
+             `MergeScanExec`, got `{}`:\n{}",
+            merge.name(),
+            displayable(merge.as_ref()).indent(false)
+        );
+        for previous in &merge_scans {
+            assert!(
+                !Arc::ptr_eq(previous, &merge),
+                "`{query}`: each operand's Final must read its own source's MergeScanExec; \
+                 parent:\n{parent_display}"
+            );
+        }
+        merge_scans.push(merge);
+    }
+    // Each `Partial` producer folds the five series its own source's scan reads: its root
+    // `input_samples` counts one evaluated position per series, which pins every series before the
+    // state is exported. Its root `output_values` counts the state series each owner published, not
+    // series contributions: an ungrouped `sum` publishes one state series on every owner the
+    // router handed series to, so an owner publishes state exactly when it folds samples.
+    let mut input_vectors = Vec::with_capacity(producers.len());
+    let mut output_vectors = Vec::with_capacity(producers.len());
+    for (index, producer) in producers.iter().enumerate() {
+        assert_eq!(
+            1,
+            producer.children().len(),
+            "`{query}`: producer {index} must have one input; its tree:\n{}",
+            own_tree(producer)
+        );
+        let readers = fused_pieces_below(producer)
             .into_iter()
             .filter(|node| reads_raw_scan(node))
             .collect::<Vec<_>>();
         assert_eq!(
             1,
             readers.len(),
-            "`{query}`: source {index} reads its own scan through one piece"
+            "`{query}`: producer {index} reads its own scan through one piece"
         );
-        assert_fused_reads_raw_source(readers[0], &format!("native `{query}` segment {index}"));
-        vectors.push(fused_node_metric_per_partition(
-            segment,
+        assert_fused_reads_raw_source(readers[0], &format!("native `{query}` producer {index}"));
+        input_vectors.push(fused_node_metric_per_partition(
+            producer,
+            ROOT_INPUT_SAMPLES_METRIC,
+            &format!("native `{query}` producer {index}"),
+        ));
+        output_vectors.push(fused_node_metric_per_partition(
+            producer,
             ROOT_OUTPUT_VALUES_METRIC,
-            &format!("native `{query}` segment {index}"),
+            &format!("native `{query}` producer {index}"),
         ));
     }
     common_telemetry::info!(
-        "`{query}` segmented native per-partition `{ROOT_OUTPUT_VALUES_METRIC}` counts: \
-         {vectors:?}"
+        "`{query}` native per-partition `{ROOT_INPUT_SAMPLES_METRIC}` counts: {input_vectors:?}; \
+         Partial `{ROOT_OUTPUT_VALUES_METRIC}` counts: {output_vectors:?}"
     );
-    for (index, values) in vectors.iter().enumerate() {
-        let plan = displayable(segments[index].as_ref())
+    for (index, (input_samples, output_values)) in
+        input_vectors.iter().zip(&output_vectors).enumerate()
+    {
+        let plan = displayable(producers[index].as_ref())
             .indent(false)
             .to_string();
-        if values.iter().all(Option::is_none) {
+        if output_values.iter().all(Option::is_none) {
             panic!(
-                "`{query}`: segment {index} does not publish `{ROOT_OUTPUT_VALUES_METRIC}`; \
-                 both segment vectors: {vectors:?}; parent plan:\n{parent_display}; segment plan:\n{plan}"
+                "`{query}`: producer {index} does not publish `{ROOT_OUTPUT_VALUES_METRIC}`; \
+                 both output vectors: {output_vectors:?}; parent plan:\n{parent_display}; \
+                 producer plan:\n{plan}"
             );
         }
-        // What each owner folds is the placement's decision: a region-local segment keeps the
-        // region scan's partitions, while a frontend one is spread by the raw-key router over the
-        // target width, so the same series can leave an owner empty. The total is what the fixture
-        // fixes - both fixture tables hold the same five series, and a segment answers one value per
-        // series of its source - so that is asserted instead of the spread.
         assert_eq!(
             COUNTER_SERIES.len(),
-            values.iter().flatten().sum::<usize>(),
-            "`{query}`: segment {index} must answer one value per series of its source; both \
-             segment vectors: {vectors:?}; parent plan:\n{parent_display}; segment plan:\n{plan}"
+            input_samples.iter().flatten().sum::<usize>(),
+            "`{query}`: producer {index} must consume one sample position per series of its \
+             source; input samples: {input_vectors:?}; output values: {output_vectors:?}; \
+             parent plan:\n{parent_display}; producer plan:\n{plan}"
         );
+        assert!(
+            output_values.iter().flatten().sum::<usize>() > 0,
+            "`{query}`: producer {index} must publish the aggregate state it folded; output \
+             values: {output_vectors:?}; producer plan:\n{plan}"
+        );
+        for (partition, output) in output_values.iter().enumerate() {
+            assert_eq!(
+                output.is_some_and(|values| values > 0),
+                input_samples[partition].is_some_and(|samples| samples > 0),
+                "`{query}`: producer {index} owner {partition} must publish aggregate state \
+                 exactly when it folds samples; output values: {output_vectors:?}; input samples: \
+                 {input_vectors:?}; producer plan:\n{plan}"
+            );
+        }
     }
 }
 
@@ -2490,70 +2662,50 @@ async fn native_aggregate_topk_over_global_partitions() {
     expected.sort_by(|a, b| (a.ts_millis, &a.labels).cmp(&(b.ts_millis, &b.labels)));
     assert_native_schema(&native, &expression_name(&promql), &expected, &sql);
     assert_rows(&native.rows, &expected, &format!("expected `{sql}`"));
-    // `topk` above a global aggregate is not split, so the scan side answers the rate it reads and
-    // the ranking runs above the merged groups. The route lays that out as fused pieces, and the
-    // metadata drop each of them performs is judged by its labels alone: nothing is collected
-    // between the fold and the ranking, so those two are one piece rather than a chain of three.
-    // Each piece is classified by what it reads and by its own tree, never by a rendered plan's text
-    // (that text includes the pieces below it, so an ancestor would look like the scan reader).
-    let producers: Vec<_> = capture
-        .fused
-        .iter()
-        .filter(|node| reads_raw_scan(node))
-        .collect();
-    assert_eq!(
-        1,
-        producers.len(),
-        "one piece reads the scan; fused pieces:\n{}",
-        capture
-            .fused
-            .iter()
-            .map(own_tree)
-            .collect::<Vec<_>>()
-            .join("\n=====\n")
+    // The ranking runs once above the `Final` fold: the `k` largest of a union are the `k` largest
+    // of each part's `k` largest, so the split answers what the legacy plan computes.
+    let context = format!("native `{sql}`");
+    let shape = native_shape(&capture, &context);
+    let producer = shape.producer;
+    let finalize = shape
+        .finalize
+        .unwrap_or_else(|| panic!("{context}: `topk` above the fold must run over merged state"));
+    let producer_tree = own_tree(producer);
+    assert!(
+        reads_raw_scan(producer) && producer_tree.contains("Aggregate: sum by [hostname] partial"),
+        "{context}: the split's producer must fold the series it reads into Partial state:\n\
+         {producer_tree}"
     );
-    for producer in &producers {
-        assert!(
-            !own_tree(producer).to_ascii_lowercase().contains("topk"),
-            "the ranking is not part of the piece that reads the scan:\n{}",
-            own_tree(producer)
-        );
-    }
+    assert!(
+        !producer_tree.to_ascii_lowercase().contains("topk"),
+        "{context}: the ranking is not part of the piece that reads the scan:\n{producer_tree}"
+    );
+    let finalize_tree = own_tree(finalize);
+    assert!(
+        finalize_tree.contains("Vector: topk 10 by []")
+            && finalize_tree.contains("Aggregate: sum by [hostname] final")
+            && finalize_tree.contains("Input: aggregate state"),
+        "{context}: the ranking must run once above the fold of the merged state:\n{finalize_tree}"
+    );
     let ranked: Vec<_> = capture
         .fused
         .iter()
         .chain(capture.finalize.iter())
         .filter(|node| own_tree(node).to_ascii_lowercase().contains("topk"))
         .collect();
-    assert_eq!(1, ranked.len(), "topk runs once, above the merged groups");
-    let ranked_text = own_tree(ranked[0]);
-    assert!(
-        ranked_text.contains("Vector: topk 10 by []")
-            && ranked_text.contains("Input: evaluated samples source=0, contiguous"),
-        "the ranking reads the fold's answer whole, with nothing below it re-read:\n{ranked_text}"
+    assert_eq!(
+        1,
+        ranked.len(),
+        "{context}: the ranking runs once, above the merged groups; the pieces were:\n{}",
+        capture
+            .fused
+            .iter()
+            .chain(capture.finalize.iter())
+            .map(own_tree)
+            .collect::<Vec<_>>()
+            .join("\n=====\n")
     );
-    // The ranking ranks the fold's whole answer rather than one partition's share of it. No
-    // canonical merge sits between them - `topk` drops a label set the fold already answered one
-    // series of per group, which its labels prove - so the fold is in the ranking's own tree; when a
-    // collection does sit between two such pieces, the fold is the piece directly below instead.
-    let ranked_tree = own_tree(ranked[0]);
-    let fold_tree = if ranked_tree.contains("Aggregate: sum by [hostname] complete") {
-        ranked_tree
-    } else {
-        let fold = ranked[0]
-            .children()
-            .into_iter()
-            .find(|child| child.downcast_ref::<FusedSeriesExec>().is_some())
-            .unwrap_or_else(|| panic!("the ranking must read the fold's piece: {ranked_tree}"));
-        own_tree(fold)
-    };
-    assert!(
-        fold_tree.contains("Aggregate: sum by [hostname] complete"),
-        "the fold answers the merged sources below the ranking:\n{fold_tree}"
-    );
-    // The cross-producer requirement lives in the deterministic fixtures instead, which pin which
-    // suffixes the split accepts above the cut and which it declines
-    // (`native_fused_split_declines_a_whole_vector_suffix`).
+    assert_finalize_routes_partial_state(finalize, producer, true, &context);
     // Which producer holds which series follows from the storage scheduler and a legal schedule can
     // hand one partition every series but two, so asserting it here would pin a scheduling accident
     // rather than the merge.
@@ -2671,8 +2823,8 @@ async fn native_aggregate_complete_over_four_nonempty_mito_partitions() {
         const GROUP_B: &[(&str, &str)] = &[("job", "b")];
         [(GROUP_A, a), (GROUP_B, b)]
     }
-    // Both tables have exactly one value field (`v`), so a bare table selector reads it. A
-    // `__field__` matcher would narrow the field set, and the native route declines such a query.
+    // Both tables have exactly one value field (`v`), so a bare table selector reads it, and a
+    // `__field__` matcher naming it would select the same field.
     let cases = [
         case(format!("sum by (job) ({GAUGE_TABLE})"), &by_job(18.0, 12.0)),
         // The gauge's groups average to 6 and 6, and the producer's plan line has to name the

@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::golden::close;
+use crate::grid_series::reference::close;
 use crate::map::{ArithmeticOp, MathOp};
 
 const CASES: &str = include_str!("../go_math_cases.txt");
@@ -64,7 +64,7 @@ fn kernels_match_go_math() {
             .map(|word| hex(word))
             .collect::<Vec<_>>();
         let actual = evaluate(words[0], &args);
-        if !close(actual, hex(words[words.len() - 1])) {
+        if !close(actual, hex(words[words.len() - 1]), 1e-10) {
             failed.push(format!(
                 "{line}: got {:016x} ({actual:e})",
                 actual.to_bits()

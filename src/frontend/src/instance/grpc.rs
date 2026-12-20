@@ -40,10 +40,10 @@ use datafusion::datasource::DefaultTableSource;
 use futures::Stream;
 use futures::stream::StreamExt;
 use query::parser::PromQuery;
-use servers::error as server_error;
-use servers::http::prom_store::PHYSICAL_TABLE_PARAM;
-use servers::interceptor::{GrpcQueryInterceptor, GrpcQueryInterceptorRef};
-use servers::query_handler::grpc::GrpcQueryHandler;
+use servers_api::error as server_error;
+use servers_api::http::prom_store::PHYSICAL_TABLE_PARAM;
+use servers_api::interceptor::{GrpcQueryInterceptor, GrpcQueryInterceptorRef};
+use servers_api::query_handler::grpc::GrpcQueryHandler;
 use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt, ensure};
 use table::TableRef;
@@ -51,8 +51,8 @@ use table::table::adapter::DfTableProviderAdapter;
 use table::table_name::TableName;
 
 use crate::error::{
-    CatalogSnafu, DataFusionSnafu, Error, ExternalSnafu, IncompleteGrpcRequestSnafu,
-    NotSupportedSnafu, PermissionSnafu, PlanStatementSnafu, Result,
+    CatalogSnafu, DataFusionSnafu, Error, ExecLogicalPlanSnafu, ExternalSnafu,
+    IncompleteGrpcRequestSnafu, NotSupportedSnafu, PermissionSnafu, PlanStatementSnafu, Result,
     SubstraitDecodeLogicalPlanSnafu, TableNotFoundSnafu, TableOperationSnafu,
 };
 use crate::instance::{Instance, attach_timer};
@@ -68,6 +68,28 @@ impl GrpcQueryHandler for Instance {
         ctx: QueryContextRef,
     ) -> server_error::Result<Output> {
         let result: Result<Output> = async {
+            // Resolve a Flow's declared memory budget once, here, before anything
+            // captures the context: table lookup captures it (the computed
+            // semantic-graph tables keep it while resolving and re-enter the engine
+            // with it later), and so does every nested execution this request fans
+            // out into. A scope attached only in `engine_context` never reaches a
+            // context captured before `engine_context` runs, so each of those
+            // executions would derive an independent full budget instead of sharing
+            // one. The context is copied, never mutated in place, and comes back
+            // unchanged when the request declares no budget.
+            //
+            // Resolution is fallible and runs before the statement is dispatched:
+            // a budget this build does not support must fail the request here,
+            // because not every statement reaches `engine_context` (a literal
+            // `INSERT ... VALUES` is written through the statement executor's fast
+            // path). A limit that is not enforced must not look like one that is.
+            let ctx = self
+                .query_engine()
+                .with_flow_memory_scope_fallible(ctx)
+                .context(ExecLogicalPlanSnafu)?;
+            if !self.is_suspended() {
+                self.maybe_bind_default_schema(&ctx).await?;
+            }
             let interceptor_ref = self.plugins.get::<GrpcQueryInterceptorRef<Error>>();
             let interceptor = interceptor_ref.as_ref();
             interceptor.pre_execute(&request, ctx.clone())?;
@@ -257,8 +279,28 @@ impl GrpcQueryHandler for Instance {
                                 .await?
                         }
                         DdlExpr::CreateFlow(expr) => {
+                            let allow_sink_create = if let Some(sink) = expr.sink_table_name.as_ref()
+                            {
+                                self.can_create_flow_sinks(
+                                    &ctx,
+                                    sink.catalog_name.clone(),
+                                    sink.schema_name.clone(),
+                                    sink.table_name.clone(),
+                                    expr.flow_options.get("incremental").map(String::as_str),
+                                    expr.flow_options
+                                        .get("incremental_result_view")
+                                        .map(String::as_str),
+                                )
+                                .await?
+                            } else {
+                                true
+                            };
                             self.statement_executor
-                                .create_flow_inner(expr, ctx.clone())
+                                .create_flow_inner_with_sink_create_permission(
+                                    expr,
+                                    allow_sink_create,
+                                    ctx.clone(),
+                                )
                                 .await?
                         }
                         DdlExpr::DropFlow(DropFlowExpr {
@@ -311,7 +353,7 @@ impl GrpcQueryHandler for Instance {
 
     fn handle_put_record_batch_stream(
         &self,
-        stream: servers::grpc::flight::PutRecordBatchRequestStream,
+        stream: servers_api::grpc::flight::PutRecordBatchRequestStream,
         ctx: QueryContextRef,
     ) -> Pin<Box<dyn Stream<Item = server_error::Result<DoPutResponse>> + Send>> {
         Box::pin(
@@ -335,7 +377,7 @@ fn fill_catalog_and_schema_from_context(ddl_expr: &mut DdlExpr, ctx: &QueryConte
                 $expr.catalog_name = catalog.to_string();
             }
             if $expr.schema_name.is_empty() {
-                $expr.schema_name = schema.to_string();
+                $expr.schema_name = schema.clone();
             }
         };
     }
@@ -357,6 +399,9 @@ fn fill_catalog_and_schema_from_context(ddl_expr: &mut DdlExpr, ctx: &QueryConte
         Expr::CreateFlow(expr) => {
             if expr.catalog_name.is_empty() {
                 expr.catalog_name = catalog.to_string();
+            }
+            if let Some(sink) = expr.sink_table_name.as_mut() {
+                check_and_fill!(sink);
             }
         }
         Expr::DropFlow(expr) => {
@@ -386,7 +431,12 @@ impl Instance {
         self.plugins
             .get::<PermissionCheckerRef>()
             .as_ref()
-            .check_permission_with_table_targets(ctx.current_user(), req, targets)
+            .check_permission_with_table_targets(
+                ctx.current_user(),
+                req,
+                targets,
+                Some(&ctx.current_schema()),
+            )
     }
 
     /// Checks every logical table targeted by normalized row inserts.
@@ -405,7 +455,7 @@ impl Instance {
 
     fn handle_put_record_batch_stream_inner(
         &self,
-        mut stream: servers::grpc::flight::PutRecordBatchRequestStream,
+        mut stream: servers_api::grpc::flight::PutRecordBatchRequestStream,
         ctx: QueryContextRef,
     ) -> Pin<Box<dyn Stream<Item = Result<DoPutResponse>> + Send>> {
         // Clone all necessary data to make it 'static
@@ -471,6 +521,7 @@ impl Instance {
                                 table: &table_name.table_name,
                             },
                             PermissionTableTargets::resolved(vec![target]),
+                            Some(&ctx.current_schema()),
                         ).context(PermissionSnafu)?;
 
                     // Check permissions for the table

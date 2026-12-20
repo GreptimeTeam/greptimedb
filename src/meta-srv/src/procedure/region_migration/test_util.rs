@@ -35,7 +35,10 @@ use common_meta::sequence::SequenceBuilder;
 use common_meta::state_store::KvStateStore;
 use common_procedure::local::{LocalManager, ManagerConfig};
 use common_procedure::test_util::InMemoryPoisonStore;
-use common_procedure::{Context as ProcedureContext, ProcedureId, ProcedureManagerRef, Status};
+use common_procedure::{
+    Context as ProcedureContext, Procedure, ProcedureId, ProcedureManagerRef, ProcedureWithId,
+    Status,
+};
 use common_procedure_test::MockContextProvider;
 use common_telemetry::debug;
 use futures::future::BoxFuture;
@@ -49,14 +52,17 @@ use crate::metasrv::MetasrvInfo;
 use crate::procedure::region_migration::close_downgraded_region::CloseDowngradedRegion;
 use crate::procedure::region_migration::downgrade_leader_region::DowngradeLeaderRegion;
 use crate::procedure::region_migration::flush_leader_region::PreFlushRegion;
-use crate::procedure::region_migration::manager::RegionMigrationProcedureTracker;
+use crate::procedure::region_migration::manager::{
+    RegionFollowerMigrationProcedureFactory, RegionMigrationProcedureGuard,
+    RegionMigrationProcedureTracker,
+};
 use crate::procedure::region_migration::migration_abort::RegionMigrationAbort;
 use crate::procedure::region_migration::migration_end::RegionMigrationEnd;
 use crate::procedure::region_migration::open_candidate_region::OpenCandidateRegion;
 use crate::procedure::region_migration::update_metadata::UpdateMetadata;
 use crate::procedure::region_migration::upgrade_candidate_region::UpgradeCandidateRegion;
 use crate::procedure::region_migration::{
-    Context, ContextFactory, DefaultContextFactory, PersistentContext,
+    Context, ContextFactory, DefaultContextFactory, PersistentContext, RegionMigrationTaskBatch,
     RegionMigrationTriggerReason, State, VolatileContext,
 };
 use crate::procedure::test_util::{MailboxContext, MockHeartbeatReceiver, send_mock_reply};
@@ -724,4 +730,48 @@ fn table_metadata_manager_observing_keeper(
         Arc::new(TableMetadataManager::new(kv_backend)),
         keeper_empty_at_txn,
     )
+}
+
+struct TestFollowerMigration {
+    _guards: Vec<RegionMigrationProcedureGuard>,
+}
+
+#[async_trait::async_trait]
+impl Procedure for TestFollowerMigration {
+    fn type_name(&self) -> &str {
+        "test-follower-migration"
+    }
+    async fn execute(
+        &mut self,
+        _: &common_procedure::Context,
+    ) -> common_procedure::Result<common_procedure::Status> {
+        Ok(common_procedure::Status::done())
+    }
+    fn dump(&self) -> common_procedure::Result<String> {
+        Ok("{}".into())
+    }
+    fn lock_key(&self) -> common_procedure::LockKey {
+        common_procedure::LockKey::new(vec![])
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct TestRegionFollowerMigrationProcedureFactory {
+    pub(crate) task: Mutex<Option<RegionMigrationTaskBatch>>,
+}
+
+#[async_trait::async_trait]
+impl RegionFollowerMigrationProcedureFactory for TestRegionFollowerMigrationProcedureFactory {
+    async fn build(
+        &self,
+        context: common_procedure::ProcedureContext,
+        task: RegionMigrationTaskBatch,
+        guards: Vec<RegionMigrationProcedureGuard>,
+    ) -> Result<ProcedureWithId> {
+        *self.task.lock().unwrap() = Some(task);
+        Ok(
+            ProcedureWithId::with_random_id(Box::new(TestFollowerMigration { _guards: guards }))
+                .with_context(context),
+        )
+    }
 }

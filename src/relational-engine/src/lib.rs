@@ -15,6 +15,8 @@
 pub mod engine;
 pub mod error;
 pub(crate) mod manifest;
+pub(crate) mod mysql;
+pub(crate) mod query;
 pub(crate) mod region;
 
 #[cfg(test)]

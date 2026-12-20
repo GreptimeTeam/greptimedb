@@ -7,16 +7,13 @@ license.workspace = true
 [features]
 default = []
 dashboard = ["dep:rust-embed"]
-enterprise = ["sql/enterprise"]
-mem-prof = ["dep:common-mem-prof"]
-pprof = ["dep:common-pprof"]
-testing = []
+enterprise = ["servers-api/enterprise", "sql/enterprise"]
+mem-prof = ["servers-api/mem-prof", "dep:common-mem-prof"]
+pprof = ["servers-api/pprof", "dep:common-pprof"]
+testing = ["servers-api/testing"]
 
 [lints]
 workspace = true
-
-[target.'cfg(not(target_os = "android"))'.dependencies]
-local-ip-address.workspace = true
 
 [dependencies]
 ahash.workspace = true
@@ -28,7 +25,7 @@ arrow-pg = "0.16"
 arrow-schema.workspace = true
 async-trait.workspace = true
 auth.workspace = true
-axum = { workspace = true, features = ["multipart"] }
+axum = { workspace = true, features = ["http2", "multipart"] }
 axum-extra = { workspace = true, features = ["typed-header"] }
 axum-macros.workspace = true
 base64.workspace = true
@@ -36,24 +33,19 @@ bytes.workspace = true
 catalog.workspace = true
 chrono.workspace = true
 common-base.workspace = true
-common-batcher.workspace = true
 common-catalog.workspace = true
 common-decimal.workspace = true
 common-error.workspace = true
 common-frontend.workspace = true
 common-grpc.workspace = true
-common-macro.workspace = true
 common-mem-prof = { workspace = true, optional = true }
 common-memory-manager.workspace = true
-common-meta.workspace = true
 common-plugins.workspace = true
 common-pprof = { workspace = true, optional = true }
 common-query.workspace = true
 common-recordbatch.workspace = true
 common-runtime.workspace = true
-common-session.workspace = true
 common-sql.workspace = true
-common-stat.workspace = true
 common-telemetry.workspace = true
 common-time.workspace = true
 common-version = { workspace = true, features = ["codec"] }
@@ -67,43 +59,33 @@ derive_builder.workspace = true
 either.workspace = true
 futures.workspace = true
 futures-util.workspace = true
-headers = "0.4"
+headers.workspace = true
 hex.workspace = true
 hostname = "0.3"
 http.workspace = true
 http-body = "1"
 humantime.workspace = true
-humantime-serde.workspace = true
-hyper = { workspace = true, features = ["full"] }
 indexmap = "2.8"
-influxdb_line_protocol = { git = "https://github.com/evenyag/influxdb_iox", branch = "feat/line-protocol" }
 itertools.workspace = true
 jsonb.workspace = true
 lazy_static.workspace = true
 log-query.workspace = true
 loki-proto.workspace = true
 lz4_flex.workspace = true
-meter-core.workspace = true
-meter-macros.workspace = true
-metric-engine.workspace = true
 mime_guess = "2.0"
 mysql_common = "0.38"
-notify.workspace = true
-object-pool = "0.5"
 once_cell.workspace = true
-# Wait for https://github.com/databendlabs/opensrv/pull/81
-opensrv-mysql = { git = "https://github.com/GreptimeTeam/opensrv", rev = "1f3d88ccaafb5721be6cfcc3ccbca48642426119" }
+opensrv-mysql.workspace = true
 opentelemetry-proto.workspace = true
 operator.workspace = true
 otel-arrow-rust.workspace = true
 parking_lot.workspace = true
-partition.workspace = true
 pg_interval = "0.6"
 pgwire = { version = "0.42.2", default-features = false, features = [
     "server-api-aws-lc-rs",
     "pg-ext-types",
 ] }
-pin-project = "1.0"
+pin-project.workspace = true
 pipeline.workspace = true
 postgres-types = { version = "0.2", features = ["with-chrono-0_4", "with-serde_json-1"] }
 prometheus.workspace = true
@@ -116,18 +98,14 @@ regex.workspace = true
 reqwest.workspace = true
 rust-embed = { version = "6.6", optional = true, features = ["debug-embed"] }
 rust_decimal = { workspace = true, features = ["db-postgres"] }
-rustls = { workspace = true, default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
-rustls-pemfile = "2.0"
-rustls-pki-types = "1.0"
 ryu.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+servers-api.workspace = true
 session.workspace = true
 simd-json.workspace = true
-smallvec.workspace = true
 snafu.workspace = true
-snap = "1"
-socket2 = "0.5"
+snap.workspace = true
 sql.workspace = true
 store-api.workspace = true
 strum.workspace = true
@@ -135,7 +113,7 @@ table.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-stream = { workspace = true, features = ["net"] }
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
 tonic.workspace = true
 tonic-reflection = "0.14"
 tonic-web = "0.14"
@@ -147,9 +125,6 @@ uuid.workspace = true
 vrl.workspace = true
 zstd.workspace = true
 
-[target.'cfg(not(windows))'.dependencies]
-tikv-jemalloc-ctl = { version = "0.7", features = ["use_std", "stats"] }
-
 [dev-dependencies]
 auth = { workspace = true, features = ["testing"] }
 catalog = { workspace = true, features = ["testing"] }
@@ -159,35 +134,36 @@ common-meta = { workspace = true, features = ["testing"] }
 common-query = { workspace = true, features = ["testing"] }
 common-test-util.workspace = true
 criterion = "0.5"
+hyper = { workspace = true, features = ["full"] }
 json5 = "0.4"
+meter-core.workspace = true
 moka.workspace = true
 mysql_async = { version = "0.37", default-features = false, features = [
     "default-rustls",
 ] }
 operator = { workspace = true, features = ["testing"] }
-permutation = "0.4"
+partition.workspace = true
+permutation.workspace = true
 rand.workspace = true
+rcgen.workspace = true
+reqwest = { workspace = true, features = ["http2"] }
+rustls = { workspace = true, default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
+rustls-pki-types.workspace = true
 serde_json.workspace = true
 servers = { workspace = true, features = ["testing"] }
-simdutf8 = "0.1"
 table.workspace = true
-tempfile = "3.0.0"
+tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tokio-postgres.workspace = true
 tokio-postgres-rustls = "0.14"
+toml.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 pprof = { version = "0.15", features = ["criterion", "flamegraph"] }
 
 [target.'cfg(not(windows))'.dev-dependencies]
 tikv-jemallocator = "0.7"
-
-[build-dependencies]
-common-version.workspace = true
-
-[[bench]]
-name = "bench_prom"
-harness = false
+tikv-jemalloc-ctl.workspace = true
 
 [[bench]]
 name = "prom_decode"

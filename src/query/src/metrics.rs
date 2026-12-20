@@ -61,12 +61,16 @@ lazy_static! {
         .with_label_values(&["parse_sql"]);
     pub static ref PARSE_PROMQL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
         .with_label_values(&["parse_promql"]);
+    pub(crate) static ref ANALYZE_LOGICAL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
+        .with_label_values(&["analyze_logicalplan"]);
     pub static ref OPTIMIZE_LOGICAL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
         .with_label_values(&["optimize_logicalplan"]);
     pub static ref OPTIMIZE_PHYSICAL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
         .with_label_values(&["optimize_physicalplan"]);
     pub static ref CREATE_PHYSICAL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
         .with_label_values(&["create_physicalplan"]);
+    pub(crate) static ref BUILD_PHYSICAL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
+        .with_label_values(&["build_physicalplan"]);
     pub static ref EXEC_PLAN_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
         .with_label_values(&["execute_plan"]);
     pub static ref MERGE_SCAN_POLL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
@@ -119,6 +123,30 @@ lazy_static! {
     )
     .unwrap();
 
+    /// Slices looked up by the slice aggregate cache, labeled with the result.
+    pub static ref SLICE_AGG_CACHE_SLICES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_query_slice_agg_cache_slices_total",
+        "slices looked up by the slice aggregate cache",
+        &["result"]
+    )
+    .unwrap();
+
+    /// Aggregations over a region scan that the slice aggregate cache did not rewrite,
+    /// labeled with the reason.
+    pub static ref SLICE_AGG_CACHE_SKIPPED_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_query_slice_agg_cache_skipped_total",
+        "aggregations not rewritten by the slice aggregate cache",
+        &["reason"]
+    )
+    .unwrap();
+
+    /// Bytes held by the slice aggregate caches.
+    pub static ref SLICE_AGG_CACHE_BYTES: IntGauge = register_int_gauge!(
+        "greptime_query_slice_agg_cache_bytes",
+        "bytes held by the slice aggregate caches"
+    )
+    .unwrap();
+
     /// Remote dynamic filter encode results, labeled with result.
     pub static ref REMOTE_DYN_FILTER_ENCODE_TOTAL: IntCounterVec = register_int_counter_vec!(
         "greptime_query_remote_dyn_filter_encode_total",
@@ -127,14 +155,13 @@ lazy_static! {
     )
     .unwrap();
 
-    /// Statements the native PromQL route handed to the existing planner, by the cause it recorded.
+    /// Statements the native PromQL route refused, by the cause it recorded.
     ///
-    /// A declined statement is not an error and not a different answer: the existing planner
-    /// computes the same rows, so a fallback is only visible as a slower query. This counter and
-    /// the log line beside it are what make its rate observable per cause.
+    /// A refused statement fails: no other route plans it, so the counter and the log line beside
+    /// it are what make its rate observable per cause.
     pub static ref NATIVE_PROMQL_DECLINED_TOTAL: IntCounterVec = register_int_counter_vec!(
         "greptime_query_native_promql_declined_total",
-        "native PromQL expressions planned by the existing planner, by cause",
+        "native PromQL expressions the route refused, by cause",
         &["reason"]
     )
     .unwrap();

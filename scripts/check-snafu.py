@@ -16,56 +16,173 @@ import os
 import re
 from multiprocessing import Pool
 
+ENUM_PATTERN = re.compile(r"\benum\s+(\w+)")
+# The display arguments may contain `)` inside string literals.
+VARIANT_PATTERN = re.compile(
+    r'#\[snafu\(display\((?:"(?:\\.|[^"\\])*"|[^"])*?\)\)\]\s*(?:#\[[^\]]*\]\s*)*(\w+)\s*\{'
+)
+
 
 def find_rust_files(directory):
-    error_files = []
-    other_rust_files = []
+    rust_files = []
     for root, _, files in os.walk(directory):
         for file in files:
-            if file == "error.rs":
-                error_files.append(os.path.join(root, file))
-            elif file.endswith(".rs"):
-                other_rust_files.append(os.path.join(root, file))
-    return error_files, other_rust_files
+            if file.endswith(".rs"):
+                rust_files.append(os.path.abspath(os.path.join(root, file)))
+    return rust_files
 
 
-def extract_branch_names(file_content):
-    pattern = re.compile(r"#\[snafu\(display\([^\)]*\)\)\]\s*(\w+)\s*\{")
-    return pattern.findall(file_content)
+def crate_of(path):
+    """Returns the (root directory, library name) of the crate that contains `path`."""
+    directory = os.path.dirname(os.path.abspath(path))
+    while not os.path.exists(os.path.join(directory, "Cargo.toml")):
+        directory = os.path.dirname(directory)
+    with open(os.path.join(directory, "Cargo.toml"), "r") as file:
+        name = re.search(r'^name\s*=\s*"([^"]+)"', file.read(), re.MULTILINE).group(1)
+    return directory, name.replace("-", "_")
 
 
-def check_snafu_in_files(branch_name, rust_files_content):
-    branch_name_snafu = f"{branch_name}Snafu"
-    for content in rust_files_content.values():
-        if branch_name_snafu in content:
+def extract_variants(file_content):
+    """Yields (enum, variant) for every variant with a snafu display."""
+    enums = [(m.start(), m.group(1)) for m in ENUM_PATTERN.finditer(file_content)]
+    for m in VARIANT_PATTERN.finditer(file_content):
+        enum = [name for start, name in enums if start < m.start()][-1]
+        yield enum, m.group(1)
+
+
+def error_module_paths(crate_name, content):
+    """Returns the paths through which `content` refers to `crate_name`'s error module."""
+    paths = [f"{crate_name}::error"]
+    for m in re.finditer(
+        rf"\buse\s+{crate_name}::(?:error(?:\s+as\s+(\w+))?\s*;|error::\{{\s*self\b(?:\s+as\s+(\w+))?"
+        rf"|\{{[^}}]*\berror\b(?:\s+as\s+(\w+))?)",
+        content,
+    ):
+        paths.append(next((alias for alias in m.groups() if alias), "error"))
+    return paths
+
+
+LITERAL_PATTERN = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\'')
+
+
+def struct_body(content, open_brace):
+    """Splits the struct body starting at `open_brace` into its top-level fields.
+
+    Returns the fields and the index of the closing brace, or None if the body is unclosed.
+    String and char literals are skipped, so braces and commas inside them do not count.
+    """
+    fields, field, depth, i = [], "", 0, open_brace
+    while i < len(content):
+        literal = LITERAL_PATTERN.match(content, i)
+        if literal:
+            field += literal.group()
+            i = literal.end()
+            continue
+        c = content[i]
+        if c in "{([":
+            depth += 1
+        elif c in "})]":
+            depth -= 1
+            if depth == 0:
+                fields.append(field.strip())
+                return [f for f in fields if f], i
+        if depth == 1 and c in "{,":
+            if c == ",":
+                fields.append(field.strip())
+            field = ""
+        else:
+            field += c
+        i += 1
+    return None
+
+
+def builds_variant(enum, variant, content):
+    """Returns whether `content` builds `variant` with a struct expression, not a pattern."""
+    for m in re.finditer(rf"\b(?:{enum}|Self)::{variant}\s*\{{", content):
+        body = struct_body(content, m.end() - 1)
+        if body is None:
+            continue
+        fields, close = body
+        # An alternative of an or-pattern is always followed by `|`, `=>` or a guard.
+        after = content[close + 1 :].lstrip()
+        is_pattern = (fields and fields[-1] == "..") or after.startswith(
+            ("=>", "|", "if ")
+        )
+        if not is_pattern:
+            return True
+    return False
+
+
+def is_used(error_file, enum, variant, crate, rust_files_content):
+    crate_root, crate_name = crate
+    # Match arms in the error file are not uses, but a helper there may build the variant, and a
+    # macro may take it, e.g. `define_from_tonic_status!(Error, X)`.
+    error_file_content = rust_files_content[error_file]
+    if re.search(
+        rf"\b{variant}Snafu\b|\b{enum},\s*{variant}\b", error_file_content
+    ) or builds_variant(enum, variant, error_file_content):
+        return True
+    crate_uses = re.compile(rf"\b({variant}Snafu|{enum}::{variant}|Self::{variant})\b")
+    imported_selector = re.compile(
+        rf"\b{crate_name}::error::\{{[^}}]*\b{variant}Snafu\b"
+    )
+    for path, content in rust_files_content.items():
+        if path == error_file or variant not in content:
+            continue
+        if path.startswith(crate_root + os.sep):
+            if crate_uses.search(content):
+                return True
+            continue
+        # Other crates may define variants with the same names, so a use there must go through
+        # this crate's error module: an imported selector, a path, or `Self::X` in a `From` impl.
+        if crate_name not in content:
+            continue
+        if imported_selector.search(content):
+            return True
+        modules = "|".join(map(re.escape, error_module_paths(crate_name, content)))
+        if re.search(
+            rf"\b(?:{modules})::(?:{variant}Snafu|{enum}::{variant})\b", content
+        ):
+            return True
+        if f"for {crate_name}::error::{enum}" in content and re.search(
+            rf"\bSelf::{variant}\b", content
+        ):
             return True
     return False
 
 
 def main():
-    error_files, other_rust_files = find_rust_files(".")
-    branch_names = []
-
-    for error_file in error_files:
-        with open(error_file, "r") as file:
-            branch_names.extend(extract_branch_names(file.read()))
-
     # Read all rust files into memory once
     rust_files_content = {}
-    for rust_file in other_rust_files:
+    for rust_file in find_rust_files("."):
         with open(rust_file, "r") as file:
             rust_files_content[rust_file] = file.read()
 
+    variants = []
+    for path, content in rust_files_content.items():
+        if os.path.basename(path) == "error.rs":
+            crate = crate_of(path)
+            for enum, variant in extract_variants(content):
+                variants.append((path, enum, variant, crate))
+
     with Pool() as pool:
         results = pool.starmap(
-            check_snafu_in_files, [(bn, rust_files_content) for bn in branch_names]
+            is_used,
+            [
+                (error_file, enum, variant, crate, rust_files_content)
+                for error_file, enum, variant, crate in variants
+            ],
         )
-    unused_snafu = [bn for bn, found in zip(branch_names, results) if not found]
+    unused_snafu = [
+        (error_file, variant)
+        for (error_file, _, variant, _), found in zip(variants, results)
+        if not found
+    ]
 
     if unused_snafu:
         print("Unused error variants:")
-        for name in unused_snafu:
-            print(name)
+        for error_file, variant in unused_snafu:
+            print(f"{os.path.relpath(error_file)}: {variant}")
         raise SystemExit(1)
 
 

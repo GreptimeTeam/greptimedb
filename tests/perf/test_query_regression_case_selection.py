@@ -44,11 +44,12 @@ class QueryRegressionCaseSelectionTest(unittest.TestCase):
                 "tests/perf/query_cases/promql_range_boundary/case.toml",
                 "tests/perf/query_cases/promql_instant_last_row_9034/case.toml",
                 "tests/perf/query_cases/mito_prefilter_all_match/case.toml",
+                "tests/perf/query_cases/sql_in_list_filter/case.toml",
             ],
         )
 
-    def test_implicit_selection_has_nine_routine_cases(self) -> None:
-        self.assertEqual(len(runner.DEFAULT_CASES), 9)
+    def test_implicit_selection_has_ten_routine_cases(self) -> None:
+        self.assertEqual(len(runner.DEFAULT_CASES), 10)
         self.assertEqual(runner.split_cases([]), runner.DEFAULT_CASES)
 
     def test_heavy_selects_the_heavy_case_set(self) -> None:
@@ -56,8 +57,10 @@ class QueryRegressionCaseSelectionTest(unittest.TestCase):
             runner.split_cases(["heavy"]),
             [
                 "tests/perf/query_cases/prom_remote_write_7913/case.toml",
+                "tests/perf/query_cases/prom_rollup_cache_warm_range/case.toml",
                 "tests/perf/query_cases/promql_constant_tag_concat_ms_10k/case.toml",
                 "tests/perf/query_cases/promql_constant_tag_concat_ms_100k/case.toml",
+                "tests/perf/query_cases/many_short_series/case.toml",
             ],
         )
 

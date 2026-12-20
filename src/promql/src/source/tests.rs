@@ -91,8 +91,8 @@ fn metadata(encoding: PrimaryKeyEncoding) -> Arc<RegionMetadata> {
             column_id: id,
         });
     }
-    // main's `fix!: enforce sparse primary key schema` requires sparse primary keys to start
-    // with `(__table_id, __tsid)`, and every primary-key column id must exist in the schema.
+    // Sparse primary keys must start with `(__table_id, __tsid)`, and every primary-key column id
+    // must exist in the schema.
     let mut primary_key = vec![8, 2, 41];
     if encoding == PrimaryKeyEncoding::Sparse {
         builder.push_column_metadata(ColumnMetadata {
@@ -331,7 +331,7 @@ async fn materializes_complete_labels_without_changing_raw_chunks() {
     assert_eq!(output.ordering(), SeriesOrdering::Contiguous);
     assert_eq!(output.schema().fields.len(), 1);
     let decoded = output.next().await.unwrap().unwrap();
-    assert_eq!(decoded.primary_key, original_key);
+    assert_eq!(decoded.identity.primary_key().unwrap(), &original_key);
     assert!(decoded.is_last);
     let metric = decoded.metric.unwrap();
     assert_eq!(metric.name(), Some("requests_total"));
@@ -564,8 +564,11 @@ async fn preserves_sliced_multifield_payload_and_shared_owners() {
             .to_data()
             .ptr_eq(&sliced_table.as_arrow().to_data())
     );
-    assert_eq!(decoded.primary_key, payload_key);
-    assert_eq!(decoded.primary_key.as_ptr(), payload_key.as_ptr());
+    assert_eq!(decoded.identity.primary_key().unwrap(), &payload_key);
+    assert_eq!(
+        decoded.identity.primary_key().unwrap().as_ptr(),
+        payload_key.as_ptr()
+    );
     assert!(decoded.is_last);
     assert!(output.next().await.is_none());
     assert_eq!(drops.load(Ordering::SeqCst), 1);
@@ -878,21 +881,20 @@ async fn constructor_and_mode_errors_drop_input_without_polling_ahead() {
     }
 
     let malformed_shape = RawSeriesChunk {
-        primary_key: Buffer::from(vec![1]),
+        identity: Buffer::from(vec![1]).into(),
         metric: Some(SeriesLabels::try_new(None, vec![]).unwrap()),
         time: RawTimestamps::try_new(ScalarBuffer::from(vec![100, 200])).unwrap(),
         fields: SeriesFields::one(Samples::from_float(Float64Array::from(vec![1.0]))),
         is_last: false,
     };
     let malformed_empty_time = RawSeriesChunk {
-        primary_key: Buffer::from(vec![2]),
+        identity: Buffer::from(vec![2]).into(),
         metric: Some(SeriesLabels::try_new(None, vec![]).unwrap()),
         time: RawTimestamps::try_new(ScalarBuffer::from(Vec::<i64>::new())).unwrap(),
         fields: SeriesFields::one(Samples::from_float(Float64Array::from(Vec::<f64>::new()))),
         is_last: false,
     };
-    // `RawTimestamps` rejects duplicate or descending axes at construction, so a chunk
-    // carrying an out-of-order time axis can no longer be constructed.
+    // An out-of-order time axis cannot be constructed.
     assert!(RawTimestamps::try_new(ScalarBuffer::from(vec![100, 100, 90])).is_err());
     for malformed in [malformed_shape, malformed_empty_time] {
         let (raw, polls, drops) = mock(
@@ -967,9 +969,9 @@ async fn preserves_split_keys_finality_and_independent_streams() {
     let first = output.next().await.unwrap().unwrap();
     let second = output.next().await.unwrap().unwrap();
     let third = output.next().await.unwrap().unwrap();
-    assert_eq!(first.primary_key, first_key);
-    assert_eq!(second.primary_key, first_key);
-    assert_eq!(third.primary_key, second_key);
+    assert_eq!(first.identity.primary_key().unwrap(), &first_key);
+    assert_eq!(second.identity.primary_key().unwrap(), &first_key);
+    assert_eq!(third.identity.primary_key().unwrap(), &second_key);
     assert_eq!(first.time.as_buffer().as_ref(), &[100, 200]);
     assert_eq!(second.time.as_buffer().as_ref(), &[300, 400]);
     assert_eq!(second.metric.as_ref().unwrap().get("zeta"), Some("z"));
@@ -1059,7 +1061,7 @@ async fn dense_and_sparse_sources_materialize_complete_labels() {
         );
         let mut output = materialize_raw_labels(raw).unwrap();
         let decoded = output.next().await.unwrap().unwrap();
-        assert_eq!(decoded.primary_key, read_key);
+        assert_eq!(decoded.identity.primary_key().unwrap(), &read_key);
         assert_eq!(
             decoded.metric.as_ref().unwrap().name(),
             Some("requests_total")
@@ -1072,9 +1074,8 @@ async fn dense_and_sparse_sources_materialize_complete_labels() {
     }
 }
 
-/// A consumer that received only the raw series frame decodes labels with no scan-bound source:
-/// the producer's description travels inside the frame schema, so unpacking needs no binding and
-/// materialization builds its decoder from that description alone.
+/// The label decode description travels in the frame schema, so a consumer holding only the frame
+/// decodes labels without a binding.
 #[tokio::test]
 async fn materializes_labels_from_a_frame_with_no_supplied_binding() {
     for encoding in [PrimaryKeyEncoding::Dense, PrimaryKeyEncoding::Sparse] {
@@ -1100,8 +1101,6 @@ async fn materializes_labels_from_a_frame_with_no_supplied_binding() {
             "{encoding:?}: the frame schema is the producer's only label statement"
         );
 
-        // Everything the consumer keeps is the frame stream: no expected schema, no binding, no
-        // region metadata anywhere on the decode path.
         let framed = unpack_raw_series(framed, None).unwrap();
         assert_eq!(
             framed.label_decode_spec(),
@@ -1130,7 +1129,7 @@ async fn materializes_labels_from_a_frame_with_no_supplied_binding() {
 
         let mut output = materialize_raw_labels(framed).unwrap();
         let materialized = output.next().await.unwrap().unwrap();
-        assert_eq!(materialized.primary_key, read_key);
+        assert_eq!(materialized.identity.primary_key().unwrap(), &read_key);
         let metric = materialized
             .metric
             .expect("labels were materialized from the frame description");

@@ -730,11 +730,9 @@ mod tests {
 
     #[test]
     fn scalar_subquery_filter_with_in_list_is_captured_and_never_narrowed() {
-        // `(host IN ('a', 'b')) = (SELECT flag ...)` used to be rejected because an
-        // oversized payload was thought to replace `IN` with `true`. That is not the
-        // contract any more: transport never substitutes `true` for a node and only drops
-        // whole top-level conjuncts, so a membership inside an arbitrary predicate can only
-        // be kept or refused as a whole, never narrowed.
+        // Transport never substitutes `true` for a node and only drops whole top-level
+        // conjuncts, so the `IN` list inside `(host IN ('a', 'b')) = (SELECT flag ...)` is
+        // kept or refused as a whole, never narrowed.
         let results = ScalarSubqueryResults::new(1);
         let schema = arrow_schema::Schema::new(vec![arrow_schema::Field::new(
             "host",
@@ -939,30 +937,6 @@ mod tests {
     }
 
     #[test]
-    fn capture_remote_dyn_filters_for_pushdown_attaches_initial_snapshot() {
-        let parent_filters = vec![Arc::new(DynamicFilterPhysicalExpr::new(
-            vec![Arc::new(Column::new("host", 1)) as Arc<_>],
-            lit(true) as _,
-        ))
-            as Arc<dyn datafusion::physical_plan::PhysicalExpr>];
-
-        let pushdown = capture_remote_dyn_filters_for_pushdown(
-            test_remote_dyn_filter_producer_id(42),
-            0,
-            &[],
-            parent_filters,
-        );
-
-        assert_eq!(pushed_down(&pushdown), vec![true]);
-        assert!(
-            pushdown.captured_dyn_filters[0]
-                .initial_registration
-                .initial_snapshot
-                .is_some()
-        );
-    }
-
-    #[test]
     fn capture_remote_dyn_filters_for_pushdown_skips_unsupported_initial_snapshot() {
         // The parent retention and the registration are checked end to end: the capture
         // still sends its registration (filter id plus children) but no initial predicate,
@@ -1133,30 +1107,6 @@ mod tests {
             .map(|ordinal| {
                 test_dyn_filter_with_snapshot_payload(&format!("host_{ordinal}"), ordinal, 1)
                     as Arc<dyn datafusion::physical_plan::PhysicalExpr>
-            })
-            .collect::<Vec<_>>();
-
-        let pushdown = capture_remote_dyn_filters_for_pushdown(
-            test_remote_dyn_filter_producer_id(42),
-            0,
-            &[],
-            parent_filters,
-        );
-
-        assert!(pushdown.captured_dyn_filters.is_empty());
-        assert_eq!(pushed_down(&pushdown), vec![false; TOO_MANY_INITIAL_REGS]);
-    }
-
-    #[test]
-    fn capture_remote_dyn_filters_for_pushdown_rejects_regs_exceeding_bounds() {
-        const TOO_MANY_INITIAL_REGS: usize = 65;
-
-        let parent_filters = (0..TOO_MANY_INITIAL_REGS)
-            .map(|_| {
-                Arc::new(DynamicFilterPhysicalExpr::new(
-                    vec![Arc::new(Column::new("host", 0)) as Arc<_>],
-                    lit(true) as _,
-                )) as Arc<dyn datafusion::physical_plan::PhysicalExpr>
             })
             .collect::<Vec<_>>();
 

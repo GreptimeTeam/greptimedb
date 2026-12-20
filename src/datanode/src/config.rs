@@ -30,8 +30,8 @@ use mito2::config::MitoConfig;
 pub(crate) use object_store::config::ObjectStoreConfig;
 use query::options::QueryOptions;
 use serde::{Deserialize, Serialize};
-use servers::grpc::GrpcOptions;
-use servers::http::HttpOptions;
+use servers_api::grpc::GrpcOptions;
+use servers_api::http::HttpOptions;
 
 /// Storage engine config
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -180,6 +180,7 @@ impl Configurable for DatanodeOptions {
             "heartbeat_env_vars",
             "meta_client.metasrv_addrs",
             "wal.broker_endpoints",
+            "query.remote_allowed_hosts",
         ])
     }
 

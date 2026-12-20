@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use chrono::Utc;
 use common_telemetry::{debug, info};
 use store_api::logstore::LogStore;
 use store_api::region_request::ApplyStagingManifestRequest;
@@ -20,7 +19,7 @@ use store_api::storage::RegionId;
 use tokio::sync::oneshot;
 
 use crate::error::{RegionStateSnafu, Result, StagingPartitionExprMismatchSnafu, UnexpectedSnafu};
-use crate::manifest::action::{RegionEdit, RegionManifest};
+use crate::manifest::action::{RegionEdit, RemapStagingBlob};
 use crate::manifest::storage::manifest_dir;
 use crate::manifest::storage::staging::{StagingBlobStorage, staging_blob_path};
 use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
@@ -95,47 +94,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         let worker_sender = self.sender.clone();
         common_runtime::spawn_global(async move {
-            let staging_manifest = match Self::fetch_staging_manifest(
-                &region,
-                request.central_region_id,
-                &request.manifest_path,
-            )
-            .await
-            {
-                Ok(staging_manifest) => staging_manifest,
+            let edit = match Self::fetch_staging_edit(&region, &request).await {
+                Ok(edit) => edit,
                 Err(e) => {
                     sender.send(Err(e));
                     return;
                 }
-            };
-            if staging_manifest.metadata.partition_expr.as_ref() != Some(&request.partition_expr) {
-                sender.send(Err(StagingPartitionExprMismatchSnafu {
-                    manifest_expr: staging_manifest.metadata.partition_expr.clone(),
-                    request_expr: request.partition_expr,
-                }
-                .build()));
-                return;
-            }
-
-            let files_to_add = staging_manifest
-                .files
-                .values()
-                .map(|meta| meta.as_ref().clone())
-                .collect::<Vec<_>>();
-            let edit = RegionEdit {
-                series_indexes_to_add: staging_manifest
-                    .series_indexes
-                    .values()
-                    .map(|index| index.as_ref().clone())
-                    .collect(),
-                files_to_add,
-                files_to_remove: vec![],
-                timestamp_ms: Some(Utc::now().timestamp_millis()),
-                compaction_time_window: None,
-                flushed_entry_id: None,
-                flushed_sequence: None,
-                committed_sequence: None,
-                ..Default::default()
             };
 
             let (tx, rx) = oneshot::channel();
@@ -186,24 +150,23 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         });
     }
 
-    /// Fetches the staging manifest from the central region's staging blob storage.
-    ///
-    /// The `central_region_id` is used to locate the staging directory because the staging
-    /// manifest was created by the central region during `remap_manifests` operation.
-    async fn fetch_staging_manifest(
+    /// The central region retains the blob until the other targets have applied it.
+    async fn fetch_staging_edit(
         region: &MitoRegionRef,
-        central_region_id: RegionId,
-        manifest_path: &str,
-    ) -> Result<RegionManifest> {
-        let region_dir =
-            region_dir_from_table_dir(region.table_dir(), central_region_id, region.path_type());
+        request: &ApplyStagingManifestRequest,
+    ) -> Result<RegionEdit> {
+        let region_dir = region_dir_from_table_dir(
+            region.table_dir(),
+            request.central_region_id,
+            region.path_type(),
+        );
         let staging_blob_path = staging_blob_path(&manifest_dir(&region_dir));
         let staging_blob_storage = StagingBlobStorage::new(
             staging_blob_path,
             region.access_layer().object_store().clone(),
         );
-        let staging_manifest = staging_blob_storage.get(manifest_path).await?;
-
-        RegionManifest::decode(&staging_manifest)
+        let bytes = staging_blob_storage.get(&request.manifest_path).await?;
+        RemapStagingBlob::decode_staged(&request.manifest_path, &bytes)?
+            .into_region_edit(region.region_id, &request.partition_expr)
     }
 }

@@ -18,8 +18,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use api::v1::flow::{
-    CreateRequest, DirtyWindowRequests, DropRequest, FlowRequest, FlowResponse, FlushFlow,
-    flow_request,
+    AdminFlow, CreateRequest, DirtyWindowRequests, DropRequest, FlowRequest, FlowResponse,
+    FlushFlow, flow_request,
 };
 use api::v1::region::InsertRequests;
 use catalog::CatalogManager;
@@ -39,59 +39,60 @@ use itertools::Itertools;
 use operator::utils::try_to_session_query_context;
 use session::context::QueryContextBuilder;
 use snafu::{OptionExt, ResultExt, ensure};
-use store_api::storage::{RegionId, TableId};
 use tokio::sync::{Mutex, RwLock};
 
-use crate::adapter::{CreateFlowArgs, StreamingEngine};
 use crate::batching_mode::engine::BatchingEngine;
 use crate::engine::{FlowEngine, FlowStatProvider};
 use crate::error::{
     CreateFlowSnafu, ExternalSnafu, FlowNotFoundSnafu, FlowNotRecoveredSnafu,
-    IllegalCheckTaskStateSnafu, InternalSnafu, JoinTaskSnafu, ListFlowsSnafu,
+    IllegalCheckTaskStateSnafu, InternalSnafu, InvalidQuerySnafu, ListFlowsSnafu,
     NoAvailableFrontendSnafu, SyncCheckTaskSnafu, UnsupportedSnafu,
 };
+use crate::flow_admin::{AdminArg, FlowAdminRegistryRef, FlowAdminRequest};
 use crate::metrics::{METRIC_FLOW_ROWS, METRIC_FLOW_TASK_COUNT};
 use crate::utils::StateReportHandler;
-use crate::{Error, FlowId};
+use crate::{CreateFlowArgs, Error, FlowId};
 
-/// Ref to [`FlowDualEngine`]
-pub type FlowDualEngineRef = Arc<FlowDualEngine>;
+/// Ref to [`FlownodeEngine`]
+pub type FlownodeEngineRef = Arc<FlownodeEngine>;
 
-/// Manage both streaming and batching mode engine
+/// Extension key every flow-admin call answers with: the result of whichever
+/// function ran, read back by the admin function that routed the call.
+const FLOW_ADMIN_RESULT_KEY: &str = "flow_admin_result";
+
+/// Manage the batching flow engine
 ///
 /// including create/drop/flush flow
-/// and redirect insert requests to the appropriate engine
-pub struct FlowDualEngine {
-    streaming_engine: Arc<StreamingEngine>,
+/// and redirect insert requests to the batching engine
+pub struct FlownodeEngine {
     batching_engine: Arc<BatchingEngine>,
     /// receive a oneshot sender to send state report
     state_report_handler: RwLock<Option<StateReportHandler>>,
-    /// helper struct for faster query flow by table id or vice versa
-    src_table2flow: RwLock<SrcTableToFlow>,
     flow_metadata_manager: Arc<FlowMetadataManager>,
     catalog_manager: Arc<dyn CatalogManager>,
     check_task: tokio::sync::Mutex<Option<ConsistentCheckTask>>,
     plugins: Plugins,
+    /// `Some` in distributed mode, `None` in standalone mode
+    node_id: Option<u32>,
     done_recovering: AtomicBool,
 }
 
-impl FlowDualEngine {
+impl FlownodeEngine {
     pub fn new(
-        streaming_engine: Arc<StreamingEngine>,
+        node_id: Option<u32>,
         batching_engine: Arc<BatchingEngine>,
         flow_metadata_manager: Arc<FlowMetadataManager>,
         catalog_manager: Arc<dyn CatalogManager>,
         plugins: Plugins,
     ) -> Self {
         Self {
-            streaming_engine,
             batching_engine,
             state_report_handler: Default::default(),
-            src_table2flow: RwLock::new(SrcTableToFlow::default()),
             flow_metadata_manager,
             catalog_manager,
             check_task: Mutex::new(None),
             plugins,
+            node_id,
             done_recovering: AtomicBool::new(false),
         }
     }
@@ -99,7 +100,7 @@ impl FlowDualEngine {
     /// Set `done_recovering` to true
     /// indicate that we are ready to handle requests
     pub fn set_done_recovering(&self) {
-        info!("FlowDualEngine done recovering");
+        info!("FlownodeEngine done recovering");
         self.done_recovering
             .store(true, std::sync::atomic::Ordering::Release);
     }
@@ -112,31 +113,41 @@ impl FlowDualEngine {
 
     /// wait for recovering to be done, this will only happen when flownode just started
     async fn wait_for_all_flow_recover(&self, waiting_req_cnt: usize) -> Result<(), Error> {
+        // wait 3 seconds, check every 1 second
+        // TODO(discord9): make this configurable
+        self.wait_for_flow_recover(waiting_req_cnt, std::time::Duration::from_secs(1), 3)
+            .await
+    }
+
+    /// Waits up to `max_retry` intervals of `interval` for recovery to finish.
+    async fn wait_for_flow_recover(
+        &self,
+        waiting_req_cnt: usize,
+        interval: std::time::Duration,
+        max_retry: usize,
+    ) -> Result<(), Error> {
         if self.is_recover_done() {
             return Ok(());
         }
 
         warn!(
-            "FlowDualEngine is not done recovering, {} insert request waiting for recovery",
+            "FlownodeEngine is not done recovering, {} insert request waiting for recovery",
             waiting_req_cnt
         );
-        // wait 3 seconds, check every 1 second
-        // TODO(discord9): make this configurable
         let mut retry = 0;
-        let max_retry = 3;
         while retry < max_retry && !self.is_recover_done() {
             warn!(
-                "FlowDualEngine is not done recovering, retry {} in 1s",
-                retry
+                "FlownodeEngine is not done recovering, retry {} in {:?}",
+                retry, interval
             );
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            tokio::time::sleep(interval).await;
             retry += 1;
         }
-        if retry == max_retry {
+        // Recovery may finish during the last wait, so the flag decides the outcome.
+        if !self.is_recover_done() {
             return FlowNotRecoveredSnafu.fail();
-        } else {
-            info!("FlowDualEngine is done recovering");
         }
+        info!("FlownodeEngine is done recovering");
         // TODO(discord9): also put to centralized logging for flow once it implemented
         Ok(())
     }
@@ -147,15 +158,16 @@ impl FlowDualEngine {
 
     /// Determine if the engine is in distributed mode
     pub fn is_distributed(&self) -> bool {
-        self.streaming_engine.node_id.is_some()
-    }
-
-    pub fn streaming_engine(&self) -> Arc<StreamingEngine> {
-        self.streaming_engine.clone()
+        self.node_id.is_some()
     }
 
     pub fn batching_engine(&self) -> Arc<BatchingEngine> {
         self.batching_engine.clone()
+    }
+
+    /// The flownode's own query engine, i.e. the one its flow SQL runs on.
+    pub fn query_engine(&self) -> query::QueryEngineRef {
+        self.batching_engine.query_engine()
     }
 
     pub async fn set_state_report_handler(&self, handler: StateReportHandler) {
@@ -278,7 +290,7 @@ impl FlowDualEngine {
         allow_drop: bool,
     ) -> Result<(), Error> {
         // use nodeid to determine if this is standalone/distributed mode, and retrieve all flows in this node(in distributed mode)/or all flows(in standalone mode)
-        let nodeid = self.streaming_engine.node_id;
+        let nodeid = self.node_id;
         let should_exists: Vec<_> = if let Some(nodeid) = nodeid {
             // nodeid is available, so we only need to check flows on this node
             // which also means we are in distributed mode
@@ -368,7 +380,17 @@ impl FlowDualEngine {
                         eval_interval: info.eval_interval(),
                         comment: Some(info.comment().clone()),
                         sql: info.raw_sql().clone(),
-                        flow_options: info.options().clone(),
+                        flow_options: {
+                            let mut flow_options = info.options().clone();
+                            if !info.allow_sink_create() {
+                                flow_options.insert(
+                                    common_meta::ddl::create_flow::INTERNAL_ALLOW_SINK_CREATE_KEY
+                                        .to_string(),
+                                    "false".to_string(),
+                                );
+                            }
+                            flow_options
+                        },
                         eval_schedule: effective_eval_schedule_from_flow_info(&info)
                             .map_err(BoxedError::new)
                             .context(ExternalSnafu)?,
@@ -493,7 +515,7 @@ struct ConsistentCheckTask {
 }
 
 impl ConsistentCheckTask {
-    async fn start_check_task(engine: &Arc<FlowDualEngine>) -> Result<Self, Error> {
+    async fn start_check_task(engine: &Arc<FlownodeEngine>) -> Result<Self, Error> {
         let engine = engine.clone();
         let min_refresh_duration = engine
             .batching_engine()
@@ -586,242 +608,116 @@ impl ConsistentCheckTask {
     }
 }
 
-#[derive(Default)]
-struct SrcTableToFlow {
-    /// mapping of table ids to flow ids for streaming mode
-    stream: HashMap<TableId, HashSet<FlowId>>,
-    /// mapping of table ids to flow ids for batching mode
-    batch: HashMap<TableId, HashSet<FlowId>>,
-    /// mapping of flow ids to (flow type, source table ids)
-    flow_infos: HashMap<FlowId, (FlowType, Vec<TableId>)>,
-}
-
-impl SrcTableToFlow {
-    fn in_stream(&self, table_id: TableId) -> bool {
-        self.stream.contains_key(&table_id)
-    }
-    fn in_batch(&self, table_id: TableId) -> bool {
-        self.batch.contains_key(&table_id)
-    }
-    fn add_flow(&mut self, flow_id: FlowId, flow_type: FlowType, src_table_ids: Vec<TableId>) {
-        let mapping = match flow_type {
-            FlowType::Streaming => &mut self.stream,
-            FlowType::Batching => &mut self.batch,
-        };
-
-        for src_table in src_table_ids.clone() {
-            mapping
-                .entry(src_table)
-                .and_modify(|flows| {
-                    flows.insert(flow_id);
-                })
-                .or_insert_with(|| {
-                    let mut set = HashSet::new();
-                    set.insert(flow_id);
-                    set
-                });
-        }
-        self.flow_infos.insert(flow_id, (flow_type, src_table_ids));
-    }
-
-    fn remove_flow(&mut self, flow_id: FlowId) {
-        let mapping = match self.get_flow_type(flow_id) {
-            Some(FlowType::Streaming) => &mut self.stream,
-            Some(FlowType::Batching) => &mut self.batch,
-            None => return,
-        };
-        if let Some((_, src_table_ids)) = self.flow_infos.remove(&flow_id) {
-            for src_table in src_table_ids {
-                if let Some(flows) = mapping.get_mut(&src_table) {
-                    flows.remove(&flow_id);
-                }
-            }
-        }
-    }
-
-    fn get_flow_type(&self, flow_id: FlowId) -> Option<FlowType> {
-        self.flow_infos
-            .get(&flow_id)
-            .map(|(flow_type, _)| flow_type)
-            .cloned()
-    }
-}
-
-impl FlowEngine for FlowDualEngine {
+impl FlowEngine for FlownodeEngine {
     async fn create_flow(&self, args: CreateFlowArgs) -> Result<Option<FlowId>, Error> {
-        let flow_type = args
-            .flow_options
-            .get(FlowType::FLOW_TYPE_KEY)
-            .map(|s| s.as_str());
-
-        let flow_type = match flow_type {
-            Some(FlowType::BATCHING) => FlowType::Batching,
-            Some(FlowType::STREAMING) => FlowType::Streaming,
-            None => FlowType::Batching,
-            Some(flow_type) => {
-                return InternalSnafu {
-                    reason: format!("Invalid flow type: {}", flow_type),
+        if let Some(flow_type) = args.flow_options.get(FlowType::FLOW_TYPE_KEY) {
+            match flow_type.as_str() {
+                FlowType::BATCHING => {}
+                FlowType::STREAMING => {
+                    return UnsupportedSnafu {
+                        reason: format!(
+                            "Flow {} was created with the legacy streaming flow type, which is no longer supported; drop and recreate the flow so it runs with the batching scheduler",
+                            args.flow_id
+                        ),
+                    }
+                    .fail();
                 }
-                .fail();
+                other => {
+                    return UnsupportedSnafu {
+                        reason: format!(
+                            "Flow {} has unknown flow type `{other}`; only batching flows are supported, drop and recreate the flow",
+                            args.flow_id
+                        ),
+                    }
+                    .fail();
+                }
             }
-        };
+        }
 
-        let flow_id = args.flow_id;
-        let src_table_ids = args.source_table_ids.clone();
-
-        let res = match flow_type {
-            FlowType::Batching => self.batching_engine.create_flow(args).await,
-            FlowType::Streaming => self.streaming_engine.create_flow(args).await,
-        }?;
-
-        self.src_table2flow
-            .write()
-            .await
-            .add_flow(flow_id, flow_type, src_table_ids);
-
-        Ok(res)
+        self.batching_engine.create_flow(args).await
     }
 
     async fn remove_flow(&self, flow_id: FlowId) -> Result<(), Error> {
-        let flow_type = self.src_table2flow.read().await.get_flow_type(flow_id);
-        let flow_type = match flow_type {
-            Some(flow_type) => Some(flow_type),
-            None if self.streaming_engine.flow_exist(flow_id).await? => Some(FlowType::Streaming),
-            None => None,
-        };
+        if !self.batching_engine.flow_exist(flow_id).await? {
+            // this can happen if flownode just restart, and is stilling creating the flow
+            // since now that this flow should dropped, we need to trigger the consistent check and allow drop
+            // this rely on drop flow ddl delete metadata first, see src/common/meta/src/ddl/drop_flow.rs
+            warn!(
+                "Flow {} is not exist in the underlying engine, but exist in metadata",
+                flow_id
+            );
+            self.try_sync_with_check_task(flow_id, true).await?;
 
-        match flow_type {
-            Some(FlowType::Batching) => self.batching_engine.remove_flow(flow_id).await,
-            Some(FlowType::Streaming) => self.streaming_engine.remove_flow(flow_id).await,
-            None => {
-                // this can happen if flownode just restart, and is stilling creating the flow
-                // since now that this flow should dropped, we need to trigger the consistent check and allow drop
-                // this rely on drop flow ddl delete metadata first, see src/common/meta/src/ddl/drop_flow.rs
-                warn!(
-                    "Flow {} is not exist in the underlying engine, but exist in metadata",
-                    flow_id
-                );
-                self.try_sync_with_check_task(flow_id, true).await?;
+            return Ok(());
+        }
 
-                Ok(())
-            }
-        }?;
-        // remove mapping
-        self.src_table2flow.write().await.remove_flow(flow_id);
-        Ok(())
+        self.batching_engine.remove_flow(flow_id).await
     }
 
     async fn flush_flow(&self, flow_id: FlowId) -> Result<usize, Error> {
         // sync with check task
         self.try_sync_with_check_task(flow_id, false).await?;
-        let flow_type = self.src_table2flow.read().await.get_flow_type(flow_id);
-        match flow_type {
-            Some(FlowType::Batching) => self.batching_engine.flush_flow(flow_id).await,
-            Some(FlowType::Streaming) => self.streaming_engine.flush_flow(flow_id).await,
-            None => {
-                warn!(
-                    "Currently flow={flow_id} doesn't exist in flownode, ignore flush_flow request"
-                );
-                Ok(0)
-            }
+        if !self.batching_engine.flow_exist(flow_id).await? {
+            warn!("Currently flow={flow_id} doesn't exist in flownode, ignore flush_flow request");
+            return Ok(0);
         }
+
+        self.batching_engine.flush_flow(flow_id).await
     }
 
     async fn flow_exist(&self, flow_id: FlowId) -> Result<bool, Error> {
-        let flow_type = self.src_table2flow.read().await.get_flow_type(flow_id);
-        // Check the underlying registry so stateless flows survive a missing
-        // routing-map entry during recovery.
-        match flow_type {
-            Some(FlowType::Batching) => self.batching_engine.flow_exist(flow_id).await,
-            Some(FlowType::Streaming) => self.streaming_engine.flow_exist(flow_id).await,
-            None => self.streaming_engine.flow_exist(flow_id).await,
-        }
+        self.batching_engine.flow_exist(flow_id).await
     }
 
     async fn list_flows(&self) -> Result<impl IntoIterator<Item = FlowId>, Error> {
-        let stream_flows = self.streaming_engine.list_flows().await?;
-        let batch_flows = self.batching_engine.list_flows().await?;
-
-        Ok(stream_flows.into_iter().chain(batch_flows))
+        self.batching_engine.list_flows().await
     }
 
+    /// Handle mirrored inserts: the batching engine uses them to mark dirty windows, so this
+    /// path must be kept even though there is no streaming executor anymore.
     async fn handle_flow_inserts(
         &self,
         request: api::v1::region::InsertRequests,
     ) -> Result<(), Error> {
         self.wait_for_all_flow_recover(request.requests.len())
             .await?;
-        // TODO(discord9): make as little clone as possible
-        let mut to_stream_engine = Vec::with_capacity(request.requests.len());
-        let mut to_batch_engine = request.requests;
-
-        let mut batching_row_cnt = 0;
-        let mut streaming_row_cnt = 0;
-
-        {
-            // not locking this, or recover flows will be starved when also handling flow inserts
-            let src_table2flow = self.src_table2flow.read().await;
-            to_batch_engine.retain(|req| {
-                let region_id = RegionId::from(req.region_id);
-                let table_id = region_id.table_id();
-                let is_in_stream = src_table2flow.in_stream(table_id);
-                let is_in_batch = src_table2flow.in_batch(table_id);
-                if is_in_stream {
-                    streaming_row_cnt += req.rows.as_ref().map(|rs| rs.rows.len()).unwrap_or(0);
-                    to_stream_engine.push(req.clone());
-                }
-                if is_in_batch {
-                    batching_row_cnt += req.rows.as_ref().map(|rs| rs.rows.len()).unwrap_or(0);
-                    return true;
-                }
-                if !is_in_batch && !is_in_stream {
-                    // TODO(discord9): also put to centralized logging for flow once it implemented
-                    warn!("Table {} is not any flow's source table", table_id)
-                }
-                false
-            });
-            // drop(src_table2flow);
-            // can't use drop due to https://github.com/rust-lang/rust/pull/128846
-        }
-
-        METRIC_FLOW_ROWS
-            .with_label_values(&["in-streaming"])
-            .inc_by(streaming_row_cnt as u64);
-
+        let row_cnt = request
+            .requests
+            .iter()
+            .map(|req| req.rows.as_ref().map(|rows| rows.rows.len()).unwrap_or(0))
+            .sum::<usize>();
         METRIC_FLOW_ROWS
             .with_label_values(&["in-batching"])
-            .inc_by(batching_row_cnt as u64);
+            .inc_by(row_cnt as u64);
 
-        let streaming_engine = self.streaming_engine.clone();
-        let stream_handler: JoinHandle<Result<(), Error>> =
-            common_runtime::spawn_global(async move {
-                streaming_engine
-                    .handle_flow_inserts(api::v1::region::InsertRequests {
-                        requests: to_stream_engine,
-                    })
-                    .await?;
-                Ok(())
-            });
-        self.batching_engine
-            .handle_flow_inserts(api::v1::region::InsertRequests {
-                requests: to_batch_engine,
-            })
-            .await?;
-        stream_handler.await.context(JoinTaskSnafu)??;
-
-        Ok(())
+        self.batching_engine.handle_flow_inserts(request).await
     }
 
+    /// Handle compact dirty-window markers: one request per source table and peer.
+    ///
+    /// A marker that arrives before recovery finished would be applied to windows
+    /// that are not restored yet, so it waits like [`Self::handle_flow_inserts`].
+    /// Each timestamp stands for one source row, so it counts as batching ingress
+    /// just like a mirrored row does.
     async fn handle_mark_window_dirty(
         &self,
         req: api::v1::flow::DirtyWindowRequests,
     ) -> Result<(), Error> {
+        self.wait_for_all_flow_recover(req.requests.len()).await?;
+        let row_cnt = req
+            .requests
+            .iter()
+            .map(|request| request.timestamps.len() as u64)
+            .sum::<u64>();
+        METRIC_FLOW_ROWS
+            .with_label_values(&["in-batching"])
+            .inc_by(row_cnt);
         self.batching_engine.handle_mark_window_dirty(req).await
     }
 }
 
 #[async_trait::async_trait]
-impl common_meta::node_manager::Flownode for FlowDualEngine {
+impl common_meta::node_manager::Flownode for FlownodeEngine {
     async fn handle(&self, request: FlowRequest) -> MetaResult<FlowResponse> {
         let query_ctx = request
             .header
@@ -911,6 +807,45 @@ impl common_meta::node_manager::Flownode for FlowDualEngine {
                     ..Default::default()
                 })
             }
+            Some(flow_request::Body::Admin(AdminFlow {
+                catalog,
+                flow,
+                function,
+                args,
+                flow_id,
+            })) => {
+                let Some(flow_id) = flow_id else {
+                    return InvalidQuerySnafu {
+                        reason: "flow admin request is missing its resolved flow id",
+                    }
+                    .fail()
+                    .map_err(to_meta_err(snafu::location!()));
+                };
+                // Nothing on this path authenticates or authorizes the caller; the
+                // listener is internal to the cluster.
+                let args = decode_admin_args(args);
+                let result = serve_flow_admin(
+                    &self.flow_metadata_manager,
+                    &self.plugins,
+                    &function,
+                    FlowAdminRequest {
+                        flow_id: flow_id.id,
+                        catalog: &catalog,
+                        flow: &flow,
+                        args: &args,
+                    },
+                )
+                .await
+                .map_err(to_meta_err(snafu::location!()))?;
+
+                Ok(FlowResponse {
+                    extensions: HashMap::from([(
+                        FLOW_ADMIN_RESULT_KEY.to_string(),
+                        result.into_bytes(),
+                    )]),
+                    ..Default::default()
+                })
+            }
             other => common_meta::error::InvalidFlowRequestBodySnafu { body: other }.fail(),
         }
     }
@@ -923,8 +858,7 @@ impl common_meta::node_manager::Flownode for FlowDualEngine {
     }
 
     async fn handle_mark_window_dirty(&self, req: DirtyWindowRequests) -> MetaResult<FlowResponse> {
-        self.batching_engine()
-            .handle_mark_dirty_time_window(req)
+        FlowEngine::handle_mark_window_dirty(self, req)
             .await
             .map(|_| FlowResponse::default())
             .map_err(to_meta_err(snafu::location!()))
@@ -949,6 +883,77 @@ fn decode_internal_eval_schedule(
     }
 }
 
+async fn serve_flow_admin(
+    flow_metadata_manager: &FlowMetadataManager,
+    plugins: &Plugins,
+    function: &str,
+    request: FlowAdminRequest<'_>,
+) -> Result<String, Error> {
+    fence_flow_identity(
+        flow_metadata_manager,
+        request.catalog,
+        request.flow,
+        request.flow_id,
+    )
+    .await?;
+
+    let Some(registry) = plugins.get::<FlowAdminRegistryRef>() else {
+        return UnsupportedSnafu {
+            reason: format!(
+                "flow admin function `{function}` is not supported: this flownode installs no \
+                 flow admin registry"
+            ),
+        }
+        .fail();
+    };
+
+    registry.dispatch(function, request).await
+}
+
+/// Refuses a call that names a flow id `catalog.flow` does not resolve to now.
+///
+/// The request was routed with an id its sender resolved, so a name that was
+/// dropped and created again under the same name would otherwise let a call
+/// routed for the old flow reach the new one.
+async fn fence_flow_identity(
+    flow_metadata_manager: &FlowMetadataManager,
+    catalog: &str,
+    flow: &str,
+    flow_id: u32,
+) -> Result<(), Error> {
+    let current = flow_metadata_manager
+        .flow_name_manager()
+        .get(catalog, flow)
+        .await
+        .map_err(BoxedError::new)
+        .context(ExternalSnafu)?
+        .map(|resolved| resolved.flow_id());
+
+    ensure!(
+        current == Some(flow_id),
+        InvalidQuerySnafu {
+            reason: format!(
+                "flow admin request for `{catalog}.{flow}` states flow id {flow_id}, but that \
+                 name {}",
+                match current {
+                    Some(current) => format!("resolves to flow id {current}"),
+                    None => "resolves to no flow".to_string(),
+                }
+            ),
+        }
+    );
+
+    Ok(())
+}
+
+/// Decodes the arguments of one flow-admin call: a position is always present,
+/// and an unset `text` is an explicit `NULL`.
+fn decode_admin_args(args: Vec<api::v1::flow::AdminArg>) -> Vec<AdminArg> {
+    args.into_iter()
+        .map(|a| a.text.map_or(AdminArg::Null, AdminArg::Value))
+        .collect()
+}
+
 /// return a function to convert `crate::error::Error` to `common_meta::error::Error`
 fn to_meta_err(
     location: snafu::Location,
@@ -969,53 +974,176 @@ fn to_meta_err(
     }
 }
 
-impl FlowEngine for StreamingEngine {
-    async fn create_flow(&self, args: CreateFlowArgs) -> Result<Option<FlowId>, Error> {
-        self.create_flow_inner(args).await
-    }
-
-    async fn remove_flow(&self, flow_id: FlowId) -> Result<(), Error> {
-        self.remove_flow_inner(flow_id).await
-    }
-
-    async fn flush_flow(&self, flow_id: FlowId) -> Result<usize, Error> {
-        self.flush_flow_inner(flow_id).await
-    }
-
-    async fn flow_exist(&self, flow_id: FlowId) -> Result<bool, Error> {
-        self.flow_exist_inner(flow_id).await
-    }
-
-    async fn list_flows(&self) -> Result<impl IntoIterator<Item = FlowId>, Error> {
-        Ok(self.stateless_flow_ids().await)
-    }
-
-    async fn handle_flow_inserts(
-        &self,
-        request: api::v1::region::InsertRequests,
-    ) -> Result<(), Error> {
-        self.handle_inserts_inner(request).await
-    }
-
-    async fn handle_mark_window_dirty(
-        &self,
-        _req: api::v1::flow::DirtyWindowRequests,
-    ) -> Result<(), Error> {
-        UnsupportedSnafu {
-            reason: "handle_mark_window_dirty in streaming engine",
-        }
-        .fail()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use api::v1::flow::AdminArg as WireAdminArg;
+    use catalog::memory::new_memory_catalog_manager;
+    use common_base::Plugins;
     use common_meta::ddl::create_flow::INTERNAL_EVAL_SCHEDULE_KEY;
+    use common_meta::key::TableMetadataManager;
+    use common_meta::key::flow::FlowMetadataManager;
+    use common_meta::key::flow::flow_info::FlowInfoValue;
+    use common_meta::kv_backend::memory::MemoryKvBackend;
+    use query::options::QueryOptions;
+    use table::table_name::TableName;
 
-    use super::decode_internal_eval_schedule;
+    use super::{
+        FlownodeEngine, decode_admin_args, decode_internal_eval_schedule, serve_flow_admin,
+    };
+    use crate::CreateFlowArgs;
+    use crate::batching_mode::BatchingModeOptions;
+    use crate::batching_mode::engine::BatchingEngine;
+    use crate::batching_mode::frontend_client::FrontendClient;
+    use crate::engine::FlowEngine;
     use crate::error::Error;
+    use crate::flow_admin::{
+        AdminArg, FlowAdminHandler, FlowAdminRegistry, FlowAdminRegistryRef, FlowAdminRequest,
+    };
+
+    async fn new_test_engine() -> FlownodeEngine {
+        let kv_backend = Arc::new(MemoryKvBackend::new());
+        let table_meta = Arc::new(TableMetadataManager::new(kv_backend.clone()));
+        table_meta.init().await.unwrap();
+        let flow_meta = Arc::new(FlowMetadataManager::new(kv_backend));
+        let catalog_manager = new_memory_catalog_manager().unwrap();
+        let query_engine = crate::test_utils::create_test_query_engine();
+        let (frontend_client, _handler) =
+            FrontendClient::from_empty_grpc_handler(QueryOptions::default());
+        let batching = Arc::new(BatchingEngine::new(
+            Arc::new(frontend_client),
+            query_engine,
+            flow_meta.clone(),
+            table_meta,
+            catalog_manager.clone(),
+            BatchingModeOptions::default(),
+        ));
+
+        FlownodeEngine::new(None, batching, flow_meta, catalog_manager, Plugins::new())
+    }
+
+    fn create_flow_args(flow_type: Option<&str>) -> CreateFlowArgs {
+        let mut flow_options = HashMap::new();
+        if let Some(flow_type) = flow_type {
+            flow_options.insert("flow_type".to_string(), flow_type.to_string());
+        }
+
+        CreateFlowArgs {
+            flow_id: 1024,
+            sink_table_name: [
+                "greptime_public".to_string(),
+                "public".to_string(),
+                "old_sink".to_string(),
+            ],
+            source_table_ids: vec![],
+            create_if_not_exists: false,
+            or_replace: false,
+            expire_after: None,
+            eval_interval: Some(60),
+            comment: None,
+            sql: "SELECT 1".to_string(),
+            flow_options,
+            query_ctx: None,
+            eval_schedule: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_old_streaming_metadata_asks_for_recreation() {
+        let engine = new_test_engine().await;
+
+        // A flow persisted by the removed streaming executor must not run as batching: the
+        // recovery path goes through `create_flow`, so it reports that the flow needs recreation
+        // instead of silently executing different SQL semantics.
+        let err = engine
+            .create_flow(create_flow_args(Some("streaming")))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Unsupported { .. }),
+            "unexpected error: {err}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("no longer supported"), "unexpected: {msg}");
+        assert!(msg.contains("recreate"), "unexpected: {msg}");
+        assert!(!engine.flow_exist(1024).await.unwrap());
+
+        // `batching` and absent `flow_type` still reach the batching engine.
+        for flow_type in [Some("batching"), None] {
+            let err = engine.create_flow(create_flow_args(flow_type)).await;
+            let msg = err.err().map(|err| err.to_string()).unwrap_or_default();
+            assert!(!msg.contains("no longer supported"), "unexpected: {msg}");
+        }
+    }
+
+    /// The handler waits a full interval while recovery is still running, then
+    /// applies the marker. Exhausting that wait is covered by
+    /// `test_recover_wait_fails_when_recovery_never_finishes` on the same helper.
+    #[tokio::test]
+    async fn test_mark_window_dirty_waits_for_recovery() {
+        let engine = Arc::new(new_test_engine().await);
+        assert!(!engine.is_recover_done());
+
+        // Markers applied before recovery finished would dirty windows that are
+        // about to be rebuilt, so the RPC path waits instead of accepting them.
+        let recovering = {
+            let engine = engine.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                engine.set_done_recovering();
+            })
+        };
+        let started = std::time::Instant::now();
+        FlowEngine::handle_mark_window_dirty(
+            engine.as_ref(),
+            api::v1::flow::DirtyWindowRequests::default(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(1),
+            "the handler accepted the marker before its first recovery wait elapsed"
+        );
+        recovering.await.unwrap();
+        assert!(engine.is_recover_done());
+    }
+
+    #[tokio::test]
+    async fn test_recover_wait_accepts_recovery_during_the_last_wait() {
+        let engine = Arc::new(new_test_engine().await);
+        // Recovery finishes while the wait sleeps its final interval: the wait must
+        // report readiness instead of failing on its retry count.
+        let setter = {
+            let engine = engine.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                engine.set_done_recovering();
+            })
+        };
+        engine
+            .wait_for_flow_recover(0, std::time::Duration::from_millis(200), 1)
+            .await
+            .unwrap();
+        setter.await.unwrap();
+        assert!(engine.is_recover_done());
+    }
+
+    #[tokio::test]
+    async fn test_recover_wait_fails_when_recovery_never_finishes() {
+        let engine = new_test_engine().await;
+        let err = engine
+            .wait_for_flow_recover(0, std::time::Duration::from_millis(10), 2)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::FlowNotRecovered { .. }),
+            "unexpected: {err}"
+        );
+        assert!(!engine.is_recover_done());
+    }
 
     #[test]
     fn test_malformed_internal_eval_schedule_json_is_error() {
@@ -1032,5 +1160,199 @@ mod tests {
                 if reason.contains("Invalid internal eval schedule payload")
         ));
         assert!(!flow_options.contains_key(INTERNAL_EVAL_SCHEDULE_KEY));
+    }
+
+    struct RecordingHandler {
+        name: &'static str,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl FlowAdminHandler for RecordingHandler {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        async fn handle(&self, request: FlowAdminRequest<'_>) -> crate::Result<String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(format!(
+                "{}.{}#{}",
+                request.catalog, request.flow, request.flow_id
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_admin_refuses_a_function_this_flownode_does_not_serve() {
+        let flow_metadata_manager = FlowMetadataManager::new(Arc::new(MemoryKvBackend::new()));
+        flow_metadata_manager
+            .create_flow_metadata(42, demo_flow_info(), vec![])
+            .await
+            .unwrap();
+
+        let err = serve_flow_admin(
+            &flow_metadata_manager,
+            &Plugins::new(),
+            "flow_demo",
+            demo_admin_request(42),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, Error::Unsupported { .. }), "{err}");
+        assert!(err.to_string().contains("`flow_demo`"), "{err}");
+        assert!(err.to_string().contains("no flow admin registry"), "{err}");
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let err = serve_flow_admin(
+            &flow_metadata_manager,
+            &plugin_serving_flow_demo(&calls),
+            "flow_other",
+            demo_admin_request(42),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, Error::Unsupported { .. }), "{err}");
+        assert!(err.to_string().contains("`flow_other`"), "{err}");
+        assert_eq!(0, calls.load(Ordering::SeqCst));
+    }
+
+    fn plugin_serving_flow_demo(calls: &Arc<AtomicUsize>) -> Plugins {
+        let plugin = Plugins::new();
+        plugin.insert::<FlowAdminRegistryRef>(Arc::new(
+            FlowAdminRegistry::try_new(vec![Arc::new(RecordingHandler {
+                name: "flow_demo",
+                calls: calls.clone(),
+            })])
+            .unwrap(),
+        ));
+        plugin
+    }
+
+    fn demo_flow_info() -> FlowInfoValue {
+        FlowInfoValue {
+            source_table_ids: vec![],
+            all_source_table_names: vec![],
+            unresolved_source_table_names: vec![],
+            sink_table_name: TableName::new("greptime", "public", "demo_sink"),
+            flownode_ids: Default::default(),
+            catalog_name: "greptime".to_string(),
+            query_context: None,
+            flow_name: "demo".to_string(),
+            raw_sql: "SELECT 1".to_string(),
+            expire_after: None,
+            eval_interval_secs: None,
+            comment: String::new(),
+            options: Default::default(),
+            status: Default::default(),
+            created_time: Default::default(),
+            updated_time: Default::default(),
+            eval_schedule: None,
+            allow_sink_create: true,
+        }
+    }
+
+    fn demo_admin_request(flow_id: u32) -> FlowAdminRequest<'static> {
+        FlowAdminRequest {
+            flow_id,
+            catalog: "greptime",
+            flow: "demo",
+            args: &[],
+        }
+    }
+
+    #[tokio::test]
+    async fn test_admin_refuses_a_flow_name_that_resolves_to_no_flow() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let flow_metadata_manager = FlowMetadataManager::new(Arc::new(MemoryKvBackend::new()));
+
+        let err = serve_flow_admin(
+            &flow_metadata_manager,
+            &plugin_serving_flow_demo(&calls),
+            "flow_demo",
+            demo_admin_request(42),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, Error::InvalidQuery { .. }), "{err}");
+        assert!(err.to_string().contains("`greptime.demo`"), "{err}");
+        assert!(err.to_string().contains("resolves to no flow"), "{err}");
+        assert_eq!(0, calls.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_admin_refuses_a_flow_id_the_name_no_longer_resolves_to() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let plugin = plugin_serving_flow_demo(&calls);
+        let flow_metadata_manager = FlowMetadataManager::new(Arc::new(MemoryKvBackend::new()));
+        let info = demo_flow_info();
+        flow_metadata_manager
+            .create_flow_metadata(42, info.clone(), vec![])
+            .await
+            .unwrap();
+
+        let answer = serve_flow_admin(
+            &flow_metadata_manager,
+            &plugin,
+            "flow_demo",
+            demo_admin_request(42),
+        )
+        .await
+        .unwrap();
+        assert_eq!("greptime.demo#42", answer);
+
+        flow_metadata_manager
+            .destroy_flow_metadata(42, &info)
+            .await
+            .unwrap();
+        flow_metadata_manager
+            .create_flow_metadata(43, info, vec![])
+            .await
+            .unwrap();
+
+        let err = serve_flow_admin(
+            &flow_metadata_manager,
+            &plugin,
+            "flow_demo",
+            demo_admin_request(42),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidQuery { .. }), "{err}");
+        assert!(err.to_string().contains("flow id 43"), "{err}");
+        assert_eq!(1, calls.load(Ordering::SeqCst));
+    }
+
+    fn text(value: &str) -> WireAdminArg {
+        WireAdminArg {
+            text: Some(value.to_string()),
+        }
+    }
+
+    fn null() -> WireAdminArg {
+        WireAdminArg { text: None }
+    }
+
+    #[test]
+    fn test_admin_args_keep_their_own_text_and_their_null_positions() {
+        assert_eq!(
+            vec![
+                AdminArg::value("n:"),
+                AdminArg::value("v:x"),
+                AdminArg::value("-1000"),
+                AdminArg::value(""),
+                AdminArg::Null,
+            ],
+            decode_admin_args(vec![
+                text("n:"),
+                text("v:x"),
+                text("-1000"),
+                text(""),
+                null(),
+            ])
+        );
+        assert!(decode_admin_args(vec![]).is_empty());
     }
 }

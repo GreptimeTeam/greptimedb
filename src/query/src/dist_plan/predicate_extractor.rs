@@ -20,7 +20,8 @@ use std::collections::HashSet;
 
 use common_telemetry::debug;
 use datafusion_common::Result as DfResult;
-use datafusion_expr::{Expr, LogicalPlan, Operator, utils::split_conjunction};
+use datafusion_expr::utils::{conjunction, split_conjunction};
+use datafusion_expr::{Expr, LogicalPlan, Operator};
 use datatypes::value::Value;
 use partition::expr::{Operand, PartitionExpr, RestrictedOp};
 
@@ -28,15 +29,15 @@ use partition::expr::{Operand, PartitionExpr, RestrictedOp};
 pub struct PredicateExtractor;
 
 impl PredicateExtractor {
-    /// Extract partition expressions for partition columns from logical plan  
-    /// This method returns PartitionExpr objects suitable for ConstraintPruner
+    /// Extracts partition constraints that apply to the underlying table scan.
     pub fn extract_partition_expressions(
         plan: &LogicalPlan,
         partition_columns: &[String],
     ) -> DfResult<Vec<PartitionExpr>> {
-        // Collect all filter expressions from the logical plan
-        let mut filter_exprs = Vec::new();
-        Self::collect_filter_expressions(plan, &mut filter_exprs)?;
+        let (mut filter_exprs, pushed_filters) = Self::scan_filters(plan);
+        // The pruner treats separate expressions as alternatives. TableScan filters are conjunctive.
+        let pushed = conjunction(pushed_filters.iter().cloned());
+        filter_exprs.extend(pushed.as_ref());
 
         if filter_exprs.is_empty() {
             return Ok(Vec::new());
@@ -47,14 +48,14 @@ impl PredicateExtractor {
         let partition_set: HashSet<String> = partition_columns.iter().cloned().collect();
 
         for filter_expr in filter_exprs {
-            let partition_expr = match DataFusionExprConverter::convert(&filter_expr) {
+            let partition_expr = match DataFusionExprConverter::convert(filter_expr) {
                 Ok(expr) => Some(expr),
                 Err(err) => {
                     debug!(
                         "Failed to convert filter expression to PartitionExpr: {}, trying conjuncts",
                         err
                     );
-                    split_conjunction(&filter_expr)
+                    split_conjunction(filter_expr)
                         .into_iter()
                         .filter_map(|conjunct| match DataFusionExprConverter::convert(conjunct) {
                             Ok(expr) => Some(expr),
@@ -100,47 +101,57 @@ impl PredicateExtractor {
         Ok(partition_exprs)
     }
 
-    /// Collect all filter expressions from a logical plan.
-    ///
-    /// Besides explicit [`LogicalPlan::Filter`] nodes, this must also collect
-    /// predicates already stored in [`LogicalPlan::TableScan`] filters. The
-    /// distributed planner runs a focused DataFusion `PushDownFilter` pass
-    /// before `MergeScan` wrapping, so partition predicates may no longer exist
-    /// as standalone `Filter` nodes by the time region pruning calls this
-    /// extractor. If we ignored `TableScan.filters`, region pruning would miss
-    /// predicates that were successfully pushed down for scan-level pruning.
-    fn collect_filter_expressions(plan: &LogicalPlan, expressions: &mut Vec<Expr>) -> DfResult<()> {
-        if let LogicalPlan::Filter(filter) = plan {
-            expressions.push(filter.predicate.clone());
-        }
-
-        // Collect filters that DataFusion's PushDownFilter stored in TableScan.
-        // `TableScan.filters` is conjunctive: DataFusion passes scan filters as
-        // a list but the table scan must satisfy all of them. Preserve that AND
-        // semantics for partition pruning instead of returning the filters as
-        // independent top-level expressions.
-        if let LogicalPlan::TableScan(table_scan) = plan
-            && let Some(expr) = Self::conjunction(table_scan.filters.iter().cloned())
-        {
-            expressions.push(expr);
-        }
-
-        // Recursively visit children
-        for child in plan.inputs() {
-            Self::collect_filter_expressions(child, expressions)?;
-        }
-
-        // TODO(ruihang): support plans involve multiple relations.
-        if plan.inputs().len() > 1 {
-            expressions.clear();
-        }
-
-        Ok(())
+    /// Extracts literal equalities that every matching row of a single scan must satisfy.
+    pub(crate) fn extract_scan_equalities(
+        plan: &LogicalPlan,
+        partition_columns: &[String],
+    ) -> Vec<PartitionExpr> {
+        let (filters, pushed_filters) = Self::scan_filters(plan);
+        filters
+            .into_iter()
+            .chain(pushed_filters)
+            .flat_map(split_conjunction)
+            .filter_map(|predicate| {
+                let Expr::BinaryExpr(binary) = predicate else {
+                    return None;
+                };
+                if binary.op != Operator::Eq {
+                    return None;
+                }
+                let expr = DataFusionExprConverter::convert(predicate).ok()?;
+                let (Operand::Column(column), Operand::Value(_)) = (expr.lhs(), expr.rhs()) else {
+                    return None;
+                };
+                partition_columns.contains(column).then_some(expr)
+            })
+            .collect()
     }
 
-    fn conjunction(mut expressions: impl Iterator<Item = Expr>) -> Option<Expr> {
-        let first = expressions.next()?;
-        Some(expressions.fold(first, |acc, expr| acc.and(expr)))
+    /// Returns the filters immediately above a single scan and those pushed into it.
+    /// A projection can redefine a column, and a limit selects rows before an outer filter.
+    fn scan_filters(mut plan: &LogicalPlan) -> (Vec<&Expr>, &[Expr]) {
+        let mut predicates = Vec::new();
+        loop {
+            match plan {
+                LogicalPlan::TableScan(scan) => {
+                    if scan.fetch.is_some() {
+                        predicates.clear();
+                    }
+                    return (predicates, &scan.filters);
+                }
+                LogicalPlan::Filter(filter) => {
+                    predicates.push(&filter.predicate);
+                    plan = &filter.input;
+                }
+                _ => {
+                    predicates.clear();
+                    let [input] = plan.inputs()[..] else {
+                        return (Vec::new(), &[]);
+                    };
+                    plan = input;
+                }
+            }
+        }
     }
 }
 

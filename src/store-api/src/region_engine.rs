@@ -15,7 +15,7 @@
 //! Region Engine's definition
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::{Debug, Display};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -23,11 +23,14 @@ use std::time::Instant;
 
 use api::greptime_proto::v1::meta::{GrantedRegion as PbGrantedRegion, RegionRole as PbRegionRole};
 use api::region::RegionResponse;
+use api::v1::SemanticType;
 use async_trait::async_trait;
-use common_error::ext::BoxedError;
+use common_error::ext::{BoxedError, PlainError};
+use common_error::status_code::StatusCode;
 use common_recordbatch::adapter::RegionQueryStatCounters;
 use common_recordbatch::{EmptyRecordBatchStream, QueryMemoryTracker, SendableRecordBatchStream};
 use common_time::Timestamp;
+use datafusion_common::ScalarValue;
 use datafusion_execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
 use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_physical_plan::{DisplayAs, DisplayFormatType, PhysicalExpr};
@@ -47,6 +50,7 @@ use crate::metadata::RegionMetadataRef;
 use crate::region_request::{
     BatchRegionDdlRequest, RegionCatchupRequest, RegionOpenRequest, RegionPutRequest, RegionRequest,
 };
+use crate::sketch::SketchReader;
 use crate::storage::{ColumnId, FileId, RegionId, ScanRequest, SequenceNumber};
 
 /// The settable region role state.
@@ -58,6 +62,13 @@ pub enum SettableRegionRoleState {
     Leader,
     /// Enter staging mode. Region remains writable but disables checkpoint, compaction and flush. Only allowed from normal leader state.
     StagingLeader,
+}
+
+impl SettableRegionRoleState {
+    /// Returns true for a change to follower or downgrading leader.
+    pub fn is_downgrade(&self) -> bool {
+        matches!(self, Self::Follower | Self::DowngradingLeader)
+    }
 }
 
 impl Display for SettableRegionRoleState {
@@ -316,6 +327,56 @@ pub struct PartitionRange {
     pub identifier: usize,
 }
 
+/// Proven extremum of one column across a metadata-answered source subset.
+#[derive(Default, Clone, Debug, PartialEq)]
+pub enum ExactValueStat {
+    /// The extremum was not requested or could not be proven.
+    #[default]
+    Absent,
+    /// Every visible row in the subset is NULL (including an empty subset).
+    AllNull,
+    /// Exact non-null extremum across all visible rows in the subset.
+    Value(ScalarValue),
+}
+
+/// Proven statistics of one physical column across a metadata-answered subset.
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct ExactColumnStats {
+    /// Exact number of NULL values when proven.
+    pub null_count: Option<usize>,
+    /// Exact minimum value when proven.
+    pub min_value: ExactValueStat,
+    /// Exact maximum value when proven.
+    pub max_value: ExactValueStat,
+}
+
+/// Proven statistics for a complete scan or the metadata-answered half of a
+/// [`StatisticsSplit`].
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct MetadataAggrStats {
+    /// Exact visible row count when the subset is row-set equivalent (1:1 with
+    /// post-deduplication rows). `None` when only idempotent extrema are proven.
+    pub exact_rows: Option<usize>,
+    /// Per-column statistics keyed by physical [`ColumnId`].
+    pub columns: HashMap<ColumnId, ExactColumnStats>,
+}
+
+impl MetadataAggrStats {
+    /// Creates statistics holding only an exact row count.
+    pub fn exact_rows(rows: usize) -> Self {
+        Self {
+            exact_rows: Some(rows),
+            columns: HashMap::new(),
+        }
+    }
+
+    /// Returns whether neither an exact row count nor any column statistic is
+    /// present.
+    pub fn is_empty(&self) -> bool {
+        self.exact_rows.is_none() && self.columns.is_empty()
+    }
+}
+
 /// Properties of the [RegionScanner].
 #[derive(Debug, Default)]
 pub struct ScannerProperties {
@@ -335,6 +396,14 @@ pub struct ScannerProperties {
     /// Whether total_rows is exact before applying query predicates.
     total_rows_is_exact: bool,
 
+    /// Proven statistics after static query predicates, prepared against the
+    /// scanner's read view. Absent unless an engine has proved visibility.
+    metadata_aggr_stats: Option<MetadataAggrStats>,
+
+    /// Whether an accepted dynamic filter masks base exact row statistics until
+    /// `reset_state` clears dynamic filters.
+    has_dyn_filters: bool,
+
     /// Whether to yield an empty batch to distinguish partition ranges.
     pub distinguish_partition_range: bool,
 
@@ -349,9 +418,65 @@ pub struct ScannerProperties {
     query_load_region_id: Option<RegionId>,
     /// Counters that should receive query-load metrics for this scanner.
     query_stat_counters: Option<RegionQueryStatCounters>,
+    /// Set if the identifiers of the ranges are in the order of their smallest keys.
+    table_progress: Option<Arc<TableScanProgress>>,
+}
+
+/// Reports which tables of a physical metric region a scan has passed.
+///
+/// The scanner numbers its ranges in the order of their smallest primary keys, which
+/// start with a table id, and returns the rows of each range in key order.
+#[derive(Debug)]
+pub struct TableScanProgress {
+    /// Lower bound of the table ids in each range, by range identifier.
+    first_tables: Vec<u32>,
+    /// Lower bound of the table ids that each partition still returns.
+    bounds: Mutex<Vec<u32>>,
+}
+
+impl TableScanProgress {
+    /// Creates the progress of a scan from the first table of each range, which must be
+    /// in ascending order.
+    pub fn new(first_tables: Vec<u32>) -> Self {
+        debug_assert!(first_tables.is_sorted());
+        Self {
+            first_tables,
+            bounds: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Records that `partition` is about to return rows of `table`, that the rows after
+    /// them in the same range are not below, and that the range `next` follows, if any.
+    pub fn advance(&self, partition: usize, table: u32, next: Option<usize>) {
+        let next = next.map_or(u32::MAX, |range| {
+            self.first_tables.get(range).copied().unwrap_or(0)
+        });
+        let mut bounds = self.bounds.lock().unwrap();
+        if bounds.len() <= partition {
+            bounds.resize(partition + 1, 0);
+        }
+        bounds[partition] = table.min(next);
+    }
+
+    /// Returns a table id that no later row of `partition` is below.
+    pub fn lower_bound(&self, partition: usize) -> u32 {
+        let bounds = self.bounds.lock().unwrap();
+        bounds.get(partition).copied().unwrap_or(0)
+    }
 }
 
 impl ScannerProperties {
+    /// Sets the progress of a scanner whose ranges are numbered in key order.
+    pub fn with_table_progress(mut self, progress: Option<Arc<TableScanProgress>>) -> Self {
+        self.table_progress = progress;
+        self
+    }
+
+    /// Returns the progress of a scanner whose ranges are numbered in key order.
+    pub fn table_progress(&self) -> Option<&Arc<TableScanProgress>> {
+        self.table_progress.as_ref()
+    }
+
     /// Sets append mode for scanner.
     pub fn with_append_mode(mut self, append_mode: bool) -> Self {
         self.append_mode = append_mode;
@@ -370,6 +495,45 @@ impl ScannerProperties {
         self
     }
 
+    /// Sets an exact count for the complete scan, including static predicates.
+    pub fn with_exact_num_rows(mut self, rows: Option<usize>) -> Self {
+        self.metadata_aggr_stats = rows.map(MetadataAggrStats::exact_rows);
+        self
+    }
+
+    /// Sets prepared metadata-aggregation statistics for the complete scan.
+    pub fn with_metadata_aggr_stats(mut self, stats: Option<MetadataAggrStats>) -> Self {
+        self.metadata_aggr_stats = stats.filter(|stats| !stats.is_empty());
+        self
+    }
+
+    /// Returns the prepared exact count after all static scan predicates, unless
+    /// masked by an active dynamic filter.
+    pub fn exact_num_rows(&self) -> Option<usize> {
+        self.metadata_aggr_stats()
+            .and_then(|stats| stats.exact_rows)
+    }
+
+    /// Returns the prepared metadata-aggregation statistics for the complete
+    /// scan, unless masked by an active dynamic filter.
+    pub fn metadata_aggr_stats(&self) -> Option<&MetadataAggrStats> {
+        if self.has_dyn_filters {
+            None
+        } else {
+            self.metadata_aggr_stats.as_ref()
+        }
+    }
+
+    /// Masks prepared statistics while at least one accepted dynamic filter is active.
+    pub fn mask_for_dyn_filters(&mut self) {
+        self.has_dyn_filters = true;
+    }
+
+    /// Clears the dynamic-filter statistics mask when resetting execution state.
+    pub fn clear_dyn_filters_mask(&mut self) {
+        self.has_dyn_filters = false;
+    }
+
     /// Creates a new [`ScannerProperties`] with the given partitioning.
     pub fn new(partitions: Vec<Vec<PartitionRange>>, append_mode: bool, total_rows: usize) -> Self {
         Self {
@@ -377,17 +541,27 @@ impl ScannerProperties {
             append_mode,
             total_rows,
             total_rows_is_exact: false,
+            metadata_aggr_stats: None,
+            has_dyn_filters: false,
             distinguish_partition_range: false,
             target_partitions: 0,
             logical_region: false,
             query_load_region_id: None,
             query_stat_counters: None,
+            table_progress: None,
         }
     }
 
-    /// Updates the properties with the given [PrepareRequest].
-    pub fn prepare(&mut self, request: PrepareRequest) {
+    /// Updates the properties with the given [PrepareRequest]. Returns whether the ranges
+    /// after it only reorder or regroup the ranges before it.
+    pub fn prepare(&mut self, request: PrepareRequest) -> bool {
+        let mut preserved = true;
         if let Some(ranges) = request.ranges {
+            preserved = same_partition_ranges(&self.partitions, &ranges);
+            if !preserved {
+                self.metadata_aggr_stats = None;
+                self.total_rows_is_exact = false;
+            }
             self.partitions = ranges;
         }
         if let Some(distinguish_partition_range) = request.distinguish_partition_range {
@@ -396,6 +570,7 @@ impl ScannerProperties {
         if let Some(target_partitions) = request.target_partitions {
             self.target_partitions = target_partitions;
         }
+        preserved
     }
 
     /// Returns the number of actual partitions.
@@ -411,9 +586,10 @@ impl ScannerProperties {
         self.total_rows
     }
 
-    /// Returns whether the source row count is exact before query predicates.
+    /// Returns whether the source row count is exact before query predicates,
+    /// unless masked by an active dynamic filter.
     pub fn total_rows_is_exact(&self) -> bool {
-        self.total_rows_is_exact
+        !self.has_dyn_filters && self.total_rows_is_exact
     }
 
     /// Returns whether the scanner reads one logical metric region, including a
@@ -457,10 +633,24 @@ impl ScannerProperties {
     }
 }
 
+/// Checks that range assignment only reordered or regrouped the original ranges.
+fn same_partition_ranges(left: &[Vec<PartitionRange>], right: &[Vec<PartitionRange>]) -> bool {
+    let mut left: Vec<_> = left.iter().flatten().collect();
+    let mut right: Vec<_> = right.iter().flatten().collect();
+    if left.len() != right.len() {
+        return false;
+    }
+    let key = |range: &&PartitionRange| (range.identifier, range.start, range.end, range.num_rows);
+    left.sort_unstable_by_key(key);
+    right.sort_unstable_by_key(key);
+    left == right
+}
+
 /// Request to override the scanner properties.
 #[derive(Default)]
 pub struct PrepareRequest {
-    /// Assigned partition ranges.
+    /// Range assignment may reorder and regroup existing ranges. Exact row
+    /// counts require preserving each range unchanged with its original multiplicity.
     pub ranges: Option<Vec<Vec<PartitionRange>>>,
     /// Distringuishes partition range by empty batches.
     pub distinguish_partition_range: Option<bool>,
@@ -560,6 +750,10 @@ pub const NO_BOUND_LABEL_SOURCE: RawLabelSource = RawLabelSource::Explicit;
 /// label layout the stream's own chunks declare. Stream finality applies to all related input
 /// series, not aggregate groups or vector-match state.
 pub trait RawSeriesStream: Stream<Item = Result<RawSeriesChunk, BoxedError>> + Send {
+    /// Identity layout shared by every chunk, known before the first poll.
+    fn identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        Default::default()
+    }
     /// Returns the schema shared by all chunks; raw schemas have no evaluation grid.
     fn schema(&self) -> &Arc<SeriesSchema>;
     /// Returns scan-bound label metadata. The binding does not dictate representation:
@@ -595,9 +789,9 @@ pub type SendableRawSeriesStream = Pin<Box<dyn RawSeriesStream>>;
 /// Stable identity metadata for one ordinal in a prepared series source.
 #[derive(Clone, Debug)]
 pub struct SeriesInfo {
-    /// Complete source identity, not a TSID or hash alone. Explicit-label sources
-    /// may use an opaque domain-qualified identity instead of a label-bearing key.
-    pub primary_key: datatypes::arrow::buffer::Buffer,
+    /// Complete source identity, not a TSID or hash alone. Every region holding a fragment of
+    /// one series reports the same identity, so it must not be qualified by region.
+    pub identity: datatypes::series::raw::SeriesIdentity,
     /// Complete explicit metric name and labels, not a partial label projection; or `None` for
     /// primary-key label binding (undecoded, not nameless). The metric name itself may be absent.
     pub metric: Option<datatypes::series::SeriesLabels>,
@@ -641,12 +835,84 @@ pub trait PreparedSeriesSource: Send + Sync {
     ) -> Result<SendableRawSeriesStream, BoxedError>;
 }
 
+/// Opaque identity of the rows a scan reads in a time range. See
+/// [RegionScanner::time_range_fingerprints].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TimeRangeFingerprint(Vec<u8>);
+
+/// What a scanner can tell about the rows it reads in a time range. See
+/// [RegionScanner::time_range_fingerprints].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimeRangeRows {
+    /// The scanner cannot vouch for the rows.
+    Unknown,
+    /// The scanner reads no rows.
+    Empty,
+    /// The identity of the rows the scanner reads.
+    Fingerprint(TimeRangeFingerprint),
+}
+
+impl TimeRangeFingerprint {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// A scan split into sources answered from metadata and a residual scan.
+///
+/// The two parts are source-disjoint when row-set equivalence holds: no row
+/// the residual scan yields is included in `stats.exact_rows`, so scalar
+/// aggregates over the original scan can merge `stats` once with the partial
+/// aggregate of the residual scan.
+#[derive(Debug)]
+pub struct StatisticsSplit {
+    /// Proven metadata statistics of the sources excluded from `residual`.
+    pub stats: MetadataAggrStats,
+    /// All remaining sources, merged and deduplicated together.
+    pub residual: RegionScannerRef,
+}
+
+impl StatisticsSplit {
+    /// Creates a split holding only an exact row count.
+    pub fn from_exact_rows(exact_rows: usize, residual: RegionScannerRef) -> Self {
+        Self {
+            stats: MetadataAggrStats::exact_rows(exact_rows),
+            residual,
+        }
+    }
+
+    /// Returns the proven exact row count of the metadata-answered sources, if
+    /// row-set equivalence holds.
+    pub fn exact_rows(&self) -> Option<usize> {
+        self.stats.exact_rows
+    }
+}
+
 /// A scanner that provides a way to scan the region concurrently.
 ///
 /// The scanner splits the region into partitions so that each partition can be scanned concurrently.
 /// You can use this trait to implement an [`ExecutionPlan`](datafusion_physical_plan::ExecutionPlan).
 pub trait RegionScanner: Debug + DisplayAs + Send {
     fn name(&self) -> &str;
+
+    /// Borrows the metadata statistics of a prepared split without consuming
+    /// it, allowing an optimizer rule to validate all aggregate expressions
+    /// before committing to [`Self::take_statistics_split`].
+    fn statistics_split_stats(&self) -> Option<&MetadataAggrStats> {
+        None
+    }
+
+    /// Takes the source split an engine prepared for a scan hinted with
+    /// `metadata_aggr_hint`. On success the caller must replace this scanner
+    /// with the residual scan and merge `stats` once. Partition assignments
+    /// must use the residual scanner's ranges.
+    fn take_statistics_split(&mut self) -> Option<StatisticsSplit> {
+        None
+    }
 
     /// Returns the properties of the scanner.
     fn properties(&self) -> &ScannerProperties;
@@ -686,6 +952,11 @@ pub trait RegionScanner: Debug + DisplayAs + Send {
         _label_source: &RawLabelSource,
     ) -> Result<Option<Arc<SeriesSchema>>, BoxedError> {
         Ok(None)
+    }
+
+    /// The transport identity used by this scanner's raw streams.
+    fn raw_series_identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        Default::default()
     }
 
     /// Whether raw chunks carry complete explicit labels under this scan binding.
@@ -752,6 +1023,29 @@ pub trait RegionScanner: Debug + DisplayAs + Send {
 
     /// Check if there is any predicate exclude region partition exprs that may be executed in this scanner.
     fn has_predicate_without_region(&self) -> bool;
+
+    /// Returns what this scanner reads in each `[start, end)` of the time index in
+    /// `ranges`, which must be sorted and disjoint.
+    ///
+    /// Two scanners built from the same request return equal fingerprints for a range
+    /// only if they read the same rows in it. A fingerprint describes the data the scanner
+    /// was built on, not the region's current state, so states computed by this scan
+    /// always match the fingerprint it reports. A scanner therefore returns
+    /// [TimeRangeRows::Unknown] for a range that its memtable reads can add rows to,
+    /// including rows written while it runs, and for every range once
+    /// [RegionScanner::prepare] has replaced its ranges with anything other than a
+    /// regrouping of the ranges it was built with. [TimeRangeRows::Empty] holds under the
+    /// same conditions.
+    ///
+    /// The result does not cover dynamic filters added after the scanner is built, which
+    /// can prune what it reads. Callers that reuse states computed from the rows must not
+    /// do so for a scanner with dynamic filters.
+    fn time_range_fingerprints(
+        &self,
+        ranges: &[(common_time::Timestamp, common_time::Timestamp)],
+    ) -> Vec<TimeRangeRows> {
+        vec![TimeRangeRows::Unknown; ranges.len()]
+    }
 
     /// Add the given dynamic filter expressions to the predicate of the scanner.
     /// Returns a vector of booleans indicating which filter expressions were applied.
@@ -830,10 +1124,10 @@ pub struct RegionStatistic {
     #[serde(default)]
     /// The total bytes written of the region since region opened.
     pub written_bytes: u64,
-    /// Total ingested Parquet bytes since the region opened.
-    /// Currently counts only committed flush output.
+    /// Total ingested data-file bytes since the region opened.
+    /// Counts committed flush output and newly ingested region-local Parquet and Narthex sample files.
     ///
-    /// Excludes index files, compaction and imported SSTs.
+    /// Excludes index files, compaction output, and generic file attachments such as repartition.
     /// Resets when the region instance is recreated; manifest replay does not increment it.
     /// Accepts the legacy `flushed_parquet_bytes` key; upgrade metasrv before datanodes.
     #[serde(default, alias = "flushed_parquet_bytes")]
@@ -1025,6 +1319,106 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn test_table_scan_progress_is_a_lower_bound() {
+        let progress = TableScanProgress::new(vec![1, 3, 7]);
+        // A partition that has not returned anything may return any table.
+        assert_eq!(progress.lower_bound(1), 0);
+        for (table, next, bound) in [
+            (1, Some(1), 1),
+            // The next range starts over at a smaller table.
+            (5, Some(1), 3),
+            (3, Some(2), 3),
+            (9, None, 9),
+        ] {
+            progress.advance(1, table, next);
+            assert_eq!(progress.lower_bound(1), bound);
+        }
+        assert_eq!(progress.lower_bound(0), 0);
+    }
+
+    #[test]
+    fn test_metadata_aggr_partition_range_assignment() {
+        let range = PartitionRange {
+            start: Timestamp::new_millisecond(0),
+            end: Timestamp::new_millisecond(1),
+            num_rows: 5,
+            identifier: 0,
+        };
+        let later = PartitionRange {
+            start: range.end,
+            end: Timestamp::new_millisecond(2),
+            identifier: 1,
+            ..range
+        };
+        let original = vec![vec![range, later]];
+        for (replacement, exact) in [
+            (vec![vec![later], vec![range]], true),
+            (vec![vec![later]], false),
+            (vec![vec![range, range]], false),
+            (
+                vec![vec![
+                    PartitionRange {
+                        num_rows: 4,
+                        ..range
+                    },
+                    later,
+                ]],
+                false,
+            ),
+        ] {
+            let mut properties = ScannerProperties::new(original.clone(), true, 10)
+                .with_exact_num_rows(Some(10))
+                .with_total_rows_is_exact(true);
+            properties.prepare(PrepareRequest::default().with_ranges(replacement));
+            assert_eq!(properties.exact_num_rows(), exact.then_some(10));
+            assert_eq!(properties.total_rows_is_exact(), exact);
+        }
+    }
+
+    #[test]
+    fn test_scanner_properties_dyn_filter_mask_and_range_subset() {
+        let range = PartitionRange {
+            start: Timestamp::new_millisecond(0),
+            end: Timestamp::new_millisecond(1),
+            num_rows: 5,
+            identifier: 0,
+        };
+        let later = PartitionRange {
+            start: range.end,
+            end: Timestamp::new_millisecond(2),
+            identifier: 1,
+            ..range
+        };
+
+        let mut properties = ScannerProperties::new(vec![vec![range, later]], true, 10)
+            .with_exact_num_rows(Some(10))
+            .with_total_rows_is_exact(true);
+        assert_eq!(properties.exact_num_rows(), Some(10));
+        assert!(properties.total_rows_is_exact());
+
+        // Dynamic-filter masking hides both exact row paths without erasing base state.
+        properties.mask_for_dyn_filters();
+        assert_eq!(properties.exact_num_rows(), None);
+        assert!(properties.metadata_aggr_stats().is_none());
+        assert!(!properties.total_rows_is_exact());
+
+        // Reordering whole-scan ranges while masked keeps base counts restorable.
+        properties.prepare(PrepareRequest::default().with_ranges(vec![vec![later], vec![range]]));
+        assert_eq!(properties.exact_num_rows(), None);
+        properties.clear_dyn_filters_mask();
+        assert_eq!(properties.exact_num_rows(), Some(10));
+        assert!(properties.metadata_aggr_stats().is_some());
+        assert!(properties.total_rows_is_exact());
+
+        // Subsetting ranges while masked permanently invalidates base exactness across reset.
+        properties.mask_for_dyn_filters();
+        properties.prepare(PrepareRequest::default().with_ranges(vec![vec![later]]));
+        properties.clear_dyn_filters_mask();
+        assert_eq!(properties.exact_num_rows(), None);
+        assert!(!properties.total_rows_is_exact());
+    }
 
     #[tokio::test]
     async fn single_partition_scanner_raw_scan_panics_and_preserves_legacy_read() {
@@ -1343,10 +1737,58 @@ impl SyncRegionFromResponse {
     }
 }
 
+/// The source regions that publish their files into a target region another source publishes
+/// into too.
+///
+/// This is the shape in which a repartition can publish one object twice: two distinct sources
+/// hand their file sets to the same target, so a shared object and a materialized copy of it can
+/// both become visible there. It is also the exact shape that the two ownership checks guard - the
+/// pre-publication check of the repartition procedure, which asks [`Self`] which sources to
+/// validate, and the remap-time guard
+/// (`mito2::remap_manifest::RemapManifest::is_split`), which exempts the other shapes.
+///
+/// The predicate is deliberately stated per *target*, not per source count: whether one source
+/// feeds one target or several says nothing about combining file sets. A one-to-many mapping
+/// hands each child its own part of every object, and a one-to-one mapping hands the object to
+/// the only target, so neither combines two sources' copies. Only a target fed by two or more
+/// distinct sources does.
+///
+/// Returned in ascending region id order, so a message that names them is stable.
+pub fn sources_sharing_a_target(mapping: &HashMap<RegionId, Vec<RegionId>>) -> Vec<RegionId> {
+    let mut sources_per_target: HashMap<RegionId, BTreeSet<RegionId>> = HashMap::new();
+    for (source, targets) in mapping {
+        for target in targets {
+            sources_per_target
+                .entry(*target)
+                .or_default()
+                .insert(*source);
+        }
+    }
+    let mut shared: BTreeSet<RegionId> = BTreeSet::new();
+    for sources in sources_per_target
+        .values()
+        .filter(|sources| sources.len() > 1)
+    {
+        shared.extend(sources.iter().copied());
+    }
+    shared.into_iter().collect()
+}
+
+/// Whether every target region receives files from at most one source region, i.e. whether
+/// no repartition in this mapping can publish an object twice.
+///
+/// The negation of [`sources_sharing_a_target`] being empty.
+pub fn every_target_has_a_single_source(mapping: &HashMap<RegionId, Vec<RegionId>>) -> bool {
+    sources_sharing_a_target(mapping).is_empty()
+}
+
 /// Request to remap manifests from old regions to new regions.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RemapManifestsRequest {
     /// The [`RegionId`] of a staging region used to obtain table directory and storage configuration for the remap operation.
+    ///
+    /// For a [`Self::validate_only`] request this is the region the check reads, which is an
+    /// ordinary (not staging) region.
     pub region_id: RegionId,
     /// Regions to remap manifests from.
     pub input_regions: Vec<RegionId>,
@@ -1354,6 +1796,15 @@ pub struct RemapManifestsRequest {
     pub region_mapping: HashMap<RegionId, Vec<RegionId>>,
     /// New partition expressions for the new regions.
     pub new_partition_exprs: HashMap<RegionId, String>,
+    /// Only verify that the request would be accepted, without remapping anything.
+    ///
+    /// A validate-only request reads the persisted manifest of [`Self::region_id`] and reports
+    /// whether the region holds a file it did not create itself; it does not require staging, does
+    /// not write and returns no manifest paths. `false` (the [`Default`]) keeps the ordinary
+    /// remapping behaviour, so an older caller is unaffected.
+    pub validate_only: bool,
+    /// All staging peers can apply `RemapStagingBlob` instead of a full region manifest.
+    pub use_remap_staging_blob: bool,
 }
 
 /// Response to remap manifests from old regions to new regions.
@@ -1377,15 +1828,70 @@ pub struct MitoCopyRegionFromRequest {
 
 #[derive(Debug, Clone)]
 pub struct MitoCopyRegionFromResponse {
-    /// Source SST IDs installed in the target by this copy. Shared references may
-    /// be installed without copying their physical objects. If no new references
-    /// need installation, returns the source IDs already present in the target.
-    /// This is not a count or inventory of physical object transfers.
+    /// Source SST IDs installed in the target by this copy.
     pub copied_file_ids: Vec<FileId>,
+}
+
+/// Identity and semantic role of a column bound by the Frontend planner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanColumnBinding {
+    /// Physical column identifier expected in the region metadata.
+    pub column_id: ColumnId,
+    /// Expected semantic role (tag, field, or timestamp) of the column.
+    pub semantic_type: SemanticType,
+}
+
+/// Expected schema binding for one column referenced by a scan or filter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedScanColumn {
+    /// Column name referenced by the scan plan.
+    pub name: String,
+    /// Physical column identifier and semantic role expected by the caller.
+    pub binding: ScanColumnBinding,
+    /// Expected Arrow data type observed by the caller.
+    pub data_type: datatypes::arrow::datatypes::DataType,
+    /// Expected nullability of the column.
+    pub is_nullable: bool,
+}
+
+/// Row bound and scan cost for the sources inspected at planning time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegionScanBounds {
+    /// Upper bound on physical rows across non-disjoint SSTs and time-intersecting memtables.
+    pub max_rows: u64,
+    /// Compressed SST bytes plus estimated memtable allocation, used only for costing.
+    pub scan_cost_bytes: u64,
+}
+
+/// Outcome of a memory-only metadata inspection on one region.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RegionScanBoundsOutcome {
+    /// An estimate is available only when every selected source was accounted for.
+    pub bounds: Option<RegionScanBounds>,
+    /// Accounted work, including any memtable inspection that exceeded its allowance.
+    pub consumed_work_units: usize,
+}
+
+/// Memory-only request for a row bound and a scan cost on one region.
+#[derive(Debug, Clone, Default)]
+pub struct RegionScanBoundsRequest {
+    /// Referenced columns validated against the region's current metadata.
+    pub expected_columns: Vec<ExpectedScanColumn>,
+    /// Static top-level conjunction of scan predicates ([`ScanRequest::filters`] convention).
+    pub filters: Vec<datafusion_expr::Expr>,
+    /// Optional monotonic planning deadline; returns `bounds = None` if exceeded.
+    pub deadline: Option<Instant>,
+    /// Soft allowance for metadata visits, including memtable ranges and cached row groups.
+    pub max_work_units: Option<usize>,
 }
 
 #[async_trait]
 pub trait RegionEngine: Send + Sync {
+    /// Returns the optional sketch reader without taking a snapshot or performing I/O.
+    fn sketch_reader(&self) -> Option<&dyn SketchReader> {
+        None
+    }
+
     /// Name of this engine
     fn name(&self) -> &str;
 
@@ -1486,6 +1992,7 @@ pub trait RegionEngine: Send + Sync {
             affected_rows,
             extensions,
             metadata: Vec::new(),
+            sketch: None,
         })
     }
 
@@ -1509,6 +2016,20 @@ pub trait RegionEngine: Send + Sync {
         request: ScanRequest,
     ) -> Result<RegionScannerRef, BoxedError>;
 
+    /// Estimates the physical row bound and scan cost from resident metadata without
+    /// performing compact-footer decodes, disk reads, or object-store I/O.
+    ///
+    /// Returns `bounds = None` in [`RegionScanBoundsOutcome`] when the engine does
+    /// not support memory-only scan bounds or when the region's current read view,
+    /// schema bindings, or metadata budget cannot bound all sources safely.
+    async fn scan_bounds(
+        &self,
+        _region_id: RegionId,
+        _request: &RegionScanBoundsRequest,
+    ) -> Result<RegionScanBoundsOutcome, BoxedError> {
+        Ok(RegionScanBoundsOutcome::default())
+    }
+
     /// Returns the query memory tracker for scan execution.
     fn query_memory_tracker(&self) -> Option<QueryMemoryTracker> {
         None
@@ -1519,6 +2040,12 @@ pub trait RegionEngine: Send + Sync {
 
     /// Retrieves region's statistic.
     fn region_statistic(&self, region_id: RegionId) -> Option<RegionStatistic>;
+
+    /// Returns statistics for a heartbeat. Engines may use sampled storage usage while
+    /// reporting current control fields. By default this collects regular region statistics.
+    fn heartbeat_statistic(&self, region_id: RegionId) -> Option<RegionStatistic> {
+        self.region_statistic(region_id)
+    }
 
     /// Stops the engine
     async fn stop(&self) -> Result<(), BoxedError>;
@@ -1532,8 +2059,8 @@ pub trait RegionEngine: Send + Sync {
 
     /// Sets [RegionRole] for a region from a lease the metasrv grants until `deadline`, in reply
     /// to a heartbeat sent at `sent_at`. Returns false if the engine ignores a Leader lease because
-    /// the region was downgraded or (re)opened after `sent_at`, a catchup runs on it, or it waits
-    /// for a reload.
+    /// the region was downgraded, (re)opened or began entering staging after `sent_at`, a catchup
+    /// runs on it, or it waits for a reload.
     ///
     /// The region must not acknowledge a write whose WAL append completes at or after the
     /// deadline of its latest Leader or StagingLeader lease. Leases of other roles do not extend
@@ -1564,6 +2091,36 @@ pub trait RegionEngine: Send + Sync {
         request: RemapManifestsRequest,
     ) -> Result<RemapManifestsResponse, BoxedError>;
 
+    /// Returns the entry id through which this node may release the WAL of `region_id`:
+    /// `entry_id`, or less: the bound is below every entry of this node's WAL that the latest
+    /// persisted state of the region records as still needed. Returns `None` if no persisted
+    /// state exists where `request` locates it. `request` is the request that would open, on
+    /// this engine, the region whose WAL entries carry `region_id`; `region_id` need not be the
+    /// id `request` is opened under.
+    ///
+    /// The bound does not keep the entries this node would replay if it opened the region again.
+    /// The caller uses it only after this node has stopped writing the region and the caller knows
+    /// the new writer has recorded every entry still needed from this node in persisted state,
+    /// for example because its takeover completed. The caller bounds concurrency since each
+    /// call reads the persisted state.
+    ///
+    /// The implementor reads the latest persisted state rather than any opened or cached copy,
+    /// and changes no region state. The default reports that the engine has no such bound.
+    async fn wal_release_bound(
+        &self,
+        region_id: RegionId,
+        _request: RegionOpenRequest,
+        _entry_id: entry::Id,
+    ) -> Result<Option<entry::Id>, BoxedError> {
+        Err(BoxedError::new(PlainError::new(
+            format!(
+                "engine {} has no WAL release bound for region {region_id}",
+                self.name()
+            ),
+            StatusCode::Unsupported,
+        )))
+    }
+
     /// Sets region role state gracefully.
     ///
     /// After the call returns, the engine ensures no more write operations will succeed in the region.
@@ -1572,6 +2129,13 @@ pub trait RegionEngine: Send + Sync {
         region_id: RegionId,
         region_role_state: SettableRegionRoleState,
     ) -> Result<SetRegionRoleStateResponse, BoxedError>;
+
+    /// Saves the metadata the engine backfilled when it opened the region, once a Leader lease
+    /// made the region a writable leader. Unlike [Self::set_region_role_state_gracefully], it
+    /// never changes the role: it skips a region that is no longer a writable leader.
+    async fn persist_backfilled_metadata(&self, _region_id: RegionId) -> Result<(), BoxedError> {
+        Ok(())
+    }
 
     /// Indicates region role.
     ///
@@ -1591,6 +2155,15 @@ pub trait RegionEngine: Send + Sync {
     fn is_confirmed_leader(&self, region_id: RegionId) -> Option<bool> {
         self.role(region_id)
             .map(|role| role != RegionRole::Follower)
+    }
+
+    /// Returns whether the region may hold rows that only a flush persists: rows written with
+    /// `skip_wal`, or any row of a region without a WAL. True may be conservative; false means
+    /// exactly that the region holds no such unflushed rows. Whether another node can recover the
+    /// region's logged rows from its WAL, and up to which entry, is a separate condition. The
+    /// default returns false, which suits an engine that keeps no such rows.
+    fn has_skip_wal_writes(&self, _region_id: RegionId) -> bool {
+        false
     }
 
     fn as_any(&self) -> &dyn Any;

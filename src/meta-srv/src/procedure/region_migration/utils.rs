@@ -43,7 +43,32 @@ pub struct RegionMigrationTaskBatch {
     pub trigger_reason: RegionMigrationTriggerReason,
 }
 
+impl From<RegionMigrationProcedureTask> for RegionMigrationTaskBatch {
+    fn from(task: RegionMigrationProcedureTask) -> Self {
+        Self {
+            region_ids: vec![task.region_id],
+            from_peer: task.from_peer,
+            to_peer: task.to_peer,
+            timeout: task.timeout,
+            trigger_reason: task.trigger_reason,
+        }
+    }
+}
+
 impl RegionMigrationTaskBatch {
+    /// Returns the per-region tasks sharing this batch's peers and execution budget.
+    pub fn tasks(&self) -> impl Iterator<Item = RegionMigrationProcedureTask> + '_ {
+        self.region_ids.iter().copied().map(|region_id| {
+            RegionMigrationProcedureTask::new(
+                region_id,
+                self.from_peer.clone(),
+                self.to_peer.clone(),
+                self.timeout,
+                self.trigger_reason,
+            )
+        })
+    }
+
     /// Constructs a [`RegionMigrationTaskBatch`] from a vector of region migration procedure tasks.
     ///
     /// Aggregates region IDs, determines source and destination peers, sets an appropriate timeout,
@@ -114,6 +139,29 @@ pub(crate) struct RegionMigrationAnalysis {
     pub(crate) pending: Vec<RegionId>,
 }
 
+/// Returns true if `to_peer_id` is already a follower of the region (conflict).
+pub(crate) fn has_peer_conflict(region_route: &RegionRoute, to_peer_id: u64) -> bool {
+    is_follower_peer(region_route, to_peer_id)
+}
+
+/// Returns whether the datanode is a follower in this region route.
+pub(crate) fn is_follower_peer(region_route: &RegionRoute, node_id: u64) -> bool {
+    region_route
+        .follower_peers
+        .iter()
+        .map(|p| p.id)
+        .contains(&node_id)
+}
+
+/// Returns whether the datanode is the leader or a follower in this region route.
+pub(crate) fn datanode_hosts_region(route: &RegionRoute, node_id: u64) -> bool {
+    route
+        .leader_peer
+        .as_ref()
+        .is_some_and(|peer| peer.id == node_id)
+        || is_follower_peer(route, node_id)
+}
+
 fn leader_peer(region_route: &RegionRoute) -> Result<&Peer> {
     region_route
         .leader_peer
@@ -127,7 +175,7 @@ fn leader_peer(region_route: &RegionRoute) -> Result<&Peer> {
 }
 
 /// Returns true if the region has already been migrated to `to_peer`.
-fn has_migrated(region_route: &RegionRoute, to_peer_id: u64) -> Result<bool> {
+pub(crate) fn has_migrated(region_route: &RegionRoute, to_peer_id: u64) -> Result<bool> {
     if region_route.is_leader_downgrading() {
         return Ok(false);
     }
@@ -141,15 +189,6 @@ fn has_leader_changed(region_route: &RegionRoute, from_peer_id: u64) -> Result<b
     let leader_peer = leader_peer(region_route)?;
 
     Ok(leader_peer.id != from_peer_id)
-}
-
-/// Returns true if `to_peer` is already a follower of the region (conflict).
-fn has_peer_conflict(region_route: &RegionRoute, to_peer_id: u64) -> bool {
-    region_route
-        .follower_peers
-        .iter()
-        .map(|p| p.id)
-        .contains(&to_peer_id)
 }
 
 /// Updates the verification result based on a single region route.
@@ -182,6 +221,40 @@ fn update_result_with_region_route(
 pub async fn analyze_region_migration_task(
     task: &RegionMigrationTaskBatch,
     table_metadata_manager: &TableMetadataManagerRef,
+) -> Result<RegionMigrationAnalysis> {
+    analyze_region_migration_task_with(task, table_metadata_manager, |result, route| {
+        update_result_with_region_route(result, route, task.from_peer.id, task.to_peer.id)
+    })
+    .await
+}
+
+/// Classifies leader and follower migrations from the same table route snapshot.
+pub(crate) async fn analyze_drain_migrations(
+    task: &RegionMigrationTaskBatch,
+    metadata: &TableMetadataManagerRef,
+    include_followers: bool,
+) -> Result<(RegionMigrationAnalysis, RegionMigrationAnalysis)> {
+    let mut followers = RegionMigrationAnalysis::default();
+    let leaders = analyze_region_migration_task_with(task, metadata, |leaders, route| {
+        if include_followers && is_follower_peer(route, task.from_peer.id) {
+            if datanode_hosts_region(route, task.to_peer.id) {
+                followers.peer_conflict.push(route.region.id);
+            } else {
+                followers.pending.push(route.region.id);
+            }
+            Ok(())
+        } else {
+            update_result_with_region_route(leaders, route, task.from_peer.id, task.to_peer.id)
+        }
+    })
+    .await?;
+    Ok((leaders, followers))
+}
+
+async fn analyze_region_migration_task_with(
+    task: &RegionMigrationTaskBatch,
+    table_metadata_manager: &TableMetadataManagerRef,
+    mut classify: impl FnMut(&mut RegionMigrationAnalysis, &RegionRoute) -> Result<()>,
 ) -> Result<RegionMigrationAnalysis> {
     if task.to_peer.id == task.from_peer.id {
         return error::InvalidArgumentsSnafu {
@@ -225,12 +298,7 @@ pub async fn analyze_region_migration_task(
             .iter()
             .filter(|r| region_ids.contains(&r.region.id))
         {
-            update_result_with_region_route(
-                &mut result,
-                region_route,
-                task.from_peer.id,
-                task.to_peer.id,
-            )?;
+            classify(&mut result, region_route)?;
         }
 
         for region_id in region_ids {

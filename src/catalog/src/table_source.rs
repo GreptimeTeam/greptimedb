@@ -47,6 +47,7 @@ pub struct DfTableSourceProvider {
     default_schema: String,
     query_ctx: QueryContextRef,
     plan_decoder: SubstraitPlanDecoderRef,
+    #[allow(dead_code)] // unused: renaming keeps stored names, so the switch cannot change it
     enable_ident_normalization: bool,
 }
 
@@ -134,11 +135,13 @@ impl DfTableSourceProvider {
                 table: format_full_table_name(catalog_name, schema_name, table_name),
             })?;
 
-        let provider: Arc<dyn TableProvider> = if table.table_info().table_type == TableType::View {
-            self.create_view_provider(&table).await?
-        } else {
-            Arc::new(DfTableProviderAdapter::new(table))
-        };
+        // Expanding a view would discard a frontend-only scan on a protected catalog name.
+        let provider: Arc<dyn TableProvider> =
+            if table.table_type() == TableType::View && !table.requires_frontend_scan() {
+                self.create_view_provider(&table).await?
+            } else {
+                Arc::new(DfTableProviderAdapter::new(table))
+            };
 
         let source = provider_as_source(provider);
 
@@ -201,7 +204,6 @@ impl DfTableSourceProvider {
         // https://github.com/apache/datafusion/issues/10815#issuecomment-2158666881
         let logical_plan = if !columns.is_empty() {
             rename_logical_plan_columns(
-                self.enable_ident_normalization,
                 logical_plan,
                 plan_columns
                     .iter()

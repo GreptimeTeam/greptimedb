@@ -66,7 +66,10 @@ PARTITION ON COLUMNS ("host-name", uid) (
   iceberg_hash("host-name") < 0,
   iceberg_hash("host-name") >= 0 AND iceberg_hash(uid) < 0,
   iceberg_hash("host-name") >= 0 AND iceberg_hash(uid) >= 0
-);
+)
+-- `uid` is nullable and outside the primary key, so only an append-only table may
+-- partition on it.
+WITH (append_mode = 'true');
 
 SHOW CREATE TABLE quoted_hash;
 

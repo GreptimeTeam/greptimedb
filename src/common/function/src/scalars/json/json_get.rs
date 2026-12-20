@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use arrow::array::{ArrayRef, BinaryViewArray, new_null_array};
 use arrow::compute;
@@ -22,7 +22,9 @@ use datafusion_common::arrow::array::{
 };
 use datafusion_common::arrow::datatypes::DataType;
 use datafusion_common::{DataFusionError, Result, ScalarValue, exec_datafusion_err, exec_err};
-use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, Signature, Volatility};
+use datafusion_expr::{
+    ColumnarValue, ExpressionPlacement, ScalarFunctionArgs, ScalarUDF, Signature, Volatility,
+};
 use datatypes::extension::json::is_json2_extension_type;
 use datatypes::vectors::json::array::JsonArray;
 use derive_more::Display;
@@ -30,6 +32,7 @@ use jsonb::jsonpath::{JsonPath, Path, parse_json_path};
 
 use crate::function::{Function, extract_args};
 use crate::helper;
+use crate::scalars::udf::{create_udf, create_udf_with_placement};
 
 /// Parses the JSONPath expression accepted by `json_get`.
 /// Keeps the legacy empty path as access to the root value.
@@ -347,6 +350,23 @@ pub struct JsonGetWithType {
 
 impl JsonGetWithType {
     pub const NAME: &'static str = "json_get";
+
+    pub fn udf() -> Arc<ScalarUDF> {
+        static UDF: LazyLock<Arc<ScalarUDF>> =
+            LazyLock::new(|| Arc::new(create_udf(Arc::new(JsonGetWithType::default()))));
+        Arc::clone(&UDF)
+    }
+
+    /// Used after the optimizer has checked that this extraction can move to its input.
+    pub fn pushdown_udf() -> Arc<ScalarUDF> {
+        static UDF: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| {
+            Arc::new(create_udf_with_placement(
+                Arc::new(JsonGetWithType::default()),
+                ExpressionPlacement::MoveTowardsLeafNodes,
+            ))
+        });
+        Arc::clone(&UDF)
+    }
 }
 
 impl Default for JsonGetWithType {

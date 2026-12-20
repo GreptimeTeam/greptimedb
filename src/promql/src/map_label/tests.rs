@@ -15,16 +15,30 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use datatypes::series::samples::{FieldSpec, SeriesSchema};
+use datafusion::error::Result;
+use datatypes::series::samples::{FieldSpec, Series, SeriesSchema};
 
-use super::{label_join, label_replace};
+use super::LabelRewrite;
+use crate::grid_series::merge_same_labelset;
 use crate::grid_series::reference::{canonical_bits, golden_cases, points_by_labels, series_of};
+
+fn rewrite(
+    schema: &Arc<SeriesSchema>,
+    mut series: Vec<Series>,
+    rewrite: Result<LabelRewrite>,
+) -> Result<Vec<Series>> {
+    let rewrite = rewrite?;
+    for series in &mut series {
+        rewrite.apply(&mut series.metric)?;
+    }
+    merge_same_labelset(schema, series)
+}
 
 #[test]
 fn label_functions_match_prometheus() {
     let cases = golden_cases(include_str!("prometheus_cases.txt"));
     assert_eq!(cases.len(), 200);
-    let (mut matched, mut merged, mut failed) = (0, 0, 0);
+    let (mut answers, mut merged, mut errors) = (0, 0, 0);
     for case in cases {
         let schema = Arc::new(SeriesSchema {
             fields: vec![FieldSpec {
@@ -41,8 +55,16 @@ fn label_functions_match_prometheus() {
         let inputs = input.len();
         let spec: Vec<&str> = case.spec.iter().map(String::as_str).collect();
         let actual = match spec[0] {
-            "label_replace" => label_replace(&schema, input, spec[1], spec[2], spec[3], spec[4]),
-            "label_join" => label_join(&schema, input, spec[1], spec[2], &spec[3..]),
+            "label_replace" => rewrite(
+                &schema,
+                input,
+                LabelRewrite::replace(spec[1], spec[2], spec[3], spec[4]),
+            ),
+            "label_join" => rewrite(
+                &schema,
+                input,
+                LabelRewrite::join(spec[1], spec[2], &spec[3..]),
+            ),
             other => panic!("unknown case {other}"),
         };
         match (actual, case.outcome) {
@@ -64,22 +86,19 @@ fn label_functions_match_prometheus() {
                     })
                     .collect();
                 assert_eq!(actual, expected, "case {spec:?}");
-                matched += 1;
+                answers += 1;
             }
             (Err(actual), Err(expected)) => {
                 assert!(
                     actual.to_string().contains(&expected),
                     "case {spec:?}: {actual} is not {expected}"
                 );
-                failed += 1;
+                errors += 1;
             }
             (actual, expected) => panic!("case {spec:?}: {actual:?} is not {expected:?}"),
         }
     }
-    assert!(
-        matched > 150 && merged > 2 && failed > 20,
-        "{matched} matched, {merged} merged, {failed} failed"
-    );
+    assert_eq!((answers, merged, errors), (176, 4, 24));
 }
 
 /// Replacement templates expand as Go's `regexp.Expand` does; expectations come from Go.
@@ -111,7 +130,7 @@ fn replacements_expand_like_go() {
     }
 }
 
-/// F: a label function over a series of several runs rewrites the labels and leaves the rows and
+/// A label function over a series of several runs rewrites the labels and leaves the rows and
 /// their positions untouched.
 ///
 /// A label function has no kernel at all, so the only thing that can go wrong is the axis: it must
@@ -146,13 +165,10 @@ fn a_label_function_keeps_the_runs_of_a_sparse_series() {
     let input = sparse_series(&schema, &labels, &points).expect("three positions hold a value");
     assert_eq!(run_ranges(&input), vec![(1, 2), (6, 1)]);
 
-    let output = label_replace(
+    let output = rewrite(
         &schema,
         vec![input.clone()],
-        "instance",
-        "$1",
-        "host",
-        "(.*)\\.example\\.com",
+        LabelRewrite::replace("instance", "$1", "host", "(.*)\\.example\\.com"),
     )
     .unwrap();
     assert_eq!(output.len(), 1, "one input label set, one output");
@@ -174,7 +190,12 @@ fn a_label_function_keeps_the_runs_of_a_sparse_series() {
     assert_result_eq(Some(&output[0]), &expected, &metric_of(&metric));
 
     // `label_join` likewise: the axis survives a function that only edits labels.
-    let joined = label_join(&schema, vec![input], "id", "-", &["host", "instance"]).unwrap();
+    let joined = rewrite(
+        &schema,
+        vec![input],
+        LabelRewrite::join("id", "-", &["host", "instance"]),
+    )
+    .unwrap();
     assert_eq!(joined.len(), 1);
     assert_eq!(run_ranges(&joined[0]), vec![(1, 2), (6, 1)]);
     assert_eq!(joined[0].metric.get("id"), Some("a.example.com-"));

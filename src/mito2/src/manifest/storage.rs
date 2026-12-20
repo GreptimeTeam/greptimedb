@@ -23,14 +23,15 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
+use bytes::Buf;
 use common_datasource::compression::CompressionType;
 use common_error::ext::ErrorExt;
 use common_telemetry::{debug, warn};
 use crc32fast::Hasher;
-use futures::TryStreamExt;
+use futures::{TryStream, TryStreamExt};
 use lazy_static::lazy_static;
 use object_store::util::join_dir;
-use object_store::{Lister, ObjectStore, util};
+use object_store::{Entry, ErrorKind, Lister, ObjectStore, util};
 use regex::Regex;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::storage::RegionId;
@@ -83,21 +84,24 @@ pub fn checkpoint_file(version: ManifestVersion) -> String {
 }
 
 /// Returns a lexicographic `start_after` key for an object-store `list`
-/// request over the manifest directory at `path`.
+/// request over the manifest directory at `path`, if the backend can skip older versions.
 ///
 /// `path` must be the same directory prefix passed to `lister_with(path)`
 /// and must end with `/`. OpenDAL resolves `start_after` against the
 /// operator root, not relative to the listed path, so the caller must
 /// supply the full prefix — otherwise the bound is compared against keys
 /// that already share a longer prefix and is silently a no-op.
-pub(crate) fn list_start_after(path: &str, version: ManifestVersion) -> String {
+fn list_start_after(store: &ObjectStore, path: &str, version: ManifestVersion) -> Option<String> {
+    if version == 0 || !store.info().capability().list_with_start_after() {
+        return None;
+    }
     debug_assert!(
         path.ends_with('/'),
         "list_start_after: path must end with '/', got {path:?}",
     );
     // Manifest files are named `{version:020}.{json,checkpoint}[.gz]` and sort lexicographically;
     // `{path}{version:020}` is a strict prefix of `{path}{version:020}.{json,checkpoint}[.gz]`.
-    format!("{path}{version:020}")
+    Some(format!("{}{version:020}", path.trim_start_matches('/')))
 }
 
 pub fn gen_path(path: &str, file: &str, compress_type: CompressionType) -> String {
@@ -240,7 +244,7 @@ impl ManifestObjectStore {
     pub(crate) fn with_conditional_publication(mut self, enabled: bool) -> Result<Self> {
         let capability = self.object_store.info().capability();
         ensure!(
-            !enabled || capability.write_with_if_not_exists,
+            !enabled || capability.write_with_if_not_exists(),
             UnsupportedOperationSnafu {
                 err_msg: format!(
                     "conditional create is required for manifest {} of a region whose writes need a lease",
@@ -265,30 +269,50 @@ impl ManifestObjectStore {
     /// Returns whether the directory holds a delta or checkpoint of a version after
     /// `last_version`. It reads the directory without locking it.
     pub(crate) async fn has_version_after(&self, last_version: ManifestVersion) -> Result<bool> {
-        // Skip older files at the object-store layer. Files for `v == last_version`
-        // may still appear (`{path}{v:020}` sorts before `{path}{v:020}.json`) but
-        // they are filtered out below by the `version > last_version` check.
-        let start_after = list_start_after(self.manifest_dir(), last_version);
-        let streamer =
-            self.manifest_lister(Some(&start_after))
-                .await?
-                .context(EmptyManifestDirSnafu {
-                    manifest_dir: self.manifest_dir(),
-                })?;
+        self.versions_after(last_version)
+            .await?
+            .try_any(|version| async move { version.is_some() })
+            .await
+            .context(OpenDalSnafu)
+    }
 
-        streamer
-            .try_any(|entry| async move {
-                let file_name = entry.name();
-                if is_delta_file(file_name) || is_checkpoint_file(file_name) {
-                    let version = file_version(file_name);
-                    if version > last_version {
-                        return true;
-                    }
-                }
-                false
+    /// Returns the largest version of a delta or checkpoint in the directory, or `last_version`
+    /// if none is after it. It reads the directory without locking it.
+    pub(crate) async fn latest_version(
+        &self,
+        last_version: ManifestVersion,
+    ) -> Result<ManifestVersion> {
+        self.versions_after(last_version)
+            .await?
+            .try_fold(last_version, |latest, version| async move {
+                Ok(version.map_or(latest, |version| latest.max(version)))
             })
             .await
             .context(OpenDalSnafu)
+    }
+
+    /// Lists the directory after `last_version`, yielding for each entry the version of a delta
+    /// or checkpoint after it, and None for other entries.
+    async fn versions_after(
+        &self,
+        last_version: ManifestVersion,
+    ) -> Result<impl TryStream<Ok = Option<ManifestVersion>, Error = object_store::Error>> {
+        // Skip older files at the object-store layer. Files for `v == last_version`
+        // may still appear (`{path}{v:020}` sorts before `{path}{v:020}.json`) but
+        // they are filtered out below by the `version > last_version` check.
+        let start_after = list_start_after(&self.object_store, self.manifest_dir(), last_version);
+        let streamer = self
+            .manifest_lister(start_after.as_deref())
+            .await?
+            .context(EmptyManifestDirSnafu {
+                manifest_dir: self.manifest_dir(),
+            })?;
+        Ok(streamer.map_ok(move |entry| {
+            let file_name = entry.name();
+            (is_delta_file(file_name) || is_checkpoint_file(file_name))
+                .then(|| file_version(file_name))
+                .filter(|version| *version > last_version)
+        }))
     }
 
     /// Returns an iterator of manifests.
@@ -432,10 +456,16 @@ impl ManifestObjectStore {
         Ok(deleted)
     }
 
-    /// Save the delta manifest file.
-    pub async fn save(&mut self, version: ManifestVersion, bytes: &[u8]) -> Result<()> {
+    /// Saves the delta manifest for the given version.
+    pub async fn save(
+        &mut self,
+        version: ManifestVersion,
+        bytes: impl Buf + AsRef<[u8]>,
+    ) -> Result<()> {
         if self.conditional_publication {
-            self.delta_storage.save_conditional(version, bytes).await
+            self.delta_storage
+                .save_conditional(version, bytes.as_ref())
+                .await
         } else {
             self.delta_storage.save(version, bytes).await
         }
@@ -450,7 +480,7 @@ impl ManifestObjectStore {
         &self,
         version: ManifestVersion,
     ) -> Result<()> {
-        let reason = match self.list_highest_checkpoint(version).await {
+        let reason = match self.find_checkpoint(version, false, false).await {
             Ok(None) => return Ok(()),
             Ok(Some((checkpoint, _))) => format!("covered by checkpoint {checkpoint}"),
             Err(e) => format!("cannot list the checkpoints: {}", e.output_msg()),
@@ -463,15 +493,18 @@ impl ManifestObjectStore {
         .fail()
     }
 
-    /// Save the checkpoint manifest file.
+    /// Publishes a checkpoint directly for storage tests.
+    #[cfg(test)]
     pub(crate) async fn save_checkpoint(
         &self,
         version: ManifestVersion,
         bytes: &[u8],
     ) -> Result<()> {
-        self.checkpoint_storage
-            .save_checkpoint(version, bytes)
-            .await
+        let checkpoint = self
+            .checkpoint_storage
+            .prepare_checkpoint(version, bytes.to_vec())
+            .await?;
+        self.checkpoint_storage.publish_checkpoint(checkpoint).await
     }
 
     /// Load the latest checkpoint.
@@ -479,16 +512,13 @@ impl ManifestObjectStore {
     /// Also applies the checkpoint retention rule to the tracked size.
     pub async fn load_last_checkpoint(&mut self) -> Result<Option<(ManifestVersion, Vec<u8>)>> {
         let checkpoint = if self.conditional_publication {
-            match self.list_highest_checkpoint(MIN_VERSION).await {
-                Ok(Some((version, compress_type))) => Some(
+            match self.find_checkpoint(MIN_VERSION, false, true).await? {
+                Some((version, compress_type)) => Some(
                     self.checkpoint_storage
                         .load_listed_checkpoint(version, compress_type)
                         .await?,
                 ),
-                Ok(None) => None,
-                // A region that does not exist yet can have no manifest directory.
-                Err(e) if e.is_object_not_found() => None,
-                Err(e) => return Err(e),
+                None => None,
             }
         } else {
             self.checkpoint_storage.load_last_checkpoint().await?
@@ -546,34 +576,75 @@ impl ManifestObjectStore {
         &self.staging_storage
     }
 
-    /// Returns the version and compression of the highest checkpoint at or above `min_version`
-    /// found by LIST.
-    async fn list_highest_checkpoint(
+    fn conditional_entries(
+        &self,
+        start: ManifestVersion,
+        mut allow_absent: bool,
+    ) -> impl futures::Stream<Item = Result<Entry>> {
+        async_stream::try_stream! {
+            let mut list = self.object_store.lister_with(&self.path);
+            if let Some(cursor) = list_start_after(&self.object_store, &self.path, start) {
+                list = list.start_after(&cursor);
+            }
+            let mut lister = match list.await {
+                Err(e) if allow_absent && e.kind() == ErrorKind::NotFound => return,
+                result => result.context(OpenDalSnafu)?,
+            };
+            while let Some(entry) = match lister.try_next().await {
+                Err(e) if allow_absent && e.kind() == ErrorKind::NotFound => None,
+                result => result.context(OpenDalSnafu)?,
+            } {
+                allow_absent = false;
+                yield entry;
+            }
+        }
+    }
+
+    pub(crate) async fn scan_conditional(
+        &self,
+        start: ManifestVersion,
+        allow_absent: bool,
+    ) -> Result<Vec<(ManifestVersion, Entry)>> {
+        let mut lister = std::pin::pin!(self.conditional_entries(start, allow_absent));
+        let mut entries = Vec::new();
+        while let Some(entry) = lister.try_next().await? {
+            if is_delta_file(entry.name()) {
+                let version = file_version(entry.name());
+                if (start..store_api::MAX_VERSION).contains(&version) {
+                    entries.push((version, entry));
+                }
+            }
+        }
+        utils::sort_manifests(&mut entries);
+        Ok(entries)
+    }
+
+    /// Finds a checkpoint at or above `min_version`. Stops at the first match if `first_only`
+    /// is true and returns the highest match otherwise.
+    pub(crate) async fn find_checkpoint(
         &self,
         min_version: ManifestVersion,
+        first_only: bool,
+        allow_absent: bool,
     ) -> Result<Option<(ManifestVersion, CompressionType)>> {
-        let mut lister = self
-            .object_store
-            .lister_with(&self.path)
-            .start_after(&list_start_after(&self.path, min_version))
-            .await
-            .context(OpenDalSnafu)?;
+        let mut lister = std::pin::pin!(self.conditional_entries(min_version, allow_absent));
         let mut highest = None;
-        while let Some(entry) = lister.try_next().await.context(OpenDalSnafu)? {
+        while let Some(entry) = lister.try_next().await? {
             let file_name = entry.name();
             if is_checkpoint_file(file_name) {
                 let version = file_version(file_name);
                 if version >= min_version && highest.is_none_or(|(v, _)| v < version) {
                     highest = Some((version, file_compress_type(file_name)));
+                    if first_only {
+                        break;
+                    }
                 }
             }
         }
         Ok(highest)
     }
-}
 
-#[cfg(test)]
-impl ManifestObjectStore {
+    #[cfg(test)]
     pub async fn read_file(&self, path: &str) -> Result<Vec<u8>> {
         self.object_store
             .read(path)
@@ -582,6 +653,7 @@ impl ManifestObjectStore {
             .map(|v| v.to_vec())
     }
 
+    /// Returns the checkpoint storage for this manifest.
     pub(crate) fn checkpoint_storage(&self) -> &CheckpointStorage<CheckpointTracker> {
         &self.checkpoint_storage
     }
@@ -590,6 +662,7 @@ impl ManifestObjectStore {
         &self.delta_storage
     }
 
+    #[cfg(test)]
     pub(crate) fn set_compress_type(&mut self, compress_type: CompressionType) {
         self.checkpoint_storage.set_compress_type(compress_type);
         self.delta_storage.set_compress_type(compress_type);
@@ -600,7 +673,8 @@ impl ManifestObjectStore {
 mod tests {
     use common_test_util::temp_dir::create_temp_dir;
     use object_store::ObjectStore;
-    use object_store::services::Fs;
+    use object_store::layers::CapabilityOverrideLayer;
+    use object_store::services::{Fs, Memory};
 
     use super::*;
     use crate::manifest::storage::checkpoint::CheckpointMetadata;
@@ -794,6 +868,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_manifest_listing_without_start_after() {
+        let backend =
+            ObjectStore::new(Memory::default())
+                .unwrap()
+                .layer(CapabilityOverrideLayer::new(|cap| {
+                    cap.with_list_with_start_after(false)
+                }));
+        let mut store = ManifestObjectStore::new(
+            "region/manifest/",
+            backend,
+            CompressionType::Uncompressed,
+            Default::default(),
+            None,
+        );
+        for v in 1..=4 {
+            store.save(v, b"delta".as_slice()).await.unwrap();
+        }
+        store.save_checkpoint(5, b"checkpoint").await.unwrap();
+
+        let entries = store.delta_storage.scan(2, 4).await.unwrap();
+        let versions: Vec<_> = entries.iter().map(|(v, _)| *v).collect();
+        assert_eq!(versions, [2, 3]);
+        let entries = store.scan_conditional(3, false).await.unwrap();
+        let versions: Vec<_> = entries.iter().map(|(v, _)| *v).collect();
+        assert_eq!(versions, [3, 4]);
+        assert!(
+            store
+                .find_checkpoint(6, true, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.has_version_after(4).await.unwrap());
+        assert!(!store.has_version_after(5).await.unwrap());
+        assert_eq!(store.latest_version(3).await.unwrap(), 5);
+    }
+
+    #[tokio::test]
+    async fn test_latest_version_counts_deltas_and_checkpoints() {
+        let mut store = new_test_manifest_store();
+        for v in 0..3 {
+            store.save(v, b"delta".as_slice()).await.unwrap();
+        }
+        assert_eq!(2, store.latest_version(0).await.unwrap());
+        assert_eq!(5, store.latest_version(5).await.unwrap());
+        store.save_checkpoint(7, b"checkpoint").await.unwrap();
+        assert_eq!(7, store.latest_version(2).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn test_file_version() {
         let version = file_version("00000000000000000007.checkpoint");
         assert_eq!(version, 7);
@@ -923,6 +1047,19 @@ mod tests {
             .await
             .unwrap();
 
+        // Check the lister before scan's version filter can hide an ineffective cursor.
+        let entries = log_store
+            .conditional_entries(3, false)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(
+            entries
+                .iter()
+                .filter(|entry| entry.metadata().is_file())
+                .all(|entry| entry.name() >= "00000000000000000003")
+        );
+
         // start > 0: `start_after` must skip pre-start deltas without losing any.
         let entries = log_store.delta_storage.scan(3, 10).await.unwrap();
         let versions: Vec<_> = entries.iter().map(|(v, _)| *v).collect();
@@ -1033,7 +1170,7 @@ mod tests {
         if matches!(payload, PayloadKind::Checkpoint { .. }) {
             store.save_checkpoint(3, data).await.unwrap();
         } else {
-            store.save(3, data).await.unwrap();
+            store.save(3, data.as_slice()).await.unwrap();
         }
         let encoded = remote.read(&key).await.unwrap().to_vec();
         if source == CacheSource::LegacyDecoded {

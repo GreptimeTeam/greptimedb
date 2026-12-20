@@ -28,9 +28,9 @@ use meta_client::{MetaClientOptions, MetaClientRef};
 use pipeline::PipelineOptions;
 use query::options::QueryOptions;
 use serde::{Deserialize, Serialize};
-use servers::grpc::GrpcOptions;
-use servers::http::HttpOptions;
-use servers::server::ServerHandlers;
+use servers_api::grpc::GrpcOptions;
+use servers_api::http::HttpOptions;
+use servers_api::server::ServerHandlers;
 use snafu::ResultExt;
 
 use crate::error;
@@ -39,7 +39,8 @@ use crate::heartbeat::HeartbeatTask;
 use crate::instance::Instance;
 use crate::service_config::{
     InfluxdbOptions, JaegerOptions, MysqlOptions, OpentsdbOptions, OtlpOptions,
-    PendingRowsBatcherOptions, PostgresOptions, PromStoreOptions, WriteRetryOptions,
+    PendingRowsBatcherOptions, PostgresOptions, PromStoreOptions, PromqlRollupCacheOptions,
+    WriteRetryOptions,
 };
 
 /// Configures frontend protocols, query execution, and distributed write retries.
@@ -104,6 +105,8 @@ pub struct FrontendOptions {
     pub pipeline: PipelineOptions,
     /// The event recorder options.
     pub event_recorder: EventRecorderOptions,
+    /// The frontend-local cache of PromQL range-query results.
+    pub promql_rollup_cache: PromqlRollupCacheOptions,
     /// Environment variable keys to read and report in heartbeat messages.
     pub heartbeat_env_vars: Vec<String>,
 }
@@ -140,6 +143,7 @@ impl Default for FrontendOptions {
             memory: MemoryOptions::default(),
             pipeline: PipelineOptions::default(),
             event_recorder: EventRecorderOptions::default(),
+            promql_rollup_cache: PromqlRollupCacheOptions::default(),
             heartbeat_env_vars: vec![],
         }
     }
@@ -156,7 +160,7 @@ impl FrontendOptions {
     /// promises to be reachable by other components.
     pub fn peer_addr(&self) -> String {
         let grpc = self.internal_grpc.as_ref().unwrap_or(&self.grpc);
-        servers::addrs::resolve_addr(&grpc.bind_addr, Some(&grpc.server_addr))
+        servers_api::addrs::resolve_addr(&grpc.bind_addr, Some(&grpc.server_addr))
     }
 
     /// Creates the process manager that tracks this frontend's running queries.
@@ -178,6 +182,7 @@ impl Configurable for FrontendOptions {
             "heartbeat_env_vars",
             "meta_client.metasrv_addrs",
             "event_recorder.event_types",
+            "query.remote_allowed_hosts",
             "pending_rows_batcher.protocols",
             "pending_rows_batcher.logical_table.protocols",
         ])
@@ -227,54 +232,12 @@ impl Frontend {
 
 #[cfg(test)]
 mod tests {
-    use std::any::Any;
-    use std::net::SocketAddr;
-    use std::pin::Pin;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use api::v1::meta::heartbeat_server::HeartbeatServer;
-    use api::v1::meta::mailbox_message::Payload;
-    use api::v1::meta::{
-        AskLeaderRequest, AskLeaderResponse, HeartbeatRequest, HeartbeatResponse, MailboxMessage,
-        Peer, ResponseHeader, Role, heartbeat_server,
-    };
-    use async_trait::async_trait;
-    use client::{Client, Database};
-    use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
     use common_config::Configurable;
-    use common_error::ext::ErrorExt;
-    use common_error::from_header_to_err_code_msg;
-    use common_error::status_code::StatusCode;
-    use common_grpc::channel_manager::ChannelManager;
-    use common_meta::heartbeat::handler::HandlerGroupExecutor;
-    use common_meta::heartbeat::handler::parse_mailbox_message::ParseMailboxMessageHandler;
-    use common_meta::heartbeat::handler::suspend::SuspendHandler;
-    use common_meta::instruction::Instruction;
-    use common_stat::ResourceStatImpl;
-    use futures::Stream;
-    use meta_client::MetaClientRef;
-    use meta_client::client::MetaClientBuilder;
-    use servers::batcher::BatchingProtocol;
-    use servers::grpc::{FlightCompression, GRPC_SERVER, GrpcOptions};
-    use servers::http::HTTP_SERVER;
-    use servers::http::result::greptime_result_v1::GreptimedbV1Response;
-    use servers::server::Server;
-    use tokio::sync::mpsc;
-    use tonic::codec::CompressionEncoding;
-    use tonic::codegen::tokio_stream::StreamExt;
-    use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
-    use tonic::{Request, Response, Status, Streaming};
+    use servers_api::batcher::BatchingProtocol;
 
-    use crate::frontend::*;
-    use crate::heartbeat::{
-        FrontendHeartbeatExtension, FrontendHeartbeatExtensionResult, FrontendHeartbeatExtensions,
-    };
-    use crate::instance::builder::FrontendBuilder;
-    use crate::server::Services;
-
-    type GrpcStream<T> =
-        Pin<Box<dyn Stream<Item = std::result::Result<T, Status>> + Send + Sync + 'static>>;
+    use super::*;
 
     #[test]
     fn test_user_provider_redacts_cmd_passwords_in_config() {
@@ -523,441 +486,5 @@ max_batch_rows = 25
         let parsed: FrontendOptions = toml::from_str("").unwrap();
         assert!(!parsed.http.enable_api_server);
         assert_eq!(parsed.http.api_server_addr, "127.0.0.1:4006");
-    }
-
-    struct SuspendableHeartbeatServer {
-        suspend: Arc<AtomicBool>,
-        fail_heartbeat: bool,
-    }
-
-    struct FailingServer;
-
-    struct ShutdownTrackingExtension {
-        shutdown_calls: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl FrontendHeartbeatExtension for ShutdownTrackingExtension {
-        fn name(&self) -> &str {
-            "shutdown-tracking"
-        }
-
-        async fn shutdown(&self) -> FrontendHeartbeatExtensionResult<()> {
-            self.shutdown_calls.fetch_add(1, Ordering::AcqRel);
-            Ok(())
-        }
-    }
-
-    #[async_trait]
-    impl Server for FailingServer {
-        async fn shutdown(&self) -> servers::error::Result<()> {
-            Ok(())
-        }
-
-        async fn start(&mut self, _listening: SocketAddr) -> servers::error::Result<()> {
-            Err(servers::error::Error::Internal {
-                err_msg: "mock server start failure".to_string(),
-            })
-        }
-
-        fn name(&self) -> &str {
-            "FAILING_SERVER"
-        }
-
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-    }
-
-    #[async_trait]
-    impl heartbeat_server::Heartbeat for SuspendableHeartbeatServer {
-        type HeartbeatStream = GrpcStream<HeartbeatResponse>;
-
-        async fn heartbeat(
-            &self,
-            request: Request<Streaming<HeartbeatRequest>>,
-        ) -> std::result::Result<Response<Self::HeartbeatStream>, Status> {
-            if self.fail_heartbeat {
-                return Err(Status::unavailable("mock initial heartbeat failure"));
-            }
-
-            let (tx, rx) = mpsc::channel(4);
-
-            common_runtime::spawn_global({
-                let mut requests = request.into_inner();
-                let suspend = self.suspend.clone();
-                async move {
-                    // Make the heartbeat interval short in unit tests to reduce the waiting time.
-                    // Only the handshake response needs to populate it (as metasrv does).
-                    let heartbeat_interval_ms = Duration::from_millis(200).as_millis() as u64;
-                    let mut is_handshake = true;
-                    while let Some(request) = requests.next().await {
-                        if let Err(e) = request {
-                            let _ = tx.send(Err(e)).await;
-                            return;
-                        }
-
-                        let mailbox_message =
-                            suspend.load(Ordering::Relaxed).then(|| MailboxMessage {
-                                payload: Some(Payload::Json(
-                                    serde_json::to_string(&Instruction::Suspend).unwrap(),
-                                )),
-                                ..Default::default()
-                            });
-                        let heartbeat_config =
-                            is_handshake.then_some(api::v1::meta::HeartbeatConfig {
-                                heartbeat_interval_ms,
-                                retry_interval_ms: heartbeat_interval_ms,
-                                gc_enabled: false,
-                            });
-                        is_handshake = false;
-                        let response = HeartbeatResponse {
-                            header: Some(ResponseHeader::success()),
-                            mailbox_message,
-                            heartbeat_config,
-                            ..Default::default()
-                        };
-
-                        let _ = tx.send(Ok(response)).await;
-                    }
-                }
-            });
-
-            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
-        }
-
-        async fn ask_leader(
-            &self,
-            _: Request<AskLeaderRequest>,
-        ) -> std::result::Result<Response<AskLeaderResponse>, Status> {
-            Ok(Response::new(AskLeaderResponse {
-                header: Some(ResponseHeader::success()),
-                leader: Some(Peer {
-                    addr: "localhost:0".to_string(),
-                    ..Default::default()
-                }),
-            }))
-        }
-    }
-
-    async fn create_meta_client(
-        options: &MetaClientOptions,
-        heartbeat_server: Arc<SuspendableHeartbeatServer>,
-    ) -> MetaClientRef {
-        let (client, server) = tokio::io::duplex(1024);
-
-        // create the heartbeat server:
-        common_runtime::spawn_global(async move {
-            let mut router = tonic::transport::Server::builder();
-            let router = router.add_service(
-                HeartbeatServer::from_arc(heartbeat_server)
-                    .accept_compressed(CompressionEncoding::Zstd)
-                    .send_compressed(CompressionEncoding::Zstd),
-            );
-            router
-                .serve_with_incoming(futures::stream::iter([Ok::<_, std::io::Error>(server)]))
-                .await
-        });
-
-        // Move client to an option so we can _move_ the inner value
-        // on the first attempt to connect. All other attempts will fail.
-        let mut client = Some(client);
-        let connector = tower::service_fn(move |_| {
-            let client = client.take();
-            async move {
-                if let Some(client) = client {
-                    Ok(hyper_util::rt::TokioIo::new(client))
-                } else {
-                    Err(std::io::Error::other("client already taken"))
-                }
-            }
-        });
-        let manager = ChannelManager::new();
-        manager
-            .reset_with_connector("localhost:0", connector)
-            .unwrap();
-
-        // create the heartbeat client:
-        let mut client = MetaClientBuilder::new(0, Role::Frontend)
-            .enable_heartbeat()
-            .heartbeat_channel_manager(manager)
-            .build();
-        client.start(&options.metasrv_addrs).await.unwrap();
-        Arc::new(client)
-    }
-
-    async fn create_frontend(
-        options: &FrontendOptions,
-        meta_client: MetaClientRef,
-    ) -> Result<Frontend> {
-        let instance = Arc::new(
-            FrontendBuilder::new_test(options, meta_client.clone())
-                .try_build()
-                .await?,
-        );
-
-        let servers =
-            Services::new(options.clone(), instance.clone(), Default::default()).build()?;
-
-        let executor = Arc::new(HandlerGroupExecutor::new(vec![
-            Arc::new(ParseMailboxMessageHandler),
-            Arc::new(SuspendHandler::new(instance.suspend_state())),
-        ]));
-        let heartbeat_task = Some(HeartbeatTask::new(
-            instance.frontend_peer_addr().to_string(),
-            options,
-            meta_client,
-            executor,
-            Arc::new(ResourceStatImpl::default()),
-        ));
-
-        let mut frontend = Frontend {
-            instance,
-            servers,
-            heartbeat_task,
-        };
-        frontend.start().await?;
-        Ok(frontend)
-    }
-
-    #[tokio::test]
-    async fn test_server_start_failure_shuts_down_heartbeat() {
-        let meta_client_options = MetaClientOptions {
-            metasrv_addrs: vec!["localhost:0".to_string()],
-            ..Default::default()
-        };
-        let options = FrontendOptions {
-            meta_client: Some(meta_client_options.clone()),
-            ..Default::default()
-        };
-        let heartbeat_server = Arc::new(SuspendableHeartbeatServer {
-            suspend: Arc::new(AtomicBool::new(false)),
-            fail_heartbeat: false,
-        });
-        let meta_client = create_meta_client(&meta_client_options, heartbeat_server).await;
-        let instance = Arc::new(
-            FrontendBuilder::new_test(&options, meta_client.clone())
-                .try_build()
-                .await
-                .unwrap(),
-        );
-        let heartbeat_task = HeartbeatTask::new(
-            instance.frontend_peer_addr().to_string(),
-            &options,
-            meta_client,
-            Arc::new(HandlerGroupExecutor::new(vec![])),
-            Arc::new(ResourceStatImpl::default()),
-        );
-        let heartbeat_probe = heartbeat_task.clone();
-        let servers = ServerHandlers::default();
-        servers.insert((Box::new(FailingServer), "127.0.0.1:0".parse().unwrap()));
-        let mut frontend = Frontend {
-            instance,
-            servers,
-            heartbeat_task: Some(heartbeat_task),
-        };
-
-        assert!(frontend.start().await.is_err());
-        assert!(heartbeat_probe.is_shutdown());
-    }
-
-    #[tokio::test]
-    async fn test_heartbeat_start_failure_shuts_down_extensions() {
-        let meta_client_options = MetaClientOptions {
-            metasrv_addrs: vec!["localhost:0".to_string()],
-            ..Default::default()
-        };
-        let options = FrontendOptions {
-            meta_client: Some(meta_client_options.clone()),
-            ..Default::default()
-        };
-        let heartbeat_server = Arc::new(SuspendableHeartbeatServer {
-            suspend: Arc::new(AtomicBool::new(false)),
-            fail_heartbeat: true,
-        });
-        let meta_client = create_meta_client(&meta_client_options, heartbeat_server).await;
-        let instance = Arc::new(
-            FrontendBuilder::new_test(&options, meta_client.clone())
-                .try_build()
-                .await
-                .unwrap(),
-        );
-        let extension = Arc::new(ShutdownTrackingExtension {
-            shutdown_calls: AtomicUsize::new(0),
-        });
-        let extensions = FrontendHeartbeatExtensions::default();
-        assert!(extensions.register(extension.clone()));
-        let heartbeat_task = HeartbeatTask::new(
-            instance.frontend_peer_addr().to_string(),
-            &options,
-            meta_client,
-            Arc::new(HandlerGroupExecutor::new(vec![])),
-            Arc::new(ResourceStatImpl::default()),
-        )
-        .with_extensions(extensions);
-        let heartbeat_probe = heartbeat_task.clone();
-        let mut frontend = Frontend {
-            instance,
-            servers: ServerHandlers::default(),
-            heartbeat_task: Some(heartbeat_task),
-        };
-
-        assert!(frontend.start().await.is_err());
-        assert!(heartbeat_probe.is_shutdown());
-        assert_eq!(extension.shutdown_calls.load(Ordering::Acquire), 1);
-    }
-
-    async fn verify_suspend_state_by_http(
-        frontend: &Frontend,
-        expected: std::result::Result<&str, (StatusCode, &str)>,
-    ) {
-        let addr = frontend.server_handlers().addr(HTTP_SERVER).unwrap();
-        let response = reqwest::get(format!("http://{}/v1/sql?sql=SELECT 1", addr))
-            .await
-            .unwrap();
-
-        let headers = response.headers();
-        let response = if let Some((code, error)) = from_header_to_err_code_msg(headers) {
-            Err((code, error))
-        } else {
-            Ok(response.text().await.unwrap())
-        };
-
-        match (response, expected) {
-            (Ok(response), Ok(expected)) => {
-                let response: GreptimedbV1Response = serde_json::from_str(&response).unwrap();
-                let response = serde_json::to_string(response.output()).unwrap();
-                assert_eq!(&response, expected);
-            }
-            (Err(actual), Err(expected)) => assert_eq!(actual, expected),
-            _ => unreachable!(),
-        }
-    }
-
-    async fn verify_suspend_state_by_grpc(
-        frontend: &Frontend,
-        expected: std::result::Result<&str, (StatusCode, &str)>,
-    ) {
-        let addr = frontend.server_handlers().addr(GRPC_SERVER).unwrap();
-        let client = Client::with_query_and_control_managers(
-            ChannelManager::new(),
-            ChannelManager::new(),
-            [addr.to_string()],
-        );
-        let client = Database::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, client);
-        let response = client.sql("SELECT 1").await;
-
-        match (response, expected) {
-            (Ok(response), Ok(expected)) => {
-                let response = response.data.pretty_print().await;
-                assert_eq!(&response, expected.trim());
-            }
-            (Err(actual), Err(expected)) => {
-                assert_eq!(actual.status_code(), expected.0);
-                assert_eq!(actual.output_msg(), expected.1);
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    async fn wait_for_suspend_state(frontend: &Frontend, expected: bool) {
-        let check = || frontend.instance.is_suspended() == expected;
-        if check() {
-            return;
-        }
-
-        tokio::time::timeout(Duration::from_secs(5), async move {
-            while !check() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn test_suspend_frontend() -> Result<()> {
-        common_telemetry::init_default_ut_logging();
-
-        let meta_client_options = MetaClientOptions {
-            metasrv_addrs: vec!["localhost:0".to_string()],
-            ..Default::default()
-        };
-        let options = FrontendOptions {
-            http: HttpOptions {
-                addr: "127.0.0.1:0".to_string(),
-                ..Default::default()
-            },
-            grpc: GrpcOptions {
-                bind_addr: "127.0.0.1:0".to_string(),
-                flight_compression: FlightCompression::None,
-                ..Default::default()
-            },
-            mysql: MysqlOptions {
-                enable: false,
-                ..Default::default()
-            },
-            postgres: PostgresOptions {
-                enable: false,
-                ..Default::default()
-            },
-            meta_client: Some(meta_client_options.clone()),
-            ..Default::default()
-        };
-
-        let server = Arc::new(SuspendableHeartbeatServer {
-            suspend: Arc::new(AtomicBool::new(false)),
-            fail_heartbeat: false,
-        });
-        let meta_client = create_meta_client(&meta_client_options, server.clone()).await;
-        let frontend = create_frontend(&options, meta_client).await?;
-
-        // initial state: not suspend:
-        assert!(!frontend.instance.is_suspended());
-        verify_suspend_state_by_http(&frontend, Ok(r#"[{"records":{"schema":{"column_schemas":[{"name":"Int64(1)","data_type":"Int64"}]},"rows":[[1]],"total_rows":1}}]"#)).await;
-        verify_suspend_state_by_grpc(
-            &frontend,
-            Ok(r#"
-+----------+
-| Int64(1) |
-+----------+
-| 1        |
-+----------+"#),
-        )
-        .await;
-
-        // make heartbeat server returned "suspend" instruction,
-        server.suspend.store(true, Ordering::Relaxed);
-        wait_for_suspend_state(&frontend, true).await;
-        // ... then the frontend is suspended:
-        assert!(frontend.instance.is_suspended());
-        verify_suspend_state_by_http(
-            &frontend,
-            Err((
-                StatusCode::Suspended,
-                "error: Service suspended, execution_time_ms: 0",
-            )),
-        )
-        .await;
-        verify_suspend_state_by_grpc(&frontend, Err((StatusCode::Suspended, "Service suspended")))
-            .await;
-
-        // make heartbeat server NOT returned "suspend" instruction,
-        server.suspend.store(false, Ordering::Relaxed);
-        wait_for_suspend_state(&frontend, false).await;
-        // ... then frontend's suspend state is cleared:
-        assert!(!frontend.instance.is_suspended());
-        verify_suspend_state_by_http(&frontend, Ok(r#"[{"records":{"schema":{"column_schemas":[{"name":"Int64(1)","data_type":"Int64"}]},"rows":[[1]],"total_rows":1}}]"#)).await;
-        verify_suspend_state_by_grpc(
-            &frontend,
-            Ok(r#"
-+----------+
-| Int64(1) |
-+----------+
-| 1        |
-+----------+"#),
-        )
-        .await;
-        Ok(())
     }
 }

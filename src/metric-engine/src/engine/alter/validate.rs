@@ -12,12 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use api::v1::SemanticType;
 use datatypes::schema::COMPRESSION_KEY;
 use snafu::ensure;
 use store_api::region_request::{AlterKind, RegionAlterRequest};
 use store_api::storage::RegionId;
 
-use crate::error::{Result, UnexpectedRequestSnafu, UnsupportedAlterKindSnafu};
+use crate::error::{
+    AddingFieldColumnSnafu, Result, UnexpectedRequestSnafu, UnsupportedAlterKindSnafu,
+};
 
 /// Validate the alter region requests.
 pub fn validate_alter_region_requests(requests: &[(RegionId, RegionAlterRequest)]) -> Result<()> {
@@ -30,6 +33,12 @@ pub fn validate_alter_region_requests(requests: &[(RegionId, RegionAlterRequest)
         );
         if let AlterKind::AddColumns { columns } = &request.kind {
             for column in columns {
+                ensure!(
+                    column.column_metadata.semantic_type != SemanticType::Field,
+                    AddingFieldColumnSnafu {
+                        name: column.column_metadata.column_schema.name.clone(),
+                    }
+                );
                 ensure!(
                     !column.column_metadata.column_schema.metadata().contains_key(COMPRESSION_KEY),
                     UnexpectedRequestSnafu {
@@ -81,5 +90,27 @@ mod tests {
             err.to_string()
                 .contains("configure it on the physical table")
         );
+    }
+
+    #[test]
+    fn test_reject_logical_field_column_alter() {
+        let request = RegionAlterRequest {
+            kind: AlterKind::AddColumns {
+                columns: vec![AddColumn {
+                    column_metadata: ColumnMetadata {
+                        column_schema: ColumnSchema::new(
+                            common_query::prelude::greptime_native_histogram(),
+                            common_query::native_histogram::native_histogram_value_type().clone(),
+                            true,
+                        ),
+                        semantic_type: SemanticType::Field,
+                        column_id: 2,
+                    },
+                    location: None,
+                }],
+            },
+        };
+        let err = validate_alter_region_requests(&[(RegionId::new(1, 1), request)]).unwrap_err();
+        assert!(matches!(err, crate::error::Error::AddingFieldColumn { .. }));
     }
 }

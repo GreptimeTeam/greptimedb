@@ -23,7 +23,7 @@ use api::v1::SemanticType;
 use async_trait::async_trait;
 use common_error::ext::{BoxedError, PlainError};
 use common_error::status_code::StatusCode;
-use common_recordbatch::{RecordBatches, SendableRecordBatchStream};
+use common_recordbatch::{RecordBatch, RecordBatches, SendableRecordBatchStream};
 use common_time::Timestamp;
 use datafusion::physical_plan::display::{DisplayAs, DisplayFormatType};
 use datafusion::physical_plan::filter::FilterExec;
@@ -33,7 +33,7 @@ use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 use datafusion_physical_expr::expressions::{Column, IsNotNullExpr};
 use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr};
 use datatypes::arrow::compute::SortOptions;
-use datatypes::schema::{ColumnSchema, SchemaRef};
+use datatypes::schema::{ColumnSchema, Schema, SchemaRef};
 use store_api::metadata::{
     ColumnMetadata, RegionMetadata, RegionMetadataBuilder, RegionMetadataRef,
 };
@@ -42,10 +42,10 @@ use store_api::region_engine::{
     PartitionRange, PrepareRequest, QueryScanContext, RegionEngine, RegionRole, RegionScanner,
     RegionScannerRef, RegionStatistic, RemapManifestsRequest, RemapManifestsResponse,
     ScannerProperties, SetRegionRoleStateResponse, SettableRegionRoleState, SinglePartitionScanner,
-    SyncRegionFromRequest, SyncRegionFromResponse,
+    StatisticsSplit, SyncRegionFromRequest, SyncRegionFromResponse,
 };
 use store_api::region_request::RegionRequest;
-use store_api::storage::{ConcreteDataType, RegionId, ScanRequest, SequenceNumber};
+use store_api::storage::{ConcreteDataType, RegionId, ScanReadPolicy, ScanRequest, SequenceNumber};
 use table::table::scan::RegionScanExec;
 
 use crate::dummy_catalog::DummyTableProvider;
@@ -53,22 +53,34 @@ use crate::dummy_catalog::DummyTableProvider;
 /// A mock region engine that can be used for testing the optimizer.
 pub(crate) struct MetaRegionEngine {
     metadatas: HashMap<RegionId, RegionMetadataRef>,
+    name: &'static str,
 }
 
 impl MetaRegionEngine {
     /// Creates a engine with the given metadata.
     pub(crate) fn with_metadata(metadata: RegionMetadataRef) -> Self {
+        Self::with_name_and_metadata("MetaRegionEngine", metadata)
+    }
+
+    /// Creates an engine reporting the given engine name (e.g. `RELATIONAL_ENGINE`).
+    pub(crate) fn with_name_and_metadata(name: &'static str, metadata: RegionMetadataRef) -> Self {
         let mut metadatas = HashMap::new();
         metadatas.insert(metadata.region_id, metadata);
 
-        Self { metadatas }
+        Self { metadatas, name }
+    }
+
+    /// Sets the engine name exposed to scan-hint capability checks.
+    pub(crate) fn with_engine_name(mut self, name: &'static str) -> Self {
+        self.name = name;
+        self
     }
 }
 
 #[async_trait]
 impl RegionEngine for MetaRegionEngine {
     fn name(&self) -> &str {
-        "MetaRegionEngine"
+        self.name
     }
 
     async fn handle_request(
@@ -163,6 +175,17 @@ impl RegionEngine for MetaRegionEngine {
 pub(crate) fn mock_table_provider(region_id: RegionId) -> DummyTableProvider {
     let metadata = Arc::new(mock_region_metadata(region_id));
     let engine = Arc::new(MetaRegionEngine::with_metadata(metadata.clone()));
+    DummyTableProvider::new(region_id, engine, metadata)
+}
+
+/// Like [`mock_table_provider`], but backed by a relational (external table)
+/// engine, for exercising `DummyTableProvider::is_relational_engine()`.
+pub(crate) fn mock_relational_table_provider(region_id: RegionId) -> DummyTableProvider {
+    let metadata = Arc::new(mock_region_metadata(region_id));
+    let engine = Arc::new(MetaRegionEngine::with_name_and_metadata(
+        common_catalog::consts::RELATIONAL_ENGINE,
+        metadata.clone(),
+    ));
     DummyTableProvider::new(region_id, engine, metadata)
 }
 
@@ -307,18 +330,156 @@ pub(crate) fn sort_by(input: Arc<dyn ExecutionPlan>, key: Column, descending: bo
 
 /// A region scan over the same table as [`log_region_scan`] whose ranges are not yet
 /// assigned to partitions, as `ParallelizeScan` sees it.
-pub(crate) fn unassigned_log_region_scan(ranges: Vec<PartitionRange>) -> Arc<dyn ExecutionPlan> {
+pub(crate) fn unassigned_log_region_scan(
+    ranges: Vec<PartitionRange>,
+    read_policy: ScanReadPolicy,
+) -> Arc<dyn ExecutionPlan> {
+    let metadata = log_region_metadata();
     let scanner = Box::new(RangesScanner {
-        metadata: log_region_metadata(),
+        schema: metadata.schema.clone(),
+        metadata,
         properties: ScannerProperties::new(vec![ranges], false, 0),
+        batches: HashMap::new(),
+        statistics_split: None,
     });
-    Arc::new(RegionScanExec::new(scanner, ScanRequest::default(), None).unwrap())
+    let request = ScanRequest {
+        read_policy,
+        ..Default::default()
+    };
+    Arc::new(RegionScanExec::new(scanner, request, None).unwrap())
+}
+
+/// Builds a scanner with an unknown original row count and an exact residual count.
+/// Each range carries a batch that follows the range to its assigned partition.
+pub(crate) fn metadata_aggr_scanner(
+    exact_rows: usize,
+    residual_rows: [usize; 2],
+) -> RegionScannerRef {
+    let schema = Arc::new(Schema::new(vec![]));
+    let ranges: Vec<_> = [exact_rows, residual_rows[0], residual_rows[1]]
+        .into_iter()
+        .enumerate()
+        .map(|(identifier, num_rows)| PartitionRange {
+            start: Timestamp::new_millisecond(identifier as i64 * 10),
+            end: Timestamp::new_millisecond(identifier as i64 * 10 + 10),
+            num_rows,
+            identifier,
+        })
+        .collect();
+    let scanner = |ranges: Vec<PartitionRange>, exact, statistics_split| {
+        let rows = ranges.iter().map(|range| range.num_rows).sum();
+        let batches = ranges
+            .iter()
+            .map(|range| {
+                (
+                    range.identifier,
+                    RecordBatch::new_with_count(schema.clone(), range.num_rows).unwrap(),
+                )
+            })
+            .collect();
+        RangesScanner {
+            metadata: log_region_metadata(),
+            schema: schema.clone(),
+            properties: ScannerProperties::new(vec![ranges], false, rows)
+                .with_exact_num_rows(exact),
+            batches,
+            statistics_split,
+        }
+    };
+    let residual = scanner(ranges[1..].to_vec(), Some(residual_rows.iter().sum()), None);
+    Box::new(scanner(
+        ranges,
+        None,
+        Some(StatisticsSplit::from_exact_rows(
+            exact_rows,
+            Box::new(residual),
+        )),
+    ))
+}
+
+/// Builds a `(body, ts)` scanner carrying either a split with `ts` extrema and
+/// a real residual batch, or complete extrema-only metadata (`exact_rows: None`).
+pub(crate) fn metadata_aggr_ts_scanner(
+    stats: store_api::region_engine::MetadataAggrStats,
+    residual_timestamps: Option<Vec<i64>>,
+) -> RegionScannerRef {
+    use datatypes::vectors::{StringVector, TimestampMillisecondVector, VectorRef};
+
+    let metadata = log_region_metadata();
+    let schema = metadata.schema.clone();
+    let make_batch = |timestamps: Vec<i64>| {
+        let len = timestamps.len();
+        let columns: Vec<VectorRef> = vec![
+            Arc::new(StringVector::from(vec![Some("row"); len])),
+            Arc::new(TimestampMillisecondVector::from_vec(timestamps)),
+        ];
+        RecordBatch::new(schema.clone(), columns).unwrap()
+    };
+
+    if let Some(residual_ts) = residual_timestamps {
+        let residual_len = residual_ts.len();
+        let residual_range = PartitionRange {
+            start: Timestamp::new_millisecond(0),
+            end: Timestamp::new_millisecond(10_000),
+            num_rows: residual_len,
+            identifier: 1,
+        };
+        let mut residual_batches = HashMap::new();
+        residual_batches.insert(1, make_batch(residual_ts));
+        let residual = RangesScanner {
+            metadata: metadata.clone(),
+            schema: schema.clone(),
+            properties: ScannerProperties::new(vec![vec![residual_range]], true, residual_len)
+                .with_total_rows_is_exact(false),
+            batches: residual_batches,
+            statistics_split: None,
+        };
+
+        let whole_range = PartitionRange {
+            start: Timestamp::new_millisecond(0),
+            end: Timestamp::new_millisecond(10_000),
+            num_rows: residual_len + stats.exact_rows.unwrap_or(1),
+            identifier: 0,
+        };
+        let mut whole_batches = HashMap::new();
+        whole_batches.insert(0, make_batch(vec![]));
+        Box::new(RangesScanner {
+            metadata,
+            schema,
+            properties: ScannerProperties::new(vec![vec![whole_range]], false, 0),
+            batches: whole_batches,
+            statistics_split: Some(StatisticsSplit {
+                stats,
+                residual: Box::new(residual),
+            }),
+        })
+    } else {
+        let range = PartitionRange {
+            start: Timestamp::new_millisecond(0),
+            end: Timestamp::new_millisecond(10_000),
+            num_rows: 1,
+            identifier: 0,
+        };
+        let mut batches = HashMap::new();
+        batches.insert(0, make_batch(vec![9_999]));
+        Box::new(RangesScanner {
+            metadata,
+            schema,
+            properties: ScannerProperties::new(vec![vec![range]], false, 1)
+                .with_metadata_aggr_stats(Some(stats)),
+            batches,
+            statistics_split: None,
+        })
+    }
 }
 
 #[derive(Debug)]
 struct RangesScanner {
     metadata: RegionMetadataRef,
+    schema: SchemaRef,
     properties: ScannerProperties,
+    batches: HashMap<usize, RecordBatch>,
+    statistics_split: Option<StatisticsSplit>,
 }
 
 impl DisplayAs for RangesScanner {
@@ -341,7 +502,7 @@ impl RegionScanner for RangesScanner {
     }
 
     fn schema(&self) -> SchemaRef {
-        self.metadata.schema.clone()
+        self.schema.clone()
     }
 
     fn metadata(&self) -> RegionMetadataRef {
@@ -349,6 +510,7 @@ impl RegionScanner for RangesScanner {
     }
 
     fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
+        // Leave the split available so a test can exercise RegionScanExec's guard.
         self.properties.prepare(request);
         Ok(())
     }
@@ -357,9 +519,23 @@ impl RegionScanner for RangesScanner {
         &self,
         _ctx: &QueryScanContext,
         _metrics: &ExecutionPlanMetricsSet,
-        _partition: usize,
+        partition: usize,
     ) -> Result<SendableRecordBatchStream, BoxedError> {
-        unreachable!("planning only")
+        let batches = self.properties.partitions[partition]
+            .iter()
+            .map(|range| self.batches[&range.identifier].clone())
+            .collect();
+        Ok(RecordBatches::try_new(self.schema(), batches)
+            .unwrap()
+            .as_stream())
+    }
+
+    fn statistics_split_stats(&self) -> Option<&store_api::region_engine::MetadataAggrStats> {
+        self.statistics_split.as_ref().map(|split| &split.stats)
+    }
+
+    fn take_statistics_split(&mut self) -> Option<StatisticsSplit> {
+        self.statistics_split.take()
     }
 
     fn has_predicate_without_region(&self) -> bool {

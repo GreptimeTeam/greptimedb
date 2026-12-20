@@ -15,6 +15,8 @@
 //! Mito region engine.
 
 #[cfg(test)]
+mod abandoned_catchup_test;
+#[cfg(test)]
 mod alter_test;
 #[cfg(test)]
 mod append_mode_test;
@@ -55,6 +57,8 @@ pub mod listener;
 #[cfg(test)]
 mod merge_mode_test;
 #[cfg(test)]
+mod metadata_aggr_test;
+#[cfg(test)]
 mod object_store_wal_recovery_test;
 #[cfg(test)]
 pub(crate) mod object_store_wal_test;
@@ -72,6 +76,8 @@ pub mod region_hook;
 #[cfg(test)]
 mod row_selector_test;
 #[cfg(test)]
+mod scan_bounds_test;
+#[cfg(test)]
 mod scan_corrupt;
 #[cfg(test)]
 mod scan_test;
@@ -80,19 +86,19 @@ mod sequence_test;
 #[cfg(test)]
 mod set_role_state_test;
 #[cfg(test)]
-mod shared_file_test;
-#[cfg(test)]
 mod skip_wal_test;
 #[cfg(test)]
 mod staging_test;
 #[cfg(test)]
 mod sync_test;
-#[cfg(feature = "enterprise")]
-pub mod table_compaction;
 #[cfg(test)]
 mod tail_replay_test;
 #[cfg(test)]
 mod truncate_test;
+#[cfg(test)]
+mod wal_replay_test;
+#[cfg(test)]
+mod write_pipeline_test;
 
 #[cfg(test)]
 mod copy_region_from_test;
@@ -101,13 +107,15 @@ mod remap_manifests_test;
 
 #[cfg(test)]
 mod apply_staging_manifest_test;
+mod index_snapshot;
 #[cfg(test)]
 mod partition_filter_test;
 mod puffin_index;
+mod sketch;
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Duration, Instant};
 
 use api::region::RegionResponse;
@@ -119,7 +127,7 @@ use common_meta::key::SchemaMetadataManagerRef;
 use common_recordbatch::filter::MetadataFilter;
 use common_recordbatch::{QueryMemoryTracker, SendableRecordBatchStream};
 use common_stat::get_total_memory_bytes;
-use common_telemetry::{debug, info, tracing, warn};
+use common_telemetry::{debug, error, info, tracing, warn};
 use common_wal::options::WalOptions;
 use datafusion_common::ScalarValue;
 use datafusion_expr::Expr;
@@ -133,39 +141,43 @@ use store_api::ManifestVersion;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::compaction_task::{self, CompactionTaskEntry};
 use store_api::logstore::provider::{KafkaProvider, Provider};
-use store_api::logstore::{LogStore, ObjectStoreWalIoPermit};
+use store_api::logstore::{EntryId, LogStore, ObjectStoreWalIoPermit};
 use store_api::metadata::{ColumnMetadata, RegionMetadataRef};
 use store_api::metric_engine_consts::{
     MANIFEST_INFO_EXTENSION_KEY, TABLE_COLUMN_METADATA_EXTENSION_KEY,
 };
 use store_api::region_engine::{
     BatchPutResponse, BatchResponses, MitoCopyRegionFromRequest, MitoCopyRegionFromResponse,
-    RegionEngine, RegionManifestInfo, RegionRole, RegionScannerRef, RegionStatistic,
-    RemapManifestsRequest, RemapManifestsResponse, SetRegionRoleStateResponse,
-    SettableRegionRoleState, SyncRegionFromRequest, SyncRegionFromResponse,
+    RegionEngine, RegionManifestInfo, RegionRole, RegionScanBoundsOutcome, RegionScanBoundsRequest,
+    RegionScannerRef, RegionStatistic, RemapManifestsRequest, RemapManifestsResponse,
+    SetRegionRoleStateResponse, SettableRegionRoleState, SyncRegionFromRequest,
+    SyncRegionFromResponse,
 };
 use store_api::region_info::RegionInfoEntry;
 use store_api::region_request::{
     AffectedRows, RegionCatchupRequest, RegionOpenRequest, RegionPutRequest, RegionRequest,
 };
+use store_api::sketch::SketchReader;
 use store_api::sst_entry::{self, ManifestSstEntry, PuffinIndexMetaEntry, StorageSstEntry};
 use store_api::storage::{FileId, FileRefsManifest, RegionId, ScanRequest, SequenceNumber};
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{Notify, Semaphore, oneshot};
 
 use crate::access_layer::RegionFilePathFactory;
 use crate::cache::{CacheManagerRef, CacheStrategy};
 use crate::compaction::CompactionState;
 use crate::config::{MitoConfig, ScanMemoryMode};
+use crate::engine::index_snapshot::MitoIndexSnapshot;
 use crate::engine::puffin_index::{IndexEntryContext, collect_index_entries_from_puffin};
 use crate::error::{
-    EngineStoppedSnafu, IncrementalQueryStaleSnafu, InvalidRequestSnafu, JoinSnafu,
-    MitoManifestInfoSnafu, RecvSnafu, RegionNotFoundSnafu, Result, SequenceRangeUnsupportedSnafu,
-    SerdeJsonSnafu, SerializeColumnMetadataSnafu, SnapshotFenceStaleSnafu,
+    EngineStoppedSnafu, IncrementalQueryStaleSnafu, InvalidRequestSnafu, ListNodeWalSnafu,
+    MitoManifestInfoSnafu, RecvSnafu, RegionNotFoundSnafu, RemoteWalUnsupportedSnafu, Result,
+    SequenceRangeUnsupportedSnafu, SerdeJsonSnafu, SerializeColumnMetadataSnafu,
+    SnapshotFenceStaleSnafu,
 };
 #[cfg(feature = "enterprise")]
 use crate::extension::BoxedExtensionRangeProviderFactory;
 use crate::gc::GcLimiterRef;
-use crate::manifest::action::{RegionEdit, WalRecoveryEdit};
+use crate::manifest::action::{RegionEdit, WalRecoveryEdit, cap_wal_release};
 use crate::memtable::MemtableStats;
 use crate::metrics::{
     HANDLE_REQUEST_ELAPSED, SCAN_MEMORY_EXHAUSTED_TOTAL, SCAN_MEMORY_USAGE_BYTES,
@@ -173,18 +185,25 @@ use crate::metrics::{
 };
 use crate::read::scan_region::{ScanRegion, Scanner, exact_sequence_range};
 use crate::read::stream::ScanBatchStream;
-use crate::region::opener::PartitionExprFetcherRef;
-use crate::region::options::parse_wal_options;
-use crate::region::{MitoRegionRef, RegionRoleState};
-use crate::request::{RegionEditRequest, WorkerRequest};
-use crate::sst::file::{FileMeta, RegionFileId, RegionIndexId};
+use crate::region::catchup::{TakeoverPrepared, takeover_source};
+use crate::region::opener::{PartitionExprFetcherRef, sanitize_open_request_options};
+use crate::region::options::{RegionOptions, parse_wal_options};
+use crate::region::{MitoRegion, MitoRegionRef, RegionMetadataLoader, RegionRoleState};
+use crate::request::{RegionEditKind, RegionEditRequest, WorkerRequest};
+use crate::sst::FormatType;
+use crate::sst::file::{FileFormat, FileMeta, RegionFileId, RegionIndexId};
 use crate::sst::file_ref::FileReferenceManagerRef;
+use crate::sst::index::handler::IndexKindProviderRef;
 use crate::sst::index::intermediate::IntermediateManager;
+use crate::sst::index::kind::{ExtensionIndexKind, IndexKind};
 use crate::sst::index::puffin_manager::PuffinManagerFactory;
+use crate::sst::index::sketch_reader::SketchReadHandlerRef;
+use crate::sst::location::region_dir_from_table_dir;
 use crate::wal::entry_distributor::{
-    DEFAULT_ENTRY_RECEIVER_BUFFER_SIZE, build_wal_entry_distributor_and_receivers,
+    DEFAULT_ENTRY_RECEIVER_BUFFER_SIZE, WalSource, build_wal_entry_distributor_and_receivers,
 };
 use crate::wal::raw_entry_reader::{LogStoreRawEntryReader, RawEntryReader};
+use crate::wal::{DurabilityBarrierFactory, Wal};
 use crate::worker::WorkerGroup;
 
 pub const MITO_ENGINE_NAME: &str = "mito";
@@ -247,6 +266,8 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
         // Extract the region hook before `plugins` is moved into the WorkerGroup,
         // so the engine (and thus the GC worker) can fire `on_region_gc`.
         let region_hook = self.plugins.get::<RegionHookRef>();
+        let sketch_read_handler = self.plugins.get::<SketchReadHandlerRef>();
+        let index_provider = self.plugins.get::<IndexKindProviderRef>();
         let workers = WorkerGroup::start(
             self.data_home,
             config.clone(),
@@ -258,10 +279,13 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
             self.plugins,
         )
         .await?;
+        let durability_barrier_factory =
+            Wal::new(self.log_store.clone()).durability_barrier_factory();
         let wal_raw_entry_reader = Arc::new(LogStoreRawEntryReader::new(self.log_store));
         let total_memory = get_total_memory_bytes().max(0) as u64;
         let scan_memory_limit = config.scan_memory_limit.resolve(total_memory) as usize;
         let scan_memory_tracker = QueryMemoryTracker::builder(scan_memory_limit)
+            .optional_percent(crate::read::read_ahead::MEMORY_PERCENT)
             .on_update(|usage| {
                 SCAN_MEMORY_USAGE_BYTES.set(usage as i64);
             })
@@ -274,12 +298,15 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
             .build();
 
         let inner = EngineInner {
-            series_cache_namespace: store_api::storage::FileId::random(),
             workers,
             config,
             wal_raw_entry_reader: RwLock::new(Some(wal_raw_entry_reader)),
+            durability_barrier_factory: RwLock::new(Some(durability_barrier_factory)),
             scan_memory_tracker,
             region_hook,
+            sketch_read_handler,
+            index_provider,
+            heartbeat_request: Arc::new(Notify::new()),
             #[cfg(feature = "enterprise")]
             extension_range_provider_factory: None,
         };
@@ -301,6 +328,27 @@ pub struct MitoEngine {
 }
 
 impl MitoEngine {
+    fn build_index_snapshot(&self, region_id: RegionId) -> Result<MitoIndexSnapshot, BoxedError> {
+        let region = self.inner.find_region(region_id).map_err(BoxedError::new)?;
+        let version = region.version();
+        let manager = region
+            .access_layer
+            .build_puffin_manager()
+            .with_puffin_metadata_cache(
+                self.inner
+                    .workers
+                    .cache_manager()
+                    .puffin_metadata_cache()
+                    .cloned(),
+            );
+        Ok(MitoIndexSnapshot::new(
+            version.metadata.clone(),
+            version.options.sst_format.unwrap_or_default(),
+            version.ssts.clone(),
+            manager,
+        ))
+    }
+
     /// Returns a new [MitoEngine] with specific `config`, `log_store` and `object_store`.
     #[allow(clippy::too_many_arguments)]
     pub async fn new<S: LogStore>(
@@ -330,6 +378,16 @@ impl MitoEngine {
         &self.inner.config
     }
 
+    /// Returns whether the configured writer provides this extension index.
+    pub fn supports_extension_index(&self, kind: ExtensionIndexKind) -> bool {
+        self.inner.index_provider.as_ref().is_some_and(|provider| {
+            provider
+                .handlers()
+                .iter()
+                .any(|handler| handler.kinds().contains(&IndexKind::Extension(kind)))
+        })
+    }
+
     pub fn cache_manager(&self) -> CacheManagerRef {
         self.inner.workers.cache_manager()
     }
@@ -350,6 +408,21 @@ impl MitoEngine {
     /// Returns the node-lease permission used to fence object-store WAL I/O.
     pub fn object_store_wal_io_permit(&self) -> Arc<dyn ObjectStoreWalIoPermit> {
         self.inner.workers.node_lease_permit()
+    }
+
+    /// Waits until the writes to the region that returned before this call are durable.
+    ///
+    /// Only a WAL that acknowledges an append before it is durable makes it wait, see
+    /// [`LogStore::wait_durable`]. The wait holds neither the region nor its worker, so the region
+    /// can be written, closed or dropped meanwhile.
+    pub async fn wait_region_durable(&self, region_id: RegionId) -> Result<()> {
+        self.inner.wait_region_durable(region_id).await
+    }
+
+    /// Returns what the engine notifies when it needs the leases of a heartbeat sent from now on,
+    /// so the heartbeat task of the node sends a heartbeat soon.
+    pub fn heartbeat_request(&self) -> Arc<Notify> {
+        self.inner.heartbeat_request.clone()
     }
 
     /// Renews the lease of this node from a heartbeat response that carries region leases.
@@ -402,6 +475,66 @@ impl MitoEngine {
 
     pub fn object_store_manager(&self) -> &ObjectStoreManagerRef {
         self.inner.workers.object_store_manager()
+    }
+
+    /// Returns the entry id through which this node may release the object store WAL of
+    /// `region_id`: `entry_id`, capped by the pending tails of this node in the latest manifest
+    /// of the region. Returns `None` if no manifest exists at the location of the region.
+    ///
+    /// `request` is the request that would open the region on this engine. The manifest is read
+    /// from the object store, without the manifest cache and regardless of whether the region is
+    /// open here, with the location, options and publication mode an open with `request` would
+    /// use. The publication mode follows the lease setting of this engine, and the cap uses the
+    /// node id of this engine.
+    ///
+    /// The bound keeps only the pending tails of this node, not the entries above the flushed
+    /// entry id that no tail covers. The caller must ensure that this node no longer writes the
+    /// region WAL (for example, the region is closed, is a follower, or its lease expired)
+    /// and that the new writer has recorded all entries it still needs from this node as pending
+    /// tails. Entries this node would replay on its own reopen are not kept. Each call reads the
+    /// manifest as a region open does, so the caller bounds how many run concurrently.
+    pub(crate) async fn wal_release_bound(
+        &self,
+        region_id: RegionId,
+        mut request: RegionOpenRequest,
+        entry_id: EntryId,
+    ) -> Result<Option<EntryId>> {
+        ensure!(
+            request.engine == MITO_ENGINE_NAME,
+            InvalidRequestSnafu {
+                region_id,
+                reason: format!("the request is for engine {}", request.engine),
+            }
+        );
+        sanitize_open_request_options(&mut request.options);
+        let options = RegionOptions::try_from_options(region_id, &request.options)?;
+        ensure!(
+            matches!(options.wal_options, WalOptions::ObjectStore(_)),
+            InvalidRequestSnafu {
+                region_id,
+                reason: "the WAL of the region is not the object store WAL",
+            }
+        );
+
+        let workers = &self.inner.workers;
+        let file_ref_manager = workers.file_ref_manager();
+        let node_id = file_ref_manager
+            .node_id()
+            .context(crate::error::UnexpectedSnafu {
+                reason: "a node ID is required to read the WAL release bound",
+            })?;
+        let region_dir =
+            region_dir_from_table_dir(&request.table_dir, region_id, request.path_type);
+        let manifest = RegionMetadataLoader::new(
+            self.inner.config.clone(),
+            workers.object_store_manager().clone(),
+            workers.node_lease().is_enabled(),
+            file_ref_manager.file_metadata_interner.clone(),
+        )
+        .load_manifest(&region_dir, &options)
+        .await?;
+        Ok(manifest
+            .map(|manifest| cap_wal_release(&manifest.pending_tails, Some(node_id), entry_id)))
     }
 
     pub fn puffin_manager_factory(&self) -> &PuffinManagerFactory {
@@ -489,10 +622,32 @@ impl MitoEngine {
             .map(|region| region.region_statistic())
     }
 
+    /// Refreshes each live region's heartbeat sample while the caller is running.
+    /// Returns false if the refresh was interrupted.
+    pub fn refresh_region_storage_stats_while(&self, running: impl Fn() -> bool) -> bool {
+        for region in self.inner.workers.region_weak_refs() {
+            if !running() {
+                return false;
+            }
+            MitoRegion::refresh_storage_stats(&region);
+        }
+        running()
+    }
+
     /// Returns primary key encoding of the region.
     pub fn get_primary_key_encoding(&self, region_id: RegionId) -> Option<PrimaryKeyEncoding> {
         self.find_region(region_id)
             .map(|r| r.primary_key_encoding())
+    }
+
+    /// Returns the SST format the opened region actually stores.
+    ///
+    /// The manifest owns the format of an existing region, so an open request's options do
+    /// not decide it: ask here instead of re-deriving it from the request that opened the
+    /// region.
+    pub fn get_sst_format(&self, region_id: RegionId) -> Option<FormatType> {
+        self.find_region(region_id)
+            .map(|r| r.version().options.sst_format.unwrap_or_default())
     }
 
     /// Handle substrait query and return a stream of record batches
@@ -521,6 +676,7 @@ impl MitoEngine {
     ) -> Result<ScanBatchStream> {
         let mut scan_region = self.scan_region(region_id, request)?;
         scan_region.set_filter_deleted(filter_deleted);
+        scan_region.keep_fixed_columns();
         scan_region.scanner().await?.scan_batch()
     }
 
@@ -544,6 +700,152 @@ impl MitoEngine {
     /// Other region editing intention will result in an "invalid request" error.
     /// Also note that if a region is to be edited directly, we MUST not write data to it thereafter.
     pub async fn edit_region(&self, region_id: RegionId, edit: RegionEdit) -> Result<()> {
+        self.edit_region_with_kind(region_id, edit, RegionEditKind::Import { external: true })
+            .await
+    }
+
+    /// Publishes newly written, region-local SSTs and counts their Parquet bytes as write load.
+    /// The region remains writable. The worker assigns the files a new sequence and clears
+    /// caller-supplied dedup trust. Newly visible files do not inherit sequence provenance
+    /// from the caller. Already-visible files retain their sequence and metadata. Retrying a batch
+    /// containing only visible files leaves the manifest and write-load counter unchanged.
+    ///
+    /// A stale routing version returns `PartitionExprVersionMismatch` with status
+    /// `InvalidArguments` and the `RetryAfterRouteRefresh` hint.
+    pub async fn ingest_ssts(
+        &self,
+        region_id: RegionId,
+        files: Vec<FileMeta>,
+        partition_expr_version: u64,
+    ) -> Result<()> {
+        let edit = RegionEdit {
+            files_to_add: files.into_iter().map(Into::into).collect(),
+            ..Default::default()
+        };
+        self.ingest_edit(region_id, edit, partition_expr_version)
+            .await
+    }
+
+    /// Publishes a region-local samples file and its series index in a single manifest edit.
+    /// Pass the descriptors returned by the writer and the partition expression version used to
+    /// route the rows. After an ambiguous response, retry with the same pair. While the sample
+    /// remains visible, a retry leaves its current series index intact, including after an index merge.
+    /// A stale partition expression version has the same error and retry hint as [Self::ingest_ssts].
+    pub async fn ingest_samples_with_series_index(
+        &self,
+        region_id: RegionId,
+        samples: FileMeta,
+        series_index: FileMeta,
+        partition_expr_version: u64,
+    ) -> Result<()> {
+        ensure!(
+            samples.region_id == region_id && series_index.region_id == region_id,
+            InvalidRequestSnafu {
+                region_id,
+                reason: format!(
+                    "Region-local samples and series index must belong to the target region, got {} and {}",
+                    samples.region_id, series_index.region_id
+                ),
+            }
+        );
+        let edit = RegionEdit {
+            files_to_add: vec![samples.into()],
+            series_indexes_to_add: vec![series_index.into()],
+            ..Default::default()
+        };
+        self.ingest_edit(region_id, edit, partition_expr_version)
+            .await
+    }
+
+    /// Atomically ingests sample files under a single series index.
+    /// The index time range must contain every sample range and may be wider.
+    /// The caller supplies exact index coverage and retries with the same file IDs.
+    /// As with paired ingestion, the worker skips visible samples by ID. If all
+    /// samples are visible or the list is empty, the index is left unchanged.
+    /// A stale partition expression version has the same error and retry hint as [Self::ingest_ssts].
+    pub async fn ingest_narthex_group(
+        &self,
+        region_id: RegionId,
+        samples: Vec<FileMeta>,
+        index: FileMeta,
+        partition_expr_version: u64,
+    ) -> Result<()> {
+        let invalid = |reason: String| InvalidRequestSnafu { region_id, reason };
+        ensure!(
+            matches!(index.format, FileFormat::NarthexSeriesIndex(_)),
+            invalid(format!(
+                "File {} is not a Narthex series index",
+                index.file_id
+            ))
+        );
+
+        let mut ids = HashSet::with_capacity(samples.len() + 1);
+        for file in std::iter::once(&index).chain(&samples) {
+            let id = file.file_id;
+            ensure!(
+                file.region_id == region_id,
+                invalid(format!("File {id} belongs to region {}", file.region_id))
+            );
+            ensure!(
+                ids.insert(id),
+                invalid(format!("Duplicate file ID {id} in Narthex group"))
+            );
+            ensure!(
+                file.time_range.0 <= file.time_range.1,
+                invalid(format!(
+                    "File {id} has reversed time range {:?}",
+                    file.time_range
+                ))
+            );
+        }
+        for sample in &samples {
+            ensure!(
+                matches!(sample.format, FileFormat::NarthexSamples(_)),
+                invalid(format!(
+                    "File {} is not a Narthex sample file",
+                    sample.file_id
+                ))
+            );
+            ensure!(
+                index.time_range.0 <= sample.time_range.0
+                    && sample.time_range.1 <= index.time_range.1,
+                invalid(format!(
+                    "Sample file {} range {:?} falls outside index {} range {:?}",
+                    sample.file_id, sample.time_range, index.file_id, index.time_range
+                ))
+            );
+        }
+        let edit = RegionEdit {
+            files_to_add: samples.into_iter().map(Into::into).collect(),
+            series_indexes_to_add: vec![index.into()],
+            ..Default::default()
+        };
+        self.ingest_edit(region_id, edit, partition_expr_version)
+            .await
+    }
+
+    async fn ingest_edit(
+        &self,
+        region_id: RegionId,
+        edit: RegionEdit,
+        partition_expr_version: u64,
+    ) -> Result<()> {
+        self.edit_region_with_kind(
+            region_id,
+            edit,
+            RegionEditKind::Ingest {
+                partition_expr_version,
+            },
+        )
+        .await
+    }
+
+    async fn edit_region_with_kind(
+        &self,
+        region_id: RegionId,
+        edit: RegionEdit,
+        kind: RegionEditKind,
+    ) -> Result<()> {
         let _timer = HANDLE_REQUEST_ELAPSED
             .with_label_values(&["edit_region"])
             .start_timer();
@@ -557,7 +859,13 @@ impl MitoEngine {
         );
 
         let (tx, rx) = oneshot::channel();
-        let request = WorkerRequest::EditRegion(RegionEditRequest::new(region_id, edit, true, tx));
+        let preload = match kind {
+            RegionEditKind::Ingest { .. } => *PRELOAD_SST_ON_INGEST,
+            RegionEditKind::Import { .. } => true,
+        };
+        let mut request = RegionEditRequest::new(region_id, edit, preload, tx);
+        request.kind = kind;
+        let request = WorkerRequest::EditRegion(request);
         self.inner
             .workers
             .submit_to_worker(region_id, request)
@@ -598,6 +906,11 @@ impl MitoEngine {
     #[cfg(test)]
     pub(crate) fn get_region(&self, id: RegionId) -> Option<crate::region::MitoRegionRef> {
         self.find_region(id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stalling_count(&self, region_id: RegionId) -> i64 {
+        self.inner.workers.stalling_count(region_id)
     }
 
     pub fn find_region(&self, region_id: RegionId) -> Option<MitoRegionRef> {
@@ -641,6 +954,12 @@ impl MitoEngine {
             column_metadatas, region_id
         );
         Ok(())
+    }
+
+    /// Returns whether the memtables of the region hold no rows, or `None` if it is not found.
+    pub fn is_memtable_empty(&self, region_id: RegionId) -> Option<bool> {
+        self.find_region(region_id)
+            .map(|region| region.version().memtables.is_empty())
     }
 
     /// Find the current version's memtables and SSTs stats by region_id.
@@ -893,6 +1212,27 @@ impl MitoEngine {
     }
 }
 
+const PRELOAD_SST_ON_INGEST_ENV: &str = "GREPTIME_PRELOAD_SST_ON_INGEST";
+
+/// Process-wide switch read once on the first ingest. Imports bypass it.
+static PRELOAD_SST_ON_INGEST: LazyLock<bool> = LazyLock::new(|| {
+    let value = std::env::var(PRELOAD_SST_ON_INGEST_ENV).ok();
+    parse_preload_sst_on_ingest(value.as_deref())
+});
+
+fn parse_preload_sst_on_ingest(value: Option<&str>) -> bool {
+    match value {
+        Some("true") => true,
+        None | Some("false") => false,
+        Some(_) => {
+            warn!(
+                "Invalid {PRELOAD_SST_ON_INGEST_ENV}, expected true or false. SST preloading remains disabled"
+            );
+            false
+        }
+    }
+}
+
 /// Check whether the region edit is valid.
 ///
 /// Only adding or removing files to region is considered valid now.
@@ -917,49 +1257,59 @@ fn is_valid_region_edit(edit: &RegionEdit) -> bool {
 struct EngineInner {
     /// Region workers group.
     workers: WorkerGroup,
-    /// Identifies this engine's series store across region closes/reopens. A new
-    /// engine may use a different store even with the same region/generation IDs.
-    series_cache_namespace: store_api::storage::FileId,
     /// Config of the engine.
     config: Arc<MitoConfig>,
     /// The Wal raw entry reader. `None` once the engine is stopped, so that it no longer holds
     /// the log store and the owner of the log store can close it.
     wal_raw_entry_reader: RwLock<Option<Arc<dyn RawEntryReader>>>,
+    /// Waits for the WAL of a region to be durable. `None` once the engine is stopped, for the same
+    /// reason as `wal_raw_entry_reader`.
+    durability_barrier_factory: RwLock<Option<DurabilityBarrierFactory>>,
     /// Memory tracker for table scans.
     scan_memory_tracker: QueryMemoryTracker,
     /// The region hook (if any) registered via plugins; exposed for the GC worker
     /// to fire [`RegionHook::on_region_gc`].
     region_hook: Option<RegionHookRef>,
+    sketch_read_handler: Option<SketchReadHandlerRef>,
+    index_provider: Option<IndexKindProviderRef>,
+    /// Asks the heartbeat task of the node to send a heartbeat now, see
+    /// [MitoEngine::heartbeat_request].
+    heartbeat_request: Arc<Notify>,
     #[cfg(feature = "enterprise")]
     extension_range_provider_factory: Option<BoxedExtensionRangeProviderFactory>,
 }
 
-type TopicGroupedRegionOpenRequests = HashMap<String, Vec<(RegionId, RegionOpenRequest)>>;
+type RegionOpenRequests = Vec<(RegionId, RegionOpenRequest)>;
 
-/// Returns requests([TopicGroupedRegionOpenRequests]) grouped by topic and remaining requests.
-fn prepare_batch_open_requests(
-    requests: Vec<(RegionId, RegionOpenRequest)>,
-) -> Result<(
-    TopicGroupedRegionOpenRequests,
-    Vec<(RegionId, RegionOpenRequest)>,
-)> {
-    let mut topic_to_regions: HashMap<String, Vec<(RegionId, RegionOpenRequest)>> = HashMap::new();
-    let mut remaining_regions: Vec<(RegionId, RegionOpenRequest)> = Vec::new();
+/// The requests of a batch open, grouped by how the regions read their WAL.
+#[derive(Default)]
+struct BatchOpenRequests {
+    /// Requests of regions that use the Kafka WAL, by topic.
+    topic_regions: HashMap<String, RegionOpenRequests>,
+    object_store_regions: RegionOpenRequests,
+    /// Requests of regions that each read their own WAL, or have none.
+    remaining_regions: RegionOpenRequests,
+}
+
+fn prepare_batch_open_requests(requests: RegionOpenRequests) -> Result<BatchOpenRequests> {
+    let mut batch = BatchOpenRequests::default();
     for (region_id, request) in requests {
         match parse_wal_options(&request.options).context(SerdeJsonSnafu)? {
             WalOptions::Kafka(options) => {
-                topic_to_regions
+                batch
+                    .topic_regions
                     .entry(options.topic)
                     .or_default()
                     .push((region_id, request));
             }
-            WalOptions::RaftEngine | WalOptions::Noop | WalOptions::ObjectStore(_) => {
-                remaining_regions.push((region_id, request));
+            WalOptions::ObjectStore(_) => batch.object_store_regions.push((region_id, request)),
+            WalOptions::RaftEngine | WalOptions::Noop => {
+                batch.remaining_regions.push((region_id, request));
             }
         }
     }
 
-    Ok((topic_to_regions, remaining_regions))
+    Ok(batch)
 }
 
 impl EngineInner {
@@ -980,6 +1330,7 @@ impl EngineInner {
         self.workers.stop().await?;
         // Release the log store once the workers no longer use it.
         let _ = self.wal_raw_entry_reader.write().unwrap().take();
+        let _ = self.durability_barrier_factory.write().unwrap().take();
         Ok(())
     }
 
@@ -990,6 +1341,20 @@ impl EngineInner {
             .unwrap()
             .clone()
             .context(EngineStoppedSnafu)
+    }
+
+    /// See [MitoEngine::wait_region_durable].
+    async fn wait_region_durable(&self, region_id: RegionId) -> Result<()> {
+        let (barrier, last_entry_id) = {
+            let region = self.find_region(region_id)?;
+            let factory = self.durability_barrier_factory.read().unwrap();
+            let factory = factory.as_ref().context(EngineStoppedSnafu)?;
+            (
+                factory(region_id, &region.provider),
+                region.version_control.current().last_entry_id,
+            )
+        };
+        barrier.wait(last_entry_id).await
     }
 
     fn find_region(&self, region_id: RegionId) -> Result<MitoRegionRef> {
@@ -1007,32 +1372,50 @@ impl EngineInner {
         Ok(region.metadata())
     }
 
-    async fn open_topic_regions(
+    /// Opens regions whose entries one read of `source` distributes. Regions that share a log hold
+    /// one of `permits` together; otherwise each holds one until it waits for entries.
+    async fn open_regions_together(
         &self,
-        topic: String,
-        region_requests: Vec<(RegionId, RegionOpenRequest)>,
+        source: WalSource,
+        region_requests: RegionOpenRequests,
+        permits: Arc<Semaphore>,
     ) -> Result<Vec<(RegionId, Result<AffectedRows>)>> {
+        // Safety: the semaphore is never closed.
+        let shared_permit = match &source {
+            WalSource::Shared(_) => Some(permits.acquire().await.unwrap()),
+            WalSource::PerRegion => None,
+        };
         let now = Instant::now();
         let region_ids = region_requests
             .iter()
             .map(|(region_id, _)| *region_id)
             .collect::<Vec<_>>();
-        let provider = Provider::kafka_provider(topic);
+        let wal = match &source {
+            WalSource::Shared(provider) => provider.to_string(),
+            WalSource::PerRegion => "the object store WAL".to_string(),
+        };
         let (distributor, entry_receivers) = build_wal_entry_distributor_and_receivers(
-            provider.clone(),
+            source,
             self.wal_raw_entry_reader()?,
             &region_ids,
             DEFAULT_ENTRY_RECEIVER_BUFFER_SIZE,
         );
 
         let mut responses = Vec::with_capacity(region_requests.len());
-        for ((region_id, request), entry_receiver) in
+        for ((region_id, request), mut entry_receiver) in
             region_requests.into_iter().zip(entry_receivers)
         {
+            if shared_permit.is_none() {
+                // Safety: the semaphore is never closed.
+                entry_receiver.open_permit = Some(permits.clone().acquire_owned().await.unwrap());
+            }
             let (request, receiver) =
                 WorkerRequest::new_open_region_request(region_id, request, Some(entry_receiver));
-            self.workers.submit_to_worker(region_id, request).await?;
-            responses.push(async move { receiver.await.context(RecvSnafu)? });
+            let submitted = self.workers.submit_to_worker(region_id, request).await;
+            responses.push(async move {
+                submitted?;
+                receiver.await.context(RecvSnafu)?
+            });
         }
 
         // Waits for entries distribution.
@@ -1040,14 +1423,16 @@ impl EngineInner {
             common_runtime::spawn_global(async move { distributor.distribute().await });
         // Waits for worker returns.
         let responses = join_all(responses).await;
-        distribution.await.context(JoinSnafu)??;
+        // A region that missed entries has reported its own error.
+        if let Err(err) = distribution.await {
+            error!(err; "WAL distribution of {} failed", wal);
+        }
 
         let num_failure = responses.iter().filter(|r| r.is_err()).count();
         info!(
-            "Opened {} regions for topic '{}', failures: {}, elapsed: {:?}",
+            "Opened {} regions for {}, failures: {}, elapsed: {:?}",
             region_ids.len() - num_failure,
-            // Safety: provider is kafka provider.
-            provider.as_kafka_provider().unwrap(),
+            wal,
             num_failure,
             now.elapsed(),
         );
@@ -1057,32 +1442,49 @@ impl EngineInner {
     async fn handle_batch_open_requests(
         &self,
         parallelism: usize,
-        requests: Vec<(RegionId, RegionOpenRequest)>,
+        requests: RegionOpenRequests,
     ) -> Result<Vec<(RegionId, Result<AffectedRows>)>> {
         let semaphore = Arc::new(Semaphore::new(parallelism));
-        let (topic_to_region_requests, remaining_region_requests) =
-            prepare_batch_open_requests(requests)?;
-        let mut responses =
-            Vec::with_capacity(topic_to_region_requests.len() + remaining_region_requests.len());
+        let num_requests = requests.len();
+        let BatchOpenRequests {
+            topic_regions,
+            mut object_store_regions,
+            mut remaining_regions,
+        } = prepare_batch_open_requests(requests)?;
+        // A lone region reads its WAL directly.
+        if object_store_regions.len() < 2 {
+            remaining_regions.append(&mut object_store_regions);
+        }
+        let mut responses = Vec::with_capacity(num_requests);
 
-        if !topic_to_region_requests.is_empty() {
-            let mut tasks = Vec::with_capacity(topic_to_region_requests.len());
-            for (topic, region_requests) in topic_to_region_requests {
-                let semaphore_moved = semaphore.clone();
-                tasks.push(async move {
-                    // Safety: semaphore must exist
-                    let _permit = semaphore_moved.acquire().await.unwrap();
-                    self.open_topic_regions(topic, region_requests).await
-                })
+        if !topic_regions.is_empty() {
+            let mut tasks = Vec::with_capacity(topic_regions.len());
+            for (topic, region_requests) in topic_regions {
+                tasks.push(self.open_regions_together(
+                    WalSource::Shared(Provider::kafka_provider(topic)),
+                    region_requests,
+                    semaphore.clone(),
+                ))
             }
             let r = try_join_all(tasks).await?;
             responses.extend(r.into_iter().flatten());
         }
 
-        if !remaining_region_requests.is_empty() {
-            let mut tasks = Vec::with_capacity(remaining_region_requests.len());
-            let mut region_ids = Vec::with_capacity(remaining_region_requests.len());
-            for (region_id, request) in remaining_region_requests {
+        if !object_store_regions.is_empty() {
+            let r = self
+                .open_regions_together(
+                    WalSource::PerRegion,
+                    object_store_regions,
+                    semaphore.clone(),
+                )
+                .await?;
+            responses.extend(r);
+        }
+
+        if !remaining_regions.is_empty() {
+            let mut tasks = Vec::with_capacity(remaining_regions.len());
+            let mut region_ids = Vec::with_capacity(remaining_regions.len());
+            for (region_id, request) in remaining_regions {
                 let semaphore_moved = semaphore.clone();
                 region_ids.push(region_id);
                 tasks.push(async move {
@@ -1104,6 +1506,91 @@ impl EngineInner {
         Ok(responses)
     }
 
+    /// Prepares the takeovers among `requests`: catchups that make a region whose manifest is
+    /// published conditionally writable and name a source but no entry it reported. It reads
+    /// the latest manifest version in storage of each, noting when each read returned, then asks
+    /// for one heartbeat for them all, then lists the WAL of each source once, so every listing
+    /// follows every version read. Requests that are not takeovers are left to the worker, which
+    /// also answers a region that is writable or busy. A failure is only that request's result.
+    /// Returns what was prepared for each request, at the request's position.
+    async fn prepare_takeovers(
+        &self,
+        parallelism: usize,
+        requests: &[(RegionId, RegionCatchupRequest)],
+    ) -> Vec<Option<Result<TakeoverPrepared>>> {
+        let mut prepared = Vec::new();
+        prepared.resize_with(requests.len(), || None);
+        let mut takeovers = Vec::new();
+        for (position, (region_id, request)) in requests.iter().enumerate() {
+            let region_id = *region_id;
+            let Some(region) = self.workers.get_region(region_id) else {
+                continue;
+            };
+            let Some(source_node_id) = takeover_source(request, &region) else {
+                continue;
+            };
+            let Some(candidate_lease_id) = request.candidate_lease_id else {
+                let error = InvalidRequestSnafu {
+                    region_id,
+                    reason: "a takeover must name its candidate lease",
+                };
+                prepared[position] = Some(error.fail());
+                continue;
+            };
+            takeovers.push((position, region, source_node_id, candidate_lease_id));
+        }
+        if takeovers.is_empty() {
+            return prepared;
+        }
+
+        let semaphore = Semaphore::new(parallelism);
+        let versions = join_all(takeovers.iter().map(|(_, region, _, _)| async {
+            // Safety: the semaphore is never closed.
+            let _permit = semaphore.acquire().await.unwrap();
+            let version = region.manifest_ctx.latest_stored_version().await;
+            (version, Instant::now())
+        }))
+        .await;
+        // A heartbeat sent from now on is after every version read.
+        self.heartbeat_request.notify_one();
+
+        // The bound of each source's WAL, or the error of its listing.
+        let mut bounds: HashMap<u64, std::result::Result<Option<EntryId>, Arc<BoxedError>>> =
+            HashMap::new();
+        for ((position, region, node_id, candidate_lease_id), (version, read_at)) in
+            takeovers.into_iter().zip(versions)
+        {
+            let region_id = region.region_id;
+            let result = async {
+                let version = version?;
+                // Entries written before ALTER enabled skip_wal may still need replay.
+                let bound = match bounds.get(&node_id) {
+                    Some(bound) => bound.clone(),
+                    None => {
+                        let bound = self
+                            .wal_raw_entry_reader()?
+                            .list_upper_bound(node_id, region_id)
+                            .await
+                            .map_err(Arc::new);
+                        bounds.insert(node_id, bound.clone());
+                        bound
+                    }
+                };
+                let bound = bound.context(ListNodeWalSnafu { region_id, node_id })?;
+                let bound = bound.context(RemoteWalUnsupportedSnafu { region_id, node_id })?;
+                Ok(TakeoverPrepared {
+                    version,
+                    read_at,
+                    bound,
+                    candidate_lease_id,
+                })
+            }
+            .await;
+            prepared[position] = Some(result);
+        }
+        prepared
+    }
+
     async fn catchup_topic_regions(
         &self,
         provider: Provider,
@@ -1115,7 +1602,7 @@ impl EngineInner {
             .map(|(region_id, _)| *region_id)
             .collect::<Vec<_>>();
         let (distributor, entry_receivers) = build_wal_entry_distributor_and_receivers(
-            provider.clone(),
+            WalSource::Shared(provider.clone()),
             self.wal_raw_entry_reader()?,
             &region_ids,
             DEFAULT_ENTRY_RECEIVER_BUFFER_SIZE,
@@ -1125,10 +1612,17 @@ impl EngineInner {
         for ((region_id, request), entry_receiver) in
             region_requests.into_iter().zip(entry_receivers)
         {
-            let (request, receiver) =
-                WorkerRequest::new_catchup_region_request(region_id, request, Some(entry_receiver));
-            self.workers.submit_to_worker(region_id, request).await?;
-            responses.push(async move { receiver.await.context(RecvSnafu)? });
+            let (request, receiver) = WorkerRequest::new_catchup_region_request(
+                region_id,
+                request,
+                Some(entry_receiver),
+                None,
+            );
+            let submitted = self.workers.submit_to_worker(region_id, request).await;
+            responses.push(async move {
+                submitted?;
+                receiver.await.context(RecvSnafu)?
+            });
         }
 
         // Wait for entries distribution.
@@ -1136,7 +1630,10 @@ impl EngineInner {
             common_runtime::spawn_global(async move { distributor.distribute().await });
         // Wait for worker returns.
         let responses = join_all(responses).await;
-        distribution.await.context(JoinSnafu)??;
+        // A region that missed entries has reported its own error.
+        if let Err(err) = distribution.await {
+            error!(err; "WAL distribution of {} failed", provider);
+        }
 
         let num_failure = responses.iter().filter(|r| r.is_err()).count();
         info!(
@@ -1156,6 +1653,8 @@ impl EngineInner {
         parallelism: usize,
         requests: Vec<(RegionId, RegionCatchupRequest)>,
     ) -> Result<Vec<(RegionId, Result<AffectedRows>)>> {
+        // A zero parallelism would hold every request on its permit.
+        let parallelism = parallelism.max(1);
         let mut responses = Vec::with_capacity(requests.len());
         let mut topic_regions: HashMap<Arc<KafkaProvider>, Vec<_>> = HashMap::new();
         let mut remaining_region_requests = vec![];
@@ -1196,16 +1695,24 @@ impl EngineInner {
         }
 
         if !remaining_region_requests.is_empty() {
+            let takeovers = self
+                .prepare_takeovers(parallelism, &remaining_region_requests)
+                .await;
             let mut tasks = Vec::with_capacity(remaining_region_requests.len());
             let mut region_ids = Vec::with_capacity(remaining_region_requests.len());
-            for (region_id, request) in remaining_region_requests {
+            for ((region_id, request), takeover) in
+                remaining_region_requests.into_iter().zip(takeovers)
+            {
+                // A failed preparation is answered by the worker, which first skips the catchup
+                // of a region that is writable and awaits no Leader lease.
                 let semaphore_moved = semaphore.clone();
                 region_ids.push(region_id);
                 tasks.push(async move {
                     // Safety: semaphore must exist
                     let _permit = semaphore_moved.acquire().await.unwrap();
-                    let (request, receiver) =
-                        WorkerRequest::new_catchup_region_request(region_id, request, None);
+                    let (request, receiver) = WorkerRequest::new_catchup_region_request(
+                        region_id, request, None, takeover,
+                    );
 
                     self.workers.submit_to_worker(region_id, request).await?;
 
@@ -1247,31 +1754,6 @@ impl EngineInner {
         let query_start = Instant::now();
         // Reading a region doesn't need to go through the region worker thread.
         let region = self.find_region(region_id)?;
-        // Pin the index before the data snapshot: compaction and index publication
-        // could otherwise give us a newer index that omits series still visible
-        // in the query's older SST snapshot.
-        let series_index = region.series_index_store.as_ref().map(|store| {
-            crate::series_index::SeriesIndexReadContext {
-                cache_namespace: self.series_cache_namespace,
-                format: if region
-                    .series_index_version_control
-                    .formats
-                    .read()
-                    .unwrap()
-                    .index
-                    .as_ref()
-                    .is_some_and(|format| {
-                        format.format()
-                            == crate::series_index::artifact::ArtifactFormat::ColumnarSeries
-                    }) {
-                    crate::config::SeriesIndexFormat::Columnar
-                } else {
-                    crate::config::SeriesIndexFormat::Legacy
-                },
-                store: store.clone(),
-                version: region.series_index_version(),
-            }
-        });
         let version_data = region.version_control.current();
         let version = version_data.version;
         version.ensure_no_pending_tails()?;
@@ -1366,12 +1848,10 @@ impl EngineInner {
             request,
             CacheStrategy::EnableAll(cache_manager),
         )
-        .with_series_index(series_index)
-        .with_ignore_range_index(!self.config.experimental_enable_range_index)
         .with_query_stat_counters(region.region_stats.query_stat_counters())
         .with_max_concurrent_scan_files(self.config.max_concurrent_scan_files)
         .with_scan_memory_tracker(self.scan_memory_tracker.clone())
-        .with_experimental_series_scan_v2(self.config.experimental_series_scan_v2)
+        .with_experimental_metadata_aggr(self.config.experimental_metadata_aggr)
         .with_ignore_inverted_index(self.config.inverted_index.apply_on_query.disabled())
         .with_ignore_fulltext_index(self.config.fulltext_index.apply_on_query.disabled())
         .with_ignore_bloom_filter(self.config.bloom_filter_index.apply_on_query.disabled())
@@ -1386,6 +1866,32 @@ impl EngineInner {
         let scan_region = self.maybe_fill_extension_range_provider(scan_region, region);
 
         Ok(scan_region)
+    }
+
+    async fn scan_bounds(
+        &self,
+        region_id: RegionId,
+        request: &RegionScanBoundsRequest,
+    ) -> RegionScanBoundsOutcome {
+        let Some(region) = self.workers.get_region(region_id) else {
+            return RegionScanBoundsOutcome::default();
+        };
+        #[cfg(feature = "enterprise")]
+        let has_extension_range_provider = self.extension_range_provider_factory.is_some();
+        #[cfg(not(feature = "enterprise"))]
+        let has_extension_range_provider = false;
+        let version_data = region.version_control.current();
+        if version_data.is_dropped {
+            return RegionScanBoundsOutcome::default();
+        }
+        let cache_strategy = CacheStrategy::EnableAll(self.workers.cache_manager());
+        crate::read::scan_region::bounds::scan_version_bounds(
+            &version_data.version,
+            &cache_strategy,
+            has_extension_range_provider,
+            request,
+        )
+        .await
     }
 
     #[cfg(feature = "enterprise")]
@@ -1409,14 +1915,15 @@ impl EngineInner {
     fn set_region_role(&self, region_id: RegionId, role: RegionRole) -> Result<()> {
         let region = self.find_region(region_id)?;
         let was_leader = region.region_role() == RegionRole::Leader;
-        let was_writable = region.is_writable();
         let previous = region.set_role(role);
+        let mut ended_wait = None;
         if role == RegionRole::Leader && !was_leader {
             // No lease comes for a direct promotion, so it counts as one. A leader is not promoted.
-            region.manifest_ctx.record_leader_lease(Instant::now());
+            ended_wait = region.manifest_ctx.record_leader_lease(Instant::now());
         }
         self.notify_if_can_no_longer_replay(&region, previous);
-        self.notify_if_became_writable(&region, was_writable);
+        self.notify_if_became_writable(&region, previous);
+        self.notify_if_leader_lease_wait_ended(&region, ended_wait);
         Ok(())
     }
 
@@ -1451,10 +1958,14 @@ impl EngineInner {
         self.workers.notify_leader_lease_wait_ended(region);
     }
 
-    /// Asks the worker to replay the pending tails of `region` if a role change made it
-    /// writable. The worker may already have started an ALTER or an edit of the region.
-    fn notify_if_became_writable(&self, region: &MitoRegionRef, was_writable: bool) {
-        if !was_writable && region.can_replay_tails() {
+    /// Tells the worker that a role change outside it made `region` a writable leader from the
+    /// state `replaced`, so it replays the pending tails and runs the work due once the region is
+    /// a writable leader with its Leader lease. The worker may already have started an ALTER or
+    /// an edit of the region. Only a change that replaced a state that cannot replay tails (a
+    /// staging, downgrading or follower region) sends it, so the Leader lease a writable leader
+    /// receives with every heartbeat, which changes no state, sends none.
+    fn notify_if_became_writable(&self, region: &MitoRegionRef, replaced: Option<RegionRoleState>) {
+        if replaced.is_some_and(|state| !state.can_replay_tails()) && region.can_replay_tails() {
             self.workers.notify_writable(region);
         }
     }
@@ -1636,6 +2147,10 @@ fn map_batch_responses(responses: Vec<(RegionId, Result<AffectedRows>)>) -> Batc
 
 #[async_trait]
 impl RegionEngine for MitoEngine {
+    fn sketch_reader(&self) -> Option<&dyn SketchReader> {
+        self.inner.sketch_read_handler.as_ref().map(|_| self as _)
+    }
+
     fn name(&self) -> &str {
         MITO_ENGINE_NAME
     }
@@ -1750,6 +2265,14 @@ impl RegionEngine for MitoEngine {
             .map_err(BoxedError::new)
     }
 
+    async fn scan_bounds(
+        &self,
+        region_id: RegionId,
+        request: &RegionScanBoundsRequest,
+    ) -> Result<RegionScanBoundsOutcome, BoxedError> {
+        Ok(self.inner.scan_bounds(region_id, request).await)
+    }
+
     fn query_memory_tracker(&self) -> Option<QueryMemoryTracker> {
         (self.inner.config.scan_memory_mode == ScanMemoryMode::Extended)
             .then(|| self.inner.scan_memory_tracker.clone())
@@ -1785,6 +2308,11 @@ impl RegionEngine for MitoEngine {
         self.get_region_statistic(region_id)
     }
 
+    fn heartbeat_statistic(&self, region_id: RegionId) -> Option<RegionStatistic> {
+        self.find_region(region_id)
+            .map(|region| region.heartbeat_statistic())
+    }
+
     fn set_region_role(&self, region_id: RegionId, role: RegionRole) -> Result<(), BoxedError> {
         self.inner
             .set_region_role(region_id, role)
@@ -1807,11 +2335,11 @@ impl RegionEngine for MitoEngine {
             region.manifest_ctx.leader_deadline.extend(deadline);
         }
         if role == RegionRole::Leader {
-            let was_writable = region.is_writable();
             let promotion = region
                 .manifest_ctx
                 .promote_unless_downgrade_started_after(sent_at, region_id);
-            self.inner.notify_if_became_writable(&region, was_writable);
+            self.inner
+                .notify_if_became_writable(&region, promotion.replaced);
             self.inner
                 .notify_if_leader_lease_wait_ended(&region, promotion.ended_wait);
             return Ok(promotion.promoted);
@@ -1834,6 +2362,19 @@ impl RegionEngine for MitoEngine {
         };
         self.inner.notify_if_can_no_longer_replay(&region, previous);
         Ok(true)
+    }
+
+    async fn persist_backfilled_metadata(&self, region_id: RegionId) -> Result<(), BoxedError> {
+        let (sender, receiver) = oneshot::channel();
+        self.inner
+            .workers
+            .submit_to_worker(
+                region_id,
+                WorkerRequest::FinalizeLeasePromotion { region_id, sender },
+            )
+            .await
+            .map_err(BoxedError::new)?;
+        receiver.await.context(RecvSnafu).map_err(BoxedError::new)
     }
 
     async fn set_region_role_state_gracefully(
@@ -1881,6 +2422,17 @@ impl RegionEngine for MitoEngine {
             .map_err(BoxedError::new)
     }
 
+    async fn wal_release_bound(
+        &self,
+        region_id: RegionId,
+        request: RegionOpenRequest,
+        entry_id: EntryId,
+    ) -> Result<Option<EntryId>, BoxedError> {
+        MitoEngine::wal_release_bound(self, region_id, request, entry_id)
+            .await
+            .map_err(BoxedError::new)
+    }
+
     fn role(&self, region_id: RegionId) -> Option<RegionRole> {
         self.inner.role(region_id)
     }
@@ -1888,6 +2440,11 @@ impl RegionEngine for MitoEngine {
     fn is_confirmed_leader(&self, region_id: RegionId) -> Option<bool> {
         self.find_region(region_id)
             .map(|region| region.is_confirmed_leader())
+    }
+
+    fn has_skip_wal_writes(&self, region_id: RegionId) -> bool {
+        self.find_region(region_id)
+            .is_some_and(|region| region.version().memtables.has_skip_wal_writes())
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1964,10 +2521,12 @@ impl MitoEngine {
         config.sanitize(data_home)?;
 
         let config = Arc::new(config);
+        let durability_barrier_factory = Wal::new(log_store.clone()).durability_barrier_factory();
         let wal_raw_entry_reader = Arc::new(LogStoreRawEntryReader::new(log_store.clone()));
         let total_memory = get_total_memory_bytes().max(0) as u64;
         let scan_memory_limit = config.scan_memory_limit.resolve(total_memory) as usize;
         let scan_memory_tracker = QueryMemoryTracker::builder(scan_memory_limit)
+            .optional_percent(crate::read::read_ahead::MEMORY_PERCENT)
             .on_update(|usage| {
                 SCAN_MEMORY_USAGE_BYTES.set(usage as i64);
             })
@@ -1980,7 +2539,6 @@ impl MitoEngine {
             .build();
         Ok(MitoEngine {
             inner: Arc::new(EngineInner {
-                series_cache_namespace: store_api::storage::FileId::random(),
                 workers: WorkerGroup::start_for_test(
                     data_home,
                     config.clone(),
@@ -1996,8 +2554,12 @@ impl MitoEngine {
                 .await?,
                 config,
                 wal_raw_entry_reader: RwLock::new(Some(wal_raw_entry_reader)),
+                durability_barrier_factory: RwLock::new(Some(durability_barrier_factory)),
                 scan_memory_tracker,
                 region_hook: None,
+                sketch_read_handler: None,
+                index_provider: None,
+                heartbeat_request: Arc::new(Notify::new()),
                 #[cfg(feature = "enterprise")]
                 extension_range_provider_factory: None,
             }),
@@ -2064,7 +2626,7 @@ mod tests {
     fn test_is_valid_region_edit() {
         for edit in [
             RegionEdit {
-                series_indexes_to_add: vec![FileMeta::default()],
+                series_indexes_to_add: vec![FileMeta::default().into()],
                 ..Default::default()
             },
             RegionEdit {
@@ -2080,7 +2642,7 @@ mod tests {
         }
         // Valid: has only "files_to_add"
         let edit = RegionEdit {
-            files_to_add: vec![FileMeta::default()],
+            files_to_add: vec![FileMeta::default().into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: None,
@@ -2119,7 +2681,7 @@ mod tests {
 
         // Valid: both "files_to_add" and "files_to_remove" are not empty
         let edit = RegionEdit {
-            files_to_add: vec![FileMeta::default()],
+            files_to_add: vec![FileMeta::default().into()],
             files_to_remove: vec![FileMeta::default()],
             timestamp_ms: None,
             compaction_time_window: None,
@@ -2132,7 +2694,7 @@ mod tests {
 
         // Invalid: other fields are not all "None"s
         let edit = RegionEdit {
-            files_to_add: vec![FileMeta::default()],
+            files_to_add: vec![FileMeta::default().into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: Some(Duration::from_secs(1)),
@@ -2143,7 +2705,7 @@ mod tests {
         };
         assert!(!is_valid_region_edit(&edit));
         let edit = RegionEdit {
-            files_to_add: vec![FileMeta::default()],
+            files_to_add: vec![FileMeta::default().into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: None,
@@ -2154,7 +2716,7 @@ mod tests {
         };
         assert!(!is_valid_region_edit(&edit));
         let edit = RegionEdit {
-            files_to_add: vec![FileMeta::default()],
+            files_to_add: vec![FileMeta::default().into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: None,
@@ -2165,7 +2727,7 @@ mod tests {
         };
         assert!(!is_valid_region_edit(&edit));
         let edit = RegionEdit {
-            files_to_add: vec![FileMeta::default()],
+            files_to_add: vec![FileMeta::default().into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: None,

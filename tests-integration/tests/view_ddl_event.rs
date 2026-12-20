@@ -24,7 +24,8 @@ use tests_integration::test_util::{
 use uuid::Uuid;
 
 use crate::event_recorder_test_util::{
-    assert_procedure_actor, assert_single_event, find_eventually_string,
+    assert_grpc_event_context, assert_procedure_actor, assert_single_event,
+    find_submitted_procedure_id,
 };
 
 const CREATE_VIEW_EVENT_TYPE: &str = "create_view";
@@ -91,7 +92,12 @@ async fn execute_view_ddl(
 }
 
 async fn assert_create_events(instance: &Arc<frontend::instance::Instance>, view: &str) {
-    let procedure_id = find_submitted_procedure_id(instance, CREATE_VIEW_EVENT_TYPE, view).await;
+    let procedure_id = find_submitted_procedure_id(
+        instance,
+        CREATE_VIEW_EVENT_TYPE,
+        &format!("view_name = '{view}'"),
+    )
+    .await;
     assert_procedure_actor(instance, &procedure_id, Some(PROCEDURE_ACTOR)).await;
     assert_single_event(
         instance,
@@ -114,7 +120,7 @@ WHERE type = '{CREATE_VIEW_EVENT_TYPE}'
         ),
     )
     .await;
-    assert_event_context(instance, CREATE_VIEW_EVENT_TYPE, &procedure_id).await;
+    assert_grpc_event_context(instance, CREATE_VIEW_EVENT_TYPE, &procedure_id).await;
     assert_single_event(
         instance,
         &format!(
@@ -134,24 +140,13 @@ WHERE type = '{CREATE_VIEW_EVENT_TYPE}'
     .await;
 }
 
-async fn assert_event_context(
-    instance: &Arc<frontend::instance::Instance>,
-    event_type: &str,
-    procedure_id: &str,
-) {
-    let actual = find_eventually_string(
+async fn assert_drop_events(instance: &Arc<frontend::instance::Instance>, view: &str) {
+    let procedure_id = find_submitted_procedure_id(
         instance,
-        &format!(
-            "SELECT json_to_string(event_context) AS event_context FROM greptime_private.events WHERE type = '{event_type}' AND procedure_id = '{procedure_id}' AND json_path_match(procedure_trigger, '$.type == \"Submitted\"')"
-        ),
-        "event_context",
+        DROP_VIEW_EVENT_TYPE,
+        &format!("view_name = '{view}'"),
     )
     .await;
-    assert_eq!(r#"{"protocol":"grpc","reason":"manual"}"#, actual);
-}
-
-async fn assert_drop_events(instance: &Arc<frontend::instance::Instance>, view: &str) {
-    let procedure_id = find_submitted_procedure_id(instance, DROP_VIEW_EVENT_TYPE, view).await;
     assert_procedure_actor(instance, &procedure_id, Some(PROCEDURE_ACTOR)).await;
     assert_single_event(
         instance,
@@ -171,7 +166,7 @@ WHERE type = '{DROP_VIEW_EVENT_TYPE}'
         ),
     )
     .await;
-    assert_event_context(instance, DROP_VIEW_EVENT_TYPE, &procedure_id).await;
+    assert_grpc_event_context(instance, DROP_VIEW_EVENT_TYPE, &procedure_id).await;
     assert_single_event(
         instance,
         &format!(
@@ -189,25 +184,4 @@ WHERE type = '{DROP_VIEW_EVENT_TYPE}'
         ),
     )
     .await;
-}
-
-async fn find_submitted_procedure_id(
-    instance: &Arc<frontend::instance::Instance>,
-    event_type: &str,
-    view_name: &str,
-) -> String {
-    find_eventually_string(
-        instance,
-        &format!(
-            r#"SELECT procedure_id
-FROM greptime_private.events
-WHERE type = '{event_type}'
-  AND view_name = '{view_name}'
-  AND json_path_match(procedure_trigger, '$.type == "Submitted"')
-ORDER BY timestamp DESC
-LIMIT 1"#,
-        ),
-        "procedure_id",
-    )
-    .await
 }

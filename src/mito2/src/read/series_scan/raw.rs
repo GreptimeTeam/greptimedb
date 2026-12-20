@@ -29,11 +29,9 @@ use common_query::native_histogram::{
 use common_query::series_frame::label_decode_spec;
 use common_recordbatch::filter;
 use datafusion::physical_plan::PhysicalExpr;
-use datatypes::arrow::array::{
-    Array, BinaryArray, Float64Array, StructArray, TimestampMillisecondArray,
-};
+use datatypes::arrow::array::{Array, BinaryArray, BooleanArray, Float64Array, StructArray};
 use datatypes::arrow::buffer::Buffer;
-use datatypes::arrow::compute::{cast, concat_batches};
+use datatypes::arrow::compute::{self, cast, concat_batches};
 use datatypes::arrow::datatypes::ArrowNativeType;
 use datatypes::arrow::datatypes::DataType;
 use datatypes::arrow::record_batch::RecordBatch;
@@ -42,8 +40,9 @@ use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::LabelDecodeSpec;
 use datatypes::series::raw::{RawSeriesChunk, RawTimestamps};
 use datatypes::series::samples::{Samples, SeriesFields, SeriesSchema};
+use datatypes::timestamp::timestamp_array_to_primitive;
 use futures::stream::BoxStream;
-use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
+use futures::{FutureExt, Stream, StreamExt};
 use snafu::Location;
 use snafu::{IntoError, ResultExt};
 use store_api::region_engine::{RawLabelSource, RawSeriesStream, SendableRawSeriesStream};
@@ -70,19 +69,18 @@ fn invalid(reason: impl Into<String>) -> BoxedError {
     )
 }
 
-fn chunk(
+pub(super) fn chunk(
     batch: &RecordBatch,
     start: usize,
     end: usize,
-    key: Buffer,
+    key: impl Into<datatypes::series::raw::SeriesIdentity>,
     schema: &SeriesSchema,
     fields: &[(usize, ConcreteDataType)],
 ) -> Result<RawSeriesChunk, BoxedError> {
-    let timestamp = batch
-        .column(time_index_column_index(batch.num_columns()))
-        .as_any()
-        .downcast_ref::<TimestampMillisecondArray>()
-        .ok_or_else(|| invalid("non-millisecond timestamp array"))?;
+    // The ticks are handed over in the time index's own unit; the consumer is bound to that unit.
+    let (timestamp, _) =
+        timestamp_array_to_primitive(batch.column(time_index_column_index(batch.num_columns())))
+            .ok_or_else(|| invalid("non-timestamp time index array"))?;
     if (start..end).any(|row| !timestamp.is_valid(row)) {
         return Err(invalid("null timestamp"));
     }
@@ -129,6 +127,7 @@ fn chunk(
 }
 
 struct RawStream {
+    identity: datatypes::series::frame::SeriesIdentityEncoding,
     schema: Arc<SeriesSchema>,
     label_source: RawLabelSource,
     /// The label decode description this stream declares, derived from `label_source` once.
@@ -150,6 +149,9 @@ impl Stream for RawStream {
 }
 
 impl RawSeriesStream for RawStream {
+    fn identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        self.identity
+    }
     fn schema(&self) -> &Arc<SeriesSchema> {
         &self.schema
     }
@@ -164,32 +166,6 @@ impl RawSeriesStream for RawStream {
     fn ordering(&self) -> SeriesOrdering {
         self.ordering
     }
-}
-
-/// Attaches shared labels after the identity-only merge establishes ordering and finality.
-/// The resolver must preserve identity and key ordering; output keys are opaque identities.
-pub(crate) fn with_series_labels(
-    stream: SendableRawSeriesStream,
-    resolve: impl Fn(Buffer) -> Result<(Buffer, datatypes::series::SeriesLabels), BoxedError>
-    + Send
-    + Sync
-    + 'static,
-) -> SendableRawSeriesStream {
-    Box::pin(RawStream {
-        schema: stream.schema().clone(),
-        label_source: stream.label_source().clone(),
-        label_decode_spec: None,
-        ordering: stream.ordering(),
-        inner: Box::pin(stream.and_then(move |mut chunk| {
-            let key = resolve(chunk.primary_key.clone());
-            async move {
-                let (key, labels) = key?;
-                chunk.primary_key = key;
-                chunk.metric = Some(labels);
-                Ok(chunk)
-            }
-        })),
-    })
 }
 
 /// Rows accumulated before the residual predicates are evaluated over one record.
@@ -256,6 +232,80 @@ struct IncomingRecord {
     ends_package: bool,
 }
 
+/// The last kept `(primary key, timestamp tick)`, carried across records so a tie split by a
+/// boundary collapses.
+type LastKeptRow = Option<(Buffer, i64)>;
+
+/// Drops a row that repeats the `(primary key, timestamp)` an earlier row of its series kept: an
+/// append-mode tie keeps its first row, the one written last, which is also the row the existing
+/// PromQL plan reads.
+fn collapse_repeated_samples(
+    record: RecordBatch,
+    last_kept: &mut LastKeptRow,
+) -> Result<RecordBatch, BoxedError> {
+    let num_columns = record.num_columns();
+    let primary_key = record
+        .column(primary_key_column_index(num_columns))
+        .as_any()
+        .downcast_ref::<PrimaryKeyArray>()
+        .ok_or_else(|| invalid("invalid primary-key array"))?;
+    let values = primary_key
+        .values()
+        .as_any()
+        .downcast_ref::<BinaryArray>()
+        .ok_or_else(|| invalid("invalid primary-key dictionary"))?;
+    let time_column = record.column(time_index_column_index(num_columns));
+    if !matches!(time_column.data_type(), DataType::Timestamp(..)) {
+        return Err(invalid("non-timestamp time index array"));
+    }
+    // The comparison stays on the stored ticks, in whatever unit the table's time index uses: a
+    // tie is an exact repeat of a tick, so converting the column to a coarser unit first would
+    // fuse the distinct samples written at the other ticks of that unit.
+    let timestamps = crate::read::timestamp_array_to_i64_slice(time_column);
+    if time_column.null_count() > 0 {
+        // A row without a timestamp takes part in no tie, and the chunk loop below reports it.
+        return Ok(record);
+    }
+    let mut keep = Vec::with_capacity(record.num_rows());
+    let mut dropped = false;
+    for (row, timestamp) in timestamps.iter().enumerate() {
+        let index = if primary_key.keys().is_valid(row) {
+            primary_key.keys().value(row).as_usize()
+        } else {
+            return Err(invalid("null primary key"));
+        };
+        if index >= values.len() || !values.is_valid(index) {
+            return Err(invalid("invalid primary-key dictionary value"));
+        }
+        let key = values.value(index);
+        let timestamp = *timestamp;
+        let repeated = last_kept.as_ref().is_some_and(|(kept, kept_timestamp)| {
+            kept.as_slice() == key && *kept_timestamp == timestamp
+        });
+        if !repeated {
+            match &mut *last_kept {
+                Some((kept, kept_timestamp)) if kept.as_slice() == key => {
+                    *kept_timestamp = timestamp;
+                }
+                // A new series never repeats the row before it, whatever its timestamp: rows arrive
+                // sorted by `(primary key, timestamp)`, so the single slot suffices.
+                slot => {
+                    *slot = Some((Buffer::from(key), timestamp));
+                }
+            }
+        }
+        dropped |= repeated;
+        keep.push(!repeated);
+    }
+    if !dropped {
+        return Ok(record);
+    }
+    compute::filter_record_batch(&record, &BooleanArray::from(keep))
+        .context(ComputeArrowSnafu)
+        .map_err(boxed)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn make_stream(
     inner: ScanBatchStream,
     schema: Arc<SeriesSchema>,
@@ -264,6 +314,7 @@ pub(crate) fn make_stream(
     metrics: PartitionMetrics,
     predicates: Vec<Arc<dyn PhysicalExpr>>,
     ordering: SeriesOrdering,
+    append_mode: bool,
 ) -> SendableRawSeriesStream {
     let output_schema = schema.clone();
     let label_decode_spec = label_decode_spec(&label_source);
@@ -282,6 +333,7 @@ pub(crate) fn make_stream(
         let mut incoming: VecDeque<IncomingRecord> = VecDeque::new();
         let mut held: Option<IncomingRecord> = None;
         let mut exhausted = false;
+        let mut last_kept: LastKeptRow = None;
         // An upstream error is reported only after the records buffered before it are processed,
         // so the chunks that precede it are still yielded first.
         let mut upstream_error: Option<Error> = None;
@@ -410,6 +462,13 @@ pub(crate) fn make_stream(
                     break;
                 }
             }
+            // After the predicates, so the row kept is the first row of the tie that survives them.
+            if append_mode {
+                record = match collapse_repeated_samples(record, &mut last_kept) {
+                    Ok(record) => record,
+                    Err(error) => { yield Err(error); return; }
+                };
+            }
             // An emptied group contributes no chunk, and the chunk loop below yields nothing for it.
             if record.num_rows() > 0 {
                 let pk_column = record.column(primary_key_column_index(record.num_columns()));
@@ -441,9 +500,7 @@ pub(crate) fn make_stream(
                         if next_index >= values.len() || !values.is_valid(next_index) {
                             yield Err(invalid("invalid primary-key dictionary value")); return;
                         }
-                        if super::primary_key_at(primary_key, values, end)
-                            == super::primary_key_at(primary_key, values, start)
-                        {
+                        if next_index == index || values.value(next_index) == values.value(index) {
                             end += 1;
                         } else {
                             break;
@@ -460,13 +517,13 @@ pub(crate) fn make_stream(
                     metrics.inc_convert_batch_cost(begun.elapsed());
                     if let Some(old) = pending.as_ref()
                         && ordering == SeriesOrdering::KeyThenTime
-                        && old.primary_key.as_slice() != current.primary_key.as_slice()
-                        && current.primary_key.as_slice() <= old.primary_key.as_slice()
+                        && old.identity != current.identity
+                        && current.identity <= old.identity
                     {
                         yield Err(invalid("raw series primary keys are not strictly increasing")); return;
                     }
                     if let Some(old) = pending.as_ref()
-                        && old.primary_key.as_slice() == current.primary_key.as_slice()
+                        && old.identity == current.identity
                         && current.time.timestamp(0).zip(old.time.timestamp(old.time.len() - 1))
                             .is_some_and(|(next, previous)| next <= previous)
                     {
@@ -475,7 +532,7 @@ pub(crate) fn make_stream(
                     // Legacy flat producers declare `KeyThenTime`; the ordered-key comparison
                     // rejects a key that reopens after a package has completed it.
                     if let Some(mut old) = pending.take() {
-                        if old.primary_key.as_slice() != current.primary_key.as_slice() {
+                        if old.identity != current.identity {
                             old.is_last = true;
                         }
                         yield Ok(old);
@@ -485,7 +542,7 @@ pub(crate) fn make_stream(
                 }
             }
             if let Some(package_last_key) = group_last_package_key
-                && pending.as_ref().is_some_and(|last| last.primary_key.as_slice() <= package_last_key.as_slice())
+                && pending.as_ref().is_some_and(|last| last.identity.primary_key().is_some_and(|key| key.as_slice() <= package_last_key.as_slice()))
                 && let Some(mut last) = pending.take()
             {
                 last.is_last = true;
@@ -499,6 +556,7 @@ pub(crate) fn make_stream(
         schema,
         label_source,
         label_decode_spec,
+        identity: Default::default(),
         ordering,
         inner: Box::pin(stream),
     })
@@ -509,16 +567,12 @@ pub(crate) fn from_stream(
     schema: Arc<SeriesSchema>,
     label_source: RawLabelSource,
     ordering: SeriesOrdering,
-    explicit_labels: bool,
     inner: BoxStream<'static, Result<RawSeriesChunk, BoxedError>>,
 ) -> SendableRawSeriesStream {
     Box::pin(RawStream {
         schema,
-        label_decode_spec: if explicit_labels {
-            None
-        } else {
-            label_decode_spec(&label_source)
-        },
+        identity: datatypes::series::frame::SeriesIdentityEncoding::MetricId,
+        label_decode_spec: None,
         label_source,
         ordering,
         inner,

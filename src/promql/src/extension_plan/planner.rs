@@ -34,7 +34,8 @@ use table::table::scan::{RegionScanExec, SeriesScanExec};
 
 use crate::extension_plan::{
     Absent, EmptyMetric, FusedSeries, HistogramFold, InstantManipulate, RangeManipulate,
-    RawSeriesSource, ScalarCalculate, SeriesDivide, SeriesNormalize, UnionDistinctOn,
+    RawSeriesSource, RowSeriesSource, ScalarCalculate, SeriesDivide, SeriesNormalize,
+    UnionDistinctOn,
 };
 
 pub struct PromExtensionPlanner;
@@ -88,6 +89,8 @@ impl ExtensionPlanner for PromExtensionPlanner {
                 session.config_options().execution.target_partitions,
             )
             .map(Some)
+        } else if let Some(node) = node.as_any().downcast_ref::<RowSeriesSource>() {
+            node.to_execution_plan(physical_inputs[0].clone()).map(Some)
         } else {
             Ok(None)
         }
@@ -214,7 +217,7 @@ fn plan_raw_series_source(
         source.fields(),
         target_partitions,
     )?;
-    source.to_per_series_execution_plan(series_scan)
+    source.merged_by_label_set(source.to_per_series_execution_plan(series_scan)?)
 }
 
 /// The raw-series leaf of a region scan bound to one metric.
@@ -533,6 +536,7 @@ mod tests {
                 output: samples.clone(),
                 source_index: 0,
                 ordering: SeriesOrdering::Contiguous,
+                time_unit: Default::default(),
             }),
             output: samples,
         })

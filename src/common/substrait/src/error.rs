@@ -14,7 +14,7 @@
 
 use std::any::Any;
 
-use common_error::ext::{BoxedError, ErrorExt};
+use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
 use prost::{DecodeError, EncodeError};
@@ -40,13 +40,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Internal error"))]
-    Internal {
-        #[snafu(implicit)]
-        location: Location,
-        source: BoxedError,
-    },
-
     #[snafu(display("Failed to encode DataFusion plan"))]
     EncodeDfPlan {
         #[snafu(source)]
@@ -70,7 +63,6 @@ impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {
         match self {
             Error::EncodeRel { .. } | Error::DecodeRel { .. } => StatusCode::InvalidArguments,
-            Error::Internal { .. } => StatusCode::Internal,
             Error::EncodeDfPlan { .. } | Error::DecodeDfPlan { .. } => StatusCode::Unexpected,
         }
     }

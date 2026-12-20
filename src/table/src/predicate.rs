@@ -17,15 +17,16 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
+use chrono::{Datelike, Months, NaiveDate};
+use common_base::term_token::extract_anchored_prefix;
 use common_recordbatch::DfRecordBatch;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use common_telemetry::{debug, warn};
 use common_time::Timestamp;
 use common_time::range::TimestampRange;
 use common_time::timestamp::TimeUnit;
-use datafusion::common::ScalarValue;
-use datafusion::error::Result as DfResult;
-use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
+use datafusion_common::Result as DfResult;
+use datafusion_common::ScalarValue;
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{DFSchema, DataFusionError, ToDFSchema};
@@ -33,11 +34,13 @@ use datafusion_expr::ColumnarValue;
 use datafusion_expr::expr::{Expr, InList, ScalarFunction};
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{Between, BinaryExpr, Operator};
+use datafusion_functions::datetime::date_trunc::DateTruncFunc;
 use datafusion_physical_expr::execution_props::ExecutionProps;
 use datafusion_physical_expr::expressions::{
     BinaryExpr as PhysicalBinaryExpr, DynamicFilterPhysicalExpr,
 };
 use datafusion_physical_expr::{PhysicalExpr, create_physical_expr};
+use datafusion_physical_optimizer::pruning::PruningPredicateBuilder;
 use datatypes::arrow;
 use datatypes::arrow::array::{Array, BooleanArray};
 use datatypes::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
@@ -45,6 +48,182 @@ use datatypes::value::scalar_value_to_timestamp;
 use snafu::ResultExt;
 
 use crate::error;
+
+/// Returns the timestamp range where all time-only predicates are guaranteed true.
+///
+/// Returns `None` for empty input because there is no time-filter implication
+/// that cache-key normalization or prefilter postponement can use. It also
+/// returns `None` if any expression contains an unsupported shape: `OR`, `NOT`,
+/// `IN`, non-literal RHS, unsupported operator, column-name mismatch, an `=`
+/// literal that cannot be represented exactly in the column unit, or overflow
+/// during bound adjustment.
+///
+/// This is intentionally stricter than `extract_time_range_from_expr` in
+/// `table::predicate`: lower bounds round up and upper bounds round down. If a
+/// partition's file-time range is contained by the returned range, every row in
+/// that partition satisfies the original time predicates.
+///
+/// `IsNull`/`IsNotNull` on the time index are not routed into `time_filters`
+/// today. If that changes, handle them here before stripping time filters from
+/// the cache key.
+pub fn implied_time_range_from_exprs(
+    ts_col_name: &str,
+    ts_col_unit: TimeUnit,
+    exprs: &[&Expr],
+) -> Option<TimestampRange> {
+    if exprs.is_empty() {
+        return None;
+    }
+
+    let mut acc = TimestampRange::min_to_max();
+    for expr in exprs {
+        let r = implied_time_range_from_expr(ts_col_name, ts_col_unit, expr)?;
+        acc = acc.and(&r);
+    }
+    Some(acc)
+}
+
+fn implied_time_range_from_expr(
+    ts_col_name: &str,
+    ts_col_unit: TimeUnit,
+    expr: &Expr,
+) -> Option<TimestampRange> {
+    match expr {
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
+            Operator::And => {
+                let l = implied_time_range_from_expr(ts_col_name, ts_col_unit, left)?;
+                let r = implied_time_range_from_expr(ts_col_name, ts_col_unit, right)?;
+                Some(l.and(&r))
+            }
+            Operator::Eq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq => {
+                implied_from_cmp(ts_col_name, ts_col_unit, left, *op, right)
+            }
+            // `OR` would require a strict intersection over a union of half-planes
+            // (not the loose-span union provided by `TimestampRange::or`), so we
+            // refuse it. Any other operator is unsupported.
+            _ => None,
+        },
+        Expr::Between(Between {
+            expr,
+            negated,
+            low,
+            high,
+        }) => {
+            if *negated {
+                return None;
+            }
+            implied_from_between(ts_col_name, ts_col_unit, expr, low, high)
+        }
+        // Includes `IsNull`, `IsNotNull`, `Not`, `InList`, function calls, etc.
+        _ => None,
+    }
+}
+
+fn match_ts_column_literal<'a>(
+    ts_col_name: &str,
+    left: &'a Expr,
+    right: &'a Expr,
+) -> Option<(Timestamp, bool)> {
+    let (col, scalar, reverse) = match (left, right) {
+        (Expr::Column(c), Expr::Literal(s, _)) => (c, s, false),
+        (Expr::Literal(s, _), Expr::Column(c)) => (c, s, true),
+        _ => return None,
+    };
+    if col.name != ts_col_name {
+        return None;
+    }
+    // Reject string literals: their conversion needs a timezone we do not have,
+    // and the existing extractor in `table::predicate` rejects them too.
+    if is_string_timestamp_literal(scalar) {
+        return None;
+    }
+    scalar_value_to_timestamp(scalar, None).map(|t| (t, reverse))
+}
+
+fn implied_from_cmp(
+    ts_col_name: &str,
+    ts_col_unit: TimeUnit,
+    left: &Expr,
+    op: Operator,
+    right: &Expr,
+) -> Option<TimestampRange> {
+    let (ts, reverse) = match_ts_column_literal(ts_col_name, left, right)?;
+    // Normalize to "column OP literal".
+    let op = if reverse {
+        match op {
+            Operator::Lt => Operator::Gt,
+            Operator::LtEq => Operator::GtEq,
+            Operator::Gt => Operator::Lt,
+            Operator::GtEq => Operator::LtEq,
+            Operator::Eq => Operator::Eq,
+            _ => return None,
+        }
+    } else {
+        op
+    };
+
+    match op {
+        Operator::GtEq => {
+            // ts >= L. Round the lower bound up in the column unit.
+            let b = ts.convert_to_ceil(ts_col_unit)?;
+            Some(TimestampRange::from_start(b))
+        }
+        Operator::Gt => {
+            // ts > L. floor(L) + 1 is the tight lower bound in the column unit.
+            let v = ts.convert_to(ts_col_unit)?.value().checked_add(1)?;
+            Some(TimestampRange::from_start(Timestamp::new(v, ts_col_unit)))
+        }
+        Operator::LtEq => {
+            // ts <= L. Round the upper bound down in the column unit.
+            let b = ts.convert_to(ts_col_unit)?;
+            Some(TimestampRange::until_end(b, true))
+        }
+        Operator::Lt => {
+            // ts < L. `ts < ceil(L)` is the tight bound: equal to `ts < L` when
+            // L is exactly representable, and `ts <= floor(L)` otherwise.
+            let b = ts.convert_to_ceil(ts_col_unit)?;
+            Some(TimestampRange::until_end(b, false))
+        }
+        Operator::Eq => {
+            // ts = L. Only provable when L is exactly representable.
+            let f = ts.convert_to(ts_col_unit)?;
+            let c = ts.convert_to_ceil(ts_col_unit)?;
+            if f.value() != c.value() {
+                return None;
+            }
+            Some(TimestampRange::single(f))
+        }
+        _ => None,
+    }
+}
+
+fn implied_from_between(
+    ts_col_name: &str,
+    ts_col_unit: TimeUnit,
+    expr: &Expr,
+    low: &Expr,
+    high: &Expr,
+) -> Option<TimestampRange> {
+    let Expr::Column(c) = expr else {
+        return None;
+    };
+    if c.name != ts_col_name {
+        return None;
+    }
+    let (low_s, high_s) = match (low, high) {
+        (Expr::Literal(l, _), Expr::Literal(h, _)) => (l, h),
+        _ => return None,
+    };
+    if is_string_timestamp_literal(low_s) || is_string_timestamp_literal(high_s) {
+        return None;
+    }
+    let low_ts = scalar_value_to_timestamp(low_s, None)?;
+    let high_ts = scalar_value_to_timestamp(high_s, None)?;
+    // BETWEEN low AND high is equivalent to ts >= low AND ts <= high.
+    let lo = low_ts.convert_to_ceil(ts_col_unit)?;
+    let hi = high_ts.convert_to(ts_col_unit)?;
+    Some(TimestampRange::new_inclusive(Some(lo), Some(hi)))
+}
 
 #[cfg(test)]
 mod stats;
@@ -291,12 +470,78 @@ impl Predicate {
             .context(error::DatafusionSnafu)?;
         let dyn_filters = self.dyn_filter_phy_exprs()?;
 
-        Ok(self
-            .exprs
-            .iter()
-            .filter_map(|expr| Self::to_plain_physical_expr(expr, df_schema.as_ref()).ok())
-            .chain(dyn_filters)
-            .collect::<Vec<_>>())
+        let mut physical_exprs = Vec::with_capacity(self.exprs.len() + dyn_filters.len());
+        for expr in self.exprs.iter() {
+            if let Ok(physical) = Self::to_plain_physical_expr(expr, df_schema.as_ref()) {
+                physical_exprs.push(physical);
+            }
+            physical_exprs.extend(Self::regex_prefix_pruning_exprs(
+                expr,
+                schema,
+                df_schema.as_ref(),
+            ));
+        }
+        physical_exprs.extend(dyn_filters);
+
+        Ok(physical_exprs)
+    }
+
+    /// Builds the range an anchored-prefix regex implies for the column it matches, so min/max
+    /// statistics can prune with it.
+    ///
+    /// `col =~ '^abcd.*'` only matches texts starting with `abcd`, i.e. `abcd <= col < abce`,
+    /// which is what `LIKE 'abcd%'` already implies today. The original predicate keeps its own
+    /// physical expr, so these only ever add pruning. Nothing is returned when the shape is not a
+    /// regex comparison of a string column to a literal prefix: a missing prefix, `!~`, a
+    /// non-column left operand, another column type, or a comparison the physical planner rejects.
+    fn regex_prefix_pruning_exprs(
+        expr: &Expr,
+        schema: &arrow::datatypes::SchemaRef,
+        df_schema: &DFSchema,
+    ) -> Vec<Arc<dyn PhysicalExpr>> {
+        let Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::RegexMatch,
+            right,
+        }) = expr
+        else {
+            return Vec::new();
+        };
+        let Expr::Column(column) = left.as_ref() else {
+            return Vec::new();
+        };
+        let Expr::Literal(pattern, _) = right.as_ref() else {
+            return Vec::new();
+        };
+        let Some(prefix) = pattern
+            .try_as_str()
+            .flatten()
+            .and_then(extract_anchored_prefix)
+        else {
+            return Vec::new();
+        };
+        let Ok(field) = schema.field_with_name(&column.name) else {
+            return Vec::new();
+        };
+        if !is_string_type(field.data_type()) {
+            return Vec::new();
+        }
+        let mut bounds = vec![(Operator::GtEq, prefix.clone())];
+        if let Some(successor) = prefix_successor(&prefix) {
+            bounds.push((Operator::Lt, successor));
+        }
+
+        bounds
+            .into_iter()
+            .filter_map(|(op, bound)| {
+                let comparison = Expr::BinaryExpr(BinaryExpr {
+                    left: Box::new(Expr::Column(column.clone())),
+                    op,
+                    right: Box::new(Expr::Literal(string_scalar(bound, field.data_type()), None)),
+                });
+                Self::to_plain_physical_expr(&comparison, df_schema).ok()
+            })
+            .collect()
     }
 
     /// Evaluates the predicate against the `stats`.
@@ -338,6 +583,42 @@ impl Predicate {
         }
         res
     }
+}
+
+/// Returns whether `data_type` is a string layout whose min/max statistics an ordering comparison
+/// can bound.
+fn is_string_type(data_type: &ArrowDataType) -> bool {
+    matches!(
+        data_type,
+        ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View
+    )
+}
+
+/// Wraps `value` in the literal of the string type `data_type`, so comparing it to the column needs
+/// no cast.
+fn string_scalar(value: String, data_type: &ArrowDataType) -> ScalarValue {
+    match data_type {
+        ArrowDataType::LargeUtf8 => ScalarValue::LargeUtf8(Some(value)),
+        ArrowDataType::Utf8View => ScalarValue::Utf8View(Some(value)),
+        _ => ScalarValue::Utf8(Some(value)),
+    }
+}
+
+/// Returns the smallest string greater than every string starting with `prefix`.
+///
+/// The successor increments the last scalar and drops what it cannot increment when that carries:
+/// `ab\u{ff}` becomes `ab\u{100}`, and `ab\u{10ffff}` becomes `ac`. Returns `None` if there is no
+/// such string, i.e. for an empty prefix or one made only of `char::MAX`.
+fn prefix_successor(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(last) = chars.pop() {
+        // Surrogates are not `char`s, so a `\u{d7ff}` tail carries into `\u{e000}`.
+        if let Some(next) = (u32::from(last) + 1..=u32::from(char::MAX)).find_map(char::from_u32) {
+            chars.push(next);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
 }
 
 /// Returns whether `data_type` is a string layout [`SimpleFilterEvaluator`] can evaluate.
@@ -529,8 +810,9 @@ pub fn extract_time_range_strict(
         // satisfying set (an `AND` side it cannot parse is dropped, which only
         // widens), so intersecting extracted conjuncts stays an
         // over-approximation.
-        // Ranges derived from `date_bin` are skipped: they can be a bucket wider than
-        // the filter, so a timestamp synthesized at their bounds may not satisfy it.
+        // Ranges derived from time-bucketing functions (`date_bin`, `date_trunc`) are
+        // skipped: they can be a bucket wider than the filter, so a timestamp
+        // synthesized at their bounds may not satisfy it.
         match extract_time_range(ts_col_name, ts_col_unit, expr, DateBinFilters::Skip) {
             Some(extracted) => {
                 range = Some(match range {
@@ -573,10 +855,26 @@ pub fn extract_time_range_from_expr(
     extract_time_range(ts_col_name, ts_col_unit, expr, DateBinFilters::Derive)
 }
 
-/// Whether a filter on `date_bin(stride, ts)` yields a range on `ts`.
+/// Extracts a time range without deriving a range from `date_bin`/`date_trunc`.
+///
+/// The derived bucket range over-approximates the filter, so callers that route
+/// time-only expressions by whether their range is usable must keep these
+/// expressions out of that routing. Other shapes, including `OR`, retain the
+/// lenient extractor's range.
+pub fn extract_time_range_without_bucketing(
+    ts_col_name: &str,
+    ts_col_unit: TimeUnit,
+    expr: &Expr,
+) -> Option<TimestampRange> {
+    extract_time_range(ts_col_name, ts_col_unit, expr, DateBinFilters::Skip)
+}
+
+/// Whether a filter on a time-bucketing function of `ts` — `date_bin(stride, ts)`
+/// or `date_trunc(unit, ts)` — yields a range on `ts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DateBinFilters {
-    /// Derive a range that covers every satisfying row (see [`date_bin_stride`]).
+    /// Derive a range that covers every satisfying row (see [`date_bin_stride`] and
+    /// [`date_trunc_unit_of`]).
     Derive,
     /// Treat the filter as unparsable.
     Skip,
@@ -623,6 +921,16 @@ fn extract_from_binary_expr(
     {
         return Some(range);
     }
+
+    // `date_trunc(unit, ts_col) <op> literal` does not compare the time index
+    // directly either, so it needs its own extraction rule.
+    if date_bin == DateBinFilters::Derive
+        && let Some(range) =
+            extract_from_date_trunc_comparison(ts_col_name, ts_col_unit, left, op, right)
+    {
+        return Some(range);
+    }
+
     match op {
         Operator::Eq => get_timestamp_filter(ts_col_name, left, right)
             .and_then(|(ts, _)| ts.convert_to(ts_col_unit))
@@ -631,11 +939,7 @@ fn extract_from_binary_expr(
             let (ts, reverse) = get_timestamp_filter(ts_col_name, left, right)?;
             if reverse {
                 // [lit] < ts_col
-                let ts_val = ts.convert_to(ts_col_unit)?.value();
-                Some(TimestampRange::from_start(Timestamp::new(
-                    ts_val + 1,
-                    ts_col_unit,
-                )))
+                strictly_after(ts, ts_col_unit)
             } else {
                 // ts_col < [lit]
                 ts.convert_to_ceil(ts_col_unit)
@@ -662,11 +966,7 @@ fn extract_from_binary_expr(
                     .map(|t| TimestampRange::until_end(t, false))
             } else {
                 // ts_col > [lit]
-                let ts_val = ts.convert_to(ts_col_unit)?.value();
-                Some(TimestampRange::from_start(Timestamp::new(
-                    ts_val + 1,
-                    ts_col_unit,
-                )))
+                strictly_after(ts, ts_col_unit)
             }
         }
         Operator::GtEq => {
@@ -797,6 +1097,16 @@ fn date_bin_range(
     }
 }
 
+/// Returns the timestamps after `ts` in `unit`. The range is empty when `ts`
+/// is the largest representable timestamp, rather than wrapping around.
+fn strictly_after(ts: Timestamp, unit: TimeUnit) -> Option<TimestampRange> {
+    let ts_val = ts.convert_to(unit)?.value();
+    Some(match ts_val.checked_add(1) {
+        Some(next) => TimestampRange::from_start(Timestamp::new(next, unit)),
+        None => TimestampRange::empty(),
+    })
+}
+
 fn get_timestamp_filter(ts_col_name: &str, left: &Expr, right: &Expr) -> Option<(Timestamp, bool)> {
     let (col, lit, reverse) = match (left, right) {
         (Expr::Column(column), Expr::Literal(scalar, _)) => (column, scalar, false),
@@ -811,6 +1121,190 @@ fn get_timestamp_filter(ts_col_name: &str, left: &Expr, right: &Expr) -> Option<
 
     return_none_if_utf8!(lit);
     scalar_value_to_timestamp(lit, None).map(|t| (t, reverse))
+}
+
+/// Granularity of a `date_trunc` call. Mirrors the units accepted by
+/// DataFusion's `date_trunc`, which parses the unit case-insensitively.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DateTruncUnit {
+    Microsecond,
+    Millisecond,
+    Second,
+    Minute,
+    Hour,
+    Day,
+    Week,
+    Month,
+    Quarter,
+    Year,
+}
+
+impl DateTruncUnit {
+    fn parse(unit: &str) -> Option<Self> {
+        match unit.to_ascii_lowercase().as_str() {
+            "microsecond" => Some(Self::Microsecond),
+            "millisecond" => Some(Self::Millisecond),
+            "second" => Some(Self::Second),
+            "minute" => Some(Self::Minute),
+            "hour" => Some(Self::Hour),
+            "day" => Some(Self::Day),
+            "week" => Some(Self::Week),
+            "month" => Some(Self::Month),
+            "quarter" => Some(Self::Quarter),
+            "year" => Some(Self::Year),
+            _ => None,
+        }
+    }
+
+    /// Width of one bucket in nanoseconds for fixed-width units. Returns `None`
+    /// for calendar units, whose width depends on where the bucket falls.
+    fn fixed_width_in_nanos(&self) -> Option<i64> {
+        const SECOND: i64 = 1_000_000_000;
+        Some(match self {
+            Self::Microsecond => 1_000,
+            Self::Millisecond => 1_000_000,
+            Self::Second => SECOND,
+            Self::Minute => 60 * SECOND,
+            Self::Hour => 60 * 60 * SECOND,
+            Self::Day => 24 * 60 * 60 * SECOND,
+            Self::Week => 7 * 24 * 60 * 60 * SECOND,
+            Self::Month | Self::Quarter | Self::Year => return None,
+        })
+    }
+}
+
+/// Matches `date_trunc(<unit literal>, <ts_col>)` and returns the unit.
+/// Returns `None` for any other shape, so unrelated expressions keep their
+/// existing extraction result.
+fn date_trunc_unit_of(expr: &Expr, ts_col_name: &str) -> Option<DateTruncUnit> {
+    let Expr::ScalarFunction(scalar_function) = expr else {
+        return None;
+    };
+    // The registered name is not enough: a same-name function with different
+    // semantics can be registered, and the range math below only holds for the
+    // built-in implementation.
+    if !scalar_function.func.inner().is::<DateTruncFunc>() {
+        return None;
+    }
+    // DataFusion's `date_trunc` takes exactly `(unit, timestamp)`: there is no
+    // three-argument (timezone) form to handle.
+    let [unit, timestamp] = scalar_function.args.as_slice() else {
+        return None;
+    };
+    let Expr::Literal(unit, _) = unit else {
+        return None;
+    };
+    let unit = match unit {
+        ScalarValue::Utf8(Some(unit))
+        | ScalarValue::Utf8View(Some(unit))
+        | ScalarValue::LargeUtf8(Some(unit)) => unit,
+        _ => return None,
+    };
+    let unit = DateTruncUnit::parse(unit)?;
+    // Any other argument says nothing about the time index.
+    match timestamp {
+        Expr::Column(column) if column.name == ts_col_name => Some(unit),
+        _ => None,
+    }
+}
+
+/// Extracts the time range implied by `date_trunc(unit, ts) <op> literal`
+/// (also accepts the literal on the left-hand side).
+///
+/// # Range math
+///
+/// Let `f(ts) = date_trunc(unit, ts)`, so `f(ts) <= ts < next_boundary(f(ts))`.
+/// GreptimeDB's time index is a timezone-less `Timestamp` interpreted as UTC,
+/// which matches the UTC semantics `date_trunc` applies to timestamps without
+/// timezone metadata.
+///
+/// - `f >= b` and `f > b` imply `ts >= b`, so `b` is used as an inclusive
+///   lower bound (rounding up can only widen the range).
+/// - `f <= b` implies `ts < first_boundary_strictly_after(b)`.
+/// - `f < b` implies `ts < first_boundary_at_or_after(b)`; this is `ts < b` only
+///   when `b` is itself a bucket boundary.
+/// - `f = b` implies the bucket `[b, next_boundary_after(b))`.
+///
+/// Fixed-width units add one bucket to `b`; calendar units use the next
+/// month/quarter/year boundary. Both are exact or over-approximate by at most one
+/// bucket, so the range only widens and never cuts off a matching row.
+///
+/// Everything else (`!=`, non-literal bound, non-time-index column, unsupported
+/// unit, ...) returns `None` so the caller falls back to its previous behavior.
+fn extract_from_date_trunc_comparison(
+    ts_col_name: &str,
+    ts_col_unit: TimeUnit,
+    left: &Expr,
+    op: &Operator,
+    right: &Expr,
+) -> Option<TimestampRange> {
+    // Normalize to `date_trunc(...) <op> literal`.
+    let (unit, lit, op) = match (left, right) {
+        (expr, Expr::Literal(lit, _)) => (date_trunc_unit_of(expr, ts_col_name)?, lit, *op),
+        (Expr::Literal(lit, _), expr) => (
+            date_trunc_unit_of(expr, ts_col_name)?,
+            lit,
+            // `None` for operators that are not order comparisons, and those
+            // are not supported below anyway.
+            op.swap()?,
+        ),
+        _ => return None,
+    };
+
+    return_none_if_utf8!(lit);
+    let bound = scalar_value_to_timestamp(lit, None)?;
+
+    match op {
+        Operator::Gt | Operator::GtEq => bound
+            .convert_to_ceil(ts_col_unit)
+            .map(TimestampRange::from_start),
+        Operator::Lt | Operator::LtEq => date_trunc_next_boundary_after(bound, unit, ts_col_unit)
+            .map(|end| TimestampRange::until_end(end, false)),
+        Operator::Eq => {
+            let start = bound.convert_to_ceil(ts_col_unit)?;
+            let end = date_trunc_next_boundary_after(bound, unit, ts_col_unit)?;
+            TimestampRange::new(start, end)
+        }
+        _ => None,
+    }
+}
+
+/// Returns an exclusive upper bound for `date_trunc(unit, ts) <= bound`, rounded
+/// up to `ts_col_unit`.
+///
+/// Fixed-width units use `bound + one bucket`, which is safe even when `bound`
+/// is not aligned to a bucket boundary; calendar units compute the first instant
+/// of the next bucket exactly. Rounding up (and adding a whole bucket for an
+/// unaligned `bound`) can only widen the extracted range: the result never cuts
+/// off a row that satisfies the filter.
+fn date_trunc_next_boundary_after(
+    bound: Timestamp,
+    unit: DateTruncUnit,
+    ts_col_unit: TimeUnit,
+) -> Option<Timestamp> {
+    if let Some(width) = unit.fixed_width_in_nanos() {
+        // Adding one bucket width is safe even when `bound` is not aligned to a
+        // bucket boundary.
+        let nanos = bound
+            .convert_to(TimeUnit::Nanosecond)?
+            .value()
+            .checked_add(width)?;
+        return Timestamp::new(nanos, TimeUnit::Nanosecond).convert_to_ceil(ts_col_unit);
+    }
+
+    // Calendar units: the width depends on the month, so compute the first
+    // instant of the next bucket in the UTC calendar.
+    let date = bound.to_chrono_date()?;
+    let (first_month, months_per_bucket) = match unit {
+        DateTruncUnit::Month => (date.month(), 1),
+        DateTruncUnit::Quarter => (((date.month() - 1) / 3) * 3 + 1, 3),
+        DateTruncUnit::Year => (1, 12),
+        _ => return None,
+    };
+    let bucket_start =
+        NaiveDate::from_ymd_opt(date.year(), first_month, 1)?.and_hms_opt(0, 0, 0)?;
+    let next = bucket_start.checked_add_months(Months::new(months_per_bucket))?;
+    Timestamp::from_chrono_datetime(next)?.convert_to_ceil(ts_col_unit)
 }
 
 fn extract_from_between_expr(
@@ -851,6 +1345,29 @@ fn extract_from_between_expr(
             low.unwrap_or_else(TimestampRange::min_to_max)
                 .and(&high.unwrap_or_else(TimestampRange::min_to_max)),
         );
+    }
+
+    // `date_trunc(unit, ts) BETWEEN low AND high` covers
+    // `[low, next_boundary_after(high))`. A side that cannot be extracted
+    // widens to `min_to_max`, mirroring the plain column case below.
+    if date_bin == DateBinFilters::Derive
+        && let Some(unit) = date_trunc_unit_of(expr, ts_col_name)
+    {
+        let (Expr::Literal(low, _), Expr::Literal(high, _)) = (low, high) else {
+            return None;
+        };
+        return_none_if_utf8!(low);
+        return_none_if_utf8!(high);
+
+        let start = scalar_value_to_timestamp(low, None)
+            .and_then(|ts| ts.convert_to_ceil(ts_col_unit))
+            .map_or_else(TimestampRange::min_to_max, TimestampRange::from_start);
+        let end = scalar_value_to_timestamp(high, None)
+            .and_then(|ts| date_trunc_next_boundary_after(ts, unit, ts_col_unit))
+            .map_or_else(TimestampRange::min_to_max, |ts| {
+                TimestampRange::until_end(ts, false)
+            });
+        return Some(start.and(&end));
     }
 
     let Expr::Column(col) = expr else {
@@ -895,6 +1412,14 @@ fn extract_from_in_list_expr(
     if list.is_empty() {
         return Some(TimestampRange::empty());
     }
+    // A list with any non-literal item (e.g. `ts IN (1, 2, 3, 4, other_ts)`) makes the
+    // literal-only envelope unsound: the non-literal item may match any timestamp, so a
+    // range built from the literals alone can be narrower than the filter's satisfying set
+    // and the scan would prune rows that satisfy the predicate. `InList` survives above
+    // DataFusion's inline threshold, so abandon the whole `IN` instead of narrowing.
+    if !list.iter().all(|expr| matches!(expr, Expr::Literal(_, _))) {
+        return None;
+    }
     let mut init_range = TimestampRange::empty();
     for expr in list {
         if let Expr::Literal(scalar, _) = expr {
@@ -916,12 +1441,15 @@ mod tests {
     use datafusion::parquet::arrow::ArrowWriter;
     use datafusion_common::tree_node::TreeNodeRecursion;
     use datafusion_common::{Column, ScalarValue};
-    use datafusion_expr::{BinaryExpr, Literal, Operator, col, lit};
+    use datafusion_expr::{
+        BinaryExpr, ColumnarValue, Literal, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+        Signature, Volatility, col, lit,
+    };
     use datatypes::arrow::array::{
         ArrayRef, DictionaryArray, Int32Array, LargeStringArray, StringViewArray, UInt8Array,
         UInt32Array,
     };
-    use datatypes::arrow::datatypes::{DataType, Field, Schema};
+    use datatypes::arrow::datatypes::{DataType, Field, Schema, TimeUnit as ArrowTimeUnit};
     use datatypes::arrow::record_batch::RecordBatch;
     use datatypes::arrow_array::StringArray;
     use parquet::arrow::ParquetRecordBatchStreamBuilder;
@@ -1177,6 +1705,31 @@ mod tests {
             col("ts").gt(lit(ScalarValue::TimestampSecond(Some(1), None))),
             TimestampRange::from_start(Timestamp::new_millisecond(1001)),
         );
+
+        // No timestamp is after the maximum, in either operand order. The
+        // successor must not wrap around to the minimum.
+        let max = || lit(ScalarValue::TimestampMillisecond(Some(i64::MAX), None));
+        for expr in [col("ts").gt(max()), max().lt(col("ts"))] {
+            let range = build_time_range_predicate("ts", TimeUnit::Millisecond, &[expr]);
+            assert!(range.is_empty(), "{range:?}");
+        }
+        for (literal, successor) in [
+            (
+                ScalarValue::TimestampMillisecond(Some(i64::MIN), None),
+                i64::MIN + 1,
+            ),
+            (ScalarValue::TimestampMicrosecond(Some(-1001), None), -1),
+            (ScalarValue::TimestampMicrosecond(Some(-1), None), 0),
+            (ScalarValue::TimestampSecond(Some(0), None), 1),
+        ] {
+            let literal = lit(literal);
+            for expr in [col("ts").gt(literal.clone()), literal.lt(col("ts"))] {
+                check_build_predicate(
+                    expr,
+                    TimestampRange::from_start(Timestamp::new_millisecond(successor)),
+                );
+            }
+        }
     }
 
     #[test]
@@ -1296,6 +1849,413 @@ mod tests {
         );
     }
 
+    /// Builds `date_trunc(<unit>, <ts_col>)` from the real DataFusion UDF, so the
+    /// shape under test matches what the planner produces.
+    fn date_trunc_expr(unit: &str, ts_col: &str) -> Expr {
+        datafusion::functions::datetime::date_trunc().call(vec![
+            lit(ScalarValue::Utf8(Some(unit.to_string()))),
+            col(ts_col),
+        ])
+    }
+
+    /// A UTC instant in millisecond unit, the unit used by the tests below.
+    fn utc_ms(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> Timestamp {
+        Timestamp::from_chrono_datetime(
+            NaiveDate::from_ymd_opt(year, month, day)
+                .unwrap()
+                .and_hms_opt(hour, minute, second)
+                .unwrap(),
+        )
+        .unwrap()
+        .convert_to(TimeUnit::Millisecond)
+        .unwrap()
+    }
+
+    fn ts_ms(ts: Timestamp) -> Expr {
+        lit(ScalarValue::TimestampMillisecond(Some(ts.value()), None))
+    }
+
+    fn check_date_trunc_predicate(expr: Expr, expect: TimestampRange) {
+        assert_eq!(
+            expect,
+            build_time_range_predicate("ts", TimeUnit::Millisecond, &[expr])
+        );
+    }
+
+    #[test]
+    fn test_date_trunc_minute_comparisons() {
+        let b = utc_ms(2024, 5, 15, 0, 0, 0);
+        let next_minute = utc_ms(2024, 5, 15, 0, 1, 0);
+
+        // date_trunc('minute', ts) >= b
+        check_date_trunc_predicate(
+            date_trunc_expr("minute", "ts").gt_eq(ts_ms(b)),
+            TimestampRange::from_start(b),
+        );
+        // date_trunc('minute', ts) > b: `b` stays a safe inclusive lower bound.
+        check_date_trunc_predicate(
+            date_trunc_expr("minute", "ts").gt(ts_ms(b)),
+            TimestampRange::from_start(b),
+        );
+        // b <= date_trunc('minute', ts)
+        check_date_trunc_predicate(
+            ts_ms(b).lt_eq(date_trunc_expr("minute", "ts")),
+            TimestampRange::from_start(b),
+        );
+        // b < date_trunc('minute', ts)
+        check_date_trunc_predicate(
+            ts_ms(b).lt(date_trunc_expr("minute", "ts")),
+            TimestampRange::from_start(b),
+        );
+
+        // date_trunc('minute', ts) < b
+        check_date_trunc_predicate(
+            date_trunc_expr("minute", "ts").lt(ts_ms(b)),
+            TimestampRange::until_end(next_minute, false),
+        );
+        // date_trunc('minute', ts) <= b
+        check_date_trunc_predicate(
+            date_trunc_expr("minute", "ts").lt_eq(ts_ms(b)),
+            TimestampRange::until_end(next_minute, false),
+        );
+        // b > date_trunc('minute', ts)
+        check_date_trunc_predicate(
+            ts_ms(b).gt(date_trunc_expr("minute", "ts")),
+            TimestampRange::until_end(next_minute, false),
+        );
+        // b >= date_trunc('minute', ts)
+        check_date_trunc_predicate(
+            ts_ms(b).gt_eq(date_trunc_expr("minute", "ts")),
+            TimestampRange::until_end(next_minute, false),
+        );
+    }
+
+    #[test]
+    fn test_date_trunc_minute_eq() {
+        let b = utc_ms(2024, 5, 15, 0, 0, 0);
+        let expect = TimestampRange::new(b, utc_ms(2024, 5, 15, 0, 1, 0)).unwrap();
+        check_date_trunc_predicate(date_trunc_expr("minute", "ts").eq(ts_ms(b)), expect);
+        // The literal may also be on the left-hand side.
+        check_date_trunc_predicate(ts_ms(b).eq(date_trunc_expr("minute", "ts")), expect);
+    }
+
+    #[test]
+    fn test_date_trunc_between() {
+        let low = utc_ms(2024, 5, 15, 0, 0, 0);
+        let high = utc_ms(2024, 5, 15, 0, 2, 0);
+        // [low, high + one minute).
+        check_date_trunc_predicate(
+            date_trunc_expr("minute", "ts").between(ts_ms(low), ts_ms(high)),
+            TimestampRange::new(low, utc_ms(2024, 5, 15, 0, 3, 0)).unwrap(),
+        );
+    }
+
+    #[test]
+    fn test_date_trunc_and_with_time_range() {
+        let start = utc_ms(2024, 5, 15, 0, 0, 0);
+        let end = utc_ms(2024, 5, 17, 0, 0, 0);
+        // The day-truncated lower bound and an ordinary time range are combined with AND.
+        check_date_trunc_predicate(
+            date_trunc_expr("day", "ts")
+                .gt_eq(ts_ms(start))
+                .and(col("ts").lt(ts_ms(end))),
+            TimestampRange::new(start, end).unwrap(),
+        );
+    }
+
+    #[test]
+    fn test_date_trunc_neq_returns_none() {
+        let b = utc_ms(2024, 5, 15, 0, 0, 0);
+        check_date_trunc_predicate(
+            date_trunc_expr("day", "ts").not_eq(ts_ms(b)),
+            TimestampRange::min_to_max(),
+        );
+    }
+
+    #[test]
+    fn test_date_trunc_not_between_returns_none() {
+        let b = utc_ms(2024, 5, 15, 0, 0, 0);
+        let not_between = Expr::Between(Between {
+            expr: Box::new(date_trunc_expr("day", "ts")),
+            negated: true,
+            low: Box::new(ts_ms(b)),
+            high: Box::new(ts_ms(b)),
+        });
+        check_date_trunc_predicate(not_between, TimestampRange::min_to_max());
+    }
+
+    #[test]
+    fn test_date_trunc_day_week_upper_bound() {
+        // A bound that is not aligned to a bucket: the exclusive end is widened
+        // by one bucket (a superset of the satisfying rows, never narrower).
+        let b = utc_ms(2023, 12, 31, 12, 0, 0);
+        check_date_trunc_predicate(
+            date_trunc_expr("day", "ts").lt_eq(ts_ms(b)),
+            TimestampRange::until_end(utc_ms(2024, 1, 1, 12, 0, 0), false),
+        );
+
+        // A week is a fixed 7 days, so a mid-week bound is widened by a week.
+        let b = utc_ms(2023, 12, 27, 6, 0, 0);
+        check_date_trunc_predicate(
+            date_trunc_expr("week", "ts").lt(ts_ms(b)),
+            TimestampRange::until_end(utc_ms(2024, 1, 3, 6, 0, 0), false),
+        );
+    }
+
+    #[test]
+    fn test_date_trunc_month_quarter_year_upper_bound() {
+        // month: first instant of the next calendar month (December -> January).
+        let b = utc_ms(2023, 12, 15, 10, 30, 0);
+        check_date_trunc_predicate(
+            date_trunc_expr("month", "ts").lt_eq(ts_ms(b)),
+            TimestampRange::until_end(utc_ms(2024, 1, 1, 0, 0, 0), false),
+        );
+
+        // quarter: 2023-11-15 belongs to Q4, which ends at 2024-01-01.
+        let b = utc_ms(2023, 11, 15, 10, 30, 0);
+        check_date_trunc_predicate(
+            date_trunc_expr("quarter", "ts").lt(ts_ms(b)),
+            TimestampRange::until_end(utc_ms(2024, 1, 1, 0, 0, 0), false),
+        );
+
+        // year: 2023 ends at 2024-01-01.
+        let b = utc_ms(2023, 6, 1, 8, 0, 0);
+        check_date_trunc_predicate(
+            date_trunc_expr("year", "ts").lt_eq(ts_ms(b)),
+            TimestampRange::until_end(utc_ms(2024, 1, 1, 0, 0, 0), false),
+        );
+
+        // An upper bound inside the last month of the representable range must
+        // not overflow into a wrong bound: it is simply not extracted.
+        let huge = lit(ScalarValue::TimestampNanosecond(Some(i64::MAX), None));
+        assert_eq!(
+            None,
+            extract_time_range_from_expr(
+                "ts",
+                TimeUnit::Nanosecond,
+                &date_trunc_expr("year", "ts").lt_eq(huge)
+            )
+        );
+    }
+
+    #[test]
+    fn test_date_trunc_upper_bound_is_superset() {
+        // For an unaligned bound the exact first bucket boundary after `b` is the
+        // next midnight; the extracted end must not be earlier than that.
+        let b = utc_ms(2024, 5, 15, 12, 0, 0);
+        let range = build_time_range_predicate(
+            "ts",
+            TimeUnit::Millisecond,
+            &[date_trunc_expr("day", "ts").lt(ts_ms(b))],
+        );
+
+        assert!(*range.end() >= Some(utc_ms(2024, 5, 16, 0, 0, 0)));
+        // Rows admitted by the filter stay inside the extracted range.
+        assert!(range.contains(&utc_ms(2024, 5, 15, 23, 59, 59)));
+        assert!(range.contains(&utc_ms(2024, 5, 15, 12, 0, 1)));
+        // A row of the following day is definitely outside.
+        assert!(!range.contains(&utc_ms(2024, 5, 17, 0, 0, 0)));
+    }
+
+    #[test]
+    fn test_date_trunc_eq_matches_exact_bucket() {
+        // An aligned bound extracts exactly the bucket of that day, so the range
+        // is not narrower than the hand-computed set of matching rows.
+        let day = utc_ms(2024, 5, 15, 0, 0, 0);
+        let next_day = utc_ms(2024, 5, 16, 0, 0, 0);
+        let range = build_time_range_predicate(
+            "ts",
+            TimeUnit::Millisecond,
+            &[date_trunc_expr("day", "ts").eq(ts_ms(day))],
+        );
+
+        assert_eq!(TimestampRange::new(day, next_day).unwrap(), range);
+        assert!(range.contains(&utc_ms(2024, 5, 15, 0, 0, 0)));
+        assert!(range.contains(&utc_ms(2024, 5, 15, 23, 59, 59)));
+        assert!(!range.contains(&next_day));
+        assert!(!range.contains(&utc_ms(2024, 5, 14, 23, 59, 59)));
+    }
+
+    #[test]
+    fn test_date_trunc_uppercase_unit() {
+        let day = utc_ms(2024, 5, 15, 0, 0, 0);
+        // DataFusion parses the unit case-insensitively, so `'DAY'` behaves like `'day'`.
+        check_date_trunc_predicate(
+            date_trunc_expr("DAY", "ts").eq(ts_ms(day)),
+            TimestampRange::new(day, utc_ms(2024, 5, 16, 0, 0, 0)).unwrap(),
+        );
+    }
+
+    #[test]
+    fn test_date_trunc_unsupported_shapes_return_none() {
+        let b = utc_ms(2024, 5, 15, 0, 0, 0);
+
+        // Truncating a column that is not the time index.
+        check_date_trunc_predicate(
+            date_trunc_expr("day", "other_ts").gt_eq(ts_ms(b)),
+            TimestampRange::min_to_max(),
+        );
+
+        // Truncating an expression rather than the bare column.
+        let truncated_expr = datafusion::functions::datetime::date_trunc().call(vec![
+            lit(ScalarValue::Utf8(Some("day".to_string()))),
+            date_trunc_expr("hour", "ts"),
+        ]);
+        check_date_trunc_predicate(truncated_expr.gt_eq(ts_ms(b)), TimestampRange::min_to_max());
+
+        // A non-literal unit.
+        let dynamic_unit =
+            datafusion::functions::datetime::date_trunc().call(vec![col("unit"), col("ts")]);
+        check_date_trunc_predicate(dynamic_unit.gt_eq(ts_ms(b)), TimestampRange::min_to_max());
+
+        // An unknown unit.
+        check_date_trunc_predicate(
+            date_trunc_expr("fortnight", "ts").gt_eq(ts_ms(b)),
+            TimestampRange::min_to_max(),
+        );
+
+        // Three arguments: this DataFusion version has no timezone form.
+        let three_args = datafusion::functions::datetime::date_trunc().call(vec![
+            lit(ScalarValue::Utf8(Some("day".to_string()))),
+            col("ts"),
+            lit(ScalarValue::Utf8(Some("UTC".to_string()))),
+        ]);
+        check_date_trunc_predicate(three_args.gt_eq(ts_ms(b)), TimestampRange::min_to_max());
+
+        // A non-literal bound.
+        check_date_trunc_predicate(
+            date_trunc_expr("day", "ts").gt_eq(col("t2")),
+            TimestampRange::min_to_max(),
+        );
+
+        // A string-typed bound is left to the type-conversion rule.
+        check_date_trunc_predicate(
+            date_trunc_expr("day", "ts").gt_eq(lit("2024-05-15")),
+            TimestampRange::min_to_max(),
+        );
+
+        // BETWEEN with a non-literal side is not extracted.
+        check_date_trunc_predicate(
+            date_trunc_expr("day", "ts").between(col("t2"), col("t3")),
+            TimestampRange::min_to_max(),
+        );
+    }
+
+    /// A `date_trunc` implementation carrying the built-in name but different
+    /// semantics, mimicking a same-name function registered by an extension.
+    #[derive(Debug, Hash, PartialEq, Eq)]
+    struct FakeDateTrunc {
+        signature: Signature,
+    }
+
+    impl FakeDateTrunc {
+        fn new() -> Self {
+            Self {
+                signature: Signature::exact(
+                    vec![
+                        DataType::Utf8,
+                        DataType::Timestamp(ArrowTimeUnit::Millisecond, None),
+                    ],
+                    Volatility::Immutable,
+                ),
+            }
+        }
+    }
+
+    impl ScalarUDFImpl for FakeDateTrunc {
+        fn name(&self) -> &str {
+            // Same name as the built-in `date_trunc`.
+            "date_trunc"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+
+        fn return_type(&self, _arg_types: &[DataType]) -> datafusion_common::Result<DataType> {
+            Ok(DataType::Timestamp(ArrowTimeUnit::Millisecond, None))
+        }
+
+        fn invoke_with_args(
+            &self,
+            _args: ScalarFunctionArgs,
+        ) -> datafusion_common::Result<ColumnarValue> {
+            unimplemented!("the fake date_trunc is only built, never executed")
+        }
+    }
+
+    /// Builds `date_trunc(<unit>, <ts_col>)` from the fake implementation above.
+    fn fake_date_trunc_expr(unit: &str, ts_col: &str) -> Expr {
+        ScalarUDF::new_from_impl(FakeDateTrunc::new()).call(vec![
+            lit(ScalarValue::Utf8(Some(unit.to_string()))),
+            col(ts_col),
+        ])
+    }
+
+    #[test]
+    fn test_date_trunc_with_same_name_but_other_impl_returns_none() {
+        // The engine allows registering a function named `date_trunc` with
+        // different semantics. Matching on the name alone would derive a range
+        // that does not hold for that function, so only the built-in
+        // implementation may be used.
+        let b = utc_ms(2024, 5, 15, 0, 0, 0);
+        let expr = fake_date_trunc_expr("day", "ts").gt_eq(ts_ms(b));
+
+        // Sanity check: the expression is indistinguishable by name only.
+        let Expr::BinaryExpr(BinaryExpr { left, op, .. }) = &expr else {
+            panic!("expected a binary expression, got {expr}");
+        };
+        assert_eq!(&Operator::GtEq, op);
+        let Expr::ScalarFunction(func) = left.as_ref() else {
+            panic!("expected a scalar function on the left-hand side, got {left}");
+        };
+        assert_eq!("date_trunc", func.func.name());
+        assert!(date_trunc_unit_of(left, "ts").is_none());
+
+        assert_eq!(
+            TimestampRange::min_to_max(),
+            build_time_range_predicate("ts", TimeUnit::Millisecond, &[expr])
+        );
+    }
+
+    #[test]
+    fn test_in_list_with_non_literal_item_is_not_extracted() {
+        // `ts IN (10ms, v)`: the non-literal item can match any timestamp, so the whole
+        // list must be abandoned instead of being narrowed to the literal's range.
+        check_build_predicate(
+            col("ts").in_list(
+                vec![
+                    lit(ScalarValue::TimestampMillisecond(Some(10), None)),
+                    col("v"),
+                ],
+                false,
+            ),
+            TimestampRange::min_to_max(),
+        );
+
+        // A lone non-literal item is just as unsound.
+        check_build_predicate(
+            col("ts").in_list(vec![col("v")], false),
+            TimestampRange::min_to_max(),
+        );
+
+        // All-literal lists still extract the envelope covering every listed value.
+        check_build_predicate(
+            col("ts").in_list(
+                vec![
+                    lit(ScalarValue::TimestampMillisecond(Some(10), None)),
+                    lit(ScalarValue::TimestampMillisecond(Some(20), None)),
+                ],
+                false,
+            ),
+            TimestampRange::new(
+                Timestamp::new_millisecond(10),
+                Timestamp::new_millisecond(21),
+            )
+            .unwrap(),
+        );
+    }
+
     #[test]
     fn test_extract_time_range_strict() {
         fn ts_lit(ms: i64) -> Expr {
@@ -1407,6 +2367,16 @@ mod tests {
                 Timestamp::new_millisecond(2000),
                 false
             ))
+        );
+        // `date_trunc` shares that gate: its range is up to one bucket wider than
+        // the filter, so it is refused too.
+        assert_eq!(
+            extract(&[date_trunc_expr("minute", "ts").gt(ts_lit(60_000))]),
+            TimeRangeExtraction::Unsupported
+        );
+        assert_eq!(
+            extract(&[date_trunc_expr("minute", "ts").between(ts_lit(0), ts_lit(60_000))]),
+            TimeRangeExtraction::Unsupported
         );
     }
 
@@ -2226,6 +3196,119 @@ mod tests {
             evaluated.downcast_ref::<PrecompiledRegexExpr>().is_some(),
             "evaluation must precompile the pattern: {evaluated}"
         );
+    }
+
+    /// Returns the `(operator, literal)` pairs of the string range bounds in `physical`.
+    fn string_bounds(physical: &Arc<dyn PhysicalExpr>) -> Vec<(Operator, String)> {
+        let mut bounds = Vec::new();
+        physical
+            .apply(|node| {
+                if let Some(binary) = node.downcast_ref::<PhysicalBinaryExpr>()
+                    && matches!(binary.op(), Operator::GtEq | Operator::Lt)
+                    && let Some(literal) = binary
+                        .right()
+                        .downcast_ref::<datafusion_physical_expr::expressions::Literal>(
+                    )
+                    && let Some(value) = literal.value().try_as_str().flatten()
+                {
+                    bounds.push((*binary.op(), value.to_string()));
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+        bounds
+    }
+
+    /// An anchored-prefix regex proves a range on the column it matches, so pruning gets that range
+    /// as extra conjuncts next to the original predicate.
+    #[test]
+    fn test_pruning_adds_anchored_regex_prefix_range() {
+        let (schema, _) = regex_batch(
+            DataType::Utf8,
+            Arc::new(StringArray::from(vec![Some("abcd"), None])) as ArrayRef,
+            true,
+        );
+        let expr = regex_expr("host", Operator::RegexMatch, "^abcd.*");
+
+        let pruning = Predicate::new(vec![expr.clone()])
+            .to_pruning_physical_exprs(&schema)
+            .unwrap();
+        assert_eq!(3, pruning.len(), "{pruning:?}");
+        // The original predicate still runs, unchanged.
+        assert_eq!(
+            arrow_regex_expr(&expr, &schema).to_string(),
+            pruning[0].to_string()
+        );
+        // `^abcd.*` only matches texts starting with `abcd`, i.e. `abcd <= col < abce`.
+        assert_eq!(
+            vec![
+                (Operator::GtEq, "abcd".to_string()),
+                (Operator::Lt, "abce".to_string()),
+            ],
+            string_bounds(&pruning[1])
+                .into_iter()
+                .chain(string_bounds(&pruning[2]))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// A prefix the pattern does not prove, an unparsable pattern, `!~`, or a column no string
+    /// statistics describe leaves pruning with the original predicate alone.
+    #[test]
+    fn test_pruning_skips_regex_without_a_usable_prefix() {
+        let (schema, _) = regex_batch(
+            DataType::Utf8,
+            Arc::new(StringArray::from(vec![Some("abcd")])) as ArrayRef,
+            false,
+        );
+        let (numeric_schema, _) = regex_batch(
+            DataType::Int32,
+            Arc::new(Int32Array::from(vec![123])) as ArrayRef,
+            false,
+        );
+
+        // The unanchored, `^`, `(?m)`, `(?i)`, alternation and invalid-pattern cases are covered by
+        // `test_anchored_prefix` and never reach a different path here. What this test adds is the
+        // pruning-level wiring: `!~` must not synthesize a range, and an integer column has no
+        // string bounds to tighten.
+        // `!~` matches texts that do not start with the prefix.
+        let op = Operator::RegexNotMatch;
+        let pattern = "^abc.*";
+        let expr = regex_expr("host", op, pattern);
+        let pruning = Predicate::new(vec![expr.clone()])
+            .to_pruning_physical_exprs(&schema)
+            .unwrap();
+        assert_eq!(1, pruning.len(), "{op:?} {pattern:?}: {pruning:?}");
+        assert_eq!(
+            arrow_regex_expr(&expr, &schema).to_string(),
+            pruning[0].to_string(),
+            "{op:?} {pattern:?}"
+        );
+
+        // The min/max of an integer column are not string bounds the prefix could tighten.
+        let expr = regex_expr("host", Operator::RegexMatch, "^1.*");
+        let pruning = Predicate::new(vec![expr])
+            .to_pruning_physical_exprs(&numeric_schema)
+            .unwrap();
+        assert!(
+            pruning
+                .iter()
+                .all(|physical| string_bounds(physical).is_empty()),
+            "{pruning:?}"
+        );
+    }
+
+    #[test]
+    fn test_prefix_successor() {
+        assert_eq!(Some("abce".to_string()), prefix_successor("abcd"));
+        // The last scalar carries into the one before it.
+        assert_eq!(Some("ab\u{100}".to_string()), prefix_successor("ab\u{ff}"));
+        assert_eq!(Some("ac".to_string()), prefix_successor("ab\u{10ffff}"));
+        // A surrogate is not a `char`, so the tail carries past it.
+        assert_eq!(Some("a\u{e000}".to_string()), prefix_successor("a\u{d7ff}"));
+        // Nothing sorts after every string starting with the maximum scalar.
+        assert_eq!(None, prefix_successor("\u{10ffff}"));
+        assert_eq!(None, prefix_successor(""));
     }
 
     /// Pruning still applies the numeric conjunct of a predicate that also holds a regex, so

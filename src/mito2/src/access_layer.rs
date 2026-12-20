@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use async_stream::try_stream;
 use common_base::readable_size::ReadableSize;
 use common_runtime::runtime::RuntimeTrait;
-use common_telemetry::warn;
+use common_telemetry::{debug, warn};
 use common_time::Timestamp;
 use futures::{Stream, TryStreamExt};
 use object_store::services::Fs;
@@ -45,7 +45,8 @@ use crate::error::{
 use crate::metrics::{COMPACTION_STAGE_ELAPSED, FLUSH_ELAPSED, TAIL_REPLAY_ELAPSED};
 use crate::read::FlatSource;
 use crate::region::options::IndexOptions;
-use crate::sst::file::{FileHandle, RegionFileId, RegionIndexId};
+use crate::series_index::samples::bulk::NarthexBulkPart;
+use crate::sst::file::{FileHandle, FileMeta, RegionFileId, RegionIndexId};
 use crate::sst::index::build::IndexBuildInputs;
 use crate::sst::index::intermediate::IntermediateManager;
 use crate::sst::index::puffin_manager::{PuffinManagerFactory, SstPuffinManager};
@@ -56,6 +57,8 @@ use crate::sst::parquet::reader::ParquetReaderBuilder;
 use crate::sst::parquet::writer::{ParquetWriter, SstWriteContext};
 use crate::sst::parquet::{SstInfo, WriteOptions};
 use crate::sst::{DEFAULT_WRITE_CONCURRENCY, FormatType};
+
+pub use crate::sst::narthex::{NarthexSeriesWriter, write_narthex_pair, write_narthex_samples};
 
 pub type AccessLayerRef = Arc<AccessLayer>;
 /// SST write results.
@@ -133,6 +136,16 @@ impl Metrics {
     }
 }
 
+/// How the removal of one narthex artifact directory ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NarthexDirCleanup {
+    /// The judged objects and the artifact directory are gone.
+    Removed,
+    /// The judged objects are gone, but the directory still holds objects this
+    /// pass never judged: a later pass has to finish the cleanup.
+    Pending,
+}
+
 /// A layer to access SST files under the same directory.
 pub struct AccessLayer {
     table_dir: String,
@@ -144,7 +157,6 @@ pub struct AccessLayer {
     puffin_manager_factory: PuffinManagerFactory,
     /// Intermediate manager for inverted index.
     intermediate_manager: IntermediateManager,
-    file_protection: Option<crate::engine::region_hook::RegionHookRef>,
 }
 
 impl std::fmt::Debug for AccessLayer {
@@ -170,26 +182,6 @@ impl AccessLayer {
             object_store,
             puffin_manager_factory,
             intermediate_manager,
-            file_protection: None,
-        }
-    }
-
-    /// Attaches the engine's deletion-time protection provider for local purging.
-    pub(crate) fn with_file_protection(
-        mut self,
-        hook: Option<crate::engine::region_hook::RegionHookRef>,
-    ) -> Self {
-        self.file_protection = hook;
-        self
-    }
-
-    pub(crate) async fn is_file_protected(&self, file: RegionFileId) -> crate::error::Result<bool> {
-        match &self.file_protection {
-            Some(hook) => Ok(hook
-                .protected_sst_files(self, &[file])
-                .await?
-                .contains(&file)),
-            None => Ok(false),
         }
     }
 
@@ -244,20 +236,74 @@ impl AccessLayer {
         Ok(())
     }
 
-    /// Deletes objects belonging to a fenced artifact in its canonical directory.
+    /// Reclaims a fenced generation when the caller only knows its unique file ID.
     pub(crate) async fn delete_narthex_artifact(
         &self,
         region_id: RegionId,
         file_id: FileId,
     ) -> Result<()> {
         let region_dir = self.build_region_dir(region_id);
-        let dir = location::narthex_file_dir(&region_dir, file_id);
-        self.object_store
-            .delete_with(&dir)
-            .recursive(true)
-            .await
-            .context(OpenDalSnafu)?;
-        Ok(())
+        let samples_dir = location::narthex_samples_dir(&region_dir, file_id);
+        let index_dir = location::narthex_series_index_dir(&region_dir, file_id);
+        let (samples, index) = tokio::join!(
+            self.delete_narthex_dir(&samples_dir),
+            self.delete_narthex_dir(&index_dir)
+        );
+        samples.and(index)
+    }
+
+    /// Deletes the directory of an exclusively owned or fenced artifact.
+    pub(crate) async fn delete_narthex_dir(&self, dir: &str) -> Result<()> {
+        crate::sst::narthex::delete_narthex_dir(&self.object_store, dir).await
+    }
+
+    /// Deletes `parts`, the objects one GC pass listed and judged, and then the
+    /// artifact directory, which therefore only goes once a fresh listing finds it
+    /// empty: a part the caller never judged survives, and the caller gets
+    /// [`NarthexDirCleanup::Pending`] to retry the cleanup in a later pass.
+    pub(crate) async fn delete_narthex_artifact_parts(
+        &self,
+        dir: &str,
+        parts: &[String],
+    ) -> Result<NarthexDirCleanup> {
+        if !parts.is_empty() {
+            // Deleter does not normalize leading slashes like Operator::delete does.
+            let paths: Vec<String> = parts
+                .iter()
+                .map(|path| path.trim_start_matches('/').to_string())
+                .collect();
+            let mut deleter = self.object_store.deleter().await.context(OpenDalSnafu)?;
+            deleter.delete_iter(paths).await.context(OpenDalSnafu)?;
+            deleter.close().await.context(OpenDalSnafu)?;
+        }
+
+        if let Some(remaining) = self.first_narthex_object(dir).await? {
+            debug!(
+                "Narthex artifact directory {dir} still holds {remaining}, left for a later GC pass"
+            );
+            return Ok(NarthexDirCleanup::Pending);
+        }
+        self.object_store.delete(dir).await.context(OpenDalSnafu)?;
+        Ok(NarthexDirCleanup::Removed)
+    }
+
+    /// Returns the path of one object still under `dir`, if any.
+    async fn first_narthex_object(&self, dir: &str) -> Result<Option<String>> {
+        let watched = dir.trim_end_matches('/');
+        let mut lister = match self.object_store.lister_with(dir).recursive(true).await {
+            Ok(lister) => lister,
+            // A directory that is already gone holds no object.
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context(OpenDalSnafu),
+        };
+        while let Some(entry) = lister.try_next().await.context(OpenDalSnafu)? {
+            // Filesystem listings include the directory itself.
+            if entry.metadata().is_dir() && entry.path().trim_end_matches('/') == watched {
+                continue;
+            }
+            return Ok(Some(entry.path().to_string()));
+        }
+        Ok(None)
     }
 
     pub(crate) async fn delete_ssts(
@@ -377,6 +423,26 @@ impl AccessLayer {
             .await
     }
 
+    /// Writes samples and their series index from one nonempty, sorted flat source.
+    /// Set `use_file_sequence` when the destination's admission sequence should
+    /// apply to every row, regardless of the input `__sequence` values.
+    /// On success the caller owns both artifacts and must publish them together.
+    pub async fn write_narthex_pair(
+        self: &Arc<Self>,
+        metadata: RegionMetadataRef,
+        source: FlatSource,
+        use_file_sequence: bool,
+    ) -> Result<(SstInfo, FileMeta)> {
+        write_narthex_pair(
+            self.object_store(),
+            &self.build_region_dir(metadata.region_id),
+            metadata,
+            source,
+            use_file_sequence,
+        )
+        .await
+    }
+
     /// Writes SSTs with explicit ownership and cooperative cancellation.
     pub(crate) async fn write_sst_with_context(
         &self,
@@ -403,36 +469,18 @@ impl AccessLayer {
         }
         let context = context.unwrap_or_default();
         if request.sst_write_format == FormatType::Narthex {
-            if context.limits.is_some() {
-                return crate::error::UnsupportedOperationSnafu {
-                    err_msg: "Narthex table compaction is unsupported",
-                }
-                .fail();
-            }
-            return crate::sst::narthex::write_samples(
-                self,
-                request,
-                context.guard,
-                context.cancellation,
-            )
-            .await;
+            return crate::sst::narthex::write_samples(self, request, context, false)
+                .await
+                .map(|(samples, _)| samples);
         }
-        let limits = context.limits;
+        let override_sequence = request.sequence_override();
         let guard = context.guard.clone();
         let cancellation = context.cancellation.clone();
         let op_type = request.op_type;
         let region_id = request.metadata.region_id;
         let region_metadata = request.metadata.clone();
         let cache_manager = request.cache_manager.clone();
-        let override_sequence = if request.preserve_row_sequence {
-            None
-        } else {
-            request.max_sequence
-        };
-
-        let sst_info = if let Some(write_cache) = cache_manager.write_cache()
-            && limits.is_none()
-        {
+        let sst_info = if let Some(write_cache) = cache_manager.write_cache() {
             // Write to the write cache.
             write_cache
                 .write_and_upload_sst_with_context(
@@ -450,17 +498,9 @@ impl AccessLayer {
                 )
                 .await?
         } else {
-            // The write cache does not enforce SstWriteLimits, so bounded writes
-            // bypass it.
             let store = self.object_store.clone();
             let path_provider = RegionFilePathFactory::new(self.table_dir.clone(), self.path_type);
             let puffin_factory = self.puffin_manager_factory.clone();
-            #[cfg(feature = "enterprise")]
-            let puffin_factory = if let Some(limits) = limits {
-                puffin_factory.with_upload_limits(limits.upload_limits)
-            } else {
-                puffin_factory
-            };
             let indexer_builder = IndexerBuilderImpl {
                 index_build_inputs: request.index_build_inputs,
                 build_type: request.op_type.into(),
@@ -489,20 +529,9 @@ impl AccessLayer {
             )
             .await
             .with_file_cleaner(cleaner)
-            .with_write_concurrency(if limits.is_some() {
-                1
-            } else {
-                crate::sst::DEFAULT_WRITE_CONCURRENCY
-            })
+            .with_write_concurrency(crate::sst::DEFAULT_WRITE_CONCURRENCY)
             .with_write_guard(guard)
-            .with_cancellation(cancellation)
-            .with_memory_limits(limits);
-            #[cfg(feature = "enterprise")]
-            let writer = if let Some(limits) = limits {
-                writer.with_upload_limits(limits.upload_limits)
-            } else {
-                writer
-            };
+            .with_cancellation(cancellation);
             let mut writer = writer;
             match request.sst_write_format {
                 FormatType::PrimaryKey => {
@@ -583,6 +612,29 @@ impl AccessLayer {
         Ok(sst_info)
     }
 
+    /// Uploads the complete sample parts before making their codec manifest available.
+    pub(crate) async fn put_narthex_part(
+        &self,
+        region: RegionId,
+        artifact: &NarthexBulkPart,
+        cache_manager: &CacheManagerRef,
+        preserve_existing: bool,
+    ) -> Result<()> {
+        let prefix = crate::sst::location::narthex_samples_dir(
+            &self.build_region_dir(region),
+            artifact.file_id(),
+        );
+        artifact
+            .upload(
+                &self.object_store,
+                &prefix,
+                region,
+                cache_manager.write_cache().map(Arc::as_ref),
+                preserve_existing,
+            )
+            .await
+    }
+
     /// Puts encoded SST bytes to the write cache (if enabled) and uploads it to the object store.
     ///
     /// Builds the SST's indexes from `data` into `sst_info.index_metadata` when
@@ -596,6 +648,7 @@ impl AccessLayer {
         cache_manager: &CacheManagerRef,
         write_buffer_size: ReadableSize,
         index_build_params: Option<EncodedSstIndexBuildParams>,
+        preserve_existing: bool,
         metrics: &mut Metrics,
     ) -> Result<()> {
         let region_file_id = RegionFileId::new(region_id, sst_info.file_id);
@@ -616,6 +669,7 @@ impl AccessLayer {
                     upload_request,
                     write_buffer_size,
                     index_build_params,
+                    preserve_existing,
                     metrics,
                 )
                 .await
@@ -717,6 +771,7 @@ pub struct SstWriteRequest {
     pub source: FlatSource,
     pub cache_manager: CacheManagerRef,
     /// Optional uniform row sequence for writes that do not preserve sequences.
+    /// The caller must supply a safe upper bound for the merged input source.
     /// Compaction and LastNonNull flushes pass `None` to retain input sequences.
     pub max_sequence: Option<SequenceNumber>,
     pub sst_write_format: FormatType,
@@ -729,6 +784,27 @@ pub struct SstWriteRequest {
     pub inverted_index_config: InvertedIndexConfig,
     pub fulltext_index_config: FulltextIndexConfig,
     pub bloom_filter_index_config: BloomFilterConfig,
+}
+
+impl SstWriteRequest {
+    /// Returns the requested uniform sequence when row sequences may be replaced.
+    pub(crate) fn sequence_override(&self) -> Option<SequenceNumber> {
+        if self.preserve_row_sequence {
+            None
+        } else {
+            self.max_sequence
+        }
+    }
+
+    /// Whether this write keeps the source rows' own `__sequence` values.
+    ///
+    /// A Narthex write bypasses the Parquet writer, and [`Self::sequence_override`]
+    /// replaces the source numbers, so neither keeps them. This states only what the
+    /// encoder does to the column; a caller that states `RowSequenceProvenance::Original`
+    /// must also prove the source numbers themselves.
+    pub(crate) fn keeps_source_row_sequences(&self) -> bool {
+        self.sst_write_format != FormatType::Narthex && self.sequence_override().is_none()
+    }
 }
 
 /// Index inputs for SST bytes that were encoded outside [ParquetWriter].
@@ -840,6 +916,11 @@ pub(crate) async fn new_fs_cache_store(root: &str) -> Result<ObjectStore> {
     // Preserve native filesystem prefixes such as Windows UNC shares.
     let atomic_write_dir = Path::new(root).join(ATOMIC_WRITE_DIR);
     clean_dir(&atomic_write_dir.to_string_lossy()).await?;
+
+    // A process can exit after the Narthex codec closes a part but before its upload.
+    let narthex_stage =
+        Path::new(root).join(crate::cache::write_cache::WriteCache::narthex_stage(""));
+    clean_dir(&narthex_stage.to_string_lossy()).await?;
 
     // Compatible code. Remove this after a major release.
     let old_atomic_temp_dir = join_dir(root, OLD_ATOMIC_WRITE_DIR);
@@ -1009,6 +1090,7 @@ mod tests {
                 &cache_manager,
                 ReadableSize(chunk_size as u64),
                 None,
+                false,
                 &mut Metrics::new(WriteType::Flush),
             )
             .await
@@ -1218,7 +1300,6 @@ mod tests {
                 SstWriteContext {
                     guard: Some(Arc::new(uncommitted.clone())),
                     cancellation: Some(cancellation),
-                    ..Default::default()
                 },
             )
             .await;

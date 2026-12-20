@@ -46,6 +46,26 @@ pub trait EventListener: Send + Sync {
     /// metadata.
     fn on_persist_backfilled_metadata_begin(&self, _region_id: RegionId) {}
 
+    /// Notifies the listener in the spawned save of the region's backfilled metadata, before it
+    /// takes the manifest lock.
+    async fn on_persist_backfilled_metadata_lock_begin(&self, _region_id: RegionId) {}
+
+    /// Notifies the listener after the worker handled a notification that the region became
+    /// writable, before it runs the region's deferred work.
+    fn on_region_became_writable(&self, _region_id: RegionId) {}
+
+    /// Notifies the listener when the worker starts the work due once the region is a writable
+    /// leader with its Leader lease.
+    async fn on_deferred_lease_work_begin(&self, _region_id: RegionId) {}
+
+    /// Notifies the listener when an index build request passed the worker's checks of the
+    /// region's state, before it reads the manifest.
+    async fn on_rebuild_index_admitted(&self, _region_id: RegionId) {}
+
+    /// Notifies the listener when the worker receives a notification that a save of the region's
+    /// backfilled metadata was deferred.
+    fn on_backfill_deferred(&self, _region_id: RegionId) {}
+
     /// Notifies the listener before a tail replay commits its result.
     async fn on_tail_commit_begin(&self, _region_id: RegionId) {}
 
@@ -57,6 +77,9 @@ pub trait EventListener: Send + Sync {
 
     /// Notifies the listener each time a tail replay checks for a Leader lease while it waits.
     fn on_tail_lease_check(&self, _region_id: RegionId) {}
+
+    /// Notifies the listener that a replay waits for a permit.
+    fn on_replay_permit_wait(&self, _region_id: RegionId) {}
 
     /// Notifies the listener before a tail replay that found a newer manifest waits to fence
     /// the region.
@@ -438,10 +461,16 @@ impl EventListener for NotifyRegionChangeResultListener {
 
 #[derive(Default)]
 pub struct NotifyEnterStagingResultListener {
+    begin: Notify,
     notify: Notify,
 }
 
 impl NotifyEnterStagingResultListener {
+    /// Waits until an enter staging result is held back.
+    pub async fn wait_begin(&self) {
+        self.begin.notified().await;
+    }
+
     /// Continue to sending enter staging result.
     pub fn wake_notify(&self) {
         self.notify.notify_one();
@@ -455,6 +484,7 @@ impl EventListener for NotifyEnterStagingResultListener {
             "Wait on notify to start notify enter staging result for region {}",
             region_id
         );
+        self.begin.notify_one();
         self.notify.notified().await;
         info!(
             "Continue to sending enter staging result for region {}",

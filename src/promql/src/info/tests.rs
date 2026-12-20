@@ -18,35 +18,14 @@ use std::sync::Arc;
 use datatypes::series::samples::{FieldSpec, SampleRef, Series, SeriesSchema};
 use datatypes::series::time::{EvalGrid, GridSpec};
 
+use crate::golden::blocks;
 use crate::grid_series::reference::{
     Labels, OwnedHistogram, Points, labels_of, metric_of, points_of, sparse_series,
 };
 use crate::grid_series::{GridSample, GridSeriesBuilder};
 use crate::histogram_eval::float_histogram::FloatHistogram;
-use crate::info::{InfoSelector, info};
+use crate::info::{InfoSelector, info_with_reservation};
 use crate::select::MatchOp;
-
-fn parse_labels(text: &str) -> Labels {
-    text.split(',')
-        .filter(|pair| *pair != "-")
-        .map(|pair| {
-            let (name, value) = pair.split_once('=').unwrap();
-            (name.to_string(), value.to_string())
-        })
-        .collect()
-}
-
-fn parse_points(text: &str) -> Points {
-    text.split_whitespace()
-        .map(|point| {
-            let (index, bits) = point.split_once(':').unwrap();
-            (
-                index.parse().unwrap(),
-                u64::from_str_radix(bits, 16).unwrap(),
-            )
-        })
-        .collect()
-}
 
 fn list(text: &str) -> Vec<&str> {
     text.split(';').filter(|item| *item != "-").collect()
@@ -69,40 +48,26 @@ fn name_matcher(text: &str) -> (MatchOp, Arc<str>) {
 /// `info` evaluated by the Prometheus v3.15.0 engine; see the header of `prometheus_cases.txt`.
 #[test]
 fn info_matches_prometheus() {
-    let (mut matched, mut failed) = (0, 0);
-    for case in include_str!("prometheus_cases.txt")
-        .split("end\n")
-        .filter(|case| case.contains("case "))
-    {
-        let lines: Vec<&str> = case.lines().filter(|line| !line.starts_with('#')).collect();
-        let spec: Vec<&str> = lines[0].split_whitespace().skip(1).collect();
+    let (mut answers, mut errors) = (0, 0);
+    for case in blocks(include_str!("prometheus_cases.txt")) {
+        let spec: Vec<&str> = case.header.split_whitespace().collect();
         let selector = InfoSelector {
             data_labels: list(spec[0]).into_iter().map(Arc::from).collect(),
             keep_unmatched: spec[1] == "true",
             name_matchers: list(spec[2]).into_iter().map(name_matcher).collect(),
         };
-        let points: u64 = lines[2].split_whitespace().nth(3).unwrap().parse().unwrap();
         let schema = Arc::new(SeriesSchema {
             fields: vec![FieldSpec {
                 name: Arc::from("value"),
             }]
             .into(),
-            eval_grid: Some(Arc::new(
-                EvalGrid::try_new(GridSpec::try_new(100_000, 10_000, points).unwrap()).unwrap(),
-            )),
+            eval_grid: Some(Arc::new(EvalGrid::try_new(case.grid).unwrap())),
         });
         let (mut base, mut infos) = (Vec::new(), Vec::new());
         let mut expected: BTreeMap<Labels, Points> = BTreeMap::new();
-        let mut error = None;
-        for line in &lines[3..] {
-            if let Some(message) = line.strip_prefix("error ") {
-                error = Some(message.to_string());
-                continue;
-            }
-            let (kind, rest) = line.split_once(' ').unwrap();
-            let (labels, values) = rest.split_once(" ;").unwrap();
-            let (labels, values) = (parse_labels(labels), parse_points(values));
-            match kind {
+        for line in &case.lines {
+            let (labels, values) = (line.labels(','), line.float_points());
+            match line.kind {
                 "base" => base.extend(sparse_series(&schema, &labels, &values)),
                 "info" => infos.extend(sparse_series(&schema, &labels, &values)),
                 "result" => {
@@ -111,7 +76,11 @@ fn info_matches_prometheus() {
                 other => panic!("unexpected line {other}"),
             }
         }
-        match (info(&schema, &base, &infos, &selector), error) {
+        let context = format!("{} ({})", case.expr.unwrap(), case.header);
+        match (
+            info_with_reservation(&schema, &base, &infos, &selector, &mut |_| Ok(())),
+            case.error,
+        ) {
             (Ok(actual), None) => {
                 let mut folded: BTreeMap<Labels, Points> = BTreeMap::new();
                 for series in &actual {
@@ -120,8 +89,8 @@ fn info_matches_prometheus() {
                         .or_default()
                         .extend(points_of(series));
                 }
-                assert_eq!(folded, expected, "{case}");
-                matched += 1;
+                assert_eq!(folded, expected, "{context}");
+                answers += 1;
             }
             (Err(actual), Some(expected)) => {
                 let class = |message: &str| {
@@ -133,16 +102,13 @@ fn info_matches_prometheus() {
                     .into_iter()
                     .find(|class| message.contains(class))
                 };
-                assert_eq!(class(&actual.to_string()), class(&expected), "{case}");
-                failed += 1;
+                assert_eq!(class(&actual.to_string()), class(expected), "{context}");
+                errors += 1;
             }
-            (actual, expected) => panic!("{case}\ngot {actual:?}, expected error {expected:?}"),
+            (actual, expected) => panic!("{context}\ngot {actual:?}, expected error {expected:?}"),
         }
     }
-    assert!(
-        matched > 200 && failed > 5,
-        "{matched} matched, {failed} failed"
-    );
+    assert_eq!((answers, errors), (54, 12));
 }
 
 fn grid_schema(fields: usize) -> Arc<SeriesSchema> {
@@ -211,11 +177,12 @@ fn results_with_one_label_set_merge_by_field() {
             row,
         )
     };
-    let merged = info(
+    let merged = info_with_reservation(
         &schema,
         &[enriched.clone(), labelled(vec![None, float(2.0)])],
         &[target_info()],
         &all_labels(),
+        &mut |_| Ok(()),
     )
     .unwrap();
     assert_eq!(merged.len(), 1);
@@ -229,11 +196,12 @@ fn results_with_one_label_set_merge_by_field() {
         .collect();
     assert_eq!(fields, [Some(1.0), Some(2.0)]);
 
-    let error = info(
+    let error = info_with_reservation(
         &schema,
         &[enriched, labelled(vec![float(3.0), None])],
         &[target_info()],
         &all_labels(),
+        &mut |_| Ok(()),
     )
     .unwrap_err();
     assert!(error.to_string().contains("same labelset"), "{error}");
@@ -273,11 +241,12 @@ fn a_base_series_without_samples_selects_no_info_series() {
             vec![Some(GridSample::Float(1.0))],
         )
     };
-    let result = info(
+    let result = info_with_reservation(
         &schema,
         &[kept, filtered],
         &[info_of("v1"), info_of("v2")],
         &all_labels(),
+        &mut |_| Ok(()),
     )
     .unwrap();
     assert_eq!(result.len(), 1);
@@ -300,7 +269,14 @@ fn histogram_base_samples_are_enriched() {
             FloatHistogram::try_from_view(&histogram.view()).unwrap(),
         )))],
     );
-    let output = info(&schema, &[base], &[target_info()], &all_labels()).unwrap();
+    let output = info_with_reservation(
+        &schema,
+        &[base],
+        &[target_info()],
+        &all_labels(),
+        &mut |_| Ok(()),
+    )
+    .unwrap();
     assert_eq!(output.len(), 1);
     assert_eq!(
         labels_of(&output[0].metric)

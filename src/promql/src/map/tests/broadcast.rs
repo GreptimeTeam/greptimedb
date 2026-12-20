@@ -307,7 +307,7 @@ fn time_varying_scalar_preflight_rejects_unsupported_data_even_outside_overlap()
     }
 }
 
-/// F: a vector–scalar operation between two sparse operands aligns by shared runs, not by
+/// A vector–scalar operation between two sparse operands aligns by shared runs, not by
 /// subtracting first positions, and reports the surviving positions as their own runs.
 ///
 /// Vector positions 1, 5 and 9; scalar positions 5 and 9. Only 5 and 9 are evaluated, and the
@@ -442,39 +442,11 @@ fn parameterized_math_matches_prometheus() {
 
     use crate::grid_series::reference::{Labels, Points, labels_of, points_of};
 
-    let parse = |line: &str| -> (Labels, Points) {
-        let (labels, points) = line.split_once(" ;").unwrap();
-        let labels = labels
-            .split(',')
-            .filter(|pair| *pair != "-")
-            .map(|pair| {
-                let (name, value) = pair.split_once('=').unwrap();
-                (name.to_string(), value.to_string())
-            })
-            .collect();
-        let points = points
-            .split_whitespace()
-            .map(|point| {
-                let (index, bits) = point.split_once(':').unwrap();
-                (
-                    index.parse().unwrap(),
-                    u64::from_str_radix(bits, 16).unwrap(),
-                )
-            })
-            .collect();
-        (labels, points)
-    };
     let mut checked = 0;
-    for case in include_str!("../scalar_parameter_cases.txt")
-        .split("end\n")
-        .filter(|case| case.contains("case "))
-    {
-        let lines: Vec<&str> = case.lines().filter(|line| !line.starts_with('#')).collect();
-        let name = lines[0].strip_prefix("case ").unwrap();
-        let points: u64 = lines[2].split_whitespace().nth(3).unwrap().parse().unwrap();
-        let grid = Arc::new(
-            EvalGrid::try_new(GridSpec::try_new(100_000, 10_000, points).unwrap()).unwrap(),
-        );
+    for case in crate::golden::blocks(include_str!("../scalar_parameter_cases.txt")) {
+        assert!(case.error.is_none(), "{}: expects no errors", case.header);
+        let name = case.header;
+        let grid = Arc::new(EvalGrid::try_new(case.grid).unwrap());
         let input_schema = Arc::new(SeriesSchema {
             fields: vec![FieldSpec {
                 name: "value".into(),
@@ -484,10 +456,9 @@ fn parameterized_math_matches_prometheus() {
         });
         let sparse_series = crate::grid_series::reference::sparse_series;
         let (mut inputs, mut parameters, mut expected) = (Vec::new(), Vec::new(), BTreeMap::new());
-        for line in &lines[3..] {
-            let (kind, rest) = line.split_once(' ').unwrap();
-            let (labels, values) = parse(rest);
-            match kind {
+        for line in &case.lines {
+            let (labels, values) = (line.labels(','), line.float_points());
+            match line.kind {
                 "series" => inputs.extend(sparse_series(&input_schema, &labels, &values)),
                 // A parameter is `scalar(p)`: unlabelled, with a value at every point.
                 "param" => parameters.push(
@@ -532,10 +503,15 @@ fn parameterized_math_matches_prometheus() {
                 })
                 .collect()
         };
-        assert_eq!(canonical(actual), canonical(expected), "{case}");
+        assert_eq!(
+            canonical(actual),
+            canonical(expected),
+            "{}",
+            case.expr.unwrap()
+        );
         checked += 1;
     }
-    assert!(checked >= 40, "{checked}");
+    assert_eq!(checked, 41);
 }
 
 /// Parameters are read at each point of the input, whether they cover the grid or not: a point
@@ -613,4 +589,127 @@ fn parameterized_math_skips_histogram_samples() {
     .unwrap()
     .unwrap();
     assert_eq!(run_floats(&output, 0), vec![((2, 1), vec![Some(1.5)])]);
+}
+
+/// `[sum, count, zero_count]` per histogram run, with the run's absolute start and length.
+type RunHistograms = Vec<((usize, usize), Vec<[f64; 3]>)>;
+
+fn run_histogram_totals(result: &Series, field: usize) -> RunHistograms {
+    let samples = &result.fields.as_slice()[field];
+    result
+        .time
+        .runs()
+        .map(|run| {
+            let values = (run.row..run.row + run.len)
+                .map(|row| match samples.sample(row) {
+                    SampleRef::Histogram(view) => [view.sum, view.count, view.zero_count],
+                    SampleRef::Missing => panic!("a histogram sample was answered as nothing"),
+                    SampleRef::Float(_) => panic!("a histogram sample was answered as a float"),
+                })
+                .collect();
+            ((run.position, run.len), values)
+        })
+        .collect()
+}
+
+/// A per-point scalar reaches histogram samples with the forms a constant scalar has; any other
+/// pairing drops the point and is reported instead of failing the query.
+#[test]
+fn dynamic_scalar_scales_histograms_and_drops_the_pairs_without_a_form() {
+    let schema = Arc::new(schema(&["histograms"]));
+    let histograms =
+        Samples::try_from_histogram(UInt32Array::from(vec![Some(0), Some(0)]), histogram_batch())
+            .unwrap();
+    let input = series(&schema, 2, vec![histograms]);
+    let scalar = scalar(&schema, 2, floats(&[Some(4.0), Some(4.0)]));
+    // The fixture's one histogram has a zero sum, so scaling shows in the count and the zero count.
+    let scaled = vec![((2, 2), vec![[0.0, 4.0, 4.0], [0.0, 4.0, 4.0]])];
+
+    for operand in [
+        ScalarSeriesOperand::Right(&scalar),
+        ScalarSeriesOperand::Left(&scalar),
+    ] {
+        let (output, dropped) =
+            map_arithmetic_series_with_histograms(&schema, &input, ArithmeticOp::Multiply, operand)
+                .unwrap();
+        assert!(!dropped, "a scaled histogram is not a dropped point");
+        assert_eq!(run_histogram_totals(&mapped(output), 0), scaled);
+    }
+
+    // `histogram / 4` divides it; `4 / histogram` has no form, so every point is dropped.
+    let (output, dropped) = map_arithmetic_series_with_histograms(
+        &schema,
+        &input,
+        ArithmeticOp::Divide,
+        ScalarSeriesOperand::Right(&scalar),
+    )
+    .unwrap();
+    assert!(!dropped);
+    assert_eq!(
+        run_histogram_totals(&mapped(output), 0),
+        vec![((2, 2), vec![[0.0, 0.25, 0.25], [0.0, 0.25, 0.25]])]
+    );
+    for op in [
+        ArithmeticOp::Divide,
+        ArithmeticOp::Add,
+        ArithmeticOp::Modulo,
+    ] {
+        let (output, dropped) = map_arithmetic_series_with_histograms(
+            &schema,
+            &input,
+            op,
+            ScalarSeriesOperand::Left(&scalar),
+        )
+        .unwrap();
+        assert!(dropped, "{op}: a histogram has no left-side form");
+        assert!(output.is_none(), "{op}: every point was dropped");
+    }
+}
+
+/// A mixed vector drops only the histogram points, and reports the drop.
+#[test]
+fn dynamic_scalar_drops_only_the_histogram_points_of_a_mixed_vector() {
+    let schema = Arc::new(schema(&["mixed"]));
+    let mixed = Samples::try_from_mixed(
+        Float64Array::from(vec![Some(2.0), None]),
+        HistogramSamples::try_new(UInt32Array::from(vec![None, Some(0)]), histogram_batch())
+            .unwrap(),
+    )
+    .unwrap();
+    let input = series(&schema, 2, vec![mixed]);
+    let scalar = scalar(&schema, 2, floats(&[Some(4.0), Some(4.0)]));
+    let (output, dropped) = map_arithmetic_series_with_histograms(
+        &schema,
+        &input,
+        ArithmeticOp::Add,
+        ScalarSeriesOperand::Right(&scalar),
+    )
+    .unwrap();
+    assert!(dropped, "the histogram point is dropped and reported");
+    // Only the float point is a row, so the run stops before the dropped one.
+    assert_eq!(
+        run_floats(&mapped(output), 0),
+        vec![((2, 1), vec![Some(6.0)])]
+    );
+}
+
+/// A float-only vector takes the kernel that already answered it, and reports no drop.
+#[test]
+fn dynamic_scalar_over_floats_reports_no_dropped_histogram() {
+    let schema = Arc::new(schema(&["value"]));
+    let input = series(&schema, 2, vec![floats(&[Some(3.0), None])]);
+    let scalar = scalar(&schema, 2, floats(&[Some(2.0), Some(2.0)]));
+    let (output, dropped) = map_arithmetic_series_with_histograms(
+        &schema,
+        &input,
+        ArithmeticOp::Divide,
+        ScalarSeriesOperand::Left(&scalar),
+    )
+    .unwrap();
+    assert!(!dropped);
+    // The second position holds a missing sample, which is not a row.
+    assert_eq!(
+        run_floats(&mapped(output), 0),
+        vec![((2, 1), vec![Some(2.0 / 3.0)])]
+    );
 }

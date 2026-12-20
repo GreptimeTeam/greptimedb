@@ -129,20 +129,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display(
-        "Column {} expect type: {:?}, actual: {:?}",
-        column_name,
-        expect,
-        actual,
-    ))]
-    ColumnTypeMismatch {
-        column_name: String,
-        expect: ConcreteDataType,
-        actual: ConcreteDataType,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Invalid database name: {}", name))]
     InvalidDatabaseName {
         name: String,
@@ -287,6 +273,14 @@ pub enum Error {
         location: Location,
     },
 
+    #[cfg(feature = "enterprise")]
+    #[snafu(display("Failed to set sketch index option"))]
+    SetSketchOption {
+        source: datatypes::error::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to set COMPRESSION option"))]
     SetCompressionOption {
         source: datatypes::error::Error,
@@ -378,7 +372,6 @@ impl ErrorExt for Error {
             | InvalidDatabaseName { .. }
             | InvalidDatabaseOption { .. }
             | InvalidDatabaseOptionValue { .. }
-            | ColumnTypeMismatch { .. }
             | InvalidTableName { .. }
             | InvalidFlowName { .. }
             | InvalidFlowQuery { .. }
@@ -403,6 +396,8 @@ impl ErrorExt for Error {
 
             PermissionDenied { .. } => StatusCode::PermissionDenied,
             SetFulltextOption { .. } | SetSkippingIndexOption { .. } => StatusCode::Unexpected,
+            #[cfg(feature = "enterprise")]
+            SetSketchOption { source, .. } => source.status_code(),
             SetCompressionOption { source, .. } => source.status_code(),
         }
     }

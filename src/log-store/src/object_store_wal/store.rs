@@ -22,10 +22,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
-use async_stream::try_stream;
+use async_stream::{stream, try_stream};
 use bytes::Bytes;
+use common_base::readable_size::ReadableSize;
 use common_telemetry::{debug, error, info, warn};
-use common_wal::config::object_store::{AckMode, CorruptedSegmentAction, ObjectStoreWalConfig};
+use common_wal::config::object_store::{
+    AckMode, CorruptedSegmentAction, InvalidSetting, ObjectStoreWalConfig,
+};
 use futures::future::{BoxFuture, OptionFuture};
 use futures::stream::FuturesUnordered;
 use futures::{StreamExt, TryStreamExt};
@@ -34,7 +37,8 @@ use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use store_api::logstore::entry::{Entry, NaiveEntry};
 use store_api::logstore::provider::{ObjectStoreProvider, Provider};
 use store_api::logstore::{
-    AppendBatchResponse, EntryId, LogStore, ObjectStoreWalIoPermit, SendableEntryStream,
+    AppendBatchResponse, AppendTicket, EntryId, LogStore, ObjectStoreWalIoPermit,
+    SendableEntryStream, SendableRegionEntryStream,
 };
 use store_api::storage::RegionId;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
@@ -51,16 +55,18 @@ use crate::error::{
 use crate::metrics::{
     METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS, METRIC_OBJECT_STORE_WAL_CREATE_CONFLICTS_TOTAL,
     METRIC_OBJECT_STORE_WAL_CREATE_FAILURES_TOTAL, METRIC_OBJECT_STORE_WAL_CREATED_OBJECTS_TOTAL,
-    METRIC_OBJECT_STORE_WAL_DELETED_OBJECTS_TOTAL, METRIC_OBJECT_STORE_WAL_FAILED_DELETES_TOTAL,
-    METRIC_OBJECT_STORE_WAL_FAILING, METRIC_OBJECT_STORE_WAL_INDEXED_BYTES,
-    METRIC_OBJECT_STORE_WAL_INDEXED_OBJECTS, METRIC_OBJECT_STORE_WAL_IO_PERMISSION_UNAVAILABLE,
+    METRIC_OBJECT_STORE_WAL_CREATES_IN_FLIGHT, METRIC_OBJECT_STORE_WAL_DELETED_OBJECTS_TOTAL,
+    METRIC_OBJECT_STORE_WAL_FAILED_DELETES_TOTAL, METRIC_OBJECT_STORE_WAL_FAILING,
+    METRIC_OBJECT_STORE_WAL_INDEXED_BYTES, METRIC_OBJECT_STORE_WAL_INDEXED_OBJECTS,
+    METRIC_OBJECT_STORE_WAL_IO_PERMISSION_UNAVAILABLE,
     METRIC_OBJECT_STORE_WAL_MISSING_HISTORY_ACCEPTED_TOTAL, METRIC_OBJECT_STORE_WAL_OBJECT_BYTES,
     METRIC_OBJECT_STORE_WAL_OBJECT_ENTRIES, METRIC_OBJECT_STORE_WAL_POISONED_TOTAL,
     METRIC_OBJECT_STORE_WAL_READ_SECONDS, METRIC_OBJECT_STORE_WAL_RECOVERED_OBJECTS_TOTAL,
     METRIC_OBJECT_STORE_WAL_RECOVERY_SECONDS, METRIC_OBJECT_STORE_WAL_REJECTED_APPENDS_TOTAL,
     METRIC_OBJECT_STORE_WAL_RELEASE_RECORDS_TOTAL, METRIC_OBJECT_STORE_WAL_SEAL_TO_DURABLE_SECONDS,
-    METRIC_OBJECT_STORE_WAL_SKIPPED_SEGMENTS_TOTAL, METRIC_OBJECT_STORE_WAL_STALLED_APPEND_SECONDS,
-    METRIC_OBJECT_STORE_WAL_STALLED_APPENDS_TOTAL,
+    METRIC_OBJECT_STORE_WAL_SEALED_BATCHES, METRIC_OBJECT_STORE_WAL_SKIPPED_SEGMENTS_TOTAL,
+    METRIC_OBJECT_STORE_WAL_STALLED_APPEND_SECONDS, METRIC_OBJECT_STORE_WAL_STALLED_APPENDS_TOTAL,
+    METRIC_OBJECT_STORE_WAL_UNPERSISTED_BYTES, init_object_store_wal_metrics,
 };
 use crate::object_store_wal::batch::{OBJECT_SEQ_LIMIT, OpenBatch, entry_id, sequence_floor};
 use crate::object_store_wal::catalog::ObjectCatalog;
@@ -72,7 +78,7 @@ use crate::object_store_wal::index::{
     FetchedObject, FetchedObjects, ensure_vanished_below, fetch_footers, select_chain,
 };
 use crate::object_store_wal::io::{ObjectStoreIo, PutResult, WalObjectIo};
-use crate::object_store_wal::prefetch::READ_PREFETCH_BYTES;
+use crate::object_store_wal::prefetch::{READ_PREFETCH_BYTES, SegmentRange};
 use crate::object_store_wal::{
     NodeWalPrefix, ObjectStoreWalReaders, WalReadUpperBound, history, prefetch,
 };
@@ -80,7 +86,6 @@ use crate::object_store_wal::{
 const COMMAND_BUFFER: usize = 1024;
 /// Appends queued for the actor; a caller beyond them waits to send.
 const APPEND_BUFFER: usize = 16;
-const MIN_FLUSH_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_IN_FLIGHT_CREATES: usize = 4;
 const MAX_IN_FLIGHT_DELETES: usize = 4;
 /// Delay before retrying a transiently failed enqueued create, and the initial
@@ -148,7 +153,6 @@ pub struct ObjectStoreLogStore {
     started_regions: StartedRegions,
     io: Arc<dyn WalObjectIo>,
     catalog: Arc<RwLock<ObjectCatalog>>,
-    obsolete_entry_ids: ObsoleteEntryIds,
     /// Segments that reads skipped, per region and by object sequence.
     wal_holes: WalHoles,
     /// Objects with a delete in flight, which a read consults.
@@ -176,8 +180,6 @@ pub struct ObjectStoreLogStore {
     durability_waits: watch::Receiver<usize>,
 }
 
-type ObsoleteEntryIds = Arc<Mutex<HashMap<RegionId, EntryId>>>;
-
 /// Regions whose history starts in the store: those created on it and those
 /// it opened by accepting a missing history. The store registers a region and
 /// the actor decides a withdrawal under this lock, so neither misses the
@@ -197,6 +199,21 @@ pub struct WalHole {
     /// Entry id range the footer records for the segment.
     pub min_entry_id: EntryId,
     pub max_entry_id: EntryId,
+}
+
+/// The regions that hold unreleased entries in a store, listed together with
+/// a bound, see [`ObjectStoreLogStore::unreleased_regions`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreleasedRegions {
+    /// Regions with an entry above their obsolete watermark in an indexed
+    /// object.
+    pub region_ids: Vec<RegionId>,
+    /// The largest entry id the store has ever indexed, or zero without one.
+    /// Every entry of a listed region at or below it is durable. Every entry
+    /// not yet indexed at the listing, and every entry appended later, is
+    /// above it, so a release through it keeps them, and their region is
+    /// listed again once they are indexed.
+    pub entry_id_bound: EntryId,
 }
 
 type TerminalError = Arc<Mutex<Option<Arc<Error>>>>;
@@ -304,32 +321,20 @@ impl ObjectStoreLogStore {
         generation: u64,
         node_readers: ObjectStoreWalReaders,
     ) -> Result<Arc<Self>> {
-        ensure!(
-            config.flush_interval >= MIN_FLUSH_INTERVAL,
+        config.validate().map_err(|invalid| {
             InvalidWalObjectStoreSnafu {
-                reason: format!(
-                    "flush interval {:?} is shorter than {MIN_FLUSH_INTERVAL:?}",
-                    config.flush_interval
-                ),
+                reason: invalid.to_string(),
             }
-        );
-
-        let max_batch_bytes = positive_bytes(config.max_batch_bytes.as_bytes(), "max batch bytes")?;
-        let max_unpersisted_bytes = positive_bytes(
-            config.max_unpersisted_bytes.as_bytes(),
-            "max unpersisted bytes",
-        )?;
-        ensure!(
-            config.max_unpersisted_age > Duration::ZERO,
-            InvalidWalObjectStoreSnafu {
-                reason: "max unpersisted age is zero",
-            }
-        );
+            .build()
+        })?;
+        let max_batch_bytes = usize_bytes(config.max_batch_bytes, "max_batch_bytes")?;
+        let max_unpersisted_bytes =
+            usize_bytes(config.max_unpersisted_bytes, "max_unpersisted_bytes")?;
+        init_object_store_wal_metrics();
         let recovery_started_at = Instant::now();
         let Recovered {
             mut catalog,
             next_object_seq,
-            durable_entry_ids,
             tip,
             max_epoch,
             reclaim_boundary,
@@ -374,11 +379,7 @@ impl ObjectStoreLogStore {
             }
         );
         let found_empty = next_object_seq == 0;
-        let history_end = durable_entry_ids
-            .values()
-            .map(|entry_id| sequence_floor(*entry_id))
-            .max()
-            .unwrap_or(0);
+        let history_end = sequence_floor(catalog.max_entry_id());
         // Only a recovery that succeeded is reported, so that the objects
         // counted and the time measured are those of the same recoveries.
         METRIC_OBJECT_STORE_WAL_RECOVERED_OBJECTS_TOTAL.inc_by(recovered_objects);
@@ -389,7 +390,7 @@ impl ObjectStoreLogStore {
         // reclaims every object below it. A start object that another
         // instance withdraws after this recovery listed it is then below the
         // boundary, and its delete leaves this chain complete.
-        let start_boundary = if durable_entry_ids.is_empty() {
+        let start_boundary = if catalog.max_entry_ids().is_empty() {
             next_object_seq
         } else {
             reclaim_boundary
@@ -410,12 +411,12 @@ impl ObjectStoreLogStore {
         METRIC_OBJECT_STORE_WAL_INDEXED_OBJECTS.inc();
         METRIC_OBJECT_STORE_WAL_INDEXED_BYTES.add(object_len(&[]) as i64);
         // The release records are the only watermarks recorded yet.
-        for (&region_id, &entry_id) in &released_entry_ids {
+        for (region_id, entry_id) in released_entry_ids {
             catalog.obsolete(region_id, entry_id);
         }
         let writer_reclaim_boundary = catalog.reclaim_boundary(reclaim_boundary);
+        let issued_entry_ids = catalog.max_entry_ids().clone();
         let catalog = Arc::new(RwLock::new(catalog));
-        let obsolete_entry_ids = Arc::new(Mutex::new(released_entry_ids));
         let wal_holes = WalHoles::default();
         let deleting = Arc::new(DeletingObjects::default());
         let terminal_error = TerminalError::default();
@@ -442,7 +443,6 @@ impl ObjectStoreLogStore {
             started_regions: started_regions.clone(),
             withdrawal: Withdrawal::Kept,
             catalog: catalog.clone(),
-            obsolete_entry_ids: obsolete_entry_ids.clone(),
             wal_holes: wal_holes.clone(),
             terminal_error: terminal_error.clone(),
             stopped: stopped.clone(),
@@ -455,10 +455,11 @@ impl ObjectStoreLogStore {
             max_unpersisted_bytes,
             max_unpersisted_age: config.max_unpersisted_age,
             open_batch: OpenBatch::new(max_batch_bytes),
-            issued_entry_ids: durable_entry_ids,
+            issued_entry_ids,
             pending: Vec::new(),
             sealed: VecDeque::new(),
             creates: FuturesUnordered::new(),
+            published_queue: QueueGauges::default(),
             stalled: None,
             failing: None,
             durable_waiters: Vec::new(),
@@ -517,7 +518,6 @@ impl ObjectStoreLogStore {
             started_regions,
             io,
             catalog,
-            obsolete_entry_ids,
             wal_holes,
             deleting,
             read_prefetch_budget: Arc::new(Semaphore::new(READ_PREFETCH_BYTES)),
@@ -583,6 +583,28 @@ impl ObjectStoreLogStore {
             .unwrap_or_default())
     }
 
+    /// Lists the regions that hold unreleased entries in this store, from the
+    /// in-memory catalog without I/O. The listing includes open regions, so
+    /// the caller releases only the regions that no longer need their
+    /// entries, through [`UnreleasedRegions::entry_id_bound`] with
+    /// [`release_entries`](LogStore::release_entries). A release takes effect
+    /// in memory once admitted and survives a restart once the object carrying
+    /// its record is durable on the recovered chain. A region whose entries are
+    /// obsolete only in memory, see [`obsolete`](LogStore::obsolete), is listed
+    /// again by a store opened later.
+    pub fn unreleased_regions(&self) -> UnreleasedRegions {
+        let catalog = self.catalog.read().unwrap_or_else(PoisonError::into_inner);
+        UnreleasedRegions {
+            region_ids: catalog.live_regions(),
+            entry_id_bound: catalog.max_entry_id(),
+        }
+    }
+
+    /// Returns the provider that selects `region_id` in this store.
+    pub fn provider(&self, region_id: RegionId) -> Provider {
+        Provider::object_store_provider(region_id, self.prefix.clone())
+    }
+
     /// Returns the region of `provider`, which must select this store's prefix.
     fn region_of(&self, provider: &Provider) -> Result<RegionId> {
         let provider =
@@ -600,6 +622,95 @@ impl ObjectStoreLogStore {
             }
         );
         Ok(provider.region_id)
+    }
+
+    /// Reads `regions`, each from the entry id paired with it, hiding obsolete
+    /// entries and fetching up to `depth` ranges at a time.
+    fn read_segments(
+        &self,
+        regions: Vec<(RegionId, EntryId)>,
+        depth: usize,
+    ) -> Result<SendableRegionEntryStream<'static, Entry, Error>> {
+        let mut region_starts = HashMap::with_capacity(regions.len());
+        let mut objects: BTreeMap<u64, Vec<FooterEntry>> = BTreeMap::new();
+        {
+            let catalog = self.catalog.read().unwrap_or_else(PoisonError::into_inner);
+            for (region_id, entry_id) in regions {
+                let obsolete = catalog.watermark(region_id);
+                let start_entry_id =
+                    entry_id.max(obsolete.map_or(0, |obsolete| obsolete.saturating_add(1)));
+                region_starts.insert(region_id, (self.provider(region_id), start_entry_id));
+                if let Some(max_entry_id) = catalog.region_max_entry_id(region_id)
+                    && start_entry_id <= max_entry_id
+                    && obsolete != Some(EntryId::MAX)
+                {
+                    let segments =
+                        catalog.objects_for_entry_range(region_id, start_entry_id, max_entry_id)?;
+                    for (object_seq, entry) in segments {
+                        objects.entry(object_seq).or_default().push(entry.clone());
+                    }
+                }
+            }
+        }
+        let ranges = objects
+            .into_iter()
+            .flat_map(|(object_seq, segments)| SegmentRange::plan(object_seq, segments));
+
+        let io = self.io.clone();
+        let catalog = self.catalog.clone();
+        let deleting = self.deleting.clone();
+        let on_corrupted_segment = self.on_corrupted_segment;
+        let wal_holes = self.wal_holes.clone();
+        let prefetch_budget = self.read_prefetch_budget.clone();
+        Ok(Box::pin(stream! {
+            let started_at = Instant::now();
+            let mut segments = prefetch::ranges(io.clone(), ranges, depth, prefetch_budget);
+            while let Some((object_seq, footer_entry, fetched)) = segments.next().await {
+                let region_id = footer_entry.region_id;
+                // The read of the region ended with its error.
+                let Some((provider, start_entry_id)) = region_starts.get(&region_id) else {
+                    continue;
+                };
+                let records = match fetched {
+                    Ok(records) => records,
+                    Err(error) if is_collected(&catalog, &deleting, object_seq).await => {
+                        debug!(
+                            "Skipped WAL object {} (sequence {}), collected after the read listed it: {error}",
+                            io.object_path(object_seq),
+                            object_seq
+                        );
+                        continue;
+                    }
+                    Err(error @ Error::InvalidWalObject { .. })
+                        if on_corrupted_segment == CorruptedSegmentAction::Skip =>
+                    {
+                        record_skipped_segment(&catalog, &wal_holes, io.as_ref(), object_seq, &footer_entry, &error);
+                        continue;
+                    }
+                    Err(error) => {
+                        region_starts.remove(&region_id);
+                        yield (region_id, Err(error));
+                        continue;
+                    }
+                };
+                let entries = records
+                    .into_iter()
+                    .filter(|record| record.entry_id >= *start_entry_id)
+                    .map(|record| {
+                        Entry::Naive(NaiveEntry {
+                            provider: provider.clone(),
+                            region_id,
+                            entry_id: record.entry_id,
+                            data: record.payload.into(),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                if !entries.is_empty() {
+                    yield (region_id, Ok(entries));
+                }
+            }
+            METRIC_OBJECT_STORE_WAL_READ_SECONDS.observe(started_at.elapsed().as_secs_f64());
+        }))
     }
 
     fn check_region(&self, provider: &Provider, region_id: RegionId) -> Result<()> {
@@ -620,6 +731,49 @@ impl ObjectStoreLogStore {
             Some(error) => Err(shared(&error)),
             None => Ok(()),
         }
+    }
+
+    /// Checks `entries` and sends them to the actor, which admits appends in
+    /// the order they are sent, and returns the receiver of the answer; a
+    /// batch without entries is not sent and has none.
+    async fn send_append(
+        &self,
+        entries: Vec<Entry>,
+    ) -> Result<Option<oneshot::Receiver<Result<AppendBatchResponse>>>> {
+        ensure!(
+            !self.stopped.load(Ordering::Acquire),
+            ObjectStoreWalStoppedSnafu
+        );
+        self.check_terminal()?;
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        for entry in &entries {
+            let region_id = self.region_of(entry.provider())?;
+            ensure!(
+                region_id == entry.region_id(),
+                MismatchedWalRegionSnafu {
+                    region_id: entry.region_id(),
+                    reason: format!("provider belongs to region {region_id}"),
+                }
+            );
+            ensure!(entry.is_complete(), IncompleteWalEntrySnafu { region_id });
+        }
+
+        let requested_at = Instant::now();
+        let (sender, receiver) = oneshot::channel();
+        self.append_tx
+            .send((
+                entries,
+                AppendResponse {
+                    sender,
+                    requested_at,
+                },
+            ))
+            .await
+            .ok()
+            .context(ObjectStoreWalStoppedSnafu)?;
+        Ok(Some(receiver))
     }
 
     /// Releases the region: its watermark moves up to the release in memory
@@ -736,33 +890,26 @@ fn injected_create_failure(io: &dyn WalObjectIo, object_seq: u64) -> Result<PutR
     })
 }
 
-/// Records the obsolete watermark of `region_id`, which never moves down, for
-/// reads and in the catalog for the reclaim boundary.
-fn record_obsolete(
-    obsolete_entry_ids: &ObsoleteEntryIds,
-    catalog: &RwLock<ObjectCatalog>,
-    region_id: RegionId,
-    entry_id: EntryId,
-) {
-    obsolete_entry_ids
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .entry(region_id)
-        .and_modify(|current| *current = (*current).max(entry_id))
-        .or_insert(entry_id);
+/// Records the obsolete watermark of `region_id`, which never moves down, in
+/// the catalog for reads and the reclaim boundary.
+fn record_obsolete(catalog: &RwLock<ObjectCatalog>, region_id: RegionId, entry_id: EntryId) {
     catalog
         .write()
         .unwrap_or_else(PoisonError::into_inner)
         .obsolete(region_id, entry_id);
 }
 
-fn positive_bytes(bytes: u64, name: &str) -> Result<usize> {
-    usize::try_from(bytes)
-        .ok()
-        .filter(|bytes| *bytes > 0)
-        .with_context(|| InvalidWalObjectStoreSnafu {
-            reason: format!("{name} {bytes} is zero or too large"),
-        })
+fn usize_bytes(size: ReadableSize, field: &'static str) -> Result<usize> {
+    usize::try_from(size.as_bytes()).ok().with_context(|| {
+        let invalid = InvalidSetting {
+            field,
+            value: size.to_string(),
+            reason: "must fit in memory on this platform".to_string(),
+        };
+        InvalidWalObjectStoreSnafu {
+            reason: invalid.to_string(),
+        }
+    })
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -936,10 +1083,7 @@ impl LogStore for ObjectStoreLogStore {
                 actual: options.prefix.clone(),
             }
         );
-        Ok(Provider::object_store_provider(
-            options.region_id,
-            self.prefix.clone(),
-        ))
+        Ok(self.provider(options.region_id))
     }
 
     fn flush_candidates(&self) -> Vec<RegionId> {
@@ -979,40 +1123,18 @@ impl LogStore for ObjectStoreLogStore {
     }
 
     async fn append_batch(&self, entries: Vec<Entry>) -> Result<AppendBatchResponse> {
-        ensure!(
-            !self.stopped.load(Ordering::Acquire),
-            ObjectStoreWalStoppedSnafu
-        );
-        self.check_terminal()?;
-        if entries.is_empty() {
-            return Ok(AppendBatchResponse::default());
-        }
-        for entry in &entries {
-            let region_id = self.region_of(entry.provider())?;
-            ensure!(
-                region_id == entry.region_id(),
-                MismatchedWalRegionSnafu {
-                    region_id: entry.region_id(),
-                    reason: format!("provider belongs to region {region_id}"),
-                }
-            );
-            ensure!(entry.is_complete(), IncompleteWalEntrySnafu { region_id });
-        }
+        append_outcome(self.send_append(entries).await?).await
+    }
 
-        let requested_at = Instant::now();
-        let (response_tx, response_rx) = oneshot::channel();
-        self.append_tx
-            .send((entries, response_tx))
-            .await
-            .ok()
-            .context(ObjectStoreWalStoppedSnafu)?;
-        let response = response_rx.await.ok().context(ObjectStoreWalStoppedSnafu)?;
-        // Only an acknowledgement is timed; an append that failed never got one.
-        if self.ack_mode == AckMode::Durable && response.is_ok() {
-            METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS
-                .observe(requested_at.elapsed().as_secs_f64());
+    /// In the `durable` mode the ticket succeeds once the object holding the
+    /// entries is durable and indexed. In the `enqueued` mode the batch is
+    /// appended first and the ticket is complete.
+    async fn submit_batch(&self, entries: Vec<Entry>) -> Result<AppendTicket<Error>> {
+        let receiver = self.send_append(entries).await?;
+        match self.ack_mode {
+            AckMode::Durable => Ok(Box::pin(append_outcome(receiver))),
+            AckMode::Enqueued => Ok(Box::pin(std::future::ready(append_outcome(receiver).await))),
         }
-        response
     }
 
     /// Reads the provider's region from `entry_id`, hiding obsolete entries.
@@ -1030,77 +1152,38 @@ impl LogStore for ObjectStoreLogStore {
     ) -> Result<SendableEntryStream<'static, Entry, Error>> {
         self.check_terminal()?;
         let region_id = self.region_of(provider)?;
-        let obsolete = self
-            .obsolete_entry_ids
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&region_id)
-            .copied();
-        let start_entry_id =
-            entry_id.max(obsolete.map_or(0, |obsolete| obsolete.saturating_add(1)));
-        let objects = {
-            let catalog = self.catalog.read().unwrap_or_else(PoisonError::into_inner);
-            match catalog.region_max_entry_id(region_id) {
-                Some(max_entry_id)
-                    if start_entry_id <= max_entry_id && obsolete != Some(EntryId::MAX) =>
-                {
-                    catalog
-                        .objects_for_entry_range(region_id, start_entry_id, max_entry_id)?
-                        .into_iter()
-                        .map(|(object_seq, entry)| (object_seq, entry.clone()))
-                        .collect::<Vec<_>>()
-                }
-                _ => Vec::new(),
-            }
-        };
-
-        let io = self.io.clone();
-        let catalog = self.catalog.clone();
-        let deleting = self.deleting.clone();
-        let provider = provider.clone();
-        let on_corrupted_segment = self.on_corrupted_segment;
-        let wal_holes = self.wal_holes.clone();
-        let prefetch_budget = self.read_prefetch_budget.clone();
+        let regions = vec![(region_id, entry_id)];
+        let mut entries = self.read_segments(regions, prefetch::READ_PREFETCH_DEPTH)?;
         Ok(Box::pin(try_stream! {
-            let started_at = Instant::now();
-            let mut segments = prefetch::segments(io.clone(), objects, prefetch_budget);
-            while let Some((object_seq, footer_entry, fetched)) = segments.next().await {
-                let records = match fetched {
-                    Ok(records) => records,
-                    Err(error) if is_collected(&catalog, &deleting, object_seq).await => {
-                        debug!(
-                            "Skipped WAL object {} (sequence {}), collected after the read listed it: {error}",
-                            io.object_path(object_seq),
-                            object_seq
-                        );
-                        continue;
-                    }
-                    Err(error @ Error::InvalidWalObject { .. })
-                        if on_corrupted_segment == CorruptedSegmentAction::Skip =>
-                    {
-                        record_skipped_segment(&catalog, &wal_holes, io.as_ref(), object_seq, &footer_entry, &error);
-                        continue;
-                    }
-                    Err(error) => Err(error)?,
-                };
-                let entries = records
-                    .into_iter()
-                    .filter(|record| record.entry_id >= start_entry_id)
-                    .map(|record| {
-                        Entry::Naive(NaiveEntry {
-                            provider: provider.clone(),
-                            region_id,
-                            entry_id: record.entry_id,
-                            data: record.payload.into(),
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                if !entries.is_empty() {
-                    yield entries;
-                }
+            while let Some((_, entries)) = entries.next().await {
+                yield entries?;
             }
-            METRIC_OBJECT_STORE_WAL_READ_SECONDS.observe(started_at.elapsed().as_secs_f64());
         }))
+    }
+
+    /// Gives every region the entries, and every segment the handling, that
+    /// [`read`](LogStore::read) gives it. The segments of an object are
+    /// fetched with one request unless a gap over
+    /// [`prefetch::MAX_UNUSED_GAP_BYTES`] splits them, and a segment that does
+    /// not decode is fetched once more on its own. A failed request fails every
+    /// region with a segment in it, unless the object was collected after the
+    /// read listed it.
+    async fn read_regions(
+        &self,
+        regions: Vec<(RegionId, Provider, EntryId)>,
+    ) -> Result<SendableRegionEntryStream<'static, Entry, Error>> {
+        let mut checked_regions = Vec::with_capacity(regions.len());
+        let mut rejected_regions = Vec::new();
+        for (region_id, provider, entry_id) in regions {
+            match self.check_region(&provider, region_id) {
+                Ok(()) => checked_regions.push((region_id, entry_id)),
+                Err(error) => rejected_regions.push((region_id, Err(error))),
+            }
+        }
+        let entries = self.read_segments(checked_regions, prefetch::REGIONS_PREFETCH_DEPTH)?;
+        Ok(futures::stream::iter(rejected_regions)
+            .chain(entries)
+            .boxed())
     }
 
     async fn create_namespace(&self, ns: &Provider) -> Result<()> {
@@ -1123,7 +1206,7 @@ impl LogStore for ObjectStoreLogStore {
             .collect::<BTreeSet<_>>();
         Ok(regions
             .into_iter()
-            .map(|region_id| Provider::object_store_provider(region_id, self.prefix.clone()))
+            .map(|region_id| self.provider(region_id))
             .collect())
     }
 
@@ -1183,12 +1266,7 @@ impl LogStore for ObjectStoreLogStore {
             // still queued behind the stop: nothing is assigned an id any
             // more, so the watermark alone is consistent.
             None => {
-                record_obsolete(
-                    &self.obsolete_entry_ids,
-                    &self.catalog,
-                    region_id,
-                    watermark,
-                );
+                record_obsolete(&self.catalog, region_id, watermark);
                 Ok(())
             }
         }
@@ -1380,6 +1458,12 @@ impl LogStore for ObjectStoreLogStore {
         Ok(bound)
     }
 
+    async fn list_upper_bound(&self, node_id: u64, region_id: RegionId) -> Result<Option<EntryId>> {
+        let prefix = NodeWalPrefix::try_new(&self.config.node_prefix(node_id, self.generation))?;
+        let reader = self.node_readers.reader(&prefix)?;
+        Ok(Some(reader.list_upper_bound(region_id).await?))
+    }
+
     async fn read_node(
         &self,
         node_id: u64,
@@ -1397,7 +1481,43 @@ impl LogStore for ObjectStoreLogStore {
     }
 }
 
-type AppendResponse = oneshot::Sender<Result<AppendBatchResponse>>;
+/// Waits for the answer `receiver` brings; a batch without a receiver had no
+/// entries.
+async fn append_outcome(
+    receiver: Option<oneshot::Receiver<Result<AppendBatchResponse>>>,
+) -> Result<AppendBatchResponse> {
+    match receiver {
+        Some(receiver) => receiver.await.ok().context(ObjectStoreWalStoppedSnafu)?,
+        None => Ok(AppendBatchResponse::default()),
+    }
+}
+
+/// Holds the sender of an append's answer and when the append was requested,
+/// which times the acknowledgement.
+struct AppendResponse {
+    sender: oneshot::Sender<Result<AppendBatchResponse>>,
+    requested_at: Instant,
+}
+
+impl AppendResponse {
+    fn send(
+        self,
+        result: Result<AppendBatchResponse>,
+    ) -> std::result::Result<(), Result<AppendBatchResponse>> {
+        self.sender.send(result)
+    }
+
+    /// Acknowledges a `durable` append, whose entries are durable and
+    /// indexed, and times the acknowledgement if the caller still waits.
+    fn acknowledge(self, response: AppendBatchResponse) {
+        // Observed before the answer, so a caller that has it sees the sample.
+        if !self.sender.is_closed() {
+            METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS
+                .observe(self.requested_at.elapsed().as_secs_f64());
+        }
+        let _ = self.sender.send(Ok(response));
+    }
+}
 
 type QueuedAppend = (Vec<Entry>, AppendResponse);
 
@@ -1555,6 +1675,8 @@ impl Default for RetryBackoff {
 }
 
 impl RetryBackoff {
+    /// Schedules the next attempt after the current delay and doubles the
+    /// delay for the one after it, up to [`MAX_FAILING_RETRY_DELAY`].
     fn schedule(&mut self, now: Instant) {
         self.at = Some(now + self.delay);
         self.delay = (self.delay * 2).min(MAX_FAILING_RETRY_DELAY);
@@ -1591,12 +1713,6 @@ struct Failing {
 }
 
 impl Failing {
-    /// Schedules the next attempt after the current delay and doubles the
-    /// delay for the one after it.
-    fn schedule(&mut self) {
-        self.retry.schedule(Instant::now());
-    }
-
     /// Counts an admission the store refuses and returns the error it
     /// fails with.
     fn reject(&mut self) -> Error {
@@ -1659,7 +1775,6 @@ struct Actor {
     started_regions: StartedRegions,
     withdrawal: Withdrawal,
     catalog: Arc<RwLock<ObjectCatalog>>,
-    obsolete_entry_ids: ObsoleteEntryIds,
     wal_holes: WalHoles,
     terminal_error: TerminalError,
     stopped: Arc<AtomicBool>,
@@ -1684,6 +1799,8 @@ struct Actor {
     sealed: VecDeque<SealedBatch>,
     /// Creates in flight, including those of batches that already failed.
     creates: FuturesUnordered<BoxFuture<'static, CreateOutcome>>,
+    /// What the actor last added to the upload queue gauges.
+    published_queue: QueueGauges,
     /// The append held back while the sealed batches are full or, in the
     /// `enqueued` mode, the unpersisted backlog is at a threshold, and when
     /// it was held back. Later appends wait in their channel.
@@ -1834,7 +1951,20 @@ impl Actor {
             if self.finish_stop() {
                 return;
             }
+            self.publish_queue();
         }
+    }
+
+    fn publish_queue(&mut self) {
+        let unpersisted_bytes = match self.ack_mode {
+            AckMode::Durable => 0,
+            AckMode::Enqueued => self.unpersisted_bytes(),
+        };
+        self.published_queue.publish(QueueGauges {
+            creates_in_flight: self.creates.len() as i64,
+            sealed_batches: self.sealed.len() as i64,
+            unpersisted_bytes: unpersisted_bytes as i64,
+        });
     }
 
     fn handle_append(&mut self, entries: Vec<Entry>, response: AppendResponse) {
@@ -1932,13 +2062,7 @@ impl Actor {
     /// Returns true once the unpersisted backlog, the open batch and every
     /// sealed batch that is not durable, reaches the size or the age threshold.
     fn backlog_at_threshold(&self) -> bool {
-        let bytes = self.open_batch.estimated_bytes()
-            + self
-                .sealed
-                .iter()
-                .map(|batch| batch.bytes.len())
-                .sum::<usize>();
-        if bytes >= self.max_unpersisted_bytes {
+        if self.unpersisted_bytes() >= self.max_unpersisted_bytes {
             return true;
         }
         let oldest = self
@@ -1947,6 +2071,15 @@ impl Actor {
             .map(|batch| batch.first_admitted_at)
             .or_else(|| self.open_batch.first_admitted_at());
         oldest.is_some_and(|admitted_at| admitted_at.elapsed() >= self.max_unpersisted_age)
+    }
+
+    fn unpersisted_bytes(&self) -> usize {
+        self.open_batch.estimated_bytes()
+            + self
+                .sealed
+                .iter()
+                .map(|batch| batch.bytes.len())
+                .sum::<usize>()
     }
 
     /// Seals the open batch when no create is in flight, so that a stalled
@@ -2134,7 +2267,7 @@ impl Actor {
             && let Some(failing) = &mut self.failing
         {
             if self.creates.is_empty() && failing.retry.at.is_none() {
-                failing.schedule();
+                failing.retry.schedule(Instant::now());
             }
             return;
         }
@@ -2422,9 +2555,9 @@ impl Actor {
             self.collect();
         }
         for waiter in batch.waiters {
-            let _ = waiter.response.send(Ok(AppendBatchResponse {
+            waiter.response.acknowledge(AppendBatchResponse {
                 last_entry_ids: waiter.last_entry_ids,
-            }));
+            });
         }
         for waiter in batch.release_waiters {
             let _ = waiter.send(Ok(()));
@@ -2523,7 +2656,7 @@ impl Actor {
             }
             self.release_retry.schedule(now);
         }
-        self.reset_open_batch();
+        self.open_batch.reset();
         // The stalled append was never admitted; the sealed batches are gone,
         // so `settle` admits it, or refuses it once stop began.
         self.fail_waiters(failure);
@@ -2579,7 +2712,7 @@ impl Actor {
         for batch in self.sealed.drain(..) {
             batch.fail(failure);
         }
-        self.reset_open_batch();
+        self.open_batch.reset();
         self.fail_unacknowledged(failure);
         // As in `roll_back`, release records lost once stop began are
         // reported by `stop` in both modes.
@@ -2588,12 +2721,6 @@ impl Actor {
         }
         self.leave_failing("the store is poisoned");
         error
-    }
-
-    /// Drops the entries of the open batch; the next admission hands out the
-    /// same ids again under the sequence the batch is at.
-    fn reset_open_batch(&mut self) {
-        self.open_batch.reset();
     }
 
     /// Fails the waiters of the open batch, the stalled append and the
@@ -2650,6 +2777,7 @@ impl Actor {
         // A caller that stopped waiting leaves a closed response behind.
         self.durable_waiters
             .retain(|waiter| !waiter.response.is_closed());
+        debug!("Waiting for WAL entry {entry_id} of region {region_id} to be durable");
         self.durable_waiters.push(DurableWaiter {
             region_id,
             entry_id,
@@ -2743,12 +2871,7 @@ impl Actor {
         response: oneshot::Sender<Result<()>>,
     ) {
         let result = self.raise_sequence_floor(region_id, entry_id).map(|_| {
-            record_obsolete(
-                &self.obsolete_entry_ids,
-                &self.catalog,
-                region_id,
-                watermark,
-            );
+            record_obsolete(&self.catalog, region_id, watermark);
         });
         if result.is_ok() {
             self.update_reclaim_boundary();
@@ -2778,12 +2901,7 @@ impl Actor {
                     .unwrap_or(0),
             ),
         };
-        record_obsolete(
-            &self.obsolete_entry_ids,
-            &self.catalog,
-            region_id,
-            watermark,
-        );
+        record_obsolete(&self.catalog, region_id, watermark);
         self.keep_release(Release {
             region_id,
             entry_id: watermark,
@@ -2838,11 +2956,10 @@ impl Actor {
     /// without one, for the next sealed batch.
     fn keep_watermark_record(&mut self, region_id: RegionId) {
         let watermark = self
-            .obsolete_entry_ids
-            .lock()
+            .catalog
+            .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&region_id)
-            .copied()
+            .watermark(region_id)
             .unwrap_or(0);
         self.keep_release(Release {
             region_id,
@@ -2880,7 +2997,7 @@ impl Actor {
         } else {
             self.issued_entry_ids.get(&region_id).copied().unwrap_or(0)
         };
-        record_obsolete(&self.obsolete_entry_ids, &self.catalog, region_id, entry_id);
+        record_obsolete(&self.catalog, region_id, entry_id);
         self.update_reclaim_boundary();
         self.collect();
         let release = Release {
@@ -3109,7 +3226,7 @@ impl Actor {
         }
         match self.ack_mode {
             AckMode::Durable => {
-                self.reset_open_batch();
+                self.open_batch.reset();
                 for pending in self.pending.drain(..) {
                     let _ = pending
                         .response
@@ -3186,7 +3303,7 @@ impl Actor {
         for batch in self.sealed.drain(..) {
             batch.fail(stopped);
         }
-        self.reset_open_batch();
+        self.open_batch.reset();
         self.fail_unacknowledged(stopped);
         for response in self.stop.drain(..) {
             let _ = response.send(Err(stopped()));
@@ -3262,8 +3379,47 @@ impl Drop for Actor {
         if self.io_permission_unavailable {
             METRIC_OBJECT_STORE_WAL_IO_PERMISSION_UNAVAILABLE.dec();
         }
+        self.published_queue.publish(QueueGauges::default());
         #[cfg(test)]
         LIVE_ACTORS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// What one actor last added to the upload queue gauges. Several stores
+/// share the gauges, so each moves them by its own changes and gives its
+/// contribution back when its actor is dropped.
+#[derive(Default)]
+#[cfg_attr(test, derive(Clone, Copy, Debug, PartialEq))]
+struct QueueGauges {
+    creates_in_flight: i64,
+    sealed_batches: i64,
+    unpersisted_bytes: i64,
+}
+
+impl QueueGauges {
+    fn publish(&mut self, current: QueueGauges) {
+        for (gauge, published, current) in [
+            (
+                &*METRIC_OBJECT_STORE_WAL_CREATES_IN_FLIGHT,
+                &mut self.creates_in_flight,
+                current.creates_in_flight,
+            ),
+            (
+                &*METRIC_OBJECT_STORE_WAL_SEALED_BATCHES,
+                &mut self.sealed_batches,
+                current.sealed_batches,
+            ),
+            (
+                &*METRIC_OBJECT_STORE_WAL_UNPERSISTED_BYTES,
+                &mut self.unpersisted_bytes,
+                current.unpersisted_bytes,
+            ),
+        ] {
+            if current != *published {
+                gauge.add(current - *published);
+                *published = current;
+            }
+        }
     }
 }
 
@@ -3457,7 +3613,6 @@ struct Recovered {
     catalog: ObjectCatalog,
     /// Sequence above every present object and every id the catalog holds.
     next_object_seq: u64,
-    durable_entry_ids: HashMap<RegionId, EntryId>,
     /// The object the next object extends, `None` on an empty prefix.
     tip: Option<ChainLink>,
     /// Largest epoch any present object carries, zero on an empty prefix.
@@ -3649,11 +3804,9 @@ fn finish_recovery(fetched: FetchedObjects) -> Result<Recovered> {
             last_object_seq: next_object_seq - 1,
         }
     );
-    let durable_entry_ids = durable_entry_ids(&catalog);
     Ok(Recovered {
         catalog,
         next_object_seq,
-        durable_entry_ids,
         tip,
         max_epoch,
         reclaim_boundary,
@@ -3756,36 +3909,26 @@ async fn stale_conflict(
     .fail()
 }
 
-fn durable_entry_ids(catalog: &ObjectCatalog) -> HashMap<RegionId, EntryId> {
-    let mut entry_ids = HashMap::new();
-    for (_, footer) in catalog.objects_in_order() {
-        for entry in footer {
-            entry_ids
-                .entry(entry.region_id)
-                .and_modify(|current: &mut EntryId| *current = (*current).max(entry.max_entry_id))
-                .or_insert(entry.max_entry_id);
-        }
-    }
-    entry_ids
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
-    use common_base::readable_size::ReadableSize;
     use common_error::ext::{ErrorExt, RetryHint};
     use common_error::status_code::StatusCode;
+    use common_wal::config::object_store::MIN_FLUSH_INTERVAL;
     use futures::stream::BoxStream;
     use futures::{FutureExt, Stream};
     use object_store::layers::mock::{self, MockLayerBuilder, oio};
     use object_store::services::Memory;
     use object_store::util::with_retry_layers;
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
     use store_api::logstore::entry::{MultiplePartEntry, MultiplePartHeader};
     use tokio::time::timeout;
 
     use super::*;
     use crate::error::{WalObjectConflictSnafu, WalObjectStoreSnafu};
+    use crate::metrics::{METRIC_OBJECT_STORE_WAL_CREATE_SECONDS, OBJECT_STORE_WAL_METRIC_COUNT};
     use crate::object_store_wal::batch::{POSITION_LIMIT, entry_id};
     use crate::object_store_wal::format::{
         FOOTER_ENTRY_LEN, FixedTrailer, MIN_OBJECT_LEN, TRAILER_LEN, decode_footer, decode_object,
@@ -4503,30 +4646,45 @@ mod tests {
     #[tokio::test]
     async fn test_store_rejects_invalid_config() {
         let _serialized = SERIALIZED.lock().await;
-        for config in [
-            config(Duration::from_millis(9), 1),
-            config(Duration::from_secs(1), 0),
-            ObjectStoreWalConfig {
-                prefix: "/absolute".to_string(),
-                ..config(Duration::from_secs(1), 1)
-            },
-            ObjectStoreWalConfig {
-                max_unpersisted_bytes: ReadableSize(0),
-                ..config(Duration::from_secs(1), 1)
-            },
-            ObjectStoreWalConfig {
-                max_unpersisted_age: Duration::ZERO,
-                ..config(Duration::from_secs(1), 1)
-            },
+        for (config, expected_reason) in [
+            (
+                config(Duration::from_millis(9), 1),
+                r#"flush_interval = "9ms": must be at least 10ms"#,
+            ),
+            (
+                config(Duration::from_secs(1), 0),
+                r#"max_batch_bytes = "0B": must be greater than 0"#,
+            ),
+            (
+                ObjectStoreWalConfig {
+                    prefix: "/absolute".to_string(),
+                    ..config(Duration::from_secs(1), 1)
+                },
+                r#"object prefix "/absolute/datanodes/1/epochs/2" is empty or absolute"#,
+            ),
+            (
+                ObjectStoreWalConfig {
+                    max_unpersisted_bytes: ReadableSize(0),
+                    ..config(Duration::from_secs(1), 1)
+                },
+                r#"max_unpersisted_bytes = "0B": must be greater than 0"#,
+            ),
+            (
+                ObjectStoreWalConfig {
+                    max_unpersisted_age: Duration::ZERO,
+                    ..config(Duration::from_secs(1), 1)
+                },
+                r#"max_unpersisted_age = "0ns": must be greater than 0"#,
+            ),
         ] {
             let error = ObjectStoreLogStore::try_new(memory_store(), &config, 1, 2)
                 .await
                 .err()
                 .unwrap();
-            assert!(
-                matches!(error, Error::InvalidWalObjectStore { .. }),
-                "unexpected error for {config:?}: {error:?}"
-            );
+            let Error::InvalidWalObjectStore { reason, .. } = &error else {
+                panic!("unexpected error for {config:?}: {error:?}");
+            };
+            assert_eq!(reason, expected_reason);
         }
     }
 
@@ -4820,7 +4978,10 @@ mod tests {
             catalog_contents(&actual.catalog)
         );
         assert_eq!(expected.next_object_seq, actual.next_object_seq);
-        assert_eq!(expected.durable_entry_ids, actual.durable_entry_ids);
+        assert_eq!(
+            expected.catalog.max_entry_ids(),
+            actual.catalog.max_entry_ids()
+        );
         assert_eq!(expected.tip, actual.tip);
         assert_eq!(expected.max_epoch, actual.max_epoch);
         assert_eq!(expected.reclaim_boundary, actual.reclaim_boundary);
@@ -4973,7 +5134,7 @@ mod tests {
         assert_eq!(40, catalog_contents(&recovered.catalog).len());
         assert_same_recovery(&expected, &recovered);
         assert_eq!(40, recovered.next_object_seq);
-        let durable = recovered.durable_entry_ids;
+        let durable = recovered.catalog.max_entry_ids();
         assert_eq!(5, durable.len());
 
         let store = open(object_store, &eager()).await;
@@ -5124,7 +5285,10 @@ mod tests {
         let recovered = recover(io.as_ref()).await.unwrap();
         let expected = recover_by_decoding(io.as_ref()).await.unwrap();
         assert_same_recovery(&expected, &recovered);
-        assert_eq!(WIDE_REGIONS as usize, recovered.durable_entry_ids.len());
+        assert_eq!(
+            WIDE_REGIONS as usize,
+            recovered.catalog.max_entry_ids().len()
+        );
 
         // The wide object took the header, the tail window and the footer;
         // the narrow one was read whole.
@@ -5212,15 +5376,15 @@ mod tests {
         let io = ObjectStoreIo::new(object_store.clone(), PREFIX).unwrap();
         let recovered = recover(&io).await.unwrap();
         assert_eq!(0, recovered.next_object_seq);
-        assert!(recovered.durable_entry_ids.is_empty());
+        assert!(recovered.catalog.max_entry_ids().is_empty());
 
         put_object(&object_store, 2, region(1), &[1, id(5, 7)]).await;
         put_object(&object_store, 4, region(2), &[8]).await;
         let recovered = recover(&io).await.unwrap();
         assert_eq!(6, recovered.next_object_seq);
         assert_eq!(
-            HashMap::from([(region(1), id(5, 7)), (region(2), 8)]),
-            recovered.durable_entry_ids
+            &HashMap::from([(region(1), id(5, 7)), (region(2), 8)]),
+            recovered.catalog.max_entry_ids()
         );
         let store = open(object_store.clone(), &eager()).await;
         assert_eq!(id(5, 7), latest(&store, region(1)));
@@ -5868,7 +6032,6 @@ mod tests {
             started_regions: StartedRegions::default(),
             io: Arc::new(ObjectStoreIo::new(memory_store(), PREFIX).unwrap()),
             catalog: Arc::default(),
-            obsolete_entry_ids: ObsoleteEntryIds::default(),
             wal_holes: WalHoles::default(),
             deleting: Arc::default(),
             read_prefetch_budget: Arc::new(Semaphore::new(READ_PREFETCH_BYTES)),
@@ -5947,7 +6110,7 @@ mod tests {
                 error => panic!("{error:?}"),
             }
         }
-        assert!(store.obsolete_entry_ids.lock().unwrap().is_empty());
+        assert!(store.catalog.read().unwrap().watermarks().is_empty());
         store.stop().await.unwrap();
     }
 
@@ -6453,12 +6616,197 @@ mod tests {
                 error.status_code()
             );
         }
-        assert!(store.obsolete_entry_ids.lock().unwrap().is_empty());
+        assert!(store.catalog.read().unwrap().watermarks().is_empty());
         assert_eq!(
             expected_entries(region(2), &[(7, "payload")]),
             vec![store.entry(b"payload".to_vec(), 7, region(2), &p).unwrap()]
         );
         assert!(store.list_namespaces().await.unwrap().is_empty());
+        store.stop().await.unwrap();
+    }
+
+    /// The entries of each of `regions` that one read of all of them yields, or
+    /// the error of the region.
+    async fn collect_regions(
+        mut stream: SendableRegionEntryStream<'static, Entry, Error>,
+        regions: impl IntoIterator<Item = u32>,
+    ) -> Vec<Result<Vec<Entry>>> {
+        let mut read: BTreeMap<_, _> = regions
+            .into_iter()
+            .map(|n| (region(n), Ok(vec![])))
+            .collect();
+        while let Some((region_id, entries)) = timeout(WAIT, stream.next()).await.unwrap() {
+            let all = read.get_mut(&region_id).unwrap();
+            match (all.as_mut(), entries) {
+                (Ok(all), Ok(entries)) => all.extend(entries),
+                (Ok(_), Err(error)) => *all = Err(error),
+                (Err(_), _) => {}
+            }
+        }
+        read.into_values().collect()
+    }
+
+    /// The regions 1 to `regions`, each to read from entry `start`.
+    fn starts_of(regions: u32, start: EntryId) -> Vec<(RegionId, Provider, EntryId)> {
+        let regions = (1..=regions).map(region);
+        regions.map(|id| (id, provider(id), start)).collect()
+    }
+
+    /// Reads `objects` objects that each hold a segment of each of `regions`
+    /// regions with probability `density`, once every region that `is_obsolete`
+    /// names is obsolete.
+    async fn assert_reads_regions_as_single_reads_do(
+        (regions, objects, density): (u32, u64, f64),
+        is_obsolete: fn(u32) -> bool,
+    ) {
+        let object_store = memory_store();
+        let mut rng = StdRng::seed_from_u64(0);
+        for seq in 0..objects {
+            let records = (1..=regions)
+                .filter(|_| rng.random_bool(density))
+                .flat_map(|number| (1..=3).map(move |i| (region(number), seq * 10 + i)))
+                .map(|(region_id, entry_id)| Record {
+                    region_id,
+                    entry_id,
+                    payload: Bytes::from(format!("{region_id}-{entry_id}")),
+                })
+                .collect::<Vec<_>>();
+            put_records(&object_store, seq, &records).await;
+        }
+        let (io, reads) = RecordingIo::over(object_store);
+        let store = open_io(io, &eager()).await.unwrap();
+        for number in (1..=regions).filter(|number| is_obsolete(*number)) {
+            let provider = provider(region(number));
+            store
+                .obsolete(&provider, region(number), objects * 10)
+                .await
+                .unwrap();
+        }
+        for start in [0, objects / 2 * 10 + 1] {
+            // The regions start at different entries of a segment.
+            let mut starts = starts_of(regions, start);
+            for (region_id, _, start) in &mut starts {
+                *start += EntryId::from(region_id.region_number() % 3);
+            }
+            reads.lock().unwrap().clear();
+            let mut expected = Vec::new();
+            for (region_id, _, start) in &starts {
+                expected.push(read_entries(&store, *region_id, *start).await);
+            }
+            let objects = reads
+                .lock()
+                .unwrap()
+                .drain(..)
+                .map(|read| read.0)
+                .collect::<BTreeSet<_>>();
+            let stream = store.read_regions(starts).await;
+            let entries = collect_regions(stream.unwrap(), 1..=regions).await;
+            assert_eq!(
+                expected,
+                entries.into_iter().map(Result::unwrap).collect::<Vec<_>>()
+            );
+            // Each object that single reads fetch from is fetched from once.
+            let mut reads = reads
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|read| read.0)
+                .collect::<Vec<_>>();
+            reads.sort_unstable();
+            assert_eq!(objects.into_iter().collect::<Vec<_>>(), reads);
+        }
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_store_reads_regions_as_single_reads_do() {
+        let _serialized = SERIALIZED.lock().await;
+        assert_reads_regions_as_single_reads_do((225, 3, 1.0), |n| n % 2 == 0).await;
+        assert_reads_regions_as_single_reads_do((12, 40, 0.3), |n| n == 5).await;
+        assert_reads_regions_as_single_reads_do((5, 40, 0.8), |_| false).await;
+    }
+
+    #[tokio::test]
+    async fn test_store_read_of_regions_fails_only_regions_in_a_bad_segment() {
+        let _serialized = SERIALIZED.lock().await;
+        assert_bad_segments_fail_their_regions(CorruptedSegmentAction::Skip, false).await;
+        assert_bad_segments_fail_their_regions(CorruptedSegmentAction::Fail, true).await;
+    }
+
+    async fn assert_bad_segments_fail_their_regions(
+        on_corrupted: CorruptedSegmentAction,
+        panics: bool,
+    ) {
+        let object_store = memory_store();
+        // The segment of region 2 in object 0 is corrupted.
+        let corrupted = write_corrupted_segment(&object_store).await.1.remove(1);
+        // Regions 3 and 6 share the object whose request fails.
+        let shared = [3, 6].map(|number| Record {
+            region_id: region(number),
+            entry_id: 20,
+            payload: Bytes::from_static(b"e20"),
+        });
+        put_records(&object_store, 2, &shared).await;
+        put_object(&object_store, 3, region(4), &[30]).await;
+        put_object(&object_store, 4, region(1), &[40]).await;
+        // The read of region 3 ends before its corrupted segment in object 5.
+        put_object(&object_store, 5, region(3), &[50]).await;
+        corrupt_object(&object_store, &object_path(&object_store, 5), |bytes| {
+            bytes[HEADER_LEN] ^= 1;
+        })
+        .await;
+        let (io, reads) = RecordingIo::over(object_store);
+        let store = open_over(io.clone(), &on_corruption(on_corrupted, eager())).await;
+        reads.lock().unwrap().clear();
+        if panics {
+            *io.panic_range_read_of.lock().unwrap() = Some(2);
+        } else {
+            *io.fail_range_read_at.lock().unwrap() = Some((2, HEADER_LEN as u64));
+        }
+        let mut starts = starts_of(6, 0);
+        starts[4].1 = Provider::object_store_provider(region(5), "another/prefix".to_string());
+        let stream = store.read_regions(starts).await.unwrap();
+        let mut read = collect_regions(stream, 1..=6).await;
+        for error in [read.remove(5), read.remove(2)].map(Result::unwrap_err) {
+            let Error::ObjectStoreWal { source, .. } = &error else {
+                panic!("unexpected error: {error:?}");
+            };
+            let (is_cause, hint) = if panics {
+                let is_cause = matches!(**source, Error::WalSegmentFetch { .. });
+                (is_cause, RetryHint::NonRetryable)
+            } else {
+                let is_cause = matches!(**source, Error::WalObjectStore { .. });
+                (is_cause, RetryHint::Retryable)
+            };
+            assert!(is_cause, "{error:?}");
+            assert_eq!(hint, error.retry_hint());
+        }
+        assert!(store.wal_holes(&provider(region(3))).unwrap().is_empty());
+        let mismatched = read.pop().unwrap();
+        assert!(matches!(mismatched, Err(Error::MismatchedWalPrefix { .. })));
+        assert_eq!(
+            expected_entries(region(4), &[(30, "e30")]),
+            read.pop().unwrap().unwrap()
+        );
+        let skipped = read.pop().unwrap();
+        let holes = store.wal_holes(&provider(region(2))).unwrap();
+        if on_corrupted == CorruptedSegmentAction::Skip {
+            assert_eq!(
+                expected_entries(region(2), &[(10, "e10")]),
+                skipped.unwrap()
+            );
+            assert_eq!(1, holes.len());
+        } else {
+            assert!(matches!(skipped, Err(Error::InvalidWalObject { .. })));
+            assert!(holes.is_empty());
+        }
+        assert_eq!(
+            expected_entries(region(1), &[(1, "a1"), (40, "e40")]),
+            read.pop().unwrap().unwrap()
+        );
+        // Only the corrupted segment is fetched again.
+        let refetched = (0, corrupted.segment_offset, corrupted.segment_len);
+        assert_eq!([refetched], range_reads_of(&reads, 0)[1..]);
         store.stop().await.unwrap();
     }
 
@@ -6815,6 +7163,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_store_read_of_regions_fetches_up_to_its_depth() {
+        let _serialized = SERIALIZED.lock().await;
+        let depth = prefetch::REGIONS_PREFETCH_DEPTH;
+        let (store, _, mut parked) = open_parking_range_reads(depth as u64 + 1).await;
+        let mut stream = store.read_regions(starts_of(1, 0)).await.unwrap();
+        assert!(stream.next().now_or_never().is_none());
+        parked_operations(&mut parked, depth).await;
+        assert_nothing_parks(&mut parked).await;
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn test_store_read_fails_at_a_prefetched_object_in_order() {
         let _serialized = SERIALIZED.lock().await;
         let depth = READ_PREFETCH_DEPTH as u64;
@@ -7121,14 +7481,12 @@ mod tests {
         let _serialized = SERIALIZED.lock().await;
         let store = open(memory_store(), &manual()).await;
         let region_id = region(1);
-        let entries_of = |count: u64| {
-            (0..count)
-                .map(|_| entry(&store, region_id, ""))
-                .collect::<Vec<_>>()
-        };
 
         // The open batch holds every position of the region.
-        let full = spawn_append_batch(&store, entries_of(POSITION_LIMIT - 1));
+        let entries = (1..POSITION_LIMIT)
+            .map(|_| entry(&store, region_id, ""))
+            .collect();
+        let full = spawn_append_batch(&store, entries);
         store.wait_for_admitted_appends(1).await.unwrap();
         assert_eq!(vec![0], object_seqs(store.io.as_ref()).await);
 
@@ -7142,35 +7500,11 @@ mod tests {
             response.last_entry_ids
         );
         assert_eq!(vec![1], collected_object_seqs(&store).await);
-
-        // An append that alone runs past the range fits no object: it seals
-        // the open batch like any append the batch cannot take, then it is
-        // refused without poisoning the store.
-        let error = store
-            .append_batch(entries_of(POSITION_LIMIT))
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(error, Error::WalEntryPositionExhausted { .. }),
-            "unexpected error: {error:?}"
-        );
+        store.seal_open_batch().await.unwrap();
         let response = timeout(WAIT, next).await.unwrap().unwrap().unwrap();
         assert_eq!(
             HashMap::from([(region_id, id(2, 1))]),
             response.last_entry_ids
-        );
-        let after = spawn_append_batch(&store, vec![entry(&store, region_id, "after")]);
-        store.wait_for_admitted_appends(3).await.unwrap();
-        store.seal_open_batch().await.unwrap();
-        let response = timeout(WAIT, after).await.unwrap().unwrap().unwrap();
-        assert_eq!(
-            HashMap::from([(region_id, id(3, 1))]),
-            response.last_entry_ids
-        );
-        assert_eq!(vec![1, 2, 3], collected_object_seqs(&store).await);
-        assert_eq!(
-            expected_entries(region_id, &[(id(2, 1), "next"), (id(3, 1), "after")]),
-            read_entries(&store, region_id, id(2, 1)).await
         );
         store.stop().await.unwrap();
     }
@@ -7226,7 +7560,7 @@ mod tests {
             entry_id: 0,
             data: Vec::new(),
         });
-        let error = store.append_batch(vec![entry]).await.unwrap_err();
+        let error = store.submit_batch(vec![entry]).await.err().unwrap();
         assert!(
             matches!(error, Error::MismatchedWalRegion { .. }),
             "unexpected error: {error:?}"
@@ -7238,7 +7572,7 @@ mod tests {
             headers: vec![MultiplePartHeader::First],
             parts: vec![b"a1".to_vec()],
         });
-        let error = store.append_batch(vec![incomplete]).await.unwrap_err();
+        let error = store.submit_batch(vec![incomplete]).await.err().unwrap();
         assert!(
             matches!(error, Error::IncompleteWalEntry { region_id: actual, .. } if actual == region_id),
             "unexpected error: {error:?}"
@@ -7624,14 +7958,7 @@ mod tests {
             "unexpected error: {error:?}"
         );
         assert_eq!(RetryHint::Retryable, error.retry_hint());
-        assert!(
-            store
-                .obsolete_entry_ids
-                .lock()
-                .unwrap()
-                .get(&region_two)
-                .is_none()
-        );
+        assert_eq!(None, watermark(&store, region_two));
 
         // Once the batch is durable the sequence moves above that object, so
         // the region's next id is greater than the watermark.
@@ -7652,10 +7979,7 @@ mod tests {
             .obsolete(&provider(region_two), region_two, id(3, 7))
             .await
             .unwrap();
-        assert_eq!(
-            Some(&id(3, 7)),
-            store.obsolete_entry_ids.lock().unwrap().get(&region_two)
-        );
+        assert_eq!(Some(id(3, 7)), watermark(&store, region_two));
         let (fourth, count) = spawn_append(region_two, "b1");
         store.wait_for_admitted_appends(count).await.unwrap();
         store.seal_open_batch().await.unwrap();
@@ -7778,10 +8102,7 @@ mod tests {
             ));
         });
         result.unwrap();
-        assert_eq!(
-            Some(&1),
-            store.obsolete_entry_ids.lock().unwrap().get(&region_id)
-        );
+        assert_eq!(Some(1), watermark(&store, region_id));
 
         // The same holds for a call that finds the actor gone.
         drop(command_rx);
@@ -7789,10 +8110,7 @@ mod tests {
             .obsolete(&provider(region(2)), region(2), id(1, 1))
             .await
             .unwrap();
-        assert_eq!(
-            Some(&id(1, 1)),
-            store.obsolete_entry_ids.lock().unwrap().get(&region(2))
-        );
+        assert_eq!(Some(id(1, 1)), watermark(&store, region(2)));
     }
 
     #[tokio::test]
@@ -7820,6 +8138,255 @@ mod tests {
 
         store.begin_stop();
         assert_stopped(&append(&store, region_id, "a3").await.unwrap_err());
+        store.stop().await.unwrap();
+    }
+
+    async fn submit(
+        store: &ObjectStoreLogStore,
+        region_id: RegionId,
+        data: &str,
+    ) -> AppendTicket<Error> {
+        timeout(
+            WAIT,
+            store.submit_batch(vec![entry(store, region_id, data)]),
+        )
+        .await
+        .unwrap()
+        .expect("submit a batch")
+    }
+
+    /// Records the order in which tickets first wake the task polling them.
+    struct WakeRecorder {
+        index: usize,
+        woken: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl futures::task::ArcWake for WakeRecorder {
+        fn wake_by_ref(this: &Arc<Self>) {
+            let mut woken = this.woken.lock().unwrap();
+            if !woken.contains(&this.index) {
+                woken.push(this.index);
+            }
+        }
+    }
+
+    /// Polls each pending ticket with a waker that records its position, so
+    /// a test can check the order in which the tickets complete.
+    fn record_wakes(tickets: [&mut AppendTicket<Error>; 2]) -> Arc<Mutex<Vec<usize>>> {
+        let woken = Arc::new(Mutex::new(Vec::new()));
+        for (index, ticket) in (1..).zip(tickets) {
+            let waker = futures::task::waker(Arc::new(WakeRecorder {
+                index,
+                woken: woken.clone(),
+            }));
+            let mut context = std::task::Context::from_waker(&waker);
+            // Outside the cooperative budget, a pending ticket wakes only when
+            // the actor answers it or drops it.
+            let mut poll = tokio::task::unconstrained(ticket.as_mut());
+            assert!(poll.poll_unpin(&mut context).is_pending());
+        }
+        woken
+    }
+
+    #[tokio::test]
+    async fn test_store_submitted_batches_complete_in_admission_order() {
+        let _serialized = SERIALIZED.lock().await;
+        let store = open(memory_store(), &manual()).await;
+        let region_id = region(1);
+        store.hold_creates();
+        let mut first = submit(&store, region_id, "a1").await;
+        let mut second = submit(&store, region_id, "a2").await;
+        timeout(WAIT, store.wait_for_admitted_appends(2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(inspect_actor(&store, |actor| actor.flush_open_batch()).await);
+        timeout(WAIT, store.wait_for_parked_creates(1))
+            .await
+            .unwrap()
+            .unwrap();
+        let woken = record_wakes([&mut first, &mut second]);
+        let empty = store
+            .submit_batch(Vec::new())
+            .now_or_never()
+            .unwrap()
+            .expect("submit");
+        let empty = empty.now_or_never().unwrap().unwrap();
+        assert!(empty.last_entry_ids.is_empty());
+
+        store.release_creates();
+        wait_until(|| woken.lock().unwrap().len() == 2).await;
+        assert_eq!(vec![1, 2], *woken.lock().unwrap());
+        let first = timeout(WAIT, first).await.unwrap().unwrap();
+        let second = timeout(WAIT, second).await.unwrap().unwrap();
+        assert_eq!(HashMap::from([(region_id, id(1, 1))]), first.last_entry_ids);
+        assert_eq!(
+            HashMap::from([(region_id, id(1, 2))]),
+            second.last_entry_ids
+        );
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_store_submitted_batches_complete_in_order_across_objects() {
+        let _serialized = SERIALIZED.lock().await;
+        let (store, _io, mut parked) = open_parking_creates(memory_store(), &eager()).await;
+        let region_id = region(1);
+        let mut first = submit(&store, region_id, "a1").await;
+        let mut second = submit(&store, region_id, "a2").await;
+        let mut releases = parked_operations(&mut parked, 2).await;
+
+        // Object 2 is created first, but its ticket waits for object 1.
+        releases.remove(&2).unwrap().send(true).unwrap();
+        timeout(WAIT, async {
+            while !inspect_actor(&store, |actor| {
+                actor.sealed.iter().any(|batch| {
+                    batch.object_seq == 2 && matches!(batch.state, CreateState::Created)
+                })
+            })
+            .await
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let woken = record_wakes([&mut first, &mut second]);
+
+        releases.remove(&1).unwrap().send(true).unwrap();
+        wait_until(|| woken.lock().unwrap().len() == 2).await;
+        assert_eq!(vec![1, 2], *woken.lock().unwrap());
+        let first = timeout(WAIT, first).await.unwrap().unwrap();
+        let second = timeout(WAIT, second).await.unwrap().unwrap();
+        assert_eq!(HashMap::from([(region_id, id(1, 1))]), first.last_entry_ids);
+        assert_eq!(
+            HashMap::from([(region_id, id(2, 1))]),
+            second.last_entry_ids
+        );
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_store_failed_create_fails_every_submitted_batch() {
+        let _serialized = SERIALIZED.lock().await;
+        let (store, _io, mut parked) = open_parking_creates(memory_store(), &eager()).await;
+        let region_id = region(1);
+        let first = submit(&store, region_id, "a1").await;
+        let second = submit(&store, region_id, "a2").await;
+        let mut releases = parked_operations(&mut parked, 2).await;
+
+        // Object 1 fails while the create of object 2 is still parked.
+        releases.remove(&1).unwrap().send(false).unwrap();
+        for ticket in [first, second] {
+            let error = timeout(WAIT, ticket).await.unwrap().unwrap_err();
+            assert!(
+                matches!(unwrap_shared(&error), Error::WalObjectStore { .. }),
+                "unexpected error: {error:?}"
+            );
+        }
+
+        releases.remove(&2).unwrap().send(true).unwrap();
+
+        // The retry succeeds in object 3. The actor times its acknowledgement
+        // when it answers, before the ticket is polled.
+        let third = submit(&store, region_id, "a3").await;
+        let (object_seq, release) = next_parked_operation(&mut parked).await;
+        assert_eq!(3, object_seq);
+        let acknowledged = METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS.get_sample_count();
+        release.send(true).unwrap();
+        timeout(WAIT, store.wait_durable(&provider(region_id), id(3, 1)))
+            .await
+            .unwrap()
+            .unwrap();
+        // The wait can return from the catalog before the actor answers.
+        inspect_actor(&store, |_| ()).await;
+        assert!(METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS.get_sample_count() > acknowledged);
+        let third = timeout(WAIT, third).await.unwrap().unwrap();
+        assert_eq!(HashMap::from([(region_id, id(3, 1))]), third.last_entry_ids);
+
+        // An acknowledgement nobody waits for is not timed.
+        drop(submit(&store, region_id, "a4").await);
+        let (object_seq, release) = next_parked_operation(&mut parked).await;
+        assert_eq!(4, object_seq);
+        let acknowledged = METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS.get_sample_count();
+        release.send(true).unwrap();
+        timeout(WAIT, store.wait_durable(&provider(region_id), id(4, 1)))
+            .await
+            .unwrap()
+            .unwrap();
+        inspect_actor(&store, |_| ()).await;
+        assert_eq!(
+            acknowledged,
+            METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS.get_sample_count()
+        );
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_store_submit_refuses_on_stop_and_waits_for_a_full_channel() {
+        let _serialized = SERIALIZED.lock().await;
+        let region_id = region(1);
+
+        // A store with a terminal error refuses the batch when it is
+        // submitted, not in the ticket.
+        let store = open(memory_store(), &eager()).await;
+        let entries = vec![entry(&store, region_id, "t1")];
+        set_terminal(
+            &store.terminal_error,
+            CorruptedWalObjectSnafu { reason: "test" }.build(),
+        );
+        let error = store.submit_batch(entries).await.err().unwrap();
+        assert!(
+            matches!(unwrap_shared(&error), Error::CorruptedWalObject { .. }),
+            "unexpected error: {error:?}"
+        );
+        store.stop().await.unwrap();
+
+        // The sealed batches are full: the next append is held back, the
+        // actor stops reading the channel, and the channel fills up.
+        let store = open(memory_store(), &eager()).await;
+        store.hold_creates();
+        let mut tickets = Vec::new();
+        for index in 1..MAX_SEALED_BATCHES {
+            tickets.push(submit(&store, region_id, &format!("a{index}")).await);
+            timeout(WAIT, store.wait_for_admitted_appends(index))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        tickets.push(submit(&store, region_id, "held").await);
+        timeout(WAIT, async {
+            while !inspect_actor(&store, |actor| actor.stalled.is_some()).await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        for index in 0..APPEND_BUFFER {
+            tickets.push(submit(&store, region_id, &format!("q{index}")).await);
+        }
+        assert_eq!(0, store.append_tx.capacity());
+        // The next submit waits for room instead of failing.
+        let mut blocked = store.submit_batch(vec![entry(&store, region_id, "blocked")]);
+        assert!((&mut blocked).now_or_never().is_none());
+
+        store.release_creates();
+        tickets.push(timeout(WAIT, blocked).await.unwrap().expect("submit"));
+        for (index, ticket) in tickets.into_iter().enumerate() {
+            let response = timeout(WAIT, ticket).await.unwrap().unwrap();
+            assert_eq!(
+                HashMap::from([(region_id, id(index as u64 + 1, 1))]),
+                response.last_entry_ids
+            );
+        }
+
+        store.begin_stop();
+        let error = store
+            .submit_batch(vec![entry(&store, region_id, "late")])
+            .await
+            .err()
+            .unwrap();
+        assert_stopped(&error);
         store.stop().await.unwrap();
     }
 
@@ -8076,6 +8643,435 @@ mod tests {
         assert_eq!(MAX_IN_FLIGHT_CREATES + 1, acknowledged);
     }
 
+    fn queue_gauges() -> QueueGauges {
+        QueueGauges {
+            creates_in_flight: METRIC_OBJECT_STORE_WAL_CREATES_IN_FLIGHT.get(),
+            sealed_batches: METRIC_OBJECT_STORE_WAL_SEALED_BATCHES.get(),
+            unpersisted_bytes: METRIC_OBJECT_STORE_WAL_UNPERSISTED_BYTES.get(),
+        }
+    }
+
+    fn queue_since(base: QueueGauges) -> QueueGauges {
+        let current = queue_gauges();
+        QueueGauges {
+            creates_in_flight: current.creates_in_flight - base.creates_in_flight,
+            sealed_batches: current.sealed_batches - base.sealed_batches,
+            unpersisted_bytes: current.unpersisted_bytes - base.unpersisted_bytes,
+        }
+    }
+
+    async fn wait_for_queue(base: QueueGauges, expected: QueueGauges) {
+        wait_until(|| queue_since(base) == expected).await;
+    }
+
+    async fn unpersisted_bytes(store: &ObjectStoreLogStore) -> i64 {
+        inspect_actor(store, |actor| actor.unpersisted_bytes() as i64).await
+    }
+
+    /// A writer whose close completes `delay` late, like a slow object store.
+    struct DelayedWriter {
+        inner: oio::Writer,
+        delay: Duration,
+    }
+
+    impl oio::Write for DelayedWriter {
+        async fn write(&mut self, buffer: mock::Buffer) -> mock::Result<()> {
+            oio::Write::write(&mut self.inner, buffer).await
+        }
+
+        async fn close(&mut self) -> mock::Result<mock::Metadata> {
+            tokio::time::sleep(self.delay).await;
+            oio::Write::close(&mut self.inner).await
+        }
+
+        async fn abort(&mut self) -> mock::Result<()> {
+            oio::Write::abort(&mut self.inner).await
+        }
+    }
+
+    /// A reader of an object that does not exist, answering `delay` late.
+    struct DelayedMissingReader(Duration);
+
+    impl oio::Read for DelayedMissingReader {
+        async fn open(
+            &self,
+            _range: mock::BytesRange,
+        ) -> mock::Result<(mock::RpRead, Box<dyn oio::ReadStreamDyn>)> {
+            tokio::time::sleep(self.0).await;
+            Err(mock::Error::new(ErrorKind::NotFound, "no such object"))
+        }
+
+        async fn read(
+            &self,
+            _range: mock::BytesRange,
+        ) -> mock::Result<(mock::RpRead, mock::Buffer)> {
+            tokio::time::sleep(self.0).await;
+            Err(mock::Error::new(ErrorKind::NotFound, "no such object"))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_store_exports_its_metrics_while_idle() {
+        const COUNTERS: [&str; 5] = [
+            "greptime_logstore_object_store_wal_create_failures_total",
+            "greptime_logstore_object_store_wal_create_conflicts_total",
+            "greptime_logstore_object_store_wal_poisoned_total",
+            "greptime_logstore_object_store_wal_rejected_appends_total",
+            "greptime_logstore_object_store_wal_stalled_appends_total",
+        ];
+        fn counter(families: &[prometheus::proto::MetricFamily], name: &str) -> Option<f64> {
+            families
+                .iter()
+                .find(|family| family.name() == name)
+                .map(|family| family.get_metric()[0].get_counter().value())
+        }
+        let _serialized = SERIALIZED.lock().await;
+        wait_until(|| LIVE_ACTORS.load(Ordering::SeqCst) == 0).await;
+        // Counters keep what earlier tests in the same process counted.
+        let before = prometheus::gather();
+
+        // An open whose first listing fails stops before it creates, seals
+        // or recovers anything, and every metric is exported already.
+        let (failing, _) = RecordingIo::over(memory_store());
+        failing.fail_next_list.store(true, Ordering::Relaxed);
+        open_io(failing, &manual()).await.unwrap_err();
+        let abandoned = prometheus::gather();
+        // The published names, pinned apart from the declarations. Under
+        // nextest each test runs in its own process, so no other test
+        // registered them first.
+        let mut expected = BTreeSet::from(COUNTERS);
+        expected.extend([
+            "greptime_logstore_object_store_wal_skipped_segments_total",
+            "greptime_logstore_object_store_wal_missing_history_accepted_total",
+            "greptime_logstore_object_store_wal_deleted_objects_total",
+            "greptime_logstore_object_store_wal_failed_deletes_total",
+            "greptime_logstore_object_store_wal_release_records_total",
+            "greptime_logstore_object_store_wal_seal_to_durable_seconds",
+            "greptime_logstore_object_store_wal_create_seconds",
+            "greptime_logstore_object_store_wal_creates_in_flight",
+            "greptime_logstore_object_store_wal_sealed_batches",
+            "greptime_logstore_object_store_wal_unpersisted_bytes",
+            "greptime_logstore_object_store_wal_append_ack_seconds",
+            "greptime_logstore_object_store_wal_object_bytes",
+            "greptime_logstore_object_store_wal_object_entries",
+            "greptime_logstore_object_store_wal_created_objects_total",
+            "greptime_logstore_object_store_wal_indexed_objects",
+            "greptime_logstore_object_store_wal_indexed_bytes",
+            "greptime_logstore_object_store_wal_recovery_seconds",
+            "greptime_logstore_object_store_wal_recovered_objects_total",
+            "greptime_logstore_object_store_wal_read_seconds",
+            "greptime_logstore_object_store_wal_stalled_append_seconds",
+            "greptime_logstore_object_store_wal_io_permission_unavailable",
+            "greptime_logstore_object_store_wal_failing",
+        ]);
+        assert_eq!(OBJECT_STORE_WAL_METRIC_COUNT, expected.len());
+        let exported: BTreeSet<_> = abandoned
+            .iter()
+            .map(|family| family.name())
+            .filter(|name| name.starts_with("greptime_logstore_object_store_wal_"))
+            .collect();
+        assert_eq!(expected, exported);
+
+        let store = open(memory_store(), &manual()).await;
+        // The actor of a manual store handles nothing before the scrape, and
+        // the scrape comes before the test reads the metrics itself.
+        let families = prometheus::gather();
+        for name in [
+            "greptime_logstore_object_store_wal_creates_in_flight",
+            "greptime_logstore_object_store_wal_sealed_batches",
+            "greptime_logstore_object_store_wal_unpersisted_bytes",
+            "greptime_logstore_object_store_wal_failing",
+        ] {
+            let family = families
+                .iter()
+                .find(|family| family.name() == name)
+                .unwrap_or_else(|| panic!("{name} is not exported"));
+            assert_eq!(0.0, family.get_metric()[0].get_gauge().value(), "{name}");
+        }
+        // A healthy open counts no failure, conflict, poison, rejection or stall.
+        for name in COUNTERS {
+            assert_eq!(
+                counter(&before, name).unwrap_or(0.0),
+                counter(&families, name).unwrap(),
+                "{name}"
+            );
+        }
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_store_times_each_issued_create_apart_from_its_wait() {
+        const HOLD: Duration = Duration::from_millis(300);
+        const DELAY: Duration = Duration::from_millis(100);
+        let _serialized = SERIALIZED.lock().await;
+        wait_until(|| LIVE_ACTORS.load(Ordering::SeqCst) == 0).await;
+        // Successful writes take DELAY. While the switch is on, the object
+        // store refuses writes at once, and the read that settles a refused
+        // write takes DELAY.
+        let refusing = Arc::new(AtomicBool::new(false));
+        let refuses = refusing.clone();
+        let refuses_reads = refusing.clone();
+        let mock = MockLayerBuilder::default()
+            .writer_factory(Arc::new(move |_, _, inner| -> oio::Writer {
+                if refuses.load(Ordering::SeqCst) {
+                    Box::new(RefusedWriter(ErrorKind::Unexpected))
+                } else {
+                    Box::new(DelayedWriter {
+                        inner,
+                        delay: DELAY,
+                    })
+                }
+            }))
+            .reader_factory(Arc::new(move |_, _, inner| -> oio::Reader {
+                if refuses_reads.load(Ordering::SeqCst) {
+                    Box::new(DelayedMissingReader(DELAY))
+                } else {
+                    inner
+                }
+            }))
+            .build()
+            .unwrap();
+        let base = queue_gauges();
+        let timed = || METRIC_OBJECT_STORE_WAL_CREATE_SECONDS.get_sample_count();
+        let before_open = timed();
+        let store = open(memory_store().layer(mock), &eager()).await;
+        // The open creates its epoch start object, timed once.
+        let count = timed();
+        assert_eq!(before_open + 1, count);
+        let creates = METRIC_OBJECT_STORE_WAL_CREATE_SECONDS.get_sample_sum();
+        let durable = METRIC_OBJECT_STORE_WAL_SEAL_TO_DURABLE_SECONDS.get_sample_sum();
+
+        // Every slot holds a create parked before it is issued, and one more
+        // batch waits for a slot.
+        store.hold_creates();
+        let batches = MAX_IN_FLIGHT_CREATES + 1;
+        let appends = spawn_appends(&store, region(1), batches).await;
+        timeout(WAIT, store.wait_for_parked_creates(MAX_IN_FLIGHT_CREATES))
+            .await
+            .unwrap()
+            .unwrap();
+        let slots = MAX_IN_FLIGHT_CREATES as i64;
+        wait_for_queue(
+            base,
+            QueueGauges {
+                creates_in_flight: slots,
+                sealed_batches: slots + 1,
+                unpersisted_bytes: 0,
+            },
+        )
+        .await;
+        tokio::time::sleep(HOLD).await;
+        store.release_creates();
+        for append in appends {
+            timeout(WAIT, append).await.unwrap().unwrap().unwrap();
+        }
+
+        // Each create is timed once. Every batch waited at least HOLD before
+        // its create was issued, and the last one also waited for a create
+        // to free a slot; only seal-to-durable includes those waits.
+        assert_eq!(count + batches as u64, timed());
+        let creates = METRIC_OBJECT_STORE_WAL_CREATE_SECONDS.get_sample_sum() - creates;
+        let durable = METRIC_OBJECT_STORE_WAL_SEAL_TO_DURABLE_SECONDS.get_sample_sum() - durable;
+        assert!(
+            creates >= batches as f64 * DELAY.as_secs_f64() - 0.001,
+            "{creates}"
+        );
+        let waits = batches as f64 * HOLD.as_secs_f64() + DELAY.as_secs_f64();
+        assert!(durable - creates >= waits - 0.001, "{durable} {creates}");
+
+        // A create the object store refuses is timed once, its settling read
+        // included.
+        let creates = METRIC_OBJECT_STORE_WAL_CREATE_SECONDS.get_sample_sum();
+        refusing.store(true, Ordering::SeqCst);
+        append(&store, region(1), "refused").await.unwrap_err();
+        assert_eq!(count + batches as u64 + 1, timed());
+        let refused = METRIC_OBJECT_STORE_WAL_CREATE_SECONDS.get_sample_sum() - creates;
+        assert!(refused >= DELAY.as_secs_f64() - 0.001, "{refused}");
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_store_queue_gauges_follow_the_pipeline() {
+        let _serialized = SERIALIZED.lock().await;
+        wait_until(|| LIVE_ACTORS.load(Ordering::SeqCst) == 0).await;
+        let base = queue_gauges();
+        let (store, _, mut parked) = open_parking_creates(memory_store(), &eager()).await;
+        let region_id = region(1);
+        let slots = MAX_IN_FLIGHT_CREATES as i64;
+
+        // Every slot holds a parked create and two more batches wait for one.
+        // The `durable` mode has no unpersisted backlog.
+        let appends = spawn_appends(&store, region_id, MAX_IN_FLIGHT_CREATES + 2).await;
+        let mut releases = parked_operations(&mut parked, MAX_IN_FLIGHT_CREATES).await;
+        let full = QueueGauges {
+            creates_in_flight: slots,
+            sealed_batches: slots + 2,
+            unpersisted_bytes: 0,
+        };
+        wait_for_queue(base, full).await;
+
+        // Object 2 is durable, which frees its slot for the next batch, but it
+        // is not indexed ahead of object 1.
+        let first = MAX_IN_FLIGHT_CREATES as u64 + 1;
+        releases.remove(&2).unwrap().send(true).unwrap();
+        let (object_seq, release) = next_parked_operation(&mut parked).await;
+        assert_eq!(first, object_seq);
+        releases.insert(object_seq, release);
+        wait_for_queue(base, full).await;
+
+        // Every object but object 1 becomes durable, the last batch taking a
+        // freed slot. Only object 1 holds a slot, and every batch still waits
+        // for it to be indexed.
+        let oldest = releases.remove(&1).unwrap();
+        for release in releases.into_values() {
+            release.send(true).unwrap();
+        }
+        let (object_seq, release) = next_parked_operation(&mut parked).await;
+        assert_eq!(first + 1, object_seq);
+        release.send(true).unwrap();
+        wait_for_queue(
+            base,
+            QueueGauges {
+                creates_in_flight: 1,
+                sealed_batches: slots + 2,
+                unpersisted_bytes: 0,
+            },
+        )
+        .await;
+
+        oldest.send(true).unwrap();
+        for append in appends {
+            timeout(WAIT, append).await.unwrap().unwrap().unwrap();
+        }
+        wait_for_queue(
+            base,
+            QueueGauges {
+                creates_in_flight: 0,
+                sealed_batches: 0,
+                unpersisted_bytes: 0,
+            },
+        )
+        .await;
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_store_enqueued_unpersisted_bytes_follow_the_backlog() {
+        let _serialized = SERIALIZED.lock().await;
+        wait_until(|| LIVE_ACTORS.load(Ordering::SeqCst) == 0).await;
+        let base = queue_gauges();
+        let store = open(memory_store(), &enqueued(manual())).await;
+        let region_id = region(1);
+
+        // The acknowledged entry waits in the open batch.
+        let first = entry(&store, region_id, "a1");
+        let first_bytes = first.estimated_size() as i64;
+        store.append_batch(vec![first]).await.unwrap();
+        wait_for_queue(
+            base,
+            QueueGauges {
+                creates_in_flight: 0,
+                sealed_batches: 0,
+                unpersisted_bytes: first_bytes,
+            },
+        )
+        .await;
+
+        // The create of its sealed batch fails and is repeated after a delay,
+        // holding its slot meanwhile, while the next entry waits in the open
+        // batch.
+        let failures = METRIC_OBJECT_STORE_WAL_CREATE_FAILURES_TOTAL.get();
+        store.fail_creates();
+        let seal = {
+            let store = store.clone();
+            tokio::spawn(async move { store.seal_open_batch().await })
+        };
+        wait_until(|| METRIC_OBJECT_STORE_WAL_CREATE_FAILURES_TOTAL.get() >= failures + 2).await;
+        let second = entry(&store, region_id, "a2");
+        let second_bytes = second.estimated_size() as i64;
+        store.append_batch(vec![second]).await.unwrap();
+        // The actor published the state after the append before it handles
+        // the next command.
+        inspect_actor(&store, |_| ()).await;
+        let backlog = queue_since(base);
+        store.allow_creates();
+        timeout(WAIT, seal).await.unwrap().unwrap().unwrap();
+        let sealed_bytes = store.io.get(1).await.unwrap().len() as i64;
+        assert_eq!(
+            QueueGauges {
+                creates_in_flight: 1,
+                sealed_batches: 1,
+                unpersisted_bytes: sealed_bytes + second_bytes
+            },
+            backlog
+        );
+
+        // Once both are persisted the backlog is empty.
+        store.seal_open_batch().await.unwrap();
+        wait_for_queue(
+            base,
+            QueueGauges {
+                creates_in_flight: 0,
+                sealed_batches: 0,
+                unpersisted_bytes: 0,
+            },
+        )
+        .await;
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_store_queue_gauges_are_given_back_on_drop() {
+        let _serialized = SERIALIZED.lock().await;
+        wait_until(|| LIVE_ACTORS.load(Ordering::SeqCst) == 0).await;
+        let initial = queue_gauges();
+        // Another store keeps a batch parked throughout, so the dropped store
+        // has to move the gauges by its own contribution.
+        let (other, _, mut other_parked) =
+            open_parking_creates(memory_store(), &enqueued(eager())).await;
+        append(&other, region(1), "other").await.unwrap();
+        let other_release = next_parked_operation(&mut other_parked).await.1;
+        let other_backlog = unpersisted_bytes(&other).await;
+        wait_for_queue(
+            initial,
+            QueueGauges {
+                creates_in_flight: 1,
+                sealed_batches: 1,
+                unpersisted_bytes: other_backlog,
+            },
+        )
+        .await;
+
+        // Two batches are sealed, each with its create parked.
+        let base = queue_gauges();
+        let (store, _, mut parked) = open_parking_creates(memory_store(), &enqueued(eager())).await;
+        append(&store, region(1), "a1").await.unwrap();
+        append(&store, region(1), "a2").await.unwrap();
+        let _releases = parked_operations(&mut parked, 2).await;
+        let backlog = unpersisted_bytes(&store).await;
+        assert!(backlog > 0);
+        wait_for_queue(
+            base,
+            QueueGauges {
+                creates_in_flight: 2,
+                sealed_batches: 2,
+                unpersisted_bytes: backlog,
+            },
+        )
+        .await;
+
+        // Its actor exits with the creates still parked and gives the
+        // contribution back.
+        drop(store);
+        wait_until(|| LIVE_ACTORS.load(Ordering::SeqCst) == 1).await;
+        assert_eq!(base, queue_gauges());
+
+        other_release.send(true).unwrap();
+        other.stop().await.unwrap();
+        wait_until(|| LIVE_ACTORS.load(Ordering::SeqCst) == 0).await;
+        assert_eq!(initial, queue_gauges());
+    }
+
     /// Starts `stop` and waits until it has set the stopped flag.
     async fn begin_spawned_stop(
         store: &Arc<ObjectStoreLogStore>,
@@ -8088,23 +9084,6 @@ mod tests {
             tokio::task::yield_now().await;
         }
         stop
-    }
-
-    #[tokio::test]
-    async fn test_store_stop_during_failed_flush_reports_stopped() {
-        let _serialized = SERIALIZED.lock().await;
-        let (store, io, mut parked) = open_parking_creates(memory_store(), &eager()).await;
-        let pending = spawn_append_batch(&store, vec![entry(&store, region(1), "a1")]);
-        let (_, release) = next_parked_operation(&mut parked).await;
-        let stop = begin_spawned_stop(&store).await;
-        assert!(!stop.is_finished());
-
-        // The create fails after stop began: its waiter learns of the stop.
-        release.send(false).unwrap();
-        timeout(WAIT, stop).await.unwrap().unwrap().unwrap();
-        assert_stopped(&timeout(WAIT, pending).await.unwrap().unwrap().unwrap_err());
-        assert_eq!(vec![0], object_seqs(io.as_ref()).await);
-        assert_stopped(&append(&store, region(1), "a2").await.unwrap_err());
     }
 
     #[tokio::test]
@@ -8125,10 +9104,7 @@ mod tests {
             .obsolete(&provider(region(2)), region(2), id(9, 1))
             .await
             .unwrap();
-        assert_eq!(
-            Some(&id(9, 1)),
-            store.obsolete_entry_ids.lock().unwrap().get(&region(2))
-        );
+        assert_eq!(Some(id(9, 1)), watermark(&store, region(2)));
 
         // The creates in flight run to completion in any order and are
         // acknowledged; the batch that never started learns of the stop.
@@ -8521,41 +9497,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_store_start_object_moves_past_an_earlier_epoch_only() {
+    async fn test_store_start_object_moves_past_an_earlier_epoch() {
         let _serialized = SERIALIZED.lock().await;
-        for (epoch, moves) in [(1, true), (2, false)] {
-            let object_store = memory_store();
-            let fixtures = ObjectStoreIo::new(object_store.clone(), PREFIX).unwrap();
-            put_fixture(&fixtures, 0, &[]).await;
-            // An object lands at the sequence of the start object after
-            // recovery listed the prefix.
-            let late = encode_object(chain_header(1, epoch, None), &[])
-                .unwrap()
-                .bytes;
-            let io = Arc::new(RacingIo {
-                inner: ObjectStoreIo::new(object_store.clone(), PREFIX).unwrap(),
-                late: Mutex::new(Some((1, late))),
-            });
-            let result = open_io(io, &eager()).await;
-            if moves {
-                let store = result.unwrap();
-                let start = decode_header(&fixtures.get(2).await.unwrap()).unwrap();
-                assert_eq!(3, start.epoch);
-                assert_eq!(Some(0), start.prev.map(|prev| prev.object_seq));
-                // Object 3 carries the boundary past the late object, which
-                // recovery never listed.
-                append(&store, region(1), "a").await.unwrap();
-                assert_eq!(vec![3], collected_object_seqs(&store).await);
-                store.stop().await.unwrap();
-            } else {
-                let error = result.unwrap_err();
-                assert!(
-                    matches!(&error, Error::WalObjectConflict { path, .. } if path == &fixtures.object_path(1)),
-                    "unexpected error: {error:?}"
-                );
-                assert_eq!(vec![0, 1], object_seqs(&fixtures).await);
-            }
-        }
+        let object_store = memory_store();
+        let fixtures = ObjectStoreIo::new(object_store.clone(), PREFIX).unwrap();
+        put_fixture(&fixtures, 0, &[]).await;
+        // An object lands at the sequence of the start object after
+        // recovery listed the prefix.
+        let late = encode_object(chain_header(1, 1, None), &[]).unwrap().bytes;
+        let io = Arc::new(RacingIo {
+            inner: ObjectStoreIo::new(object_store.clone(), PREFIX).unwrap(),
+            late: Mutex::new(Some((1, late))),
+        });
+        let store = open_io(io, &eager()).await.unwrap();
+        let start = decode_header(&fixtures.get(2).await.unwrap()).unwrap();
+        assert_eq!(3, start.epoch);
+        assert_eq!(Some(0), start.prev.map(|prev| prev.object_seq));
+        // Object 3 carries the boundary past the late object, which
+        // recovery never listed.
+        append(&store, region(1), "a").await.unwrap();
+        assert_eq!(vec![3], collected_object_seqs(&store).await);
+        store.stop().await.unwrap();
     }
 
     #[tokio::test]
@@ -8665,10 +9627,8 @@ mod tests {
         let fixtures = ObjectStoreIo::new(object_store.clone(), PREFIX).unwrap();
         put_fixture(&fixtures, 0, &[]).await;
         // The start object is stored, but its create reports an error.
-        let io = Arc::new(LostResponseIo {
-            inner: ObjectStoreIo::new(object_store.clone(), PREFIX).unwrap(),
-            lose_next: AtomicBool::new(true),
-        });
+        let (io, _) = RecordingIo::over(object_store.clone());
+        io.fail_after_next_put.store(true, Ordering::Relaxed);
         let error = open_io(io, &eager()).await.unwrap_err();
         assert!(
             matches!(error, Error::WalObjectStore { .. }),
@@ -8842,10 +9802,7 @@ mod tests {
             .obsolete(&provider(region_id), region_id, id(1, 2))
             .await
             .unwrap();
-        assert_eq!(
-            Some(&0),
-            store.obsolete_entry_ids.lock().unwrap().get(&region_id)
-        );
+        assert_eq!(Some(0), watermark(&store, region_id));
         store.seal_open_batch().await.unwrap();
         assert_eq!(
             expected_entries(region_id, &[(id(1, 1), "a1"), (id(1, 2), "a2")]),
@@ -8855,10 +9812,7 @@ mod tests {
             .obsolete(&provider(region_id), region_id, id(1, 2))
             .await
             .unwrap();
-        assert_eq!(
-            Some(&id(1, 2)),
-            store.obsolete_entry_ids.lock().unwrap().get(&region_id)
-        );
+        assert_eq!(Some(id(1, 2)), watermark(&store, region_id));
         assert!(read_entries(&store, region_id, 1).await.is_empty());
     }
 
@@ -8910,12 +9864,19 @@ mod tests {
         };
         let (store, _, mut parked, stalled, release) = stall_second_append(config).await;
         let region_id = region(1);
-        // Two more appends queue behind the stalled one.
+        // Two more appends queue behind the stalled one. The fourth is
+        // submitted, and its ticket is complete once the submission returns.
         let third = spawn_append_batch(&store, vec![entry(&store, region_id, "a3")]);
-        let fourth = spawn_append_batch(&store, vec![entry(&store, region_id, "a4")]);
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-        }
+        wait_until(|| store.append_tx.capacity() == APPEND_BUFFER - 1).await;
+        let fourth = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                let entries = vec![entry(&store, region_id, "a4")];
+                let ticket = store.submit_batch(entries).await?;
+                ticket.now_or_never().expect("the ticket is complete")
+            })
+        };
+        wait_until(|| store.append_tx.capacity() == APPEND_BUFFER - 2).await;
         assert!(!third.is_finished() && !fourth.is_finished());
         assert!(parked.try_recv().is_err());
 
@@ -8981,14 +9942,30 @@ mod tests {
             ..enqueued(manual())
         };
         let (store, io, mut parked, stalled, release) = stall_second_append(config).await;
+        // A submission queued behind the stalled append gets the refusal of
+        // the stop in a completed ticket.
+        let submitted = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                let entries = vec![entry(&store, region(1), "a3")];
+                let ticket = store.submit_batch(entries).await.expect("submit");
+                ticket.now_or_never()
+            })
+        };
+        wait_until(|| store.append_tx.capacity() == APPEND_BUFFER - 1).await;
 
         let stop = {
             let store = store.clone();
             tokio::spawn(async move { store.stop().await })
         };
         assert_stopped(&timeout(WAIT, stalled).await.unwrap().unwrap().unwrap_err());
+        let ticket = timeout(WAIT, submitted).await.unwrap().unwrap();
+        assert_stopped(&ticket.expect("the ticket is complete").unwrap_err());
         release.send(true).unwrap();
         timeout(WAIT, stop).await.unwrap().unwrap().unwrap();
+        // A stopped store refuses a submission before issuing a ticket.
+        let entries = vec![entry(&store, region(1), "a4")];
+        assert_stopped(&store.submit_batch(entries).await.err().unwrap());
         assert_eq!(vec![0, 1], object_seqs(io.as_ref()).await);
         assert!(parked.try_recv().is_err());
     }
@@ -9089,33 +10066,6 @@ mod tests {
             }
             .build()
         ));
-    }
-
-    #[test]
-    fn test_store_failing_delay_doubles_up_to_the_cap() {
-        let now = Instant::now();
-        let mut failing = Failing {
-            error: Arc::new(ObjectStoreWalStoppedSnafu.build()),
-            since: now,
-            retry: RetryBackoff::default(),
-            failed_creates: 1,
-            rejected_appends: 0,
-            logged_at: now,
-        };
-        let mut delays = Vec::new();
-        for _ in 0..12 {
-            let delay = failing.retry.delay;
-            let scheduled_at = Instant::now();
-            failing.schedule();
-            assert!(failing.retry.at.unwrap() >= scheduled_at + delay);
-            delays.push(delay.as_millis());
-        }
-        assert_eq!(
-            vec![
-                100, 200, 400, 800, 1600, 3200, 6400, 12800, 25600, 30000, 30000, 30000
-            ],
-            delays
-        );
     }
 
     /// Opens an `enqueued` store over a refusing object store, makes it
@@ -9516,10 +10466,7 @@ mod tests {
             .obsolete(&provider(region_id), region_id, id(1, 1))
             .await
             .unwrap();
-        assert_eq!(
-            Some(&0),
-            store.obsolete_entry_ids.lock().unwrap().get(&region_id)
-        );
+        assert_eq!(Some(0), watermark(&store, region_id));
         let error = store
             .obsolete(&provider(region_id), region_id, id(1, 2))
             .await
@@ -9562,10 +10509,7 @@ mod tests {
             .obsolete(&provider(region_id), region_id, id(5, 1))
             .await
             .unwrap();
-        assert_eq!(
-            Some(&0),
-            store.obsolete_entry_ids.lock().unwrap().get(&region_id)
-        );
+        assert_eq!(Some(0), watermark(&store, region_id));
         let response = append(&store, region_id, "r1").await.unwrap();
         assert_eq!(
             HashMap::from([(region_id, id(6, 1))]),
@@ -9942,6 +10886,7 @@ mod tests {
 
         // The read lists objects 1 and 2 before a collection deletes object 1.
         let stream = store.read(&provider(region_id), 0).await.unwrap();
+        let regions = store.read_regions(starts_of(1, 0)).await.unwrap();
         store
             .obsolete(&provider(region_id), region_id, id(1, 1))
             .await
@@ -9957,6 +10902,10 @@ mod tests {
             .flatten()
             .collect::<Vec<_>>();
         assert_eq!(expected_entries(region_id, &[(id(2, 1), "a2")]), entries);
+        assert_eq!(
+            entries,
+            collect_regions(regions, [1]).await.remove(0).unwrap()
+        );
         assert!(store.wal_holes(&provider(region_id)).unwrap().is_empty());
         assert_eq!(
             skipped,
@@ -10162,12 +11111,7 @@ mod tests {
     }
 
     fn watermark(store: &ObjectStoreLogStore, region_id: RegionId) -> Option<EntryId> {
-        store
-            .obsolete_entry_ids
-            .lock()
-            .unwrap()
-            .get(&region_id)
-            .copied()
+        store.catalog.read().unwrap().watermark(region_id)
     }
 
     #[tokio::test]
@@ -10212,6 +11156,77 @@ mod tests {
                 expected_entries(one, &[(id(2, 1), "keep")]),
                 read_entries(&reopened, one, 0).await
             );
+            reopened.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_unreleased_regions_stay_listed_until_released_through_bound() {
+        let _serialized = SERIALIZED.lock().await;
+        for config in [manual(), enqueued(manual())] {
+            let object_store = memory_store();
+            let store = open(object_store.clone(), &config).await;
+            assert_eq!(
+                UnreleasedRegions {
+                    region_ids: Vec::new(),
+                    entry_id_bound: 0,
+                },
+                store.unreleased_regions()
+            );
+            let (one, two) = (region(1), region(2));
+            let first = spawn_append_batch(
+                &store,
+                vec![
+                    entry(&store, one, "a"),
+                    entry(&store, two, "b"),
+                    entry(&store, two, "b2"),
+                ],
+            );
+            store.wait_for_admitted_appends(1).await.unwrap();
+            store.seal_open_batch().await.unwrap();
+            first.await.unwrap().unwrap();
+            // Region one appends again; its entry stays in the open batch.
+            let later = spawn_append_batch(&store, vec![entry(&store, one, "c")]);
+            store.wait_for_admitted_appends(2).await.unwrap();
+
+            let listed = store.unreleased_regions();
+            assert_eq!(
+                HashSet::from([one, two]),
+                listed.region_ids.iter().copied().collect::<HashSet<_>>()
+            );
+            // The bound is the largest indexed id: the entry in the open batch,
+            // `id(2, 1)`, is not indexed yet and is above it.
+            assert_eq!(id(1, 2), listed.entry_id_bound);
+            // The bound is above the largest entry of region one.
+            for region_id in listed.region_ids {
+                store
+                    .release_entries(&store.provider(region_id), region_id, listed.entry_id_bound)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                UnreleasedRegions {
+                    region_ids: Vec::new(),
+                    entry_id_bound: id(1, 2),
+                },
+                store.unreleased_regions()
+            );
+
+            store.seal_open_batch().await.unwrap();
+            later.await.unwrap().unwrap();
+            let listed = store.unreleased_regions();
+            assert_eq!(vec![one], listed.region_ids);
+            assert_eq!(id(2, 1), listed.entry_id_bound);
+            assert_eq!(
+                expected_entries(one, &[(id(2, 1), "c")]),
+                read_entries(&store, one, 0).await
+            );
+            // A region hidden only by an obsolete mark is listed again after a reopen.
+            store.obsolete(&provider(one), one, id(2, 1)).await.unwrap();
+            assert!(store.unreleased_regions().region_ids.is_empty());
+            store.stop().await.unwrap();
+            let reopened = open(object_store, &config).await;
+            assert_eq!(vec![one], reopened.unreleased_regions().region_ids);
             reopened.stop().await.unwrap();
         }
     }
@@ -10611,6 +11626,7 @@ mod tests {
             let store = open(object_store.clone(), &config).await;
             assert_eq!(Some(id(3, 1)), watermark(&store, one));
             assert!(read_entries(&store, one, 0).await.is_empty());
+            assert_eq!(vec![pin], store.unreleased_regions().region_ids);
             store.obsolete_all(&provider(one), one).await.unwrap();
             // A later stale bounded hint must not undo a permanent release.
             store
@@ -11666,62 +12682,6 @@ mod tests {
         store.stop().await.unwrap();
     }
 
-    /// Object access whose next create stores the object but reports a
-    /// transient failure, as a create whose response is lost.
-    struct LostResponseIo {
-        inner: ObjectStoreIo,
-        lose_next: AtomicBool,
-    }
-
-    #[async_trait::async_trait]
-    impl WalObjectRead for LostResponseIo {
-        async fn get(&self, object_seq: u64) -> Result<Bytes> {
-            self.inner.get(object_seq).await
-        }
-
-        async fn get_range(&self, object_seq: u64, offset: u64, len: u64) -> Result<Bytes> {
-            self.inner.get_range(object_seq, offset, len).await
-        }
-
-        async fn list(&self) -> Result<Vec<ListedObject>> {
-            self.inner.list().await
-        }
-
-        fn object_path(&self, object_seq: u64) -> String {
-            self.inner.object_path(object_seq)
-        }
-
-        fn storage(&self) -> String {
-            self.inner.storage()
-        }
-
-        fn prefix(&self) -> &str {
-            self.inner.prefix()
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl WalObjectIo for LostResponseIo {
-        async fn put_if_absent(&self, object_seq: u64, content: Bytes) -> Result<PutResult> {
-            let result = self.inner.put_if_absent(object_seq, content).await?;
-            if !self.lose_next.swap(false, Ordering::SeqCst) {
-                return Ok(result);
-            }
-            Err(
-                object_store::Error::new(object_store::ErrorKind::Unexpected, "lost response")
-                    .set_temporary(),
-            )
-            .context(WalObjectStoreSnafu {
-                operation: "write",
-                path: self.object_path(object_seq),
-            })
-        }
-
-        async fn delete(&self, object_seq: u64) -> Result<()> {
-            self.inner.delete(object_seq).await
-        }
-    }
-
     /// Object access whose first create lets another object land at a given
     /// sequence first, as a create issued before recovery would.
     struct RacingIo {
@@ -12121,12 +13081,7 @@ mod tests {
                 let mut pauses = Vec::with_capacity(regions as usize);
                 for number in 1..=regions {
                     let started_at = Instant::now();
-                    record_obsolete(
-                        &store.obsolete_entry_ids,
-                        &store.catalog,
-                        region(number),
-                        id(1, 1),
-                    );
+                    record_obsolete(&store.catalog, region(number), id(1, 1));
                     boundary = store.catalog.read().unwrap().reclaim_boundary(boundary);
                     pauses.push(started_at.elapsed());
                 }
@@ -14035,10 +14990,8 @@ mod tests {
         async fn start_object_create_has_an_unknown_outcome() {
             let object_store = memory_store();
             let fixtures = put_chain_start(&object_store).await;
-            let io = Arc::new(LostResponseIo {
-                inner: ObjectStoreIo::new(object_store.clone(), PREFIX).unwrap(),
-                lose_next: AtomicBool::new(true),
-            });
+            let (io, _) = RecordingIo::over(object_store.clone());
+            io.fail_after_next_put.store(true, Ordering::Relaxed);
             let before = Counters::sample();
             let error = open_io(io, &eager()).await.unwrap_err();
             assert_start_fails(

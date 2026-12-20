@@ -222,7 +222,7 @@ fn date_functions_read_a_sparse_axis_by_its_positions() {
         .time
         .positions()
         .map(|(position, row)| {
-            let sample = cursor.at(row).expect("the axis and the fields are aligned");
+            let sample = cursor.at(row);
             match sample {
                 SampleRef::Float(value) => (position, value),
                 SampleRef::Missing => panic!("position {position} holds no value"),

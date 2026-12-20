@@ -48,15 +48,20 @@ static VAR_VALUES: Lazy<HashMap<&str, &str>> = Lazy::new(|| {
     ])
 });
 
-static SHOW_PATTERN: Lazy<Regex> = Lazy::new(|| Regex::new("(?i)^SHOW (.*?);?$").unwrap());
+// Patterns match a whole command; a prefix match would answer `BEGIN; <stmt>`
+// or `ROLLBACK TO SAVEPOINT s` and drop or fake the rest.
+static SHOW_PATTERN: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)^SHOW ([^;]*?)\s*;?\s*$").unwrap());
 static SET_TRANSACTION_PATTERN: Lazy<Regex> =
-    Lazy::new(|| Regex::new("(?i)^SET TRANSACTION (.*?);?$").unwrap());
+    Lazy::new(|| Regex::new(r"(?i)^SET TRANSACTION [^;]*;?\s*$").unwrap());
 static START_TRANSACTION_PATTERN: Lazy<Regex> =
-    Lazy::new(|| Regex::new("(?i)^(START TRANSACTION.*|BEGIN);?").unwrap());
-static COMMIT_TRANSACTION_PATTERN: Lazy<Regex> =
-    Lazy::new(|| Regex::new("(?i)^(COMMIT TRANSACTION|COMMIT);?").unwrap());
-static ABORT_TRANSACTION_PATTERN: Lazy<Regex> =
-    Lazy::new(|| Regex::new("(?i)^(ABORT TRANSACTION|ROLLBACK);?").unwrap());
+    Lazy::new(|| Regex::new(r"(?i)^(START TRANSACTION|BEGIN)\b[^;]*;?\s*$").unwrap());
+static COMMIT_TRANSACTION_PATTERN: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)^(COMMIT TRANSACTION|COMMIT)(\s+AND\s+(NO\s+)?CHAIN)?\s*;?\s*$").unwrap()
+});
+static ABORT_TRANSACTION_PATTERN: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)^(ABORT TRANSACTION|ROLLBACK)(\s+AND\s+(NO\s+)?CHAIN)?\s*;?\s*$").unwrap()
+});
 
 /// Test if given query statement matches the patterns
 pub(crate) fn matches(query: &str) -> bool {
@@ -181,6 +186,7 @@ mod test {
         assert_tag("abort transaction;", "ROLLBACK", query_context.clone());
         assert_tag("commit transaction;", "COMMIT", query_context.clone());
         assert_tag("COMMIT transaction;", "COMMIT", query_context.clone());
+        assert_tag("ROLLBACK AND CHAIN", "ROLLBACK", query_context.clone());
 
         let resp = get_data("SHOW transaction isolation level", query_context.clone());
         assert_eq!(1, resp.row_schema().len());
@@ -191,6 +197,15 @@ mod test {
         let resp = get_data("show default_transaction_isolation", query_context.clone());
         assert_eq!(1, resp.row_schema().len());
 
+        for query in [
+            "BEGIN; SELECT 1",
+            "COMMIT; SELECT 1",
+            "ROLLBACK TO SAVEPOINT s",
+            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED; SELECT 1",
+            "SHOW client_encoding; SELECT 1",
+        ] {
+            assert!(process(query, query_context.clone()).is_none(), "{query}");
+        }
         assert!(process("SELECT 1", query_context.clone()).is_none());
         assert!(process("SHOW TABLES ", query_context.clone()).is_none());
         assert!(process("SET TIME_ZONE=utc ", query_context.clone()).is_none());

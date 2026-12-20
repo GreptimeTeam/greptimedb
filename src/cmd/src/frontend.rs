@@ -19,7 +19,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use cache::{build_fundamental_cache_registry, with_default_composite_cache_registry};
 use catalog::information_extension::DistributedInformationExtension;
 use catalog::information_schema::InformationExtensionRef;
@@ -31,7 +30,7 @@ use clap::Parser;
 use client::client_manager::NodeClients;
 use common_base::Plugins;
 use common_base::secrets::SecretString;
-use common_config::{Configurable, DEFAULT_DATA_HOME};
+use common_config::DEFAULT_DATA_HOME;
 use common_error::ext::BoxedError;
 use common_meta::cache::{CacheRegistryBuilder, LayeredCacheRegistryBuilder};
 use common_query::prelude::set_default_prefix;
@@ -45,7 +44,7 @@ use frontend::heartbeat::{
     FrontendHeartbeatExtensions, HeartbeatTask, heartbeat_response_handler_executor,
 };
 use frontend::instance::builder::FrontendBuilder;
-use frontend::server::Services;
+use frontend_server::FrontendServerBuilder;
 use meta_client::{MetaClientOptions, MetaClientRef, MetaClientType};
 use plugins::PluginOptions;
 use plugins::frontend::context::{
@@ -57,9 +56,10 @@ use servers::tls::{TlsMode, TlsOption, merge_tls_option};
 use snafu::{OptionExt, ResultExt};
 use tracing_appender::non_blocking::WorkerGuard;
 
+use crate::config::load_server_options;
 use crate::error::{self, OtherSnafu, Result};
 use crate::options::{GlobalOptions, GreptimeOptions};
-use crate::{App, create_resource_limit_metrics, log_versions, maybe_activate_heap_profile};
+use crate::{BuiltinApp, create_resource_limit_metrics, log_versions, maybe_activate_heap_profile};
 
 type FrontendOptions = GreptimeOptions<frontend::frontend::FrontendOptions>;
 type HeartbeatExtensionSetupFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
@@ -86,8 +86,7 @@ impl Instance {
     }
 }
 
-#[async_trait]
-impl App for Instance {
+impl BuiltinApp for Instance {
     fn name(&self) -> &str {
         APP_NAME
     }
@@ -245,11 +244,11 @@ pub struct StartCommand {
 
 impl StartCommand {
     fn load_options(&self, global_options: &GlobalOptions) -> Result<FrontendOptions> {
-        let mut opts = FrontendOptions::load_layered_options(
+        let mut opts = load_server_options(
             self.config_file.as_deref(),
-            self.env_prefix.as_ref(),
-        )
-        .context(error::LoadLayeredConfigSnafu)?;
+            &self.env_prefix,
+            global_options.strict,
+        )?;
 
         self.merge_with_cli_options(global_options, &mut opts)?;
 
@@ -389,7 +388,7 @@ impl StartCommand {
 
         common_runtime::init_global_runtimes(&opts.runtime);
 
-        crate::options::flush_dropped_plugin_warnings();
+        crate::options::flush_deferred_config_diagnostics();
         log_versions(verbose_version(), short_version(), APP_NAME);
         maybe_activate_heap_profile(&opts.component.memory);
         create_resource_limit_metrics(APP_NAME);
@@ -559,7 +558,7 @@ impl StartCommand {
             heartbeat_extensions,
         ));
 
-        let servers = Services::new(opts, instance.clone(), plugins)
+        let servers = FrontendServerBuilder::new(opts, instance.clone(), plugins)
             .build()
             .context(error::StartFrontendSnafu)?;
 
@@ -636,6 +635,7 @@ fn create_heartbeat_task_with_extensions(
         executor,
         stat,
     )
+    .with_cache_invalidator(instance.cache_invalidator().clone())
     .with_extensions(extensions)
 }
 
@@ -645,6 +645,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use async_trait::async_trait;
     use auth::{Identity, Password, UserProviderRef};
     use clap::{CommandFactory, Parser};
     use common_base::readable_size::ReadableSize;
@@ -777,6 +778,7 @@ mod tests {
         assert_eq!(ReadableSize::mb(64), opts.http.body_limit);
         assert_eq!(opts.mysql.addr, "127.0.0.1:5678");
         assert_eq!(opts.postgres.addr, "127.0.0.1:5432");
+        assert_eq!(ReadableSize::mb(64), opts.postgres.max_copy_in_payload);
 
         let internal_grpc = opts.internal_grpc.as_ref().unwrap();
         assert_eq!(internal_grpc.bind_addr, "127.0.0.1:4010");
@@ -786,12 +788,7 @@ mod tests {
 
         assert_eq!(opts.grpc.bind_addr, default_opts.grpc.bind_addr);
         assert!(opts.mysql.enable);
-        assert_eq!(opts.mysql.runtime_size, default_opts.mysql.runtime_size);
         assert!(opts.postgres.enable);
-        assert_eq!(
-            opts.postgres.runtime_size,
-            default_opts.postgres.runtime_size
-        );
         assert!(opts.opentsdb.enable);
 
         assert!(!opts.influxdb.enable);
@@ -805,6 +802,9 @@ mod tests {
             addr = "127.0.0.1:4000"
             timeout = "0s"
             body_limit = "2GB"
+
+            [postgres]
+            max_copy_in_payload = "128MB"
 
             [opentsdb]
             enable = false
@@ -827,6 +827,7 @@ mod tests {
         assert_eq!(Duration::from_secs(0), fe_opts.http.timeout);
 
         assert_eq!(ReadableSize::gb(2), fe_opts.http.body_limit);
+        assert_eq!(ReadableSize::mb(128), fe_opts.postgres.max_copy_in_payload);
 
         assert_eq!("debug", fe_opts.logging.level.as_ref().unwrap());
         assert_eq!(
@@ -881,6 +882,7 @@ mod tests {
 
                 #[cfg(feature = "tokio-console")]
                 tokio_console_addr: None,
+                strict: false,
             })
             .unwrap()
             .component;
@@ -921,11 +923,11 @@ mod tests {
                     Some("127.0.0.1:14002"),
                 ),
                 (
-                    // mysql.runtime_size = 11
+                    // mysql.prepared_stmt_cache_size = 11
                     [
                         env_prefix.to_string(),
                         "mysql".to_uppercase(),
-                        "runtime_size".to_uppercase(),
+                        "prepared_stmt_cache_size".to_uppercase(),
                     ]
                     .join(ENV_VAR_SEP),
                     Some("11"),
@@ -962,7 +964,7 @@ mod tests {
                 let fe_opts = command.load_options(&Default::default()).unwrap().component;
 
                 // Should be read from env, env > default values.
-                assert_eq!(fe_opts.mysql.runtime_size, 11);
+                assert_eq!(fe_opts.mysql.prepared_stmt_cache_size, 11);
                 assert_eq!(
                     fe_opts.meta_client.unwrap().metasrv_addrs,
                     vec![

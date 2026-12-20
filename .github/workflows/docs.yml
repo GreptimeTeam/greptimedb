@@ -33,6 +33,10 @@ on:
 
 name: Docs CI
 
+# Least-privilege default for every job; jobs that need more grant it explicitly.
+permissions:
+  contents: read
+
 # To pass the required status check, see:
 # https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/defining-the-mergeability-of-pull-requests/troubleshooting-required-status-checks#handling-skipped-but-required-checks
 
@@ -73,6 +77,7 @@ jobs:
           - test
           - coverage
           - Sqlness Test (Flat format)
+          - Sqlness Test (Native PromQL)
           - Compatibility Test (recent releases)
           - GitHub Script Tests (Rust CI)
           - GitHub Script Tests (Integration CI)

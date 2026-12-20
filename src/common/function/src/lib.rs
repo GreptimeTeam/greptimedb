@@ -20,6 +20,7 @@ mod system;
 mod uddsketch_compat;
 
 pub mod aggrs;
+pub mod flow_admin_args;
 pub mod function;
 pub mod function_factory;
 pub mod function_registry;

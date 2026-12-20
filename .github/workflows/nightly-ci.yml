@@ -9,6 +9,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
   cancel-in-progress: true
 
+# Least-privilege default for every job; jobs that need more grant it explicitly.
+permissions:
+  contents: read
+
 jobs:
   sqlness-test:
     name: Run sqlness test
@@ -206,6 +210,9 @@ jobs:
     name: Send notification to Greptime team
     needs: [check-status]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write # cyborg report-ci-failure opens an issue with GITHUB_TOKEN.
     env:
       SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL_DEVELOP_CHANNEL }}
     steps:

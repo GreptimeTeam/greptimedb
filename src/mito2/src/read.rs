@@ -20,6 +20,7 @@ pub mod dedup;
 pub mod flat_dedup;
 pub mod flat_merge;
 pub mod flat_projection;
+pub(crate) mod key_order;
 pub mod last_row;
 pub mod projection;
 pub(crate) mod prune;
@@ -29,12 +30,11 @@ pub mod range;
 pub mod range_cache;
 #[cfg(not(feature = "test"))]
 pub(crate) mod range_cache;
+pub(crate) mod read_ahead;
 pub mod read_columns;
 pub mod scan_region;
 pub mod scan_util;
 pub(crate) mod seq_scan;
-pub(crate) mod series_candidate;
-pub(crate) mod series_reader;
 pub mod series_scan;
 pub mod stream;
 pub(crate) mod unordered_scan;
@@ -73,6 +73,7 @@ use crate::error::{
     Result,
 };
 use crate::memtable::BoxedRecordBatchIterator;
+use crate::region::options::MergeMode;
 
 pub(crate) fn timestamp_array_to_i64_slice(arr: &ArrayRef) -> &[i64] {
     use datatypes::arrow::array::{
@@ -504,6 +505,10 @@ impl Batch {
     /// This method deduplicates rows with the same timestamp (keeping the first row in each
     /// timestamp range as the base row) and fills null fields from subsequent rows until all
     /// fields are filled or a delete operation is encountered.
+    ///
+    /// If a Put base row has a delete under it, the delete row is kept right after the merged
+    /// row. Readers then stop filling null fields at the delete instead of taking values from
+    /// older versions in other sources.
     pub(crate) fn merge_last_non_null(&mut self) -> Result<()> {
         let num_rows = self.num_rows();
         if num_rows < 2 {
@@ -581,6 +586,17 @@ impl Batch {
                             }
                         }
                     }
+                }
+            }
+
+            // Keeps the first delete under a Put base row as a barrier.
+            if op_types[start] != OpType::Delete as u8
+                && let Some(delete_idx) =
+                    ((start + 1)..end).find(|&i| op_types[i] == OpType::Delete as u8)
+            {
+                base_indices.push(delete_idx as u32);
+                for idx in &mut field_indices {
+                    idx.push(delete_idx as u32);
                 }
             }
 
@@ -986,6 +1002,7 @@ impl From<Batch> for BatchBuilder {
 pub struct FlatSource {
     schema: SchemaRef,
     inner: FlatSourceInner,
+    dedup_mode: Option<MergeMode>,
 }
 
 impl FlatSource {
@@ -994,6 +1011,7 @@ impl FlatSource {
         Self {
             schema,
             inner: FlatSourceInner::Iter(iter),
+            dedup_mode: None,
         }
     }
 
@@ -1002,7 +1020,18 @@ impl FlatSource {
         Self {
             schema,
             inner: FlatSourceInner::Stream(stream),
+            dedup_mode: None,
         }
+    }
+
+    /// Records the merge mode used to fold versions in this source.
+    pub(crate) fn with_dedup_mode(mut self, mode: Option<MergeMode>) -> Self {
+        self.dedup_mode = mode;
+        self
+    }
+
+    pub(crate) fn dedup_mode(&self) -> Option<MergeMode> {
+        self.dedup_mode
     }
 
     pub(crate) fn schema(&self) -> &SchemaRef {
@@ -1596,7 +1625,7 @@ mod tests {
     #[test]
     fn test_merge_last_non_null_stop_at_delete_row() {
         // A delete row in older duplicates should stop filling to avoid resurrecting values before
-        // deletion.
+        // deletion. The delete is kept so readers don't fill fields from other sources either.
         let mut batch = new_batch_with_u64_fields(
             &[1, 1, 1],
             &[3, 2, 1],
@@ -1609,10 +1638,10 @@ mod tests {
         batch.merge_last_non_null().unwrap();
 
         let expect = new_batch_with_u64_fields(
-            &[1],
-            &[3],
-            &[OpType::Put],
-            &[(1, &[None]), (2, &[Some(100)])],
+            &[1, 1],
+            &[3, 2],
+            &[OpType::Put, OpType::Delete],
+            &[(1, &[None, Some(10)]), (2, &[Some(100), Some(200)])],
         );
         assert_eq!(expect, batch);
     }

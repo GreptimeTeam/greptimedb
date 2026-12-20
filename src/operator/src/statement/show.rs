@@ -30,8 +30,9 @@ use sql::statements::show::{
     ShowIndex, ShowKind, ShowProcessList, ShowRegion, ShowTableStatus, ShowTables, ShowVariables,
     ShowViews,
 };
+use store_api::metric_engine_consts::{LOGICAL_TABLE_METADATA_KEY, is_metric_engine};
 use table::TableRef;
-use table::metadata::{TableInfo, TableType};
+use table::metadata::{TableInfo, TableInfoRef, TableType};
 use table::table_name::TableName;
 
 use crate::error::{
@@ -112,8 +113,10 @@ impl StatementExecutor {
         &self,
         database_name: &str,
         opts: OptionMap,
+        query_ctx: &QueryContextRef,
     ) -> Result<Output> {
-        query::sql::show_create_database(database_name, opts).context(ExecuteStatementSnafu)
+        query::sql::show_create_database(database_name, opts, query_ctx)
+            .context(ExecuteStatementSnafu)
     }
 
     #[tracing::instrument(skip_all)]
@@ -146,6 +149,10 @@ impl StatementExecutor {
             table_info = Arc::new(latest_info);
         }
 
+        table_info = self
+            .with_current_physical_table_name(&table_name, table_info)
+            .await?;
+
         if table_info.table_type != TableType::Base {
             return error::ShowCreateTableBaseOnlySnafu {
                 table_name: table_name.to_string(),
@@ -177,6 +184,64 @@ impl StatementExecutor {
 
         query::sql::show_create_table(table_info, schema_options, partitions, query_ctx)
             .context(ExecuteStatementSnafu)
+    }
+
+    /// `show_create_table` receives `table` from the catalog view (which already carries
+    /// the current physical table name), but re-reading the latest `TableInfo` replaces
+    /// `table_info` wholesale and drops that refresh. Re-resolve the physical table by
+    /// route and return a copy of `table_info` with `on_physical_table` set to the
+    /// current physical table name.
+    async fn with_current_physical_table_name(
+        &self,
+        table_name: &TableName,
+        table_info: TableInfoRef,
+    ) -> Result<TableInfoRef> {
+        if !is_metric_engine(&table_info.meta.engine)
+            || !table_info
+                .meta
+                .options
+                .extra_options
+                .contains_key(LOGICAL_TABLE_METADATA_KEY)
+        {
+            return Ok(table_info);
+        }
+
+        let (physical_table_id, _) = self
+            .partition_manager
+            .find_physical_table_route_with_id(table_info.table_id())
+            .await
+            .context(error::FindTablePartitionRuleSnafu {
+                table_name: &table_name.table_name,
+            })?;
+
+        let Some(physical) = self
+            .table_metadata_manager
+            .table_info_manager()
+            .get(physical_table_id)
+            .await
+            .context(TableMetadataManagerSnafu)?
+        else {
+            return Ok(table_info);
+        };
+
+        let physical_name = physical.into_inner().table_info.name;
+        if table_info
+            .meta
+            .options
+            .extra_options
+            .get(LOGICAL_TABLE_METADATA_KEY)
+            == Some(&physical_name)
+        {
+            return Ok(table_info);
+        }
+
+        let mut new_table_info = table_info.as_ref().clone();
+        new_table_info
+            .meta
+            .options
+            .extra_options
+            .insert(LOGICAL_TABLE_METADATA_KEY.to_string(), physical_name);
+        Ok(Arc::new(new_table_info))
     }
 
     #[tracing::instrument(skip_all)]
@@ -314,8 +379,7 @@ impl StatementExecutor {
                 flow_name: &flow_name,
             })?;
 
-        query::sql::show_create_flow(obj_name.clone(), flow_val, query_ctx)
-            .context(error::ExecuteStatementSnafu)
+        query::sql::show_create_flow(flow_val, query_ctx).context(error::ExecuteStatementSnafu)
     }
 
     #[cfg(feature = "enterprise")]
@@ -423,7 +487,7 @@ pub(crate) fn create_partitions_stmt(
             partition
                 .partition_expr
                 .as_ref()
-                .map(|expr| expr.to_parser_expr())
+                .map(|expr| expr.as_ref().to_parser_expr())
         })
         .collect();
 

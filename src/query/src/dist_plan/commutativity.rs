@@ -24,35 +24,19 @@ use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_expr::expr::NullTreatment;
 use datafusion_expr::{Expr, LogicalPlan, UserDefinedLogicalNode};
 use promql::extension_plan::{
-    EmptyMetric, FusedSeries, InstantManipulate, RangeManipulate, RawSeriesSource, SeriesDivide,
-    SeriesNormalize,
+    EmptyMetric, FusedOutputFormat, FusedSeries, InstantManipulate, RangeManipulate,
+    RawSeriesSource, SeriesDivide, SeriesNormalize,
 };
-use promql::native::plan::{AggregateStage, NativeExpr, reads_across_series};
+use promql::native::plan::{
+    AggregateStage, NativeExpr, paired_candidate_ranking, reads_across_series,
+};
+use promql::native::segment::region_local_segment;
 use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
 
 use crate::dist_plan::MergeScanLogicalPlan;
 use crate::dist_plan::analyzer::AliasMapping;
 use crate::dist_plan::merge_sort::{MergeSortLogicalPlan, merge_sort_transformer};
-use crate::promql::planner::native::{independent_scan_pair, pointwise_operand, same_table_scans};
-
-/// Whether `node` is a node the analyzer runs where the scan it reads is planned.
-///
-/// A region only ever runs a fused node over its own scan, and the analyzer puts one there by
-/// classifying it as commutative - which is also the only placement a node over a bare scan has,
-/// because a bare scan is never shipped across a region boundary. A planner that has to commit to
-/// a plan before the analyzer runs asks this to know whether that placement exists: `false` says
-/// every input of this node has to be a source that names its region.
-pub(crate) fn region_local_node(node: &dyn UserDefinedLogicalNode) -> bool {
-    matches!(
-        Categorizer::check_extension_plan(node, &AliasMapping::default()),
-        Commutativity::Commutative
-    )
-}
-
-pub struct StepTransformAction {
-    extra_parent_plans: Vec<LogicalPlan>,
-    new_child_plan: Option<LogicalPlan>,
-}
+use crate::promql::planner::native::{independent_scan_pair, same_table_scans};
 
 /// generate the upper aggregation plan that will execute on the frontend.
 /// Basically a logical plan resembling the following:
@@ -65,7 +49,7 @@ pub struct StepTransformAction {
 /// of the upper aggregation plan.
 pub fn step_aggr_to_upper_aggr(
     aggr_plan: &LogicalPlan,
-) -> datafusion_common::Result<StepTransformAction> {
+) -> datafusion_common::Result<TransformerAction> {
     let LogicalPlan::Aggregate(input_aggr) = aggr_plan else {
         return Err(datafusion_common::DataFusionError::Plan(
             "step_aggr_to_upper_aggr only accepts Aggregate plan".to_string(),
@@ -85,22 +69,19 @@ pub fn step_aggr_to_upper_aggr(
 
     let step_aggr_plan = StateMergeHelper::split_aggr_node(input_aggr.clone())?;
 
-    // TODO(discord9): remove duplication
-    let ret = StepTransformAction {
-        extra_parent_plans: vec![step_aggr_plan.upper_merge.clone()],
-        new_child_plan: Some(step_aggr_plan.lower_state.clone()),
-    };
-    Ok(ret)
+    Ok(TransformerAction {
+        extra_parent_plans: vec![step_aggr_plan.upper_merge],
+        new_child_plan: Some(step_aggr_plan.lower_state),
+    })
 }
 
-#[allow(dead_code)]
 pub enum Commutativity {
     Commutative,
     PartialCommutative,
     ConditionalCommutative(Option<Transformer>),
     TransformedCommutative {
         /// Return plans from parent to child order
-        transformer: Option<StageTransformer>,
+        transformer: StageTransformer,
     },
     NonCommutative,
     Unimplemented,
@@ -156,17 +137,12 @@ impl Categorizer {
                 if !matches_partition && is_all_steppable {
                     debug!("Plan is steppable: {plan}");
                     return Ok(Commutativity::TransformedCommutative {
-                        transformer: Some(Arc::new(|plan: &LogicalPlan| {
+                        transformer: Arc::new(|plan: &LogicalPlan| {
                             debug!("Before Step optimize: {plan}");
-                            let ret = step_aggr_to_upper_aggr(plan);
-                            ret.inspect_err(|err| {
+                            step_aggr_to_upper_aggr(plan).inspect_err(|err| {
                                 common_telemetry::error!("Failed to step aggregate plan: {err:?}");
                             })
-                            .map(|s| TransformerAction {
-                                extra_parent_plans: s.extra_parent_plans,
-                                new_child_plan: s.new_child_plan,
-                            })
-                        })),
+                        }),
                     });
                 }
                 if !matches_partition {
@@ -306,10 +282,11 @@ impl Categorizer {
                     NativeExpr::Aggregate { input, op }
                         if op.stage == AggregateStage::Partial && !reads_across_series(input)
                 );
-                let per_series = pointwise_operand(root) || independent_scan_pair(root);
                 // A gather of one raw scan does not establish region-global ownership. Cross-series
-                // consumers need their existing split or frontend placement.
-                if reads_across_series(root) && !per_series && !partial {
+                // consumers need their existing split or frontend placement. An isolated candidate
+                // ranking is not provable from its tree alone: the analyzer checks its pairing with
+                // a global ranking before admitting it.
+                if !region_local_segment(root) && !partial {
                     return Commutativity::NonCommutative;
                 }
 
@@ -430,6 +407,50 @@ impl Categorizer {
 
         true
     }
+}
+
+/// Whether `candidate` is the isolated candidate of the global ranking `parent`.
+///
+/// The candidate's expression shape alone is not a placement proof: it must publish an evaluated
+/// series frame to a parent fused ranking consuming it as its only input and ranking the same
+/// fixed `topk` or `bottomk` over that frame, with the same direction, grouping and `k`. A ranking
+/// without this direct paired parent stays non-commutative.
+pub(crate) fn paired_isolated_candidate(candidate: &LogicalPlan, parent: &LogicalPlan) -> bool {
+    let (LogicalPlan::Extension(candidate_ext), LogicalPlan::Extension(parent_ext)) =
+        (candidate, parent)
+    else {
+        return false;
+    };
+    let Some(candidate_fused) = candidate_ext.node.as_any().downcast_ref::<FusedSeries>() else {
+        return false;
+    };
+    let Some(parent_fused) = parent_ext.node.as_any().downcast_ref::<FusedSeries>() else {
+        return false;
+    };
+    if candidate_fused.is_canonical_producer()
+        || parent_fused.is_canonical_producer()
+        || candidate_fused.format() != FusedOutputFormat::SeriesFrame
+        || candidate_fused.binding().metric_name.is_none()
+    {
+        return false;
+    }
+    let [table_scan] = candidate_fused.children() else {
+        return false;
+    };
+    if !matches!(table_scan, LogicalPlan::TableScan(_)) {
+        return false;
+    }
+    let [child] = parent_fused.children() else {
+        return false;
+    };
+    let LogicalPlan::Extension(child_ext) = child else {
+        return false;
+    };
+    let Some(child_fused) = child_ext.node.as_any().downcast_ref::<FusedSeries>() else {
+        return false;
+    };
+    child_fused == candidate_fused
+        && paired_candidate_ranking(candidate_fused.tree().root(), parent_fused.tree().root())
 }
 
 #[cfg(test)]
@@ -647,6 +668,7 @@ mod tests {
                         output: evaluated.clone(),
                         source_index: 0,
                         ordering: SeriesOrdering::KeyThenTime,
+                        time_unit: Default::default(),
                     }),
                     output: evaluated.clone(),
                 }),
@@ -836,6 +858,75 @@ mod tests {
         ));
     }
 
+    /// A complete `topk` over one bare scan has no paired global ranking above it, so it must not
+    /// commute to the regions: two regions ranking their own series separately could emit both a
+    /// 10 and a 9 instead of only the global 10.
+    #[test]
+    fn plain_topk_without_a_paired_global_rank_is_not_commutative() {
+        let mut stmt = native_statement();
+        stmt.expr = parser::parse("topk(1, some_metric)").unwrap();
+        let series_schema = Arc::new(SeriesSchema {
+            fields: Arc::from([FieldSpec { name: "v0".into() }]),
+            eval_grid: None,
+        });
+        let tree = compile_selectors(
+            &stmt,
+            &|_| Ok(Arc::clone(&series_schema)),
+            SeriesOrdering::Contiguous,
+            Some(FieldKind::Float),
+        )
+        .unwrap()
+        .tree;
+        let output_schema: DFSchemaRef = Arc::new(
+            DFSchema::new_with_metadata(
+                vec![
+                    (
+                        None,
+                        Arc::new(Field::new("v0", ArrowDataType::Float64, true)),
+                    ),
+                    (
+                        None,
+                        Arc::new(Field::new(
+                            "ts",
+                            ArrowDataType::Timestamp(ArrowTimeUnit::Millisecond, None),
+                            false,
+                        )),
+                    ),
+                ],
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let plan = LogicalPlan::Extension(Extension {
+            node: Arc::new(
+                FusedSeries::try_new(
+                    Arc::from("topk(1, some_metric)"),
+                    tree,
+                    FusedSeriesBinding {
+                        grid: statement_grid(&stmt).unwrap(),
+                        time_index: "ts".to_string(),
+                        tags: Vec::new(),
+                        metric_name: Some(Arc::from("some_metric")),
+                    },
+                    vec![table_scan_plan()],
+                    output_schema,
+                )
+                .unwrap(),
+            ),
+        });
+        assert!(matches!(
+            Categorizer::check_plan(&plan, None).unwrap(),
+            Commutativity::NonCommutative
+        ));
+        let analyzed = analyze(DistPlannerAnalyzer::default(), plan);
+        assert!(
+            !any_remote_input_holds(&analyzed, |plan| {
+                matches!(plan, LogicalPlan::Extension(extension) if extension.node.as_any().is::<FusedSeries>())
+            }),
+            "the unpaired ranking must stay above the regions: {analyzed}"
+        );
+    }
+
     /// The region builds the node from the scan's own raw-series entrypoint, so an input that is
     /// not that scan leaves the node with nothing to read where it would be placed.
     #[test]
@@ -900,6 +991,7 @@ mod tests {
                 output: raw.clone(),
                 source_index: 0,
                 ordering: SeriesOrdering::KeyThenTime,
+                time_unit: Default::default(),
             }),
             output: raw,
         };
@@ -1379,7 +1471,7 @@ mod tests {
     /// the final half still never crosses: the categorizer places each by its own shape, and the
     /// encoder is not part of the decision.
     #[test]
-    fn an_ordinary_producer_is_placed_by_encodability_not_by_the_state_exception() {
+    fn an_ordinary_producer_is_placed_by_encodability() {
         let scan = table_scan_plan();
         let split = split_aggregate_plan(scan.clone());
         let producer_placed = analyze(DistPlannerAnalyzer::default(), split.clone());
@@ -1455,10 +1547,6 @@ pub struct TransformerAction {
     pub extra_parent_plans: Vec<LogicalPlan>,
     /// new child plan, if None, use the original plan.
     pub new_child_plan: Option<LogicalPlan>,
-}
-
-pub fn partial_commutative_transformer(plan: &LogicalPlan) -> Option<LogicalPlan> {
-    Some(plan.clone())
 }
 
 fn has_subquery(plan: &LogicalPlan) -> DfResult<bool> {

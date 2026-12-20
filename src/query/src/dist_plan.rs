@@ -14,8 +14,12 @@
 
 mod analyzer;
 mod commutativity;
+mod dist_join_planner;
 mod dyn_filter_bridge;
 mod filter_id;
+mod materialize_broadcast_join;
+mod materialize_exec;
+mod materialized_input;
 mod merge_scan;
 mod merge_sort;
 mod planner;
@@ -25,14 +29,25 @@ mod remote_dyn_filter_receiver;
 mod remote_dyn_filter_registry;
 
 pub use analyzer::{DistPlannerAnalyzer, DistPlannerOptions};
-pub(crate) use commutativity::region_local_node;
 #[cfg(test)]
 pub(crate) use commutativity::{Categorizer, Commutativity};
-pub use filter_id::{FilterFingerprint, FilterId, ParseFilterIdError, RemoteDynFilterProducerId};
+#[cfg(test)]
+pub(crate) use dist_join_planner::DistJoinTableStats;
+pub(crate) use dist_join_planner::{
+    DistJoinStats, MAX_BROADCAST_BUILD_BYTES, aggregate_region_stats, candidate_joins,
+    expected_region_ids, restore_join_schema, side_base_table_id,
+};
+#[cfg(test)]
+pub(crate) use filter_id::FilterFingerprint;
+pub(crate) use filter_id::{FilterId, RemoteDynFilterProducerId};
+pub(crate) use materialize_broadcast_join::MaterializeBroadcastJoin;
+pub(crate) use materialize_exec::{BroadcastMaterializeError, MaterializeExec};
+pub(crate) use materialized_input::MaterializedInput;
 pub use merge_scan::{MergeScanExec, MergeScanLogicalPlan};
 pub(crate) use merge_sort::{MergeSortExec, MergeSortLogicalPlan};
+pub(crate) use planner::table_series_disjoint;
 pub use planner::{DistExtensionPlanner, MergeSortExtensionPlanner};
-pub use predicate_extractor::PredicateExtractor;
+pub(crate) use predicate_extractor::PredicateExtractor;
 pub use region_pruner::ConstraintPruner;
 pub use remote_dyn_filter_receiver::{
     RemoteDynFilterReceiverExtensionPlanner, RemoteDynFilterReceiverInjector,

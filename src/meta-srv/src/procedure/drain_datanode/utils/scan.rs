@@ -23,9 +23,11 @@ use common_meta::wal_provider::extract_topic_from_wal_options;
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use snafu::ResultExt;
+use store_api::region_engine::RegionRole;
 use store_api::storage::RegionId;
 
 use crate::error::{self, Result};
+use crate::procedure::drain_datanode::utils;
 use crate::procedure::drain_datanode::utils::batch_aggregator::BatchAggregator;
 
 /// A paused scan owns at most a metadata page, one table's routes/WAL options,
@@ -92,12 +94,12 @@ impl RegionScan {
     }
 
     /// Returns at most `max_regions` regions that can share a migration procedure.
-    /// Applies `should_skip` to source leaders before buffering them.
+    /// Applies `should_skip` to leaders and followers on the source datanode before buffering them.
     /// Retains the rest of the group for the next call. A zero limit behaves as one.
     /// Returns `None` only after the metadata stream and buffered groups are exhausted.
     pub(crate) async fn next_group(
         &mut self,
-        mut should_skip: impl FnMut(RegionId) -> bool,
+        mut should_skip: impl FnMut(RegionId, RegionRole) -> bool,
         max_regions: usize,
     ) -> Result<Option<Vec<RegionId>>> {
         loop {
@@ -127,20 +129,17 @@ impl RegionScan {
     /// Scans the current table until a group is ready or all its routes are consumed.
     fn scan_current_table(
         &mut self,
-        should_skip: &mut impl FnMut(RegionId) -> bool,
+        should_skip: &mut impl FnMut(RegionId, RegionRole) -> bool,
     ) -> Option<Vec<RegionId>> {
         let (value, routes) = self.current_table.as_mut()?;
         for route in routes.by_ref() {
-            if route
-                .follower_peers
-                .iter()
-                .any(|peer| peer.id == self.node_id)
-            {
+            let Some(role) = utils::region_role(&route, self.node_id) else {
+                continue;
+            };
+            if role == RegionRole::Follower {
                 self.follower_count += 1;
             }
-            if route.leader_peer.as_ref().map(|peer| peer.id) != Some(self.node_id)
-                || should_skip(route.region.id)
-            {
+            if should_skip(route.region.id, role) {
                 continue;
             }
             let region_id = route.region.id;
@@ -187,6 +186,7 @@ impl RegionScan {
 
 #[cfg(test)]
 mod tests {
+    use store_api::region_engine::RegionRole;
     use store_api::storage::RegionId;
 
     use super::RegionScan;
@@ -200,13 +200,13 @@ mod tests {
         create_kafka_table(&env, 1024, 9, 2).await;
         create_kafka_table(&env, 1025, 3, 2).await;
         let mut scan = RegionScan::new(&env.table_metadata_manager, 1, 2, 8);
-        let first = scan.next_group(|_| false, 2).await.unwrap().unwrap();
+        let first = scan.next_group(|_, _| false, 2).await.unwrap().unwrap();
         assert_eq!(vec![RegionId::new(1024, 0), RegionId::new(1024, 2)], first);
         // The first child can be dispatched before even the first table is exhausted.
         assert_eq!(6, scan.current_table.as_ref().unwrap().1.len());
         assert!(!scan.exhausted);
         let mut seen = first;
-        while let Some(group) = scan.next_group(|_| false, 2).await.unwrap() {
+        while let Some(group) = scan.next_group(|_, _| false, 2).await.unwrap() {
             assert!(group.len() <= 2);
             let first = group[0];
             assert!(
@@ -234,7 +234,11 @@ mod tests {
 
         let mut scan = RegionScan::new(&env.table_metadata_manager, 1, 4, 16);
         let mut leaders = vec![];
-        while let Some(group) = scan.next_group(|_| false, 4).await.unwrap() {
+        while let Some(group) = scan
+            .next_group(|_, role| role == RegionRole::Follower, 4)
+            .await
+            .unwrap()
+        {
             leaders.extend(group);
         }
         assert_eq!(vec![first], leaders);
@@ -247,7 +251,7 @@ mod tests {
 
         let mut scan = RegionScan::new(&env.table_metadata_manager, 1, 4, 16);
         let mut leaders = vec![];
-        while let Some(group) = scan.next_group(|_| false, 4).await.unwrap() {
+        while let Some(group) = scan.next_group(|_, _| false, 4).await.unwrap() {
             leaders.extend(group);
         }
         assert!(leaders.is_empty());
@@ -265,7 +269,17 @@ mod tests {
 
         let mut scan = RegionScan::new(&env.table_metadata_manager, 1, 4, 16);
         let mut leaders = vec![];
-        while let Some(group) = scan.next_group(|_| false, 4).await.unwrap() {
+        while let Some(group) = scan
+            .next_group(
+                |id, role| {
+                    assert_eq!((region_id, RegionRole::Follower), (id, role));
+                    true
+                },
+                4,
+            )
+            .await
+            .unwrap()
+        {
             leaders.extend(group);
         }
         assert!(leaders.is_empty());
@@ -277,7 +291,7 @@ mod tests {
         create_kafka_table(&env, 1024, 4, 1).await;
         let mut scan = RegionScan::new(&env.table_metadata_manager, 1, 4, 16);
         for (limit, expected) in [(1, vec![0]), (2, vec![1, 2]), (1, vec![3])] {
-            let group = scan.next_group(|_| false, limit).await.unwrap().unwrap();
+            let group = scan.next_group(|_, _| false, limit).await.unwrap().unwrap();
             assert_eq!(
                 expected
                     .into_iter()
@@ -286,7 +300,7 @@ mod tests {
                 group
             );
         }
-        assert!(scan.next_group(|_| false, 4).await.unwrap().is_none());
+        assert!(scan.next_group(|_, _| false, 4).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -313,7 +327,7 @@ mod tests {
             let mut regions = Vec::new();
             while let Some(group) = scan
                 .next_group(
-                    |region| {
+                    |region, _| {
                         checked.push(region);
                         skipped.contains(&region)
                     },
@@ -352,9 +366,9 @@ mod tests {
         for i in 0..3 {
             assert_eq!(
                 Some(vec![RegionId::new(1024, i)]),
-                scan.next_group(|_| false, 4).await.unwrap()
+                scan.next_group(|_, _| false, 4).await.unwrap()
             );
         }
-        assert!(scan.next_group(|_| false, 4).await.unwrap().is_none());
+        assert!(scan.next_group(|_, _| false, 4).await.unwrap().is_none());
     }
 }

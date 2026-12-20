@@ -14,45 +14,108 @@
 
 //! Worker-owned background maintenance for series indexes.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::panic::AssertUnwindSafe;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use common_telemetry::{info, warn};
-use object_store::ObjectStore;
-use snafu::ensure;
-use tokio::sync::mpsc::{self, Receiver, Sender, UnboundedReceiver};
+use common_base::Plugins;
+use common_meta::key::SchemaMetadataManagerRef;
+use common_telemetry::{debug, info, warn};
+use common_time::util::current_time_millis;
+use common_time::{TimeToLive, Timestamp};
+use futures::stream::FuturesUnordered;
+use futures::{FutureExt, StreamExt};
+use snafu::{ResultExt, ensure};
+use store_api::metadata::RegionMetadataRef;
+use store_api::storage::{FileId, RegionId};
+use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
 
-use crate::error::{InvalidRequestSnafu, RegionBusySnafu, Result, WorkerStoppedSnafu};
-use crate::metrics::{
-    SERIES_INDEX_CAPACITY_DEFERRED, SERIES_INDEX_DISK_BYTES, SERIES_INDEX_RECONCILE_TOTAL,
+use crate::cache::write_cache::WriteCacheRef;
+use crate::compaction::find_dynamic_options;
+use crate::compaction::format_panic_reason;
+use crate::error::{
+    BuildIndexAsyncSnafu, CompactionCancelledSnafu, Error, InvalidRequestSnafu, RegionBusySnafu,
+    RegionNotFoundSnafu, RegionStateSnafu, Result, SeriesIndexMergeExpiredSnafu, UnexpectedSnafu,
+    WorkerStoppedSnafu,
 };
-use crate::read::series_candidate::is_sparse_metric_metadata;
-use crate::region::{MitoRegionRef, RegionLeaderState, RegionMapRef, RegionRoleState};
-use crate::series_index::maintenance::{ReconcileStats, reconcile_series_indexes_with_mode};
-use crate::series_index::purger::{IndexFilePurger, PurgeRequest, run_index_purge_task};
+use crate::manifest::action::RegionEdit;
+use crate::metrics::SERIES_INDEX_FAILURES_TOTAL;
+use crate::region::options::{IndexOptions, RegionOptions};
+use crate::region::{
+    MitoRegion, MitoRegionRef, RegionLeaderState, RegionMapRef, RegionRoleState,
+    SeriesIndexPublishFailure,
+};
+use crate::request::{
+    BackgroundNotify, RegionEditOutcome, RegionEditResult, Waiters, WorkerRequest,
+    WorkerRequestWithTime,
+};
+use crate::schedule::remote_job_scheduler::{
+    RemoteJobSchedulerRef, SeriesIndexMergeError, SubmissionFailure,
+};
+use crate::schedule::{CancellableTaskState, RequestCancelResult};
+use crate::series_index::{
+    MERGE_FAN_IN, SeriesIndexMergeInput, SeriesIndexMergeOutput, is_sparse_metric_metadata,
+    validate_remote_removed,
+};
+use crate::sst::FormatType;
+use crate::sst::file::{FileHandle, FileMeta, PartitionExprRef, RegionFileId};
+use crate::sst::index::IndexBuildType;
+use crate::sst::index::handler::PlanContext;
+use crate::sst::index::registry::{IndexBuildPlan, IndexRegistryRef};
+use crate::sst::narthex;
 use crate::time_provider::TimeProviderRef;
+use crate::wal::EntryId;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MaintenanceTrigger {
+    Flush,
+    Periodic,
+    Manual,
+}
+
+impl MaintenanceTrigger {
+    fn priority(self) -> u8 {
+        match self {
+            Self::Flush => 0,
+            Self::Periodic => 1,
+            Self::Manual => 2,
+        }
+    }
+}
 
 /// Commands serialized with periodic series-index maintenance.
 #[derive(Debug)]
 pub(crate) enum SeriesIndexCommand {
-    Wake,
     Reconcile {
         region: MitoRegionRef,
-        sender: oneshot::Sender<Result<ReconcileStats>>,
+        sender: oneshot::Sender<Result<()>>,
     },
+    Wake,
     Stop,
 }
 
+struct TrackedAttempt {
+    region_id: RegionId,
+    origin: Weak<MitoRegion>,
+    state: CancellableTaskState,
+}
+
 /// Shared lifecycle state and command sender for a worker's series-index task.
-#[derive(Debug)]
 pub(crate) struct SeriesIndexTaskState {
     worker_id: u32,
     running: AtomicBool,
     sender: Sender<SeriesIndexCommand>,
+    pending: Mutex<HashSet<RegionId>>,
+    attempts: Mutex<HashMap<u64, TrackedAttempt>>,
+    pub(crate) worker: Option<Sender<WorkerRequestWithTime>>,
 }
 
 impl SeriesIndexTaskState {
@@ -63,6 +126,9 @@ impl SeriesIndexTaskState {
                 worker_id,
                 running: AtomicBool::new(true),
                 sender,
+                pending: Mutex::new(HashSet::new()),
+                attempts: Mutex::new(HashMap::new()),
+                worker: None,
             },
             receiver,
         )
@@ -72,11 +138,64 @@ impl SeriesIndexTaskState {
         self.running.load(Ordering::Acquire)
     }
 
-    pub(crate) fn wake(&self) {
-        // Queued work already wakes the task. Periodic maintenance still runs even
-        // if the queued command only reconciles one region.
-        if self.is_running() && self.sender.capacity() == self.sender.max_capacity() {
+    /// Requests immediate maintenance for this region.
+    pub(crate) fn wake(&self, region_id: RegionId) {
+        let mut pending = self.pending.lock().unwrap();
+        if !self.is_running() {
+            return;
+        }
+        pending.insert(region_id);
+        // After handling any queued command, the receiver checks pending regions.
+        if self.sender.capacity() == self.sender.max_capacity() {
             let _ = self.sender.try_send(SeriesIndexCommand::Wake);
+        }
+    }
+
+    /// Forgets a wake when the worker unregisters the region.
+    pub(crate) fn forget_wake(&self, region_id: RegionId) {
+        self.pending.lock().unwrap().remove(&region_id);
+    }
+
+    fn take_pending(&self) -> HashSet<RegionId> {
+        std::mem::take(&mut *self.pending.lock().unwrap())
+    }
+
+    fn register_attempt(
+        &self,
+        attempt_id: u64,
+        region_id: RegionId,
+        origin: &MitoRegionRef,
+        state: CancellableTaskState,
+    ) {
+        self.attempts.lock().unwrap().insert(
+            attempt_id,
+            TrackedAttempt {
+                region_id,
+                origin: Arc::downgrade(origin),
+                state,
+            },
+        );
+    }
+
+    fn finish_attempt(&self, attempt_id: u64) {
+        self.attempts.lock().unwrap().remove(&attempt_id);
+    }
+
+    /// Cancels only attempts belonging to the replaced region instance.
+    pub(crate) fn cancel_instance(&self, region: &MitoRegionRef) {
+        let origin = Arc::downgrade(region);
+        let states: Vec<_> = self
+            .attempts
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|attempt| {
+                attempt.region_id == region.region_id && Weak::ptr_eq(&attempt.origin, &origin)
+            })
+            .map(|attempt| attempt.state.clone())
+            .collect();
+        for state in states {
+            let _ = state.request_cancel();
         }
     }
 
@@ -84,7 +203,7 @@ impl SeriesIndexTaskState {
     pub(crate) fn try_reconcile(
         &self,
         region: MitoRegionRef,
-    ) -> Result<oneshot::Receiver<Result<ReconcileStats>>> {
+    ) -> Result<oneshot::Receiver<Result<()>>> {
         ensure!(self.is_running(), WorkerStoppedSnafu { id: self.worker_id });
         let region_id = region.region_id;
         let (sender, receiver) = oneshot::channel();
@@ -101,124 +220,903 @@ impl SeriesIndexTaskState {
 
     pub(crate) fn stop(&self) {
         if self.running.swap(false, Ordering::AcqRel) {
+            self.pending.lock().unwrap().clear();
+            let states: Vec<_> = self
+                .attempts
+                .lock()
+                .unwrap()
+                .values()
+                .map(|attempt| attempt.state.clone())
+                .collect();
+            for state in states {
+                let _ = state.request_cancel();
+            }
             // A full queue already wakes the task, which checks the running flag.
             let _ = self.sender.try_send(SeriesIndexCommand::Stop);
         }
     }
 }
 
-/// Starts both tasks on the compaction runtime, detaching purge and returning the maintenance handle.
+struct SeriesTaskResources {
+    worker_id: u32,
+    write_cache: Option<WriteCacheRef>,
+    regions: RegionMapRef,
+    schema_metadata_manager: SchemaMetadataManagerRef,
+    state: Arc<SeriesIndexTaskState>,
+    registry: IndexRegistryRef,
+    plugins: Plugins,
+    unknown_file_lingering_time: Duration,
+    local_semaphore: Arc<Semaphore>,
+    #[cfg(test)]
+    periodic_maintenance_runs: AtomicUsize,
+}
+
+/// Starts Narthex series maintenance on the compaction runtime.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_series_index_tasks(
     worker_id: u32,
-    store: ObjectStore,
+    write_cache: Option<WriteCacheRef>,
     regions: RegionMapRef,
+    schema_metadata_manager: SchemaMetadataManagerRef,
     state: Arc<SeriesIndexTaskState>,
     receiver: Receiver<SeriesIndexCommand>,
-    bucket_width: Duration,
-    purger: IndexFilePurger,
-    purge_receiver: UnboundedReceiver<PurgeRequest>,
-    disk_usage: Arc<AtomicU64>,
-    max_size: u64,
+    registry: IndexRegistryRef,
     interval: Duration,
     time_provider: TimeProviderRef,
-    enable_range_index: bool,
+    plugins: Plugins,
+    unknown_file_lingering_time: Duration,
+    dispatch_semaphore: Arc<Semaphore>,
 ) -> JoinHandle<()> {
-    // Snapshots may retain senders after the worker stops; purge until all senders drop.
-    common_runtime::spawn_compact(run_index_purge_task(
+    let resources = Arc::new(SeriesTaskResources {
         worker_id,
-        store.clone(),
-        purge_receiver,
-    ));
+        write_cache,
+        regions,
+        schema_metadata_manager,
+        state,
+        registry,
+        plugins,
+        unknown_file_lingering_time,
+        local_semaphore: Arc::new(Semaphore::new(1)),
+        #[cfg(test)]
+        periodic_maintenance_runs: AtomicUsize::new(0),
+    });
     common_runtime::spawn_compact(async move {
         SeriesIndexTask {
-            worker_id,
-            store,
-            regions,
-            bucket_width,
-            purger,
-            disk_usage,
-            max_size,
-            reported_usage: 0,
-            state,
+            resources,
+            failed_merge: HashMap::new(),
+            suppressed: HashMap::new(),
+            ready: VecDeque::new(),
+            ready_triggers: HashMap::new(),
+            attempts: HashMap::new(),
+            active_by_region: HashMap::new(),
+            pending_manual: HashMap::new(),
+            drivers: FuturesUnordered::new(),
+            dispatch_semaphore,
+            next_attempt_id: 1,
             receiver,
             interval,
             time_provider,
-            enable_range_index,
         }
         .run()
         .await;
     })
 }
 
-/// Periodic series-index maintenance for one region worker.
+struct AttemptRecord {
+    rank: Option<MergeRank>,
+    trigger: MaintenanceTrigger,
+    state: CancellableTaskState,
+    manual: Option<oneshot::Sender<Result<()>>>,
+    origin: Weak<MitoRegion>,
+    woken_during: bool,
+}
+
+struct FailedMerge {
+    origin: Weak<MitoRegion>,
+    rank: MergeRank,
+}
+
 struct SeriesIndexTask {
-    store: ObjectStore,
-    regions: RegionMapRef,
-    bucket_width: Duration,
-    purger: IndexFilePurger,
-    disk_usage: Arc<AtomicU64>,
-    max_size: u64,
-    reported_usage: u64,
-    worker_id: u32,
-    state: Arc<SeriesIndexTaskState>,
+    resources: Arc<SeriesTaskResources>,
+    failed_merge: HashMap<RegionId, FailedMerge>,
+    suppressed: HashMap<RegionId, Weak<MitoRegion>>,
+    ready: VecDeque<RegionId>,
+    ready_triggers: HashMap<RegionId, MaintenanceTrigger>,
+    attempts: HashMap<u64, AttemptRecord>,
+    active_by_region: HashMap<RegionId, u64>,
+    /// Manual requests waiting for this region's in-flight attempt, in arrival order.
+    /// Each entry gets its own pass, as the inline maintenance loop gave each one.
+    pending_manual: HashMap<RegionId, VecDeque<oneshot::Sender<Result<()>>>>,
+    drivers: FuturesUnordered<JoinHandle<DriverCompletion>>,
+    dispatch_semaphore: Arc<Semaphore>,
+    next_attempt_id: u64,
     receiver: Receiver<SeriesIndexCommand>,
     interval: Duration,
     time_provider: TimeProviderRef,
-    enable_range_index: bool,
+}
+
+const INDEX_BUCKET_SECONDS: i64 = 5 * 24 * 60 * 60;
+const REMOTE_MERGE_BUDGET_MARGIN: Duration = Duration::from_secs(60);
+const REMOTE_MERGE_BUDGET_MAX: Duration = Duration::from_secs(60 * 60);
+
+/// Returns the bucket containing the whole inclusive file range.
+fn index_bucket(file: &FileHandle) -> Option<i64> {
+    let (first, last) = file.time_range();
+    let first = first.split().0.div_euclid(INDEX_BUCKET_SECONDS);
+    let last = last.split().0.div_euclid(INDEX_BUCKET_SECONDS);
+    (first == last).then_some(first)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct MergeRank {
+    total_bytes: u128,
+    file_ids: [FileId; MERGE_FAN_IN],
+}
+
+/// Sample and index compactions run independently. Expired samples still
+/// need their labels until their removal is visible in the manifest.
+fn pick_expired_indexes<'a>(
+    samples: impl Iterator<Item = &'a FileHandle>,
+    indexes: impl Iterator<Item = &'a FileHandle>,
+    now: Timestamp,
+    ttl: TimeToLive,
+) -> Vec<FileHandle> {
+    let oldest = samples.map(|file| file.time_range().0).min();
+    indexes
+        .filter(|file| {
+            oldest.is_none_or(|start| file.time_range().1 < start) && file.is_expired(&now, &ttl)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Picks the lowest-ranked mergeable window, wrapping around after a failed rank.
+/// `partition_expr` is the region's current partition expression as JSON.
+/// Current indexed files must share index coverage; inherited and unindexed
+/// files form a separate group.
+fn pick_index_merge<'a>(
+    files: impl Iterator<Item = &'a FileHandle>,
+    partition_expr: Option<&str>,
+    after: Option<MergeRank>,
+) -> Result<Option<(MergeRank, [FileHandle; MERGE_FAN_IN])>> {
+    let mut files = files
+        .filter_map(|file| index_bucket(file).map(|bucket| (bucket, file)))
+        .collect::<Vec<_>>();
+    files.sort_unstable_by_key(|(bucket, file)| (*bucket, file.size(), file.meta_ref().file_id));
+    // Retries need all groups, including those interleaved in size order.
+    if after.is_none() {
+        let Some((rank, inputs)) = pick_group(&files, None) else {
+            return Ok(None);
+        };
+        let first = inputs[0].meta_ref();
+        if inputs[1..].iter().all(|file| {
+            let meta = file.meta_ref();
+            meta.partition_expr == first.partition_expr
+                && meta.available_indexes == first.available_indexes
+                && meta.indexes == first.indexes
+        }) {
+            return Ok(Some((rank, inputs.map(Clone::clone))));
+        }
+    }
+
+    // A single inherited or unindexed input can strip all sidecars from the
+    // output. Keep those files mergeable, but apart from current indexes.
+    // Each group retains the original bucket, size and file ID order.
+    let expected_partition_expr = crate::region::parse_partition_expr(partition_expr)?;
+    let mut groups = BTreeMap::new();
+    for (bucket, file) in files {
+        let meta = file.meta_ref();
+        let coverage = (meta.exists_index()
+            && meta.partition_expr.as_deref() == expected_partition_expr.as_ref())
+        .then_some((&meta.available_indexes, &meta.indexes));
+        groups
+            .entry(coverage)
+            .or_insert_with(Vec::new)
+            .push((bucket, file));
+    }
+    Ok(groups
+        .values()
+        .filter_map(|group| pick_group(group, after))
+        .min_by_key(|(rank, _)| (after.is_some_and(|last| *rank <= last), *rank))
+        .map(|(rank, inputs)| (rank, inputs.map(Clone::clone))))
+}
+
+fn pick_group<'a>(
+    files: &[(i64, &'a FileHandle)],
+    after: Option<MergeRank>,
+) -> Option<(MergeRank, [&'a FileHandle; MERGE_FAN_IN])> {
+    files
+        .windows(MERGE_FAN_IN)
+        .filter_map(|inputs| {
+            let (bucket, largest) = inputs.last()?;
+            if inputs[0].0 != *bucket {
+                return None;
+            }
+            let total_bytes = inputs.iter().map(|(_, file)| u128::from(file.size())).sum();
+            if !crate::compaction::bytes_balanced(u128::from(largest.size()), total_bytes) {
+                return None;
+            }
+            let rank = MergeRank {
+                total_bytes,
+                file_ids: std::array::from_fn(|i| inputs[i].1.meta_ref().file_id),
+            };
+            Some((rank, inputs))
+        })
+        .min_by_key(|(rank, _)| (after.is_some_and(|last| *rank <= last), *rank))
+        .map(|(rank, inputs)| (rank, std::array::from_fn(|i| inputs[i].1)))
+}
+
+struct SelectedMerge {
+    rank: Option<MergeRank>,
+    inputs: Vec<FileHandle>,
+    metadata: RegionMetadataRef,
+    truncated: Option<EntryId>,
+    options: RegionOptions,
+    plan: IndexBuildPlan,
+    scope: Option<PartitionExprRef>,
+    remote_eligible: bool,
+}
+
+struct MergeAttempt {
+    attempt_id: u64,
+    region: MitoRegionRef,
+    metadata: RegionMetadataRef,
+    truncated: Option<EntryId>,
+    inputs: Vec<FileHandle>,
+    options: RegionOptions,
+    plan: IndexBuildPlan,
+    scope: Option<PartitionExprRef>,
+    remote_eligible: bool,
+    state: CancellableTaskState,
+}
+
+struct DriverCompletion {
+    attempt_id: u64,
+    region_id: RegionId,
+    outcome: AttemptOutcome,
+}
+
+enum AttemptOutcome {
+    Published,
+    Failed(Error),
+    Skipped(Error),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutcomeKind {
+    Published,
+    Failed,
+    Skipped,
+}
+
+impl AttemptOutcome {
+    fn kind(&self) -> OutcomeKind {
+        match self {
+            Self::Published => OutcomeKind::Published,
+            Self::Failed(_) => OutcomeKind::Failed,
+            Self::Skipped(_) => OutcomeKind::Skipped,
+        }
+    }
+
+    fn into_result(self) -> Result<()> {
+        match self {
+            Self::Published => Ok(()),
+            Self::Failed(error) | Self::Skipped(error) => Err(error),
+        }
+    }
+}
+
+struct AttemptGuard {
+    state: Arc<SeriesIndexTaskState>,
+    attempt_id: u64,
+}
+
+impl Drop for AttemptGuard {
+    fn drop(&mut self) {
+        self.state.finish_attempt(self.attempt_id);
+    }
+}
+
+enum PublicationSource {
+    Local,
+    Remote {
+        output_file_id: FileId,
+        deadline: Instant,
+        removed_file_ids: Vec<crate::sst::file::RegionFileId>,
+    },
+}
+
+fn series_index_file_current(
+    metadata: &RegionMetadataRef,
+    index_options: &IndexOptions,
+    plan: &IndexBuildPlan,
+    scope: &Option<PartitionExprRef>,
+    file: &FileMeta,
+) -> bool {
+    let context = PlanContext {
+        metadata,
+        index_options,
+        build_type: IndexBuildType::Compact,
+        existing_indexes: &file.indexes,
+    };
+    file.partition_expr == *scope
+        && plan
+            .planned()
+            .iter()
+            .all(|plan| !plan.supports_series_updates() || plan.is_current(file, &context))
+}
+
+fn select_merge(
+    resources: &SeriesTaskResources,
+    region: &MitoRegionRef,
+    trigger: MaintenanceTrigger,
+    after: Option<MergeRank>,
+) -> Result<Option<SelectedMerge>> {
+    let version = region.version();
+    let ssts = version.ssts.clone();
+    let metadata = version.metadata.clone();
+    let truncated = version.truncated_entry_id;
+    let index_options = version.options.index_options.clone();
+    let options = version.options.clone();
+    drop(version);
+    let region_id = region.region_id;
+    let files = ssts.series_indexes();
+    let picked = if files.len() >= MERGE_FAN_IN {
+        pick_index_merge(files.values(), metadata.partition_expr.as_deref(), after)?
+    } else {
+        None
+    };
+    if picked.is_none() && (trigger == MaintenanceTrigger::Flush || files.is_empty()) {
+        return Ok(None);
+    }
+    let scope: Option<PartitionExprRef> =
+        crate::region::parse_partition_expr(metadata.partition_expr.as_deref())?.map(Into::into);
+    let plan =
+        resources
+            .registry
+            .plan_series_indexes(&metadata, &index_options, IndexBuildType::Compact);
+    plan.check_success()
+        .context(BuildIndexAsyncSnafu { region_id })?;
+    let current =
+        |file: &FileMeta| series_index_file_current(&metadata, &index_options, &plan, &scope, file);
+    let (inputs, rank) = if let Some((rank, group)) = picked {
+        (Vec::from(group), Some(rank))
+    } else if let Some(stale) = files.values().find(|file| !current(file.meta_ref())) {
+        (vec![stale.clone()], None)
+    } else {
+        return Ok(None);
+    };
+    let metas = inputs.iter().map(FileHandle::meta_ref);
+    if trigger == MaintenanceTrigger::Manual {
+        resources
+            .registry
+            .validate_required_kinds(&metadata, metas)
+            .context(crate::error::ExternalSnafu {
+                context: "series index maintenance",
+            })?;
+    } else {
+        // Like sample compaction, background merges must progress after a downgrade.
+        resources
+            .registry
+            .warn_missing_compaction_handlers(&metadata, metas);
+    }
+    drop(ssts);
+    let remote_eligible = inputs.len() == MERGE_FAN_IN
+        && inputs.iter().all(|file| {
+            let meta = file.meta_ref();
+            meta.partition_expr == scope && (plan.is_empty() || meta.exists_index())
+        });
+    Ok(Some(SelectedMerge {
+        rank,
+        inputs,
+        metadata,
+        truncated,
+        options,
+        plan,
+        scope,
+        remote_eligible,
+    }))
 }
 
 impl SeriesIndexTask {
     /// Runs periodic maintenance until the worker stops.
     async fn run(mut self) {
-        let worker_id = self.worker_id;
+        let worker_id = self.resources.worker_id;
         info!("Start series-index background task, worker: {worker_id}");
         let interval = self.time_provider.wait_duration(self.interval);
-        let mut deadline = Instant::now() + interval;
-        while self.state.is_running() {
-            // Check before receiving so a busy channel cannot starve periodic maintenance.
-            if Instant::now() >= deadline {
-                self.maintain().await;
-                deadline = Instant::now() + interval;
-                continue;
+        let mut fallback = Instant::now() + interval;
+        while self.resources.state.is_running() {
+            if Instant::now() >= fallback {
+                self.maintain_all().await;
+                fallback = Instant::now() + interval;
             }
-            match tokio::time::timeout_at(deadline, self.receiver.recv()).await {
-                Err(_) => continue,
-                Ok(None | Some(SeriesIndexCommand::Stop)) => break,
-                Ok(Some(SeriesIndexCommand::Wake)) => {
-                    if self.state.is_running() {
-                        self.maintain().await;
-                        deadline = Instant::now() + interval;
+            self.drain_completed();
+            self.collect_pending();
+            self.try_schedule_ready(None);
+            if !self.resources.state.is_running() {
+                break;
+            }
+            let drivers_branch = !self.drivers.is_empty();
+            let permit_branch = !self.ready.is_empty();
+            enum Event {
+                Command(Option<SeriesIndexCommand>),
+                Driver(Option<std::result::Result<DriverCompletion, JoinError>>),
+                Periodic,
+                Permit(std::result::Result<OwnedSemaphorePermit, tokio::sync::AcquireError>),
+            }
+            let event = tokio::select! {
+                biased;
+                command = self.receiver.recv() => Event::Command(command),
+                joined = self.drivers.next(), if drivers_branch => Event::Driver(joined),
+                _ = tokio::time::sleep_until(fallback) => Event::Periodic,
+                permit = self.dispatch_semaphore.clone().acquire_owned(), if permit_branch => Event::Permit(permit),
+            };
+            match event {
+                Event::Command(None) | Event::Command(Some(SeriesIndexCommand::Stop)) => break,
+                Event::Command(Some(SeriesIndexCommand::Wake)) => {}
+                Event::Command(Some(SeriesIndexCommand::Reconcile { region, sender })) => {
+                    self.handle_manual(region, sender);
+                }
+                Event::Driver(Some(Ok(completion))) => self.handle_completion(completion),
+                Event::Driver(Some(Err(error))) => {
+                    warn!(error; "Series-index merge driver task failed");
+                }
+                Event::Driver(None) => {}
+                Event::Periodic => {
+                    self.maintain_all().await;
+                    fallback = Instant::now() + interval;
+                }
+                Event::Permit(Ok(permit)) => self.try_schedule_ready(Some(permit)),
+                Event::Permit(Err(_)) => {}
+            }
+        }
+        self.shutdown().await;
+    }
+
+    fn drain_completed(&mut self) {
+        loop {
+            match self.drivers.next().now_or_never() {
+                Some(Some(Ok(completion))) => self.handle_completion(completion),
+                Some(Some(Err(error))) => {
+                    warn!(error; "Series-index merge driver task failed");
+                }
+                Some(None) | None => break,
+            }
+        }
+    }
+
+    fn collect_pending(&mut self) {
+        for region_id in self.resources.state.take_pending() {
+            let active = self
+                .active_by_region
+                .get(&region_id)
+                .copied()
+                .map(|attempt_id| {
+                    let same = self
+                        .attempts
+                        .get(&attempt_id)
+                        .and_then(|record| record.origin.upgrade())
+                        .zip(self.resources.regions.get_region(region_id))
+                        .is_some_and(|(origin, current)| Arc::ptr_eq(&origin, &current));
+                    (attempt_id, same)
+                });
+            match active {
+                Some((attempt_id, true)) => {
+                    if let Some(record) = self.attempts.get_mut(&attempt_id) {
+                        record.woken_during = true;
                     }
                 }
-                Ok(Some(SeriesIndexCommand::Reconcile { region, sender })) => {
-                    let result = self.reconcile_manual(region).await;
-                    let _ = sender.send(result);
+                Some((_, false)) | None => self.enqueue_ready(region_id, MaintenanceTrigger::Flush),
+            }
+        }
+    }
+
+    fn enqueue_ready(&mut self, region_id: RegionId, trigger: MaintenanceTrigger) {
+        use std::collections::hash_map::Entry;
+
+        match self.ready_triggers.entry(region_id) {
+            Entry::Occupied(mut entry) => {
+                if trigger.priority() > entry.get().priority() {
+                    entry.insert(trigger);
+                }
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(trigger);
+                self.ready.push_back(region_id);
+            }
+        }
+    }
+
+    fn try_schedule_ready(&mut self, mut permit: Option<OwnedSemaphorePermit>) {
+        while self.resources.state.is_running() {
+            let Some(region_id) = self.ready.pop_front() else {
+                break;
+            };
+            let Some(trigger) = self.ready_triggers.remove(&region_id) else {
+                continue;
+            };
+            let Some(region) = self.resources.regions.get_region(region_id) else {
+                self.failed_merge.remove(&region_id);
+                self.fail_pending_manual(region_id, RegionNotFoundSnafu { region_id }.build());
+                continue;
+            };
+            // A manual request is explicit, so it runs even after a failed attempt.
+            if trigger != MaintenanceTrigger::Manual && self.is_suppressed(&region) {
+                continue;
+            }
+            if let Some(attempt_id) = self.active_by_region.get(&region_id).copied() {
+                let same = self
+                    .attempts
+                    .get(&attempt_id)
+                    .and_then(|record| record.origin.upgrade())
+                    .is_some_and(|origin| Arc::ptr_eq(&origin, &region));
+                if same {
+                    if let Some(record) = self.attempts.get_mut(&attempt_id) {
+                        record.woken_during = true;
+                    }
+                    continue;
+                }
+                let replaceable = self.attempts.get(&attempt_id).is_some_and(|record| {
+                    matches!(
+                        record.state.request_cancel(),
+                        RequestCancelResult::CancelIssued | RequestCancelResult::AlreadyCancelling
+                    )
+                });
+                if !replaceable {
+                    if let Some(record) = self.attempts.get_mut(&attempt_id) {
+                        record.woken_during = true;
+                    }
+                    continue;
+                }
+                // The old instance can no longer commit; its completion will not clear
+                // the new attempt's state because it is no longer the active one.
+                self.active_by_region.remove(&region_id);
+            }
+            let eligible = {
+                let version = region.version();
+                version.options.sst_format == Some(FormatType::Narthex)
+                    && !version.has_pending_tails()
+                    && region.can_run_series_index_maintenance()
+                    && !region.manifest_ctx.awaits_leader_lease()
+            };
+            if !eligible {
+                // A queued manual request cannot wait for a region that may never become
+                // eligible again, so report why it cannot start.
+                let blocked = match self.validate_manual_region(&region) {
+                    Ok(()) => match region.version().ensure_no_pending_tails() {
+                        Ok(()) => RegionStateSnafu {
+                            region_id,
+                            state: region.state(),
+                            expect: RegionRoleState::Leader(RegionLeaderState::Writable),
+                        }
+                        .build(),
+                        Err(error) => error,
+                    },
+                    Err(error) => error,
+                };
+                self.fail_pending_manual(region_id, blocked);
+                continue;
+            }
+            let dispatch_permit = match permit.take() {
+                Some(permit) => permit,
+                None => match self.dispatch_semaphore.clone().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        self.ready.push_front(region_id);
+                        self.ready_triggers.insert(region_id, trigger);
+                        break;
+                    }
+                },
+            };
+            let after = self.take_failed_merge(&region);
+            let selected = match select_merge(&self.resources, &region, trigger, after) {
+                Ok(Some(selected)) => selected,
+                Ok(None) => {
+                    drop(dispatch_permit);
+                    // A pass with nothing to merge succeeds, as it did inline.
+                    self.complete_pending_manual(region_id);
+                    continue;
+                }
+                Err(error) => {
+                    drop(dispatch_permit);
+                    warn!(error; "Failed to compact series indexes in region {region_id}");
+                    self.fail_pending_manual(region_id, error);
+                    continue;
+                }
+            };
+            let manual = self.next_pending_manual(region_id);
+            self.spawn_attempt(region, selected, trigger, dispatch_permit, manual);
+        }
+    }
+
+    fn spawn_attempt(
+        &mut self,
+        region: MitoRegionRef,
+        selected: SelectedMerge,
+        trigger: MaintenanceTrigger,
+        dispatch_permit: OwnedSemaphorePermit,
+        manual: Option<oneshot::Sender<Result<()>>>,
+    ) {
+        let SelectedMerge {
+            rank,
+            inputs,
+            metadata,
+            truncated,
+            options,
+            plan,
+            scope,
+            remote_eligible,
+        } = selected;
+        let attempt_id = self.next_attempt_id;
+        self.next_attempt_id = self.next_attempt_id.wrapping_add(1).max(1);
+        let region_id = region.region_id;
+        let task_state = CancellableTaskState::new();
+        self.resources
+            .state
+            .register_attempt(attempt_id, region_id, &region, task_state.clone());
+        let attempt = MergeAttempt {
+            attempt_id,
+            region: region.clone(),
+            metadata,
+            truncated,
+            inputs,
+            options,
+            plan,
+            scope,
+            remote_eligible,
+            state: task_state.clone(),
+        };
+        self.attempts.insert(
+            attempt_id,
+            AttemptRecord {
+                rank,
+                trigger,
+                state: task_state,
+                manual,
+                origin: Arc::downgrade(&region),
+                woken_during: false,
+            },
+        );
+        self.active_by_region.insert(region_id, attempt_id);
+        self.suppressed.remove(&region_id);
+        let resources = self.resources.clone();
+        let handle = common_runtime::spawn_compact(async move {
+            run_attempt_with_panic_guard(resources, attempt, dispatch_permit).await
+        });
+        self.drivers.push(handle);
+    }
+
+    fn handle_manual(&mut self, region: MitoRegionRef, sender: oneshot::Sender<Result<()>>) {
+        if let Err(error) = self.validate_manual_region(&region) {
+            let _ = sender.send(Err(error));
+            return;
+        }
+        if let Err(error) = region.version().ensure_no_pending_tails() {
+            let _ = sender.send(Err(error));
+            return;
+        }
+        let region_id = region.region_id;
+        if region.version().options.sst_format != Some(FormatType::Narthex) {
+            let _ = sender.send(
+                InvalidRequestSnafu {
+                    region_id,
+                    reason: "series indexes require Narthex storage",
+                }
+                .fail(),
+            );
+            return;
+        }
+        // A manual request waits for the region's in-flight attempt and then runs its
+        // own pass. Maintenance used to run inline, so a caller never saw a busy region.
+        self.pending_manual
+            .entry(region_id)
+            .or_default()
+            .push_back(sender);
+        self.enqueue_ready(region_id, MaintenanceTrigger::Manual);
+        self.try_schedule_ready(None);
+    }
+
+    /// Removes and answers every manual request queued for `region_id`.
+    fn fail_pending_manual(&mut self, region_id: RegionId, error: Error) {
+        let Some(senders) = self.pending_manual.remove(&region_id) else {
+            return;
+        };
+        let reason = error.to_string();
+        let mut first = Some(error);
+        for sender in senders {
+            let error = first.take().unwrap_or_else(|| {
+                InvalidRequestSnafu {
+                    region_id,
+                    reason: reason.clone(),
+                }
+                .build()
+            });
+            let _ = sender.send(Err(error));
+        }
+    }
+
+    /// Answers every manual request queued for `region_id` with success.
+    fn complete_pending_manual(&mut self, region_id: RegionId) {
+        if let Some(senders) = self.pending_manual.remove(&region_id) {
+            for sender in senders {
+                let _ = sender.send(Ok(()));
+            }
+        }
+    }
+
+    /// Takes the oldest queued manual request for the attempt about to start.
+    fn next_pending_manual(&mut self, region_id: RegionId) -> Option<oneshot::Sender<Result<()>>> {
+        let queue = self.pending_manual.get_mut(&region_id)?;
+        let sender = queue.pop_front();
+        if queue.is_empty() {
+            self.pending_manual.remove(&region_id);
+        }
+        sender
+    }
+
+    fn handle_completion(&mut self, completion: DriverCompletion) {
+        let DriverCompletion {
+            attempt_id,
+            region_id,
+            outcome,
+        } = completion;
+        let Some(record) = self.attempts.remove(&attempt_id) else {
+            return;
+        };
+        let is_active = self.active_by_region.get(&region_id) == Some(&attempt_id);
+        if is_active {
+            self.active_by_region.remove(&region_id);
+        }
+        let kind = outcome.kind();
+        let current_same = {
+            let current = self.resources.regions.get_region(region_id);
+            let origin = record.origin.upgrade();
+            current
+                .zip(origin)
+                .is_some_and(|(current, origin)| Arc::ptr_eq(&current, &origin))
+        };
+        let mut result = outcome.into_result();
+        if result.is_ok() && record.manual.is_some() && current_same {
+            let origin = record.origin.upgrade();
+            let validation = match origin {
+                Some(origin) => self.validate_manual_region(&origin),
+                None => InvalidRequestSnafu {
+                    region_id,
+                    reason: "region was replaced during series-index maintenance",
+                }
+                .fail(),
+            };
+            if let Err(error) = validation {
+                result = Err(error);
+            }
+        }
+        let stale_publish = matches!(kind, OutcomeKind::Published) && !current_same;
+        if stale_publish && result.is_ok() {
+            result = Err(InvalidRequestSnafu {
+                region_id,
+                reason: "region was replaced before the published result was notified",
+            }
+            .build());
+        }
+        if let Some(sender) = record.manual {
+            let _ = sender.send(result);
+        } else if let Err(error) = &result {
+            match kind {
+                OutcomeKind::Failed => {
+                    warn!(error; "Series-index merge failed in region {region_id}");
+                }
+                OutcomeKind::Skipped => {
+                    debug!("Series-index merge skipped in region {region_id}: {error}");
+                }
+                OutcomeKind::Published => {
+                    debug!("Series-index merge finished for replaced region {region_id}: {error}");
                 }
             }
         }
-        self.state.stop();
-        self.receiver.close();
-        while let Some(command) = self.receiver.recv().await {
-            if let SeriesIndexCommand::Reconcile { sender, .. } = command {
-                let _ = sender.send(WorkerStoppedSnafu { id: worker_id }.fail());
+        if self.resources.state.is_running()
+            && !current_same
+            && self.pending_manual.contains_key(&region_id)
+        {
+            self.fail_pending_manual(
+                region_id,
+                InvalidRequestSnafu {
+                    region_id,
+                    reason: "region was replaced during series-index maintenance",
+                }
+                .build(),
+            );
+        }
+        if !is_active || stale_publish {
+            // A newer attempt owns the region; its completion carries these requests.
+            if self.pending_manual.contains_key(&region_id) && self.resources.state.is_running() {
+                self.enqueue_ready(region_id, MaintenanceTrigger::Manual);
+            }
+            return;
+        }
+        match kind {
+            OutcomeKind::Published => {
+                self.failed_merge.remove(&region_id);
+                self.suppressed.remove(&region_id);
+                self.resources.state.wake(region_id);
+            }
+            OutcomeKind::Failed => {
+                if current_same {
+                    let origin = record.origin.clone();
+                    if let Some(rank) = record.rank {
+                        self.failed_merge.insert(
+                            region_id,
+                            FailedMerge {
+                                origin: origin.clone(),
+                                rank,
+                            },
+                        );
+                    }
+                    self.suppressed.insert(region_id, origin);
+                }
+            }
+            OutcomeKind::Skipped => {
+                let suppressed = current_same
+                    && self
+                        .resources
+                        .regions
+                        .get_region(region_id)
+                        .is_some_and(|region| self.is_suppressed(&region));
+                if current_same
+                    && !suppressed
+                    && self.resources.state.is_running()
+                    && record.woken_during
+                {
+                    self.enqueue_ready(region_id, record.trigger);
+                }
             }
         }
-        info!("Stop series-index background task, worker: {worker_id}");
+        if self.pending_manual.contains_key(&region_id) && self.resources.state.is_running() {
+            self.enqueue_ready(region_id, MaintenanceTrigger::Manual);
+        }
+    }
+
+    fn is_suppressed(&mut self, region: &MitoRegionRef) -> bool {
+        let region_id = region.region_id;
+        let suppressed = self.suppressed.get(&region_id).is_some_and(|origin| {
+            origin
+                .upgrade()
+                .is_some_and(|origin| Arc::ptr_eq(&origin, region))
+        });
+        if !suppressed {
+            self.suppressed.remove(&region_id);
+        }
+        suppressed
+    }
+
+    fn take_failed_merge(&mut self, region: &MitoRegionRef) -> Option<MergeRank> {
+        self.failed_merge
+            .remove(&region.region_id)
+            .and_then(|failed| {
+                failed
+                    .origin
+                    .upgrade()
+                    .filter(|origin| Arc::ptr_eq(origin, region))
+                    .map(|_| failed.rank)
+            })
     }
 
     /// A manual request must still refer to the same writable region instance.
     fn validate_manual_region(&self, region: &MitoRegionRef) -> Result<()> {
+        let resources = &self.resources;
         ensure!(
-            self.state.is_running(),
-            WorkerStoppedSnafu { id: self.worker_id }
+            resources.state.is_running(),
+            WorkerStoppedSnafu {
+                id: resources.worker_id
+            }
         );
-        let current = self.regions.writable_non_staging_region(region.region_id)?;
+        let current = resources
+            .regions
+            .writable_non_staging_region(region.region_id)?;
         ensure!(
             Arc::ptr_eq(&current, region),
             InvalidRequestSnafu {
                 region_id: region.region_id,
-                reason: "region was replaced during series-index reconciliation",
+                reason: "region was replaced during series-index maintenance",
             }
         );
         ensure!(
@@ -231,744 +1129,2029 @@ impl SeriesIndexTask {
         Ok(())
     }
 
-    async fn reconcile_manual(&mut self, region: MitoRegionRef) -> Result<ReconcileStats> {
-        self.validate_manual_region(&region)?;
-        self.refresh_usage();
-        let result = self.reconcile_region_with_mode(region.clone(), true).await;
-        self.refresh_usage();
-        let result = result?;
-        self.validate_manual_region(&region)?;
-        Ok(result)
-    }
-
-    async fn reconcile_region(&self, region: MitoRegionRef) -> Result<ReconcileStats> {
-        self.reconcile_region_with_mode(region, false).await
-    }
-
-    async fn reconcile_region_with_mode(
-        &self,
-        region: MitoRegionRef,
-        manual: bool,
-    ) -> Result<ReconcileStats> {
-        // Full capacity defers builds, but cleanup must still reclaim published usage.
-        let allow_builds = self.disk_usage.load(Ordering::Relaxed) < self.max_size;
-        if !allow_builds {
-            SERIES_INDEX_CAPACITY_DEFERRED.inc();
-        }
-        let result = reconcile_series_indexes_with_mode(
-            self.worker_id,
-            self.store.clone(),
-            region,
-            self.bucket_width,
-            self.time_provider.current_time_millis(),
-            self.purger.clone(),
-            self.enable_range_index,
-            allow_builds,
-            manual,
+    async fn region_ttl(&self, region: &MitoRegion) -> TimeToLive {
+        let options = region.version().options.clone();
+        match find_dynamic_options(
+            region.region_id,
+            &options,
+            &self.resources.schema_metadata_manager,
         )
-        .await;
-        if result.is_err() {
-            SERIES_INDEX_RECONCILE_TOTAL
-                .with_label_values(&["failure"])
-                .inc();
+        .await
+        {
+            Ok((_, ttl)) => ttl,
+            Err(error) => {
+                warn!(
+                    error;
+                    "Failed to get TTL for series indexes in region {}",
+                    region.region_id
+                );
+                options.ttl.unwrap_or_default()
+            }
         }
-        result
     }
 
-    /// Each worker contributes only its open regions, refreshed at maintenance boundaries.
-    fn refresh_usage(&mut self) {
-        let usage = self
-            .regions
-            .list_regions()
-            .iter()
-            .map(|region| region.series_index_version().disk_usage())
-            .sum();
-        self.report_usage(usage);
-    }
-
-    fn report_usage(&mut self, usage: u64) {
-        if usage >= self.reported_usage {
-            let delta = usage - self.reported_usage;
-            self.disk_usage.fetch_add(delta, Ordering::Relaxed);
-            SERIES_INDEX_DISK_BYTES.add(delta as i64);
-        } else {
-            let delta = self.reported_usage - usage;
-            self.disk_usage.fetch_sub(delta, Ordering::Relaxed);
-            SERIES_INDEX_DISK_BYTES.sub(delta as i64);
+    /// Publishes expiration as an ordinary edit. Old versions keep their file handles.
+    async fn expire_indexes(&self, region: &MitoRegionRef, ttl: TimeToLive) -> Result<()> {
+        if ttl == TimeToLive::Forever {
+            return Ok(());
         }
-        self.reported_usage = usage;
+        let now = Timestamp::new_millisecond(self.time_provider.current_time_millis());
+        let version = region.version();
+        let expired = pick_expired_indexes(
+            version.ssts.levels().iter().flat_map(|level| level.files()),
+            version.ssts.series_indexes().values(),
+            now,
+            ttl,
+        );
+        if expired.is_empty() {
+            return Ok(());
+        }
+        let metadata = version.metadata.clone();
+        let truncated = version.truncated_entry_id;
+        drop(version);
+        let edit = RegionEdit {
+            series_indexes_to_remove: expired.iter().map(FileHandle::file_id).collect(),
+            ..Default::default()
+        };
+        publish_series_index_edit(
+            &self.resources,
+            region,
+            truncated,
+            &metadata,
+            &expired,
+            edit,
+            false,
+            None,
+            None,
+        )
+        .await
     }
 
-    /// Runs periodic maintenance independently of incoming deletion requests.
-    async fn maintain(&mut self) {
-        self.refresh_usage();
-        for region in self.regions.list_regions() {
-            if !self.state.is_running() {
+    async fn maintain_all(&mut self) {
+        #[cfg(test)]
+        self.resources
+            .periodic_maintenance_runs
+            .fetch_add(1, Ordering::Relaxed);
+        let regions = &self.resources.regions;
+        self.failed_merge.retain(|id, failed| {
+            failed
+                .origin
+                .upgrade()
+                .zip(regions.get_region(*id))
+                .is_some_and(|(origin, current)| Arc::ptr_eq(&origin, &current))
+        });
+        self.suppressed.clear();
+        for region in self.resources.regions.list_regions() {
+            if !self.resources.state.is_running() {
                 break;
             }
-            // Best effort: the region can still change state during reconciliation.
-            // Local indexes can be built on followers as well as writable leaders.
-            if !matches!(
-                region.state(),
-                RegionRoleState::Follower | RegionRoleState::Leader(RegionLeaderState::Writable)
-            ) {
+            let eligible = {
+                let version = region.version();
+                version.options.sst_format == Some(FormatType::Narthex)
+                    && !version.has_pending_tails()
+                    && region.can_run_series_index_maintenance()
+                    && !region.manifest_ctx.awaits_leader_lease()
+            };
+            if !eligible {
                 continue;
             }
-            if let Err(error) = self.reconcile_region(region.clone()).await {
-                warn!(error; "Failed to reconcile series indexes, worker: {}, region: {}", self.worker_id, region.region_id);
+            let region_id = region.region_id;
+            let ttl = self.region_ttl(&region).await;
+            if let Err(error) = self.expire_indexes(&region, ttl).await {
+                warn!(error; "Failed to expire series indexes in region {region_id}");
             }
-            self.refresh_usage();
+            self.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
         }
+    }
+
+    async fn shutdown(mut self) {
+        let worker_id = self.resources.worker_id;
+        self.resources.state.stop();
+        self.receiver.close();
+        while let Some(command) = self.receiver.recv().await {
+            if let SeriesIndexCommand::Reconcile { sender, .. } = command {
+                let _ = sender.send(WorkerStoppedSnafu { id: worker_id }.fail());
+            }
+        }
+        for (_, record) in self.attempts.drain() {
+            if let Some(sender) = record.manual {
+                let _ = sender.send(WorkerStoppedSnafu { id: worker_id }.fail());
+            }
+        }
+        for (_, senders) in self.pending_manual.drain() {
+            for sender in senders {
+                let _ = sender.send(WorkerStoppedSnafu { id: worker_id }.fail());
+            }
+        }
+        while let Some(joined) = self.drivers.next().await {
+            if let Err(error) = joined {
+                warn!(error; "Series-index merge driver failed during shutdown");
+            }
+        }
+        info!("Stop series-index background task, worker: {worker_id}");
     }
 }
 
-impl Drop for SeriesIndexTask {
-    fn drop(&mut self) {
-        self.report_usage(0);
+async fn run_attempt_with_panic_guard(
+    resources: Arc<SeriesTaskResources>,
+    attempt: MergeAttempt,
+    dispatch_permit: OwnedSemaphorePermit,
+) -> DriverCompletion {
+    let attempt_id = attempt.attempt_id;
+    let region_id = attempt.region.region_id;
+    let panic_state = attempt.state.clone();
+    let panic_region = attempt.region.clone();
+    let worker = resources.state.worker.clone();
+    let guard = AttemptGuard {
+        state: resources.state.clone(),
+        attempt_id,
+    };
+    let outcome = match AssertUnwindSafe(run_attempt(resources, attempt, dispatch_permit))
+        .catch_unwind()
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(panic) => {
+            let reason = format!(
+                "Series-index merge driver panicked for region {region_id}: {}",
+                format_panic_reason(panic.as_ref())
+            );
+            warn!("{reason}");
+            if panic_state.commit_started() {
+                fence_after_commit_panic(&panic_region, worker).await;
+            }
+            AttemptOutcome::Failed(UnexpectedSnafu { reason }.build())
+        }
+    };
+    drop(guard);
+    DriverCompletion {
+        attempt_id,
+        region_id,
+        outcome,
+    }
+}
+
+async fn fence_after_commit_panic(
+    region: &MitoRegionRef,
+    worker: Option<Sender<WorkerRequestWithTime>>,
+) {
+    let mut manager = region.manifest_ctx.manifest_manager.write().await;
+    region
+        .manifest_ctx
+        .fence_for_reload(&mut manager, region.region_id)
+        .await;
+    drop(manager);
+    if let Some(worker) = worker {
+        let _ = worker
+            .send(WorkerRequestWithTime::new(WorkerRequest::Background {
+                region_id: region.region_id,
+                notify: BackgroundNotify::RegionFenced,
+            }))
+            .await;
+    }
+}
+
+async fn run_attempt(
+    resources: Arc<SeriesTaskResources>,
+    attempt: MergeAttempt,
+    _dispatch_permit: OwnedSemaphorePermit,
+) -> AttemptOutcome {
+    attempt.state.mark_started();
+    if let Err(error) = ensure_live_attempt(&resources, &attempt) {
+        return classify_live_error(error);
+    }
+    let region_id = attempt.region.region_id;
+    let scheduler = resources.plugins.get::<RemoteJobSchedulerRef>();
+    let supports_series = scheduler
+        .as_ref()
+        .and_then(|scheduler| scheduler.series_index_merger())
+        .is_some();
+    let remote_started_std = std::time::Instant::now();
+    let cancellation = attempt.state.cancel_token();
+    let (fallback_to_local, resolved_options) = if supports_series && attempt.remote_eligible {
+        let compaction = if attempt.options.compaction_override {
+            attempt.options.compaction.clone()
+        } else {
+            let fetch = find_dynamic_options(
+                region_id,
+                &attempt.options,
+                &resources.schema_metadata_manager,
+            );
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return AttemptOutcome::Skipped(CompactionCancelledSnafu.build()),
+                result = fetch => match result {
+                    Ok((compaction, _)) => compaction,
+                    Err(error) => {
+                        warn!(error; "Failed to find dynamic options for series indexes in region {region_id}");
+                        attempt.options.compaction.clone()
+                    }
+                }
+            }
+        };
+        if let Err(error) = ensure_live_attempt(&resources, &attempt) {
+            return classify_live_error(error);
+        }
+        if !compaction.remote_compaction() {
+            return run_local(resources, attempt).await;
+        }
+        let mut options = attempt.options.clone();
+        options.compaction = compaction;
+        (options.compaction.fallback_to_local(), options)
+    } else {
+        return run_local(resources, attempt).await;
+    };
+
+    let window = resources.unknown_file_lingering_time;
+    if window <= REMOTE_MERGE_BUDGET_MARGIN {
+        let error = InvalidRequestSnafu {
+            region_id,
+            reason: "GC unknown-file lingering window is too short for remote series-index merge",
+        }
+        .build();
+        if fallback_to_local {
+            return run_local(resources, attempt).await;
+        }
+        return AttemptOutcome::Failed(error);
+    }
+    let budget = REMOTE_MERGE_BUDGET_MAX.min(window - REMOTE_MERGE_BUDGET_MARGIN);
+    let deadline_std = remote_started_std + budget;
+    let deadline = Instant::from_std(deadline_std);
+    if Instant::now() >= deadline {
+        if fallback_to_local {
+            return run_local(resources, attempt).await;
+        }
+        return AttemptOutcome::Skipped(SeriesIndexMergeExpiredSnafu { region_id }.build());
+    }
+    let output_file_id = FileId::random();
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let expires_at_millis = current_time_millis()
+        .saturating_add(i64::try_from(remaining.as_millis()).unwrap_or(i64::MAX));
+    let input = SeriesIndexMergeInput {
+        inputs: attempt
+            .inputs
+            .iter()
+            .map(|input| input.meta_ref().clone())
+            .collect(),
+        expected_schema_version: attempt.metadata.schema_version,
+        expected_partition_expr_version: attempt.metadata.partition_expr_version,
+        output_file_id,
+        expires_at_millis,
+    };
+    let job = crate::series_index::SeriesIndexMergeJob {
+        region_id,
+        table_dir: attempt.region.access_layer.table_dir().to_string(),
+        path_type: attempt.region.access_layer.path_type(),
+        region_options: resolved_options,
+        merge_input: input,
+        start_time: std::time::Instant::now(),
+        deadline: deadline_std,
+    };
+    let Some(merger) = scheduler
+        .as_ref()
+        .and_then(|scheduler| scheduler.series_index_merger())
+    else {
+        return run_local(resources, attempt).await;
+    };
+    let result = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return AttemptOutcome::Skipped(CompactionCancelledSnafu.build()),
+        _ = tokio::time::sleep_until(deadline) => {
+            return AttemptOutcome::Failed(SeriesIndexMergeExpiredSnafu { region_id }.build());
+        }
+        result = merger.merge_series_indexes(job) => result,
+    };
+    match result {
+        Ok(output) => {
+            if Instant::now() >= deadline {
+                return AttemptOutcome::Skipped(SeriesIndexMergeExpiredSnafu { region_id }.build());
+            }
+            let SeriesIndexMergeOutput {
+                new_index,
+                removed_file_ids,
+            } = output;
+            publish_attempt(
+                resources,
+                attempt,
+                vec![new_index],
+                PublicationSource::Remote {
+                    output_file_id,
+                    deadline,
+                    removed_file_ids,
+                },
+            )
+            .await
+        }
+        Err(SeriesIndexMergeError::Submission {
+            kind: SubmissionFailure::Rejected,
+            reason,
+        }) => {
+            if fallback_to_local {
+                warn!(
+                    "Remote series-index submission rejected for region {region_id}: {reason}; retrying locally"
+                );
+                run_local(resources, attempt).await
+            } else {
+                AttemptOutcome::Failed(
+                    crate::error::RemoteCompactionSnafu {
+                        region_id,
+                        job_id: None,
+                        reason,
+                    }
+                    .build(),
+                )
+            }
+        }
+        Err(SeriesIndexMergeError::Submission {
+            kind: SubmissionFailure::Unknown,
+            reason,
+        }) => AttemptOutcome::Failed(
+            crate::error::RemoteCompactionSnafu {
+                region_id,
+                job_id: None,
+                reason,
+            }
+            .build(),
+        ),
+        Err(SeriesIndexMergeError::Failed { job_id, reason }) => AttemptOutcome::Failed(
+            crate::error::RemoteCompactionSnafu {
+                region_id,
+                job_id: Some(job_id),
+                reason,
+            }
+            .build(),
+        ),
+    }
+}
+
+async fn run_local(resources: Arc<SeriesTaskResources>, attempt: MergeAttempt) -> AttemptOutcome {
+    let cancellation = attempt.state.cancel_token();
+    let local_permit = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return AttemptOutcome::Skipped(CompactionCancelledSnafu.build()),
+        permit = resources.local_semaphore.clone().acquire_owned() => match permit {
+            Ok(permit) => permit,
+            Err(_) => return AttemptOutcome::Skipped(WorkerStoppedSnafu { id: resources.worker_id }.build()),
+        }
+    };
+    if let Err(error) = ensure_live_attempt(&resources, &attempt) {
+        drop(local_permit);
+        return classify_live_error(error);
+    }
+    let result = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => {
+            drop(local_permit);
+            return AttemptOutcome::Skipped(CompactionCancelledSnafu.build());
+        }
+        result = merge_local_series(&resources, &attempt) => result,
+    };
+    drop(local_permit);
+    let additions = match result {
+        Ok(additions) => additions,
+        Err(error) => return AttemptOutcome::Failed(error),
+    };
+    publish_attempt(resources, attempt, additions, PublicationSource::Local).await
+}
+
+async fn merge_local_series(
+    resources: &SeriesTaskResources,
+    attempt: &MergeAttempt,
+) -> Result<Vec<FileMeta>> {
+    let region_id = attempt.region.region_id;
+    let layer = &attempt.region.access_layer;
+    let id = RegionFileId::new(region_id, FileId::random());
+    let can_merge = attempt.inputs.iter().all(|file| {
+        let meta = file.meta_ref();
+        meta.partition_expr == attempt.scope && meta.exists_index()
+    });
+    let mut indexer = narthex::series_indexer(
+        layer,
+        attempt.metadata.clone(),
+        attempt.options.index_options.clone(),
+        attempt.plan.clone(),
+        if can_merge { &attempt.inputs } else { &[] },
+        id,
+    )
+    .await;
+    let result = narthex::merge_series(
+        layer,
+        resources.write_cache.as_ref(),
+        attempt.metadata.clone(),
+        &attempt.inputs,
+        id.file_id(),
+        attempt.scope.as_ref(),
+        &mut indexer,
+    )
+    .await;
+    let mut additions = Vec::new();
+    match result {
+        Ok(Some(mut file)) => {
+            file.partition_expr = attempt.scope.clone();
+            let output = narthex::finalize_series_index(layer, id, &mut indexer).await;
+            let apply_result = if output.entries.is_empty() {
+                Ok(())
+            } else {
+                output.apply_to(&mut file)
+            };
+            let result = apply_result.and_then(|_| {
+                indexer
+                    .check_success()
+                    .context(BuildIndexAsyncSnafu { region_id })?;
+                ensure!(
+                    series_index_file_current(
+                        &attempt.metadata,
+                        &attempt.options.index_options,
+                        &attempt.plan,
+                        &attempt.scope,
+                        &file,
+                    ),
+                    UnexpectedSnafu {
+                        reason: format!("incomplete series index coverage for region {region_id}")
+                    }
+                );
+                Ok(())
+            });
+            if let Err(error) = result {
+                FileHandle::new(file, attempt.region.file_purger.clone()).mark_deleted();
+                return Err(error);
+            }
+            additions.push(file);
+        }
+        Ok(None) => indexer.abort().await,
+        Err(error) => {
+            indexer.abort().await;
+            SERIES_INDEX_FAILURES_TOTAL
+                .with_label_values(&["merge", "write"])
+                .inc();
+            return Err(error);
+        }
+    }
+    Ok(additions)
+}
+
+async fn publish_attempt(
+    resources: Arc<SeriesTaskResources>,
+    attempt: MergeAttempt,
+    additions: Vec<crate::sst::file::FileMeta>,
+    source: PublicationSource,
+) -> AttemptOutcome {
+    let region_id = attempt.region.region_id;
+    let (cleanup_local, deadline) = match &source {
+        PublicationSource::Local => (true, None),
+        PublicationSource::Remote {
+            output_file_id,
+            deadline,
+            removed_file_ids,
+        } => {
+            if let Err(error) =
+                validate_remote_removed(region_id, removed_file_ids, &attempt.inputs)
+            {
+                return AttemptOutcome::Failed(error);
+            }
+            if additions.len() != 1
+                || additions[0].file_id != *output_file_id
+                || additions[0].region_id != region_id
+            {
+                return AttemptOutcome::Failed(
+                    InvalidRequestSnafu {
+                        region_id,
+                        reason: "Remote series-index result did not use its reserved output file",
+                    }
+                    .build(),
+                );
+            }
+            (false, Some(*deadline))
+        }
+    };
+    if let Some(deadline) = deadline
+        && Instant::now() >= deadline
+    {
+        return AttemptOutcome::Skipped(SeriesIndexMergeExpiredSnafu { region_id }.build());
+    }
+    let edit = RegionEdit {
+        series_indexes_to_add: additions.into_iter().map(Into::into).collect(),
+        series_indexes_to_remove: attempt.inputs.iter().map(FileHandle::file_id).collect(),
+        ..Default::default()
+    };
+    match publish_series_index_edit(
+        &resources,
+        &attempt.region,
+        attempt.truncated,
+        &attempt.metadata,
+        &attempt.inputs,
+        edit,
+        cleanup_local,
+        deadline,
+        Some(&attempt.state),
+    )
+    .await
+    {
+        Ok(()) => AttemptOutcome::Published,
+        Err(error) => classify_publish_error(error),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_series_index_edit(
+    resources: &SeriesTaskResources,
+    region: &MitoRegionRef,
+    truncated: Option<EntryId>,
+    metadata: &RegionMetadataRef,
+    inputs: &[FileHandle],
+    mut edit: RegionEdit,
+    cleanup_local: bool,
+    deadline: Option<Instant>,
+    task_state: Option<&CancellableTaskState>,
+) -> Result<()> {
+    region.manifest_ctx.intern_edit_partition_exprs(&mut edit);
+    let cleanup_handles: Vec<FileHandle> = if cleanup_local {
+        edit.series_indexes_to_add
+            .iter()
+            .map(|file| FileHandle::new(file.clone(), region.file_purger.clone()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let Some(worker) = resources
+        .state
+        .worker
+        .as_ref()
+        .filter(|_| resources.state.is_running())
+    else {
+        for handle in cleanup_handles {
+            handle.mark_deleted();
+        }
+        return WorkerStoppedSnafu {
+            id: resources.worker_id,
+        }
+        .fail();
+    };
+    let region_id = region.region_id;
+    let result = region
+        .manifest_ctx
+        .publish_series_indexes(
+            &edit,
+            truncated,
+            metadata,
+            inputs,
+            !cleanup_local,
+            Some((&resources.regions, region)),
+            deadline,
+            task_state,
+        )
+        .await;
+    let result = match result {
+        Ok(()) => Ok(()),
+        Err(SeriesIndexPublishFailure::Rejected(error)) => {
+            // Nothing entered the manifest. Release local outputs directly and
+            // never ask the worker to acquire the manifest lock for this failure.
+            for handle in cleanup_handles {
+                handle.mark_deleted();
+            }
+            return Err(error);
+        }
+        Err(SeriesIndexPublishFailure::CommitAttemptFailed(error)) => Err(error),
+    };
+    let (tx, rx) = oneshot::channel();
+    let notify = BackgroundNotify::RegionEdit(RegionEditResult {
+        region_id,
+        origin: region.clone(),
+        edit,
+        result: result
+            .map(|()| RegionEditOutcome::Written)
+            .map_err(Arc::new),
+        waiters: Waiters::one(tx),
+        is_staging: false,
+        preload_sst_cache: false,
+        update_region_state: false,
+    });
+    worker
+        .send(WorkerRequestWithTime::new(WorkerRequest::Background {
+            region_id,
+            notify,
+        }))
+        .await
+        .map_err(|_| {
+            WorkerStoppedSnafu {
+                id: resources.worker_id,
+            }
+            .build()
+        })?;
+    rx.await.map_err(|_| {
+        WorkerStoppedSnafu {
+            id: resources.worker_id,
+        }
+        .build()
+    })??;
+    Ok(())
+}
+
+fn ensure_live_attempt(resources: &SeriesTaskResources, attempt: &MergeAttempt) -> Result<()> {
+    let region_id = attempt.region.region_id;
+    ensure!(
+        resources.state.is_running(),
+        WorkerStoppedSnafu {
+            id: resources.worker_id
+        }
+    );
+    ensure!(!attempt.state.is_cancelled(), CompactionCancelledSnafu);
+    let current = resources
+        .regions
+        .get_region(region_id)
+        .ok_or_else(|| RegionNotFoundSnafu { region_id }.build())?;
+    ensure!(
+        Arc::ptr_eq(&current, &attempt.region),
+        InvalidRequestSnafu {
+            region_id,
+            reason: "region instance was replaced during series-index merge",
+        }
+    );
+    ensure!(
+        current.can_run_series_index_maintenance(),
+        RegionStateSnafu {
+            region_id,
+            state: current.state(),
+            expect: RegionRoleState::Leader(RegionLeaderState::Writable),
+        }
+    );
+    let version = current.version();
+    ensure!(
+        version.metadata == attempt.metadata,
+        RegionBusySnafu { region_id }
+    );
+    ensure!(
+        version.truncated_entry_id == attempt.truncated,
+        RegionBusySnafu { region_id }
+    );
+    version.ensure_no_pending_tails()?;
+    for input in &attempt.inputs {
+        ensure!(
+            version
+                .ssts
+                .series_indexes()
+                .get(&input.file_id().file_id())
+                .map(|handle| handle.meta_ref())
+                == Some(input.meta_ref()),
+            RegionBusySnafu { region_id }
+        );
+    }
+    Ok(())
+}
+
+fn classify_live_error(error: Error) -> AttemptOutcome {
+    match error {
+        Error::WorkerStopped { .. }
+        | Error::CompactionCancelled { .. }
+        | Error::RegionNotFound { .. }
+        | Error::RegionBusy { .. }
+        | Error::RegionState { .. }
+        | Error::RegionPendingTails { .. } => AttemptOutcome::Skipped(error),
+        Error::InvalidRequest { .. } => AttemptOutcome::Skipped(error),
+        error => AttemptOutcome::Failed(error),
+    }
+}
+
+fn is_skippable_publish_error(error: &Error) -> bool {
+    match error {
+        Error::EditRegion { source, .. } => is_skippable_publish_error(source),
+        Error::CompactionCancelled { .. }
+        | Error::SeriesIndexMergeExpired { .. }
+        | Error::RegionBusy { .. }
+        | Error::RegionState { .. }
+        | Error::RegionNotFound { .. }
+        | Error::WorkerStopped { .. }
+        | Error::RegionClosed { .. }
+        | Error::RegionDropped { .. }
+        | Error::RegionTruncated { .. }
+        | Error::RegionStopped { .. }
+        | Error::StaleCompactionExecution { .. } => true,
+        _ => false,
+    }
+}
+
+fn classify_publish_error(error: Error) -> AttemptOutcome {
+    if is_skippable_publish_error(&error) {
+        AttemptOutcome::Skipped(error)
+    } else {
+        AttemptOutcome::Failed(error)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use object_store::layers::mock::{self, MockLayerBuilder, oio};
-    use object_store::services::Memory;
-    use store_api::region_engine::{RegionEngine, RegionRole};
-    use tokio::sync::Notify;
-
     use super::*;
-    use crate::region::RegionMap;
-    use crate::series_index::catalog::{range_catalog_path, series_catalog_path};
-    use crate::series_index::purger::series_index_channel;
-    use crate::series_index::tests::prepare_region;
-    use crate::test_util::TestEnv;
+    use crate::config::MitoConfig;
+    use crate::engine::MitoEngine;
+    use crate::manifest::action::{RegionMetaAction, RegionMetaActionList};
+    use crate::region::{RegionLeaderState, RegionMap};
+    use crate::sst::file::FileMeta;
+    use crate::sst::index::registry::IndexRegistry;
+    use crate::test_util::sst_util::new_sparse_primary_key;
+    use crate::test_util::{
+        TestEnv, build_series_index_request, flush_region, sparse_metric_create_request,
+        sparse_metric_put,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-    struct BlockingCatalogWriter {
-        inner: oio::Writer,
-        entered: Arc<Notify>,
-        release: Arc<Notify>,
+    use common_base::Plugins;
+    use common_error::ext::BoxedError;
+    use object_store::manager::ObjectStoreManagerRef;
+
+    use crate::time_provider::StdTimeProvider;
+    use store_api::region_engine::RegionEngine;
+    use store_api::region_request::RegionRequest;
+
+    use crate::compaction::compactor::{CompactionRegionOpener, OpenCompactionRegionRequest};
+    use crate::schedule::remote_job_scheduler::{
+        JobId, Notifier, RemoteJob, RemoteJobScheduler, RemoteJobSchedulerError,
+        RemoteSeriesIndexMerger,
+    };
+
+    fn test_series_index_task(
+        resources: Arc<SeriesTaskResources>,
+        receiver: Receiver<SeriesIndexCommand>,
+        interval: Duration,
+    ) -> SeriesIndexTask {
+        SeriesIndexTask {
+            resources,
+            failed_merge: HashMap::new(),
+            suppressed: HashMap::new(),
+            ready: VecDeque::new(),
+            ready_triggers: HashMap::new(),
+            attempts: HashMap::new(),
+            active_by_region: HashMap::new(),
+            pending_manual: HashMap::new(),
+            drivers: FuturesUnordered::new(),
+            dispatch_semaphore: Arc::new(Semaphore::new(1)),
+            next_attempt_id: 1,
+            receiver,
+            interval,
+            time_provider: Arc::new(StdTimeProvider),
+        }
     }
 
-    impl mock::Write for BlockingCatalogWriter {
-        async fn write(&mut self, buffer: mock::Buffer) -> mock::Result<()> {
-            self.inner.write(buffer).await
-        }
-
-        async fn close(&mut self) -> mock::Result<mock::Metadata> {
-            self.entered.notify_one();
-            self.release.notified().await;
-            self.inner.close().await
-        }
-
-        async fn abort(&mut self) -> mock::Result<()> {
-            self.inner.abort().await
-        }
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    enum LifecycleChange {
-        Remove,
-        Demote,
-        Stop,
-    }
-
-    fn new_task(region: MitoRegionRef) -> (SeriesIndexTask, UnboundedReceiver<PurgeRequest>) {
-        let store = ObjectStore::new(Memory::default()).unwrap();
-        let (purger, purge_receiver) = series_index_channel(store.clone());
-        let regions = Arc::new(RegionMap::default());
-        regions.insert_region(region);
-        let (state, receiver) = SeriesIndexTaskState::new(0, 1);
-        (
-            SeriesIndexTask {
-                store,
-                regions,
-                bucket_width: Duration::from_secs(100),
-                purger,
-                disk_usage: Arc::default(),
-                max_size: u64::MAX,
-                reported_usage: 0,
-                worker_id: 0,
-                state: Arc::new(state),
-                receiver,
-                interval: Duration::from_secs(3600),
-                time_provider: Arc::new(crate::time_provider::StdTimeProvider),
-                enable_range_index: true,
-            },
-            purge_receiver,
-        )
+    async fn flush_sample(
+        engine: &MitoEngine,
+        region: &MitoRegionRef,
+        tag: &str,
+        tsid: u64,
+        timestamp: i64,
+    ) {
+        let key = new_sparse_primary_key(&[tag], &region.metadata(), 42, tsid);
+        engine
+            .handle_request(
+                region.region_id,
+                sparse_metric_put(key, timestamp, Some(1.0)),
+            )
+            .await
+            .unwrap();
+        flush_region(engine, region.region_id, None).await;
     }
 
     #[test]
-    fn test_coalesce_wakeups_and_stop() {
-        let (state, mut receiver) = SeriesIndexTaskState::new(0, 2);
-        state.wake();
-        state.wake();
-        assert!(matches!(
-            receiver.try_recv().unwrap(),
-            SeriesIndexCommand::Wake
-        ));
-        assert!(receiver.try_recv().is_err());
-        state.wake();
-        assert!(matches!(
-            receiver.try_recv().unwrap(),
-            SeriesIndexCommand::Wake
-        ));
-        state.stop();
-        state.stop();
-        state.wake();
-        assert!(matches!(
-            receiver.try_recv().unwrap(),
-            SeriesIndexCommand::Stop
-        ));
-        assert!(receiver.try_recv().is_err());
+    fn test_pick_index_merge_preserves_current_coverage() {
+        use datatypes::value::Value;
+        use partition::expr::col;
+
+        use crate::sst::file::{ColumnIndexMetadata, FileMeta, IndexType};
+
+        let scope = col("shard").lt(Value::UInt32(1));
+        let json = scope.as_json_str().unwrap();
+        let file = |id, current: bool, columns: &[u32]| {
+            let meta = FileMeta {
+                file_id: FileId::from_bytes([id; 16]),
+                file_size: 1024,
+                partition_expr: current.then(|| scope.clone().into()),
+                indexes: columns
+                    .iter()
+                    .map(|&column_id| ColumnIndexMetadata {
+                        column_id,
+                        created_indexes: smallvec::smallvec![IndexType::KllIndex],
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            FileHandle::new(meta, crate::test_util::new_noop_file_purger())
+        };
+        let columns = &[0, 1];
+        let files = [
+            file(1, true, columns),
+            file(3, true, columns),
+            file(5, true, columns),
+            file(2, false, columns),
+            file(4, true, &[]),
+            file(6, true, &[0, 2]),
+            file(7, true, columns),
+            file(8, false, columns),
+            file(9, true, &[]),
+        ];
+        let partial = file(10, true, &[0]);
+        for other in [&files[3], &files[4], &files[5], &partial] {
+            assert!(
+                pick_index_merge(files[..3].iter().chain([other]), Some(&json), None)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let (first, inputs) = pick_index_merge(files.iter(), Some(&json), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            inputs.map(|file| file.meta_ref().file_id.as_bytes()[0]),
+            [1, 3, 5, 7]
+        );
+        let (_, inputs) = pick_index_merge(files.iter(), Some(&json), Some(first))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            inputs.map(|file| file.meta_ref().file_id.as_bytes()[0]),
+            [2, 4, 8, 9]
+        );
     }
 
-    #[rstest::rstest]
-    #[case(true)]
-    #[case(false)]
-    #[tokio::test]
-    async fn test_manual_reconcile_publishes_before_reply(#[case] range_enabled: bool) {
-        let mut env = TestEnv::with_prefix("series-manual").await;
-        let (engine, region) = prepare_region(&mut env).await;
-        let (mut task, _purge_receiver) = new_task(region.clone());
-        task.enable_range_index = range_enabled;
-        let state = task.state.clone();
-        let store = task.store.clone();
-        let first = state.try_reconcile(region.clone()).unwrap();
-        state.wake();
-        assert_eq!(1, task.receiver.len());
-        assert!(matches!(
-            state.try_reconcile(region.clone()),
-            Err(crate::error::Error::RegionBusy { .. })
-        ));
-        let handle = tokio::spawn(task.run());
-        let first = tokio::time::timeout(Duration::from_secs(10), first)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        // Admission recovers after completion; both builds reuse the same publication.
-        let second = state.try_reconcile(region.clone()).unwrap();
-        let second = tokio::time::timeout(Duration::from_secs(10), second)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(1, first.built_series);
-        assert_eq!(if range_enabled { 4 } else { 0 }, first.built_range);
-        assert_eq!(0, second.built_series);
-        assert_eq!(0, second.built_range);
-        assert_eq!(1, region.series_index_version().series_indexes.len());
-        assert!(
-            store
-                .exists(&series_catalog_path(region.region_id))
-                .await
-                .unwrap()
+    fn timed_file(id: u8, first: i64, last: i64) -> FileHandle {
+        let meta = FileMeta {
+            file_id: FileId::from_bytes([id; 16]),
+            file_size: 1024,
+            time_range: (Timestamp::new_second(first), Timestamp::new_second(last)),
+            ..Default::default()
+        };
+        FileHandle::new(meta, crate::test_util::new_noop_file_purger())
+    }
+
+    #[test]
+    fn index_expiration_respects_compacted_sample_range() {
+        let indexes = [
+            timed_file(1, 1, 2),
+            timed_file(2, 3, 4),
+            timed_file(3, 8, 9),
+        ];
+        let expired = |samples: &[FileHandle]| {
+            pick_expired_indexes(
+                samples.iter(),
+                indexes.iter(),
+                Timestamp::new_second(10),
+                Duration::from_secs(5).into(),
+            )
+            .into_iter()
+            .map(|file| file.file_id())
+            .collect::<Vec<_>>()
+        };
+        // Compaction spans expired and live points. An equal endpoint overlaps.
+        assert_eq!(
+            expired(&[timed_file(4, 8, 9), timed_file(5, 4, 8)]),
+            vec![indexes[0].file_id()]
         );
         assert_eq!(
-            range_enabled,
-            store
-                .exists(&range_catalog_path(region.region_id))
-                .await
-                .unwrap()
+            expired(&[]),
+            vec![indexes[0].file_id(), indexes[1].file_id()]
         );
-        state.stop();
-        handle.await.unwrap();
-        assert!(state.try_reconcile(region).is_err());
-        engine.stop().await.unwrap();
     }
 
-    #[tokio::test]
-    async fn test_manual_reconcile_respects_capacity_and_refreshes_usage() {
-        let mut env = TestEnv::with_prefix("series-manual-capacity").await;
-        let (engine, region) = prepare_region(&mut env).await;
-        let (mut task, _purge_receiver) = new_task(region.clone());
-        task.max_size = 0;
+    #[test]
+    fn test_pick_index_merge_rotates_between_buckets() {
+        let file = timed_file;
+        let bucket = INDEX_BUCKET_SECONDS;
+        let mixed = [
+            file(1, -1, -1),
+            file(2, -2, -2),
+            file(3, 0, 0),
+            file(4, -1, 0),
+        ];
         assert!(
-            task.reconcile_manual(region.clone())
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("capacity")
+            pick_index_merge(mixed.iter(), None, None)
+                .unwrap()
+                .is_none()
         );
-        assert_eq!(0, region.series_index_version().disk_usage());
-        assert_eq!(0, task.disk_usage.load(Ordering::Relaxed));
-
-        task.max_size = u64::MAX;
-        task.reconcile_manual(region.clone()).await.unwrap();
-        let bytes = region.series_index_version().disk_usage();
-        assert!(bytes > 0);
-        assert_eq!(bytes, task.disk_usage.load(Ordering::Relaxed));
-        let usage = task.disk_usage.clone();
-        drop(task);
-        assert_eq!(0, usage.load(Ordering::Relaxed));
-        engine.stop().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_shutdown_fails_queued_reconciliation() {
-        let mut env = TestEnv::with_prefix("series-manual-stop").await;
-        let (engine, region) = prepare_region(&mut env).await;
-        let (task, _purge_receiver) = new_task(region.clone());
-        let state = task.state.clone();
-        let result = state.try_reconcile(region.clone()).unwrap();
-        assert!(matches!(
-            state.try_reconcile(region.clone()),
-            Err(crate::error::Error::RegionBusy { .. })
-        ));
-        state.stop();
-        assert!(matches!(
-            state.try_reconcile(region.clone()),
-            Err(crate::error::Error::WorkerStopped { .. })
-        ));
-        tokio::time::timeout(Duration::from_secs(10), async {
-            task.run().await;
-            assert!(matches!(
-                result.await.unwrap(),
-                Err(crate::error::Error::WorkerStopped { .. })
-            ));
-        })
-        .await
-        .unwrap();
-        assert!(region.series_index_version().series_indexes.is_empty());
-        engine.stop().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_manual_reconcile_rejects_closed_region() {
-        let mut env = TestEnv::with_prefix("series-manual-closed").await;
-        let (engine, region) = prepare_region(&mut env).await;
-        let (task, _purge_receiver) = new_task(region.clone());
-        let result = task.state.try_reconcile(region.clone()).unwrap();
-        task.regions.remove_region(region.region_id);
-        let state = task.state.clone();
-        let handle = tokio::spawn(task.run());
-        assert!(matches!(
-            result.await.unwrap(),
-            Err(crate::error::Error::RegionNotFound { .. })
-        ));
-        assert!(region.series_index_version().series_indexes.is_empty());
-        state.stop();
-        handle.await.unwrap();
-        engine.stop().await.unwrap();
-    }
-
-    #[rstest::rstest]
-    #[case::remove(LifecycleChange::Remove)]
-    #[case::demote(LifecycleChange::Demote)]
-    #[case::stop(LifecycleChange::Stop)]
-    #[tokio::test]
-    async fn test_manual_reconcile_rejects_lifecycle_change_during_io(
-        #[case] change: LifecycleChange,
-    ) {
-        let mut env = TestEnv::with_prefix("series-manual-lifecycle").await;
-        let (engine, region) = prepare_region(&mut env).await;
-        let (mut task, _purge_receiver) = new_task(region.clone());
-        let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        let writer_entered = entered.clone();
-        let writer_release = release.clone();
-        let catalog_path = series_catalog_path(region.region_id);
-        let layer = MockLayerBuilder::default()
-            .writer_factory(Arc::new(move |path, _, inner| {
-                if path == catalog_path {
-                    Box::new(BlockingCatalogWriter {
-                        inner,
-                        entered: writer_entered.clone(),
-                        release: writer_release.clone(),
-                    })
-                } else {
-                    inner
-                }
-            }))
-            .build()
-            .unwrap();
-        task.store = task.store.clone().layer(layer);
-        let state = task.state.clone();
-        let regions = task.regions.clone();
-        let mut result = state.try_reconcile(region.clone()).unwrap();
-        let handle = tokio::spawn(task.run());
-        tokio::time::timeout(Duration::from_secs(10), entered.notified())
-            .await
-            .unwrap();
-        assert!(matches!(
-            result.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        ));
-
-        // A canceled queued caller still occupies capacity while catalog I/O is blocked.
-        drop(state.try_reconcile(region.clone()).unwrap());
-        for _ in 0..3 {
-            assert!(matches!(
-                state.try_reconcile(region.clone()),
-                Err(crate::error::Error::RegionBusy { .. })
-            ));
-        }
-
-        // The initial validation passed; invalidate the request during catalog I/O.
-        match change {
-            LifecycleChange::Remove => {
-                regions.remove_region(region.region_id).unwrap();
-            }
-            LifecycleChange::Demote => {
-                region.set_role(RegionRole::Follower);
-            }
-            LifecycleChange::Stop => state.stop(),
-        }
-        release.notify_one();
-        let result = tokio::time::timeout(Duration::from_secs(10), result)
-            .await
+        let mut files = (1..=4).map(|id| file(id, -1, -1)).collect::<Vec<_>>();
+        files.extend((5..=8).map(|id| file(id, bucket, bucket + 1)));
+        files.push(file(0, -1, bucket));
+        let (first, inputs) = pick_index_merge(files.iter(), None, None).unwrap().unwrap();
+        assert_eq!(
+            inputs.map(|file| file.meta_ref().file_id.as_bytes()[0]),
+            [1, 2, 3, 4]
+        );
+        let (second, inputs) = pick_index_merge(files.iter(), None, Some(first))
             .unwrap()
             .unwrap();
-        state.stop();
-        tokio::time::timeout(Duration::from_secs(10), handle)
+        assert_eq!(
+            inputs.map(|file| file.meta_ref().file_id.as_bytes()[0]),
+            [5, 6, 7, 8]
+        );
+        assert!(
+            pick_index_merge(files.iter(), None, Some(second))
+                .unwrap()
+                .unwrap()
+                .0
+                == first
+        );
+    }
+
+    #[tokio::test]
+    async fn test_maintain_region_skips_awaiting_leader_lease() {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                schedule_compaction_after_edit: false,
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Create(sparse_metric_create_request("narthex")),
+            )
             .await
-            .unwrap()
             .unwrap();
-        engine.stop().await.unwrap();
+        let region = engine.get_region(region_id).unwrap();
 
-        match change {
-            LifecycleChange::Remove => assert!(matches!(
-                result,
-                Err(crate::error::Error::RegionNotFound { .. })
-            )),
-            LifecycleChange::Demote => assert!(matches!(
-                result,
-                Err(crate::error::Error::RegionState { .. })
-            )),
-            LifecycleChange::Stop => assert!(matches!(
-                result,
-                Err(crate::error::Error::WorkerStopped { .. })
-            )),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_manual_traffic_does_not_postpone_periodic_maintenance() {
-        let mut env = TestEnv::with_prefix("series-manual-deadline").await;
-        let (engine, region) = prepare_region(&mut env).await;
-        region.switch_state_to_staging(RegionLeaderState::Writable);
+        let edit = RegionEdit {
+            series_indexes_to_add: (0..MERGE_FAN_IN)
+                .map(|_| {
+                    FileMeta {
+                        region_id,
+                        file_id: FileId::random(),
+                        file_size: 1024,
+                        time_range: (
+                            common_time::Timestamp::new_second(0),
+                            common_time::Timestamp::new_second(0),
+                        ),
+                        ..Default::default()
+                    }
+                    .into()
+                })
+                .collect(),
+            ..Default::default()
+        };
         region
             .manifest_ctx
-            .exit_staging(region.region_id, RegionRoleState::Follower)
+            .update_manifest(
+                RegionLeaderState::Writable,
+                RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
+                false,
+            )
+            .await
             .unwrap();
-        let (mut task, _purge_receiver) = new_task(region.clone());
-        task.interval = Duration::from_millis(20);
-        let state = task.state.clone();
-        let handle = tokio::spawn(task.run());
-        // Manual builds on followers fail. Only a periodic sweep can publish coverage.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while region.series_index_version().series_indexes.is_empty() {
-                assert!(
-                    state
-                        .try_reconcile(region.clone())
-                        .unwrap()
-                        .await
-                        .unwrap()
-                        .is_err()
-                );
-            }
-        })
-        .await
-        .unwrap();
-        state.stop();
-        handle.await.unwrap();
-        engine.stop().await.unwrap();
-    }
+        region.apply_published_edit(edit, &[]).await;
 
-    #[rstest::rstest]
-    #[case::follower(RegionRoleState::Follower, true)]
-    #[case::writable(RegionRoleState::Leader(RegionLeaderState::Writable), true)]
-    #[case::staging(RegionRoleState::Leader(RegionLeaderState::Staging), false)]
-    #[case::entering_staging(RegionRoleState::Leader(RegionLeaderState::EnteringStaging), false)]
-    #[case::altering(RegionRoleState::Leader(RegionLeaderState::Altering), false)]
-    #[case::dropping(RegionRoleState::Leader(RegionLeaderState::Dropping), false)]
-    #[case::truncating(RegionRoleState::Leader(RegionLeaderState::Truncating), false)]
-    #[case::editing(RegionRoleState::Leader(RegionLeaderState::Editing), false)]
-    #[case::downgrading(RegionRoleState::Leader(RegionLeaderState::Downgrading), false)]
-    #[tokio::test]
-    async fn test_maintenance_region_states(#[case] role: RegionRoleState, #[case] builds: bool) {
-        let mut env = TestEnv::with_prefix("series-maintenance-state").await;
-        let (engine, region) = prepare_region(&mut env).await;
-        // Install the desired state without triggering the corresponding DDL.
-        region.switch_state_to_staging(RegionLeaderState::Writable);
-        region
-            .manifest_ctx
-            .exit_staging(region.region_id, role)
-            .unwrap();
-        let store = ObjectStore::new(Memory::default()).unwrap();
-        let (purger, _receiver) = series_index_channel(store.clone());
+        let (state, receiver) = SeriesIndexTaskState::new(0, 1);
+        let state = Arc::new(state);
         let regions = Arc::new(RegionMap::default());
         regions.insert_region(region.clone());
-        let (state, receiver) = SeriesIndexTaskState::new(0, 2);
-        let mut task = SeriesIndexTask {
-            store: store.clone(),
-            regions,
-            bucket_width: Duration::from_secs(100),
-            purger,
-            disk_usage: Arc::default(),
-            max_size: u64::MAX,
-            reported_usage: 0,
+        let resources = Arc::new(SeriesTaskResources {
             worker_id: 0,
-            state: Arc::new(state),
-            receiver,
-            interval: Duration::from_secs(3600),
-            time_provider: Arc::new(crate::time_provider::StdTimeProvider),
-            enable_range_index: true,
-        };
-        assert_eq!(
-            role == RegionRoleState::Leader(RegionLeaderState::Writable),
-            task.validate_manual_region(&region).is_ok(),
-        );
-        task.maintain().await;
-        assert_eq!(
-            builds,
-            !region.series_index_version().series_indexes.is_empty()
-        );
-        for path in [
-            range_catalog_path(region.region_id),
-            series_catalog_path(region.region_id),
-        ] {
-            assert_eq!(builds, store.exists(&path).await.unwrap());
-        }
+            write_cache: None,
+            regions,
+            schema_metadata_manager: env.get_schema_metadata_manager(),
+            state: state.clone(),
+            registry: Arc::new(IndexRegistry::from_config(&MitoConfig::default(), None).unwrap()),
+            plugins: Plugins::new(),
+            unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
+            local_semaphore: Arc::new(Semaphore::new(1)),
+            periodic_maintenance_runs: AtomicUsize::new(0),
+        });
+        let mut task = test_series_index_task(resources, receiver, Duration::from_secs(60));
+
+        region
+            .manifest_ctx
+            .start_leader_lease_wait_for_test(region_id, None);
+        assert!(region.manifest_ctx.awaits_leader_lease());
+        task.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
+        task.try_schedule_ready(None);
+        assert!(task.failed_merge.is_empty());
+        assert!(task.drivers.is_empty());
+
+        region
+            .manifest_ctx
+            .record_leader_lease(std::time::Instant::now());
+        assert!(!region.manifest_ctx.awaits_leader_lease());
+        task.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
+        task.try_schedule_ready(None);
+        let completion = tokio::time::timeout(Duration::from_secs(10), task.drivers.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        task.handle_completion(completion);
+        assert!(task.failed_merge.contains_key(&region_id));
+
         engine.stop().await.unwrap();
     }
 
-    #[rstest::rstest]
-    #[case::at_capacity(0, true)]
-    #[case::above_capacity(1, true)]
-    #[case::at_capacity_without_range(0, false)]
-    #[case::above_capacity_without_range(1, false)]
     #[tokio::test]
-    async fn test_full_capacity_cleanup_and_recovery(
-        #[case] excess: u64,
-        #[case] enable_range_index: bool,
-    ) {
-        use std::sync::Mutex;
+    async fn test_failed_merge_suppression_is_scoped_to_region_instance() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let plugins = remote_plugins(Arc::new(RejectingMerger {
+            kind: SubmissionFailure::Rejected,
+            calls: calls.clone(),
+        }));
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine_with_plugins(
+                MitoConfig {
+                    schedule_compaction_after_edit: false,
+                    experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                    ..Default::default()
+                },
+                plugins.clone(),
+            )
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        let mut create = sparse_metric_create_request("narthex");
+        create
+            .options
+            .insert("compaction.type".to_string(), "twcs".to_string());
+        create.options.insert(
+            "compaction.twcs.remote_compaction".to_string(),
+            "true".to_string(),
+        );
+        create.options.insert(
+            "compaction.twcs.fallback_to_local".to_string(),
+            "false".to_string(),
+        );
+        let options = create.options.clone();
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        let old_region = engine.get_region(region_id).unwrap();
+        let table_dir = old_region.access_layer.table_dir().to_string();
+        let edit = RegionEdit {
+            series_indexes_to_add: (0..MERGE_FAN_IN)
+                .map(|_| {
+                    FileMeta {
+                        region_id,
+                        file_id: FileId::random(),
+                        file_size: 1024,
+                        time_range: (
+                            common_time::Timestamp::new_second(0),
+                            common_time::Timestamp::new_second(0),
+                        ),
+                        ..Default::default()
+                    }
+                    .into()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        old_region
+            .manifest_ctx
+            .update_manifest(
+                RegionLeaderState::Writable,
+                RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
+                false,
+            )
+            .await
+            .unwrap();
+        old_region.apply_published_edit(edit, &[]).await;
 
-        use object_store::layers::mock::MockLayerBuilder;
+        let (state, receiver) = SeriesIndexTaskState::new(0, 8);
+        let state = Arc::new(state);
+        let regions = Arc::new(RegionMap::default());
+        regions.insert_region(old_region.clone());
+        let resources = Arc::new(SeriesTaskResources {
+            worker_id: 0,
+            write_cache: None,
+            regions: regions.clone(),
+            schema_metadata_manager: env.get_schema_metadata_manager(),
+            state,
+            registry: Arc::new(IndexRegistry::from_config(&MitoConfig::default(), None).unwrap()),
+            plugins,
+            unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
+            local_semaphore: Arc::new(Semaphore::new(1)),
+            periodic_maintenance_runs: AtomicUsize::new(0),
+        });
+        let mut task = test_series_index_task(resources, receiver, Duration::from_secs(3600));
+        task.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
+        task.try_schedule_ready(None);
+        let completion = tokio::time::timeout(Duration::from_secs(10), task.drivers.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        task.handle_completion(completion);
+        assert!(task.failed_merge.contains_key(&region_id));
+        assert!(task.suppressed.contains_key(&region_id));
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
 
-        use crate::series_index::catalog::load_version_control;
-        use crate::series_index::tests::prepare_region_with_timestamps;
+        crate::test_util::reopen_region(&engine, region_id, table_dir, true, options).await;
+        let new_region = engine.get_region(region_id).unwrap();
+        assert!(!Arc::ptr_eq(&old_region, &new_region));
+        regions.remove_region(region_id);
+        regions.insert_region(new_region);
+
+        task.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
+        task.try_schedule_ready(None);
+        assert!(!task.suppressed.contains_key(&region_id));
+        assert!(!task.failed_merge.contains_key(&region_id));
+        let completion = tokio::time::timeout(Duration::from_secs(10), task.drivers.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        task.handle_completion(completion);
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
+        engine.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_local_only_attempt_skips_dynamic_option_fetch() {
+        use common_meta::cache::{new_schema_cache, new_table_schema_cache};
+        use common_meta::key::SchemaMetadataManager;
+        use common_meta::kv_backend::KvBackendRef;
+        use common_meta::kv_backend::test_util::MockKvBackendBuilder;
+        use moka::future::CacheBuilder;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let plugins = remote_plugins(Arc::new(RejectingMerger {
+            kind: SubmissionFailure::Rejected,
+            calls: calls.clone(),
+        }));
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine_with_plugins(
+                MitoConfig {
+                    schedule_compaction_after_edit: false,
+                    experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                    ..Default::default()
+                },
+                plugins.clone(),
+            )
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        let mut create = sparse_metric_create_request("narthex");
+        create.options.insert("ttl".to_string(), "1h".to_string());
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+        let stale_scope = {
+            use datatypes::value::Value;
+            use partition::expr::col;
+            let expr = col("shard").lt(Value::UInt32(1));
+            crate::region::parse_partition_expr(Some(&expr.as_json_str().unwrap()))
+                .unwrap()
+                .unwrap()
+        };
+        let edit = RegionEdit {
+            series_indexes_to_add: vec![
+                FileMeta {
+                    region_id,
+                    file_id: FileId::random(),
+                    file_size: 1024,
+                    partition_expr: Some(stale_scope.into()),
+                    time_range: (
+                        common_time::Timestamp::new_second(0),
+                        common_time::Timestamp::new_second(0),
+                    ),
+                    ..Default::default()
+                }
+                .into(),
+            ],
+            ..Default::default()
+        };
+        region
+            .manifest_ctx
+            .update_manifest(
+                RegionLeaderState::Writable,
+                RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
+                false,
+            )
+            .await
+            .unwrap();
+        region.apply_published_edit(edit, &[]).await;
+
+        let kv_backend: KvBackendRef = Arc::new(MockKvBackendBuilder::default().build().unwrap());
+        let schema_metadata_manager = Arc::new(SchemaMetadataManager::new(
+            Arc::new(new_table_schema_cache(
+                "series-index-local-table-schema-cache".to_string(),
+                CacheBuilder::default().build(),
+                kv_backend.clone(),
+            )),
+            Arc::new(new_schema_cache(
+                "series-index-local-schema-cache".to_string(),
+                CacheBuilder::default().build(),
+                kv_backend,
+            )),
+        ));
+        let (state, receiver) = SeriesIndexTaskState::new(0, 8);
+        let regions = Arc::new(RegionMap::default());
+        regions.insert_region(region);
+
+        let resources = Arc::new(SeriesTaskResources {
+            worker_id: 0,
+            write_cache: None,
+            regions,
+            schema_metadata_manager,
+            state: Arc::new(state),
+            registry: Arc::new(IndexRegistry::from_config(&MitoConfig::default(), None).unwrap()),
+            plugins,
+            unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
+            local_semaphore: Arc::new(Semaphore::new(1)),
+            periodic_maintenance_runs: AtomicUsize::new(0),
+        });
+        let mut task = test_series_index_task(resources, receiver, Duration::from_secs(3600));
+        task.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
+        task.try_schedule_ready(None);
+        let completion = tokio::time::timeout(Duration::from_secs(10), task.drivers.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(completion.outcome, AttemptOutcome::Failed(_)));
+        task.handle_completion(completion);
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
+        engine.stop().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_periodic_maintenance_runs_with_backlogged_commands() {
+        let (schema_metadata_manager, _kv) = crate::test_util::mock_schema_metadata_manager();
+        let (state, receiver) = SeriesIndexTaskState::new(0, 32_768);
+        let sender = state.sender.clone();
+        for _ in 0..32_768 {
+            sender.try_send(SeriesIndexCommand::Wake).unwrap();
+        }
+        let state = Arc::new(state);
+        let resources = Arc::new(SeriesTaskResources {
+            worker_id: 0,
+            write_cache: None,
+            regions: Arc::new(RegionMap::default()),
+            schema_metadata_manager,
+            state: state.clone(),
+            registry: Arc::new(IndexRegistry::from_config(&MitoConfig::default(), None).unwrap()),
+            plugins: Plugins::new(),
+            unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
+            local_semaphore: Arc::new(Semaphore::new(1)),
+            periodic_maintenance_runs: AtomicUsize::new(0),
+        });
+        let task = test_series_index_task(resources.clone(), receiver, Duration::from_secs(30));
+        let handle = tokio::spawn(task.run());
+        for _ in 0..200 {
+            if sender.capacity() > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(sender.capacity() > 0, "series-index task did not start");
+        tokio::time::advance(Duration::from_secs(30)).await;
+        for _ in 0..200 {
+            if resources.periodic_maintenance_runs.load(Ordering::Relaxed) > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            resources.periodic_maintenance_runs.load(Ordering::Relaxed) > 0,
+            "backlogged commands starved periodic maintenance"
+        );
+        state.stop();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_periodic_ttl_retires_index_and_purges_after_last_handle() {
         use crate::time_provider::mock::MockTimeProvider;
 
-        let mut env = TestEnv::with_prefix("series-capacity-cleanup").await;
-        let (engine, region) =
-            prepare_region_with_timestamps(&mut env, &[1000, 2000, 3000, 4000, 5000]).await;
-        assert_eq!(
-            5,
-            region
-                .version()
-                .ssts
-                .levels()
-                .iter()
-                .flat_map(|level| level.files())
-                .count()
-        );
-        let mut options = region.version().options.clone();
-        options.ttl = Some(common_time::TimeToLive::Duration(Duration::from_secs(100)));
-        region.version_control.alter_options(options);
-        let writes = Arc::new(Mutex::new(Vec::new()));
-        let captured = writes.clone();
-        let store = ObjectStore::new(Memory::default()).unwrap().layer(
-            MockLayerBuilder::default()
-                .writer_factory(Arc::new(move |path, _, inner| {
-                    captured.lock().unwrap().push(path.to_string());
-                    inner
-                }))
-                .build()
-                .unwrap(),
-        );
-        let (purger, mut receiver) = series_index_channel(store.clone());
-        let regions = Arc::new(RegionMap::default());
-        regions.insert_region(region.clone());
-        let clock = Arc::new(MockTimeProvider::new(0));
-        let usage = Arc::new(AtomicU64::new(0));
-        let (state, command_receiver) = SeriesIndexTaskState::new(0, 1);
-        let mut task = SeriesIndexTask {
-            store: store.clone(),
-            regions,
-            bucket_width: Duration::from_secs(100),
-            purger,
-            disk_usage: usage.clone(),
-            max_size: u64::MAX,
-            reported_usage: 0,
-            worker_id: 0,
-            state: Arc::new(state),
-            receiver: command_receiver,
-            interval: Duration::from_secs(3600),
-            time_provider: clock.clone(),
-            enable_range_index,
-        };
-        task.maintain().await;
-        let previous = region.series_index_version();
-        assert_eq!(1, previous.series_indexes.len());
-        let old_id = *previous.series_indexes.keys().next().unwrap();
-        task.max_size = previous.disk_usage() - excess;
-        writes.lock().unwrap().clear();
-        task.maintain().await;
-        assert!(Arc::ptr_eq(&previous, &region.series_index_version()));
-        assert!(writes.lock().unwrap().is_empty());
-
-        // Removing the newest SST makes range coverage obsolete and would normally
-        // trigger a series replacement over the four remaining SSTs.
-        let sources = region.version();
-        let newest = sources
+        let now = common_time::util::current_time_millis();
+        let clock = Arc::new(MockTimeProvider::new(now));
+        let hour_ms = 3_600_000;
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine_with_time(
+                MitoConfig {
+                    schedule_compaction_after_edit: false,
+                    ..Default::default()
+                },
+                None,
+                None,
+                clock.clone(),
+            )
+            .await;
+        let id = RegionId::new(1024, 0);
+        let mut create = sparse_metric_create_request("narthex");
+        create.options.insert("ttl".into(), "1h".into());
+        engine
+            .handle_request(id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        let region = engine.get_region(id).unwrap();
+        flush_sample(&engine, &region, "old", 7, now).await;
+        let old = region
+            .version()
+            .ssts
+            .series_indexes()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        flush_sample(&engine, &region, "new", 8, now + 3 * hour_ms).await;
+        let path = old
+            .meta_ref()
+            .file_path(region.access_layer.table_dir(), region.path_type());
+        clock.set_now(now + 2 * hour_ms);
+        {
+            let scanner = engine.scanner(id, Default::default()).await.unwrap();
+            let rows =
+                common_recordbatch::RecordBatches::try_collect(scanner.scan().await.unwrap())
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|batch| batch.num_rows())
+                    .sum::<usize>();
+            assert_eq!(rows, 2);
+        }
+        // An expired index whose endpoint equals the oldest sample is still needed.
+        let sample = region
+            .version()
             .ssts
             .levels()
             .iter()
             .flat_map(|level| level.files())
-            .max_by_key(|file| file.meta_ref().sequence)
+            .find(|file| file.time_range() == old.time_range())
             .unwrap()
             .meta_ref()
             .clone();
-        region.version_control.apply_edit(
-            Some(crate::manifest::action::RegionEdit {
-                files_to_remove: vec![newest.clone()],
-                files_to_add: Vec::new(),
-                timestamp_ms: None,
-                compaction_time_window: None,
-                flushed_entry_id: None,
-                flushed_sequence: None,
-                committed_sequence: None,
-                ..Default::default()
-            }),
-            &[],
-            crate::test_util::new_noop_file_purger(),
-        );
-        task.maintain().await;
-        let cleaned = region.series_index_version();
-        assert!(!cleaned.range_indexes.contains_key(&newest.file_id));
-        assert_eq!(
-            usize::from(enable_range_index) * 4,
-            cleaned.range_indexes.len()
-        );
-        assert_eq!(previous.index_buckets, cleaned.index_buckets);
-        assert_eq!(1, cleaned.series_indexes.len());
-        assert!(cleaned.series_indexes.contains_key(&old_id));
-        assert_eq!(cleaned.disk_usage(), usage.load(Ordering::Relaxed));
-        assert_eq!(
-            previous.disk_usage()
-                - previous
-                    .range_indexes
-                    .get(&newest.file_id)
-                    .map_or(0, |e| e.file_size),
-            cleaned.disk_usage()
-        );
-        assert!(
-            writes
+        engine
+            .edit_region(
+                id,
+                RegionEdit {
+                    files_to_remove: vec![sample],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        crate::engine::object_store_wal_test::wait_until(|| {
+            !region
+                .version()
+                .ssts
+                .series_indexes()
+                .contains_key(&old.meta_ref().file_id)
+        })
+        .await;
+        let store = region.access_layer.object_store();
+        assert!(store.exists(&path).await.unwrap());
+        assert_eq!(region.version().ssts.series_indexes().len(), 1);
+        engine
+            .handle_request(id, build_series_index_request())
+            .await
+            .unwrap();
+        assert_eq!(region.version().ssts.series_indexes().len(), 1);
+        drop(old);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while store.exists(&path).await.unwrap() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        engine.stop().await.unwrap();
+    }
+
+    fn merge_failed(reason: impl Into<String>) -> SeriesIndexMergeError {
+        SeriesIndexMergeError::Failed {
+            job_id: JobId::parse_str("00000000-0000-0000-0000-000000000000").unwrap(),
+            reason: reason.into(),
+        }
+    }
+
+    struct MockScheduler {
+        merger: Arc<dyn RemoteSeriesIndexMerger>,
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteJobScheduler for MockScheduler {
+        async fn schedule(
+            &self,
+            _job: RemoteJob,
+            _notifier: Box<dyn Notifier>,
+        ) -> std::result::Result<JobId, RemoteJobSchedulerError> {
+            Err(RemoteJobSchedulerError {
+                location: Default::default(),
+                reason: "sample compaction is unused in this test".to_string(),
+                waiters: Vec::new(),
+            })
+        }
+
+        fn series_index_merger(&self) -> Option<&dyn RemoteSeriesIndexMerger> {
+            Some(self.merger.as_ref())
+        }
+    }
+
+    struct ExecutingMerger {
+        config: MitoConfig,
+        object_store_manager: Arc<std::sync::Mutex<Option<ObjectStoreManagerRef>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteSeriesIndexMerger for ExecutingMerger {
+        async fn merge_series_indexes(
+            &self,
+            job: crate::series_index::SeriesIndexMergeJob,
+        ) -> std::result::Result<SeriesIndexMergeOutput, SeriesIndexMergeError> {
+            let object_store_manager = self
+                .object_store_manager
                 .lock()
                 .unwrap()
-                .iter()
-                .all(|path| path == &range_catalog_path(region.region_id))
-        );
-        let restored = load_version_control(&store, region.region_id, &task.purger).await;
-        assert_eq!(cleaned.range_indexes, restored.current().range_indexes);
-        assert_eq!(cleaned.index_buckets, restored.current().index_buckets);
-        drop(restored);
+                .clone()
+                .ok_or_else(|| merge_failed("object store manager is unavailable"))?;
+            let opener = CompactionRegionOpener::new(self.config.clone(), object_store_manager)
+                .await
+                .map_err(|error| merge_failed(error.to_string()))?;
+            let region = opener
+                .open_series_index_merge(&OpenCompactionRegionRequest {
+                    region_id: job.region_id,
+                    table_dir: job.table_dir,
+                    path_type: job.path_type,
+                    region_options: job.region_options,
+                    max_parallelism: 1,
+                    plugins: Plugins::new(),
+                })
+                .await
+                .map_err(|error| merge_failed(error.to_string()))?;
+            region
+                .merge_series_indexes(&job.merge_input)
+                .await
+                .map_err(|error| merge_failed(error.to_string()))
+        }
+    }
 
-        // Expiration must work even when the shared estimate remains full.
-        task.max_size = cleaned.disk_usage() - excess;
-        clock.set_now(201_000);
-        writes.lock().unwrap().clear();
-        task.maintain().await;
-        let expired = region.series_index_version();
-        assert!(expired.series_indexes.is_empty());
-        assert!(expired.index_buckets.is_empty());
-        assert_eq!(cleaned.range_indexes, expired.range_indexes);
-        assert_eq!(expired.disk_usage(), usage.load(Ordering::Relaxed));
-        assert!(usage.load(Ordering::Relaxed) < task.max_size);
-        assert_eq!(
-            *writes.lock().unwrap(),
-            vec![series_catalog_path(region.region_id)]
-        );
-        let restored = load_version_control(&store, region.region_id, &task.purger).await;
-        assert!(restored.current().series_indexes.is_empty());
-        assert_eq!(expired.range_indexes, restored.current().range_indexes);
-        assert!(receiver.try_recv().is_err());
-        drop(previous);
-        assert!(receiver.try_recv().is_err());
-        drop(cleaned);
-        assert_eq!(old_id, receiver.try_recv().unwrap().file_id.file_id());
-        assert!(receiver.try_recv().is_err());
+    struct HoldingMerger {
+        jobs: tokio::sync::mpsc::UnboundedSender<crate::series_index::SeriesIndexMergeJob>,
+        result: std::sync::Mutex<
+            Option<
+                tokio::sync::oneshot::Receiver<
+                    std::result::Result<SeriesIndexMergeOutput, SeriesIndexMergeError>,
+                >,
+            >,
+        >,
+    }
 
-        // Make the remaining SSTs eligible again; reclaimed capacity admits a build
-        // without closing the region or increasing the configured limit.
-        clock.set_now(0);
-        task.maintain().await;
-        let rebuilt = region.series_index_version();
-        assert_eq!(1, rebuilt.series_indexes.len());
-        assert!(!rebuilt.series_indexes.contains_key(&old_id));
-        assert_eq!(
-            4,
-            rebuilt
-                .series_indexes
-                .values()
-                .next()
+    #[async_trait::async_trait]
+    impl RemoteSeriesIndexMerger for HoldingMerger {
+        async fn merge_series_indexes(
+            &self,
+            job: crate::series_index::SeriesIndexMergeJob,
+        ) -> std::result::Result<SeriesIndexMergeOutput, SeriesIndexMergeError> {
+            let result = self
+                .result
+                .lock()
                 .unwrap()
-                .entry()
-                .source_file_ids
-                .len()
-        );
-        assert_eq!(rebuilt.disk_usage(), usage.load(Ordering::Relaxed));
+                .take()
+                .ok_or_else(|| merge_failed("missing held result receiver"))?;
+            self.jobs
+                .send(job)
+                .map_err(|_| merge_failed("job receiver is closed"))?;
+            result
+                .await
+                .unwrap_or_else(|_| Err(merge_failed("held result sender was dropped")))
+        }
+    }
+
+    struct RejectingMerger {
+        kind: SubmissionFailure,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteSeriesIndexMerger for RejectingMerger {
+        async fn merge_series_indexes(
+            &self,
+            _job: crate::series_index::SeriesIndexMergeJob,
+        ) -> std::result::Result<SeriesIndexMergeOutput, SeriesIndexMergeError> {
+            self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+            Err(SeriesIndexMergeError::Submission {
+                kind: self.kind,
+                reason: "test submission failure".to_string(),
+            })
+        }
+    }
+
+    fn remote_plugins(merger: Arc<dyn RemoteSeriesIndexMerger>) -> Plugins {
+        let plugins = Plugins::new();
+        plugins.insert::<RemoteJobSchedulerRef>(Arc::new(MockScheduler { merger }));
+        plugins
+    }
+
+    async fn create_series_region(engine: &MitoEngine, region_id: RegionId, remote: Option<bool>) {
+        let mut create = sparse_metric_create_request("narthex");
+        if let Some(fallback) = remote {
+            create
+                .options
+                .insert("compaction.type".to_string(), "twcs".to_string());
+            create.options.insert(
+                "compaction.twcs.remote_compaction".to_string(),
+                "true".to_string(),
+            );
+            create.options.insert(
+                "compaction.twcs.fallback_to_local".to_string(),
+                fallback.to_string(),
+            );
+        }
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+    }
+
+    enum TestErrorKind {
+        RemoteCompaction,
+        InvalidRequest,
+        Other(String),
+    }
+
+    fn classify_error(error: BoxedError) -> TestErrorKind {
+        let inner = error.into_inner();
+        match inner.as_any().downcast_ref::<Error>() {
+            Some(Error::RemoteCompaction { .. }) => TestErrorKind::RemoteCompaction,
+            Some(Error::InvalidRequest { .. }) => TestErrorKind::InvalidRequest,
+            other => TestErrorKind::Other(format!("{other:?}")),
+        }
+    }
+
+    async fn wait_for_index_count(region: &MitoRegionRef, expected: usize) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if region.version().ssts.series_indexes().len() == expected {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_remote_merge_executes_with_foreign_owner_inputs() {
+        let mut env = TestEnv::new().await;
+        let mut opener_config = MitoConfig {
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        };
+        opener_config.index.aux_path = env
+            .data_home()
+            .join("remote-opener-aux")
+            .display()
+            .to_string();
+        let osm_slot = Arc::new(std::sync::Mutex::new(None));
+        let plugins = remote_plugins(Arc::new(ExecutingMerger {
+            config: opener_config,
+            object_store_manager: osm_slot.clone(),
+        }));
+        let engine = env
+            .create_engine_with_plugins(
+                MitoConfig {
+                    schedule_compaction_after_edit: false,
+                    experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                    ..Default::default()
+                },
+                plugins,
+            )
+            .await;
+        *osm_slot.lock().unwrap() = env.get_object_store_manager();
+
+        let source_id = RegionId::new(1024, 0);
+        let target_id = RegionId::new(1024, 1);
+        create_series_region(&engine, source_id, None).await;
+        create_series_region(&engine, target_id, Some(false)).await;
+        let source = engine.get_region(source_id).unwrap();
+        let target = engine.get_region(target_id).unwrap();
+        for timestamp in [1_000, 2_000] {
+            flush_sample(&engine, &source, "x", 7, timestamp).await;
+        }
+        for timestamp in [3_000, 4_000] {
+            flush_sample(&engine, &target, "x", 7, timestamp).await;
+        }
+        assert_eq!(source.version().ssts.series_indexes().len(), 2);
+        assert_eq!(target.version().ssts.series_indexes().len(), 2);
+        let foreign: Vec<_> = source
+            .version()
+            .ssts
+            .series_indexes()
+            .values()
+            .map(|handle| handle.meta_ref().clone())
+            .collect();
+        assert!(foreign.iter().all(|meta| meta.region_id == source_id));
+        engine
+            .edit_region(
+                target_id,
+                RegionEdit {
+                    series_indexes_to_add: foreign.iter().cloned().map(Into::into).collect(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        wait_for_index_count(&target, 1).await;
+
+        let merged = target
+            .version()
+            .ssts
+            .series_indexes()
+            .values()
+            .next()
+            .unwrap()
+            .meta_ref()
+            .clone();
+        assert_eq!(merged.region_id, target_id);
+        assert!(foreign.iter().all(|meta| meta.file_id != merged.file_id));
+        assert_eq!(source.version().ssts.series_indexes().len(), 2);
+        let store = target.access_layer.object_store();
+        for meta in &foreign {
+            let path = meta.file_path(
+                target.access_layer.table_dir(),
+                target.access_layer.path_type(),
+            );
+            assert!(store.exists(&path).await.unwrap());
+        }
         engine.stop().await.unwrap();
     }
 
     #[tokio::test]
-    async fn test_shared_usage_defers_builds_and_allows_overshoot() {
-        let mut env = TestEnv::with_prefix("series-approximate-usage").await;
-        let (engine, region) = prepare_region(&mut env).await;
-        let usage = Arc::new(AtomicU64::new(0));
-        let store = ObjectStore::new(Memory::default()).unwrap();
-        let make_task = || {
-            let (state, command_receiver) = SeriesIndexTaskState::new(0, 1);
-            SeriesIndexTask {
-                store: store.clone(),
-                regions: Arc::new(RegionMap::default()),
-                bucket_width: Duration::from_secs(100),
-                purger: series_index_channel(store.clone()).0,
-                disk_usage: usage.clone(),
-                max_size: 1024,
-                reported_usage: 0,
-                worker_id: 0,
-                state: Arc::new(state),
-                receiver: command_receiver,
-                interval: Duration::from_secs(3600),
-                time_provider: Arc::new(crate::time_provider::StdTimeProvider),
-                enable_range_index: true,
-            }
-        };
-        let mut task = make_task();
-        task.regions.insert_region(region.clone());
-        task.maintain().await;
-        let bytes = region.series_index_version().disk_usage();
+    async fn test_manual_request_waits_for_in_flight_remote_merge() {
+        let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        let plugins = remote_plugins(Arc::new(HoldingMerger {
+            jobs: job_tx,
+            result: std::sync::Mutex::new(Some(result_rx)),
+        }));
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine_with_plugins(
+                MitoConfig {
+                    schedule_compaction_after_edit: false,
+                    experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                    ..Default::default()
+                },
+                plugins,
+            )
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        create_series_region(&engine, region_id, Some(true)).await;
+        let region = engine.get_region(region_id).unwrap();
+        for timestamp in [1_000, 2_000, 3_000, 4_000] {
+            flush_sample(&engine, &region, "x", 7, timestamp).await;
+        }
+        let job = tokio::time::timeout(Duration::from_secs(10), job_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.merge_input.inputs.len(), MERGE_FAN_IN);
+        // The manual request waits for the pinned attempt instead of failing while
+        // maintenance runs, as it did when maintenance ran inline.
+        let manual = engine.handle_request(region_id, build_series_index_request());
+        tokio::pin!(manual);
         assert!(
-            bytes > task.max_size,
-            "a started reconciliation may exceed the limit"
+            tokio::time::timeout(Duration::from_millis(200), &mut manual)
+                .await
+                .is_err(),
+            "manual request must wait for the in-flight merge"
         );
-        assert_eq!(bytes, usage.load(Ordering::Relaxed));
-        // Another worker sees the same estimate and defers builds without creating coverage.
-        let mut other_env = TestEnv::with_prefix("series-approximate-other").await;
-        let (other_engine, other_region) = prepare_region(&mut other_env).await;
-        let mut other = make_task();
-        other.regions.insert_region(other_region.clone());
-        other.max_size = bytes; // Exact equality also skips.
-        other.maintain().await;
-        assert_eq!(0, other_region.series_index_version().disk_usage());
-        assert_eq!(bytes, usage.load(Ordering::Relaxed));
 
-        // Closing a region reduces the estimate on the next pass, even while full.
-        task.regions.remove_region(region.region_id);
-        task.maintain().await;
-        assert_eq!(0, usage.load(Ordering::Relaxed));
-        other.maintain().await;
-        assert!(other_region.series_index_version().disk_usage() > 0);
-        assert_eq!(
-            other_region.series_index_version().disk_usage(),
-            usage.load(Ordering::Relaxed)
-        );
-        drop(other);
-        assert_eq!(0, usage.load(Ordering::Relaxed));
+        result_tx
+            .send(Err(SeriesIndexMergeError::Submission {
+                kind: SubmissionFailure::Rejected,
+                reason: "rejected by test".to_string(),
+            }))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), manual)
+            .await
+            .expect("manual request must finish after the merge")
+            .unwrap();
+        wait_for_index_count(&region, 1).await;
+        let merged = region
+            .version()
+            .ssts
+            .series_indexes()
+            .values()
+            .next()
+            .unwrap()
+            .meta_ref()
+            .clone();
+        assert_eq!(merged.region_id, region_id);
         engine.stop().await.unwrap();
-        other_engine.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_only_confirmed_rejection_with_fallback_runs_locally() {
+        for (kind, fallback) in [
+            (SubmissionFailure::Unknown, true),
+            (SubmissionFailure::Rejected, false),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let plugins = remote_plugins(Arc::new(RejectingMerger {
+                kind,
+                calls: calls.clone(),
+            }));
+            let mut env = TestEnv::new().await;
+            let engine = env
+                .create_engine_with_plugins(
+                    MitoConfig {
+                        schedule_compaction_after_edit: false,
+                        experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                        ..Default::default()
+                    },
+                    plugins,
+                )
+                .await;
+            let region_id = RegionId::new(1024, 0);
+            create_series_region(&engine, region_id, Some(fallback)).await;
+            let region = engine.get_region(region_id).unwrap();
+            for timestamp in [1_000, 2_000, 3_000, 4_000] {
+                flush_sample(&engine, &region, "x", 7, timestamp).await;
+            }
+            match engine
+                .handle_request(region_id, build_series_index_request())
+                .await
+                .map_err(classify_error)
+            {
+                Err(TestErrorKind::RemoteCompaction) => {}
+                Ok(_) => panic!("manual maintenance must report the remote failure"),
+                Err(TestErrorKind::InvalidRequest) => {
+                    panic!("manual maintenance must report a remote failure")
+                }
+                Err(TestErrorKind::Other(reason)) => panic!("unexpected manual result: {reason}"),
+            }
+            assert_eq!(region.version().ssts.series_indexes().len(), 4);
+            assert!(calls.load(AtomicOrdering::SeqCst) >= 2);
+            engine.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_short_gc_window_rejects_before_remote_submission() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let plugins = remote_plugins(Arc::new(RejectingMerger {
+            kind: SubmissionFailure::Rejected,
+            calls: calls.clone(),
+        }));
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine_with_plugins(
+                MitoConfig {
+                    schedule_compaction_after_edit: false,
+                    experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                    gc: crate::gc::GcConfig {
+                        unknown_file_lingering_time: Duration::from_secs(30),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                plugins,
+            )
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        create_series_region(&engine, region_id, Some(false)).await;
+        let region = engine.get_region(region_id).unwrap();
+        for timestamp in [1_000, 2_000, 3_000, 4_000] {
+            flush_sample(&engine, &region, "x", 7, timestamp).await;
+        }
+        match engine
+            .handle_request(region_id, build_series_index_request())
+            .await
+            .map_err(classify_error)
+        {
+            Err(TestErrorKind::InvalidRequest) => {}
+            Ok(_) => panic!("a short GC window must reject the merge"),
+            Err(TestErrorKind::RemoteCompaction) => {
+                panic!("a short GC window must reject before submission")
+            }
+            Err(TestErrorKind::Other(reason)) => panic!("unexpected manual result: {reason}"),
+        }
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(region.version().ssts.series_indexes().len(), 4);
+        engine.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_publish_checks_deadline_while_waiting_for_manifest_lock() {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                schedule_compaction_after_edit: false,
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        create_series_region(&engine, region_id, None).await;
+        let region = engine.get_region(region_id).unwrap();
+        flush_sample(&engine, &region, "x", 7, 1_000).await;
+        flush_sample(&engine, &region, "x", 7, 2_000).await;
+        let version = region.version();
+        let inputs: Vec<_> = version.ssts.series_indexes().values().cloned().collect();
+        let metadata = version.metadata.clone();
+        let truncated = version.truncated_entry_id;
+        drop(version);
+        let edit = RegionEdit {
+            series_indexes_to_remove: inputs.iter().map(FileHandle::file_id).collect(),
+            ..Default::default()
+        };
+        let guard = region.manifest_ctx.manifest_manager.write().await;
+        let result = region
+            .manifest_ctx
+            .publish_series_indexes(
+                &edit,
+                truncated,
+                &metadata,
+                &inputs,
+                false,
+                None,
+                Some(Instant::now() + Duration::from_millis(20)),
+                None,
+            )
+            .await;
+        drop(guard);
+        assert!(matches!(
+            result,
+            Err(SeriesIndexPublishFailure::Rejected(
+                Error::SeriesIndexMergeExpired { .. }
+            ))
+        ));
+        assert_eq!(region.version().ssts.series_indexes().len(), 2);
+        let manifest = region.manifest_ctx.manifest().await;
+        assert_eq!(manifest.series_indexes.len(), 2);
+        engine.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_rejected_publish_does_not_block_worker_on_manifest_lock() {
+        let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        let plugins = remote_plugins(Arc::new(HoldingMerger {
+            jobs: job_tx,
+            result: std::sync::Mutex::new(Some(result_rx)),
+        }));
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine_with_plugins(
+                MitoConfig {
+                    num_workers: 1,
+                    schedule_compaction_after_edit: false,
+                    experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                    gc: crate::gc::GcConfig {
+                        unknown_file_lingering_time: Duration::from_secs(61),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                plugins,
+            )
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        let other_region_id = RegionId::new(1024, 1);
+        create_series_region(&engine, region_id, Some(false)).await;
+        create_series_region(&engine, other_region_id, None).await;
+        let region = engine.get_region(region_id).unwrap();
+        for timestamp in [1_000, 2_000, 3_000, 4_000] {
+            flush_sample(&engine, &region, "x", 7, timestamp).await;
+        }
+        let job = tokio::time::timeout(Duration::from_secs(10), job_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let old_inputs: Vec<_> = region
+            .version()
+            .ssts
+            .series_indexes()
+            .values()
+            .cloned()
+            .collect();
+        assert_eq!(old_inputs.len(), 4);
+
+        let guard = region.manifest_ctx.manifest_manager.write().await;
+        let output = SeriesIndexMergeOutput {
+            new_index: crate::sst::file::FileMeta {
+                region_id,
+                file_id: job.merge_input.output_file_id,
+                ..Default::default()
+            },
+            removed_file_ids: job
+                .merge_input
+                .inputs
+                .iter()
+                .map(|input| input.file_id())
+                .collect(),
+        };
+        result_tx.send(Ok(output)).unwrap();
+        // Wait until the one-second publish budget expires while the manifest lock is held.
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let response = tokio::time::timeout(
+            Duration::from_millis(500),
+            engine.handle_request(other_region_id, build_series_index_request()),
+        )
+        .await;
+        assert!(
+            response.is_ok(),
+            "rejected publication blocked the shared region worker on the manifest lock"
+        );
+        response.unwrap().unwrap();
+        assert_eq!(region.version().ssts.series_indexes().len(), 4);
+        drop(guard);
+
+        match engine
+            .handle_request(region_id, build_series_index_request())
+            .await
+            .map_err(classify_error)
+        {
+            Err(TestErrorKind::RemoteCompaction) => {}
+            Ok(_) => panic!("manual maintenance must report the remote failure"),
+            Err(TestErrorKind::InvalidRequest) => {
+                panic!("manual maintenance must report a remote failure")
+            }
+            Err(TestErrorKind::Other(reason)) => panic!("unexpected manual result: {reason}"),
+        }
+        assert_eq!(region.version().ssts.series_indexes().len(), 4);
+        engine.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_merge_input_validation_allows_foreign_owner_only_for_same_table() {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                schedule_compaction_after_edit: false,
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        create_series_region(&engine, region_id, None).await;
+        let region = engine.get_region(region_id).unwrap();
+        flush_sample(&engine, &region, "x", 7, 1_000).await;
+        let manifest = (*region.manifest_ctx.manifest().await).clone();
+        let base: crate::sst::file::FileMeta = manifest
+            .series_indexes
+            .values()
+            .next()
+            .unwrap()
+            .as_ref()
+            .clone();
+        let mut manifest = manifest;
+        let owner_a = RegionId::new(1024, 99);
+        let mut inputs = Vec::new();
+        for index in 0..MERGE_FAN_IN {
+            let mut meta = base.clone();
+            meta.region_id = if index < 2 { owner_a } else { region_id };
+            meta.file_id = FileId::random();
+            meta.time_range = (
+                common_time::Timestamp::new_millisecond(1_000 + index as i64),
+                common_time::Timestamp::new_millisecond(2_000 + index as i64),
+            );
+            manifest
+                .series_indexes
+                .insert(meta.file_id, meta.clone().into());
+            inputs.push(meta);
+        }
+        let input = SeriesIndexMergeInput {
+            inputs: inputs.clone(),
+            expected_schema_version: manifest.metadata.schema_version,
+            expected_partition_expr_version: manifest.metadata.partition_expr_version,
+            output_file_id: FileId::random(),
+            expires_at_millis: common_time::util::current_time_millis() + 60_000,
+        };
+        let handles =
+            crate::series_index::remote::validate_merge_input(&manifest, region_id, &input)
+                .unwrap();
+        assert_eq!(handles[0].region_id(), owner_a);
+        assert_eq!(handles[2].region_id(), region_id);
+
+        let mut duplicate = input.clone();
+        duplicate.inputs[1] = duplicate.inputs[0].clone();
+        assert!(
+            crate::series_index::remote::validate_merge_input(&manifest, region_id, &duplicate)
+                .is_err()
+        );
+        let mut other_table = input.clone();
+        other_table.inputs[0].region_id = RegionId::new(1025, 99);
+        manifest.series_indexes.insert(
+            other_table.inputs[0].file_id,
+            other_table.inputs[0].clone().into(),
+        );
+        assert!(
+            crate::series_index::remote::validate_merge_input(&manifest, region_id, &other_table)
+                .is_err()
+        );
+        let mut stale_schema = input.clone();
+        stale_schema.expected_schema_version += 1;
+        assert!(
+            crate::series_index::remote::validate_merge_input(&manifest, region_id, &stale_schema)
+                .is_err()
+        );
+        let mut collision = input.clone();
+        collision.output_file_id = inputs[0].file_id;
+        assert!(
+            crate::series_index::remote::validate_merge_input(&manifest, region_id, &collision)
+                .is_err()
+        );
+        engine.stop().await.unwrap();
     }
 }

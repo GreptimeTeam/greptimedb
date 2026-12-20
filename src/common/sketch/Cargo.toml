@@ -1,0 +1,18 @@
+[package]
+name = "common-sketch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bincode.workspace = true
+common-base.workspace = true
+common-error.workspace = true
+common-macro.workspace = true
+datasketches.workspace = true
+hyperloglogplus.workspace = true
+ref-cast.workspace = true
+snafu.workspace = true
+
+[lints]
+workspace = true

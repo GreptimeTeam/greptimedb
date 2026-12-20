@@ -1748,7 +1748,7 @@ mod tests {
     use crate::kv_backend::test_util::MockKvBackendBuilder;
     use crate::node_manager::{DatanodeManager, DatanodeRef, FlownodeManager, FlownodeRef};
     use crate::peer::Peer;
-    use crate::procedure_executor::ExecutorContext;
+    use crate::procedure_executor::{ExecutorContext, LocalProcedureExecutor, ProcedureExecutor};
     use crate::region_keeper::MemoryRegionKeeper;
     use crate::region_registry::LeaderRegionRegistry;
     #[cfg(feature = "enterprise")]
@@ -1877,6 +1877,7 @@ mod tests {
             sql: "select 1".to_string(),
             flow_options: Default::default(),
             eval_schedule: None,
+            allow_sink_create: true,
         }
     }
 
@@ -2433,6 +2434,30 @@ mod tests {
         }
 
         ddl_manager.procedure_manager.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_local_query_procedure_state_errors() {
+        let ddl_context = crate::test_util::new_ddl_context(Arc::new(DummyDatanodeManager));
+        let ddl_manager = Arc::new(ddl_manager_with_context(ddl_context).await);
+        let procedure_manager = ddl_manager.procedure_manager.clone();
+        let executor = LocalProcedureExecutor::new(ddl_manager, procedure_manager.clone());
+
+        for (id, expected) in [
+            ("not-a-uuid", StatusCode::InvalidArguments),
+            (
+                "00000000-0000-0000-0000-000000000001",
+                StatusCode::ResourceNotFound,
+            ),
+        ] {
+            let err = executor
+                .query_procedure_state(&ExecutorContext::default(), id)
+                .await
+                .unwrap_err();
+            assert_eq!(err.status_code(), expected, "{id}");
+        }
+
+        procedure_manager.stop().await.unwrap();
     }
 
     async fn ddl_manager_with_context(ddl_context: DdlContext) -> DdlManager {
