@@ -61,9 +61,6 @@
 //! dropped. A retained [`CompletionHandle`](completion::CompletionHandle) keeps
 //! both accounted after the record itself is settled.
 //!
-//! Record admission, budget reservation and the admitted record's drop
-//! fallback belong to the admission layer, which is not part of this change.
-//!
 //! # Memory accounting
 //!
 //! The budget tracks caller-supplied estimates of retained memory;
