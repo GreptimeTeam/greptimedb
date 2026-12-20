@@ -199,14 +199,13 @@ impl CompletionHandle {
         Self { entry }
     }
 
-    /// Waits for the entry's terminal settlement until `completion_deadline`.
+    /// Waits for the entry's terminal settlement or until `completion_deadline`
+    /// expires.
     ///
-    /// The returned [`CompletionWait`] follows the
-    /// [completion contract](crate::write_queue#completion). The notification
-    /// is created and enabled before the entry is observed, so a settlement
-    /// published between the observation and parking cannot lose its wake-up.
-    /// Both the notification and timer arms re-check the entry, so whichever
-    /// arm wakes first cannot discard an already published settlement.
+    /// Returns the [`CompletionWait`] result defined by the
+    /// [completion contract](crate::write_queue#completion). Waiting only
+    /// observes completion state: it does not settle, cancel or otherwise
+    /// change the entry's lifetime.
     pub(crate) async fn wait(&self, completion_deadline: Instant) -> CompletionWait {
         loop {
             let notified = self.entry.notify.notified();
@@ -221,6 +220,8 @@ impl CompletionHandle {
             }
 
             let sleep = tokio::time::sleep_until(completion_deadline);
+            // Both arms resume the loop so the next iteration observes and
+            // classifies the entry again.
             tokio::select! {
                 _ = notified.as_mut() => {}
                 _ = sleep => {}
