@@ -12,12 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::{iter, mem};
 
 use api::v1::{BulkWalEntry, Mutation, OpType, Rows, WalEntry, WriteHint};
 use common_time::Timestamp;
+use datatypes::arrow::datatypes::SchemaRef;
 use futures::future::join_all;
 use futures::stream::{FuturesUnordered, StreamExt};
 use prost::Message;
@@ -33,6 +34,7 @@ use crate::memtable::bulk::part::{
     BulkPart, UNORDERED_PART_COMPACT_THRESHOLD, UNORDERED_PART_THRESHOLD,
 };
 use crate::memtable::time_partition::{PreparedWrites, TimePartitions};
+use crate::memtable::version::MutableMemtablesRef;
 use crate::metrics;
 use crate::region::MitoRegionRef;
 use crate::region::options::MergeMode;
@@ -365,7 +367,7 @@ impl RegionWriteCtx {
         let num_writes =
             self.wal_entry.mutations.len() + self.memtable_mutations.len() + self.bulk_parts.len();
         let partitions = self.version.memtables.mutable.partitions();
-        num_writes > 1 && (partitions.use_bulk_insert() || self.needs_sequence_order())
+        num_writes > 1 && (partitions.bulk_schema().is_some() || self.needs_sequence_order())
     }
 
     /// Returns whether the writes must enter each memtable in sequence order.
@@ -378,16 +380,11 @@ impl RegionWriteCtx {
     }
 
     /// Consumes mutations and bulk parts and writes them into mutable memtables.
-    ///
-    /// If the memtables use bulk insert, tasks convert the writes concurrently, and small mutations
-    /// share a task. If the writes must keep their order, their parts enter the memtables once all
-    /// are ready.
     async fn write_batch(&mut self) {
         #[cfg(test)]
         if !self.bulk_parts.is_empty() {
             test_hooks::pause_before_bulk_install(self.region_id, &self.version_control).await;
         }
-        let in_order = self.needs_sequence_order();
         let only_bulk = self.wal_entry.mutations.is_empty() && self.memtable_mutations.is_empty();
         let stage = if only_bulk {
             "write_bulk"
@@ -398,6 +395,7 @@ impl RegionWriteCtx {
             .with_label_values(&[stage])
             .start_timer();
 
+        let in_order = self.needs_sequence_order();
         // Pairs each notifier with the number of put rows that `push_mutation` has not counted.
         let mutations = take_mutations(
             &self.version.metadata,
@@ -415,49 +413,20 @@ impl RegionWriteCtx {
         let mut writes = mutations.chain(bulk_parts).collect::<Vec<_>>();
         writes.sort_by_key(|(sequence, ..)| *sequence);
         let writes = writes.into_iter().map(|(_, notify, write)| (notify, write));
+        let writes = writes.collect::<Vec<_>>();
 
         let mutable = self.version.memtables.mutable.clone();
-        let (notifiers, errors) = if mutable.partitions().use_bulk_insert() {
-            let groups = group_writes(
-                writes.collect(),
-                &self.version.metadata,
-                mutable.partitions(),
-            );
+        let (notifiers, errors) = if let Some(schema) = mutable.partitions().bulk_schema().cloned()
+        {
+            let groups = group_writes(writes, &self.version.metadata, mutable.partitions());
             let (notifiers, writes): (Vec<_>, Vec<_>) = groups.into_iter().unzip();
-            let prepare = move |write| match write {
-                Write::Mutations(group) => mutable.partitions().prepare_mutations(&group),
-                Write::Bulk(part) => mutable.partitions().prepare_bulk(part),
-            };
-            let errors = if in_order {
-                let prepared = run_all(writes, prepare).await;
-                let install = |prepared: Vec<_>| {
-                    let errors = prepared.into_iter().flat_map(PreparedWrites::install);
-                    errors.collect::<Vec<_>>()
-                };
-                run_all(vec![prepared], install).await
-            } else {
-                run_all(writes, move |write| {
-                    prepare(write).install().collect::<Vec<_>>()
-                })
-                .await
-            };
+            let errors = convert_and_install(mutable, schema, writes, in_order).await;
             (notifiers.into_iter().flatten().collect(), errors)
         } else {
-            let (notifiers, writes): (Vec<_>, Vec<_>) = writes.unzip();
-            let write_one = move |write| match write {
-                Write::Mutations(group) => group.iter().try_for_each(|kvs| mutable.write(kvs)),
-                Write::Bulk(part) => mutable.write_bulk(part),
-            };
-            let write_in_order = move |writes: Vec<_>| {
-                let errors = writes.into_iter().map(|write| write_one(write).err());
-                errors.map(|err| err.map(Arc::new)).collect::<Vec<_>>()
-            };
-            (notifiers, run_all(vec![writes], write_in_order).await)
+            let (notifiers, writes): (Vec<_>, Vec<_>) = writes.into_iter().unzip();
+            (notifiers, write_one_by_one(mutable, writes).await)
         };
-
-        for ((notify, uncounted_rows), err) in
-            notifiers.into_iter().zip(errors.into_iter().flatten())
-        {
+        for ((notify, uncounted_rows), err) in notifiers.into_iter().zip(errors) {
             if err.is_none() {
                 self.put_num += uncounted_rows;
             } else {
@@ -632,6 +601,49 @@ fn take_mutations<'a>(
         .filter_map(|(mutation, notify)| Some((notify, KeyValues::new(metadata, mutation)?)))
 }
 
+/// Converts the writes concurrently and moves their parts into the memtables. If `in_order` is true,
+/// the parts enter the memtables in the order of the writes, once all are ready.
+///
+/// Returns the error of each mutation or bulk part, or `None` if it succeeded.
+async fn convert_and_install(
+    mutable: MutableMemtablesRef,
+    bulk_schema: SchemaRef,
+    writes: Vec<Write>,
+    in_order: bool,
+) -> Vec<Option<Arc<Error>>> {
+    let prepare = move |write| match write {
+        Write::Mutations(group) => mutable.partitions().prepare_mutations(&group, &bulk_schema),
+        Write::Bulk(part) => mutable.partitions().prepare_bulk(part),
+    };
+    let install = |prepared: PreparedWrites| prepared.install().collect::<Vec<_>>();
+    let errors = if in_order {
+        let prepared = run_all(writes, prepare).await;
+        let install_all = move |prepared: Vec<_>| prepared.into_iter().flat_map(install).collect();
+        run_all(vec![prepared], install_all).await
+    } else {
+        run_all(writes, move |write| install(prepare(write))).await
+    };
+    errors.into_iter().flatten().collect()
+}
+
+/// Writes into the memtables in the order of the writes. Returns the same as
+/// [convert_and_install].
+async fn write_one_by_one(
+    mutable: MutableMemtablesRef,
+    writes: Vec<Write>,
+) -> Vec<Option<Arc<Error>>> {
+    let write_one = move |write| match write {
+        Write::Mutations(group) => group.iter().try_for_each(|kvs| mutable.write(kvs)),
+        Write::Bulk(part) => mutable.write_bulk(part),
+    };
+    common_runtime::spawn_blocking_global(move || {
+        let results = writes.into_iter().map(write_one);
+        results.map(|result| result.err().map(Arc::new)).collect()
+    })
+    .await
+    .unwrap()
+}
+
 /// Calls `f` with each item on the blocking threads and returns the results in the same order.
 async fn run_all<T, R, F>(items: Vec<T>, f: F) -> Vec<R>
 where
@@ -657,13 +669,10 @@ enum Write {
     Bulk(BulkPart),
 }
 
-// Ingestion benchmarks with 8 and 64 concurrent writes of 10 to 1,000 rows gave these limits.
+// The limits come from the benchmarks in https://github.com/GreptimeTeam/greptimedb/pull/11417.
 
 /// Up to this many small mutations are prepared faster if each has its own task.
 const MAX_SEPARATE_MUTATIONS: usize = 4;
-/// The same if some writes have rows of several time partitions, as splitting a shared part takes
-/// longer.
-const MAX_SEPARATE_SPANNING_MUTATIONS: usize = 16;
 /// A mutation with fewer rows is small. A task takes no more mutations once it has as many.
 const MAX_SHARED_ROWS: usize = 4096;
 /// More tasks with fewer rows than this cost more than they save.
@@ -673,57 +682,53 @@ const TARGET_SHARED_TASKS: usize = 8;
 /// Converting more than about this many bytes in one task takes longer than it saves.
 const MAX_SHARED_BYTES: usize = 1024 * 1024;
 
-/// Puts small mutations into one [Write::Mutations], which a task converts into one part. Each of
-/// the `writes` has at most one mutation. Returns the values that came with the writes of each
-/// group.
+/// Puts small mutations to the same time partition into one [Write::Mutations], which a task converts
+/// into one part. Each of the `writes` has at most one mutation. Returns the values that came with
+/// the writes of each group.
 ///
 /// Converting each mutation alone takes a task per mutation, and a memtable buffers the small parts
 /// and sorts their rows again.
 ///
-/// This keeps the order of the writes to each time partition.
+/// The writes to each time partition keep their order. So no writes share a part if one of them has
+/// rows of several time partitions.
 fn group_writes<T>(
     writes: Vec<(T, Write)>,
     metadata: &RegionMetadataRef,
     partitions: &TimePartitions,
 ) -> Vec<(Vec<T>, Write)> {
-    let partition_start = |write: &Write| match write {
+    let partition_start = |(_, write): &(T, Write)| match write {
         Write::Mutations(kvs) => partitions.partition_start(&kvs[0]),
         Write::Bulk(part) => partitions.bulk_partition_start(part),
     };
 
-    let (mut num_small, mut small_rows) = (0, 0);
-    for (_, write) in &writes {
-        if let Write::Mutations(kvs) = write
-            && kvs[0].num_rows() < MAX_SHARED_ROWS
-        {
-            num_small += 1;
-            small_rows += kvs[0].num_rows();
+    let small_rows = writes.iter().filter_map(|(_, write)| match write {
+        Write::Mutations(kvs) => {
+            Some(kvs[0].num_rows()).filter(|num_rows| *num_rows < MAX_SHARED_ROWS)
         }
-    }
+        Write::Bulk(_) => None,
+    });
+    let small_rows = small_rows.collect::<Vec<_>>();
     // JSON2 columns take their type from the rows, so each mutation converts them on its own.
     let is_json2 = |column: &ColumnMetadata| column.column_schema.data_type.is_json2();
-    let mut share =
-        num_small > MAX_SEPARATE_MUTATIONS && !metadata.column_metadatas.iter().any(is_json2);
-    let mut starts = Vec::new();
-    if share {
-        let each = writes.iter().map(|(_, write)| partition_start(write));
-        starts = each.collect::<Option<Vec<_>>>().unwrap_or_default();
-        share = !starts.is_empty() || num_small > MAX_SEPARATE_SPANNING_MUTATIONS;
-    }
-    if !share {
+    let can_share = small_rows.len() > MAX_SEPARATE_MUTATIONS
+        && !metadata.column_metadatas.iter().any(is_json2);
+    let starts = can_share.then(|| {
+        writes
+            .iter()
+            .map(partition_start)
+            .collect::<Option<Vec<_>>>()
+    });
+    let Some(starts) = starts.flatten() else {
         let alone = |(value, write)| (vec![value], write);
         return writes.into_iter().map(alone).collect();
-    }
-
-    // Each time partition gets groups of its own if no write has rows of several ones.
-    let starts = starts.into_iter().map(Some).chain(iter::repeat(None));
-    let mut writes = starts.zip(writes).collect::<Vec<_>>();
+    };
+    let mut writes = starts.into_iter().zip(writes).collect::<Vec<_>>();
     writes.sort_by_key(|(start, _)| *start);
 
-    let max_rows = shared_rows(small_rows);
+    let max_rows = shared_rows(small_rows.iter().sum());
     let mut groups: Vec<(Vec<T>, Write)> = Vec::with_capacity(writes.len());
     // The partition, the rows and the bytes of the last group, if it takes more mutations.
-    let mut open: Option<(Option<Timestamp>, usize, usize)> = None;
+    let mut open: Option<(Timestamp, usize, usize)> = None;
     for (start, (value, write)) in writes {
         let kvs = match write {
             Write::Mutations(kvs) if kvs[0].num_rows() < MAX_SHARED_ROWS => kvs,
@@ -767,7 +772,7 @@ fn shared_rows(num_rows: usize) -> usize {
 
 /// Estimates the size of a mutation from up to 8 of its rows.
 fn estimated_bytes(kvs: &KeyValues) -> usize {
-    // Safety: `KeyValues` always has rows.
+    // Safety: `KeyValues::new` checked that the mutation has `Rows`.
     let rows = &kvs.mutation.rows.as_ref().unwrap().rows;
     let step = rows.len().div_ceil(8).max(1);
     let samples = rows.iter().step_by(step);
@@ -1604,19 +1609,20 @@ mod tests {
         rx
     }
 
-    /// Returns the field `v1` of each row in the memtable, in the order of the timestamps.
+    /// Returns the field `v1` of each row in the memtables, in the order of the timestamps.
     fn merged_values(ctx: &RegionWriteCtx) -> Vec<Option<f64>> {
-        let memtable = &ctx.version.memtables.list_memtables()[0];
-        let ranges = memtable.ranges(None, RangesOptions::default()).unwrap();
-        assert_eq!(1, ranges.ranges.len());
-        let batches = ranges.ranges[&0]
-            .build_record_batch_iter(None, None)
-            .unwrap();
+        let mut memtables = ctx.version.memtables.list_memtables();
+        memtables.sort_by_key(|memtable| memtable.stats().time_range());
         let mut values = Vec::new();
-        for batch in batches {
-            let batch = batch.unwrap();
-            let v1 = batch.column_by_name("v1").unwrap();
-            values.extend(v1.as_primitive::<Float64Type>());
+        for memtable in memtables {
+            let ranges = memtable.ranges(None, RangesOptions::default()).unwrap();
+            assert_eq!(1, ranges.ranges.len());
+            let batches = ranges.ranges[&0].build_record_batch_iter(None, None);
+            for batch in batches.unwrap() {
+                let batch = batch.unwrap();
+                let v1 = batch.column_by_name("v1").unwrap();
+                values.extend(v1.as_primitive::<Float64Type>());
+            }
         }
         values
     }
@@ -1701,6 +1707,56 @@ mod tests {
         let _others = [(); 3].map(|_| push_value(&mut ctx, Via::Wal, &[0], None));
         ctx.write_memtables().await;
         assert_eq!(Some(1.0), merged_values(&ctx)[0]);
+    }
+
+    /// Parts that mutations share must also enter the memtables in sequence order.
+    #[tokio::test]
+    async fn test_shared_parts_keep_sequence_order() {
+        let region = new_last_non_null_region();
+        let mut ctx = new_write_ctx(&region);
+        // Each memtable merges its parts once it has two.
+        let mut waiters = vec![push_value(&mut ctx, Via::Wal, &[0, 1, DAY], Some(0.0))];
+        ctx.write_memtables().await;
+
+        let mut ctx = new_write_ctx(&region);
+        let large = (0..5000).collect::<Vec<_>>();
+        for (via, timestamps, value) in [
+            (Via::Wal, &[0, 1][..], Some(1.0)),
+            (Via::Wal, &[DAY], Some(2.0)),
+            (Via::Wal, &[0], Some(3.0)),
+            (Via::Wal, &large, Some(4.0)),
+            (Via::Wal, &[0], None),
+            (Via::Wal, &[0], Some(5.0)),
+            (Via::Wal, &[DAY], Some(6.0)),
+            (Via::Bulk, &[0], Some(7.0)),
+            (Via::Wal, &[0], None),
+            (Via::Wal, &[DAY], None),
+        ] {
+            waiters.push(push_value(&mut ctx, via, timestamps, value));
+        }
+        ctx.write_memtables().await;
+        let values = merged_values(&ctx);
+        assert_eq!([Some(7.0), Some(4.0), Some(4.0)], values[..3]);
+        assert_eq!((5001, Some(6.0)), (values.len(), values[5000]));
+    }
+
+    #[test]
+    fn test_needs_batch() {
+        let bulk = || Arc::new(MergingMemtableBuilder) as MemtableBuilderRef;
+        let rows = || Arc::new(TimeSeriesMemtableBuilder::default()) as MemtableBuilderRef;
+        for (builder, mode, expected) in [
+            (bulk(), MergeMode::LastNonNull, true),
+            (bulk(), MergeMode::LastRow, true),
+            (rows(), MergeMode::LastNonNull, true),
+            (rows(), MergeMode::LastRow, false),
+        ] {
+            let mut ctx = new_write_ctx(&new_region(metadata_for_test(), builder));
+            Arc::make_mut(&mut ctx.version).options.merge_mode = Some(mode);
+            let _first = push_value(&mut ctx, Via::Wal, &[0], None);
+            assert!(!ctx.needs_batch());
+            let _second = push_value(&mut ctx, Via::Bulk, &[0], None);
+            assert_eq!(expected, ctx.needs_batch(), "{mode:?}");
+        }
     }
 
     /// Without primary keys, a memtable that does not use bulk insert also merges some of its rows
@@ -1840,10 +1896,6 @@ mod tests {
         check(&[3; 4], (0..12).map(|_| mutation("a", 0..100)).collect());
         let key = "a".repeat(600 * 1024);
         check(&[2; 4], (0..8).map(|_| mutation(&key, 0..1)).collect());
-        // Rows of several time partitions only share a part in a large batch.
-        let over_midnight = |num| (0..num).map(|_| mutation("a", DAY - 1..DAY + 1)).collect();
-        check(&[1; 16], over_midnight(16));
-        check(&[17], over_midnight(17));
     }
 
     /// The writes to a time partition keep their order, but need not be adjacent to share a part.
@@ -1864,10 +1916,9 @@ mod tests {
         // A write to both partitions must also keep its order, so no write can move.
         let mut part = new_bulk_part();
         (part.min_timestamp, part.max_timestamp) = (0, DAY);
-        let mut writes = (0..20).map(|i| of_day(i % 2)).collect::<Vec<_>>();
+        let mut writes = [0; 6].map(of_day).into_iter().collect::<Vec<_>>();
         writes.insert(5, Write::Bulk(part));
-        let expected = vec![(0..5).collect(), vec![5], (6..21).collect::<Vec<_>>()];
-        assert_eq!(expected, groups(&metadata, writes));
+        assert_eq!(7, groups(&metadata, writes).len());
     }
 
     #[test]

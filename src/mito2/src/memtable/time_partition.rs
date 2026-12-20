@@ -278,9 +278,10 @@ impl TimePartitions {
         install_parts(self.convert_bulk(part)?)
     }
 
-    /// Returns whether the memtables use bulk insert.
-    pub(crate) fn use_bulk_insert(&self) -> bool {
-        self.bulk_schema.is_some()
+    /// Returns the schema of the parts that the memtables take, or `None` if they do not use bulk
+    /// insert.
+    pub(crate) fn bulk_schema(&self) -> Option<&SchemaRef> {
+        self.bulk_schema.as_ref()
     }
 
     /// Returns the start of the time partition of the rows if they are all in the same one.
@@ -307,10 +308,12 @@ impl TimePartitions {
     }
 
     /// Converts mutations into one part, which is split by time partition. A mutation that can't be
-    /// converted fails alone. The memtables must use bulk insert.
-    pub(crate) fn prepare_mutations(&self, group: &[KeyValues]) -> PreparedWrites {
-        // Safety: The memtables use bulk insert.
-        let bulk_schema = self.bulk_schema.as_ref().unwrap();
+    /// converted fails alone.
+    pub(crate) fn prepare_mutations(
+        &self,
+        group: &[KeyValues],
+        bulk_schema: &SchemaRef,
+    ) -> PreparedWrites {
         if group.len() > 1
             && let Ok(parts) = self.convert_writes(group, bulk_schema)
         {
@@ -649,15 +652,10 @@ impl TimePartitions {
             .unwrap()
             .value()
             .div_euclid(part_duration_sec);
-        let bucket_num = end_bucket.saturating_sub(start_bucket).saturating_add(1) as usize;
+        let bucket_num = (end_bucket - start_bucket + 1) as usize;
 
-        // Each bucket has at most one partition.
-        if bucket_num == matching.len() {
-            return Ok((matching, Vec::new()));
-        }
-
-        // The first and the last bucket always have rows, but the ones between them may not.
-        let missing = if bucket_num <= 2 && !ts_array.is_empty() {
+        let num_timestamps = ts_array.len();
+        let missing = if bucket_num <= num_timestamps {
             (start_bucket..=end_bucket)
                 .filter_map(|start_sec| {
                     let Some(timestamp) = Timestamp::new_second(start_sec * part_duration_sec)
@@ -1181,27 +1179,6 @@ mod tests {
         assert_eq!(Duration::from_secs(10), new_parts.part_duration());
         assert_eq!(3, new_parts.list_partitions()[0].memtable.id());
         assert_eq!(4, new_parts.next_memtable_id());
-    }
-
-    #[test]
-    fn test_distant_rows_create_no_partitions_between_them() {
-        let metadata = memtable_util::metadata_for_test();
-        let builder = Arc::new(BulkMemtableBuilder::default());
-        let part_duration = Some(Duration::from_secs(1));
-        let partitions = TimePartitions::new(metadata.clone(), builder, 0, part_duration);
-        let write = |timestamps: &[i64]| {
-            let kvs = memtable_util::build_key_values(&metadata, "a".into(), 0, timestamps, 0);
-            partitions.write(&kvs).unwrap();
-            let parts = partitions.list_partitions();
-            let start = |part: &TimePartition| part.time_range.min_timestamp.value();
-            let mut starts = parts.iter().map(start).collect::<Vec<_>>();
-            starts.sort_unstable();
-            (starts, partitions.num_rows())
-        };
-        assert_eq!((vec![0, 3000], 4), write(&[0, 1, 2, 3000]));
-        assert_eq!((vec![0, 1000, 3000], 6), write(&[1, 1000]));
-        // Existing partitions without any of the rows take none.
-        assert_eq!((vec![0, 1000, 3000], 8), write(&[3, 3001]));
     }
 
     #[test]
