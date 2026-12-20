@@ -37,7 +37,7 @@ tql explain (0, 100, '1s')
 |               | Window: max_over_time [43200000ms] offset 0 anchor - on grid 0/1000x101                                                                             |
 |               |   Input: evaluated samples source=0, contiguous                                                                                                     |
 |               | ]                                                                                                                                                   |
-|               |   SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                              |
+|               |   CooperativeExec                                                                                                                                   |
 |               |     MergeScanExec: REDACTED
 |               |                                                                                                                                                     |
 +---------------+-----------------------------------------------------------------------------------------------------------------------------------------------------+

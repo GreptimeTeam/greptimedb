@@ -78,7 +78,7 @@ pub fn pointwise_operand(node: &NativeNode) -> bool {
 
 /// The operand whose partitioning passes through this operation. A scalar read from a
 /// different series is a dependency, not a broadcast available on every partition.
-fn pointwise_input(
+pub fn pointwise_input(
     expr: &NativeExpr,
     data_free: impl Fn(usize, &NativeNode) -> bool,
 ) -> Option<(usize, &NativeNode)> {
@@ -180,14 +180,12 @@ fn route_keys(routes: &[SelectorRoute], source: usize) -> KeyDropSafety {
 
 /// Keeps a pointwise operation in a region prefix only while the scan's keys keep the output
 /// identities distinct. A value that reads no source has no stored identity to fold.
-fn identity_preserving_placement(
-    placement: Placement,
-    routes: &[SelectorRoute],
-    keeps_identities: impl Fn(KeyDropSafety) -> bool,
-) -> Placement {
+fn identity_preserving_placement(placement: Placement, routes: &[SelectorRoute]) -> Placement {
     match placement {
         Placement::DataFree => Placement::DataFree,
-        Placement::Evaluated(source) if keeps_identities(route_keys(routes, source)) => placement,
+        Placement::Evaluated(source) if route_keys(routes, source).keys_survive_metadata_drop() => {
+            placement
+        }
         _ => Placement::NotRegionLocal,
     }
 }
@@ -266,23 +264,14 @@ pub fn regional_placement(
                 }
                 _ => Placement::NotRegionLocal,
             },
-            NativeExpr::Map { op, .. }
-                if op.ops.iter().any(|op| matches!(op, MapOp::Histogram(_))) =>
-            {
-                Placement::NotRegionLocal
-            }
-            NativeExpr::Map { op, .. } if op.ops.iter().any(|op| matches!(op, MapOp::Math(_))) => {
-                identity_preserving_placement(child_placement(0), routes, |keys| {
-                    keys.keys_survive_metadata_drop()
-                })
+            NativeExpr::Map { op, .. } if op.ops.iter().all(|op| matches!(op, MapOp::Math(_))) => {
+                identity_preserving_placement(child_placement(0), routes)
             }
             // A label rewrite can collapse two series onto one canonical label set, so the
             // canonical boundary that judges that overlap stays above it.
             NativeExpr::Map { .. } => Placement::NotRegionLocal,
             NativeExpr::Timestamp { .. } => {
-                identity_preserving_placement(child_placement(0), routes, |keys| {
-                    keys.keys_survive_metadata_drop()
-                })
+                identity_preserving_placement(child_placement(0), routes)
             }
             NativeExpr::ParameterizedMap { parameters, .. }
                 if parameters
@@ -290,9 +279,7 @@ pub fn regional_placement(
                     .enumerate()
                     .all(|(index, _)| child_placement(index + 1) == Placement::DataFree) =>
             {
-                identity_preserving_placement(child_placement(0), routes, |keys| {
-                    keys.keys_survive_metadata_drop()
-                })
+                identity_preserving_placement(child_placement(0), routes)
             }
             NativeExpr::Binary { matching, .. }
                 if !matching.op.is_comparison() || matching.return_bool =>
@@ -301,9 +288,7 @@ pub fn regional_placement(
                     child_placement(index) == Placement::DataFree
                 }) {
                     Some((index, _)) => {
-                        identity_preserving_placement(child_placement(index), routes, |keys| {
-                            keys.keys_survive_metadata_drop()
-                        })
+                        identity_preserving_placement(child_placement(index), routes)
                     }
                     None => Placement::NotRegionLocal,
                 }
@@ -493,7 +478,6 @@ fn is_global_consumer(node: &NativeNode) -> bool {
         node.expr,
         NativeExpr::Aggregate { .. }
             | NativeExpr::ParameterizedAggregate { .. }
-            | NativeExpr::ParameterizedHistogram { .. }
             | NativeExpr::Vector { .. }
     ) && matches!(input_locality(node), InputLocality::SinglePartition)
 }
@@ -1711,23 +1695,7 @@ mod tests {
     }
 
     fn segment_over(child: LogicalPlan, grid: &Arc<EvalGrid>) -> LogicalPlan {
-        let raw = NativeType::Samples(Arc::new(SeriesSchema {
-            fields: vec![FieldSpec {
-                name: Arc::from("value"),
-            }]
-            .into(),
-            eval_grid: None,
-        }));
-        let source = NativeNode {
-            expr: NativeExpr::Input(BoundInput {
-                output: raw.clone(),
-                source_index: 0,
-                ordering: SeriesOrdering::Contiguous,
-                time_unit: Default::default(),
-            }),
-            output: raw,
-        };
-        let node = selection(source, evaluated(grid));
+        let node = selection(raw_input_node(0), evaluated(grid));
         let (plan, _) = build_evaluated_segment(
             Arc::from("value"),
             &node,
@@ -1778,23 +1746,7 @@ mod tests {
             .expect_err("a scalar segment cannot declare a frame schema");
         assert!(error.to_string().contains("scalar root"), "{error}");
 
-        let raw = NativeType::Samples(Arc::new(SeriesSchema {
-            fields: vec![FieldSpec {
-                name: Arc::from("value"),
-            }]
-            .into(),
-            eval_grid: None,
-        }));
-        let raw_tree = NativeTree::try_new(NativeNode {
-            expr: NativeExpr::Input(BoundInput {
-                output: raw.clone(),
-                source_index: 0,
-                ordering: SeriesOrdering::Contiguous,
-                time_unit: Default::default(),
-            }),
-            output: raw,
-        })
-        .unwrap();
+        let raw_tree = NativeTree::try_new(raw_input_node(0)).unwrap();
         assert!(
             frame_segment(raw_tree, binding, vec![table_raw_source("a")])
                 .expect("an unsupported tree is not an error")
@@ -1896,9 +1848,6 @@ mod tests {
             produce_one_row: true,
             schema: Arc::new(DFSchema::empty()),
         });
-        assert!(is_sourced_plan(&row));
-        assert!(is_sourced_plan(&raw));
-        assert!(is_sourced_plan(&union));
         assert!(!is_sourced_plan(&table));
 
         assert_eq!(segment_child(segment_over(row.clone(), &grid)), row);

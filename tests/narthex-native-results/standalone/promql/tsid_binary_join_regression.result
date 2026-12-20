@@ -249,7 +249,6 @@ TQL ANALYZE (0, 5, '5s') ((tsid_binary_join_left + tsid_binary_join_right) * (ts
 |_|_|_Input: evaluated samples source=0, contiguous, REDACTED
 |_|_|_Scalar: 2_|
 |_|_|_]_|
-|_|_|_SeriesRepartitionExec REDACTED
 |_|_|_MergeScanExec: REDACTED
 |_|_|_SeriesRepartitionExec REDACTED
 |_|_|_FusedSeriesExec: (output: series_frame) REDACTED

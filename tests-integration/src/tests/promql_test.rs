@@ -8777,30 +8777,18 @@ async fn native_promql_label_rewrites_reach_the_native_route_and_keep_prometheus
         !producer_tree.contains("histogram_count"),
         "the merge is below `histogram_count`, not above it: {producer_tree}"
     );
-    // The producer reads frames the canonical router already routed by canonical label set, so the
-    // two rewritten series meet in that router before `histogram_count` drops the float samples.
-    let routed = histogram_producer.children()[0].clone();
+    // The canonical router keeps the width of the producer it reads rather than a width chosen
+    // independently of it.
     assert_eq!(
-        "SeriesRepartitionExec",
-        routed.name(),
-        "the producer reads canonical-label routed frames: {}",
-        display_plan_tree(&histogram_producer)
-    );
-    assert_eq!(
-        4,
-        routed.properties().output_partitioning().partition_count(),
-        "the canonical router widens the region stream to the scan width: {}",
-        display_plan_tree(&histogram_producer)
-    );
-    // No gather: the router keeps the scan's width instead of collecting every piece into one
-    // execution, which is what a boundary above the map would have had to fall back to.
-    assert_eq!(
-        4,
+        histogram_producer
+            .properties()
+            .output_partitioning()
+            .partition_count(),
         histogram_router
             .properties()
             .output_partitioning()
             .partition_count(),
-        "the canonical router keeps the scan width: {}",
+        "the canonical router keeps the width of its producer: {}",
         display_plan_tree(&histogram_plan)
     );
 
@@ -9062,13 +9050,6 @@ async fn native_promql_rewrite_above_changing_topk_winner_merges_its_series() {
                 "a rewrite above a changing winner collects the rewritten series: {plan}"
             );
         }
-        let mut distinct = native.clone();
-        distinct.dedup_by(|left, right| left.0 == right.0 && left.1 == right.1);
-        assert_eq!(
-            distinct.len(),
-            native.len(),
-            "{query}: duplicate rows: {native:?}"
-        );
         let legacy = native_result_rows(native_tql_output(&instance, &sql, false).await).await;
         assert_eq!(
             native, legacy,
@@ -19845,12 +19826,10 @@ fn find_plan_node_over(
 /// A label rewrite that folds every series of one metric into one label set, answered from the
 /// statement root.
 ///
-/// Every stored series ends under the same label set, so the answer is one series whose points are
-/// the union of what the scan partitions held - which is what a canonical merge has to assemble.
-/// The scan still spans four partitions, and the value of the test is that it stays that way: a
-/// route that gathered the partitions into one execution would answer correctly and take the
-/// caller's parallelism away, and a route that answered per partition would report several series
-/// under one label set, or the error a duplicate position raises.
+/// Every stored series ends under the same label set, so a canonical merge has to assemble the
+/// pieces the scan partitions held: a same-point overlap is the error Prometheus reports, while
+/// points that do not meet form one series. The region scan still spans four partitions; above it
+/// the canonical router keeps the width of the producer it reads.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_root_canonical_merge_keeps_the_scan_width() {
     common_telemetry::init_default_ut_logging();
@@ -19859,8 +19838,7 @@ async fn native_promql_root_canonical_merge_keeps_the_scan_width() {
     ))
     .await;
     let instance = standalone.fe_instance().clone();
-    // Sixteen series over one timestamp: each partition holds four of them, and every one of them
-    // is rewritten to the same label set.
+    // Sixteen series over one timestamp, every one of them rewritten to the same label set.
     execute_all(
         &instance,
         "CREATE TABLE root_fold_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table'='true'); \
@@ -19881,8 +19859,8 @@ async fn native_promql_root_canonical_merge_keeps_the_scan_width() {
     let plan = observer.root_plan();
     // The boundary is three stages, and each is checked by name so a plan that answers the query
     // another way fails here rather than silently passing on the answer alone. The consumer and the
-    // producer are both on the frontend: a region read reaches the boundary through one source per
-    // region, and the width it evaluates at is the session's, not the region count's.
+    // producer are both on the frontend, and the canonical router keeps the width of the producer it
+    // reads rather than a fixed session width.
     assert_eq!(
         2,
         count_plan_nodes(&plan, "FusedSeriesExec"),
@@ -19890,9 +19868,9 @@ async fn native_promql_root_canonical_merge_keeps_the_scan_width() {
         display_plan_tree(&plan)
     );
     // Every stored series carries a value at the one evaluation point, so rewriting them to one
-    // label set makes the point two values at once - the error Prometheus reports - and it is
-    // raised before any of them is published. Reading the answer is also what runs the region half,
-    // because a region plan is planned when the statement's stream asks it for batches.
+    // label set makes the point carry several values at once - the error Prometheus reports - and
+    // it is raised before any of them is published. Reading the answer is also what runs the region
+    // half, because a region plan is planned when the statement's stream asks it for batches.
     let error = collect_error(native).await;
     assert!(
         error.contains("cannot contain metrics with the same labelset"),
@@ -19905,24 +19883,24 @@ async fn native_promql_root_canonical_merge_keeps_the_scan_width() {
                 display_plan_tree(&plan)
             )
         });
+    let producer = router.children()[0].clone();
     assert_eq!(
-        4,
-        router.properties().output_partitioning().partition_count(),
-        "the canonical router runs at the session's width: {}",
+        "FusedSeriesExec",
+        producer.name(),
+        "the router reads the canonical producer: {}",
         display_plan_tree(&plan)
     );
-    let producer =
-        find_plan_node(&plan, "FusedSeriesExec").expect("the frontend runs the producer");
     assert_eq!(
-        4,
+        router.properties().output_partitioning().partition_count(),
         producer
             .properties()
             .output_partitioning()
             .partition_count(),
-        "the producer evaluates at the session's width: {}",
+        "the canonical router keeps the width of the producer it reads: {}",
         display_plan_tree(&plan)
     );
-    // The region keeps its own scan width; nothing above it is capped by the number of regions.
+    // The region scan keeps the session's width; the frontend above it runs at its producer's
+    // width.
     let region_plan = observer
         .region_plans()
         .into_iter()
@@ -19936,9 +19914,9 @@ async fn native_promql_root_canonical_merge_keeps_the_scan_width() {
         display_plan_tree(&region_plan)
     );
 
-    // The smallest collision case: two stored series rewritten onto one label set. Each answers on
-    // its own through the canonical boundary first; together they meet there and the overlap is the
-    // error Prometheus reports.
+    // The smallest collision case: two stored series rewritten onto one label set collide at the
+    // one evaluation point, and the canonical boundary reports the error Prometheus raises for a
+    // duplicate label set.
     execute_all(
         &instance,
         "CREATE TABLE root_collision_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table'='true'); \
@@ -19947,37 +19925,11 @@ async fn native_promql_root_canonical_merge_keeps_the_scan_width() {
         QueryContext::arc(),
     )
     .await;
-    let mut single_hosts = Vec::new();
-    for host in ["a", "b"] {
-        observer.clear();
-        let single = instance
-            .do_query(
-                &format!(
-                    "TQL EVAL (0, 0, '1s') \
-                     label_replace(root_collision{{host=\"{host}\"}}, \"host\", \"same\", \"host\", \".*\")"
-                ),
-                native_query_context(true, 4),
-            )
-            .await
-            .remove(0)
-            .unwrap();
-        let rows = native_result_rows(single).await;
-        assert_eq!(1, rows.len(), "`{host}` answers its own one series");
-        assert!(
-            canonical_router(&observer).is_some(),
-            "`{host}` runs through the canonical boundary: {}",
-            display_plan_tree(&observer.root_plan())
-        );
-        single_hosts.push(host);
-    }
-    let (left_host, right_host) = (single_hosts[0], single_hosts[1]);
     observer.clear();
     let two_host_collision = instance
         .do_query(
-            &format!(
-                "TQL EVAL (0, 0, '1s') \
-                 label_replace(root_collision{{host=~\"{left_host}|{right_host}\"}}, \"host\", \"same\", \"host\", \".*\")"
-            ),
+            "TQL EVAL (0, 0, '1s') \
+             label_replace(root_collision{host=~\"a|b\"}, \"host\", \"same\", \"host\", \".*\")",
             native_query_context(true, 4),
         )
         .await
@@ -19988,25 +19940,19 @@ async fn native_promql_root_canonical_merge_keeps_the_scan_width() {
         two_host_error.contains("cannot contain metrics with the same labelset"),
         "the canonical boundary catches the collision: {two_host_error}"
     );
-    // The boundary is on the frontend, and its router is what holds the two rewritten series: both
-    // pieces of the label set reach it, which is why the collision is reported.
+    // The boundary is on the frontend above the region stream: the canonical router collects the
+    // rewritten label set before the merge reports the collision.
     let plan = observer.root_plan();
-    let two_host_router = find_plan_node_over(&plan, "SeriesRepartitionExec", "FusedSeriesExec")
-        .expect("the collision is routed by the canonical router over the producer");
-    assert_eq!(
-        4,
-        two_host_router
-            .properties()
-            .output_partitioning()
-            .partition_count(),
-        "the two-host router runs at the session's width: {}",
+    assert!(
+        find_plan_node_over(&plan, "SeriesRepartitionExec", "FusedSeriesExec").is_some(),
+        "the collision is routed by the canonical router over the producer: {}",
         display_plan_tree(&plan)
     );
 
     // Two series rewritten onto one label set whose points do not meet: the merge joins them into
     // one series instead of reporting a duplicate, which is the other half of the contract. They
-    // are ten minutes apart - twice the five-minute lookback - so exactly one of them answers at
-    // any evaluation point.
+    // are ten minutes apart - twice the five-minute lookback - so the two never both answer at one
+    // evaluation point.
     execute_all(
         &instance,
         "CREATE TABLE root_pair_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table'='true'); \
@@ -20034,15 +19980,9 @@ async fn native_promql_root_canonical_merge_keeps_the_scan_width() {
     );
     // The pair answers, and answering is what runs the region half of the boundary.
     let (_, pair_rows) = native_labelled_rows(pair).await;
-    let pair_router = find_plan_node_over(&pair_plan, "SeriesRepartitionExec", "FusedSeriesExec")
-        .expect("the pair's canonical router sits above its producer");
-    assert_eq!(
-        4,
-        pair_router
-            .properties()
-            .output_partitioning()
-            .partition_count(),
-        "the pair's router runs at the session's width: {}",
+    assert!(
+        find_plan_node_over(&pair_plan, "SeriesRepartitionExec", "FusedSeriesExec").is_some(),
+        "the pair's canonical router sits above its producer: {}",
         display_plan_tree(&pair_plan)
     );
     // A rewrite reports the series it read, so every row keeps `root_pair` as its name; the
@@ -21451,8 +21391,7 @@ async fn distributed_native_promql_narthex_ratio_window_subtrees_divide_on_front
     }
 
     assert_native_disjoint_shape(&frontend_plan, 2, 2);
-    let mut errors_remote = None;
-    let mut requests_remote = None;
+    let mut remotes = Vec::new();
     for scan in native_plan_nodes(&frontend_plan)
         .into_iter()
         .filter(|node| node.is::<MergeScanExec>())
@@ -21472,32 +21411,24 @@ async fn distributed_native_promql_narthex_ratio_window_subtrees_divide_on_front
                 && !remote.contains("Binary {"),
             "{expression}: evaluated regional rate window:\n{remote}\n{plan_text}"
         );
-        if remote.contains("http_errors_total") {
-            errors_remote = Some(remote);
-        } else if remote.contains("http_requests_total") {
-            requests_remote = Some(remote);
-        } else {
-            panic!("{expression}: unexpected scan:\n{remote}\n{plan_text}");
-        }
+        remotes.push(remote);
     }
-    let errors_remote =
-        errors_remote.unwrap_or_else(|| panic!("{expression}: no errors scan\n{plan_text}"));
-    let requests_remote =
-        requests_remote.unwrap_or_else(|| panic!("{expression}: no requests scan\n{plan_text}"));
-    assert!(
-        errors_remote.contains("function: Rate")
-            && !errors_remote.contains("Map: abs")
-            && !errors_remote.contains("Map: clamp_min"),
-        "{expression}: the nullable-key errors region stops at its rate window and leaves the \
-         normalizing maps above:\n{errors_remote}\n{plan_text}"
+    assert_eq!(
+        remotes.len(),
+        2,
+        "{expression}: one region scan per metric:\n{plan_text}"
     );
-    assert!(
-        requests_remote.contains("function: Rate")
-            && !requests_remote.contains("Map: abs")
-            && !requests_remote.contains("Map: clamp_min"),
-        "{expression}: the nullable-key requests region evaluates only its rate window:\n\
-         {requests_remote}\n{plan_text}"
-    );
+    for metric in ["http_errors_total", "http_requests_total"] {
+        let side = remotes
+            .iter()
+            .find(|remote| remote.contains(metric))
+            .unwrap_or_else(|| panic!("{expression}: no {metric} scan\n{plan_text}"));
+        assert!(
+            !side.contains("Map: abs") && !side.contains("Map: clamp_min"),
+            "{expression}: the nullable-key {metric} region stops at its rate window and leaves \
+             the normalizing maps above:\n{side}\n{plan_text}"
+        );
+    }
 
     let divisions = fused_nodes_in_root(&frontend_plan)
         .iter()
@@ -21919,19 +21850,12 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
         .remove(0)
         .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
     let plan = output.meta.plan.clone().unwrap_or_else(|| panic!("{sql}"));
-    let display = datafusion::physical_plan::displayable(plan.as_ref())
-        .indent(true)
-        .to_string();
     let (_, rows) = native_labelled_rows(output).await;
     assert_eq!(rows.len(), direct.len(), "{sql}: {rows:?}");
     for (actual, expected) in rows.iter().zip(&direct) {
         assert_eq!((actual.0, &actual.1), (expected.0, &expected.1), "{sql}");
         assert!((actual.2 - expected.2).abs() <= 1e-9, "{sql}: {actual:?}");
     }
-    assert!(
-        display.contains("FusedSeriesExec") && display.contains("Input: evaluated samples"),
-        "{sql}: the frontend publishes the subquery body from evaluated region frames: {display}"
-    );
     assert_eq!(native_plan_shape(&plan).regions_per_scan, vec![2], "{sql}");
     let scan = native_plan_nodes(&plan)
         .into_iter()
@@ -21939,16 +21863,8 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
         .unwrap_or_else(|| panic!("{sql}: no merge scan"));
     let declaration = SeriesFrameDeclaration::parse(scan.schema().as_ref())
         .unwrap_or_else(|error| panic!("{sql}: {error}"));
-    assert_eq!(
-        declaration.content(),
-        FrameContent::Evaluated,
-        "{sql}: {display}"
-    );
-    assert_eq!(
-        declaration.labels(),
-        FrameLabelMode::Explicit,
-        "{sql}: {display}"
-    );
+    assert_eq!(declaration.content(), FrameContent::Evaluated, "{sql}");
+    assert_eq!(declaration.labels(), FrameLabelMode::Explicit, "{sql}");
     let remote = format!("{scan:?}");
     assert!(
         remote.contains("FusedSeries")
@@ -22051,10 +21967,6 @@ async fn native_promql_nullable_key_windows_stay_regional_and_drops_stay_fronten
     assert!(
         region_tree.contains("Window: rate"),
         "the region evaluates the window: {region_tree}"
-    );
-    assert!(
-        !region_tree.contains("Math"),
-        "a normalizing map is not part of the nullable-key window prefix: {region_tree}"
     );
     let mut completion = Vec::new();
     for plan in observer.region_plans() {

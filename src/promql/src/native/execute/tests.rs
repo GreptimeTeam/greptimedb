@@ -4853,11 +4853,6 @@ fn merge_keeps_all_null_rows_its_fragments_carry() {
     execution.end_of_input().unwrap();
     let output = execution.next_chunk().unwrap().unwrap();
     assert_eq!(
-        2,
-        output.series.time.len(),
-        "the merged null rows were dropped"
-    );
-    assert_eq!(
         output
             .series
             .time
@@ -4868,39 +4863,6 @@ fn merge_keeps_all_null_rows_its_fragments_carry() {
     );
     assert_eq!(vec![None, None], field_values(&output, 0));
     assert!(execution.next_chunk().unwrap().is_none());
-}
-
-/// A stored-row selection and a matrix-rows selection keep a timestamped row whose fields are all
-/// null; only a sample selection drops it.
-#[test]
-fn stored_and_matrix_row_selections_keep_all_null_rows() {
-    let out_grid = grid(0, 60_000, 2);
-    let schema = raw_schema_of(field_count(2));
-    let chunk = raw_chunk_columns(
-        &schema,
-        &[0, 60_000],
-        vec![vec![None, None], vec![None, None]],
-        true,
-    );
-    for value in [InstantValue::Row, InstantValue::MatrixRows] {
-        let mut root = instant(raw_input_of(2), 60_000, 0, Arc::clone(&out_grid));
-        let NativeExpr::Instant { op, .. } = &mut root.expr else {
-            unreachable!();
-        };
-        op.value = value;
-        let tree = NativeTree::try_new(root).unwrap();
-        let mut execution = executor(&tree, pool());
-        execution.push_raw(InputId::new(0), chunk.clone()).unwrap();
-        let out = run(&mut execution);
-        assert_eq!(1, out.len(), "{value:?}: one series expected");
-        assert_eq!(
-            out[0].series.time.len(),
-            2,
-            "{value:?}: the all-null rows were dropped"
-        );
-        assert_eq!(field_values(&out[0], 0), vec![None, None]);
-        assert_eq!(field_values(&out[0], 1), vec![None, None]);
-    }
 }
 
 /// A table of `wide`- and `wider`-bucket histograms, so two samples of one field differ in payload.

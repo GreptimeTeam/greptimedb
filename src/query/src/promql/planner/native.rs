@@ -62,15 +62,14 @@ use promql::native::plan::{
 use promql::native::segment::{
     self, KeyDropSafety, NATIVE_ORDERING, RegionalPlacement, SelectorRoute,
     canonical_boundary_stages, canonical_local_prefix, contains_canonical_merge,
-    contains_global_consumer, evaluated_frame_stages, region_local_segment, regional_placement,
-    segment_tree, with_row_name_column,
+    contains_global_consumer, evaluated_frame_stages, pointwise_input, region_local_segment,
+    regional_placement, segment_tree, with_row_name_column,
 };
 // Re-exported for the dist planner's commutativity check, `crate::planner` and tests.
 pub(crate) use promql::native::segment::{
     independent_scan_pair, is_empty_discovered_input, is_sourced_plan, pointwise_operand,
 };
 use promql::raw_time::RawTimeUnit;
-use promql::vector_match::Cardinality;
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher, Matchers};
 use promql_parser::parser::value::ValueType;
 use promql_parser::parser::{
@@ -2272,30 +2271,8 @@ impl PromPlanner {
                 NativeExpr::Instant { input, .. } | NativeExpr::Window { input, .. } => {
                     evaluated_pointwise_operand(input)
                 }
-                NativeExpr::Map { input, .. } | NativeExpr::Timestamp { input } => {
-                    evaluated_pointwise_operand(input)
-                }
-                NativeExpr::ParameterizedMap {
-                    input, parameters, ..
-                } if parameters.iter().all(NativeNode::is_data_free) => {
-                    evaluated_pointwise_operand(input)
-                }
-                NativeExpr::Binary {
-                    left,
-                    right,
-                    matching,
-                } if matching.cardinality == Cardinality::OneToOne => {
-                    match (&left.output, &right.output) {
-                        (NativeType::Scalar(_), NativeType::Samples(_)) if left.is_data_free() => {
-                            evaluated_pointwise_operand(right)
-                        }
-                        (NativeType::Samples(_), NativeType::Scalar(_)) if right.is_data_free() => {
-                            evaluated_pointwise_operand(left)
-                        }
-                        _ => false,
-                    }
-                }
-                _ => false,
+                expr => pointwise_input(expr, |_, child| child.is_data_free())
+                    .is_some_and(|(_, input)| evaluated_pointwise_operand(input)),
             }
         }
         let placed_prefix = matches!(&tree.root().expr, NativeExpr::Merge { input }
@@ -2352,8 +2329,12 @@ impl PromPlanner {
                 canonical_merge,
                 root_kind,
                 // Cuts keep the raw source when a region holds only a fragment of a series, so a
-                // window never evaluates over one region's share.
-                any_split_series || (per_source_inputs && (spans_regions || any_partitioned)),
+                // window never evaluates over one region's share. Only Float regional placement
+                // spans regions; Histogram keeps the existing segmentation path.
+                any_split_series
+                    || (per_source_inputs
+                        && ((spans_regions && statement_kind == Some(FieldKind::Float))
+                            || any_partitioned)),
                 fused_output_tags,
                 expression_field_names,
                 PromPlanner::segmented_root_schema,

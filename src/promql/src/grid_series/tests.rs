@@ -265,32 +265,25 @@ fn merge_keeps_all_missing_rows_that_carry_a_timestamp() {
             .collect::<Vec<_>>(),
         vec![0, 1, 2, 3]
     );
-    assert_eq!(
-        merged[0]
-            .fields
-            .get(0)
-            .unwrap()
-            .iter()
-            .map(|sample| match sample {
-                SampleRef::Float(value) => Some(value),
-                _ => None,
-            })
-            .collect::<Vec<_>>(),
-        vec![None, None, Some(1.0), None]
-    );
-    assert_eq!(
-        merged[0]
-            .fields
-            .get(1)
-            .unwrap()
-            .iter()
-            .map(|sample| match sample {
-                SampleRef::Float(value) => Some(value),
-                _ => None,
-            })
-            .collect::<Vec<_>>(),
-        vec![None, None, None, Some(2.0)]
-    );
+    let expected_fields = [
+        vec![None, None, Some(1.0), None],
+        vec![None, None, None, Some(2.0)],
+    ];
+    for (index, expected) in expected_fields.into_iter().enumerate() {
+        assert_eq!(
+            merged[0]
+                .fields
+                .get(index)
+                .unwrap()
+                .iter()
+                .map(|sample| match sample {
+                    SampleRef::Float(value) => Some(value),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
 }
 
 #[test]

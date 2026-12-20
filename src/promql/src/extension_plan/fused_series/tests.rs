@@ -6493,14 +6493,13 @@ async fn evaluated_partition_batches(schema: &Arc<SeriesSchema>, host: &str) -> 
     .unwrap()
 }
 
-/// A rows consumer forwards its producers' frames without routing them to a wider execution.
+/// Evaluated inputs keep their producers' width for a rows consumer and for per-series work.
 ///
-/// The rows consumer holds only an `Input`, so reading one output partition must read only that
-/// producer partition: a canonical router with the merging contract would wait for every other
-/// producer partition before publishing its label sets. Per-series work above the same input
-/// keeps its widening router, and that router still merges its inputs.
+/// Reading one output partition reads only its own producer partition: a canonical router with the
+/// merging contract would wait for every other producer partition before publishing its label
+/// sets, and routing only to widen retains the other regions' frames until they end.
 #[tokio::test]
-async fn rows_consumer_keeps_producer_width_while_per_series_work_routes() {
+async fn evaluated_inputs_keep_producer_width() {
     let grid = grid();
     let evaluated = Arc::new(SeriesSchema {
         fields: raw_schema().fields.clone(),
@@ -6523,101 +6522,59 @@ async fn rows_consumer_keeps_producer_width_while_per_series_work_routes() {
         output: raw,
     };
     let rows_tree = NativeTree::try_new(input_node).unwrap();
-    let rows_node = FusedSeries::try_new(
-        Arc::from("x"),
-        rows_tree.clone(),
-        binding(&rows_tree),
-        vec![input_plan(
-            canonical_frame_schema(&rows_tree).inner().clone(),
-        )],
-        output_schema().to_dfschema_ref().unwrap(),
-    )
-    .unwrap();
-
-    let calls = Arc::new(vec![AtomicUsize::new(0), AtomicUsize::new(0)]);
-    let counted = Arc::new(CountedExec {
-        input: memory_exec_partitioned_with(frame_schema.clone(), partitions.clone()),
-        calls: Arc::clone(&calls),
-    });
-    let rows_exec = rows_node
-        .to_execution_plan_with_parallelism(vec![explicit(counted)], 4)
-        .unwrap();
-    assert_eq!(
-        2,
-        rows_exec
-            .properties()
-            .output_partitioning()
-            .partition_count(),
-        "the rows consumer keeps the producer width instead of widening to target_partitions"
-    );
-    assert!(
-        rows_exec.children()[0]
-            .downcast_ref::<SeriesRepartitionExec>()
-            .is_none(),
-        "a pure Input/rows consumer adds no canonical router"
-    );
-
     let pool = Arc::new(GreedyMemoryPool::new(1 << 20));
     let context = task_context(&pool);
-    let batches = rows_exec
-        .execute(0, Arc::clone(&context))
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
+    let cases = [
+        ("x", rows_tree),
+        ("sum_over_time(x[5m])", summed_window_tree()),
+    ];
+    for (promql, tree) in cases {
+        let tree_binding = binding(&tree);
+        let frame = canonical_frame_schema(&tree).inner().clone();
+        let node = FusedSeries::try_new(
+            Arc::from(promql),
+            tree,
+            tree_binding,
+            vec![input_plan(frame)],
+            output_schema().to_dfschema_ref().unwrap(),
+        )
         .unwrap();
-    assert!(
-        !batches.is_empty(),
-        "the rows consumer answers its partition"
-    );
-    assert_eq!(1, calls[0].load(Ordering::SeqCst));
-    assert_eq!(
-        0,
-        calls[1].load(Ordering::SeqCst),
-        "the rows consumer reads only its own producer partition instead of waiting for all regions"
-    );
-    drop(batches);
-    drop(rows_exec);
-    assert_eq!(0, pool.reserved(), "the rows consumer holds no buffers");
-
-    // Per-series work above the same evaluated input still spreads to the requested width, and
-    // its router keeps the merging contract.
-    let work_tree = summed_window_tree();
-    let work_node = FusedSeries::try_new(
-        Arc::from("sum_over_time(x[5m])"),
-        work_tree.clone(),
-        binding(&work_tree),
-        vec![input_plan(
-            canonical_frame_schema(&work_tree).inner().clone(),
-        )],
-        output_schema().to_dfschema_ref().unwrap(),
-    )
-    .unwrap();
-    let work_calls = Arc::new(vec![AtomicUsize::new(0), AtomicUsize::new(0)]);
-    let work_counted = Arc::new(CountedExec {
-        input: memory_exec_partitioned_with(frame_schema, partitions),
-        calls: Arc::clone(&work_calls),
-    });
-    let work_exec = work_node
-        .to_execution_plan_with_parallelism(vec![explicit(work_counted)], 4)
-        .unwrap();
-    assert_eq!(
-        4,
-        work_exec
-            .properties()
-            .output_partitioning()
-            .partition_count(),
-        "per-series work spreads over the execution's target width"
-    );
-    let router = work_exec.children()[0]
-        .downcast_ref::<SeriesRepartitionExec>()
-        .expect("per-series work routes its evaluated input");
-    assert_eq!(4, router.outputs());
-    assert_eq!(router.routing_policy(), &SeriesRouting::CanonicalLabels);
-    assert_eq!(
-        crate::extension_plan::IdentityCompletion::MergeInputs,
-        router.identity_completion(),
-        "a per-series producer still merges its inputs across partitions"
-    );
+        let calls = Arc::new(vec![AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let counted = Arc::new(CountedExec {
+            input: memory_exec_partitioned_with(frame_schema.clone(), partitions.clone()),
+            calls: Arc::clone(&calls),
+        });
+        let exec = node
+            .to_execution_plan_with_parallelism(vec![explicit(counted)], 4)
+            .unwrap();
+        assert_eq!(
+            2,
+            exec.properties().output_partitioning().partition_count(),
+            "{promql} keeps the producer width instead of widening to target_partitions"
+        );
+        assert!(
+            exec.children()[0]
+                .downcast_ref::<SeriesRepartitionExec>()
+                .is_none(),
+            "{promql} adds no router above the evaluated input"
+        );
+        let batches = exec
+            .execute(0, Arc::clone(&context))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(!batches.is_empty(), "{promql} answers its partition");
+        assert_eq!(1, calls[0].load(Ordering::SeqCst));
+        assert_eq!(
+            0,
+            calls[1].load(Ordering::SeqCst),
+            "{promql} reads only its own producer partition instead of waiting for all regions"
+        );
+        drop(batches);
+        drop(exec);
+        assert_eq!(0, pool.reserved(), "{promql} holds no buffers");
+    }
 
     // A per-series raw producer keeps the same merging route to the target width.
     let raw_exec = fused(rate_tree())
