@@ -33,6 +33,8 @@ SELECT min_ts, index_version FROM information_schema.ssts_manifest
 WHERE table_id = (SELECT table_id FROM information_schema.tables WHERE table_name = 'ft_positions')
 ORDER BY min_ts;
 
+SELECT ts FROM ft_positions WHERE matches_term(lower(msg), 'could not') ORDER BY ts;
+
 -- Only the file without positions is rebuilt.
 ADMIN BUILD_INDEX('ft_positions');
 

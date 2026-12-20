@@ -142,11 +142,6 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
         })
     }
 
-    /// Whether the blob records where terms occur in their rows.
-    pub fn has_positions(&self) -> bool {
-        self.positions.is_some()
-    }
-
     /// Whether terms were indexed without lowercasing.
     pub fn case_sensitive(&self) -> bool {
         self.case_sensitive
@@ -200,9 +195,20 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             }
         }
 
-        let mut postings = Vec::with_capacity(words.len());
+        // Repeated words share their postings and occurrences.
+        let mut distinct = Vec::with_capacity(words.len());
+        let slots: Vec<usize> = words
+            .iter()
+            .map(|word| {
+                distinct.iter().position(|w| w == word).unwrap_or_else(|| {
+                    distinct.push(*word);
+                    distinct.len() - 1
+                })
+            })
+            .collect();
+        let mut postings = Vec::with_capacity(distinct.len());
         let mut candidates: Option<RoaringBitmap> = None;
-        for word in &words {
+        for word in &distinct {
             let word_postings = self.lookup(word.as_bytes(), true).await?;
             let mut rows = RoaringBitmap::new();
             for posting in &word_postings {
@@ -230,7 +236,7 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             .collect::<Result<Vec<_>>>()?;
         let mut rows = RoaringBitmap::new();
         for row in &candidates {
-            let at = |word: usize| &occurrences[word][&row];
+            let at = |word: usize| &occurrences[slots[word]][&row];
             let matched = at(0).iter().any(|&(start, separator)| {
                 separator == separators[0]
                     && (1..words.len()).all(|i| {

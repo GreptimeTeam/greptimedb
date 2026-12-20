@@ -36,6 +36,8 @@ const TERM_RESERVE_BYTES: usize = 96;
 const TERM_ENTRY_BYTES: usize = 72;
 /// Upper bound of the bytes one occurrence adds to the positions of its term.
 const POSITION_RESERVE_BYTES: usize = 8;
+/// Bytes charged for the positions state of a term besides its bytes.
+const POSITION_ENTRY_BYTES: usize = 48;
 
 /// Builds a native postings blob row by row.
 ///
@@ -46,7 +48,7 @@ pub struct NativeIndexWriter {
     case_sensitive: bool,
     irregular: bool,
     pub(super) rows: u32,
-    terms: HashMap<Box<str>, RoaringBitmap>,
+    terms: HashMap<Box<str>, Posting>,
     charged: usize,
     budget: usize,
     /// Encoded frames not taken yet. They start at blob offset `base`.
@@ -54,16 +56,13 @@ pub struct NativeIndexWriter {
     base: u64,
     directories: Vec<u8>,
     /// `None` unless the writer records positions.
-    positions: Option<Positions>,
+    positions: Option<Separators>,
 }
 
-/// Positions of the current segment and the separator dictionary of the blob.
-#[derive(Default)]
-struct Positions {
-    terms: HashMap<Box<str>, TermPositions>,
-    separator_ids: HashMap<Box<str>, u32>,
-    separators: Vec<Box<str>>,
-    has_unknown: bool,
+struct Posting {
+    rows: RoaringBitmap,
+    /// `None` unless the writer records positions.
+    positions: Option<Box<TermPositions>>,
 }
 
 #[derive(Default)]
@@ -73,66 +72,61 @@ struct TermPositions {
     last: Option<(u32, u32)>,
 }
 
-impl Positions {
-    fn separator_id(&mut self, separator: &str) -> u32 {
-        if let Some(&id) = self.separator_ids.get(separator) {
+impl TermPositions {
+    /// Records an occurrence and returns the bytes it added.
+    fn push(&mut self, row: u32, ordinal: u32, separator: u32) -> usize {
+        let before = self.bytes.len();
+        match self.last {
+            Some((last_row, last_ordinal)) if last_row == row => {
+                write_varint(&mut self.bytes, (ordinal - last_ordinal) << 1)
+            }
+            _ => write_varint(&mut self.bytes, ordinal << 1 | 1),
+        }
+        write_varint(&mut self.bytes, separator);
+        self.last = Some((row, ordinal));
+        self.bytes.len() - before
+    }
+}
+
+/// The separator dictionary of a blob with positions.
+#[derive(Default)]
+struct Separators {
+    ids: HashMap<Box<str>, u32>,
+    list: Vec<Box<str>>,
+    has_unknown: bool,
+    memory: usize,
+}
+
+impl Separators {
+    fn id(&mut self, separator: &str) -> u32 {
+        if let Some(&id) = self.ids.get(separator) {
             return id;
         }
-        if separator.len() > MAX_SEPARATOR_BYTES || self.separators.len() >= MAX_SEPARATORS {
+        if separator.len() > MAX_SEPARATOR_BYTES || self.list.len() >= MAX_SEPARATORS {
             self.has_unknown = true;
             return SEPARATOR_UNKNOWN;
         }
-        let id = SEPARATOR_FIRST_ID + self.separators.len() as u32;
-        self.separators.push(separator.into());
-        self.separator_ids.insert(separator.into(), id);
+        let id = SEPARATOR_FIRST_ID + self.list.len() as u32;
+        self.list.push(separator.into());
+        self.ids.insert(separator.into(), id);
+        self.memory += 2 * separator.len() + 48;
         id
     }
 
-    fn separator_bytes(&self) -> usize {
-        self.separators.iter().map(|s| 2 * s.len() + 48).sum()
-    }
-
-    /// Records the tokens of `row`, which are slices of `text` in text order,
-    /// and returns the bytes charged.
-    fn push(&mut self, text: &str, tokens: &[&str], row: u32) -> Result<usize> {
+    /// Returns the separator id of the text after `tokens[i]`, where tokens
+    /// are slices of `text` in text order.
+    fn after(&mut self, text: &str, tokens: &[&str], i: usize) -> u32 {
+        let Some(next) = tokens.get(i + 1) else {
+            return SEPARATOR_UNKNOWN;
+        };
         let offset = |token: &str| token.as_ptr() as usize - text.as_ptr() as usize;
-        let mut charged = 0;
-        for (ordinal, token) in tokens.iter().enumerate() {
-            let ordinal = u32_len(ordinal)?;
-            if ordinal >= 1 << 31 {
-                return Err(invalid("too many tokens in a row"));
-            }
-            let separator = match tokens.get(ordinal as usize + 1) {
-                None => SEPARATOR_UNKNOWN,
-                Some(next) => {
-                    let end = offset(token) + token.len();
-                    let start = offset(next);
-                    if start < end {
-                        SEPARATOR_OVERLAP
-                    } else {
-                        self.separator_id(&text[end..start])
-                    }
-                }
-            };
-            let entry = match self.terms.get_mut(*token) {
-                Some(entry) => entry,
-                None => {
-                    charged += token.len() + TERM_ENTRY_BYTES;
-                    self.terms.entry((*token).into()).or_default()
-                }
-            };
-            let before = entry.bytes.len();
-            match entry.last {
-                Some((last_row, last_ordinal)) if last_row == row => {
-                    write_varint(&mut entry.bytes, (ordinal - last_ordinal) << 1)
-                }
-                _ => write_varint(&mut entry.bytes, ordinal << 1 | 1),
-            }
-            write_varint(&mut entry.bytes, separator);
-            entry.last = Some((row, ordinal));
-            charged += entry.bytes.len() - before;
+        let end = offset(tokens[i]) + tokens[i].len();
+        let start = offset(next);
+        if start < end {
+            SEPARATOR_OVERLAP
+        } else {
+            self.id(&text[end..start])
         }
-        Ok(charged)
     }
 }
 
@@ -154,7 +148,7 @@ impl NativeIndexWriter {
 
     /// Also records where each term occurs in its rows, for phrase lookups.
     pub fn with_positions(mut self) -> Self {
-        self.positions = Some(Positions::default());
+        self.positions = Some(Separators::default());
         self
     }
 
@@ -162,10 +156,7 @@ impl NativeIndexWriter {
         self.charged
             + self.encoded.capacity()
             + self.directories.capacity()
-            + self
-                .positions
-                .as_ref()
-                .map_or(0, Positions::separator_bytes)
+            + self.positions.as_ref().map_or(0, |s| s.memory)
     }
 
     /// Indexes one row. A NULL row is pushed as an empty string.
@@ -181,10 +172,10 @@ impl NativeIndexWriter {
             lowered = text.to_lowercase();
             &lowered
         };
-        let tokens = tokenize(text);
+        let mut tokens = tokenize(text);
         let per_token = TERM_RESERVE_BYTES
             + if self.positions.is_some() {
-                TERM_ENTRY_BYTES + POSITION_RESERVE_BYTES
+                POSITION_ENTRY_BYTES + POSITION_RESERVE_BYTES
             } else {
                 0
             };
@@ -192,16 +183,20 @@ impl NativeIndexWriter {
         let mut reserved = reserve(&tokens);
         if reserved > self.budget {
             // Repeated tokens share one posting; dedup only here to keep the
-            // common path cheap. Positions still count every occurrence.
-            let mut distinct = tokens.clone();
-            distinct.sort_unstable();
-            distinct.dedup();
-            reserved = reserve(&distinct)
-                + if self.positions.is_some() {
-                    (tokens.len() - distinct.len()) * POSITION_RESERVE_BYTES
-                } else {
-                    0
-                };
+            // common path cheap.
+            if self.positions.is_some() {
+                // Positions need the tokens in order, and every occurrence
+                // still adds to them.
+                let mut distinct = tokens.clone();
+                distinct.sort_unstable();
+                distinct.dedup();
+                reserved =
+                    reserve(&distinct) + (tokens.len() - distinct.len()) * POSITION_RESERVE_BYTES;
+            } else {
+                tokens.sort_unstable();
+                tokens.dedup();
+                reserved = reserve(&tokens);
+            }
             ensure!(
                 reserved <= self.budget,
                 RowOverBudgetSnafu {
@@ -214,18 +209,38 @@ impl NativeIndexWriter {
             self.encode_segment()?;
         }
         let row = self.rows;
-        if let Some(positions) = &mut self.positions {
-            self.charged += positions.push(text, &tokens, row)?;
+        if self.positions.is_some() && tokens.len() >= 1 << 31 {
+            return Err(invalid("too many tokens in a row"));
         }
-        for token in tokens {
-            if let Some(rows) = self.terms.get_mut(token) {
-                let before = rows.serialized_size();
-                rows.insert(row);
-                self.charged = self.charged - before + rows.serialized_size();
-            } else {
-                let rows = RoaringBitmap::from_iter([row]);
-                self.charged += token.len() + TERM_ENTRY_BYTES + rows.serialized_size();
-                self.terms.insert(token.into(), rows);
+        for (i, token) in tokens.iter().enumerate() {
+            let posting = match self.terms.get_mut(*token) {
+                Some(posting) => {
+                    let before = posting.rows.serialized_size();
+                    posting.rows.insert(row);
+                    self.charged = self.charged - before + posting.rows.serialized_size();
+                    posting
+                }
+                None => {
+                    let posting = Posting {
+                        rows: RoaringBitmap::from_iter([row]),
+                        positions: self.positions.as_ref().map(|_| Box::default()),
+                    };
+                    self.charged += token.len()
+                        + TERM_ENTRY_BYTES
+                        + posting.rows.serialized_size()
+                        + if posting.positions.is_some() {
+                            POSITION_ENTRY_BYTES
+                        } else {
+                            0
+                        };
+                    self.terms.entry((*token).into()).or_insert(posting)
+                }
+            };
+            if let (Some(separators), Some(positions)) =
+                (&mut self.positions, &mut posting.positions)
+            {
+                let separator = separators.after(text, &tokens, i);
+                self.charged += positions.push(row, i as u32, separator);
             }
         }
         self.rows = self
@@ -261,11 +276,11 @@ impl NativeIndexWriter {
                 (false, true) => MODE_LOWERED,
                 (false, false) => MODE_LOWERED_REGULAR,
             });
-        if let Some(positions) = &self.positions {
-            self.encoded.push(u8::from(positions.has_unknown));
+        if let Some(separators) = &self.positions {
+            self.encoded.push(u8::from(separators.has_unknown));
             self.encoded
-                .extend_from_slice(&u32_len(positions.separators.len())?.to_le_bytes());
-            for separator in &positions.separators {
+                .extend_from_slice(&u32_len(separators.list.len())?.to_le_bytes());
+            for separator in &separators.list {
                 // At most MAX_SEPARATOR_BYTES.
                 self.encoded.push(separator.len() as u8);
                 self.encoded.extend_from_slice(separator.as_bytes());
@@ -282,28 +297,17 @@ impl NativeIndexWriter {
             return Ok(());
         }
         let mut directory = MapBuilder::memory();
-        let mut position_directory = MapBuilder::memory();
-        let mut position_terms = self
-            .positions
-            .as_mut()
-            .map(|p| std::mem::take(&mut p.terms));
+        let with_positions = self.positions.is_some();
+        let mut position_directory = with_positions.then(MapBuilder::memory);
         let mut block = Block {
-            positions: position_terms.as_ref().map(|_| Vec::new()),
+            positions: with_positions.then(Vec::new),
             ..Default::default()
         };
         let mut codec = zstd::bulk::Compressor::new(1).context(IoSnafu)?;
         let mut terms: Vec<_> = std::mem::take(&mut self.terms).into_iter().collect();
         terms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        for (term, rows) in terms {
-            let positions = match &mut position_terms {
-                Some(terms) => Some(
-                    terms
-                        .remove(&term)
-                        .ok_or_else(|| invalid("term without positions"))?
-                        .bytes,
-                ),
-                None => None,
-            };
+        for (term, Posting { rows, positions }) in terms {
+            let positions = positions.map(|p| p.bytes);
             if rows.len() >= DIRECT_MIN_ROWS {
                 block.flush(&mut self.encoded, &mut directory, &mut codec, self.base)?;
                 let start = self.encoded.len();
@@ -312,7 +316,9 @@ impl NativeIndexWriter {
                 directory
                     .insert(term.as_bytes(), DIRECT | address)
                     .context(BuildNativeDirectorySnafu)?;
-                if let Some(positions) = positions {
+                if let (Some(positions), Some(position_directory)) =
+                    (positions, &mut position_directory)
+                {
                     let address =
                         compress_frame(&mut self.encoded, &positions, &mut codec, self.base)?;
                     position_directory
@@ -321,7 +327,10 @@ impl NativeIndexWriter {
                 }
             } else {
                 block.push(term.as_bytes(), &rows, positions.as_deref())?;
-                if block.keys.len() + block.postings.len() >= BLOCK_BYTES {
+                let positions_len = block.positions.as_ref().map_or(0, Vec::len);
+                if block.keys.len() + block.postings.len() >= BLOCK_BYTES
+                    || positions_len >= BLOCK_BYTES
+                {
                     block.flush(&mut self.encoded, &mut directory, &mut codec, self.base)?;
                 }
             }
@@ -331,7 +340,7 @@ impl NativeIndexWriter {
         self.directories
             .extend_from_slice(&u32_len(directory.len())?.to_le_bytes());
         self.directories.extend_from_slice(&directory);
-        if position_terms.is_some() {
+        if let Some(position_directory) = position_directory {
             let directory = position_directory
                 .into_inner()
                 .context(BuildNativeDirectorySnafu)?;

@@ -144,6 +144,25 @@ async fn row_budget_counts_distinct_terms() {
 }
 
 #[tokio::test]
+async fn row_budget_counts_positions() {
+    // Distinct terms that fit the budget alone, but not with their positions.
+    let distinct: String = (0..8000).map(|i| format!("w{i:05} ")).collect();
+    let mut writer = NativeIndexWriter::new(false, MIN_TERM_BUDGET);
+    writer.push(&distinct).unwrap();
+    let mut writer = NativeIndexWriter::new(false, MIN_TERM_BUDGET).with_positions();
+    assert!(matches!(
+        writer.push(&distinct),
+        Err(Error::RowOverBudget { .. })
+    ));
+    // Repeats of one word fit after dedup and keep their order.
+    writer.push(&"b c ".repeat(30_000)).unwrap();
+    let blob = writer.finish().unwrap();
+    let reader = NativeIndexReader::open(&blob, 1).await.unwrap();
+    assert_eq!(reader.phrase("c b").await.unwrap().unwrap().len(), 1);
+    assert!(reader.phrase("b b").await.unwrap().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn mode_records_case_and_irregular_lowercase() {
     for (texts, case_sensitive, regular) in [
         (&["Timeout µs", ""][..], false, true),
@@ -323,7 +342,7 @@ async fn phrase_matches_like_matches_term() {
     }
     let blob = writer.finish().unwrap();
     let reader = NativeIndexReader::open(&blob, texts.len()).await.unwrap();
-    assert!(reader.has_positions());
+    assert!(reader.positions.is_some());
     assert_eq!(reader.directories.len(), 3);
 
     let mut phrases = vec![
@@ -388,7 +407,7 @@ async fn phrase_is_undecided_without_positions() {
     writer.push("could not").unwrap();
     let blob = writer.finish().unwrap();
     let reader = NativeIndexReader::open(&blob, 1).await.unwrap();
-    assert!(!reader.has_positions());
+    assert!(reader.positions.is_none());
     assert_eq!(reader.phrase("could not").await.unwrap(), None);
 }
 

@@ -781,6 +781,7 @@ impl FileMeta {
     ///   for the same column, path, and index type.
     /// - A built full-text index must meet the minimum Bloom format version, or be native
     ///   postings for other backends, even if the SST also records a skip for that target.
+    ///   Native postings of a target configured with positions must record them.
     /// - A built JSON path index whose configuration was removed makes the SST inconsistent.
     ///   A skip left over from a removed configuration is harmless.
     pub fn is_index_consistent_with_region(

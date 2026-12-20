@@ -248,7 +248,8 @@ fn validate_type_hints(type_hints: &[JsonTypeHint]) -> Result<()> {
                 options.backend.clone(),
                 options.granularity,
                 options.false_positive_rate(),
-            )?;
+            )?
+            .with_positions(options.positions)?;
         }
         if let Some(options) = &hint.skipping_index {
             SkippingIndexOptions::new(
