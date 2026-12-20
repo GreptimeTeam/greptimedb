@@ -236,8 +236,8 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             .map(|word_postings| occurrences(word_postings, &candidates, separator_end))
             .collect::<Result<Vec<_>>>()?;
         let mut rows = RoaringBitmap::new();
-        for row in &candidates {
-            let at = |word: usize| &occurrences[slots[word]][&row];
+        for (k, row) in candidates.iter().enumerate() {
+            let at = |word: usize| occurrences[slots[word]].row(k);
             let matched = at(0).iter().any(|&(start, separator)| {
                 separator == separators[0]
                     && (1..words.len()).all(|i| {
@@ -399,37 +399,60 @@ fn advance(start: &mut usize, len: u32) -> Result<Range<usize>> {
     Ok(range)
 }
 
-/// Decodes the `(ordinal, separator id)` occurrences of a term in each row of
-/// `rows`, in ordinal order.
+/// The `(ordinal, separator id)` occurrences of a term in each candidate row,
+/// in ordinal order.
+pub(super) struct Occurrences {
+    ends: Vec<usize>,
+    entries: Vec<(u32, u32)>,
+}
+
+impl Occurrences {
+    /// Returns the occurrences in the `k`-th candidate row.
+    pub(super) fn row(&self, k: usize) -> &[(u32, u32)] {
+        let start = k.checked_sub(1).map_or(0, |prev| self.ends[prev]);
+        &self.entries[start..self.ends[k]]
+    }
+}
+
+/// Decodes the occurrences of a term in each row of `rows`, which must all be
+/// rows of `postings`. Other rows are walked without being kept.
 pub(super) fn occurrences(
     postings: &[SegmentPosting],
     rows: &RoaringBitmap,
     separator_end: u32,
-) -> Result<HashMap<u32, Vec<(u32, u32)>>> {
-    let mut found = HashMap::new();
+) -> Result<Occurrences> {
+    let mut found = Occurrences {
+        ends: Vec::with_capacity(rows.len() as usize),
+        entries: Vec::new(),
+    };
+    // Both the candidates and the posting rows ascend, segment after segment.
+    let mut wanted = rows.iter().peekable();
     for posting in postings {
         let mut positions = posting
             .positions
             .as_deref()
             .ok_or_else(|| invalid("missing positions"))?;
         let mut posting_rows = posting.rows.iter();
-        let mut current: Option<(u32, Vec<(u32, u32)>)> = None;
+        let mut in_row = false;
+        let mut keep = false;
         let mut ordinal = 0u32;
         while !positions.is_empty() {
             let entry = read_varint(&mut positions)?;
             let separator = read_varint(&mut positions)?;
             if entry & 1 == 1 {
-                if let Some((row, list)) = current.take()
-                    && rows.contains(row)
-                {
-                    found.insert(row, list);
+                if keep {
+                    found.ends.push(found.entries.len());
                 }
                 let row = posting_rows
                     .next()
                     .ok_or_else(|| invalid("positions past the posting"))?;
-                current = Some((row, Vec::new()));
+                keep = wanted.next_if_eq(&row).is_some();
+                in_row = true;
                 ordinal = entry >> 1;
             } else {
+                if !in_row {
+                    return Err(invalid("positions without a row"));
+                }
                 ordinal = ordinal
                     .checked_add(entry >> 1)
                     .filter(|_| entry >> 1 > 0)
@@ -438,21 +461,18 @@ pub(super) fn occurrences(
             if separator >= separator_end {
                 return Err(invalid("separator id out of range"));
             }
-            let (_, list) = current
-                .as_mut()
-                .ok_or_else(|| invalid("positions without a row"))?;
-            list.push((ordinal, separator));
+            if keep {
+                found.entries.push((ordinal, separator));
+            }
         }
-        if let Some((row, list)) = current.take()
-            && rows.contains(row)
-        {
-            found.insert(row, list);
+        if keep {
+            found.ends.push(found.entries.len());
         }
         if posting_rows.next().is_some() {
             return Err(invalid("posting rows without positions"));
         }
     }
-    if rows.iter().any(|row| !found.contains_key(&row)) {
+    if wanted.next().is_some() {
         return Err(invalid("candidate row without positions"));
     }
     Ok(found)

@@ -451,8 +451,8 @@ async fn separators_tell_han_overlap_from_text() {
         let postings = reader.lookup(term.as_bytes(), true).await.unwrap();
         let all: RoaringBitmap = rows.iter().map(|(row, _)| *row).collect();
         let found = reader::occurrences(&postings, &all, u32::MAX).unwrap();
-        for (row, occurrences) in rows {
-            assert_eq!(found[&row], occurrences, "{term} {row}");
+        for (k, (row, occurrences)) in rows.into_iter().enumerate() {
+            assert_eq!(found.row(k), occurrences, "{term} {row}");
         }
     }
 }
