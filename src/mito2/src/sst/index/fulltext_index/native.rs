@@ -74,14 +74,13 @@ impl NativeIndexBuilder {
         budget: usize,
         temp: Arc<TempFileProvider>,
     ) -> Self {
-        let writer = NativeIndexWriter::new(case_sensitive, budget);
         Self {
             batch: String::new(),
             ends: Vec::new(),
             writer: Some(if positions {
-                writer.with_positions()
+                NativeIndexWriter::with_positions(case_sensitive, budget)
             } else {
-                writer
+                NativeIndexWriter::new(case_sensitive, budget)
             }),
             running: None,
             running_bytes: 0,

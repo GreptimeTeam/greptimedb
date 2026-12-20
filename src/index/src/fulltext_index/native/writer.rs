@@ -57,9 +57,8 @@ pub struct NativeIndexWriter {
     directories: Vec<u8>,
 }
 
-/// In-memory terms of the current segment. Without positions the map holds
-/// only bitmaps and `push` runs a loop of its own, so recording positions
-/// costs nothing when it is off.
+/// In-memory terms of the current segment, with a map and a `push` loop per
+/// mode: one shared loop slowed the writer without positions.
 enum Terms {
     Rows(HashMap<Box<str>, RoaringBitmap>),
     Positioned(HashMap<Box<str>, Posting>, Separators),
@@ -166,10 +165,13 @@ impl NativeIndexWriter {
         }
     }
 
-    /// Also records where each term occurs in its rows, for phrase lookups.
-    pub fn with_positions(mut self) -> Self {
-        self.terms = Terms::Positioned(HashMap::new(), Separators::default());
-        self
+    /// Like [`Self::new`], and also records where each term occurs in its
+    /// rows, for phrase lookups.
+    pub fn with_positions(case_sensitive: bool, budget: usize) -> Self {
+        Self {
+            terms: Terms::Positioned(HashMap::new(), Separators::default()),
+            ..Self::new(case_sensitive, budget)
+        }
     }
 
     pub fn memory_usage(&self) -> usize {

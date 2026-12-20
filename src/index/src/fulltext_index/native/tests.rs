@@ -149,13 +149,13 @@ async fn row_budget_counts_positions() {
     let distinct: String = (0..8000).map(|i| format!("w{i:05} ")).collect();
     let mut writer = NativeIndexWriter::new(false, MIN_TERM_BUDGET);
     writer.push(&distinct).unwrap();
-    let mut writer = NativeIndexWriter::new(false, MIN_TERM_BUDGET).with_positions();
+    let mut writer = NativeIndexWriter::with_positions(false, MIN_TERM_BUDGET);
     assert!(matches!(
         writer.push(&distinct),
         Err(Error::RowOverBudget { .. })
     ));
     // Repeats of one word fit after dedup and keep their order.
-    let mut writer = NativeIndexWriter::new(false, MIN_TERM_BUDGET).with_positions();
+    let mut writer = NativeIndexWriter::with_positions(false, MIN_TERM_BUDGET);
     writer.push(&"b c ".repeat(30_000)).unwrap();
     let blob = writer.finish().unwrap();
     let reader = NativeIndexReader::open(&blob, 1).await.unwrap();
@@ -191,11 +191,10 @@ async fn mode_records_case_and_irregular_lowercase() {
 async fn taken_frames_keep_addresses() {
     for positions in [false, true] {
         let new = || {
-            let writer = NativeIndexWriter::new(false, MIN_TERM_BUDGET);
             if positions {
-                writer.with_positions()
+                NativeIndexWriter::with_positions(false, MIN_TERM_BUDGET)
             } else {
-                writer
+                NativeIndexWriter::new(false, MIN_TERM_BUDGET)
             }
         };
         taken_frames_keep_addresses_with(new(), new()).await;
@@ -333,7 +332,7 @@ async fn phrase_matches_like_matches_term() {
         }
         texts.push(text);
     }
-    let mut writer = NativeIndexWriter::new(false, MAX_TERM_BUDGET).with_positions();
+    let mut writer = NativeIndexWriter::with_positions(false, MAX_TERM_BUDGET);
     for (row, text) in texts.iter().enumerate() {
         writer.push(text).unwrap();
         // Frequent words become DIRECT in some segments and packed in others.
@@ -414,7 +413,7 @@ async fn phrase_is_undecided_without_positions() {
 
 #[tokio::test]
 async fn phrase_separator_absent_from_rows() {
-    let mut writer = NativeIndexWriter::new(false, MAX_TERM_BUDGET).with_positions();
+    let mut writer = NativeIndexWriter::with_positions(false, MAX_TERM_BUDGET);
     writer.push("could not").unwrap();
     let blob = writer.finish().unwrap();
     let reader = NativeIndexReader::open(&blob, 1).await.unwrap();
@@ -431,7 +430,7 @@ async fn phrase_separator_absent_from_rows() {
 
 #[tokio::test]
 async fn separators_tell_han_overlap_from_text() {
-    let mut writer = NativeIndexWriter::new(false, MAX_TERM_BUDGET).with_positions();
+    let mut writer = NativeIndexWriter::with_positions(false, MAX_TERM_BUDGET);
     for text in ["中华。华人", "中华人", "abc中文"] {
         writer.push(text).unwrap();
     }
@@ -460,7 +459,7 @@ async fn separators_tell_han_overlap_from_text() {
 
 #[tokio::test]
 async fn find_skips_positions_and_phrase_checks_them() {
-    let mut writer = NativeIndexWriter::new(false, MAX_TERM_BUDGET).with_positions();
+    let mut writer = NativeIndexWriter::with_positions(false, MAX_TERM_BUDGET);
     for _ in 0..DIRECT_MIN_ROWS {
         writer.push("could not").unwrap();
     }
