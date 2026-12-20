@@ -263,8 +263,8 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
         }
 
         // A segment that has the pair of a two-word phrase decides it. Other
-        // segments are checked by positions, or by scanning the rows with all
-        // the words, whichever reads fewer rows.
+        // segments are checked by positions unless that walks more than
+        // `max_walk_rows_per_candidate` word rows per row with all the words.
         let pair = (words.len() == 2).then(|| pair_keys[0]);
         let mut pair_rows: Option<Vec<RoaringBitmap>> = None;
         let mut found = RoaringBitmap::new();
