@@ -1778,6 +1778,9 @@ mod tests {
                 if item == 1 {
                     let rx = rx.lock().unwrap();
                     if in_order {
+                        while num_prepared.load(Ordering::SeqCst) < 2 {
+                            std::thread::yield_now();
+                        }
                         rx.recv_timeout(Duration::from_millis(100)).unwrap_err();
                     } else {
                         rx.recv_timeout(Duration::from_secs(60)).unwrap();
