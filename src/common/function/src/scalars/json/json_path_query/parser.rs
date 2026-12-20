@@ -17,6 +17,7 @@ use arrow::datatypes::Decimal128Type;
 use datafusion_common::{Result, exec_datafusion_err, exec_err};
 use regex::RegexBuilder;
 
+use crate::scalars::json::json_path_query::numeric::{self, Method, Operator};
 use crate::scalars::json::json_path_query::{
     Accessor, Comparison, Expression, Index, Levels, Predicate, QueryPath, Source, Subscript,
 };
@@ -27,11 +28,15 @@ const MAX_NESTING: usize = 16;
 /// Parses SQL/JSON expressions with distinct root, filter and subscript scopes.
 struct Parser<'a> {
     rest: &'a str,
+    in_subscript: bool,
 }
 
 impl QueryPath {
     pub(crate) fn parse(path: &str) -> Result<Self> {
-        let mut parser = Parser { rest: path.trim() };
+        let mut parser = Parser {
+            rest: path.trim(),
+            in_subscript: false,
+        };
         let strict = parser.take("strict");
         if !strict {
             parser.take("lax");
@@ -39,7 +44,7 @@ impl QueryPath {
         let expression = parser
             .expression(0, false)
             .map_err(|e| exec_datafusion_err!("Invalid JSONPath {path:?}: {}", e.message()))?;
-        if !parser.rest.is_empty() || matches!(expression, Expression::Literal(_)) {
+        if !parser.rest.is_empty() {
             return exec_err!("Unsupported JSONPath expression {path:?}");
         }
         Ok(Self { strict, expression })
@@ -99,29 +104,29 @@ impl Parser<'_> {
         let negate = self.take("!");
         let term = if self.take("exists") {
             self.expect("(")?;
-            let path = self.path(depth + 1, current)?;
+            let value = self.arithmetic(depth + 1, current, false)?.into_value()?;
             self.expect(")")?;
-            Predicate::Exists(path)
-        } else if self.take("(") {
+            Predicate::Exists(value)
+        } else if negate {
+            self.expect("(")?;
             let inner = self.expression(depth + 1, current)?.into_predicate()?;
             self.expect(")")?;
-            if self.take("is") {
-                self.expect("unknown")?;
-                Predicate::IsUnknown(Box::new(inner))
-            } else {
-                inner
-            }
-        } else if negate {
-            return exec_err!("expected a parenthesized predicate or exists after '!'");
+            inner
         } else {
-            let left = self.operand(depth, current)?;
-            if self.take("like_regex") {
+            let left = self.arithmetic(depth, current, false)?;
+            if matches!(left, Expression::Predicate(_)) {
+                if !self.take("is") {
+                    return Ok(left);
+                }
+                self.expect("unknown")?;
+                Predicate::IsUnknown(Box::new(left.into_predicate()?))
+            } else if self.take("like_regex") {
                 Predicate::Regex(left, self.regex()?)
             } else if let Some(op) = self.comparison()? {
-                let right = self.operand(depth, current)?;
+                let right = self.arithmetic(depth, current, false)?.into_value()?;
                 if matches!(op, Comparison::StartsWith)
-                    && let Expression::Path(_, steps) = &right
-                    && !steps.is_empty()
+                    && !matches!(&right, Expression::Literal(_))
+                    && !matches!(&right, Expression::Path(Source::Variable(_), steps) if steps.is_empty())
                 {
                     return exec_err!("expected a bare variable after starts with");
                 }
@@ -187,57 +192,118 @@ impl Parser<'_> {
         .find_map(|(token, op)| self.take(token).then_some(op)))
     }
 
+    // Each precedence level builds one flat, left-associative chain. Only
+    // multiplication/division/remainder bind more tightly than addition.
+    fn arithmetic(&mut self, depth: usize, current: bool, product: bool) -> Result<Expression> {
+        let next = |parser: &mut Self| {
+            if product {
+                parser.operand(depth, current)
+            } else {
+                parser.arithmetic(depth, current, true)
+            }
+        };
+        let first = next(self)?;
+        let mut rest = Vec::new();
+        loop {
+            let op = match (product, self.rest.as_bytes().first()) {
+                (false, Some(b'+')) => Operator::Add,
+                (false, Some(b'-')) => Operator::Subtract,
+                (true, Some(b'*')) => Operator::Multiply,
+                (true, Some(b'/')) => Operator::Divide,
+                (true, Some(b'%')) => Operator::Remainder,
+                _ => break,
+            };
+            self.rest = self.rest[1..].trim_start();
+            rest.push((op, next(self)?.into_value()?));
+        }
+        if rest.is_empty() {
+            Ok(first)
+        } else {
+            Ok(Expression::Arithmetic(Box::new(first.into_value()?), rest))
+        }
+    }
+
     fn operand(&mut self, depth: usize, current: bool) -> Result<Expression> {
-        if self.rest.starts_with(['$', '@']) {
-            return self.path(depth, current);
-        }
-        if self.rest.starts_with('"') {
-            return Ok(Expression::Literal(
-                jsonb::Value::from(self.string()?).to_vec().into(),
-            ));
-        }
-        jsonb::parse_owned_jsonb_standard_mode(self.scalar_token().as_bytes())
-            .map(Expression::Literal)
-            .map_err(|_| exec_datafusion_err!("expected a path or JSON scalar"))
-    }
-
-    fn scalar_token(&mut self) -> &str {
-        let end = self
-            .rest
-            .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '-' | '+'))
-            .unwrap_or(self.rest.len());
-        let (literal, rest) = self.rest.split_at(end);
-        self.rest = rest.trim_start();
-        literal
-    }
-
-    fn path(&mut self, depth: usize, current: bool) -> Result<Expression> {
         if depth > MAX_NESTING {
             return exec_err!("JSONPath nesting exceeds {MAX_NESTING}");
         }
-        let source = if let Some(rest) = self.rest.strip_prefix('$') {
+        if self.rest.starts_with(['+', '-']) {
+            let negative = self.take("-");
+            if !negative {
+                self.expect("+")?;
+            }
+            let operand = self.operand(depth + 1, current)?.into_value()?;
+            return Ok(Expression::Unary {
+                negative,
+                operand: Box::new(operand),
+            });
+        }
+        let base = if let Some(rest) = self.rest.strip_prefix('$') {
             self.rest = rest;
             if rest.starts_with('"') || rest.starts_with(is_identifier_char) {
-                Source::Variable(self.name()?)
+                Expression::Path(Source::Variable(self.name()?), Vec::new())
             } else {
                 self.rest = rest.trim_start();
-                Source::Root
+                Expression::Path(Source::Root, Vec::new())
             }
         } else if current && self.take("@") {
-            Source::Current
+            Expression::Path(Source::Current, Vec::new())
+        } else if self.in_subscript && self.take("last") {
+            Expression::Last
+        } else if self.take("(") {
+            let inner = self.expression(depth + 1, current)?;
+            self.expect(")")?;
+            inner
+        } else if self.rest.starts_with('"') {
+            Expression::Literal(jsonb::Value::from(self.string()?).to_vec().into())
+        } else if self.rest.starts_with(['t', 'f', 'n']) {
+            let end = self
+                .rest
+                .find(|c| !is_identifier_char(c))
+                .unwrap_or(self.rest.len());
+            let (text, rest) = self.rest.split_at(end);
+            self.rest = rest.trim_start();
+            Expression::Literal(
+                jsonb::parse_owned_jsonb_standard_mode(text.as_bytes())
+                    .map_err(|_| exec_datafusion_err!("expected a path or JSON scalar"))?,
+            )
+        } else if self
+            .rest
+            .starts_with(|c: char| c.is_ascii_digit() || c == '.')
+        {
+            let token = self.number_token();
+            Expression::Literal(
+                numeric::literal(token)
+                    .ok_or_else(|| exec_datafusion_err!("invalid numeric literal"))?,
+            )
         } else {
-            return exec_err!("expected a path");
+            return exec_err!("expected a path or JSON scalar");
         };
+        self.accessors(base, depth, current)
+    }
+
+    fn accessors(&mut self, base: Expression, depth: usize, current: bool) -> Result<Expression> {
         let mut steps = Vec::new();
         loop {
             let step = if self.take(".**") {
                 Accessor::Descendants(self.levels()?)
             } else if self.take(".") {
-                Accessor::Member(if self.take("*") {
-                    None
+                if self.take("*") {
+                    Accessor::Member(None)
                 } else {
-                    Some(self.name()?)
-                })
+                    if self.rest.starts_with(|c: char| c.is_ascii_digit()) {
+                        return exec_err!("member names beginning with a digit must be quoted");
+                    }
+                    let quoted = self.rest.starts_with('"');
+                    let name = self.name()?;
+                    if !quoted && self.take("(") {
+                        let method = self.method(&name)?;
+                        self.expect(")")?;
+                        Accessor::Method(method)
+                    } else {
+                        Accessor::Member(Some(name))
+                    }
+                }
             } else if self.take("[") {
                 if self.rest.is_empty() {
                     return exec_err!("unterminated subscript");
@@ -259,7 +325,61 @@ impl Parser<'_> {
             };
             steps.push(step);
         }
-        Ok(Expression::Path(source, steps))
+        if steps.is_empty() {
+            return Ok(base);
+        }
+        match base {
+            Expression::Path(source, mut previous) => {
+                previous.extend(steps);
+                Ok(Expression::Path(source, previous))
+            }
+            other => Ok(Expression::Path(Source::Computed(Box::new(other)), steps)),
+        }
+    }
+
+    fn method(&mut self, name: &str) -> Result<Method> {
+        Ok(match name.to_ascii_lowercase().as_str() {
+            "type" => Method::Type,
+            "size" => Method::Size,
+            "floor" => Method::Floor,
+            "ceiling" => Method::Ceiling,
+            "abs" => Method::Abs,
+            "double" => Method::Double,
+            "integer" => Method::Integer,
+            "bigint" => Method::Bigint,
+            "number" => Method::Number,
+            "decimal" if self.rest.starts_with(')') => Method::Number,
+            "decimal" => {
+                let precision = self.integer()?;
+                let scale = if self.take(",") { self.integer()? } else { 0 };
+                if !(1..=28).contains(&precision) || !(0..=precision).contains(&scale) {
+                    return exec_err!("decimal requires 0 <= scale <= precision <= 28");
+                }
+                Method::Decimal {
+                    precision: precision as u32,
+                    scale: scale as u32,
+                }
+            }
+            _ => return exec_err!("unsupported item method {name:?}"),
+        })
+    }
+
+    // A sign belongs to the number only immediately after an exponent marker.
+    fn number_token(&mut self) -> &str {
+        let digits = |c: char| c.is_ascii_digit();
+        let mut rest = self.rest.trim_start_matches(digits);
+        if let Some(fraction) = rest.strip_prefix('.') {
+            rest = fraction.trim_start_matches(digits);
+        }
+        if let Some(exponent) = rest.strip_prefix(['e', 'E']) {
+            rest = exponent
+                .strip_prefix(['+', '-'])
+                .unwrap_or(exponent)
+                .trim_start_matches(digits);
+        }
+        let token = &self.rest[..self.rest.len() - rest.len()];
+        self.rest = rest.trim_start();
+        token
     }
 
     fn subscripts(&mut self, depth: usize, current: bool) -> Result<Vec<Subscript>> {
@@ -279,21 +399,19 @@ impl Parser<'_> {
     }
 
     fn index(&mut self, depth: usize, current: bool) -> Result<Index> {
-        if self.take("last") {
-            let offset = if self.take("-") {
-                -i64::from(self.integer()?)
-            } else if self.take("+") {
-                i64::from(self.integer()?)
-            } else {
-                0
-            };
-            Ok(Index::Last(offset))
-        } else if self.rest.starts_with(['$', '@']) {
-            self.path(depth + 1, current).map(Index::Path)
-        } else {
-            // Bound the mantissa and exponent before Arrow's fixed-width decimal
-            // arithmetic. Scale zero truncates without first rounding through f64.
-            let token = self.scalar_token();
+        // Keep constant positions exact and precomputed, even for long fractions.
+        let start = self.rest;
+        self.rest = start.strip_prefix(['-', '+']).unwrap_or(start);
+        let unsigned = self.number_token();
+        let len = unsigned.len() + usize::from(start.starts_with(['-', '+']));
+        if len > 0
+            && (self.rest.starts_with([',', ']'])
+                || self
+                    .rest
+                    .get(..2)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("to")))
+        {
+            let token = &start[..len];
             let (mantissa, exponent) = token.split_once(['e', 'E']).unwrap_or((token, "0"));
             if mantissa.len() > 38 || !matches!(exponent.parse::<i32>(), Ok(-38..=38)) {
                 return exec_err!("numeric subscript exceeds decimal precision");
@@ -304,8 +422,13 @@ impl Parser<'_> {
                 .ok_or_else(|| {
                     exec_datafusion_err!("expected a numeric subscript in integer range")
                 })?;
-            Ok(Index::Position(position))
+            return Ok(Index::Position(position));
         }
+        self.rest = start;
+        let outer = std::mem::replace(&mut self.in_subscript, true);
+        let expr = self.arithmetic(depth + 1, current, false)?.into_value()?;
+        self.in_subscript = outer;
+        Ok(Index::Computed(expr))
     }
 
     fn integer(&mut self) -> Result<i32> {
@@ -374,6 +497,13 @@ fn is_identifier_char(c: char) -> bool {
 }
 
 impl Expression {
+    fn into_value(self) -> Result<Self> {
+        if matches!(self, Self::Predicate(_)) {
+            return exec_err!("expected a value expression");
+        }
+        Ok(self)
+    }
+
     fn into_predicate(self) -> Result<Predicate> {
         match self {
             Self::Predicate(predicate) => Ok(*predicate),

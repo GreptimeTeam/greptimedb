@@ -16,7 +16,8 @@ use jsonb::core::JsonbItemType;
 use jsonb::{OwnedJsonb, RawJsonb};
 
 use crate::scalars::json::json_path_query::{
-    Comparison, EvalResult, Evaluation, Expression, PathError, Predicate, Scope,
+    Accessor, Comparison, EvalResult, Evaluation, Expression, PathError, Predicate, Scope, Source,
+    numeric,
 };
 
 // None is SQL/JSON unknown. Only a top-level predicate materializes it as JSON null.
@@ -26,9 +27,9 @@ impl Evaluation<'_> {
     pub(crate) fn test(&mut self, predicate: &Predicate, scope: Scope<'_>) -> EvalResult<Truth> {
         self.charge(1)?;
         match self.test_inner(predicate, scope) {
-            // Strict structural errors inside a predicate are unknown at that predicate,
-            // not errors in the enclosing path. Invalid parameters and data still fail.
-            Err(PathError::Structural { .. }) => Ok(None),
+            // Structural and numeric errors are unknown at the innermost predicate.
+            // Invalid parameters, evaluation limits and corrupt data still fail.
+            Err(PathError::Structural { .. } | PathError::Numeric { .. }) => Ok(None),
             result => result,
         }
     }
@@ -49,7 +50,7 @@ impl Evaluation<'_> {
             }
             Predicate::Not(inner) => Ok(self.test(inner, scope)?.map(|value| !value)),
             Predicate::IsUnknown(inner) => Ok(Some(self.test(inner, scope)?.is_none())),
-            Predicate::Exists(expr) => Ok(Some(!self.evaluate(expr, scope)?.is_empty())),
+            Predicate::Exists(expr) => self.exists(expr, scope).map(Some),
             Predicate::Regex(expr, pattern) => {
                 let values = self.operands(expr, scope)?;
                 self.any_match(
@@ -75,7 +76,110 @@ impl Evaluation<'_> {
         }
     }
 
-    fn operands(&mut self, expr: &Expression, scope: Scope<'_>) -> EvalResult<Vec<OwnedJsonb>> {
+    /// Lax existence stops at the first complete match. A later conversion
+    /// failure must not turn a successful probe into unknown. Strict probes,
+    /// query_first and ordinary operands still evaluate the whole sequence.
+    pub(crate) fn exists(&mut self, expr: &Expression, scope: Scope<'_>) -> EvalResult<bool> {
+        if self.strict {
+            return Ok(!self.evaluate(expr, scope)?.is_empty());
+        }
+        let Expression::Path(source, steps) = expr else {
+            if let Expression::Unary { operand, .. } = expr {
+                // A terminal unary sign only needs to find a numeric item.
+                for item in self.operands(operand, scope)? {
+                    if item.as_raw().is_number()? {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
+            return Ok(!self.evaluate(expr, scope)?.is_empty());
+        };
+        match source {
+            Source::Root => self.probe(self.root.to_owned(), steps, scope),
+            Source::Current => self.probe(scope.current.to_owned(), steps, scope),
+            Source::Variable(name) => self.probe(self.variable(name)?, steps, scope),
+            Source::Computed(inner) => {
+                if let Expression::Unary { negative, operand } = inner.as_ref() {
+                    for mut item in self.operands(operand, scope)? {
+                        numeric::sign(&mut item, *negative)?;
+                        if self.probe(item, steps, scope)? {
+                            return Ok(true);
+                        }
+                    }
+                } else {
+                    for item in self.evaluate(inner, scope)? {
+                        if self.probe(item, steps, scope)? {
+                            return Ok(true);
+                        }
+                    }
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    fn probe(
+        &mut self,
+        root: OwnedJsonb,
+        steps: &[Accessor],
+        scope: Scope<'_>,
+    ) -> EvalResult<bool> {
+        self.charge(1 + root.len() / 64)?;
+        root.as_raw().jsonb_item_type()?;
+        // Each branch follows its remaining steps before visiting siblings. An
+        // implicit unwrap retries the same step exactly once, even on nested arrays.
+        enum State {
+            Start,
+            Unwrapped,
+            Subscript(usize),
+        }
+        let mut pending = vec![(root, steps, State::Start)];
+        let mut next = Vec::new();
+        while let Some((item, steps, state)) = pending.pop() {
+            let Some((step, rest)) = steps.split_first() else {
+                return Ok(true);
+            };
+            if matches!(state, State::Start)
+                && step.unwraps_array()
+                && let Some(values) = item.as_raw().array_values()?
+            {
+                pending.extend(
+                    values
+                        .into_iter()
+                        .rev()
+                        .map(|v| (v, steps, State::Unwrapped)),
+                );
+                continue;
+            }
+            if let Accessor::Array(Some(indices)) = step
+                && indices.len() > 1
+            {
+                // Delay the next bound: it may itself fail (e.g. $[0, 1/0]).
+                let i = if let State::Subscript(i) = state {
+                    i
+                } else {
+                    0
+                };
+                self.charge(1 + item.len() / 64)?;
+                self.array(Some(&indices[i..=i]), item.as_raw(), scope, &mut next)?;
+                if i + 1 < indices.len() {
+                    pending.push((item, steps, State::Subscript(i + 1)));
+                }
+            } else {
+                self.apply_one(step, item.as_raw(), scope, &mut next)?;
+            }
+            pending.extend(next.drain(..).rev().map(|v| (v, rest, State::Start)));
+        }
+        Ok(false)
+    }
+
+    /// Comparisons and arithmetic both unwrap operands one level in lax mode.
+    pub(crate) fn operands(
+        &mut self,
+        expr: &Expression,
+        scope: Scope<'_>,
+    ) -> EvalResult<Vec<OwnedJsonb>> {
         let items = self.evaluate(expr, scope)?;
         if self.strict {
             return Ok(items);

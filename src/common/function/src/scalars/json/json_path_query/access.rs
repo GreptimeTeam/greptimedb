@@ -64,9 +64,13 @@ impl Evaluation<'_> {
         let mut values = None;
         for subscript in indices {
             self.charge(1)?;
-            let start = self.resolve(&subscript.start, size, scope)?;
+            let bounds = Scope {
+                last: Some(size - 1),
+                ..scope
+            };
+            let start = self.resolve(&subscript.start, bounds)?;
             let end = match &subscript.end {
-                Some(end) => self.resolve(end, size, scope)?,
+                Some(end) => self.resolve(end, bounds)?,
                 None => start,
             };
             if self.strict && !scope.descended && (start < 0 || end >= size || start > end) {
@@ -104,17 +108,10 @@ impl Evaluation<'_> {
         Ok(())
     }
 
-    fn resolve(&mut self, index: &Index, size: i64, scope: Scope<'_>) -> EvalResult<i64> {
+    fn resolve(&mut self, index: &Index, scope: Scope<'_>) -> EvalResult<i64> {
         match index {
             Index::Position(i) => Ok(i64::from(*i)),
-            Index::Last(offset) => match i32::try_from(size - 1 + offset) {
-                Ok(i) => Ok(i64::from(i)),
-                Err(_) => StructuralSnafu {
-                    reason: "array subscript is out of integer range",
-                }
-                .fail(),
-            },
-            Index::Path(expr) => {
+            Index::Computed(expr) => {
                 let values = self.evaluate(expr, scope)?;
                 if let [value] = values.as_slice()
                     && let Some(n) = value.as_raw().as_number()?.and_then(Index::position)
