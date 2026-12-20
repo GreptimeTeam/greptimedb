@@ -1778,7 +1778,9 @@ mod tests {
                 if item == 1 {
                     let rx = rx.lock().unwrap();
                     if in_order {
+                        let start = std::time::Instant::now();
                         while num_prepared.load(Ordering::SeqCst) < 2 {
+                            assert!(start.elapsed() < Duration::from_secs(60));
                             std::thread::yield_now();
                         }
                         rx.recv_timeout(Duration::from_millis(100)).unwrap_err();
@@ -1910,7 +1912,7 @@ mod tests {
         let first = push_value(&mut ctx, Via::Wal, &[0], Some(1.0));
         // The row at 0 is the last one, and the memtable has started another chunk by then.
         let timestamps = (0..20_000).rev().collect::<Vec<_>>();
-        let slow = push_value(&mut ctx, Via::Wal, &timestamps, Some(2.0));
+        let slow = push_value(&mut ctx, Via::SkipWal, &timestamps, Some(2.0));
         let last = push_value(&mut ctx, Via::Wal, &[0], None);
         // No time partition can hold the last timestamp, so the memtable must not get the row at 0.
         let failed = push_value(&mut ctx, Via::Bulk, &[0, i64::MAX], Some(3.0));
@@ -1945,10 +1947,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_failed_mutation_leaves_the_others_of_its_group() {
-        // `k0` is a string, and the time index must not be null.
+        // `k0` is a string, the time index must not be null, and `v0` is an integer.
         for (column, value) in [
             (0, crate::test_util::ts_ms_value(0)),
             (2, api::v1::Value::default()),
+            (3, crate::test_util::ts_ms_value(0)),
         ] {
             let mut ctx = new_write_ctx(&new_last_non_null_region());
             let waiters =

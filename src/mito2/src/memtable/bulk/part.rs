@@ -807,7 +807,7 @@ impl BulkPartConverter {
 
         // Pushes other columns.
         self.value_builder
-            .push(timestamp, kv.sequence(), kv.op_type() as u8, kv.fields());
+            .push(timestamp, kv.sequence(), kv.op_type() as u8, kv.fields())?;
 
         // Updates statistics
         self.min_ts = self.min_ts.min(ts);

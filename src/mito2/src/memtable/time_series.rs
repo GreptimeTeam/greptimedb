@@ -44,7 +44,8 @@ use store_api::storage::{ColumnId, SequenceNumber, SequenceRange};
 use table::predicate::Predicate;
 
 use crate::error::{
-    self, ComputeArrowSnafu, ConvertVectorSnafu, EncodeSnafu, PrimaryKeyLengthMismatchSnafu, Result,
+    self, ComputeArrowSnafu, ConvertVectorSnafu, DataTypeMismatchSnafu, EncodeSnafu,
+    PrimaryKeyLengthMismatchSnafu, Result,
 };
 use crate::flush::WriteBufferManagerRef;
 use crate::memtable::builder::FieldBuilder;
@@ -888,7 +889,9 @@ impl Series {
             let region_metadata = self.region_metadata.clone();
             self.freeze(&region_metadata);
         }
-        self.active.push(ts, sequence, op_type as u8, values)
+        self.active
+            .push(ts, sequence, op_type as u8, values)
+            .unwrap_or_else(|e| panic!("Failed to push field value: {e:?}"))
     }
 
     fn update_pk_cache(&mut self, pk_values: Vec<Value>) {
@@ -1011,14 +1014,14 @@ impl ValueBuilder {
     /// We don't need primary keys since they've already be encoded.
     /// Returns the size of field values.
     ///
-    /// In this method, we don't check the data type of the value, because it is already checked in the caller.
+    /// The builder must not be used after it returns an error, as its columns then differ in length.
     pub(crate) fn push<'a>(
         &mut self,
         ts: ValueRef,
         sequence: u64,
         op_type: u8,
         fields: impl Iterator<Item = ValueRef<'a>>,
-    ) -> usize {
+    ) -> Result<usize> {
         #[cfg(debug_assertions)]
         let fields = {
             let field_vec = fields.collect::<Vec<_>>();
@@ -1036,9 +1039,7 @@ impl ValueBuilder {
             size += field_value.data_size();
             if !field_value.is_null() || self.fields[idx].is_some() {
                 if let Some(field) = self.fields[idx].as_mut() {
-                    field
-                        .push(field_value)
-                        .unwrap_or_else(|e| panic!("Failed to push field value: {e:?}"));
+                    field.push(field_value).context(DataTypeMismatchSnafu)?;
                 } else {
                     let mut mutable_vector = FieldBuilder::create(
                         &self.field_schemas[idx],
@@ -1047,14 +1048,14 @@ impl ValueBuilder {
                     mutable_vector.push_nulls(num_rows - 1);
                     mutable_vector
                         .push(field_value)
-                        .unwrap_or_else(|e| panic!("unexpected field value: {e:?}"));
+                        .context(DataTypeMismatchSnafu)?;
                     self.fields[idx] = Some(mutable_vector);
                     MEMTABLE_ACTIVE_FIELD_BUILDER_COUNT.inc();
                 }
             }
         }
 
-        size
+        Ok(size)
     }
 
     /// Checks if current value builder have sufficient space to accommodate `fields`.
