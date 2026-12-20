@@ -33,8 +33,8 @@ use crate::fulltext_index::native::{
 
 /// Rows of the words of a phrase that positions are checked against per
 /// candidate row at most. Checking walks every occurrence of the words, so
-/// with rarer candidates scanning their text is cheaper. On log lines a
-/// walked row cost about 1/100 of a scanned row.
+/// with rarer candidates scanning their text is cheaper. 64 is a rough bound,
+/// not tuned: 16 and 64 measured the same on the phrase benchmark.
 const MAX_WALK_ROWS_PER_CANDIDATE: u64 = 64;
 
 /// Looks up terms in a native postings blob.
