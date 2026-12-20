@@ -13,18 +13,21 @@
 // limitations under the License.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::ops::Range;
 
 use bytes::Bytes;
 use common_base::range_read::RangeReader;
+use common_base::term_token::tokenize;
 use fst::{IntoStreamer, Map, Streamer};
 use roaring::RoaringBitmap;
 use snafu::ResultExt;
 
 use crate::fulltext_index::error::{DecodeNativeDirectorySnafu, IoSnafu, Result};
 use crate::fulltext_index::native::{
-    DIRECT, FOOTER_ADDRESS_BYTES, FOOTER_READ_BYTES, FORMAT_VERSION, MAX_FRAME_BYTES, MODE_LOWERED,
-    MODE_LOWERED_REGULAR, MODE_SENSITIVE, frame_content, frame_range, invalid, read_u32, read_u64,
-    read_varint, take,
+    DIRECT, FOOTER_ADDRESS_BYTES, FOOTER_READ_BYTES, FORMAT_VERSION, FORMAT_VERSION_POSITIONS,
+    MAX_FRAME_BYTES, MODE_LOWERED, MODE_LOWERED_REGULAR, MODE_SENSITIVE, SEPARATOR_FIRST_ID,
+    frame_content, frame_range, invalid, read_u32, read_u64, read_varint, take,
 };
 
 /// Looks up terms in a native postings blob.
@@ -36,6 +39,21 @@ pub struct NativeIndexReader<'a, R> {
     case_sensitive: bool,
     regular: bool,
     pub(super) directories: Vec<Map<Bytes>>,
+    /// `None` for blobs written without positions.
+    pub(super) positions: Option<PositionIndex>,
+}
+
+pub(super) struct PositionIndex {
+    /// Positions FST of each segment, aligned with `directories`.
+    pub(super) directories: Vec<Map<Bytes>>,
+    pub(super) separator_ids: HashMap<Bytes, u32>,
+    has_unknown: bool,
+}
+
+/// Rows of a term in one segment, and their positions if the blob has them.
+pub(super) struct SegmentPosting {
+    rows: RoaringBitmap,
+    positions: Option<Bytes>,
 }
 
 impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
@@ -63,9 +81,11 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             read_exact(source, range.clone()).await?
         };
         let mut content = frame_content(&footer)?;
-        if take(&mut content, 1)?[0] != FORMAT_VERSION {
-            return Err(invalid("unknown format version"));
-        }
+        let with_positions = match take(&mut content, 1)?[0] {
+            FORMAT_VERSION => false,
+            FORMAT_VERSION_POSITIONS => true,
+            _ => return Err(invalid("unknown format version")),
+        };
         let written_rows = read_u32(&mut content)?;
         if written_rows as usize != rows {
             return Err(invalid("row count mismatch"));
@@ -76,12 +96,40 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             MODE_LOWERED_REGULAR => (false, true),
             _ => return Err(invalid("unknown mode")),
         };
+        let mut positions = None;
+        if with_positions {
+            let has_unknown = match take(&mut content, 1)?[0] {
+                0 => false,
+                1 => true,
+                _ => return Err(invalid("unknown separator flag")),
+            };
+            let count = read_u32(&mut content)?;
+            let mut separator_ids = HashMap::new();
+            for id in (0..count).map(|i| i.checked_add(SEPARATOR_FIRST_ID)) {
+                let id = id.ok_or_else(|| invalid("too many separators"))?;
+                let len = take(&mut content, 1)?[0] as usize;
+                let separator = footer.slice_ref(take(&mut content, len)?);
+                if separator_ids.insert(separator, id).is_some() {
+                    return Err(invalid("duplicate separator"));
+                }
+            }
+            positions = Some(PositionIndex {
+                directories: Vec::new(),
+                separator_ids,
+                has_unknown,
+            });
+        }
+        let read_fst = |content: &mut &[u8]| -> Result<Map<Bytes>> {
+            let len = read_u32(content)? as usize;
+            let bytes = take(content, len)?;
+            Map::new(footer.slice_ref(bytes)).context(DecodeNativeDirectorySnafu)
+        };
         let mut directories = Vec::new();
         while !content.is_empty() {
-            let len = read_u32(&mut content)? as usize;
-            let bytes = take(&mut content, len)?;
-            directories
-                .push(Map::new(footer.slice_ref(bytes)).context(DecodeNativeDirectorySnafu)?);
+            directories.push(read_fst(&mut content)?);
+            if let Some(positions) = &mut positions {
+                positions.directories.push(read_fst(&mut content)?);
+            }
         }
         Ok(Self {
             source,
@@ -90,7 +138,13 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             case_sensitive,
             regular,
             directories,
+            positions,
         })
+    }
+
+    /// Whether the blob records where terms occur in their rows.
+    pub fn has_positions(&self) -> bool {
+        self.positions.is_some()
     }
 
     /// Whether terms were indexed without lowercasing.
@@ -107,43 +161,156 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
 
     /// Returns the rows that contain `term` as a token.
     pub async fn find(&self, term: impl AsRef<[u8]>) -> Result<RoaringBitmap> {
-        let term = term.as_ref();
         let mut rows = RoaringBitmap::new();
-        for directory in &self.directories {
+        for posting in self.lookup(term.as_ref(), false).await? {
+            rows |= posting.rows;
+        }
+        Ok(rows)
+    }
+
+    /// Returns the rows that contain `phrase`, or `None` if the blob can't tell
+    /// them apart from rows that only contain its words.
+    ///
+    /// `phrase` is matched the way `matches_term` matches it against the indexed
+    /// text, so it must be lowercased if the terms were. Only ASCII phrases that
+    /// start and end with an alphanumeric are decided; for others the caller has
+    /// to check the rows of [`Self::find`] itself.
+    pub async fn phrase(&self, phrase: &str) -> Result<Option<RoaringBitmap>> {
+        let Some(index) = &self.positions else {
+            return Ok(None);
+        };
+        let alphanumeric = |c: Option<u8>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+        if !phrase.is_ascii()
+            || !alphanumeric(phrase.bytes().next())
+            || !alphanumeric(phrase.bytes().last())
+        {
+            return Ok(None);
+        }
+        let words = tokenize(phrase);
+        let mut separators = Vec::with_capacity(words.len() - 1);
+        for pair in words.windows(2) {
+            let start = pair[0].as_ptr() as usize - phrase.as_ptr() as usize + pair[0].len();
+            let end = pair[1].as_ptr() as usize - phrase.as_ptr() as usize;
+            match index.separator_ids.get(phrase[start..end].as_bytes()) {
+                Some(&id) => separators.push(id),
+                // A separator that was dropped may be this one.
+                None if index.has_unknown => return Ok(None),
+                // No row has this separator.
+                None => return Ok(Some(RoaringBitmap::new())),
+            }
+        }
+
+        let mut postings = Vec::with_capacity(words.len());
+        let mut candidates: Option<RoaringBitmap> = None;
+        for word in &words {
+            let word_postings = self.lookup(word.as_bytes(), true).await?;
+            let mut rows = RoaringBitmap::new();
+            for posting in &word_postings {
+                rows |= &posting.rows;
+            }
+            let rows = match candidates {
+                Some(candidates) => candidates & rows,
+                None => rows,
+            };
+            if rows.is_empty() {
+                return Ok(Some(rows));
+            }
+            candidates = Some(rows);
+            postings.push(word_postings);
+        }
+        let candidates = candidates.unwrap_or_default();
+        if words.len() == 1 {
+            return Ok(Some(candidates));
+        }
+
+        let separator_end = SEPARATOR_FIRST_ID + index.separator_ids.len() as u32;
+        let occurrences = postings
+            .iter()
+            .map(|word_postings| occurrences(word_postings, &candidates, separator_end))
+            .collect::<Result<Vec<_>>>()?;
+        let mut rows = RoaringBitmap::new();
+        for row in &candidates {
+            let at = |word: usize| &occurrences[word][&row];
+            let matched = at(0).iter().any(|&(start, separator)| {
+                separator == separators[0]
+                    && (1..words.len()).all(|i| {
+                        let Some(ordinal) = start.checked_add(i as u32) else {
+                            return false;
+                        };
+                        at(i)
+                            .binary_search_by_key(&ordinal, |&(ordinal, _)| ordinal)
+                            .is_ok_and(|found| {
+                                i + 1 == words.len() || at(i)[found].1 == separators[i]
+                            })
+                    })
+            });
+            if matched {
+                rows.insert(row);
+            }
+        }
+        Ok(Some(rows))
+    }
+
+    /// Returns the postings of `term` in each segment that has it, with their
+    /// positions if `with_positions`.
+    pub(super) async fn lookup(&self, term: &[u8], with_positions: bool) -> Result<Vec<SegmentPosting>> {
+        let positions = self.positions.as_ref().filter(|_| with_positions);
+        let mut postings = Vec::new();
+        for (segment, directory) in self.directories.iter().enumerate() {
             // A block is keyed by its last term, so the first key at or after
             // `term` names the only frame that can hold it.
             let mut stream = directory.range().ge(term).into_stream();
             let Some((key, address)) = stream.next() else {
                 continue;
             };
-            if address & DIRECT != 0 {
-                if key == term {
-                    let frame = self.read_frame(address).await?;
-                    rows |= RoaringBitmap::deserialize_from(frame.as_ref()).context(IoSnafu)?;
+            let posting = if address & DIRECT != 0 {
+                if key != term {
+                    continue;
                 }
-                continue;
+                let frame = self.read_frame(address).await?;
+                let rows = RoaringBitmap::deserialize_from(frame.as_ref()).context(IoSnafu)?;
+                let positions = match positions {
+                    Some(index) => {
+                        let address = index.directories[segment]
+                            .get(term)
+                            .ok_or_else(|| invalid("missing positions"))?;
+                        Some(decompress(&self.read_frame(address).await?)?.into())
+                    }
+                    None => None,
+                };
+                SegmentPosting { rows, positions }
+            } else {
+                match self.find_in_block(address, term, positions.is_some()).await? {
+                    Some(posting) => posting,
+                    None => continue,
+                }
+            };
+            if posting.rows.max().is_some_and(|row| row >= self.rows) {
+                return Err(invalid("row id out of range"));
             }
-            self.find_in_block(address, term, &mut rows).await?;
+            postings.push(posting);
         }
-        if rows.max().is_some_and(|row| row >= self.rows) {
-            return Err(invalid("row id out of range"));
-        }
-        Ok(rows)
+        Ok(postings)
     }
 
     async fn find_in_block(
         &self,
         header: u64,
         term: &[u8],
-        rows: &mut RoaringBitmap,
-    ) -> Result<()> {
+        with_positions: bool,
+    ) -> Result<Option<SegmentPosting>> {
         let header = self.read_frame(header).await?;
         let mut header = header.as_ref();
         let postings = read_u64(&mut header)?;
+        let positions = match self.positions {
+            Some(_) => Some(read_u64(&mut header)?),
+            None => None,
+        };
         let keys = decompress(header)?;
         let mut keys = keys.as_slice();
         let mut key = Vec::new();
         let mut start = 0usize;
+        let mut positions_start = 0usize;
         while !keys.is_empty() {
             let shared = read_varint(&mut keys)? as usize;
             let suffix = read_varint(&mut keys)? as usize;
@@ -152,17 +319,20 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             }
             key.truncate(shared);
             key.extend_from_slice(take(&mut keys, suffix)?);
-            let end = start
-                .checked_add(read_varint(&mut keys)? as usize)
-                .ok_or_else(|| invalid("postings offset overflows"))?;
+            let range = advance(&mut start, read_varint(&mut keys)?)?;
+            let positions_range = match positions {
+                Some(_) => Some(advance(&mut positions_start, read_varint(&mut keys)?)?),
+                None => None,
+            };
             match key.as_slice().cmp(term) {
-                Ordering::Less => start = end,
-                Ordering::Greater => return Ok(()),
+                Ordering::Less => {}
+                Ordering::Greater => return Ok(None),
                 Ordering::Equal => {
                     let postings = decompress(&self.read_frame(postings).await?)?;
                     let mut deltas = postings
-                        .get(start..end)
+                        .get(range)
                         .ok_or_else(|| invalid("postings out of range"))?;
+                    let mut rows = RoaringBitmap::new();
                     let mut row = 0u32;
                     while !deltas.is_empty() {
                         row = row
@@ -170,11 +340,21 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
                             .ok_or_else(|| invalid("row id overflows"))?;
                         rows.insert(row);
                     }
-                    return Ok(());
+                    let positions = match (positions, positions_range) {
+                        (Some(address), Some(range)) if with_positions => {
+                            let frame = Bytes::from(decompress(&self.read_frame(address).await?)?);
+                            if range.end > frame.len() {
+                                return Err(invalid("positions out of range"));
+                            }
+                            Some(frame.slice(range))
+                        }
+                        _ => None,
+                    };
+                    return Ok(Some(SegmentPosting { rows, positions }));
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Reads and verifies a frame, returning its content.
@@ -192,6 +372,76 @@ async fn read_exact(source: &impl RangeReader, range: std::ops::Range<u64>) -> R
         return Err(invalid("short read"));
     }
     Ok(bytes)
+}
+
+/// Returns the range of the next `len` bytes after `start`, and moves `start`
+/// past them.
+fn advance(start: &mut usize, len: u32) -> Result<Range<usize>> {
+    let end = start
+        .checked_add(len as usize)
+        .ok_or_else(|| invalid("offset overflows"))?;
+    let range = *start..end;
+    *start = end;
+    Ok(range)
+}
+
+/// Decodes the `(ordinal, separator id)` occurrences of a term in each row of
+/// `rows`, in ordinal order.
+pub(super) fn occurrences(
+    postings: &[SegmentPosting],
+    rows: &RoaringBitmap,
+    separator_end: u32,
+) -> Result<HashMap<u32, Vec<(u32, u32)>>> {
+    let mut found = HashMap::new();
+    for posting in postings {
+        let mut positions = posting
+            .positions
+            .as_deref()
+            .ok_or_else(|| invalid("missing positions"))?;
+        let mut posting_rows = posting.rows.iter();
+        let mut current: Option<(u32, Vec<(u32, u32)>)> = None;
+        let mut ordinal = 0u32;
+        while !positions.is_empty() {
+            let entry = read_varint(&mut positions)?;
+            let separator = read_varint(&mut positions)?;
+            if entry & 1 == 1 {
+                if let Some((row, list)) = current.take()
+                    && rows.contains(row)
+                {
+                    found.insert(row, list);
+                }
+                let row = posting_rows
+                    .next()
+                    .ok_or_else(|| invalid("positions past the posting"))?;
+                current = Some((row, Vec::new()));
+                ordinal = entry >> 1;
+            } else {
+                ordinal = ordinal
+                    .checked_add(entry >> 1)
+                    .filter(|_| entry >> 1 > 0)
+                    .ok_or_else(|| invalid("positions out of order"))?;
+            }
+            if separator >= separator_end {
+                return Err(invalid("separator id out of range"));
+            }
+            let (_, list) = current
+                .as_mut()
+                .ok_or_else(|| invalid("positions without a row"))?;
+            list.push((ordinal, separator));
+        }
+        if let Some((row, list)) = current.take()
+            && rows.contains(row)
+        {
+            found.insert(row, list);
+        }
+        if posting_rows.next().is_some() {
+            return Err(invalid("posting rows without positions"));
+        }
+    }
+    if rows.iter().any(|row| !found.contains_key(&row)) {
+        return Err(invalid("candidate row without positions"));
+    }
+    Ok(found)
 }
 
 fn decompress(mut frame: &[u8]) -> Result<Vec<u8>> {

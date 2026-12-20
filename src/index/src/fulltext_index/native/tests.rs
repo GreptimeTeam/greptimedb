@@ -169,9 +169,24 @@ async fn mode_records_case_and_irregular_lowercase() {
 /// same blob as a writer that kept everything in memory.
 #[tokio::test]
 async fn taken_frames_keep_addresses() {
+    for positions in [false, true] {
+        let new = || {
+            let writer = NativeIndexWriter::new(false, MIN_TERM_BUDGET);
+            if positions {
+                writer.with_positions()
+            } else {
+                writer
+            }
+        };
+        taken_frames_keep_addresses_with(new(), new()).await;
+    }
+}
+
+async fn taken_frames_keep_addresses_with(
+    mut streaming: NativeIndexWriter,
+    mut buffered: NativeIndexWriter,
+) {
     let mut streamed = Vec::new();
-    let mut streaming = NativeIndexWriter::new(false, MIN_TERM_BUDGET);
-    let mut buffered = NativeIndexWriter::new(false, MIN_TERM_BUDGET);
     for row in 0..60_000 {
         let text = format!("info user{row} k{}", row % 97);
         streaming.push(&text).unwrap();
@@ -229,4 +244,187 @@ async fn reads_v1_bytes() {
             "{term}"
         );
     }
+}
+
+/// Rows of `text` where `phrase` occurs with no ASCII alphanumeric right before
+/// or after it, which is how `matches_term` matches an ASCII phrase.
+fn contains_phrase(text: &str, phrase: &str) -> bool {
+    let bytes = text.as_bytes();
+    (0..=text.len().saturating_sub(phrase.len())).any(|i| {
+        bytes[i..].starts_with(phrase.as_bytes())
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && bytes
+                .get(i + phrase.len())
+                .is_none_or(|b| !b.is_ascii_alphanumeric())
+    })
+}
+
+#[tokio::test]
+async fn phrase_matches_like_matches_term() {
+    let long = "-".repeat(MAX_SEPARATOR_BYTES + 1);
+    let separators = [" ", "  ", "-", ". ", "_", "\t", "", "é", "中", long.as_str()];
+    let words = ["could", "not", "error", "a", "x9", "中华"];
+    // Rows written by hand cover the edge cases; the rest are random.
+    let mut texts: Vec<String> = [
+        "could not",
+        "couldnot",
+        "not could",
+        "xcould not",
+        "could notx",
+        "could  not",
+        "could-not",
+        "could_not",
+        "écould notá",
+        "could\u{212A} not",
+        "error error error",
+        "xerror error",
+        "could",
+        "not could not",
+        "",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let mut state = 0x9e3779b97f4a7c15u64;
+    let mut next = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n as u64) as usize
+    };
+    while texts.len() < 3000 {
+        let mut text = String::new();
+        for i in 0..1 + next(8) {
+            if i > 0 {
+                text.push_str(separators[next(separators.len())]);
+            }
+            text.push_str(words[next(words.len())]);
+        }
+        texts.push(text);
+    }
+    let mut writer = NativeIndexWriter::new(false, MAX_TERM_BUDGET).with_positions();
+    for (row, text) in texts.iter().enumerate() {
+        writer.push(text).unwrap();
+        // Frequent words become DIRECT in some segments and packed in others.
+        if row == 1500 || row == 2900 {
+            writer.encode_segment().unwrap();
+        }
+    }
+    let blob = writer.finish().unwrap();
+    let reader = NativeIndexReader::open(&blob, texts.len()).await.unwrap();
+    assert!(reader.has_positions());
+    assert_eq!(reader.directories.len(), 3);
+
+    let mut phrases = vec![
+        "could not".to_string(),
+        "error error".to_string(),
+        "not could not".to_string(),
+        "a a a".to_string(),
+        "could x9".to_string(),
+        format!("could{long}not"),
+        "absent word".to_string(),
+    ];
+    for _ in 0..200 {
+        let mut phrase = words[next(4)].to_string();
+        for _ in 0..1 + next(3) {
+            phrase.push_str([" ", "  ", "-", ". ", "_"][next(5)]);
+            phrase.push_str(words[next(5)]);
+        }
+        phrases.push(phrase);
+    }
+    let mut decided = 0;
+    for phrase in &phrases {
+        let truth: RoaringBitmap = texts
+            .iter()
+            .enumerate()
+            .filter(|(_, text)| contains_phrase(&text.to_lowercase(), phrase))
+            .map(|(row, _)| row as u32)
+            .collect();
+        match reader.phrase(phrase).await.unwrap() {
+            Some(rows) => {
+                assert_eq!(rows, truth, "{phrase}");
+                decided += 1;
+            }
+            // Long separators are dropped from the dictionary, so a separator
+            // missing from it may still occur.
+            None => assert!(phrase.contains(&long), "{phrase}"),
+        }
+    }
+    assert_eq!(decided, phrases.len() - 1);
+    assert!(!reader.phrase("error error").await.unwrap().unwrap().is_empty());
+    assert_eq!(reader.phrase("could;not").await.unwrap(), None);
+
+    for undecided in ["中华 error", "could not.", "-could", "Could"] {
+        if undecided == "Could" {
+            // Uppercase never matches lowercased terms; the caller lowercases.
+            assert!(reader.phrase(undecided).await.unwrap().unwrap().is_empty());
+        } else {
+            assert_eq!(reader.phrase(undecided).await.unwrap(), None, "{undecided}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn phrase_is_undecided_without_positions() {
+    let mut writer = NativeIndexWriter::new(false, MAX_TERM_BUDGET);
+    writer.push("could not").unwrap();
+    let blob = writer.finish().unwrap();
+    let reader = NativeIndexReader::open(&blob, 1).await.unwrap();
+    assert!(!reader.has_positions());
+    assert_eq!(reader.phrase("could not").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn phrase_separator_absent_from_rows() {
+    let mut writer = NativeIndexWriter::new(false, MAX_TERM_BUDGET).with_positions();
+    writer.push("could not").unwrap();
+    let blob = writer.finish().unwrap();
+    let reader = NativeIndexReader::open(&blob, 1).await.unwrap();
+    // No row has `-`, and no separator was dropped, so no row can match.
+    assert!(reader.phrase("could-not").await.unwrap().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn separators_tell_han_overlap_from_text() {
+    let mut writer = NativeIndexWriter::new(false, MAX_TERM_BUDGET).with_positions();
+    for text in ["中华。华人", "中华人", "abc中文"] {
+        writer.push(text).unwrap();
+    }
+    let blob = writer.finish().unwrap();
+    let reader = NativeIndexReader::open(&blob, 3).await.unwrap();
+    let ids = &reader.positions.as_ref().unwrap().separator_ids;
+    let id = |s: &str| ids[s.as_bytes()];
+    let expected = [
+        // `中华` ends row 1 followed by `。`, and overlaps `华人` in row 2.
+        ("中华", vec![(0, vec![(0, id("。"))]), (1, vec![(0, SEPARATOR_OVERLAP)])]),
+        ("abc", vec![(2, vec![(0, id(""))])]),
+        ("中文", vec![(2, vec![(1, SEPARATOR_UNKNOWN)])]),
+    ];
+    for (term, rows) in expected {
+        let postings = reader.lookup(term.as_bytes(), true).await.unwrap();
+        let all: RoaringBitmap = rows.iter().map(|(row, _)| *row).collect();
+        let found = reader::occurrences(&postings, &all, u32::MAX).unwrap();
+        for (row, occurrences) in rows {
+            assert_eq!(found[&row], occurrences, "{term} {row}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn find_skips_positions_and_phrase_checks_them() {
+    let mut writer = NativeIndexWriter::new(false, MAX_TERM_BUDGET).with_positions();
+    for _ in 0..DIRECT_MIN_ROWS {
+        writer.push("could not").unwrap();
+    }
+    let blob = writer.finish().unwrap();
+    let rows = DIRECT_MIN_ROWS as usize;
+    let reader = NativeIndexReader::open(&blob, rows).await.unwrap();
+    let address = reader.positions.as_ref().unwrap().directories[0]
+        .get("could")
+        .unwrap();
+    let mut corrupted = blob.clone();
+    corrupted[address as u32 as usize] ^= 1;
+    let reader = NativeIndexReader::open(&corrupted, rows).await.unwrap();
+    assert_eq!(reader.find("could").await.unwrap().len(), DIRECT_MIN_ROWS);
+    assert_invalid(reader.phrase("could not").await);
 }
