@@ -48,21 +48,42 @@ pub struct NativeIndexWriter {
     case_sensitive: bool,
     irregular: bool,
     pub(super) rows: u32,
-    terms: HashMap<Box<str>, Posting>,
+    terms: Terms,
     charged: usize,
     budget: usize,
     /// Encoded frames not taken yet. They start at blob offset `base`.
     encoded: Vec<u8>,
     base: u64,
     directories: Vec<u8>,
-    /// `None` unless the writer records positions.
-    positions: Option<Separators>,
+}
+
+/// In-memory terms of the current segment. Without positions the map holds
+/// only bitmaps and `push` runs a loop of its own, so recording positions
+/// costs nothing when it is off.
+enum Terms {
+    Rows(HashMap<Box<str>, RoaringBitmap>),
+    Positioned(HashMap<Box<str>, Posting>, Separators),
+}
+
+impl Terms {
+    fn is_empty(&self) -> bool {
+        match self {
+            Terms::Rows(terms) => terms.is_empty(),
+            Terms::Positioned(terms, _) => terms.is_empty(),
+        }
+    }
+
+    fn separators(&self) -> Option<&Separators> {
+        match self {
+            Terms::Rows(_) => None,
+            Terms::Positioned(_, separators) => Some(separators),
+        }
+    }
 }
 
 struct Posting {
     rows: RoaringBitmap,
-    /// `None` unless the writer records positions.
-    positions: Option<Box<TermPositions>>,
+    positions: TermPositions,
 }
 
 #[derive(Default)]
@@ -136,19 +157,18 @@ impl NativeIndexWriter {
             case_sensitive,
             irregular: false,
             rows: 0,
-            terms: HashMap::new(),
+            terms: Terms::Rows(HashMap::new()),
             charged: 0,
             budget,
             encoded: Vec::new(),
             base: 0,
             directories: Vec::new(),
-            positions: None,
         }
     }
 
     /// Also records where each term occurs in its rows, for phrase lookups.
     pub fn with_positions(mut self) -> Self {
-        self.positions = Some(Separators::default());
+        self.terms = Terms::Positioned(HashMap::new(), Separators::default());
         self
     }
 
@@ -156,7 +176,7 @@ impl NativeIndexWriter {
         self.charged
             + self.encoded.capacity()
             + self.directories.capacity()
-            + self.positions.as_ref().map_or(0, |s| s.memory)
+            + self.terms.separators().map_or(0, |s| s.memory)
     }
 
     /// Indexes one row. A NULL row is pushed as an empty string.
@@ -173,8 +193,9 @@ impl NativeIndexWriter {
             &lowered
         };
         let mut tokens = tokenize(text);
+        let positioned = matches!(self.terms, Terms::Positioned(..));
         let per_token = TERM_RESERVE_BYTES
-            + if self.positions.is_some() {
+            + if positioned {
                 POSITION_ENTRY_BYTES + POSITION_RESERVE_BYTES
             } else {
                 0
@@ -184,7 +205,7 @@ impl NativeIndexWriter {
         if reserved > self.budget {
             // Repeated tokens share one posting; dedup only here to keep the
             // common path cheap.
-            if self.positions.is_some() {
+            if positioned {
                 // Positions need the tokens in order, and every occurrence
                 // still adds to them.
                 let mut distinct = tokens.clone();
@@ -209,38 +230,47 @@ impl NativeIndexWriter {
             self.encode_segment()?;
         }
         let row = self.rows;
-        if self.positions.is_some() && tokens.len() >= 1 << 31 {
-            return Err(invalid("too many tokens in a row"));
-        }
-        for (i, token) in tokens.iter().enumerate() {
-            let posting = match self.terms.get_mut(*token) {
-                Some(posting) => {
-                    let before = posting.rows.serialized_size();
-                    posting.rows.insert(row);
-                    self.charged = self.charged - before + posting.rows.serialized_size();
-                    posting
+        match &mut self.terms {
+            Terms::Rows(terms) => {
+                for token in tokens {
+                    if let Some(rows) = terms.get_mut(token) {
+                        let before = rows.serialized_size();
+                        rows.insert(row);
+                        self.charged = self.charged - before + rows.serialized_size();
+                    } else {
+                        let rows = RoaringBitmap::from_iter([row]);
+                        self.charged += token.len() + TERM_ENTRY_BYTES + rows.serialized_size();
+                        terms.insert(token.into(), rows);
+                    }
                 }
-                None => {
-                    let posting = Posting {
-                        rows: RoaringBitmap::from_iter([row]),
-                        positions: self.positions.as_ref().map(|_| Box::default()),
+            }
+            Terms::Positioned(terms, separators) => {
+                if tokens.len() >= 1 << 31 {
+                    return Err(invalid("too many tokens in a row"));
+                }
+                for (i, &token) in tokens.iter().enumerate() {
+                    let posting = match terms.get_mut(token) {
+                        Some(posting) => {
+                            let before = posting.rows.serialized_size();
+                            posting.rows.insert(row);
+                            self.charged = self.charged - before + posting.rows.serialized_size();
+                            posting
+                        }
+                        None => {
+                            let rows = RoaringBitmap::from_iter([row]);
+                            self.charged += token.len()
+                                + TERM_ENTRY_BYTES
+                                + POSITION_ENTRY_BYTES
+                                + rows.serialized_size();
+                            terms.entry(token.into()).or_insert(Posting {
+                                rows,
+                                positions: TermPositions::default(),
+                            })
+                        }
                     };
-                    self.charged += token.len()
-                        + TERM_ENTRY_BYTES
-                        + posting.rows.serialized_size()
-                        + if posting.positions.is_some() {
-                            POSITION_ENTRY_BYTES
-                        } else {
-                            0
-                        };
-                    self.terms.entry((*token).into()).or_insert(posting)
+                    let separator = separators.after(text, &tokens, i);
+                    self.charged += posting.positions.push(row, i as u32, separator);
                 }
-            };
-            if let (Some(separators), Some(positions)) =
-                (&mut self.positions, &mut posting.positions)
-            {
-                let separator = separators.after(text, &tokens, i);
-                self.charged += positions.push(row, i as u32, separator);
             }
         }
         self.rows = self
@@ -264,7 +294,7 @@ impl NativeIndexWriter {
     pub fn finish(mut self) -> Result<Vec<u8>> {
         self.encode_segment()?;
         let start = self.encoded.len();
-        self.encoded.push(if self.positions.is_some() {
+        self.encoded.push(if self.terms.separators().is_some() {
             FORMAT_VERSION_POSITIONS
         } else {
             FORMAT_VERSION
@@ -276,7 +306,7 @@ impl NativeIndexWriter {
                 (false, true) => MODE_LOWERED,
                 (false, false) => MODE_LOWERED_REGULAR,
             });
-        if let Some(separators) = &self.positions {
+        if let Some(separators) = self.terms.separators() {
             self.encoded.push(u8::from(separators.has_unknown));
             self.encoded
                 .extend_from_slice(&u32_len(separators.list.len())?.to_le_bytes());
@@ -297,17 +327,25 @@ impl NativeIndexWriter {
             return Ok(());
         }
         let mut directory = MapBuilder::memory();
-        let with_positions = self.positions.is_some();
+        let with_positions = self.terms.separators().is_some();
         let mut position_directory = with_positions.then(MapBuilder::memory);
         let mut block = Block {
             positions: with_positions.then(Vec::new),
             ..Default::default()
         };
         let mut codec = zstd::bulk::Compressor::new(1).context(IoSnafu)?;
-        let mut terms: Vec<_> = std::mem::take(&mut self.terms).into_iter().collect();
+        let mut terms: Vec<_> = match &mut self.terms {
+            Terms::Rows(terms) => std::mem::take(terms)
+                .into_iter()
+                .map(|(term, rows)| (term, rows, None))
+                .collect(),
+            Terms::Positioned(terms, _) => std::mem::take(terms)
+                .into_iter()
+                .map(|(term, posting)| (term, posting.rows, Some(posting.positions.bytes)))
+                .collect(),
+        };
         terms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        for (term, Posting { rows, positions }) in terms {
-            let positions = positions.map(|p| p.bytes);
+        for (term, rows, positions) in terms {
             if rows.len() >= DIRECT_MIN_ROWS {
                 block.flush(&mut self.encoded, &mut directory, &mut codec, self.base)?;
                 let start = self.encoded.len();
