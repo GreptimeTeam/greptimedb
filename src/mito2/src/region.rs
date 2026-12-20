@@ -57,10 +57,12 @@ use crate::access_layer::AccessLayerRef;
 use crate::compaction::CompactionStateRef;
 use crate::engine::region_hook::{PendingManifestHook, RegionHookRef};
 use crate::error::{
-    CatchupAbandonedSnafu, EndStagingSnafu, Error, FlushableRegionStateSnafu,
-    InvalidPartitionExprSnafu, PartitionExprVersionMismatchSnafu, RegionBusySnafu,
-    RegionLeaseExpiredSnafu, RegionLeaseNotReceivedSnafu, RegionNotFoundSnafu, RegionStateSnafu,
-    RegionStoppedSnafu, RegionTruncatedSnafu, Result, UnexpectedSnafu, UpdateManifestSnafu,
+    CatchupAbandonedSnafu, CompactionCancelledSnafu, EndStagingSnafu, Error,
+    FlushableRegionStateSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu,
+    PartitionExprVersionMismatchSnafu, RegionBusySnafu, RegionLeaseExpiredSnafu,
+    RegionLeaseNotReceivedSnafu, RegionNotFoundSnafu, RegionStateSnafu, RegionStoppedSnafu,
+    RegionTruncatedSnafu, Result, SeriesIndexMergeExpiredSnafu,
+    SeriesIndexPublicationRejectedSnafu, UnexpectedSnafu, UpdateManifestSnafu,
 };
 use crate::lease::{Deadline, NodeLease, lease_nanos};
 use crate::manifest::action::{
@@ -1983,6 +1985,15 @@ pub(crate) struct ManifestContext {
     pub(crate) writable_notifications: std::sync::atomic::AtomicUsize,
 }
 
+/// Distinguishes a validation refusal before the manifest update from a failed
+/// manifest update attempt. Only the latter requires the worker to run recovery
+/// or installation handling.
+#[derive(Debug)]
+pub(crate) enum SeriesIndexPublishFailure {
+    Rejected(Error),
+    CommitAttemptFailed(Error),
+}
+
 impl ManifestContext {
     pub(crate) fn new(
         manager: RegionManifestManager,
@@ -2449,37 +2460,175 @@ impl ManifestContext {
     }
 
     /// Validates the pinned inputs and publishes a maintenance edit under one lock.
+    ///
     /// Publishes merged or expired series indexes. Normal edits may run concurrently:
     /// the checks below and the commit share the manifest write lock, so a publication
     /// whose inputs are still current commits regardless of an `Editing` state left by
     /// an unrelated edit. Staged edits publish to a different manifest and are rejected.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn publish_series_indexes(
         &self,
         edit: &RegionEdit,
         truncated: Option<crate::wal::EntryId>,
         metadata: &RegionMetadataRef,
         inputs: &[FileHandle],
-    ) -> Result<()> {
-        let mut manager = self.manifest_manager.write().await;
+        enforce_output_validation: bool,
+        active_region: Option<(&RegionMapRef, &MitoRegionRef)>,
+        deadline: Option<tokio::time::Instant>,
+        task: Option<&crate::schedule::CancellableTaskState>,
+    ) -> std::result::Result<(), SeriesIndexPublishFailure> {
+        let region_id = metadata.region_id;
+        let mut manager = if let Some(task) = task {
+            let cancel = task.cancel_token();
+            if let Some(deadline) = deadline {
+                let cancelled = cancel.cancelled();
+                tokio::select! {
+                    biased;
+                    _ = cancelled => return Err(crate::region::SeriesIndexPublishFailure::Rejected(CompactionCancelledSnafu.build())),
+                    _ = tokio::time::sleep_until(deadline) => {
+                        return Err(crate::region::SeriesIndexPublishFailure::Rejected(
+                            SeriesIndexMergeExpiredSnafu { region_id }.build(),
+                        ));
+                    }
+                    guard = self.manifest_manager.write() => guard,
+                }
+            } else {
+                let cancelled = cancel.cancelled();
+                tokio::select! {
+                    biased;
+                    _ = cancelled => return Err(crate::region::SeriesIndexPublishFailure::Rejected(CompactionCancelledSnafu.build())),
+                    guard = self.manifest_manager.write() => guard,
+                }
+            }
+        } else if let Some(deadline) = deadline {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => {
+                    return Err(crate::region::SeriesIndexPublishFailure::Rejected(
+                        SeriesIndexMergeExpiredSnafu { region_id }.build(),
+                    ));
+                }
+                guard = self.manifest_manager.write() => guard,
+            }
+        } else {
+            self.manifest_manager.write().await
+        };
         let manifest = manager.manifest();
-        let region_id = manifest.metadata.region_id;
-        ensure!(
-            !manager.is_stopped()
-                && self.state.load().can_run_series_index_maintenance()
-                && manifest.truncated_entry_id == truncated
-                && manifest.pending_tails.is_empty()
-                && manifest.metadata == *metadata,
-            RegionBusySnafu { region_id }
-        );
-        for input in inputs {
+        let validation = (|| -> Result<()> {
             ensure!(
-                manifest
-                    .series_indexes
-                    .get(&input.file_id().file_id())
-                    .map(AsRef::as_ref)
-                    == Some(input.meta_ref()),
-                RegionBusySnafu { region_id }
+                !manager.is_stopped(),
+                SeriesIndexPublicationRejectedSnafu {
+                    region_id,
+                    reason: "manifest manager stopped"
+                }
             );
+            ensure!(
+                self.state.load().can_run_series_index_maintenance(),
+                SeriesIndexPublicationRejectedSnafu {
+                    region_id,
+                    reason: "region state blocks maintenance"
+                }
+            );
+            ensure!(
+                manifest.truncated_entry_id == truncated,
+                SeriesIndexPublicationRejectedSnafu {
+                    region_id,
+                    reason: "region truncation changed"
+                }
+            );
+            ensure!(
+                manifest.pending_tails.is_empty(),
+                SeriesIndexPublicationRejectedSnafu {
+                    region_id,
+                    reason: "pending WAL tails"
+                }
+            );
+            ensure!(
+                manifest.metadata == *metadata,
+                SeriesIndexPublicationRejectedSnafu {
+                    region_id,
+                    reason: "region metadata changed"
+                }
+            );
+            for input in inputs {
+                ensure!(
+                    manifest
+                        .series_indexes
+                        .get(&input.file_id().file_id())
+                        .map(AsRef::as_ref)
+                        == Some(input.meta_ref()),
+                    SeriesIndexPublicationRejectedSnafu {
+                        region_id,
+                        reason: format!("input index {:?} is missing or changed", input.file_id())
+                    }
+                );
+            }
+            let input_ids: HashSet<_> = inputs.iter().map(FileHandle::file_id).collect();
+            ensure!(
+                input_ids.len() == inputs.len(),
+                InvalidRequestSnafu {
+                    region_id,
+                    reason: "Duplicate series-index publication input",
+                }
+            );
+            let mut removed_ids = HashSet::new();
+            ensure!(
+                edit.series_indexes_to_remove.len() == inputs.len()
+                    && edit
+                        .series_indexes_to_remove
+                        .iter()
+                        .all(|id| removed_ids.insert(*id))
+                    && removed_ids == input_ids,
+                InvalidRequestSnafu {
+                    region_id,
+                    reason: "Series-index publication must remove exactly its pinned inputs",
+                }
+            );
+            if !edit.series_indexes_to_add.is_empty() {
+                let input_metas = enforce_output_validation
+                    .then(|| inputs.iter().map(FileHandle::meta_ref).collect::<Vec<_>>());
+                let mut added_ids = HashSet::new();
+                for file in &edit.series_indexes_to_add {
+                    ensure!(
+                        added_ids.insert(file.file_id)
+                            && !manifest.files.contains_key(&file.file_id)
+                            && !manifest.series_indexes.contains_key(&file.file_id),
+                        InvalidRequestSnafu {
+                            region_id,
+                            reason: "Series-index merge output file id conflicts with the manifest",
+                        }
+                    );
+                    if let Some(input_metas) = &input_metas {
+                        crate::series_index::validate_merged_series_index(
+                            &manifest,
+                            file,
+                            None,
+                            input_metas,
+                        )?;
+                    }
+                }
+            }
+            if let Some((regions, expected)) = active_region {
+                ensure!(
+                    regions
+                        .get_region(region_id)
+                        .is_some_and(|current| Arc::ptr_eq(&current, expected)),
+                    RegionBusySnafu { region_id }
+                );
+            }
+            if let Some(deadline) = deadline {
+                ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    SeriesIndexMergeExpiredSnafu { region_id }
+                );
+            }
+            if let Some(task) = task {
+                ensure!(task.mark_commit_started(), CompactionCancelledSnafu);
+            }
+            Ok(())
+        })();
+        if let Err(error) = validation {
+            return Err(crate::region::SeriesIndexPublishFailure::Rejected(error));
         }
         let actions = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         match self.update_locked(&mut manager, actions, false).await {
@@ -2490,7 +2639,7 @@ impl ManifestContext {
                 if error.may_have_persisted_manifest_update() {
                     manager.stop().await;
                 }
-                return Err(error);
+                return Err(SeriesIndexPublishFailure::CommitAttemptFailed(error));
             }
         }
         Ok(())
@@ -4512,6 +4661,10 @@ mod tests {
                 None,
                 &metadata,
                 &[input],
+                false,
+                None,
+                None,
+                None,
             )
             .await
             .unwrap();
@@ -4558,11 +4711,21 @@ mod tests {
                 None,
                 &metadata,
                 &[input],
+                false,
+                None,
+                None,
+                None,
             )
             .await
             .unwrap_err();
 
-        assert!(matches!(error, Error::RegionBusy { .. }));
+        let crate::region::SeriesIndexPublishFailure::Rejected(error) = error else {
+            panic!("expected a rejected series-index publication");
+        };
+        assert!(!error.may_have_persisted_manifest_update());
+        assert!(
+            matches!(error, Error::SeriesIndexPublicationRejected { reason, .. } if reason.contains("region state blocks maintenance"))
+        );
         let manifest = region.manifest_ctx.manifest().await;
         assert!(manifest.series_indexes.contains_key(&input_meta.file_id));
         assert!(!manifest.series_indexes.contains_key(&output.file_id));
@@ -4603,11 +4766,21 @@ mod tests {
                 None,
                 &metadata,
                 &[stale_input],
+                false,
+                None,
+                None,
+                None,
             )
             .await
             .unwrap_err();
 
-        assert!(matches!(error, Error::RegionBusy { .. }));
+        let crate::region::SeriesIndexPublishFailure::Rejected(error) = error else {
+            panic!("expected a rejected series-index publication");
+        };
+        assert!(!error.may_have_persisted_manifest_update());
+        assert!(
+            matches!(error, Error::SeriesIndexPublicationRejected { reason, .. } if reason.contains("input index"))
+        );
         let manifest = region.manifest_ctx.manifest().await;
         assert!(manifest.series_indexes.contains_key(&input_meta.file_id));
         assert!(!manifest.series_indexes.contains_key(&output.file_id));

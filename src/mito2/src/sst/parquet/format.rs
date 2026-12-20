@@ -230,7 +230,7 @@ pub(crate) fn column_null_counts(
 /// Maps a scalar root to its physical leaf. Nested roots have no root-level
 /// statistics, even with one leaf: child null counts do not describe parents.
 /// All row groups of a file share the same schema.
-fn scalar_leaf_index(schema: &SchemaDescriptor, root_index: usize) -> Option<usize> {
+pub(crate) fn scalar_leaf_index(schema: &SchemaDescriptor, root_index: usize) -> Option<usize> {
     if !schema
         .root_schema()
         .get_fields()

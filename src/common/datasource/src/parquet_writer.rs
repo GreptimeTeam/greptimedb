@@ -96,7 +96,7 @@ impl ParquetFileWriter {
         limits: Option<ParquetWriterLimits>,
         creation: ParquetCreationPolicy,
     ) -> Result<Self> {
-        let encoder = build_encoder(schema, limits, path)?;
+        let encoder = build_encoder(schema, limits, FloatEncoding::Dictionary, path)?;
         Ok(Self {
             encoder: Some(encoder),
             output: ParquetOutput::open(store, path, concurrency, creation).await?,
@@ -112,7 +112,12 @@ impl ParquetFileWriter {
         packed: PackedTableWriter,
     ) -> Result<Self> {
         Ok(Self {
-            encoder: Some(build_encoder(schema, limits, packed.path())?),
+            encoder: Some(build_encoder(
+                schema,
+                limits,
+                FloatEncoding::Dictionary,
+                packed.path(),
+            )?),
             output: ParquetOutput::packed(packed),
             rows: 0,
             limits,
@@ -349,10 +354,18 @@ impl ParquetOutput {
     }
 }
 
+/// How the floating point columns of a file are encoded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FloatEncoding {
+    Dictionary,
+    ByteStreamSplit,
+}
+
 /// Builds the encoder that defines the Parquet encoding of every export file.
 pub(crate) fn build_encoder<W: Write + Send + Default>(
     schema: SchemaRef,
     limits: Option<ParquetWriterLimits>,
+    floats: FloatEncoding,
     path: &str,
 ) -> Result<ArrowWriter<W>> {
     let mut props = WriterProperties::builder()
@@ -383,6 +396,11 @@ pub(crate) fn build_encoder<W: Write + Send + Default>(
             props = props
                 .set_column_dictionary_enabled(column.clone(), false)
                 .set_column_encoding(column, Encoding::DELTA_BINARY_PACKED);
+        } else if floats == FloatEncoding::ByteStreamSplit && field.data_type().is_floating() {
+            let column = ColumnPath::new(vec![field.name().clone()]);
+            props = props
+                .set_column_dictionary_enabled(column.clone(), false)
+                .set_column_encoding(column, Encoding::BYTE_STREAM_SPLIT);
         }
     }
     let encoder = ArrowWriter::try_new(W::default(), schema, Some(props.build()))

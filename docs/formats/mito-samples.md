@@ -86,10 +86,9 @@ admission sequence when present, regardless of the flag. Substitution precedes
 snapshot filtering and merging, including compaction.
 
 Prepared scans select samples by ID in all four layouts. They read labels from
-the series index. Legacy files also support discovery from the key frames when
-an applicable series index is unavailable. With an ID-only layout, the reader
-reports an error in that case. Keep the series indexes with their samples when
-copying or restoring data. Older binaries reject the new layout names.
+the series index even for legacy files with sparse keys. Keep the series
+indexes with their samples when copying or restoring data. Older binaries
+reject the new layout names.
 
 ## Group layouts
 
