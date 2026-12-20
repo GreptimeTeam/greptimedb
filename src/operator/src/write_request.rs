@@ -477,7 +477,6 @@ mod tests {
         );
     }
 
-    /// Replaces the length field in a valid Arrow IPC RecordBatch header.
     fn set_record_batch_length(header: &mut [u8], length: i64) {
         fn u16_at(bytes: &[u8], offset: usize) -> usize {
             u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap()) as usize

@@ -52,9 +52,7 @@ use crate::write_request::{WriteAttribution, write_region_id, write_row_count};
 ///
 /// This is first-round evidence, not a replay-stage settlement. [`Record::new`]
 /// enforces the legal pairs with [`RetryHint`]: `RetryableFailure` and `Unknown`
-/// require a retryable hint, while `NotSubmitted` accepts any hint. The type
-/// does not verify provenance; `NotSubmitted` must come only from typed
-/// non-submission evidence, and terminal failures must not become records.
+/// require a retryable hint, while `NotSubmitted` accepts any hint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FirstRoundOutcome {
     /// The request was submitted and failed with a retryable error.
