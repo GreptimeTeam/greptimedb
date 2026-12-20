@@ -285,7 +285,7 @@ impl PartialStatAggrRule {
     /// Whether `predicate` is the conjunction of the scan's term clauses with
     /// nothing else: any other condition would be dropped with the filter.
     /// Other pushed filters are applied by the scan itself.
-    pub(super) fn is_term_filter(
+    fn is_term_filter(
         scan: &RegionScanExec,
         chain: &[&dyn ExecutionPlan],
         predicate: &Arc<dyn PhysicalExpr>,

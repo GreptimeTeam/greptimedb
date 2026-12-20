@@ -1135,7 +1135,7 @@ pub(crate) struct ProvenReader {
 }
 
 impl TermSelectionPlan {
-    pub(crate) fn new(
+    fn new(
         input: &ScanInput,
         decision: Arc<aggr::TermDecision>,
         reader: ProvenReader,

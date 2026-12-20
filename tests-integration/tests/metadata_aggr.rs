@@ -883,7 +883,11 @@ async fn test_fulltext_term_selection_disabled() {
 /// memtables.
 async fn check_fulltext_term_selection(frontend: &Instance) {
     for (table, indexed) in [("ft_sel", true), ("ft_sel_truth", false)] {
-        let skipping = if indexed { "SKIPPING INDEX" } else { "" };
+        let skipping = if indexed {
+            "SKIPPING INDEX WITH (granularity = '1')"
+        } else {
+            ""
+        };
         execute_sql(
             frontend,
             &format!(
@@ -1014,7 +1018,8 @@ async fn check_fulltext_term_selection(frontend: &Instance) {
             "SELECT count(code) AS c FROM {t} WHERE matches_term(lower(msg), 'error') AND host <> 'a'",
             true,
         ),
-        // The text column is read, or the filter is not only terms.
+        // The text column is read, a term sits in a disjunction with a
+        // negation, or an output is computed.
         (
             "SELECT host, ts FROM {t} WHERE matches_term(lower(msg), 'error') \
              AND (code > 4 OR msg = 'error') ORDER BY host, ts",
@@ -1059,6 +1064,32 @@ async fn check_fulltext_term_selection(frontend: &Instance) {
             .any(|line| line.contains("SeqScan:") && !line.contains("msg"));
         assert_eq!(text_free_scan, selected, "{sql}: {plan}");
     }
+
+    // Min-max drops the indexed file of hosts below 'm'. Of the proven
+    // rows of the other, z/2000 and z/3500, the skipping index on `code`
+    // keeps z/2000.
+    let plan = execute_sql(
+        frontend,
+        "EXPLAIN ANALYZE VERBOSE SELECT host, ts FROM ft_sel \
+         WHERE matches_term(lower(msg), 'error') AND code = 7",
+    )
+    .await
+    .data
+    .pretty_print()
+    .await;
+    let bloom_filtered: usize = plan
+        .lines()
+        .filter(|line| line.contains("SeqScan:") && !line.contains("msg"))
+        .flat_map(|line| line.split("\"rows_bloom_filtered\":").skip(1))
+        .map(|rest| {
+            rest.split(|c: char| !c.is_ascii_digit())
+                .next()
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+        })
+        .sum();
+    assert_eq!(bloom_filtered, 1, "{plan}");
 
     // Without postings the grouped scan keeps its per-series layout.
     let plan = explain_count(
