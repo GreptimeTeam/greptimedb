@@ -154,6 +154,9 @@ impl MetricEngineInner {
         let mut columns: Vec<_> = by_id.into_values().collect();
         columns.sort_unstable_by(|a, b| a.column_schema.name.cmp(&b.column_schema.name));
         let columns: LogicalColumns = columns.into();
+        if columns.is_empty() {
+            return Ok(columns);
+        }
         state.set_logical_columns(logical_region_id, columns.clone());
         Ok(columns)
     }

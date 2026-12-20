@@ -22031,34 +22031,106 @@ async fn native_promql_histogram_windows_and_binaries_keep_their_regional_prefix
             .map(|node| fused_node_tree(&node))
             .collect::<Vec<_>>()
     };
-    // (query, marker of the safe regional prefix, whether the answer is a histogram, has rows)
-    for (query, marker, histogram_answer, has_rows) in [
+    // (query, regional prefix marker, frontend annotated window marker, histogram answer, rows)
+    for (query, marker, window, histogram_answer, has_rows) in [
         (
             "histogram_quantile(0.9, window_hist) * 100",
             Some("Instant:"),
+            None,
             false,
             true,
         ),
         (
             "1 - histogram_fraction(0, 1, window_hist)",
             Some("Instant:"),
+            None,
             false,
             true,
         ),
         (
             "max_over_time(histogram_quantile(0.9, window_hist)[10m:1m])",
             Some("Instant:"),
+            None,
             false,
+            true,
+        ),
+        (
+            "count_over_time(window_hist[5m])",
+            Some("Window: count_over_time"),
+            None,
+            false,
+            true,
+        ),
+        (
+            "present_over_time(window_hist[5m])",
+            Some("Window: present_over_time"),
+            None,
+            false,
+            true,
+        ),
+        (
+            "last_over_time(window_hist[5m])",
+            Some("Window: last_over_time"),
+            None,
+            true,
+            true,
+        ),
+        (
+            "first_over_time(window_hist[5m])",
+            Some("Window: first_over_time"),
+            None,
+            true,
+            true,
+        ),
+        (
+            "resets(window_hist[5m])",
+            Some("Window: resets"),
+            None,
+            false,
+            true,
+        ),
+        (
+            "changes(window_hist[5m])",
+            Some("Window: changes"),
+            None,
+            false,
+            true,
+        ),
+        (
+            "min_over_time(window_hist[5m])",
+            None,
+            Some("Window: min_over_time"),
+            false,
+            false,
+        ),
+        (
+            "sum_over_time(window_hist[5m])",
+            None,
+            Some("Window: sum_over_time"),
+            true,
             true,
         ),
         (
             "histogram_quantile(0.9, rate(window_hist[5m]))",
             None,
+            Some("Window: rate"),
             false,
             true,
         ),
-        ("topk(1, rate(window_hist[5m]))", None, true, false),
-        ("absent(rate(window_hist[5m]))", None, false, false),
+        (
+            "topk(1, rate(window_hist[5m]))",
+            None,
+            Some("Window: rate"),
+            true,
+            false,
+        ),
+        (
+            "absent(rate(window_hist[5m]))",
+            None,
+            Some("Window: rate"),
+            false,
+            false,
+        ),
     ] {
         let sql = format!("TQL EVAL (60, 60, '60s') {query}");
         observer.clear();
@@ -22113,18 +22185,52 @@ async fn native_promql_histogram_windows_and_binaries_keep_their_regional_prefix
                 );
             }
             None => {
+                let window = window.expect("a frontend histogram window marker");
                 assert!(
-                    regions.iter().all(|tree| !tree.contains("Window: rate")),
-                    "{query}: the histogram range window must not run in a region: {regions:?}"
+                    regions.iter().all(|tree| !tree.contains(window)),
+                    "{query}: an annotated histogram window must not run in a region: {regions:?}"
                 );
                 assert!(
-                    frontend_trees
-                        .iter()
-                        .any(|tree| tree.contains("Window: rate")),
+                    frontend_trees.iter().any(|tree| tree.contains(window)),
                     "{query}: the frontend must own the annotated histogram window: \
                      {frontend_trees:?}"
                 );
             }
+        }
+        assert_eq!(
+            has_rows,
+            !native_rows.is_empty(),
+            "{query}: unexpected row presence: {native_rows:?}"
+        );
+        // The existing plan has no `first_over_time`, so its answer is pinned directly.
+        if query.starts_with("first_over_time(") {
+            assert_eq!(
+                native_rows,
+                vec![
+                    (
+                        60_000,
+                        vec![
+                            "__name__=window_hist".to_string(),
+                            "host=a".to_string(),
+                            "job=api".to_string(),
+                        ],
+                        4.0,
+                        8.0,
+                    ),
+                    (
+                        60_000,
+                        vec![
+                            "__name__=window_hist".to_string(),
+                            "host=b".to_string(),
+                            "job=web".to_string(),
+                        ],
+                        4.0,
+                        8.0,
+                    ),
+                ],
+                "{query}: first_over_time must answer the first histogram sample"
+            );
+            continue;
         }
         let legacy = native_tql_output(&instance, &sql, false).await;
         let legacy_rows = if histogram_answer {
@@ -22147,15 +22253,40 @@ async fn native_promql_histogram_windows_and_binaries_keep_their_regional_prefix
                 })
                 .collect::<Vec<_>>()
         };
-        assert_eq!(
-            has_rows,
-            !native_rows.is_empty(),
-            "{query}: unexpected row presence: {native_rows:?}"
-        );
-        assert_eq!(
-            native_rows, legacy_rows,
-            "{query}: native and legacy answers differ"
-        );
+        let keeps_name = query.starts_with("last_over_time(");
+        if keeps_name {
+            assert!(
+                native_rows
+                    .iter()
+                    .all(|row| row.1.iter().any(|label| label == "__name__=window_hist")),
+                "{query}: a window that keeps the metric name must report it: {native_rows:?}"
+            );
+            let without_name = |rows: Vec<(i64, Vec<String>, f64, f64)>| {
+                rows.into_iter()
+                    .map(|(time, labels, count, sum)| {
+                        (
+                            time,
+                            labels
+                                .into_iter()
+                                .filter(|label| !label.starts_with("__name__="))
+                                .collect::<Vec<_>>(),
+                            count,
+                            sum,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                without_name(native_rows),
+                without_name(legacy_rows),
+                "{query}: native and legacy values or labels differ"
+            );
+        } else {
+            assert_eq!(
+                native_rows, legacy_rows,
+                "{query}: native and legacy answers differ"
+            );
+        }
     }
 }
 
@@ -22516,7 +22647,7 @@ async fn native_promql_hidden_physical_unit_key_keeps_histogram_series_apart() {
     }
 
     async fn labelled_rows(output: Output, histogram: bool) -> Vec<(i64, Vec<String>, f64, f64)> {
-        if histogram {
+        let rows = if histogram {
             histogram_label_rows(output).await
         } else {
             native_labelled_rows(output)
@@ -22535,7 +22666,21 @@ async fn native_promql_hidden_physical_unit_key_keeps_histogram_series_apart() {
                     )
                 })
                 .collect()
-        }
+        };
+        sort_labelled_rows(rows)
+    }
+
+    fn sort_labelled_rows(
+        mut rows: Vec<(i64, Vec<String>, f64, f64)>,
+    ) -> Vec<(i64, Vec<String>, f64, f64)> {
+        rows.sort_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| left.1.cmp(&right.1))
+                .then_with(|| left.2.total_cmp(&right.2))
+                .then_with(|| left.3.total_cmp(&right.3))
+        });
+        rows
     }
 
     // The logical table reports no `__unit__`, so both stored series share one visible label set.
@@ -22603,28 +22748,234 @@ async fn native_promql_hidden_physical_unit_key_keeps_histogram_series_apart() {
             legacy_rows.len(),
             "{query}: the fixture must keep both stored series: {legacy_rows:?}"
         );
-        if query.starts_with("histogram_quantile") {
-            match native {
-                Ok(output) => {
-                    let native_rows = labelled_rows(output, histogram_answer).await;
-                    assert_eq!(
-                        native_rows, legacy_rows,
-                        "{query}: the hidden `__unit__` key made native and legacy answers differ"
-                    );
-                }
-                Err(error) => assert!(
-                    error.contains("vector cannot contain metrics with the same labelset"),
-                    "{query}: unexpected native error: {error}"
-                ),
-            }
-        } else {
-            let native = native.unwrap_or_else(|error| panic!("{query}: native failed: {error}"));
-            let native_rows = labelled_rows(native, histogram_answer).await;
-            assert_eq!(
-                native_rows, legacy_rows,
-                "{query}: the hidden `__unit__` key made native and legacy answers differ"
-            );
+        let native = native.unwrap_or_else(|error| panic!("{query}: native failed: {error}"));
+        let native_rows = labelled_rows(native, histogram_answer).await;
+        assert_eq!(
+            3,
+            native_rows.len(),
+            "{query}: the fixture must keep both stored series in native: {native_rows:?}"
+        );
+        assert_eq!(
+            native_rows, legacy_rows,
+            "{query}: the hidden `__unit__` key made native and legacy answers differ"
+        );
+    }
+}
+
+/// Binary matching compares the visible labels of two operands, not the hidden physical key
+/// columns that keep distinct stored series apart: the default matching and `ignoring(...)` both
+/// pair operands whose hidden physical identities differ while the visible labels are equal.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_hidden_physical_key_binary_matches_on_visible_labels() {
+    use api::greptime_proto::io::prometheus::write::v2::Sample;
+    use api::v1::ddl_request::Expr as DdlExpr;
+    use api::v1::greptime_request::Request;
+    use api::v1::{ColumnDataType, ColumnDef, CreateTableExpr, DdlRequest};
+    use axum::body::{Body, to_bytes};
+    use common_query::prelude::greptime_timestamp;
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::ColumnSchema as DatatypesColumnSchema;
+    use http::Request as HttpRequest;
+    use prost::Message;
+    use servers::prom_remote_write::v2::test_util as remote_write_v2;
+    use servers::prom_store::snappy_compress;
+    use servers::query_handler::grpc::GrpcQueryHandler;
+    use store_api::metadata::ColumnMetadata;
+    use store_api::region_request::{AddColumn, AlterKind, RegionAlterRequest, RegionRequest};
+    use store_api::storage::RegionId;
+    use tower::ServiceExt;
+
+    common_telemetry::init_default_ut_logging();
+    let (standalone, _observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_hidden_physical_binary",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    let column = |name: &str,
+                  data_type: ColumnDataType,
+                  semantic_type: SemanticType,
+                  nullable: bool| ColumnDef {
+        name: name.to_string(),
+        data_type: data_type as i32,
+        is_nullable: nullable,
+        semantic_type: semantic_type as i32,
+        ..Default::default()
+    };
+    let create = |expr: CreateTableExpr| {
+        let instance = instance.clone();
+        async move {
+            GrpcQueryHandler::do_query(
+                instance.as_ref(),
+                Request::Ddl(DdlRequest {
+                    expr: Some(DdlExpr::CreateTable(expr)),
+                }),
+                QueryContext::arc(),
+            )
+            .await
+            .unwrap();
         }
+    };
+    let timestamp = || {
+        column(
+            greptime_timestamp(),
+            ColumnDataType::TimestampMillisecond,
+            SemanticType::Timestamp,
+            false,
+        )
+    };
+    let value = || column("val", ColumnDataType::Float64, SemanticType::Field, true);
+    let tag = |name: &str| column(name, ColumnDataType::String, SemanticType::Tag, true);
+    create(CreateTableExpr {
+        catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+        schema_name: DEFAULT_SCHEMA_NAME.to_string(),
+        table_name: "hidden_bin_phy".to_string(),
+        column_defs: vec![
+            timestamp(),
+            value(),
+            tag("job"),
+            tag("host"),
+            tag("__unit__"),
+        ],
+        primary_keys: vec![
+            "job".to_string(),
+            "host".to_string(),
+            "__unit__".to_string(),
+        ],
+        time_index: greptime_timestamp().to_string(),
+        table_options: std::collections::HashMap::from([(
+            "physical_metric_table".to_string(),
+            "true".to_string(),
+        )]),
+        engine: "metric".to_string(),
+        ..Default::default()
+    })
+    .await;
+    for metric in ["hidden_bin_left", "hidden_bin_right"] {
+        create(CreateTableExpr {
+            catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+            schema_name: DEFAULT_SCHEMA_NAME.to_string(),
+            table_name: metric.to_string(),
+            column_defs: vec![timestamp(), value(), tag("job"), tag("host")],
+            primary_keys: vec!["job".to_string(), "host".to_string()],
+            time_index: greptime_timestamp().to_string(),
+            table_options: std::collections::HashMap::from([(
+                "on_physical_table".to_string(),
+                "hidden_bin_phy".to_string(),
+            )]),
+            engine: "metric".to_string(),
+            ..Default::default()
+        })
+        .await;
+    }
+    for metric in ["hidden_bin_left", "hidden_bin_right"] {
+        let table = instance
+            .catalog_manager()
+            .table(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, metric, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let logical_table_id = table.table_info().table_id();
+        let route = instance
+            .partition_manager()
+            .find_physical_table_route(logical_table_id)
+            .await
+            .unwrap();
+        let region_number = route.region_routes[0].region.id.region_number();
+        standalone
+            .datanode
+            .region_server()
+            .handle_request(
+                RegionId::new(logical_table_id, region_number),
+                RegionRequest::Alter(RegionAlterRequest {
+                    kind: AlterKind::AddColumns {
+                        columns: vec![AddColumn {
+                            column_metadata: ColumnMetadata {
+                                column_schema: DatatypesColumnSchema::new(
+                                    "__unit__",
+                                    ConcreteDataType::string_datatype(),
+                                    true,
+                                ),
+                                semantic_type: SemanticType::Tag,
+                                column_id: 0,
+                            },
+                            location: None,
+                        }],
+                    },
+                }),
+            )
+            .await
+            .unwrap();
+    }
+
+    let server = crate::test_util::build_test_prom_server(instance.clone(), false, None).build();
+    let router = server.build(server.make_app()).unwrap();
+    for (metric, unit, sample) in [
+        ("hidden_bin_left", "s", 2.0f64),
+        ("hidden_bin_right", "s", 3.0f64),
+    ] {
+        let request = remote_write_v2::request_with_labels_and_samples(
+            vec![
+                ("__name__", metric),
+                ("job", "api"),
+                ("host", "h"),
+                ("__unit__", unit),
+            ],
+            vec![Sample {
+                timestamp: 60_000,
+                value: sample,
+                ..Default::default()
+            }],
+        );
+        let response = router
+            .clone()
+            .oneshot(
+                HttpRequest::post("/v1/prometheus/write?physical_table=hidden_bin_phy")
+                    .header("Content-Encoding", "snappy")
+                    .header(
+                        "Content-Type",
+                        "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                    )
+                    .header("x-greptime-hints", "auto_create_table=false")
+                    .body(Body::from(
+                        snappy_compress(&request.encode_to_vec()).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            204,
+            "{:?}",
+            to_bytes(response.into_body(), usize::MAX).await.unwrap()
+        );
+    }
+    drop(router);
+
+    for expression in [
+        "hidden_bin_left + hidden_bin_right",
+        "hidden_bin_left + ignoring(job) hidden_bin_right",
+    ] {
+        let sql = format!("TQL EVAL (60, 60, '60s') {expression}");
+        let native = native_labelled_rows(native_tql_output(&instance, &sql, true).await)
+            .await
+            .1;
+        assert_eq!(
+            1,
+            native.len(),
+            "{expression}: the visible labels must match across hidden identities: {native:?}"
+        );
+        assert!(
+            (native[0].2 - 5.0).abs() < 1e-9,
+            "{expression}: unexpected value: {native:?}"
+        );
+        let legacy = native_labelled_rows(native_tql_output(&instance, &sql, false).await)
+            .await
+            .1;
+        assert_eq!(
+            native, legacy,
+            "{expression}: native and legacy answers differ"
+        );
     }
 }
 
@@ -22809,6 +23160,182 @@ async fn native_promql_nullable_key_windows_stay_regional_and_drops_stay_fronten
         assert_eq!(
             sorted_rows(native.1),
             sorted_rows(legacy.1),
+            "{expression}: native and legacy rows differ"
+        );
+    }
+}
+
+/// A logical metric table may declare required tags while the physical schema stores every tag
+/// nullable, and remote write can omit a required tag. Missing and empty tag values stay two stored
+/// series but one Prometheus identity, so normalizing drops must stay on the frontend and must not
+/// duplicate identities, while a metadata-label-only window stays regional.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_required_logical_tag_uses_physical_nullability() {
+    use api::greptime_proto::io::prometheus::write::v2::{Request, Sample, TimeSeries};
+    use axum::body::{Body, to_bytes};
+    use http::Request as HttpRequest;
+    use prost::Message;
+    use servers::prom_store::snappy_compress;
+    use tower::ServiceExt;
+
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_required_logical_tag_physical_nullable",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE required_physical (job STRING NOT NULL, host STRING, ts TIMESTAMP TIME INDEX, \
+         val DOUBLE, PRIMARY KEY(job, host)) ENGINE=metric \
+         WITH ('physical_metric_table'='true', 'sst_format'='narthex'); \
+         CREATE TABLE required_metric (job STRING NOT NULL, host STRING NOT NULL, \
+         ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(job, host)) ENGINE=metric \
+         WITH ('on_physical_table'='required_physical')",
+        QueryContext::arc(),
+    )
+    .await;
+
+    let mut symbols = vec![
+        String::new(),
+        "__name__".to_string(),
+        "required_metric".to_string(),
+        "job".to_string(),
+        "host".to_string(),
+    ];
+    let mut push_symbol = |value: &str| -> u32 {
+        if let Some(index) = symbols.iter().position(|symbol| symbol == value) {
+            return index as u32;
+        }
+        let index = symbols.len();
+        symbols.push(value.to_string());
+        index as u32
+    };
+    let mut timeseries = Vec::new();
+    for job in 0..40 {
+        let job_name = format!("j{job:02}");
+        let job_ref = push_symbol(&job_name);
+        for (empty_host, factor) in [(false, 1u64), (true, 2u64)] {
+            let mut labels_refs = vec![1, 2, 3, job_ref];
+            if empty_host {
+                labels_refs.extend([4, 0]);
+            }
+            let samples = [0u64, 60, 120]
+                .into_iter()
+                .map(|seconds| Sample {
+                    timestamp: (seconds * 1000) as i64,
+                    value: (seconds * factor) as f64,
+                    ..Default::default()
+                })
+                .collect();
+            timeseries.push(TimeSeries {
+                labels_refs,
+                samples,
+                ..Default::default()
+            });
+        }
+    }
+    let request = Request {
+        symbols,
+        timeseries,
+    };
+    let server = crate::test_util::build_test_prom_server(instance.clone(), false, None).build();
+    let router = server.build(server.make_app()).unwrap();
+    let response = router
+        .clone()
+        .oneshot(
+            HttpRequest::post("/v1/prometheus/write")
+                .header("Content-Encoding", "snappy")
+                .header(
+                    "Content-Type",
+                    "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                )
+                .body(Body::from(
+                    snappy_compress(&request.encode_to_vec()).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        204,
+        "{:?}",
+        to_bytes(response.into_body(), usize::MAX).await.unwrap()
+    );
+    execute_all(
+        &instance,
+        "ADMIN FLUSH_TABLE('required_physical')",
+        QueryContext::arc(),
+    )
+    .await;
+
+    fn sorted_rows(
+        mut rows: Vec<(i64, std::collections::BTreeMap<String, String>, f64)>,
+    ) -> Vec<(i64, std::collections::BTreeMap<String, String>, f64)> {
+        rows.sort_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| left.1.cmp(&right.1))
+                .then_with(|| left.2.total_cmp(&right.2))
+        });
+        rows
+    }
+
+    for (expression, frontend_marker, regional_marker) in [
+        ("abs(required_metric)", "Map: abs", None),
+        ("required_metric * 2", "Binary: *", None),
+        ("timestamp(required_metric)", "timestamp", None),
+        (
+            "rate(required_metric[2m]) * 8",
+            "Binary: *",
+            Some("Window: rate"),
+        ),
+    ] {
+        let sql = format!("TQL EVAL (60, 120, '60s') {expression}");
+        observer.clear();
+        let native = native_labelled_rows(native_tql_output(&instance, &sql, true).await).await;
+        let root = observer.root_plan();
+        let frontend = fused_nodes_in_root(&root);
+        assert_eq!(
+            1,
+            frontend.len(),
+            "{expression}: the frontend keeps the normalizing drop: {}",
+            datafusion::physical_plan::displayable(root.as_ref()).indent(true)
+        );
+        let frontend_tree = fused_node_tree(&frontend[0]);
+        assert!(
+            frontend_tree.contains(frontend_marker),
+            "{expression}: the frontend owns the normalizing operation: {frontend_tree}"
+        );
+        let mut region_trees = Vec::new();
+        for plan in observer.region_plans() {
+            for fused in fused_nodes_in_root(&plan) {
+                region_trees.push(fused_node_tree(&fused));
+            }
+        }
+        assert!(
+            region_trees
+                .iter()
+                .all(|tree| !tree.contains(frontend_marker)),
+            "{expression}: the normalizing operation must not run in a region: {region_trees:?}"
+        );
+        if let Some(marker) = regional_marker {
+            assert!(
+                region_trees.iter().any(|tree| tree.contains(marker)),
+                "{expression}: the nullable ordinary key keeps the window regional: {region_trees:?}"
+            );
+        } else {
+            assert!(
+                region_trees.iter().all(|tree| !tree.contains("Window:")),
+                "{expression}: no window runs in a region without the proof: {region_trees:?}"
+            );
+        }
+        let legacy = native_labelled_rows(native_tql_output(&instance, &sql, false).await).await;
+        let native_rows = sorted_rows(native.1);
+        let legacy_rows = sorted_rows(legacy.1);
+        assert_eq!(
+            native_rows, legacy_rows,
             "{expression}: native and legacy rows differ"
         );
     }

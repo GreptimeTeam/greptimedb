@@ -91,7 +91,7 @@ use datatypes::series::frame::{
     FrameContent, FrameLabelMode, SeriesFrameDeclaration, aggregate_state_frame_schema,
 };
 use datatypes::series::histogram::{BucketSideView, HistogramView};
-use datatypes::series::raw::RawSeriesChunk;
+use datatypes::series::raw::{RawSeriesChunk, SeriesIdentity};
 use datatypes::series::samples::{DenseSamplesRef, FieldSpec, SampleRef, Samples, SeriesSchema};
 use datatypes::series::time::{EvalGrid, GridSpec};
 use futures::stream::SelectAll;
@@ -2114,6 +2114,8 @@ pub struct FusedSeriesExec {
     format: FusedOutputFormat,
     /// Whether this node is a partition-local canonical producer.
     canonical_producer: bool,
+    /// Whether a raw source's physical key has a column its bound labels do not report.
+    hidden_identity_sources: Vec<bool>,
     /// This node's partitioning, emission and boundedness.
     properties: Arc<PlanProperties>,
 }
@@ -2420,6 +2422,53 @@ fn bound_tags_cover_primary_key(
     })
 }
 
+fn scan_logical_key_columns(plan: &dyn ExecutionPlan) -> Option<Vec<ColumnId>> {
+    if let Some(scan) = plan.downcast_ref::<SeriesScanExec>() {
+        return scan.logical_primary_key_columns().map(<[ColumnId]>::to_vec);
+    }
+    if let Some(source) = plan.downcast_ref::<RawSeriesSourceExec>() {
+        let children = source.children();
+        return scan_logical_key_columns(children.first()?.as_ref());
+    }
+    if let Some(cooperative) = plan.downcast_ref::<CooperativeExec>() {
+        let children = cooperative.children();
+        return scan_logical_key_columns(children.first()?.as_ref());
+    }
+    None
+}
+
+fn hidden_physical_key(input: &dyn ExecutionPlan, label_source: &RawLabelSource) -> bool {
+    let logical_keys = scan_logical_key_columns(input);
+    matches!(label_source, RawLabelSource::PrimaryKey { .. })
+        && !bound_tags_cover_primary_key(label_source, logical_keys.as_deref())
+}
+
+fn hidden_identity_value(identity: &SeriesIdentity) -> String {
+    match identity {
+        SeriesIdentity::Metric(id) => format!("{}:{}", id.table_id, id.tsid),
+        SeriesIdentity::PrimaryKey(key) => {
+            use std::fmt::Write as _;
+
+            let mut value = String::with_capacity(key.len().saturating_mul(2));
+            for byte in key.iter() {
+                let _ = write!(value, "{byte:02x}");
+            }
+            value
+        }
+    }
+}
+
+fn add_hidden_series_identity(mut chunk: RawSeriesChunk) -> Result<RawSeriesChunk, BoxedError> {
+    let Some(metric) = chunk.metric.as_mut() else {
+        return Ok(chunk);
+    };
+    if metric.hidden_identity().is_some() {
+        return Ok(chunk);
+    }
+    metric.set_hidden_identity(Some(Arc::from(hidden_identity_value(&chunk.identity))));
+    Ok(chunk)
+}
+
 /// What the plan below a fused node proves about the series it hands over.
 enum InputProof {
     /// A per-series scan whose bound tags cover its primary key: every stored series is one series
@@ -2663,6 +2712,10 @@ impl FusedSeriesExec {
                 }
             }
         }
+        let hidden_identity_sources = inputs
+            .iter()
+            .map(|(input, label_source, _)| hidden_physical_key(input.as_ref(), label_source))
+            .collect();
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(output_schema.clone()),
             Partitioning::UnknownPartitioning(partition_count),
@@ -2705,6 +2758,7 @@ impl FusedSeriesExec {
             properties,
             format,
             canonical_producer,
+            hidden_identity_sources,
         })
     }
 
@@ -3021,11 +3075,19 @@ impl FusedSeriesExec {
                     FusedInputKind::Raw | FusedInputKind::Evaluated => None,
                 };
                 let series = Arc::clone(&self.series_schemas[source]);
+                let hidden_identity = self.hidden_identity_sources[source];
                 streams.push(
                     chunks
                         .map(move |item| {
                             item.and_then(|chunk| {
-                                in_process_feed(source, kind, &series, state.as_ref(), chunk)
+                                in_process_feed(
+                                    source,
+                                    kind,
+                                    &series,
+                                    state.as_ref(),
+                                    hidden_identity,
+                                    chunk,
+                                )
                             })
                         })
                         .boxed(),
@@ -3083,12 +3145,20 @@ impl FusedSeriesExec {
                         unpack_raw_series(frames, Some(Arc::clone(&self.series_schemas[source])))?;
                     let raw = materialize_raw_labels(raw)
                         .map_err(|error| DataFusionError::External(Box::new(error)))?;
+                    let hidden_identity = self.hidden_identity_sources[source];
                     streams.push(
                         raw.map(move |item| {
-                            item.map(|chunk| FusedFeed {
-                                source,
-                                charge: None,
-                                chunk: FusedChunk::Raw(chunk),
+                            item.and_then(|chunk| {
+                                let chunk = if hidden_identity {
+                                    add_hidden_series_identity(chunk)?
+                                } else {
+                                    chunk
+                                };
+                                Ok(FusedFeed {
+                                    source,
+                                    charge: None,
+                                    chunk: FusedChunk::Raw(chunk),
+                                })
                             })
                         })
                         .boxed(),
@@ -3265,11 +3335,19 @@ fn in_process_feed(
     kind: FusedInputKind,
     series: &Arc<SeriesSchema>,
     state: Option<&Arc<AggregateStateSchema>>,
+    hidden_identity: bool,
     handed: HandedSeriesChunk,
 ) -> Result<FusedFeed, BoxedError> {
     let (chunk, charge) = handed.into_parts();
     let chunk = match (kind, chunk) {
-        (FusedInputKind::Raw, SeriesChunk::Raw(chunk)) => FusedChunk::Raw(chunk),
+        (FusedInputKind::Raw, SeriesChunk::Raw(chunk)) => {
+            let chunk = if hidden_identity {
+                add_hidden_series_identity(chunk)?
+            } else {
+                chunk
+            };
+            FusedChunk::Raw(chunk)
+        }
         (FusedInputKind::Evaluated, SeriesChunk::Evaluated(chunk)) => FusedChunk::Evaluated(chunk),
         (FusedInputKind::AggregateState, SeriesChunk::State(chunk)) => {
             let Some(binding) = state else {

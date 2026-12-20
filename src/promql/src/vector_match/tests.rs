@@ -3805,3 +3805,102 @@ fn sort_rows_matches_stepwise_duplicate_detection() {
         assert!(results.series.values().all(|rows| rows.points.is_sorted()));
     }
 }
+
+#[test]
+fn hidden_identity_is_not_a_match_label_or_output_tag() {
+    use datatypes::series::HIDDEN_SERIES_IDENTITY_LABEL;
+
+    let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 10_000, 1).unwrap()).unwrap());
+    let schema = field_schema(1, &grid);
+    let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
+    let mut series = |name: &str, labels: &[(&str, &str)], hidden: &str, value: f64| {
+        builder.begin_series();
+        builder.push(0, &[Some(value)]).unwrap();
+        let tags = labels
+            .iter()
+            .map(|(name, value)| Label {
+                name: Arc::from(*name),
+                value: Arc::from(*value),
+            })
+            .collect();
+        let mut metric = SeriesLabels::try_new(Some(Arc::from(name)), tags).unwrap();
+        metric.set_hidden_identity(Some(Arc::from(hidden)));
+        builder
+            .finish(metric)
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("one point")
+    };
+
+    for (labels, expected_tags) in [
+        (MatchingLabels::Ignoring(Vec::new()), vec!["host", "job"]),
+        (
+            MatchingLabels::Ignoring(vec![Arc::from("job")]),
+            vec!["host"],
+        ),
+    ] {
+        let matching = BinaryMatching {
+            op: BinaryOp::Add,
+            return_bool: false,
+            labels,
+            cardinality: Cardinality::OneToOne,
+            fill: FillValues::default(),
+        };
+        let lhs = vec![series(
+            "left",
+            &[("job", "api"), ("host", "h")],
+            "hidden-left",
+            2.0,
+        )];
+        let rhs = vec![series(
+            "right",
+            &[("job", "api"), ("host", "h")],
+            "hidden-right",
+            3.0,
+        )];
+        let result = binary_vectors(&matching, &schema, &lhs, &schema, &rhs).unwrap();
+        assert_eq!(1, result.len());
+        let values = result[0].fields.get(0).unwrap().iter().collect::<Vec<_>>();
+        assert!(matches!(values.as_slice(), [SampleRef::Float(value)] if *value == 5.0));
+        let metric = &result[0].metric;
+        assert_eq!(None, metric.name());
+        assert_eq!(
+            expected_tags,
+            metric
+                .tags()
+                .iter()
+                .map(|tag| tag.name.as_ref())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(None, metric.get(HIDDEN_SERIES_IDENTITY_LABEL));
+        assert!(metric.hidden_identity().is_some());
+    }
+
+    // Duplicate visible label sets with distinct hidden identities still fail, and the error text
+    // does not expose the internal identity label.
+    let matching = BinaryMatching {
+        op: BinaryOp::Add,
+        return_bool: false,
+        labels: MatchingLabels::Ignoring(Vec::new()),
+        cardinality: Cardinality::OneToOne,
+        fill: FillValues::default(),
+    };
+    let lhs = vec![
+        series("left", &[("job", "api")], "hidden-1", 1.0),
+        series("left", &[("job", "api")], "hidden-2", 2.0),
+    ];
+    let rhs = vec![series("right", &[("job", "api")], "hidden-3", 3.0)];
+    let error = binary_vectors(&matching, &schema, &lhs, &schema, &rhs)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("multiple matches for labels {job=\"api\"}")
+            || error.contains("same labelset"),
+        "{error}"
+    );
+    assert!(
+        !error.contains(HIDDEN_SERIES_IDENTITY_LABEL),
+        "internal identity leaked into duplicate error: {error}"
+    );
+}

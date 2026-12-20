@@ -158,7 +158,7 @@ use crate::extension_plan::series_execution::{
     HandedSeriesChunk, SendableSeriesStream, SeriesCharge, SeriesChunk, SeriesExecutionPlan,
     checked_series_stream, series_execution_plan,
 };
-use crate::grid_series::{LabelSet, label_set, merge_same_labelset};
+use crate::grid_series::{LabelSet, identity_label_set, merge_same_labelset};
 use crate::native::execute::{field_segments, merge_workspace_bytes, operand_chunk_bytes};
 use crate::native::state::{StateChunk, state_bytes, state_row_of};
 use crate::source::{merge_raw_identity_charging, merge_raw_label_set_charging};
@@ -2453,14 +2453,20 @@ struct QueuedStateChunk {
 type ExactIdentity = (Option<Arc<str>>, Vec<(Arc<str>, Arc<str>)>);
 
 fn exact_identity(series: &Series) -> ExactIdentity {
+    let tags = series
+        .metric
+        .tags()
+        .iter()
+        .map(|tag| (Arc::clone(&tag.name), Arc::clone(&tag.value)));
+    let hidden = series.metric.hidden_identity().map(|hidden| {
+        (
+            Arc::<str>::from(datatypes::series::HIDDEN_SERIES_IDENTITY_LABEL),
+            Arc::<str>::from(hidden),
+        )
+    });
     (
         series.metric.name().map(Arc::<str>::from),
-        series
-            .metric
-            .tags()
-            .iter()
-            .map(|tag| (Arc::clone(&tag.name), Arc::clone(&tag.value)))
-            .collect(),
+        tags.chain(hidden).collect(),
     )
 }
 
@@ -2585,7 +2591,7 @@ fn raw_identity(chunk: &RawSeriesChunk, by_label_set: bool) -> DataFusionResult<
         let labels = chunk.metric.as_ref().ok_or_else(|| {
             DataFusionError::Execution("a label-routed raw chain carries no labels".into())
         })?;
-        return Ok(OwnerKey::RawLabelSet(label_set(labels)));
+        return Ok(OwnerKey::RawLabelSet(identity_label_set(labels)));
     }
     // A frame slice can pin every other key for the lifetime of the owner.
     Ok(OwnerKey::Raw(match &chunk.identity {
@@ -2600,16 +2606,10 @@ fn raw_identity(chunk: &RawSeriesChunk, by_label_set: bool) -> DataFusionResult<
 fn raw_chunk_slice_bytes(chunk: &RawSeriesChunk) -> DataFusionResult<usize> {
     use datafusion::arrow::array::Array;
 
-    let metric_bytes = chunk.metric.as_ref().map_or(0, |metric| {
-        metric
-            .name()
-            .map_or(0, |name| name.len())
-            .saturating_add(metric.tags().iter().fold(0usize, |bytes, tag| {
-                bytes
-                    .saturating_add(tag.name.len())
-                    .saturating_add(tag.value.len())
-            }))
-    });
+    let metric_bytes = chunk
+        .metric
+        .as_ref()
+        .map_or(0, SeriesLabels::logical_byte_size);
     // A field is one or more dense segments - a merged chunk carries one per source piece - so this
     // walks them and measures each. Asking the field for a single dense view instead answered `None`
     // for a multi-segment field, which charged nothing for bytes the router then queued. A segment is
@@ -3457,10 +3457,10 @@ impl Routing {
         let mut hasher = XxHash64::with_seed(self.seed);
         match &self.policy {
             SeriesRouting::CanonicalLabels | SeriesRouting::RawLabelSet => {
-                label_set(metric).hash(&mut hasher)
+                identity_label_set(metric).hash(&mut hasher)
             }
             SeriesRouting::CanonicalLabelsExcept(excluded) => {
-                let mut labels = label_set(metric);
+                let mut labels = identity_label_set(metric);
                 labels.retain(|(name, _)| !excluded.contains(name));
                 labels.hash(&mut hasher);
             }

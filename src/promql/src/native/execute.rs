@@ -581,15 +581,12 @@ impl Drop for NodeBuffer {
     }
 }
 
-/// The bytes a metric name holds: its name and each tag's name and value, one row per label.
+/// The bytes a metric name holds: its name and each stored tag's name and value, one row per
+/// label.
 fn metric_bytes(metric: &SeriesLabels) -> usize {
-    metric.name().map_or(0, |name| name.len())
-        + std::mem::size_of_val(metric.tags())
-        + metric
-            .tags()
-            .iter()
-            .map(|tag| tag.name.len() + tag.value.len())
-            .sum::<usize>()
+    metric
+        .logical_byte_size()
+        .saturating_add(std::mem::size_of_val(metric.tags()))
 }
 
 /// What a map node applies.

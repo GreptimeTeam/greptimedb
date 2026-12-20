@@ -2250,6 +2250,33 @@ mod tests {
             );
         }
 
+        // Histogram windows that record no annotations stay regionally evaluated, with the rows
+        // consumer reading the evaluated frame.
+        for query in [
+            "count_over_time(hist_metric[5m])",
+            "present_over_time(hist_metric[5m])",
+            "last_over_time(hist_metric[5m])",
+            "first_over_time(hist_metric[5m])",
+            "resets(hist_metric[5m])",
+            "changes(hist_metric[5m])",
+        ] {
+            let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+            let display = plan.display_indent().to_string();
+            assert!(
+                !display.contains("RawSeriesSource"),
+                "{query}: a histogram window without annotations runs in the regions: {display}"
+            );
+            let fused = fused_series_nodes(&plan);
+            assert_eq!(2, fused.len(), "{query}: {display}");
+            assert!(
+                fused.iter().any(|node| {
+                    node.format() == promql::extension_plan::FusedOutputFormat::SeriesFrame
+                        && matches!(node.children(), [LogicalPlan::TableScan(_)])
+                }),
+                "{query}: the regional producer evaluates the window over the bare scan: {display}"
+            );
+        }
+
         // A histogram window records range annotations in the process that runs it, so it stays
         // above the regions rather than evaluating regionally.
         let query = "rate(hist_metric[5m])";
@@ -2279,6 +2306,26 @@ mod tests {
             ),
             "{query}: the window reads the merged raw source: {display}"
         );
+
+        for query in [
+            "histogram_quantile(0.9, rate(hist_metric[5m]))",
+            "topk(1, rate(hist_metric[5m]))",
+            "absent(rate(hist_metric[5m]))",
+        ] {
+            let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+            let display = plan.display_indent().to_string();
+            assert!(
+                display.contains("RawSeriesSource"),
+                "{query}: the annotated histogram window keeps its raw-source boundary: {display}"
+            );
+            let fused = fused_series_nodes(&plan);
+            assert!(
+                fused
+                    .iter()
+                    .any(|node| node.tree().to_string().contains("Window: rate")),
+                "{query}: the frontend evaluates the annotated histogram window: {display}"
+            );
+        }
 
         // A histogram aggregate keeps the boundary it needs: its `Partial` reads the merged raw
         // source rather than regionally evaluated frames, because the infos a histogram fold

@@ -1014,15 +1014,7 @@ type LabelKey = Vec<(Arc<str>, Arc<str>)>;
 
 fn metric_bytes(metric: &SeriesLabels) -> usize {
     metric
-        .name()
-        .map_or(0, str::len)
-        .saturating_add(
-            metric
-                .tags()
-                .iter()
-                .map(|tag| tag.name.len() + tag.value.len())
-                .sum::<usize>(),
-        )
+        .logical_byte_size()
         .saturating_add(
             metric
                 .tags()

@@ -438,8 +438,9 @@ impl PromPlanner {
         let partitioned = table_meta.partition_column_names().next().is_some();
         // A metric logical table's scan is rewritten to its shared physical table, whose primary
         // key also carries columns other logical metrics use. Columns this logical table does
-        // not declare hold no value in its rows, so only its own primary key decides identity.
-        let key_meta = if has_verified_metric_rewrite {
+        // not declare hold no value in its rows, so only its own primary key decides identity;
+        // nullability comes from the physical schema, where every storage tag is nullable.
+        let logical_key_meta = if has_verified_metric_rewrite {
             let table_ref = self.table_ref()?;
             let provider = self
                 .table_provider
@@ -447,25 +448,30 @@ impl PromPlanner {
                 .await
                 .context(CatalogSnafu)?;
             let logical_table = self.table_from_source(&provider)?;
-            logical_table.table_info().meta.clone()
+            Some(logical_table.table_info())
         } else {
-            table_meta.clone()
+            None
         };
+        let key_meta = logical_key_meta
+            .as_ref()
+            .map_or(table_meta, |info| &info.meta);
+        let key_columns = key_meta.primary_key_indices.iter().map(|index| {
+            let logical = &key_meta.schema.column_schemas()[*index];
+            table_meta
+                .schema
+                .column_schema_by_name(&logical.name)
+                .unwrap_or(logical)
+        });
+        let key_columns = key_columns.collect::<Vec<_>>();
         // When false, a metadata drop over this table is unproved and only counted
         // (`UNPROVED_LABELSET_CHECK_NULLABLE_KEY`); nothing is collected for it.
         let keys_survive = keys_survive_metadata_drop(
             tags.iter().map(String::as_str),
-            key_meta
-                .primary_key_indices
-                .iter()
-                .map(|index| &key_meta.schema.column_schemas()[*index]),
+            key_columns.iter().copied(),
         );
         let metadata_labels_keep_keys_apart = metadata_labels_keep_keys_apart(
             tags.iter().map(String::as_str),
-            key_meta
-                .primary_key_indices
-                .iter()
-                .map(|index| &key_meta.schema.column_schemas()[*index]),
+            key_columns.iter().copied(),
         );
         // Checked here because a physical-planning refusal is an error, not a fallback. A
         // file-engine table reads through a `RowSeriesSource`, which sorts its rows into series; a

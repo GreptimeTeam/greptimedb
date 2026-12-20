@@ -347,7 +347,9 @@ pub(crate) fn drop_metric_name(metric: &SeriesLabels) -> Result<SeriesLabels> {
             .filter(|label| !reject(label))
             .cloned(),
     );
-    SeriesLabels::try_new(None, kept).map_err(series_error)
+    let mut result = SeriesLabels::try_new(None, kept).map_err(series_error)?;
+    result.set_hidden_identity(metric.hidden_identity().map(Arc::from));
+    Ok(result)
 }
 
 /// Builds a label set from the selected nonempty tags and the supplied metric name.

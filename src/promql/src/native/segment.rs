@@ -261,9 +261,13 @@ pub fn regional_placement(
                 }
                 _ => Placement::NotRegionLocal,
             },
-            // A histogram range window records warnings and infos through the process-local
-            // annotation collector; keep it where the response reads that collector.
-            NativeExpr::Window { .. } if kind == FieldKind::Histogram => Placement::NotRegionLocal,
+            // A histogram range window that records warnings and infos does so through the
+            // process-local annotation collector; keep it where the response reads that collector.
+            NativeExpr::Window { op, .. }
+                if kind == FieldKind::Histogram && op.function.records_histogram_annotations() =>
+            {
+                Placement::NotRegionLocal
+            }
             NativeExpr::Window { op, .. } if op.input_grid.is_none() => match children[0].1 {
                 Placement::Raw(source)
                     if !op.function.drops_metric_name()
@@ -2045,19 +2049,87 @@ mod tests {
             output: evaluated(&grid),
         };
 
-        // A histogram range window records annotations in the process that runs it, so it stays on
-        // the frontend even when its key proof would allow a regional prefix.
-        let rate = NativeTree::try_new(window_over_raw(&grid, RangeFunction::Rate)).unwrap();
-        let placement = regional_placement(
-            &rate,
-            &[proven(KeyDropSafety::MetadataLabelsOnly)],
-            FieldKind::Histogram,
-        )
-        .unwrap();
-        assert!(
-            placement.is_none(),
-            "a histogram rate window keeps its annotations on the frontend"
-        );
+        // A histogram range window that records annotations keeps them on the frontend even when
+        // its key proof would allow a regional prefix.
+        for function in [
+            RangeFunction::Rate,
+            RangeFunction::Increase,
+            RangeFunction::Delta,
+            RangeFunction::Irate,
+            RangeFunction::Idelta,
+            RangeFunction::AvgOverTime,
+            RangeFunction::MinOverTime,
+            RangeFunction::MaxOverTime,
+            RangeFunction::SumOverTime,
+            RangeFunction::StddevOverTime,
+            RangeFunction::StdvarOverTime,
+            RangeFunction::QuantileOverTime(0.5),
+            RangeFunction::Deriv,
+            RangeFunction::PredictLinear(1.0),
+            RangeFunction::DoubleExponentialSmoothing {
+                smoothing: 0.5,
+                trend: 0.5,
+            },
+        ] {
+            let tree = NativeTree::try_new(window_over_raw(&grid, function)).unwrap();
+            let placement = regional_placement(
+                &tree,
+                &[proven(KeyDropSafety::MetadataLabelsOnly)],
+                FieldKind::Histogram,
+            )
+            .unwrap();
+            assert!(
+                placement.is_none(),
+                "{function:?} records histogram annotations and stays on the frontend"
+            );
+        }
+
+        // A histogram window that records no annotation stays in the region under the same key
+        // proof a float window has.
+        for function in [
+            RangeFunction::CountOverTime,
+            RangeFunction::PresentOverTime,
+            RangeFunction::LastOverTime,
+            RangeFunction::FirstOverTime,
+            RangeFunction::Resets,
+            RangeFunction::Changes,
+            RangeFunction::MadOverTime,
+            RangeFunction::TsOfFirstOverTime,
+            RangeFunction::TsOfLastOverTime,
+            RangeFunction::TsOfMinOverTime,
+            RangeFunction::TsOfMaxOverTime,
+        ] {
+            let tree = NativeTree::try_new(window_over_raw(&grid, function)).unwrap();
+            let placement = regional_placement(
+                &tree,
+                &[proven(KeyDropSafety::MetadataLabelsOnly)],
+                FieldKind::Histogram,
+            )
+            .unwrap()
+            .unwrap_or_else(|| panic!("{function:?} records no annotation and places regionally"));
+            assert!(
+                placement.at_root(),
+                "{function:?} runs as the regional producer over a nullable ordinary key"
+            );
+        }
+        for function in [
+            RangeFunction::CountOverTime,
+            RangeFunction::PresentOverTime,
+            RangeFunction::Resets,
+            RangeFunction::Changes,
+        ] {
+            let tree = NativeTree::try_new(window_over_raw(&grid, function)).unwrap();
+            let placement = regional_placement(
+                &tree,
+                &[proven(KeyDropSafety::Unproven)],
+                FieldKind::Histogram,
+            )
+            .unwrap();
+            assert!(
+                placement.is_none(),
+                "{function:?} still needs a key proof because it drops the metric name"
+            );
+        }
 
         // A histogram count removes only the metric name, so a nullable key map still preserves
         // its series identities and stays one regional producer.
