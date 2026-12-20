@@ -181,8 +181,9 @@ mod tests {
     #[tokio::test]
     async fn test_prepare_scan_skips_non_pushable_filter() {
         let region = test_region().await;
-        // `host <> ...` on a string column is not a superset, so it must not be
-        // pushed; the pushable `val = 42` is still pushed.
+        // String comparisons are deferred for charset/collation reasons (see
+        // `filter::is_string_type`), so `host <> 'web'` is not pushed; the
+        // pushable `val = 42` is still pushed.
         let plan = region
             .prepare_scan(scan_with(vec![
                 col("val").eq(lit(42i64)),
@@ -198,7 +199,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_prepare_scan_no_pushdown_for_string_ordering_or_time_index() {
+    async fn test_prepare_scan_no_pushdown_for_string_or_time_index() {
         let region = test_region().await;
 
         // String `<>` is not pushed at all.
@@ -228,25 +229,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_prepare_scan_pushes_string_eq_and_multiple_filters() {
+    async fn test_prepare_scan_pushes_multiple_numeric_filters() {
         let region = test_region().await;
         let plan = region
             .prepare_scan(scan_with(vec![
-                col("host").eq(lit("web")),
                 col("val").gt_eq(lit(10i64)),
+                col("val").lt(lit(20i64)),
             ]))
             .await
             .unwrap();
         assert_eq!(
             plan.sql,
-            "SELECT `host`, `val` FROM `db`.`remote_table` WHERE `host` = ? AND `val` >= ?"
+            "SELECT `host`, `val` FROM `db`.`remote_table` WHERE `val` >= ? AND `val` < ?"
         );
         assert_eq!(
             plan.params,
-            vec![
-                mysql_async::Value::Bytes(b"web".to_vec()),
-                mysql_async::Value::Int(10)
-            ]
+            vec![mysql_async::Value::Int(10), mysql_async::Value::Int(20),]
         );
     }
 }

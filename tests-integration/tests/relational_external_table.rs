@@ -308,17 +308,20 @@ async fn test_relational_external_table_filter_pushdown() {
                 id INT NOT NULL, \
                 name VARCHAR(50) COLLATE utf8mb4_general_ci, \
                 val INT, \
-                s VARCHAR(20) CHARACTER SET latin1)"
+                s VARCHAR(20) CHARACTER SET latin1, \
+                raw VARBINARY(100), \
+                d DECIMAL(38,0), \
+                f DOUBLE)"
         ))
         .await
         .unwrap();
     source
         .query_drop(format!(
             "INSERT INTO `{remote_table}` VALUES \
-                (1, 'alice', 10, 'abc'), \
-                (2, 'bob', 20, 'abc'), \
-                (3, 'carol', 30, 'xyz'), \
-                (4, 'Bob', 40, 'xyz')"
+                (1, 'alice', 10, 'abc', X'00FF', 100000000000000000001, 1.5), \
+                (2, 'bob', 20, 'abc', X'DEADBEEF', 100000000000000000002, 0.0), \
+                (3, 'carol', 30, 'xyz', X'0000', 100000000000000000003, -1.5), \
+                (4, 'Bob', 40, 'xyz', X'FF', 100000000000000000004, 2.5)"
         ))
         .await
         .unwrap();
@@ -447,6 +450,60 @@ async fn test_relational_external_table_filter_pushdown() {
         )
         .await,
         vec![1, 2]
+    );
+
+    // Pushable VARBINARY / DECIMAL / DOUBLE columns still push after string
+    // pushdown is deferred. This exercises the same `scalar_to_param` path that
+    // broke strings: a VARBINARY value with a non-UTF-8 byte (`0xFF`) and a
+    // wide-precision DECIMAL must round-trip exactly through the bound
+    // parameters.
+    assert_eq!(
+        ids(
+            &mut conn,
+            "SELECT id FROM ext_pushdown WHERE raw = X'00FF' ORDER BY id"
+        )
+        .await,
+        vec![1]
+    );
+    assert_eq!(
+        ids(
+            &mut conn,
+            "SELECT id FROM ext_pushdown WHERE raw IN (X'DEADBEEF', X'FF') ORDER BY id"
+        )
+        .await,
+        vec![2, 4]
+    );
+    assert_eq!(
+        ids(
+            &mut conn,
+            "SELECT id FROM ext_pushdown WHERE d = 100000000000000000002 ORDER BY id"
+        )
+        .await,
+        vec![2]
+    );
+    assert_eq!(
+        ids(
+            &mut conn,
+            "SELECT id FROM ext_pushdown WHERE d IN (100000000000000000001, 100000000000000000003) ORDER BY id"
+        )
+        .await,
+        vec![1, 3]
+    );
+    assert_eq!(
+        ids(
+            &mut conn,
+            "SELECT id FROM ext_pushdown WHERE f = 2.5 ORDER BY id"
+        )
+        .await,
+        vec![4]
+    );
+    assert_eq!(
+        ids(
+            &mut conn,
+            "SELECT id FROM ext_pushdown WHERE f IN (1.5, 2.5) ORDER BY id"
+        )
+        .await,
+        vec![1, 4]
     );
 
     // At least one pushable query must have actually sent a `WHERE` clause to
