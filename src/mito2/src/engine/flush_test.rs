@@ -66,7 +66,7 @@ use crate::test_util::{
     delete_rows_schema, flush_region, kafka_log_store_factory, multiple_log_store_factories,
     prepare_test_for_kafka_log_store, put_rows, raft_engine_log_store_factory, reopen_region,
     reopen_region_with, rows_schema, single_kafka_log_store_factory, sparse_metric_create_request,
-    sparse_metric_put,
+    sparse_metric_put, ts_ms_value,
 };
 use crate::time_provider::TimeProvider;
 use crate::time_provider::mock::MockTimeProvider;
@@ -645,6 +645,60 @@ impl EventListener for RegionFlushGate {
             self.resume_blocked_flush.notified().await;
         }
     }
+}
+
+/// A failed write can leave an empty time partition behind.
+#[tokio::test]
+async fn test_flush_with_empty_time_partition() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    let mut rows = build_rows(0, 2);
+    // No time partition can hold this timestamp.
+    rows[1].values[2] = ts_ms_value(i64::MAX);
+    let rows = Rows {
+        schema: schema.clone(),
+        rows,
+    };
+    let put = RegionPutRequest {
+        skip_wal: false,
+        rows,
+        hint: None,
+        partition_expr_version: None,
+    };
+    engine
+        .handle_request(region_id, RegionRequest::Put(put))
+        .await
+        .unwrap_err();
+    const DAY: usize = 24 * 60 * 60;
+    let rows = build_rows(DAY, DAY + 1);
+    put_rows(&engine, region_id, Rows { schema, rows }).await;
+    let memtables = engine
+        .get_region(region_id)
+        .unwrap()
+        .version()
+        .memtables
+        .list_memtables();
+    let mut num_rows = memtables
+        .iter()
+        .map(|mem| mem.stats().num_rows())
+        .collect::<Vec<_>>();
+    num_rows.sort_unstable();
+    assert_eq!(vec![0, 1], num_rows);
+
+    flush_region(&engine, region_id, None).await;
+    let version = engine.get_region(region_id).unwrap().version();
+    assert!(version.memtables.is_empty());
+    let files = &version.ssts.levels()[0].files;
+    let num_rows = files.values().map(|file| file.meta_ref().num_rows);
+    assert_eq!(vec![1], num_rows.collect::<Vec<_>>());
 }
 
 #[tokio::test]

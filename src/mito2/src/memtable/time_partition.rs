@@ -242,8 +242,7 @@ impl TimePartitions {
     /// It creates new partitions if necessary.
     pub fn write(&self, kvs: &KeyValues) -> Result<()> {
         if let Some(bulk_schema) = &self.bulk_schema {
-            let part = self.convert_writes(slice::from_ref(kvs), bulk_schema)?;
-            return self.split_part(part, |memtable, part| memtable.write_bulk(part));
+            return install_parts(self.prepare_group(slice::from_ref(kvs), bulk_schema)?);
         }
 
         // Get all parts.
@@ -275,10 +274,7 @@ impl TimePartitions {
 
     /// Writes a bulk part.
     pub fn write_bulk(&self, part: BulkPart) -> Result<()> {
-        match self.convert_bulk(part)? {
-            Some(part) => self.split_part(part, |memtable, part| memtable.write_bulk(part)),
-            None => Ok(()),
-        }
+        install_parts(self.convert_and_split_bulk(part)?)
     }
 
     /// Returns the schema of the parts that the memtables take, or `None` if they do not use bulk
@@ -332,27 +328,19 @@ impl TimePartitions {
     }
 
     fn prepare_group(&self, group: &[KeyValues], bulk_schema: &SchemaRef) -> Result<SplitParts> {
-        self.collect_parts(self.convert_writes(group, bulk_schema)?)
+        self.split_part(self.convert_writes(group, bulk_schema)?)
     }
 
     /// Converts a bulk part and splits it by time partition.
     pub(crate) fn prepare_bulk(&self, part: BulkPart) -> PreparedWrites {
-        let parts = match self.convert_bulk(part) {
-            Ok(Some(part)) => self.collect_parts(part),
-            Ok(None) => Ok(SplitParts::new()),
-            Err(err) => Err(err),
-        };
-        PreparedWrites(vec![(1, parts)])
+        PreparedWrites(vec![(1, self.convert_and_split_bulk(part))])
     }
 
-    /// Splits a converted part by time partition.
-    fn collect_parts(&self, part: BulkPart) -> Result<SplitParts> {
-        let mut parts = SplitParts::new();
-        self.split_part(part, |memtable, part| {
-            parts.push((memtable.clone(), part));
-            Ok(())
-        })?;
-        Ok(parts)
+    fn convert_and_split_bulk(&self, part: BulkPart) -> Result<SplitParts> {
+        match self.convert_bulk(part)? {
+            Some(part) => self.split_part(part),
+            None => Ok(SplitParts::new()),
+        }
     }
 
     /// Converts mutations into one sorted part.
@@ -386,13 +374,8 @@ impl TimePartitions {
         )
     }
 
-    /// Splits a bulk part by time partition without converting and calls `f` with each memtable and
-    /// its rows. Creates missing partitions.
-    fn split_part(
-        &self,
-        part: BulkPart,
-        mut f: impl FnMut(&MemtableRef, BulkPart) -> Result<()>,
-    ) -> Result<()> {
+    /// Splits a bulk part by time partition without converting. Creates missing partitions.
+    fn split_part(&self, part: BulkPart) -> Result<SplitParts> {
         let time_type = self
             .metadata
             .time_index_column()
@@ -412,12 +395,13 @@ impl TimePartitions {
 
         if matching_parts.len() == 1 && missing_parts.is_empty() {
             // fast path: all timestamps fall in one time partition.
-            return f(&matching_parts[0].memtable, part);
+            return Ok(smallvec![(matching_parts[0].memtable.clone(), part)]);
         }
 
+        let mut parts = SplitParts::new();
         for matching in matching_parts {
             if let Some(filtered) = matching.filter_part(&part)? {
-                f(&matching.memtable, filtered)?;
+                parts.push((matching.memtable.clone(), filtered));
             }
         }
 
@@ -427,10 +411,10 @@ impl TimePartitions {
                 self.get_or_create_time_partition(missing, &mut inner)?
             };
             if let Some(filtered) = new_part.filter_part(&part)? {
-                f(&new_part.memtable, filtered)?;
+                parts.push((new_part.memtable, filtered));
             }
         }
-        Ok(())
+        Ok(parts)
     }
 
     // Creates or gets parts with given start timestamp.
@@ -1251,58 +1235,48 @@ mod tests {
         let write = |window: Duration| {
             let partitions =
                 TimePartitions::new(metadata.clone(), builder.clone(), 0, Some(window));
+            let kvs = memtable_util::build_key_values(&metadata, "a".into(), 0, &[1200, 2200], 0);
+            let written = partitions.write(&kvs).is_ok();
+            assert_eq!(!written, partitions.is_empty());
             let forked = partitions.fork(&metadata, Some(window));
             assert_eq!(partitions.part_duration(), forked.part_duration());
-            let kvs = memtable_util::build_key_values(&metadata, "a".into(), 0, &[1200, 2200], 0);
-            let schema = partitions.bulk_schema().unwrap();
-            let errors = partitions.prepare_mutations(&[kvs], schema).install();
-            let num_errors = errors.flatten().count();
-            (partitions.part_duration().as_secs(), num_errors)
+            (partitions.part_duration(), written)
         };
-        assert_eq!((1, 0), write(Duration::ZERO));
-        assert_eq!((1, 0), write(Duration::from_millis(500)));
-        assert_eq!((1, 0), write(Duration::from_millis(1500)));
-        assert_eq!((2, 0), write(Duration::from_secs(2)));
+        let second = Duration::from_secs(1);
+        assert_eq!((second, true), write(Duration::ZERO));
+        assert_eq!((second, true), write(Duration::from_millis(500)));
+        assert_eq!((second, true), write(Duration::from_millis(1500)));
+        assert_eq!((2 * second, true), write(2 * second));
         // No time partition can be so long.
-        assert_eq!((u64::MAX, 1), write(Duration::MAX));
+        assert_eq!((Duration::from_secs(u64::MAX), false), write(Duration::MAX));
     }
 
-    /// A single write installs the rows of each partition before it creates the next one.
+    /// A write installs none of its rows if one of them has no valid partition.
     #[test]
-    fn test_failed_write_keeps_rows_of_earlier_partitions() {
+    fn test_failed_write_leaves_an_empty_partition() {
         let metadata = memtable_util::metadata_for_test();
         let builder = Arc::new(BulkMemtableBuilder::default());
         let partitions = TimePartitions::new(metadata.clone(), builder, 0, None);
         let kvs = |timestamps: &[i64]| {
             memtable_util::build_key_values(&metadata, "a".into(), 0, timestamps, 0)
         };
-        partitions.write(&kvs(&[0])).unwrap();
-        // No time partition can hold the last timestamp.
-        partitions.write(&kvs(&[1, i64::MAX])).unwrap_err();
-        assert_eq!(2, partitions.num_rows());
-    }
-
-    /// A write of a batch installs none of its rows if one of them has no valid partition.
-    #[test]
-    fn test_failed_write_of_a_batch_leaves_an_empty_partition() {
-        let metadata = memtable_util::metadata_for_test();
-        let builder = Arc::new(BulkMemtableBuilder::default());
-        let partitions = TimePartitions::new(metadata.clone(), builder, 0, None);
-        let write = |timestamps: &[i64]| {
-            let kvs = memtable_util::build_key_values(&metadata, "a".into(), 0, timestamps, 0);
-            let prepared = partitions.prepare_mutations(&[kvs], partitions.bulk_schema().unwrap());
+        let batch_fails = |timestamps: &[i64]| {
+            let schema = partitions.bulk_schema().unwrap();
+            let prepared = partitions.prepare_mutations(&[kvs(timestamps)], schema);
             let failed = prepared.install().map(|err| err.is_some());
             failed.collect::<Vec<_>>()
         };
-        assert_eq!(vec![true], write(&[0, i64::MAX]));
+        partitions.write(&kvs(&[0, i64::MAX])).unwrap_err();
+        assert_eq!(vec![true], batch_fails(&[1, i64::MAX]));
         assert!(partitions.is_empty());
         let [empty] = &partitions.list_partitions()[..] else {
             panic!("expects one partition");
         };
-        // A later write uses the same partition.
-        assert_eq!(vec![false], write(&[0]));
+        // Later writes use the same partition.
+        assert_eq!(vec![false], batch_fails(&[0]));
+        partitions.write(&kvs(&[1])).unwrap();
         assert_eq!(1, partitions.num_partitions());
-        assert_eq!(1, empty.memtable.stats().num_rows);
+        assert_eq!(2, empty.memtable.stats().num_rows);
     }
 
     #[test]

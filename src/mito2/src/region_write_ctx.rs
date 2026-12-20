@@ -411,7 +411,9 @@ impl RegionWriteCtx {
         let bulk_parts = bulk_parts
             .map(|(part, notify)| (part.sequence, (notify, part.num_rows()), Write::Bulk(part)));
         let mut writes = mutations.chain(bulk_parts).collect::<Vec<_>>();
-        writes.sort_by_key(|(sequence, ..)| *sequence);
+        if in_order {
+            writes.sort_by_key(|(sequence, ..)| *sequence);
+        }
         let writes = writes.into_iter().map(|(_, notify, write)| (notify, write));
         let (notifiers, writes): (Vec<_>, Vec<_>) = writes.unzip();
 
@@ -778,6 +780,7 @@ fn group_writes(
     else {
         return (None, separate_groups(writes));
     };
+    let keeps_order = starts.is_sorted();
     let mut writes = starts
         .into_iter()
         .zip(writes)
@@ -815,7 +818,7 @@ fn group_writes(
             open = Some((start, num_rows, num_bytes));
         }
     }
-    (Some(positions), groups)
+    ((!keeps_order).then_some(positions), groups)
 }
 
 /// Estimates the size of a mutation from up to 8 of its rows, as one task does this for the whole
@@ -1772,12 +1775,7 @@ mod tests {
             let prepare = move |item| {
                 let next = || rx.lock().unwrap().recv_timeout(wait).ok();
                 let others = std::iter::from_fn(next).take(if item == 1 { 2 } else { 0 });
-                let others = others.count();
-                if item == 1 {
-                    // Gives the tasks of the others time to complete.
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                (item, others)
+                (item, others.count())
             };
             let install = move |(item, others)| {
                 tx.send(item).unwrap();
