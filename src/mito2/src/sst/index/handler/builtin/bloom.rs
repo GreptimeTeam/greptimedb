@@ -149,6 +149,7 @@ impl IndexCreator for BloomFilterIndexer {
         Ok(targets
             .into_iter()
             .map(|target| CompletedEntry {
+                fulltext_positions: false,
                 target,
                 kind: IndexKind::Bloom,
                 format_version: 0,

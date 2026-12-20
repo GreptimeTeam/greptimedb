@@ -68,11 +68,21 @@ pub(crate) struct NativeIndexBuilder {
 }
 
 impl NativeIndexBuilder {
-    pub(crate) fn new(case_sensitive: bool, budget: usize, temp: Arc<TempFileProvider>) -> Self {
+    pub(crate) fn new(
+        case_sensitive: bool,
+        positions: bool,
+        budget: usize,
+        temp: Arc<TempFileProvider>,
+    ) -> Self {
+        let writer = NativeIndexWriter::new(case_sensitive, budget);
         Self {
             batch: String::new(),
             ends: Vec::new(),
-            writer: Some(NativeIndexWriter::new(case_sensitive, budget)),
+            writer: Some(if positions {
+                writer.with_positions()
+            } else {
+                writer
+            }),
             running: None,
             running_bytes: 0,
             temp,

@@ -24,9 +24,10 @@ use datatypes::extension::json::{Json2ExtensionType, parse_legacy_json2_settings
 use datatypes::schema::{
     COLUMN_FULLTEXT_OPT_KEY_ANALYZER, COLUMN_FULLTEXT_OPT_KEY_BACKEND,
     COLUMN_FULLTEXT_OPT_KEY_CASE_SENSITIVE, COLUMN_FULLTEXT_OPT_KEY_FALSE_POSITIVE_RATE,
-    COLUMN_FULLTEXT_OPT_KEY_GRANULARITY, COLUMN_SKIPPING_INDEX_OPT_KEY_FALSE_POSITIVE_RATE,
-    COLUMN_SKIPPING_INDEX_OPT_KEY_GRANULARITY, COLUMN_SKIPPING_INDEX_OPT_KEY_TYPE, COMMENT_KEY,
-    ColumnDefaultConstraint, ColumnSchema, FulltextBackend, SchemaRef,
+    COLUMN_FULLTEXT_OPT_KEY_GRANULARITY, COLUMN_FULLTEXT_OPT_KEY_POSITIONS,
+    COLUMN_SKIPPING_INDEX_OPT_KEY_FALSE_POSITIVE_RATE, COLUMN_SKIPPING_INDEX_OPT_KEY_GRANULARITY,
+    COLUMN_SKIPPING_INDEX_OPT_KEY_TYPE, COMMENT_KEY, ColumnDefaultConstraint, ColumnSchema,
+    FulltextBackend, SchemaRef,
 };
 use datatypes::types::JsonFormat;
 use snafu::ResultExt;
@@ -174,6 +175,12 @@ fn create_column(column_schema: &ColumnSchema, quote_style: char) -> Result<Colu
             map.insert(
                 COLUMN_FULLTEXT_OPT_KEY_FALSE_POSITIVE_RATE.to_string(),
                 opt.false_positive_rate().to_string(),
+            );
+        }
+        if opt.positions {
+            map.insert(
+                COLUMN_FULLTEXT_OPT_KEY_POSITIONS.to_string(),
+                opt.positions.to_string(),
             );
         }
         extensions.fulltext_index_options = Some(map.into());

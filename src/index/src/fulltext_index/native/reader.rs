@@ -191,7 +191,7 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
         for pair in words.windows(2) {
             let start = pair[0].as_ptr() as usize - phrase.as_ptr() as usize + pair[0].len();
             let end = pair[1].as_ptr() as usize - phrase.as_ptr() as usize;
-            match index.separator_ids.get(phrase[start..end].as_bytes()) {
+            match index.separator_ids.get(&phrase.as_bytes()[start..end]) {
                 Some(&id) => separators.push(id),
                 // A separator that was dropped may be this one.
                 None if index.has_unknown => return Ok(None),
@@ -253,7 +253,11 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
 
     /// Returns the postings of `term` in each segment that has it, with their
     /// positions if `with_positions`.
-    pub(super) async fn lookup(&self, term: &[u8], with_positions: bool) -> Result<Vec<SegmentPosting>> {
+    pub(super) async fn lookup(
+        &self,
+        term: &[u8],
+        with_positions: bool,
+    ) -> Result<Vec<SegmentPosting>> {
         let positions = self.positions.as_ref().filter(|_| with_positions);
         let mut postings = Vec::new();
         for (segment, directory) in self.directories.iter().enumerate() {
@@ -280,7 +284,10 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
                 };
                 SegmentPosting { rows, positions }
             } else {
-                match self.find_in_block(address, term, positions.is_some()).await? {
+                match self
+                    .find_in_block(address, term, positions.is_some())
+                    .await?
+                {
                     Some(posting) => posting,
                     None => continue,
                 }

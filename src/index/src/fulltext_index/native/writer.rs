@@ -25,8 +25,8 @@ use crate::fulltext_index::error::{
 use crate::fulltext_index::native::{
     BLOCK_BYTES, DIRECT, DIRECT_MIN_ROWS, FORMAT_VERSION, FORMAT_VERSION_POSITIONS,
     MAX_FRAME_BYTES, MAX_SEPARATOR_BYTES, MAX_SEPARATORS, MODE_LOWERED, MODE_LOWERED_REGULAR,
-    MODE_SENSITIVE, SEPARATOR_FIRST_ID, SEPARATOR_OVERLAP, SEPARATOR_UNKNOWN, invalid,
-    seal_frame, u32_len, write_varint,
+    MODE_SENSITIVE, SEPARATOR_FIRST_ID, SEPARATOR_OVERLAP, SEPARATOR_UNKNOWN, invalid, seal_frame,
+    u32_len, write_varint,
 };
 
 /// Estimated bytes a new term reserves in the term map before it is inserted,
@@ -162,7 +162,10 @@ impl NativeIndexWriter {
         self.charged
             + self.encoded.capacity()
             + self.directories.capacity()
-            + self.positions.as_ref().map_or(0, Positions::separator_bytes)
+            + self
+                .positions
+                .as_ref()
+                .map_or(0, Positions::separator_bytes)
     }
 
     /// Indexes one row. A NULL row is pushed as an empty string.
@@ -280,7 +283,10 @@ impl NativeIndexWriter {
         }
         let mut directory = MapBuilder::memory();
         let mut position_directory = MapBuilder::memory();
-        let mut position_terms = self.positions.as_mut().map(|p| std::mem::take(&mut p.terms));
+        let mut position_terms = self
+            .positions
+            .as_mut()
+            .map(|p| std::mem::take(&mut p.terms));
         let mut block = Block {
             positions: position_terms.as_ref().map(|_| Vec::new()),
             ..Default::default()

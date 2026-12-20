@@ -1053,6 +1053,7 @@ impl TryFrom<v1::SetIndex> for SetIndexOption {
                     x.granularity as u32,
                     x.false_positive_rate,
                 )
+                .and_then(|options| options.with_positions(x.positions))
                 .context(InvalidIndexOptionSnafu)?,
             },
             #[cfg(not(feature = "enterprise"))]

@@ -1,0 +1,205 @@
+CREATE TABLE ft_positions_bloom (
+    ts TIMESTAMP TIME INDEX,
+    msg TEXT FULLTEXT INDEX WITH (backend = 'bloom', positions = 'true'),
+);
+
+Error: 1002(Unexpected), Invalid fulltext option: positions require backend 'inverted'
+
+CREATE TABLE ft_positions (
+    ts TIMESTAMP TIME INDEX,
+    msg TEXT FULLTEXT INDEX WITH (backend = 'inverted'),
+);
+
+Affected Rows: 0
+
+INSERT INTO ft_positions VALUES
+(1, 'could not connect'),
+(2, 'could  not connect'),
+(3, 'not could');
+
+Affected Rows: 3
+
+ADMIN FLUSH_TABLE('ft_positions');
+
++-----------------------------------+
+| ADMIN FLUSH_TABLE('ft_positions') |
++-----------------------------------+
+| 0                                 |
++-----------------------------------+
+
+ALTER TABLE ft_positions MODIFY COLUMN msg SET FULLTEXT INDEX WITH (backend = 'bloom', positions = 'true');
+
+Error: 1002(Unexpected), Invalid fulltext option: positions require backend 'inverted'
+
+ALTER TABLE ft_positions MODIFY COLUMN msg SET FULLTEXT INDEX WITH (backend = 'inverted', positions = 'true');
+
+Affected Rows: 0
+
+SHOW CREATE TABLE ft_positions;
+
++--------------+-----------------------------------------------------------------------------------------------------------------------------------+
+| Table        | Create Table                                                                                                                      |
++--------------+-----------------------------------------------------------------------------------------------------------------------------------+
+| ft_positions | CREATE TABLE IF NOT EXISTS "ft_positions" (                                                                                       |
+|              |   "ts" TIMESTAMP(3) NOT NULL,                                                                                                     |
+|              |   "msg" STRING NULL FULLTEXT INDEX WITH(analyzer = 'English', backend = 'tantivy', case_sensitive = 'false', positions = 'true'), |
+|              |   TIME INDEX ("ts")                                                                                                               |
+|              | )                                                                                                                                 |
+|              |                                                                                                                                   |
+|              | ENGINE=mito                                                                                                                       |
+|              |                                                                                                                                   |
++--------------+-----------------------------------------------------------------------------------------------------------------------------------+
+
+INSERT INTO ft_positions VALUES
+(4, 'Could Not open'),
+(5, 'could-not open'),
+(6, 'xcould not');
+
+Affected Rows: 3
+
+ADMIN FLUSH_TABLE('ft_positions');
+
++-----------------------------------+
+| ADMIN FLUSH_TABLE('ft_positions') |
++-----------------------------------+
+| 0                                 |
++-----------------------------------+
+
+-- The first file was written without positions, the second with them.
+SELECT min_ts, index_version FROM information_schema.ssts_manifest
+WHERE table_id = (SELECT table_id FROM information_schema.tables WHERE table_name = 'ft_positions')
+ORDER BY min_ts;
+
++-------------------------+---------------+
+| min_ts                  | index_version |
++-------------------------+---------------+
+| 1970-01-01T00:00:00.001 | 0             |
+| 1970-01-01T00:00:00.004 | 0             |
++-------------------------+---------------+
+
+-- Only the file without positions is rebuilt.
+ADMIN BUILD_INDEX('ft_positions');
+
++-----------------------------------+
+| ADMIN BUILD_INDEX('ft_positions') |
++-----------------------------------+
+| 0                                 |
++-----------------------------------+
+
+SELECT min_ts, index_version FROM information_schema.ssts_manifest
+WHERE table_id = (SELECT table_id FROM information_schema.tables WHERE table_name = 'ft_positions')
+ORDER BY min_ts;
+
++-------------------------+---------------+
+| min_ts                  | index_version |
++-------------------------+---------------+
+| 1970-01-01T00:00:00.001 | 1             |
+| 1970-01-01T00:00:00.004 | 0             |
++-------------------------+---------------+
+
+SELECT ts FROM ft_positions WHERE matches_term(lower(msg), 'could not') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.004 |
++-------------------------+
+
+-- SQLNESS ARG restart=true
+-- The rebuilt file keeps its positions after a restart, so nothing is rebuilt again.
+ADMIN BUILD_INDEX('ft_positions');
+
++-----------------------------------+
+| ADMIN BUILD_INDEX('ft_positions') |
++-----------------------------------+
+| 0                                 |
++-----------------------------------+
+
+SELECT min_ts, index_version FROM information_schema.ssts_manifest
+WHERE table_id = (SELECT table_id FROM information_schema.tables WHERE table_name = 'ft_positions')
+ORDER BY min_ts;
+
++-------------------------+---------------+
+| min_ts                  | index_version |
++-------------------------+---------------+
+| 1970-01-01T00:00:00.001 | 1             |
+| 1970-01-01T00:00:00.004 | 0             |
++-------------------------+---------------+
+
+-- Files with positions also serve a column without them.
+ALTER TABLE ft_positions MODIFY COLUMN msg SET FULLTEXT INDEX WITH (backend = 'inverted');
+
+Affected Rows: 0
+
+SHOW CREATE TABLE ft_positions;
+
++--------------+---------------------------------------------------------------------------------------------------------------+
+| Table        | Create Table                                                                                                  |
++--------------+---------------------------------------------------------------------------------------------------------------+
+| ft_positions | CREATE TABLE IF NOT EXISTS "ft_positions" (                                                                   |
+|              |   "ts" TIMESTAMP(3) NOT NULL,                                                                                 |
+|              |   "msg" STRING NULL FULLTEXT INDEX WITH(analyzer = 'English', backend = 'tantivy', case_sensitive = 'false'), |
+|              |   TIME INDEX ("ts")                                                                                           |
+|              | )                                                                                                             |
+|              |                                                                                                               |
+|              | ENGINE=mito                                                                                                   |
+|              |                                                                                                               |
++--------------+---------------------------------------------------------------------------------------------------------------+
+
+ADMIN BUILD_INDEX('ft_positions');
+
++-----------------------------------+
+| ADMIN BUILD_INDEX('ft_positions') |
++-----------------------------------+
+| 0                                 |
++-----------------------------------+
+
+SELECT min_ts, index_version FROM information_schema.ssts_manifest
+WHERE table_id = (SELECT table_id FROM information_schema.tables WHERE table_name = 'ft_positions')
+ORDER BY min_ts;
+
++-------------------------+---------------+
+| min_ts                  | index_version |
++-------------------------+---------------+
+| 1970-01-01T00:00:00.001 | 1             |
+| 1970-01-01T00:00:00.004 | 0             |
++-------------------------+---------------+
+
+-- Switching to Bloom rebuilds every file.
+ALTER TABLE ft_positions MODIFY COLUMN msg SET FULLTEXT INDEX WITH (backend = 'bloom');
+
+Affected Rows: 0
+
+ADMIN BUILD_INDEX('ft_positions');
+
++-----------------------------------+
+| ADMIN BUILD_INDEX('ft_positions') |
++-----------------------------------+
+| 0                                 |
++-----------------------------------+
+
+SELECT min_ts, index_version FROM information_schema.ssts_manifest
+WHERE table_id = (SELECT table_id FROM information_schema.tables WHERE table_name = 'ft_positions')
+ORDER BY min_ts;
+
++-------------------------+---------------+
+| min_ts                  | index_version |
++-------------------------+---------------+
+| 1970-01-01T00:00:00.001 | 2             |
+| 1970-01-01T00:00:00.004 | 1             |
++-------------------------+---------------+
+
+SELECT ts FROM ft_positions WHERE matches_term(lower(msg), 'could not') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.004 |
++-------------------------+
+
+DROP TABLE ft_positions;
+
+Affected Rows: 0
+

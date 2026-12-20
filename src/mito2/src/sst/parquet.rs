@@ -4063,6 +4063,7 @@ mod tests {
                     true,
                 )
                 .with_fulltext_options(FulltextOptions {
+                    positions: false,
                     enable: true,
                     analyzer: FulltextAnalyzer::English,
                     case_sensitive: false,
@@ -4081,6 +4082,7 @@ mod tests {
                     true,
                 )
                 .with_fulltext_options(FulltextOptions {
+                    positions: false,
                     enable: true,
                     analyzer: FulltextAnalyzer::English,
                     case_sensitive: false,

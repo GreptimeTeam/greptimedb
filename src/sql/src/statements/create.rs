@@ -246,7 +246,7 @@ pub(crate) fn write_skipping_index(
 }
 
 /// Writes a FULLTEXT INDEX clause, including granularity and false positive rate
-/// only for [`datatypes::schema::FulltextBackend::Bloom`].
+/// only for [`datatypes::schema::FulltextBackend::Bloom`], and positions only when set.
 pub(crate) fn write_fulltext_index(
     f: &mut Formatter<'_>,
     options: &FulltextOptions,
@@ -263,6 +263,9 @@ pub(crate) fn write_fulltext_index(
             options.granularity,
             options.false_positive_rate()
         )?;
+    }
+    if options.positions {
+        f.write_str(", positions = 'true'")?;
     }
     f.write_char(')')
 }

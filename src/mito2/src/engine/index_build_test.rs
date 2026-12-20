@@ -3062,6 +3062,7 @@ impl IndexCreator for RebuildSketchCreator {
             finished.store(true, Ordering::Relaxed);
         }
         Ok(vec![CompletedEntry {
+            fulltext_positions: false,
             target: index::target::IndexTarget::ColumnId(0),
             kind: IndexKind::Extension(ExtensionIndexKind::Hll),
             format_version: 1,

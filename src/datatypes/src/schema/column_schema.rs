@@ -77,6 +77,7 @@ pub const COLUMN_FULLTEXT_OPT_KEY_CASE_SENSITIVE: &str = "case_sensitive";
 pub const COLUMN_FULLTEXT_OPT_KEY_BACKEND: &str = "backend";
 pub const COLUMN_FULLTEXT_OPT_KEY_GRANULARITY: &str = "granularity";
 pub const COLUMN_FULLTEXT_OPT_KEY_FALSE_POSITIVE_RATE: &str = "false_positive_rate";
+pub const COLUMN_FULLTEXT_OPT_KEY_POSITIONS: &str = "positions";
 
 /// Keys used in SKIPPING index options
 pub const COLUMN_SKIPPING_INDEX_OPT_KEY_GRANULARITY: &str = "granularity";
@@ -834,6 +835,11 @@ pub struct FulltextOptions {
     /// The false positive rate of the fulltext index (for bloom backend only)
     #[serde(default = "index_options_default_false_positive_rate_in_10000")]
     pub false_positive_rate_in_10000: u32,
+    /// Whether the index records where terms occur in rows, which answers
+    /// phrases exactly (native backend only). Omitted when false so that columns
+    /// without it keep their serialized form.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub positions: bool,
 }
 
 fn fulltext_options_default_granularity() -> u32 {
@@ -894,7 +900,26 @@ impl FulltextOptions {
             backend,
             granularity,
             false_positive_rate_in_10000: (false_positive_rate * 10000.0) as u32,
+            positions: false,
         }
+    }
+
+    /// Sets whether the index records term positions.
+    pub fn with_positions(mut self, positions: bool) -> Result<Self> {
+        self.positions = positions;
+        self.check_positions()?;
+        Ok(self)
+    }
+
+    /// Rejects positions on the Bloom backend, which can't record them.
+    pub fn check_positions(&self) -> Result<()> {
+        ensure!(
+            !self.positions || self.backend != FulltextBackend::Bloom,
+            error::InvalidFulltextOptionSnafu {
+                msg: "positions require backend 'inverted'".to_string(),
+            }
+        );
+        Ok(())
     }
 
     /// Gets the false positive rate.
@@ -926,6 +951,9 @@ impl fmt::Display for FulltextOptions {
             if self.backend == FulltextBackend::Bloom {
                 write!(f, ", granularity={}", self.granularity)?;
                 write!(f, ", false_positive_rate={}", self.false_positive_rate())?;
+            }
+            if self.positions {
+                write!(f, ", positions=true")?;
             }
         }
         Ok(())
@@ -1012,6 +1040,20 @@ impl TryFrom<HashMap<String, String>> for FulltextOptions {
                 }
             }
         }
+
+        if let Some(positions) = options.get(COLUMN_FULLTEXT_OPT_KEY_POSITIONS) {
+            match positions.to_ascii_lowercase().as_str() {
+                "true" => fulltext_options.positions = true,
+                "false" => fulltext_options.positions = false,
+                _ => {
+                    return InvalidFulltextOptionSnafu {
+                        msg: format!("{positions}, expected: 'true' | 'false'"),
+                    }
+                    .fail();
+                }
+            }
+        }
+        fulltext_options.check_positions()?;
 
         if fulltext_options.backend == FulltextBackend::Bloom {
             // Parse granularity with default value 10240
@@ -1908,6 +1950,30 @@ mod tests {
 
         let options_str = serde_json::to_string(&options).unwrap();
         assert_eq!(options_str, original_options);
+    }
+
+    #[test]
+    fn test_fulltext_options_positions() {
+        let parse = |pairs: &[(&str, &str)]| {
+            FulltextOptions::try_from(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect::<HashMap<_, _>>(),
+            )
+        };
+        let options = parse(&[("backend", "inverted"), ("positions", "TRUE")]).unwrap();
+        assert!(options.positions);
+        let json = serde_json::to_string(&options).unwrap();
+        assert!(json.ends_with(",\"positions\":true}"), "{json}");
+        assert_eq!(
+            serde_json::from_str::<FulltextOptions>(&json).unwrap(),
+            options
+        );
+        assert!(!parse(&[("backend", "inverted")]).unwrap().positions);
+        assert!(parse(&[("backend", "bloom"), ("positions", "true")]).is_err());
+        assert!(parse(&[("positions", "true")]).is_err());
+        assert!(parse(&[("backend", "inverted"), ("positions", "yes")]).is_err());
     }
 
     #[test]

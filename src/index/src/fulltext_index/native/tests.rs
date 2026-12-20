@@ -262,7 +262,18 @@ fn contains_phrase(text: &str, phrase: &str) -> bool {
 #[tokio::test]
 async fn phrase_matches_like_matches_term() {
     let long = "-".repeat(MAX_SEPARATOR_BYTES + 1);
-    let separators = [" ", "  ", "-", ". ", "_", "\t", "", "é", "中", long.as_str()];
+    let separators = [
+        " ",
+        "  ",
+        "-",
+        ". ",
+        "_",
+        "\t",
+        "",
+        "é",
+        "中",
+        long.as_str(),
+    ];
     let words = ["could", "not", "error", "a", "x9", "中华"];
     // Rows written by hand cover the edge cases; the rest are random.
     let mut texts: Vec<String> = [
@@ -351,7 +362,14 @@ async fn phrase_matches_like_matches_term() {
         }
     }
     assert_eq!(decided, phrases.len() - 1);
-    assert!(!reader.phrase("error error").await.unwrap().unwrap().is_empty());
+    assert!(
+        !reader
+            .phrase("error error")
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(reader.phrase("could;not").await.unwrap(), None);
 
     for undecided in ["中华 error", "could not.", "-could", "Could"] {
@@ -381,7 +399,14 @@ async fn phrase_separator_absent_from_rows() {
     let blob = writer.finish().unwrap();
     let reader = NativeIndexReader::open(&blob, 1).await.unwrap();
     // No row has `-`, and no separator was dropped, so no row can match.
-    assert!(reader.phrase("could-not").await.unwrap().unwrap().is_empty());
+    assert!(
+        reader
+            .phrase("could-not")
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -396,7 +421,10 @@ async fn separators_tell_han_overlap_from_text() {
     let id = |s: &str| ids[s.as_bytes()];
     let expected = [
         // `中华` ends row 1 followed by `。`, and overlaps `华人` in row 2.
-        ("中华", vec![(0, vec![(0, id("。"))]), (1, vec![(0, SEPARATOR_OVERLAP)])]),
+        (
+            "中华",
+            vec![(0, vec![(0, id("。"))]), (1, vec![(0, SEPARATOR_OVERLAP)])],
+        ),
         ("abc", vec![(2, vec![(0, id(""))])]),
         ("中文", vec![(2, vec![(1, SEPARATOR_UNKNOWN)])]),
     ];
