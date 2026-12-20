@@ -24,7 +24,7 @@ use async_trait::async_trait;
 use common_datasource::packed_writer::WRITE_BYTES;
 use futures::TryStreamExt;
 use object_store::services::{Azblob, Fs, Gcs, Oss, S3};
-use object_store::util::{with_instrument_layers, with_retry_layers};
+use object_store::util::{is_object_storage, with_instrument_layers, with_retry_layers};
 use object_store::{
     AzblobConnection, ErrorKind, GcsConnection, ObjectStore, OssConnection, S3Connection,
 };
@@ -42,6 +42,9 @@ use crate::data::export_v2::manifest::{MANIFEST_FILE, Manifest};
 use crate::data::export_v2::schema::SchemaDefinition;
 use crate::data::export_v2::schema::{SCHEMA_DIR, SCHEMAS_FILE, SchemaSnapshot};
 use crate::data::path::data_dir_for_schema_chunk;
+
+/// Temporary file that replaces the manifest on the local file system.
+const MANIFEST_TMP_FILE: &str = "manifest.json.tmp";
 
 struct RemoteLocation {
     bucket_or_container: String,
@@ -711,7 +714,19 @@ impl SnapshotStorage for OpenDalStorage {
 
     async fn write_manifest(&self, manifest: &Manifest) -> Result<()> {
         let data = serde_json::to_vec_pretty(manifest).context(ManifestSerializeSnafu)?;
-        self.write_file(MANIFEST_FILE, data).await
+        if is_object_storage(&self.object_store) {
+            return self.write_file(MANIFEST_FILE, data).await;
+        }
+
+        // A local write truncates the file first, so an interrupted one would
+        // leave an unreadable manifest. Renaming replaces it atomically.
+        self.write_file(MANIFEST_TMP_FILE, data).await?;
+        self.object_store
+            .rename(MANIFEST_TMP_FILE, MANIFEST_FILE)
+            .await
+            .context(StorageOperationSnafu {
+                operation: format!("rename {} to {}", MANIFEST_TMP_FILE, MANIFEST_FILE),
+            })
     }
 
     async fn write_schema(&self, schema: &SchemaSnapshot) -> Result<()> {
@@ -1132,6 +1147,35 @@ mod tests {
         assert_eq!(loaded.schema_only, manifest.schema_only);
         assert_eq!(loaded.format, manifest.format);
         assert_eq!(loaded.snapshot_id, manifest.snapshot_id);
+    }
+
+    #[tokio::test]
+    async fn test_local_manifest_is_replaced_instead_of_overwritten() {
+        let dir = tempdir().unwrap();
+        let storage = make_storage_with_rooted_fs(dir.path());
+        let mut manifest = Manifest::new_full(
+            "greptime".to_string(),
+            vec!["public".to_string()],
+            TimeRange::unbounded(),
+            DataFormat::Parquet,
+        );
+        storage.write_manifest(&manifest).await.unwrap();
+
+        // The link keeps the old file reachable: it changes only if the file is
+        // written in place.
+        let old_manifest = dir.path().join("old.json");
+        std::fs::hard_link(dir.path().join(MANIFEST_FILE), &old_manifest).unwrap();
+        let old_content = std::fs::read(&old_manifest).unwrap();
+        // An interrupted write leaves its temporary file behind.
+        let tmp_manifest = dir.path().join(MANIFEST_TMP_FILE);
+        std::fs::write(&tmp_manifest, "x".repeat(64 * 1024)).unwrap();
+
+        manifest.catalog = "replaced".to_string();
+        storage.write_manifest(&manifest).await.unwrap();
+
+        assert_eq!(std::fs::read(&old_manifest).unwrap(), old_content);
+        assert_eq!(storage.read_manifest().await.unwrap().catalog, "replaced");
+        assert!(!tmp_manifest.exists());
     }
 
     #[tokio::test]
