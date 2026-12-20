@@ -28,7 +28,8 @@
 //!
 //! ```text
 //! footer     = version: u8, rows: u32 LE, mode: u8, [separators], segment*
-//! segment    = len: u32 LE, fst, [len: u32 LE, positions fst]
+//! segment    = len: u32 LE, fst, [len: u32 LE, positions fst,
+//!              common rows: u32 LE, pair rows: u32 LE]
 //! separators = has unknown: u8, count: u32 LE, (len: u8, separator)*
 //! ```
 //!
@@ -62,6 +63,15 @@
 //! [`SEPARATOR_FIRST_ID`]. Positions of the packed terms of a block are a
 //! compressed frame like their postings; those of a DIRECT term are a frame of
 //! its own, whose address the segment's positions FST holds.
+//!
+//! A blob with positions also indexes word pairs: the rows where the first
+//! word is directly followed by the separator and the second word. A segment
+//! has the pair of ASCII words `a` and `b` with a dictionary separator if both
+//! have at least `pair rows` rows in the segment and one of them at least
+//! `common rows`. It then holds at most one of two terms keyed by
+//! [`pair_key`]: the rows of the pair, or the rows that have both words but
+//! not the pair. With neither, no row of the segment has the pair. Pair terms
+//! have no positions.
 
 mod reader;
 mod writer;
@@ -101,6 +111,15 @@ const MODE_SENSITIVE: u8 = 1;
 /// Lowercased, and no row contains a character whose lowercase changes token
 /// boundaries (see `has_irregular_lowercase`).
 const MODE_LOWERED_REGULAR: u8 = 2;
+
+/// Term key of the pair of tokens `first` and `second` with `separator`
+/// between them, or of its complement: the rows with both tokens but not the
+/// pair. Tokens never contain NUL, so pair keys never equal a token and tell
+/// their parts apart.
+fn pair_key(first: &str, separator: &str, second: &str, complement: bool) -> String {
+    let suffix = if complement { "\0" } else { "" };
+    format!("{first}\0{separator}\0{second}{suffix}")
+}
 
 fn invalid(reason: &'static str) -> crate::fulltext_index::error::Error {
     InvalidNativeIndexSnafu { reason }.build()
