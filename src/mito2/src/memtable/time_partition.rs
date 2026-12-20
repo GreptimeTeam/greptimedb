@@ -678,8 +678,9 @@ impl TimePartitions {
         let missing = if bucket_num <= num_timestamps {
             (start_bucket..=end_bucket)
                 .filter_map(|start_sec| {
-                    let Some(timestamp) = Timestamp::new_second(start_sec * part_duration_sec)
-                        .convert_to(timestamp_unit)
+                    let Some(timestamp) = start_sec
+                        .checked_mul(part_duration_sec)
+                        .and_then(|start| Timestamp::new_second(start).convert_to(timestamp_unit))
                     else {
                         return Some(
                             InvalidRequestSnafu {
@@ -1199,6 +1200,28 @@ mod tests {
         assert_eq!(Duration::from_secs(10), new_parts.part_duration());
         assert_eq!(3, new_parts.list_partitions()[0].memtable.id());
         assert_eq!(4, new_parts.next_memtable_id());
+    }
+
+    #[test]
+    fn test_partition_start_out_of_range() {
+        let mut builder = RegionMetadataBuilder::new(store_api::storage::RegionId::new(1, 1));
+        builder.push_column_metadata(ColumnMetadata {
+            column_schema: ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_second_datatype(),
+                false,
+            ),
+            semantic_type: SemanticType::Timestamp,
+            column_id: 0,
+        });
+        let metadata = Arc::new(builder.build().unwrap());
+        let builder = Arc::new(TimeSeriesMemtableBuilder::default());
+        let partitions = TimePartitions::new(metadata, builder, 0, None);
+        let array: ArrayRef = Arc::new(TimestampSecondArray::from(vec![i64::MIN]));
+        let min = Timestamp::new_second(i64::MIN);
+        partitions
+            .find_partitions_by_time_range(&array, &[], min, min)
+            .unwrap_err();
     }
 
     /// A single write installs the rows of each partition before it creates the next one.

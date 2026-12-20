@@ -597,7 +597,6 @@ fn take_mutations<'a>(
         .filter_map(|(mutation, notify)| Some((notify, KeyValues::new(metadata, mutation)?)))
 }
 
-/// A write of a context.
 enum Write {
     Mutation(KeyValues),
     Bulk(BulkPart),
@@ -622,23 +621,30 @@ async fn convert_and_install(
     in_order: bool,
 ) -> Vec<Option<Arc<Error>>> {
     let mut errors = vec![None; writes.len()];
-    let partitions = mutable.clone();
-    let group = move |writes| group_writes(writes, &metadata, partitions.partitions());
-    let (positions, groups) = run_all(vec![writes], group).await.swap_remove(0);
+    let to_group = mutable.clone();
+    let (positions, groups) = common_runtime::spawn_blocking_global(move || {
+        group_writes(writes, &metadata, to_group.partitions())
+    })
+    .await
+    .unwrap();
 
     let prepare = move |group| match group {
         Group::Mutations(group) => mutable.partitions().prepare_mutations(&group, &bulk_schema),
         Group::Bulk(part) => mutable.partitions().prepare_bulk(part),
     };
-    let install = |prepared: PreparedWrites| prepared.install().collect::<Vec<_>>();
     let results = if in_order {
         let prepared = run_all(groups, prepare).await;
-        let install_all = move |prepared: Vec<_>| prepared.into_iter().flat_map(install).collect();
-        run_all(vec![prepared], install_all).await
+        common_runtime::spawn_blocking_global(move || {
+            let results = prepared.into_iter().flat_map(PreparedWrites::install);
+            results.collect::<Vec<_>>()
+        })
+        .await
+        .unwrap()
     } else {
-        run_all(groups, move |group| install(prepare(group))).await
+        let write = move |group| prepare(group).install().collect::<Vec<_>>();
+        run_all(groups, write).await.into_iter().flatten().collect()
     };
-    for (position, err) in positions.into_iter().zip(results.into_iter().flatten()) {
+    for (position, err) in positions.into_iter().zip(results) {
         errors[position] = err;
     }
     errors
@@ -681,7 +687,8 @@ where
         .collect()
 }
 
-// The limits come from the benchmarks in https://github.com/GreptimeTeam/greptimedb/pull/11417.
+// These limits are heuristics from the ingestion benchmarks in
+// https://github.com/GreptimeTeam/greptimedb/pull/11417.
 
 /// Up to this many small mutations are prepared faster if each has its own task.
 const MAX_SEPARATE_MUTATIONS: usize = 4;
@@ -712,15 +719,19 @@ fn group_writes(
         Write::Bulk(part) => partitions.bulk_partition_start(part),
     };
 
-    let small_rows = writes.iter().filter_map(|write| match write {
-        Write::Mutation(kvs) if kvs.num_rows() < MAX_SHARED_ROWS => Some(kvs.num_rows()),
-        _ => None,
-    });
-    let small_rows = small_rows.collect::<Vec<_>>();
+    let (mut num_small, mut small_rows) = (0, 0);
+    for write in &writes {
+        if let Write::Mutation(kvs) = write
+            && kvs.num_rows() < MAX_SHARED_ROWS
+        {
+            num_small += 1;
+            small_rows += kvs.num_rows();
+        }
+    }
     // JSON2 columns take their type from the rows, so each mutation converts them on its own.
     let is_json2 = |column: &ColumnMetadata| column.column_schema.data_type.is_json2();
-    let can_share = small_rows.len() > MAX_SEPARATE_MUTATIONS
-        && !metadata.column_metadatas.iter().any(is_json2);
+    let can_share =
+        num_small > MAX_SEPARATE_MUTATIONS && !metadata.column_metadatas.iter().any(is_json2);
     let starts = can_share.then(|| {
         writes
             .iter()
@@ -742,7 +753,7 @@ fn group_writes(
         .collect::<Vec<_>>();
     writes.sort_by_key(|(_, (start, _))| *start);
 
-    let enough_rows = enough_rows(small_rows.iter().sum());
+    let enough_rows = enough_rows(small_rows);
     let mut positions = Vec::with_capacity(writes.len());
     let mut groups = Vec::with_capacity(writes.len());
     // The partition, the rows and the bytes of the last group of mutations.
@@ -775,8 +786,8 @@ fn group_writes(
     (positions, groups)
 }
 
-/// Estimates the size of a mutation from up to 8 of its rows. Adding up all rows made batches of 64
-/// mutations up to 10% slower.
+/// Estimates the size of a mutation from up to 8 of its rows, as one task does this for the whole
+/// batch.
 fn estimated_bytes(kvs: &KeyValues) -> usize {
     let rows = &kvs.mutation.rows.as_ref().unwrap().rows;
     let step = rows.len().div_ceil(8).max(1);
@@ -1768,6 +1779,25 @@ mod tests {
         assert_eq!([Some(7.0), Some(4.0), Some(4.0)], values[..3]);
         // A merge keeps a delete and the value before it, so the last put stays null.
         assert_eq!([Some(6.0), None, None, Some(8.0)], values[5000..]);
+    }
+
+    #[tokio::test]
+    async fn test_shared_part_counts_written_bytes_once() {
+        async fn written_bytes(writes: &[&[i64]]) -> u64 {
+            let mut ctx = new_write_ctx(&new_last_non_null_region());
+            let written_bytes = Arc::new(AtomicU64::new(0));
+            ctx.written_bytes = Some(written_bytes.clone());
+            let push = |timestamps: &&[i64]| push_value(&mut ctx, Via::Wal, timestamps, Some(1.0));
+            let _waiters = writes.iter().map(push).collect::<Vec<_>>();
+            ctx.write_memtables().await;
+            written_bytes.load(Ordering::Relaxed)
+        }
+
+        let shared = written_bytes(&[&[0], &[1], &[2], &[3], &[4]]).await;
+        assert!(shared > 0);
+        assert_eq!(written_bytes(&[&[0, 1, 2, 3, 4]]).await, shared);
+        // Too few writes to share a part.
+        assert!(written_bytes(&[&[0], &[1, 2, 3, 4]]).await > shared);
     }
 
     #[test]
