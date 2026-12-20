@@ -4088,7 +4088,6 @@ async fn test_metadata_aggr_phrase_in_mixed_files() {
     use crate::test_util::{build_rows, flush_region, put_rows, rows_schema};
 
     let mut env = TestEnv::new().await;
-    // Built on flush, so enabling positions doesn't rebuild the first file.
     let engine = env
         .create_engine(MitoConfig {
             experimental_metadata_aggr: true,
@@ -4158,6 +4157,8 @@ async fn test_metadata_aggr_phrase_in_mixed_files() {
     };
     put(0, 3).await;
     flush_region(&engine, region_id, None).await;
+    // Only the async build mode rebuilds existing files on ALTER, so with the
+    // default the file above keeps its index without positions.
     engine
         .handle_request(
             region_id,
