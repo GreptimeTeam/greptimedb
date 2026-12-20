@@ -156,12 +156,6 @@ pub struct QueryContext {
     extensions: HashMap<String, String>,
     #[builder(setter(skip))]
     query_options_snapshotted: bool,
-    /// The `query.*` options the request itself carried, captured when the
-    /// context is snapshotted. The session configuration cannot re-derive them,
-    /// so a refresh that reads the live session has to keep them on top.
-    #[builder(default)]
-    #[builder(setter(skip))]
-    request_query_options: HashMap<String, String>,
     /// The configuration parameter are used to store the parameters that are set by the user
     #[builder(default)]
     configuration_parameter: Arc<ConfigurationVariables>,
@@ -729,20 +723,6 @@ impl QueryContext {
     pub fn effective_query_options(
         &self,
     ) -> Result<HashMap<String, String>, crate::session_config::Error> {
-        let request_options = self.request_query_options()?;
-        let mut effective = if self.query_options_snapshotted {
-            HashMap::new()
-        } else {
-            self.configuration_parameter.query_options()
-        };
-        effective.extend(request_options);
-        Ok(effective)
-    }
-
-    /// Parses the `query.*` options carried by this context's extensions.
-    fn request_query_options(
-        &self,
-    ) -> Result<HashMap<String, String>, crate::session_config::Error> {
         let mut request_options = HashMap::new();
         for (key, value) in &self.extensions {
             if crate::hints::is_reserved_extension_key(key) {
@@ -774,15 +754,18 @@ impl QueryContext {
                 request_options.insert(canonical, normalized);
             }
         }
-        Ok(request_options)
+        let mut effective = if self.query_options_snapshotted {
+            HashMap::new()
+        } else {
+            self.configuration_parameter.query_options()
+        };
+        effective.extend(request_options);
+        Ok(effective)
     }
 
     /// Creates a per-query immutable option snapshot while retaining shared mutable session data.
     pub fn query_option_snapshot(&self) -> Result<Self, crate::session_config::Error> {
         let mut snapshot = self.clone();
-        if !self.query_options_snapshotted {
-            snapshot.request_query_options = self.request_query_options()?;
-        }
         let options = snapshot.effective_query_options()?;
         snapshot
             .extensions
@@ -799,37 +782,6 @@ impl QueryContext {
         }
         snapshot.query_options_snapshotted = true;
         Ok(snapshot)
-    }
-
-    /// Re-reads the session's current `query.*` options into the snapshot.
-    ///
-    /// [`query_option_snapshot`](Self::query_option_snapshot) freezes the options
-    /// at planning time, which is what a plan must execute with. A diagnostic
-    /// table that describes the session cannot use that freeze: after
-    /// `PREPARE`, a `SET` before `EXECUTE` is invisible to the frozen copy, so
-    /// the table would report the value the session had when the statement was
-    /// prepared.
-    ///
-    /// The session's configuration is shared through an `Arc`, so the live
-    /// values are reachable from the frozen context. Options that came from the
-    /// request override the session in the engine, so they are re-applied on
-    /// top of the refreshed session values.
-    pub fn with_session_query_options(&self) -> Result<Self, crate::session_config::Error> {
-        let mut refreshed = self.clone();
-        let session_options = self.configuration_parameter.query_options();
-        let request_options = if self.query_options_snapshotted {
-            self.request_query_options.clone()
-        } else {
-            // Never snapshotted: the extensions are still the request options.
-            self.request_query_options()?
-        };
-        refreshed
-            .extensions
-            .retain(|key, _| crate::query_options::canonical_query_option_name(key).is_none());
-        refreshed.extensions.extend(session_options);
-        refreshed.extensions.extend(request_options);
-        refreshed.query_options_snapshotted = true;
-        Ok(refreshed)
     }
 
     /// Default to double quote and fallback to back quote
@@ -1028,7 +980,6 @@ impl QueryContextBuilder {
                 .unwrap_or_else(|| Arc::new(GreptimeDbDialect {})),
             extensions,
             query_options_snapshotted: false,
-            request_query_options: HashMap::new(),
             configuration_parameter: self
                 .configuration_parameter
                 .unwrap_or_else(|| Arc::new(ConfigurationVariables::default())),
@@ -1234,90 +1185,6 @@ mod test {
                 .configuration_parameter()
                 .set_query_option("query.parallelism", "1024")
                 .is_ok()
-        );
-    }
-
-    #[test]
-    fn test_query_option_snapshot_freezes_session_options() {
-        let context = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
-        context
-            .configuration_parameter()
-            .set_query_option("query.parallelism", "3")
-            .unwrap();
-
-        let snapshot = context.query_option_snapshot().unwrap();
-        assert_eq!(
-            snapshot
-                .effective_query_options()
-                .unwrap()
-                .get("query.parallelism"),
-            Some(&"3".to_string())
-        );
-
-        // The session moves on; the snapshot is what a plan executes with, so it
-        // must keep the value it was planned with.
-        context
-            .configuration_parameter()
-            .set_query_option("query.parallelism", "8")
-            .unwrap();
-        assert_eq!(
-            snapshot
-                .effective_query_options()
-                .unwrap()
-                .get("query.parallelism"),
-            Some(&"3".to_string())
-        );
-    }
-
-    #[test]
-    fn test_with_session_query_options_reads_the_live_session() {
-        let context = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
-        context
-            .configuration_parameter()
-            .set_query_option("query.parallelism", "3")
-            .unwrap();
-        let snapshot = context.query_option_snapshot().unwrap();
-
-        context
-            .configuration_parameter()
-            .set_query_option("query.parallelism", "8")
-            .unwrap();
-
-        // The diagnostic view reports what the session says now, not what the
-        // plan froze.
-        assert_eq!(
-            snapshot
-                .with_session_query_options()
-                .unwrap()
-                .effective_query_options()
-                .unwrap()
-                .get("query.parallelism"),
-            Some(&"8".to_string())
-        );
-    }
-
-    #[test]
-    fn test_with_session_query_options_prefers_the_request_override() {
-        // A request hint wins over the session in the engine, so the refreshed
-        // view has to report it too, even when the session defines the same key.
-        let context = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
-        context
-            .configuration_parameter()
-            .set_query_option("query.parallelism", "3")
-            .unwrap();
-        let context = QueryContextBuilder::default()
-            .set_extension("query.parallelism".to_string(), "6".to_string())
-            .configuration_parameter(context.configuration_parameter().clone().into())
-            .build();
-        let snapshot = context.query_option_snapshot().unwrap();
-        assert_eq!(
-            snapshot
-                .with_session_query_options()
-                .unwrap()
-                .effective_query_options()
-                .unwrap()
-                .get("query.parallelism"),
-            Some(&"6".to_string())
         );
     }
 

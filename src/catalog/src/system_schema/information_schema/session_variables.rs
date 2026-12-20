@@ -14,14 +14,10 @@
 
 //! `information_schema.session_variables`.
 //!
-//! Unlike every other `information_schema` table, this one reports *per-session*
-//! state, which lives on the `QueryContext`. The provider that owns the other
-//! tables is cached per catalog, so it cannot hold a context; this table is
-//! therefore rebuilt on demand for each resolution, the same way
-//! [`SemanticGraphTableProvider`](crate::system_schema::semantic_graph) is.
-//! The static registration stays in place so that `SHOW TABLES`,
-//! `information_schema.columns` and existence checks keep working without a
-//! query context.
+//! Reports per-session state from the scan's `QueryContext`. The table is
+//! scanned through `bind_caller_scan`, so a SQL scan reads the execution-time
+//! context: a prepared statement reports the session as of `EXECUTE`, not
+//! `PREPARE`.
 
 use std::sync::Arc;
 
@@ -36,13 +32,12 @@ use datatypes::vectors::{StringVector, VectorRef};
 use session::context::{Channel, QueryContextRef};
 use snafu::ResultExt;
 use store_api::storage::{ScanRequest, TableId};
-use table::TableRef;
 
-use crate::error::{self, InternalSnafu, InvalidQueryContextExtensionSnafu};
+use crate::error::{self, InternalSnafu};
 use crate::system_schema::SystemTable;
 use crate::system_schema::information_schema::information_memory_table::get_schema_columns;
 use crate::system_schema::information_schema::{
-    InformationSchemaTableScope, InformationTable, SESSION_VARIABLES, build_information_table,
+    InformationSchemaTableScope, InformationTable, SESSION_VARIABLES,
 };
 use crate::system_schema::predicate::Predicates;
 
@@ -81,11 +76,9 @@ pub const TIME_ZONE: &str = "time_zone";
 pub const READ_PREFERENCE: &str = "read_preference";
 pub const SKIP_WAL: &str = "skip_wal";
 
-/// `information_schema.session_variables`, bound to the resolving query's
-/// session.
+/// `information_schema.session_variables`, bound to one scan's session.
 pub struct InformationSchemaSessionVariables {
     schema: SchemaRef,
-    /// Captured per resolution; never cached, so it cannot leak across sessions.
     query_ctx: Option<QueryContextRef>,
     query_options: Option<QueryOptionValueProviderRef>,
 }
@@ -95,25 +88,12 @@ impl InformationSchemaSessionVariables {
         query_ctx: Option<QueryContextRef>,
         query_options: Option<QueryOptionValueProviderRef>,
     ) -> Self {
-        // Reuse the statically registered schema so the context-bound instance
-        // and the catalog-cached entry report identical columns.
         let (schema, _) = get_schema_columns(SESSION_VARIABLES);
         Self {
             schema,
             query_ctx,
             query_options,
         }
-    }
-
-    /// Builds the table as the catalog exposes it, with the same table id and
-    /// scope option as the statically registered entry.
-    pub fn build_table(
-        catalog_name: &str,
-        query_ctx: Option<QueryContextRef>,
-        query_options: Option<QueryOptionValueProviderRef>,
-    ) -> TableRef {
-        let table = Self::new(query_ctx, query_options);
-        build_information_table(catalog_name, Arc::new(table))
     }
 
     /// Rows for the bound session; a context-less resolution yields none.
@@ -143,15 +123,8 @@ impl InformationSchemaSessionVariables {
 
         // `query.*` options report the engine's effective value.
         if let Some(query_options) = self.query_options.as_ref() {
-            let live_query_ctx =
-                Arc::new(query_ctx.with_session_query_options().map_err(|error| {
-                    InvalidQueryContextExtensionSnafu {
-                        reason: error.to_string(),
-                    }
-                    .build()
-                })?);
             for name in session::query_options::reported_query_options() {
-                if let Some(value) = query_options.effective_value(name, live_query_ctx.clone())? {
+                if let Some(value) = query_options.effective_value(name, query_ctx.clone())? {
                     rows.push((name.to_string(), value));
                 }
             }

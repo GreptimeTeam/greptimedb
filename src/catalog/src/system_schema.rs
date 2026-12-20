@@ -89,7 +89,7 @@ trait SystemSchemaProviderInner {
     fn system_table(&self, name: &str) -> Option<SystemTableRef>;
 }
 
-pub(crate) fn build_system_table(
+fn build_system_table(
     catalog_name: String,
     schema_name: &str,
     table: SystemTableRef,

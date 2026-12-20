@@ -14,25 +14,21 @@
 
 //! Frontend implementation of [`QueryOptionValueProvider`].
 
-use std::sync::Arc;
+use std::sync::Weak;
 
 use catalog::error::InternalSnafu;
 use catalog::information_schema::QueryOptionValueProvider;
-use common_error::ext::BoxedError;
-use query::QueryEngineRef;
+use common_error::ext::{BoxedError, PlainError};
+use common_error::status_code::StatusCode;
+use query::QueryEngine;
 use session::context::QueryContextRef;
 use snafu::ResultExt;
 
 /// Resolves `query.*` options through the query engine's own `SHOW` path.
-pub struct QueryOptionValueProviderImpl {
-    query_engine: QueryEngineRef,
-}
-
-impl QueryOptionValueProviderImpl {
-    pub fn new(query_engine: QueryEngineRef) -> Self {
-        Self { query_engine }
-    }
-}
+///
+/// Holds the engine weakly: the catalog manager owns this provider and the
+/// engine owns the catalog manager.
+pub(crate) struct QueryOptionValueProviderImpl(pub(crate) Weak<dyn QueryEngine>);
 
 impl QueryOptionValueProvider for QueryOptionValueProviderImpl {
     fn effective_value(
@@ -40,14 +36,18 @@ impl QueryOptionValueProvider for QueryOptionValueProviderImpl {
         name: &str,
         query_ctx: QueryContextRef,
     ) -> catalog::error::Result<Option<String>> {
-        query::sql::effective_query_option_value(name, query_ctx, self.query_engine.as_ref())
+        let engine = self
+            .0
+            .upgrade()
+            .ok_or_else(|| {
+                BoxedError::new(PlainError::new(
+                    "Query engine is no longer available".to_string(),
+                    StatusCode::Internal,
+                ))
+            })
+            .context(InternalSnafu)?;
+        query::sql::effective_query_option_value(name, query_ctx, engine.as_ref())
             .map_err(BoxedError::new)
             .context(InternalSnafu)
     }
-}
-
-pub fn build_query_option_value_provider(
-    query_engine: QueryEngineRef,
-) -> Arc<dyn QueryOptionValueProvider> {
-    Arc::new(QueryOptionValueProviderImpl::new(query_engine))
 }

@@ -2,12 +2,7 @@
 
 USE INFORMATION_SCHEMA;
 
--- The table reports the session's own state, using the column names TiDB
--- documents for `information_schema.session_variables`. TiDB declares
--- `variable_name varchar(64) NOT NULL` and `variable_value varchar(1024)`
--- nullable; GreptimeDB strings carry no length bound and this table always
--- produces a value, so both columns are unbounded `string` and NOT NULL. The
--- names match TiDB, the widths and the nullability of `variable_value` do not.
+-- Column names follow TiDB's `information_schema.session_variables`.
 DESC TABLE SESSION_VARIABLES;
 
 -- Defaults before anything is set on the session.

@@ -19,12 +19,6 @@ use crate::session_config::{Error, InvalidConfigValueSnafu};
 /// One table feeds both [`canonical_query_option_name`] and
 /// [`reported_query_options`], so an option the engine accepts cannot be
 /// missing from `information_schema.session_variables`.
-///
-/// The native PromQL route is gated on `query.experimental_native_promql`
-/// together with the engine-wide `experimental_native_promql` option. Without
-/// the entry the snapshot rejects it as an unknown `query.` option, which
-/// silently disables the route.
-/// TODO(narthex-merge): drop the public alias once the native route is GA.
 const QUERY_OPTIONS: &[(&str, &[&str])] = &[
     ("query.parallelism", &["query_parallelism"]),
     (
@@ -36,6 +30,10 @@ const QUERY_OPTIONS: &[(&str, &[&str])] = &[
         &["experimental_enable_factorized_join_agg"],
     ),
     ("query.enable_remote_dynamic_filter_pushdown", &[]),
+    // The native PromQL route is gated on this per-request extension together with the
+    // engine-wide `experimental_native_promql` option. Without this entry the snapshot
+    // rejects it as an unknown `query.` option, which silently disables the route.
+    // TODO(narthex-merge): drop the public alias once the native route is GA.
     ("query.experimental_native_promql", &[]),
     ("query.experimental_slice_agg_cache", &[]),
 ];

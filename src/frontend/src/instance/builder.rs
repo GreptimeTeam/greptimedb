@@ -68,7 +68,7 @@ use crate::instance::dashboard::StoredTableReaderImpl;
 use crate::instance::entity_graph::EntityGraphProviderImpl;
 use crate::instance::metadata_visibility::PermissionBasedVisibility;
 use crate::instance::otlp::TraceAuxCache;
-use crate::instance::query_option_value::build_query_option_value_provider;
+use crate::instance::query_option_value::QueryOptionValueProviderImpl;
 use crate::instance::region_query::FrontendRegionQueryHandler;
 use crate::promql_query_cache::PromqlRollupCache;
 use crate::service_config::BatcherOptions;
@@ -370,9 +370,9 @@ impl FrontendBuilder {
             ));
             kv_catalog.set_entity_graph_provider(provider);
 
-            kv_catalog.set_query_option_value_provider(build_query_option_value_provider(
-                query_engine.clone(),
-            ));
+            kv_catalog.set_query_option_value_provider(Arc::new(QueryOptionValueProviderImpl(
+                Arc::downgrade(&query_engine),
+            )));
             if let Some(checker) = plugins.get::<PermissionCheckerRef>() {
                 kv_catalog.set_stored_table_reader(Arc::new(StoredTableReaderImpl(
                     Arc::downgrade(&query_engine),

@@ -55,8 +55,8 @@ use crate::error::{
     Result, TableMetadataManagerSnafu,
 };
 use crate::information_schema::{
-    InformationExtensionRef, InformationSchemaProvider, InformationSchemaSessionVariables,
-    InformationSchemaTableFactoryRef, QueryOptionValueProviderRef, SESSION_VARIABLES,
+    InformationExtensionRef, InformationSchemaProvider, InformationSchemaTableFactoryRef,
+    QueryOptionValueProviderRef,
 };
 use crate::kvbackend::TableCacheRef;
 use crate::process_manager::ProcessManagerRef;
@@ -834,22 +834,6 @@ impl SystemCatalog {
     ) -> Option<TableRef> {
         let channel = query_ctx.map_or(Channel::Unknown, |ctx| ctx.channel());
         if schema == INFORMATION_SCHEMA_NAME {
-            // `session_variables` reports per-session state, which the cached
-            // provider cannot hold. Rebuild it per resolution so it reads the
-            // resolving query's context, the way the computed entity-graph
-            // tables do. Everything else comes from the per-catalog cache.
-            if table_name.eq_ignore_ascii_case(SESSION_VARIABLES) {
-                let query_options = self
-                    .catalog_manager
-                    .upgrade()
-                    .and_then(|manager| manager.query_option_value_provider());
-                return Some(InformationSchemaSessionVariables::build_table(
-                    catalog,
-                    query_ctx.cloned().map(Arc::new),
-                    query_options,
-                ));
-            }
-
             let information_schema_provider =
                 self.catalog_cache.get_with_by_ref(catalog, move || {
                     let provider = InformationSchemaProvider::new(
@@ -863,9 +847,10 @@ impl SystemCatalog {
                         .with_extra_table_factories(self.extra_information_table_factories.clone());
                     Arc::new(provider)
                 });
-            // The caller-scoped tables (`tables`, `columns`, `views`, `schemata`)
-            // are built per resolution with the query context, so their scans
-            // can filter rows by the caller's grants. The rest are shared.
+            // The caller-scoped tables (`tables`, `columns`, `views`, `schemata`,
+            // `session_variables`) are built per resolution with the query
+            // context, so their scans can filter rows by the caller's grants or
+            // report the caller's session. The rest are shared.
             information_schema_provider
                 .table_for_query(table_name, query_ctx.cloned().map(Arc::new))
         } else if schema == PG_CATALOG_NAME && channel == Channel::Postgres {

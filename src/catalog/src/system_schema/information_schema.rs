@@ -76,9 +76,8 @@ pub use table_names::*;
 use views::InformationSchemaViews;
 
 use self::columns::InformationSchemaColumns;
-pub use self::session_variables::{
-    InformationSchemaSessionVariables, QueryOptionValueProvider, QueryOptionValueProviderRef,
-};
+use self::session_variables::InformationSchemaSessionVariables;
+pub use self::session_variables::{QueryOptionValueProvider, QueryOptionValueProviderRef};
 use crate::CatalogManager;
 use crate::error::Error;
 use crate::process_manager::ProcessManagerRef;
@@ -102,6 +101,7 @@ use crate::system_schema::information_schema::table_semantics::InformationSchema
 use crate::system_schema::information_schema::tables::InformationSchemaTables;
 use crate::system_schema::memory_table::MemoryTable;
 pub(crate) use crate::system_schema::predicate::Predicates;
+use crate::system_schema::utils::query_option_value_provider;
 use crate::system_schema::visibility::{
     MetadataResource, bind_caller_scan, project_listing, restrict_resource_table,
 };
@@ -266,7 +266,6 @@ impl InformationSchemaProvider {
             TABLE_PRIVILEGES => setup_memory_table!(TABLE_PRIVILEGES, Global),
             GLOBAL_STATUS => setup_memory_table!(GLOBAL_STATUS, Global),
             SESSION_STATUS => setup_memory_table!(SESSION_STATUS, Global),
-            SESSION_VARIABLES => setup_memory_table!(SESSION_VARIABLES, PublicGlobal),
             PLUGINS => setup_memory_table!(PLUGINS, Global),
             USER_PRIVILEGES => setup_memory_table!(USER_PRIVILEGES, Global),
             PROCESSLIST => setup_memory_table!(PROCESSLIST, Global),
@@ -509,6 +508,14 @@ fn metadata_listing(name: &str) -> Option<MetadataListingFactory> {
                 catalog, manager, ctx,
             ))
         }),
+        // Reports the caller's session rather than catalog rows, but needs the
+        // same execution-time context so EXECUTE sees the live session.
+        SESSION_VARIABLES => Some(|_, manager, ctx| {
+            Arc::new(InformationSchemaSessionVariables::new(
+                ctx,
+                query_option_value_provider(&manager),
+            ))
+        }),
         _ => None,
     }
 }
@@ -519,28 +526,6 @@ fn resource_kind(name: &str) -> Option<MetadataResource> {
         "triggers" | "alerts" => Some(MetadataResource::Trigger),
         _ => None,
     }
-}
-
-/// Wraps an information-schema table as a [`TableRef`], carrying its scope as a
-/// table option.
-///
-/// Both the provider's cached tables and the per-resolution tables the system
-/// catalog builds directly (see [`InformationSchemaSessionVariables`]) go
-/// through here, so the scope option cannot drift between them.
-pub(crate) fn build_information_table(catalog_name: &str, table: InformationTableRef) -> TableRef {
-    let options = TableOptions {
-        extra_options: HashMap::from([(
-            SEMANTIC_TABLE_SCOPE.to_string(),
-            table.scope().as_str().to_string(),
-        )]),
-        ..Default::default()
-    };
-    build_system_table(
-        catalog_name.to_string(),
-        INFORMATION_SCHEMA_NAME,
-        table,
-        options,
-    )
 }
 
 /// An information-schema table with an explicit visibility guarantee.
