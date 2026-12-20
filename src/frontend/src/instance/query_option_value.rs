@@ -31,11 +31,10 @@ use snafu::ResultExt;
 pub(crate) struct QueryOptionValueProviderImpl(pub(crate) Weak<dyn QueryEngine>);
 
 impl QueryOptionValueProvider for QueryOptionValueProviderImpl {
-    fn effective_value(
+    fn effective_values(
         &self,
-        name: &str,
         query_ctx: QueryContextRef,
-    ) -> catalog::error::Result<Option<String>> {
+    ) -> catalog::error::Result<Vec<(&'static str, String)>> {
         let engine = self
             .0
             .upgrade()
@@ -46,7 +45,7 @@ impl QueryOptionValueProvider for QueryOptionValueProviderImpl {
                 ))
             })
             .context(InternalSnafu)?;
-        query::sql::effective_query_option_value(name, query_ctx, engine.as_ref())
+        query::sql::reported_query_option_values(query_ctx, engine.as_ref())
             .map_err(BoxedError::new)
             .context(InternalSnafu)
     }

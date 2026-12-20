@@ -44,22 +44,20 @@ use crate::system_schema::predicate::Predicates;
 pub const VARIABLE_NAME: &str = "variable_name";
 pub const VARIABLE_VALUE: &str = "variable_value";
 
-/// Resolves a `query.*` option to the value the engine would use for it.
+/// Resolves the reported `query.*` options to the values the engine would use
+/// for `query_ctx`, as `(name, value)` pairs.
 ///
-/// The effective value lives in the query engine, which this crate cannot
+/// The effective values live in the query engine, which this crate cannot
 /// reach: `query` depends on `catalog`, so the dependency would cycle. The
 /// frontend implements this and injects it after the engine is built.
 ///
-/// `Ok(None)` means the option is unknown, which the table reports by omitting
-/// the row rather than by inventing a value. An `Err` fails the scan: a
-/// diagnostic table that drops a row and logs why is worse than one that
-/// reports why it could not answer.
+/// An `Err` fails the scan: a diagnostic table that drops rows and logs why is
+/// worse than one that reports why it could not answer.
 pub trait QueryOptionValueProvider: Send + Sync {
-    fn effective_value(
+    fn effective_values(
         &self,
-        name: &str,
         query_ctx: QueryContextRef,
-    ) -> error::Result<Option<String>>;
+    ) -> error::Result<Vec<(&'static str, String)>>;
 }
 
 pub type QueryOptionValueProviderRef = Arc<dyn QueryOptionValueProvider>;
@@ -69,8 +67,9 @@ pub type QueryOptionValueProviderRef = Arc<dyn QueryOptionValueProvider>;
 /// `max_execution_time` and `time_zone` mirror a `@@` lookup the MySQL protocol
 /// layer already answers (`select_variable` in `servers::mysql::federated`), so
 /// both paths report the same value. `read_preference` and `skip_wal` have no
-/// `@@` arm there — the table is their only SQL-visible surface — so a client
-/// comparing the two for those names will see the protocol's `0` fallback.
+/// `@@` arm there, so `@@read_preference` and `@@skip_wal` return the protocol's
+/// `0` fallback. `SHOW read_preference` reports the session value; `skip_wal`
+/// is visible only through this table.
 pub const MAX_EXECUTION_TIME: &str = "max_execution_time";
 pub const TIME_ZONE: &str = "time_zone";
 pub const READ_PREFERENCE: &str = "read_preference";
@@ -123,11 +122,12 @@ impl InformationSchemaSessionVariables {
 
         // `query.*` options report the engine's effective value.
         if let Some(query_options) = self.query_options.as_ref() {
-            for name in session::query_options::reported_query_options() {
-                if let Some(value) = query_options.effective_value(name, query_ctx.clone())? {
-                    rows.push((name.to_string(), value));
-                }
-            }
+            rows.extend(
+                query_options
+                    .effective_values(query_ctx.clone())?
+                    .into_iter()
+                    .map(|(name, value)| (name.to_string(), value)),
+            );
         }
 
         Ok(rows)
@@ -275,16 +275,15 @@ mod tests {
     struct FixedQueryOptions(&'static [(&'static str, &'static str)]);
 
     impl QueryOptionValueProvider for FixedQueryOptions {
-        fn effective_value(
+        fn effective_values(
             &self,
-            name: &str,
             _query_ctx: QueryContextRef,
-        ) -> error::Result<Option<String>> {
+        ) -> error::Result<Vec<(&'static str, String)>> {
             Ok(self
                 .0
                 .iter()
-                .find(|(key, _)| *key == name)
-                .map(|(_, value)| value.to_string()))
+                .map(|(name, value)| (*name, value.to_string()))
+                .collect())
         }
     }
 
@@ -299,7 +298,5 @@ mod tests {
 
         assert!(text.contains("| query.parallelism"), "{text}");
         assert!(text.contains("| 8 "), "{text}");
-        // Options the resolver does not know are omitted, not invented.
-        assert!(!text.contains("query.allow_query_fallback"), "{text}");
     }
 }

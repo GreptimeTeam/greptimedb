@@ -877,8 +877,25 @@ pub fn effective_query_option_value(
         }
         return Ok(None);
     };
-    let context = engine.engine_context(query_ctx.clone())?;
-    let value = match canonical.as_str() {
+    let context = engine.engine_context(query_ctx)?;
+    query_option_value(&context, &canonical).map(Some)
+}
+
+/// Resolves every option `information_schema.session_variables` reports, in
+/// report order, sharing one engine context.
+pub fn reported_query_option_values(
+    query_ctx: QueryContextRef,
+    engine: &dyn crate::QueryEngine,
+) -> Result<Vec<(&'static str, String)>> {
+    let context = engine.engine_context(query_ctx)?;
+    session::query_options::reported_query_options()
+        .map(|name| Ok((name, query_option_value(&context, name)?)))
+        .collect()
+}
+
+/// Reads a canonical query option's effective value from `context`.
+fn query_option_value(context: &crate::QueryEngineContext, canonical: &str) -> Result<String> {
+    let value = match canonical {
         "query.allow_query_fallback" => context
             .state()
             .config_options()
@@ -946,7 +963,7 @@ pub fn effective_query_option_value(
                 .build()
             })?,
     };
-    Ok(Some(value))
+    Ok(value)
 }
 
 /// Shows one supported query optimizer option, returning `None` for legacy SHOW handling.
