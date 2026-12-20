@@ -91,12 +91,9 @@ impl CompletionEntry {
         }
     }
 
-    /// Attempts to publish the entry's terminal settlement.
+    /// Publishes `settlement` as the entry's terminal settlement.
     ///
-    /// On this path, the current instant is sampled while the state lock is
-    /// held. Only the first call publishes; a later call returns
-    /// [`AlreadySettled`] and leaves the published settlement visible to
-    /// observers.
+    /// Returns [`AlreadySettled`] if a settlement was already published.
     pub(crate) fn settle(&self, settlement: FinalSettlement) -> Result<(), AlreadySettled> {
         self.store(settlement, None)
     }
