@@ -36,8 +36,9 @@ use crate::common::{
     parse_pg_scram_sha256_password_verifier,
 };
 use crate::error::{
-    IllegalParamSnafu, InvalidConfigSnafu, IoSnafu, Result, UnsupportedAuthMethodSnafu,
-    UnsupportedPasswordTypeSnafu, UserNotFoundSnafu, UserPasswordMismatchSnafu,
+    IllegalParamSnafu, InvalidConfigSnafu, IoSnafu, PermissionDeniedSnafu, Result,
+    UnsupportedAuthMethodSnafu, UnsupportedPasswordTypeSnafu, UserNotFoundSnafu,
+    UserPasswordMismatchSnafu,
 };
 use crate::user_info::{DefaultUserInfo, PermissionMode};
 use crate::{UserInfoRef, auth_mysql};
@@ -83,6 +84,27 @@ pub trait UserProvider: Send + Sync {
     /// This method should be called after [authenticate()](UserProvider::authenticate()).
     async fn authorize(&self, catalog: &str, schema: &str, user_info: &UserInfoRef) -> Result<()>;
 
+    /// Checks whether an authenticated user may access `catalog` without
+    /// requiring access to a schema. The caller must still authorize the
+    /// requested resource. Providers must opt in; the default denies access.
+    async fn authorize_catalog(&self, _catalog: &str, _user_info: &UserInfoRef) -> Result<()> {
+        PermissionDeniedSnafu.fail()
+    }
+
+    /// Combines [`authenticate`](Self::authenticate) and
+    /// [`authorize_catalog`](Self::authorize_catalog). Providers whose password
+    /// lookup depends on the target catalog must override this method.
+    async fn auth_catalog(
+        &self,
+        id: Identity<'_>,
+        password: Password<'_>,
+        catalog: &str,
+    ) -> Result<UserInfoRef> {
+        let user_info = self.authenticate(id, password).await?;
+        self.authorize_catalog(catalog, &user_info).await?;
+        Ok(user_info)
+    }
+
     /// Combination of [authenticate()](UserProvider::authenticate()) and [authorize()](UserProvider::authorize()).
     /// In most cases it's preferred for both convenience and performance.
     async fn auth(
@@ -126,6 +148,14 @@ pub trait UserProvider: Send + Sync {
     ) -> Result<UserInfoRef> {
         let user_info = self.authenticate_bearer_token(token, catalog).await?;
         self.authorize(catalog, schema, &user_info).await?;
+        Ok(user_info)
+    }
+
+    /// Combination of [`authenticate_bearer_token`](Self::authenticate_bearer_token)
+    /// and [`authorize_catalog`](Self::authorize_catalog).
+    async fn auth_bearer_token_catalog(&self, token: &str, catalog: &str) -> Result<UserInfoRef> {
+        let user_info = self.authenticate_bearer_token(token, catalog).await?;
+        self.authorize_catalog(catalog, &user_info).await?;
         Ok(user_info)
     }
 

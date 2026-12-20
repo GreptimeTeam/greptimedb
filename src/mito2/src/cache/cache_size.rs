@@ -21,6 +21,25 @@ pub fn parquet_meta_size(meta: &ParquetMetaData) -> usize {
     meta.memory_size()
 }
 
+/// Chooses the smallest power-of-two scale that reserves Moka's largest weight.
+pub(crate) fn disk_cache_bytes_per_unit(budget: u64) -> u64 {
+    let mut bytes_per_unit = 1;
+    while budget / bytes_per_unit >= u64::from(u32::MAX) {
+        bytes_per_unit *= 2;
+    }
+    bytes_per_unit
+}
+
+/// Rounds an entry up to a whole weight unit.
+pub(crate) fn disk_cache_weight(bytes: u64, bytes_per_unit: u64) -> u32 {
+    u32::try_from(bytes.div_ceil(bytes_per_unit)).unwrap_or(u32::MAX)
+}
+
+/// Converts exact file sizes at the boundary of the signed byte gauge.
+pub(crate) fn disk_cache_metric_bytes(bytes: u64) -> i64 {
+    i64::try_from(bytes).unwrap_or(i64::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -30,6 +49,33 @@ mod tests {
     use parquet::schema::types::{SchemaDescriptor, Type as SchemaType};
 
     use super::*;
+
+    #[test]
+    fn disk_cache_weight_scales_budget_down_and_entries_up() {
+        let max = u64::from(u32::MAX);
+        let byte_budget = max - 1;
+        let byte_scale = disk_cache_bytes_per_unit(byte_budget);
+        assert_eq!(byte_scale, 1);
+        assert_eq!(byte_budget / byte_scale, max - 1);
+        assert_eq!(disk_cache_weight(max - 1, byte_scale), u32::MAX - 1);
+        assert_eq!(disk_cache_weight(max + 1, byte_scale), u32::MAX);
+
+        let pair_scale = disk_cache_bytes_per_unit(max);
+        assert_eq!(pair_scale, 2);
+        assert_eq!(max / pair_scale, max / 2);
+        assert_eq!(disk_cache_weight(max, pair_scale), (max / 2 + 1) as u32);
+        assert_eq!(disk_cache_weight(0, pair_scale), 0);
+        assert_eq!(disk_cache_weight(1, pair_scale), 1);
+
+        let largest_scale = disk_cache_bytes_per_unit(u64::MAX);
+        let largest_capacity = u64::MAX / largest_scale;
+        assert_eq!(largest_scale, 1 << 33);
+        assert!(largest_capacity < max);
+        assert_eq!(
+            u64::from(disk_cache_weight(u64::MAX, largest_scale)),
+            largest_capacity + 1
+        );
+    }
 
     #[test]
     fn parquet_meta_size_counts_byte_array_column_index_buffers() {

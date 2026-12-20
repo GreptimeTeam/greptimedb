@@ -188,11 +188,19 @@ CREATE TABLE test_like_2 LIKE test_like_1;
 
 Error: 4000(TableAlreadyExists), Table already exists: `greptime.public.test_like_2`
 
+CREATE TABLE IF NOT EXISTS test_like_2 LIKE non_existent_source;
+
+Error: 4001(TableNotFound), Table not found: non_existent_source
+
 CREATE TABLE `ExcePTuRi`(
 non TIMESTAMP(6) TIME INDEX,
 `iUSTO` DOUBLE DEFAULT 0.047318541668048164
 )
 ENGINE=mito;
+
+Affected Rows: 0
+
+CREATE TABLE IF NOT EXISTS test_like_2 LIKE `ExcePTuRi`;
 
 Affected Rows: 0
 

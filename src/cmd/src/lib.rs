@@ -24,6 +24,7 @@ use common_telemetry::{error, info, warn};
 use crate::error::Result;
 
 pub mod cli;
+mod config;
 pub mod datanode;
 pub mod error;
 pub mod flownode;
@@ -106,6 +107,36 @@ pub trait App: Send {
         self.stop().await?;
         info!("Goodbye!");
         Ok(())
+    }
+}
+
+// Keep the public App trait object-safe. Only the built-in implementations
+// use static dispatch, with a single adapter at the App boundary.
+trait BuiltinApp: Send {
+    fn name(&self) -> &str;
+    fn start(&mut self) -> impl Future<Output = Result<()>> + Send;
+    fn stop(&mut self) -> impl Future<Output = Result<()>> + Send;
+    fn wait_signal(&self) -> bool {
+        true
+    }
+}
+
+#[async_trait]
+impl<T: BuiltinApp> App for T {
+    fn name(&self) -> &str {
+        BuiltinApp::name(self)
+    }
+
+    async fn start(&mut self) -> Result<()> {
+        BuiltinApp::start(self).await
+    }
+
+    async fn stop(&mut self) -> Result<()> {
+        BuiltinApp::stop(self).await
+    }
+
+    fn wait_signal(&self) -> bool {
+        BuiltinApp::wait_signal(self)
     }
 }
 

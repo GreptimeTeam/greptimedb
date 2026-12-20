@@ -30,19 +30,20 @@ mod handle_open;
 mod handle_rebuild_index;
 mod handle_reload;
 mod handle_remap;
-#[cfg(feature = "enterprise")]
-mod handle_table_compaction;
 mod handle_tail_replay;
 mod handle_truncate;
 mod handle_write;
 
 #[cfg(test)]
 pub(crate) use handle_catchup::persist_backfilled_metadata_and_notify_if_fenced;
+pub(crate) use handle_drop::remove_region_dir_once;
+#[cfg(test)]
+pub(crate) use handle_write::{test_hooks as write_test_hooks, tests::MockLogStore};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use common_base::Plugins;
@@ -73,13 +74,14 @@ use crate::error::{self, CreateDirSnafu, JoinSnafu, Result, WorkerStoppedSnafu};
 use crate::flush::{FlushScheduler, WriteBufferManagerImpl, WriteBufferManagerRef};
 use crate::gc::{GcLimiter, GcLimiterRef};
 use crate::lease::{GrantedLeases, NodeLease};
-use crate::memtable::MemtableBuilderProvider;
+use crate::manifest::action::RegionEdit;
 use crate::memtable::bulk::CompactDispatcher;
-use crate::metrics::{REGION_COUNT, REQUEST_WAIT_TIME, WRITE_STALLING};
+use crate::memtable::{MemtableBuilderProvider, MemtableId};
+use crate::metrics::{REGION_COUNT, REQUEST_WAIT_TIME, WRITE_INFLIGHT_BATCHES, WRITE_STALLING};
 use crate::region::opener::PartitionExprFetcherRef;
 use crate::region::{
-    CatchupRegions, CatchupRegionsRef, MitoRegionRef, OpeningRegions, OpeningRegionsRef, RegionMap,
-    RegionMapRef,
+    CatchupRegions, CatchupRegionsRef, MitoRegion, MitoRegionRef, OpeningRegions,
+    OpeningRegionsRef, RegionMap, RegionMapRef,
 };
 use crate::request::{
     BackgroundNotify, BuildIndexRequest, BulkInsertRequest, DdlRequest, OptionOutputTx,
@@ -102,6 +104,8 @@ use crate::time_provider::{StdTimeProvider, TimeProviderRef};
 use crate::wal::Wal;
 use crate::worker::handle_flush::StagingRegionsRef;
 use crate::worker::handle_manifest::RegionEditQueues;
+use crate::worker::handle_reload::warn_reload_refused;
+use crate::worker::handle_write::{DrainReason, InFlightWrites};
 
 /// Identifier for a worker.
 pub(crate) type WorkerId = u32;
@@ -177,6 +181,9 @@ pub(crate) struct WorkerGroup {
     intermediate_manager: IntermediateManager,
     /// Schema metadata manager.
     schema_metadata_manager: SchemaMetadataManagerRef,
+    /// Limits of the tail replays the workers run.
+    #[cfg(test)]
+    tail_replay_limits: TailReplayLimits,
 }
 
 impl WorkerGroup {
@@ -218,6 +225,8 @@ impl WorkerGroup {
         let compact_job_pool = Arc::new(CompactionCoordinator::new_local(
             config.max_background_compactions,
         ));
+        let series_dispatch_semaphore =
+            Arc::new(Semaphore::new(config.max_background_compactions.max(1)));
         let memtable_compact_dispatcher =
             Arc::new(CompactDispatcher::new(config.max_background_compactions));
         let flush_semaphore = Arc::new(Semaphore::new(config.max_background_flushes));
@@ -271,10 +280,12 @@ impl WorkerGroup {
         let node_lease = Arc::new(NodeLease::default());
         let granted_leases = Arc::new(GrantedLeases::default());
         let staging_regions = StagingRegionsRef::default();
+        let inflight_write_bytes = Arc::new(AtomicUsize::new(0));
         let wal = Wal::new(log_store);
 
         let workers = (0..config.num_workers)
             .map(|id| {
+                let id_string = id.to_string();
                 WorkerStarter {
                     id: id as WorkerId,
                     config: config.clone(),
@@ -284,6 +295,7 @@ impl WorkerGroup {
                     index_build_job_pool: index_build_job_pool.clone(),
                     flush_job_pool: flush_job_pool.clone(),
                     compact_job_pool: compact_job_pool.clone(),
+                    series_dispatch_semaphore: series_dispatch_semaphore.clone(),
                     purge_scheduler: purge_scheduler.clone(),
                     memtable_compact_dispatcher: memtable_compact_dispatcher.clone(),
                     listener: WorkerListener::default(),
@@ -305,6 +317,8 @@ impl WorkerGroup {
                     node_lease: node_lease.clone(),
                     granted_leases: granted_leases.clone(),
                     staging_regions: staging_regions.clone(),
+                    inflight_write_bytes: inflight_write_bytes.clone(),
+                    stalling_count: WRITE_STALLING.with_label_values(&[&id_string]),
                 }
                 .start()
             })
@@ -321,6 +335,8 @@ impl WorkerGroup {
             gc_limiter,
             node_lease,
             granted_leases,
+            #[cfg(test)]
+            tail_replay_limits,
             object_store_manager,
             puffin_manager_factory,
             intermediate_manager,
@@ -337,6 +353,11 @@ impl WorkerGroup {
         self.compact_job_pool.stop().await?;
         // Stops the scheduler gracefully.
         self.flush_job_pool.stop(true).await?;
+        // Cancels queued edit preloads and their workers before stopping the purge scheduler,
+        // so dropping their last FileHandle can still schedule a retired SST purge.
+        if let Some(cache) = self.cache_manager.write_cache() {
+            cache.stop_edit_preload().await;
+        }
         // Stops the purge scheduler gracefully.
         self.purge_scheduler.stop(true).await?;
         // Stops the index build job pool gracefully.
@@ -434,6 +455,12 @@ impl WorkerGroup {
         &self.granted_leases
     }
 
+    /// Returns the limits of the tail replays the workers run.
+    #[cfg(test)]
+    pub(crate) fn tail_replay_limits(&self) -> &TailReplayLimits {
+        &self.tail_replay_limits
+    }
+
     /// Tells the worker of `region` that a lease ended its wait for its Leader lease, without
     /// waiting.
     pub(crate) fn notify_leader_lease_wait_ended(&self, region: &MitoRegionRef) {
@@ -468,6 +495,12 @@ impl WorkerGroup {
         self.workers
             .iter()
             .flat_map(|worker| worker.regions.list_regions())
+    }
+
+    pub(crate) fn region_weak_refs(&self) -> impl Iterator<Item = Weak<MitoRegion>> + use<'_> {
+        self.workers
+            .iter()
+            .flat_map(|worker| worker.regions.region_weak_refs())
     }
 
     pub(crate) fn object_store_manager(&self) -> &ObjectStoreManagerRef {
@@ -524,6 +557,8 @@ impl WorkerGroup {
         let compact_job_pool = Arc::new(CompactionCoordinator::new_local(
             config.max_background_compactions,
         ));
+        let series_dispatch_semaphore =
+            Arc::new(Semaphore::new(config.max_background_compactions.max(1)));
         let flush_semaphore = Arc::new(Semaphore::new(config.max_background_flushes));
         let tail_replay_limits = TailReplayLimits::new(&config);
         let purge_scheduler = Arc::new(LocalScheduler::new(config.max_background_flushes));
@@ -577,9 +612,17 @@ impl WorkerGroup {
         let node_lease = Arc::new(NodeLease::default());
         let granted_leases = Arc::new(GrantedLeases::default());
         let staging_regions = StagingRegionsRef::default();
+        let inflight_write_bytes = Arc::new(AtomicUsize::new(0));
         let wal = Wal::new(log_store);
         let workers = (0..config.num_workers)
             .map(|id| {
+                #[cfg(test)]
+                let stalling_count = IntGauge::new("test_write_stalling", "test").unwrap();
+                #[cfg(not(test))]
+                let stalling_count = {
+                    let id_string = id.to_string();
+                    WRITE_STALLING.with_label_values(&[&id_string])
+                };
                 WorkerStarter {
                     id: id as WorkerId,
                     config: config.clone(),
@@ -589,6 +632,7 @@ impl WorkerGroup {
                     index_build_job_pool: index_build_job_pool.clone(),
                     flush_job_pool: flush_job_pool.clone(),
                     compact_job_pool: compact_job_pool.clone(),
+                    series_dispatch_semaphore: series_dispatch_semaphore.clone(),
                     purge_scheduler: purge_scheduler.clone(),
                     memtable_compact_dispatcher: memtable_compact_dispatcher.clone(),
                     listener: WorkerListener::new(listener.clone()),
@@ -610,6 +654,8 @@ impl WorkerGroup {
                     node_lease: node_lease.clone(),
                     granted_leases: granted_leases.clone(),
                     staging_regions: staging_regions.clone(),
+                    inflight_write_bytes: inflight_write_bytes.clone(),
+                    stalling_count,
                 }
                 .start()
             })
@@ -626,6 +672,8 @@ impl WorkerGroup {
             gc_limiter,
             node_lease,
             granted_leases,
+            #[cfg(test)]
+            tail_replay_limits,
             object_store_manager,
             puffin_manager_factory,
             intermediate_manager,
@@ -636,6 +684,17 @@ impl WorkerGroup {
     /// Returns the purge scheduler.
     pub(crate) fn purge_scheduler(&self) -> &SchedulerRef {
         &self.purge_scheduler
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stalling_count(&self, region_id: RegionId) -> i64 {
+        self.worker(region_id).stalling_count.get()
+    }
+
+    /// Makes the worker of the region refuse requests as a stopped worker does.
+    #[cfg(test)]
+    pub(crate) fn refuse_requests(&self, region_id: RegionId) {
+        self.worker(region_id).set_running(false);
     }
 }
 
@@ -697,7 +756,11 @@ pub async fn write_cache_from_config(
         config.manifest_cache_size,
     )
     .await?
-    .with_upload_store_wrapper(upload_store_wrapper);
+    .with_upload_store_wrapper(upload_store_wrapper)
+    .with_edit_preload(
+        config.ingested_file_preload_concurrency,
+        config.ingested_file_preload_max_bandwidth,
+    );
     Ok(Some(Arc::new(cache)))
 }
 
@@ -723,6 +786,8 @@ struct WorkerStarter<S> {
     object_store_manager: ObjectStoreManagerRef,
     write_buffer_manager: WriteBufferManagerRef,
     compact_job_pool: Arc<CompactionCoordinator>,
+    /// Node-wide admission limit for in-flight series-index merges.
+    series_dispatch_semaphore: Arc<Semaphore>,
     index_build_job_pool: SchedulerRef,
     flush_job_pool: SchedulerRef,
     purge_scheduler: SchedulerRef,
@@ -751,6 +816,9 @@ struct WorkerStarter<S> {
     node_lease: Arc<NodeLease>,
     granted_leases: Arc<GrantedLeases>,
     staging_regions: StagingRegionsRef,
+    /// Estimated size of the writes in flight in all workers.
+    inflight_write_bytes: Arc<AtomicUsize>,
+    stalling_count: IntGauge,
 }
 
 impl<S: LogStore> WorkerStarter<S> {
@@ -762,34 +830,28 @@ impl<S: LogStore> WorkerStarter<S> {
         let (sender, receiver) = mpsc::channel(self.config.worker_channel_size);
 
         let running = Arc::new(AtomicBool::new(true));
-        let (series_index_task_state, series_index_receiver) =
-            if self.config.experimental_enable_series_index {
-                let (mut state, receiver) =
-                    SeriesIndexTaskState::new(self.id, self.config.worker_channel_size);
-                state.worker = Some(sender.clone());
-                (Some(Arc::new(state)), Some(receiver))
-            } else {
-                (None, None)
-            };
-        let series_index_handle = series_index_task_state
-            .clone()
-            .zip(series_index_receiver)
-            .map(|(state, receiver)| {
-                spawn_series_index_tasks(
-                    self.id,
-                    self.cache_manager.write_cache().cloned(),
-                    self.schema_metadata_manager.clone(),
-                    regions.clone(),
-                    state,
-                    receiver,
-                    self.config.experimental_series_index_bucket_width,
-                    self.config.experimental_series_index_min_files,
-                    self.config.experimental_series_index_maintenance_interval,
-                    self.time_provider.clone(),
-                )
-            });
+        let (mut state, series_index_receiver) =
+            SeriesIndexTaskState::new(self.id, self.config.worker_channel_size);
+        state.worker = Some(sender.clone());
+        let series_index_task_state = Arc::new(state);
+        let series_index_handle = spawn_series_index_tasks(
+            self.id,
+            self.cache_manager.write_cache().cloned(),
+            regions.clone(),
+            self.schema_metadata_manager.clone(),
+            series_index_task_state.clone(),
+            series_index_receiver,
+            index_registry(&self.config, self.plugins.get())?,
+            self.config.experimental_series_index_maintenance_interval,
+            self.time_provider.clone(),
+            self.plugins.clone(),
+            self.config.gc.unknown_file_lingering_time,
+            self.series_dispatch_semaphore.clone(),
+        );
         let now = self.time_provider.current_time_millis();
         let id_string = self.id.to_string();
+        #[cfg(test)]
+        let worker_stalling_count = self.stalling_count.clone();
         let mut worker_thread = RegionWorkerLoop {
             id: self.id,
             config: self.config.clone(),
@@ -800,6 +862,11 @@ impl<S: LogStore> WorkerStarter<S> {
             opening_regions: opening_regions.clone(),
             sender: sender.clone(),
             receiver,
+            inflight_writes: InFlightWrites::new(
+                self.id,
+                self.inflight_write_bytes,
+                WRITE_INFLIGHT_BATCHES.with_label_values(&[&id_string]),
+            ),
             wal_flush_receiver: self.wal.subscribe_flush_candidates(),
             wal: self.wal,
             object_store_manager: self.object_store_manager.clone(),
@@ -836,7 +903,7 @@ impl<S: LogStore> WorkerStarter<S> {
             last_periodical_check_millis: now,
             flush_sender: self.flush_sender,
             flush_receiver: self.flush_receiver,
-            stalling_count: WRITE_STALLING.with_label_values(&[&id_string]),
+            stalling_count: self.stalling_count,
             region_count: REGION_COUNT.with_label_values(&[&id_string]),
             request_wait_time: REQUEST_WAIT_TIME.with_label_values(&[&id_string]),
             region_edit_queues: RegionEditQueues::default(),
@@ -866,11 +933,13 @@ impl<S: LogStore> WorkerStarter<S> {
             catchup_regions,
             sender,
             handle: Mutex::new(Some(handle)),
-            series_index_handle: Mutex::new(series_index_handle),
+            series_index_handle: Mutex::new(Some(series_index_handle)),
             series_index_task_state,
             running,
             #[cfg(test)]
             memtable_compact_dispatcher: self.memtable_compact_dispatcher.clone(),
+            #[cfg(test)]
+            stalling_count: worker_stalling_count,
         })
     }
 }
@@ -892,16 +961,24 @@ pub(crate) struct RegionWorker {
     /// Handle to the sequential series-index task.
     series_index_handle: Mutex<Option<JoinHandle<()>>>,
     /// Controls the worker-owned series-index task.
-    series_index_task_state: Option<Arc<SeriesIndexTaskState>>,
+    series_index_task_state: Arc<SeriesIndexTaskState>,
     /// Whether to run the worker thread.
     running: Arc<AtomicBool>,
     #[cfg(test)]
     /// Dispatcher for bulk memtable compactions, shared by all workers in the group.
     /// Kept only so tests can check that every worker holds the same one.
     memtable_compact_dispatcher: Arc<CompactDispatcher>,
+    #[cfg(test)]
+    stalling_count: IntGauge,
 }
 
 impl RegionWorker {
+    /// Returns the number of requests waiting in the worker's channel.
+    #[cfg(test)]
+    pub(crate) fn queued_requests(&self) -> usize {
+        self.sender.max_capacity() - self.sender.capacity()
+    }
+
     /// Submits request to background worker thread.
     async fn submit_request(&self, request: WorkerRequest) -> Result<()> {
         self.try_submit_request(request)
@@ -927,9 +1004,7 @@ impl RegionWorker {
             );
             // Manually set the running flag to false to avoid printing more warning logs.
             self.set_running(false);
-            if let Some(state) = &self.series_index_task_state {
-                state.stop();
-            }
+            self.series_index_task_state.stop();
             return Err(request_with_time.request);
         }
 
@@ -942,9 +1017,7 @@ impl RegionWorker {
     async fn stop(&self) -> Result<()> {
         let handle = self.handle.lock().await.take();
         self.set_running(false);
-        if let Some(state) = &self.series_index_task_state {
-            state.stop();
-        }
+        self.series_index_task_state.stop();
 
         let mut worker_result = Ok(());
         if let Some(handle) = handle {
@@ -1023,9 +1096,7 @@ impl RegionWorker {
 
 impl Drop for RegionWorker {
     fn drop(&mut self) {
-        if let Some(state) = &self.series_index_task_state {
-            state.stop();
-        }
+        self.series_index_task_state.stop();
         if self.is_running() {
             self.set_running(false);
             // Once we drop the sender, the worker thread will receive a disconnected error.
@@ -1253,6 +1324,8 @@ struct RegionWorkerLoop<S> {
     sender: Sender<WorkerRequestWithTime>,
     /// Request receiver.
     receiver: Receiver<WorkerRequestWithTime>,
+    /// Writes whose WAL append is in flight.
+    inflight_writes: InFlightWrites,
     /// WAL of the engine.
     wal: Wal<S>,
     /// Shared WAL pressure candidates, independently of memory-pressure wakeups.
@@ -1270,7 +1343,7 @@ struct RegionWorkerLoop<S> {
     /// Scheduler for index build task.
     index_build_scheduler: IndexBuildScheduler,
     /// Controls the worker-owned series-index task.
-    series_index_task_state: Option<Arc<SeriesIndexTaskState>>,
+    series_index_task_state: Arc<SeriesIndexTaskState>,
     /// Schedules background flush requests.
     flush_scheduler: FlushScheduler,
     /// Scheduler for compaction tasks.
@@ -1348,6 +1421,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// Publishes a loaded region together with its resident compaction state.
     fn register_region(&mut self, region: MitoRegionRef) {
         if let Some(old) = self.regions.get_region(region.region_id) {
+            if !Arc::ptr_eq(&old, &region) {
+                self.series_index_task_state.cancel_instance(&old);
+                self.series_index_task_state.forget_wake(region.region_id);
+            }
             old.deactivate_region_manifest_size_metric();
             self.cancel_tail_replay(region.region_id);
         }
@@ -1383,6 +1460,16 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             RequestBuffer::with_capacity(self.config.worker_request_batch_size);
 
         while self.running.load(Ordering::Relaxed) {
+            // The rows of an applied write moved from in flight to the memtables, so its regions
+            // may no longer need to stall. If the engine's write buffer stalls now, the stalled
+            // writes stay queued for a later retry.
+            while self.inflight_writes.take_retry_stalled() {
+                self.maybe_flush_worker();
+                if !self.write_buffer_manager.should_stall() {
+                    self.pipeline_stalled_requests().await;
+                }
+            }
+
             // Clear the buffer before handling next batch of requests.
             write_req_buffer.clear();
             ddl_req_buffer.clear();
@@ -1428,7 +1515,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         // memory.
                         self.maybe_flush_worker();
                         // A flush job is finished, handles stalled requests.
-                        self.handle_stalled_requests().await;
+                        self.pipeline_stalled_requests().await;
                         continue;
                     }
                 }
@@ -1453,12 +1540,18 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     }
                     // Notifications reset the loop's sleep, so they must also
                     // check periodic work even when the candidate list is empty.
-                    self.handle_periodical_tasks();
+                    self.handle_periodical_tasks().await;
+                    continue;
+                }
+                result = self.inflight_writes.wait_front() => {
+                    self.apply_front_write(result).await;
+                    // Completions reset the loop's sleep too.
+                    self.handle_periodical_tasks().await;
                     continue;
                 }
                 _ = &mut sleep => {
                     // Timeout. Checks periodical tasks.
-                    self.handle_periodical_tasks();
+                    self.handle_periodical_tasks().await;
                     continue;
                 }
             }
@@ -1467,7 +1560,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 // Always checks whether we could process stalled requests to avoid a request
                 // hangs too long.
                 // If the channel is closed, do nothing.
-                self.handle_stalled_requests().await;
+                self.pipeline_stalled_requests().await;
             }
 
             // Try to recv more requests from the channel.
@@ -1514,9 +1607,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .await;
             self.sweep_deferred_lease_work().await;
 
-            self.handle_periodical_tasks();
+            self.handle_periodical_tasks().await;
         }
 
+        self.drain_writes(DrainReason::Stop).await;
         self.clean().await;
 
         info!("Exit region worker thread {}", self.id);
@@ -1557,6 +1651,18 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         general_requests: &mut Vec<WorkerRequest>,
         bulk_requests: &mut Vec<SenderBulkRequest>,
     ) {
+        // Any request other than a write may change a region's state.
+        if !general_requests.is_empty() {
+            let reason = if general_requests
+                .iter()
+                .any(|req| matches!(req, WorkerRequest::Stop))
+            {
+                DrainReason::Stop
+            } else {
+                DrainReason::Request
+            };
+            self.drain_writes(reason).await;
+        }
         for worker_req in general_requests.drain(..) {
             match worker_req {
                 WorkerRequest::Write(_) | WorkerRequest::BatchWrite(_) | WorkerRequest::Ddl(_) => {
@@ -1598,6 +1704,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 }
                 WorkerRequest::EditRegion(request) => {
                     self.handle_incoming_region_edit(request);
+                }
+                WorkerRequest::FinalizeLeasePromotion { region_id, sender } => {
+                    self.finalize_lease_promotion(region_id, sender);
                 }
                 WorkerRequest::PauseCompaction { region_id, sender } => {
                     self.compaction_scheduler
@@ -1652,8 +1761,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         // Handles all write requests first. So we can alter regions without
         // considering existing write requests.
-        self.handle_write_requests(write_requests, bulk_requests, true)
-            .await;
+        if ddl_requests.is_empty() {
+            self.pipeline_write_requests(write_requests, bulk_requests)
+                .await;
+        } else {
+            self.submit_write_requests(write_requests, bulk_requests, true)
+                .await;
+            self.drain_writes(DrainReason::Request).await;
+        }
 
         for ddl in ddl_requests.drain(..) {
             let region_id = ddl.region_id;
@@ -1751,7 +1866,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     }
 
     /// Handle periodical tasks such as region auto flush.
-    fn handle_periodical_tasks(&mut self) {
+    async fn handle_periodical_tasks(&mut self) {
         let interval = CHECK_REGION_INTERVAL.as_millis() as i64;
         if self
             .time_provider
@@ -1759,6 +1874,19 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             < interval
         {
             return;
+        }
+        // A reload reads the region's last entry id, which must cover every acknowledged write.
+        let (reloads, refused): (Vec<_>, Vec<_>) = self
+            .regions
+            .list_regions()
+            .into_iter()
+            .filter(|region| self.is_reload_due(region))
+            .partition(|region| region.is_follower());
+        for region in refused {
+            warn_reload_refused(&region);
+        }
+        if !reloads.is_empty() {
+            self.drain_writes(DrainReason::Periodical).await;
         }
 
         self.last_periodical_check_millis = self.time_provider.current_time_millis();
@@ -1769,7 +1897,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             error!(e; "Failed to flush regions periodically");
         }
         // Retries the reloads that failed, and starts those no notification started.
-        for region in self.regions.list_regions() {
+        for region in reloads {
             self.maybe_reload_region(region.region_id);
         }
     }
@@ -1787,9 +1915,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 // Finish this opening batch before the worker can process a close/reopen,
                 // without waiting for the background opener to resume after the ACK.
                 let senders = self.opening_regions.remove_sender(region_id);
-                if let Some(state) = &self.series_index_task_state {
-                    state.wake();
-                }
                 let _ = registered.send(());
                 for sender in senders {
                     sender.send(Ok(0));
@@ -1899,20 +2024,58 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
     }
 
+    /// Saves the metadata the opener backfilled for a region a Leader lease promoted, like the
+    /// Leader case of `set_role_state_gracefully` but without its role change, which would end
+    /// a staging session entered since the lease.
+    fn finalize_lease_promotion(&mut self, region_id: RegionId, sender: oneshot::Sender<()>) {
+        let Some(region) = self.regions.get_region(region_id) else {
+            let _ = sender.send(());
+            return;
+        };
+        #[cfg(feature = "hdfs-object-store")]
+        let sweep_older_than = self.config.gc.unknown_file_lingering_time;
+        #[cfg(feature = "hdfs-object-store")]
+        let sweep_limiter = self.sweep_limiter.clone();
+        let request_sender = self.sender.clone();
+        common_runtime::spawn_global(async move {
+            handle_catchup::persist_backfilled_metadata_and_notify_if_fenced(
+                &request_sender,
+                &region,
+            )
+            .await;
+            // A staging session may still be writing its staging files.
+            #[cfg(feature = "hdfs-object-store")]
+            if region.may_finish_deferred_lease_work() {
+                temp_file_sweeper::spawn_region_sweep(
+                    region.access_layer(),
+                    region_id,
+                    sweep_older_than,
+                    sweep_limiter,
+                );
+            }
+            let _ = sender.send(());
+        });
+    }
+
     /// Handles `set_region_role_gracefully`.
     async fn set_role_state_gracefully(
         &mut self,
         region_id: RegionId,
         region_role_state: SettableRegionRoleState,
-        sender: oneshot::Sender<SetRegionRoleStateResponse>,
+        mut sender: oneshot::Sender<SetRegionRoleStateResponse>,
     ) {
+        let downgrade = region_role_state.is_downgrade();
+        // A downgrade whose caller gave up is dropped here, before it fences writes, or under the
+        // manifest lock, keeping the fence set here; the migration may have rolled back since.
+        if downgrade && sender.is_closed() {
+            info!("Region {region_id} drops a change to {region_role_state:?} nobody waits for");
+            return;
+        }
         if let Some(region) = self.regions.get_region(region_id) {
-            if matches!(
-                region_role_state,
-                SettableRegionRoleState::Follower | SettableRegionRoleState::DowngradingLeader
-            ) {
+            if downgrade {
                 // Fence writes here: writes the worker handles later see
-                // Downgrading, and earlier ones have finished. This only
+                // Downgrading, and earlier ones have finished, as the worker
+                // drained its writes in flight before this request. This only
                 // changes a writable or staging leader, but always fences
                 // promotions issued before.
                 region.manifest_ctx.begin_downgrade(region_id);
@@ -1923,22 +2086,48 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             #[cfg(feature = "hdfs-object-store")]
             let sweep_limiter = self.sweep_limiter.clone();
             let request_sender = self.sender.clone();
+            // The next leader may read the entries up to the last entry a Follower reports from
+            // this node's WAL.
+            let durability_barrier = (region_role_state == SettableRegionRoleState::Follower)
+                .then(|| self.wal.durability_barrier(region_id, &region.provider));
             // We need to do this in background as we need the manifest lock.
             common_runtime::spawn_global(async move {
                 let drain = drain_ended_staging(&request_sender, region_id);
-                match region
-                    .set_role_state_gracefully(region_role_state, drain)
+                let result = match region
+                    .set_role_state_gracefully(region_role_state, drain, || sender.is_closed())
                     .await
                 {
-                    Ok(()) => {
-                        let last_entry_id = region.version_control.current().last_entry_id;
-                        let _ = sender.send(SetRegionRoleStateResponse::success(
-                            SetRegionRoleStateSuccess::mito(last_entry_id),
-                        ));
+                    Ok(false) => {
+                        info!(
+                            "Region {region_id} drops a change to {region_role_state:?} nobody waits for"
+                        );
+                        return;
+                    }
+                    result => result.map(|_| region.version_control.current().last_entry_id),
+                };
+                if let Err(e) = &result {
+                    error!(e; "Failed to set region {} role state to {:?}", region_id, region_role_state);
+                }
+                // A Follower reports its last entry id, read after writes are fenced, only once it
+                // is durable; any other outcome is replied to at once.
+                let (last_entry_id, barrier) = match (result, durability_barrier) {
+                    (Ok(last_entry_id), Some(barrier)) => (last_entry_id, barrier),
+                    (result, _) => {
+                        #[cfg(feature = "hdfs-object-store")]
+                        let is_leader =
+                            result.is_ok() && region_role_state == SettableRegionRoleState::Leader;
+                        let _ = sender.send(match result {
+                            Ok(last_entry_id) => SetRegionRoleStateResponse::success(
+                                SetRegionRoleStateSuccess::mito(last_entry_id),
+                            ),
+                            Err(e) => {
+                                SetRegionRoleStateResponse::invalid_transition(BoxedError::new(e))
+                            }
+                        });
                         // Only a writable leader reclaims what a writer that died
                         // before it renamed its temporary file left behind.
                         #[cfg(feature = "hdfs-object-store")]
-                        if region_role_state == SettableRegionRoleState::Leader {
+                        if is_leader {
                             temp_file_sweeper::spawn_region_sweep(
                                 region.access_layer(),
                                 region_id,
@@ -1946,16 +2135,35 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                                 sweep_limiter,
                             );
                         }
+                        // The call commits outside the worker when it ends staging or backfills
+                        // metadata.
+                        handle_reload::notify_if_fenced(&request_sender, &region).await;
+                        return;
                     }
-                    Err(e) => {
-                        error!(e; "Failed to set region {} role state to {:?}", region_id, region_role_state);
-                        let _ = sender.send(SetRegionRoleStateResponse::invalid_transition(
-                            BoxedError::new(e),
-                        ));
-                    }
-                }
-                // The call commits outside the worker when it ends staging or backfills metadata.
+                };
                 handle_reload::notify_if_fenced(&request_sender, &region).await;
+                // The wait below needs only the last entry id.
+                drop(region);
+                debug!(
+                    "Region {} waits for its WAL through entry {}",
+                    region_id, last_entry_id
+                );
+                let response = tokio::select! {
+                    result = barrier.wait(last_entry_id) => match result {
+                        Ok(()) => SetRegionRoleStateResponse::success(
+                            SetRegionRoleStateSuccess::mito(last_entry_id),
+                        ),
+                        Err(e) => {
+                            error!(e; "Failed to wait for the WAL of region {} through entry {}", region_id, last_entry_id);
+                            SetRegionRoleStateResponse::invalid_transition(BoxedError::new(e))
+                        }
+                    },
+                    _ = sender.closed() => {
+                        debug!("Region {} stops waiting for its WAL: nobody waits for the reply", region_id);
+                        return;
+                    }
+                };
+                let _ = sender.send(response);
             });
         } else {
             let _ = sender.send(SetRegionRoleStateResponse::NotFound);
@@ -1964,6 +2172,20 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 }
 
 impl<S> RegionWorkerLoop<S> {
+    /// Installs a published edit and schedules maintenance for newly visible samples.
+    async fn apply_published_edit(
+        &mut self,
+        region: &MitoRegionRef,
+        edit: RegionEdit,
+        memtables_to_remove: &[MemtableId],
+    ) {
+        let published_indexes = !edit.series_indexes_to_add.is_empty();
+        region.apply_published_edit(edit, memtables_to_remove).await;
+        if published_indexes {
+            self.series_index_task_state.wake(region.region_id);
+        }
+    }
+
     /// Cleans up the worker.
     async fn clean(&mut self) {
         for (_, state) in self.tail_replays.values() {
@@ -2129,6 +2351,14 @@ impl WorkerListener {
         #[cfg(any(test, feature = "test"))]
         if let Some(listener) = &self.listener {
             listener.on_tail_lease_check(_region_id);
+        }
+    }
+
+    /// A replay waits for a permit.
+    pub(crate) fn on_replay_permit_wait(&self, _region_id: RegionId) {
+        #[cfg(any(test, feature = "test"))]
+        if let Some(listener) = &self.listener {
+            listener.on_replay_permit_wait(_region_id);
         }
     }
 
@@ -2434,7 +2664,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_worker_group_start_stop() {
-        for (enabled, existing_index) in [(false, false), (true, false), (false, true)] {
+        for existing_index in [false, true] {
             // Use a fresh WAL directory for each case: stopping workers does not stop the log store.
             let env = TestEnv::with_prefix("group-stop").await;
             let root = env.data_home().join("series_index");
@@ -2447,15 +2677,14 @@ mod tests {
             let group = env
                 .create_worker_group(MitoConfig {
                     num_workers: 4,
-                    experimental_enable_series_index: enabled,
+
                     experimental_series_index_maintenance_interval: Duration::from_secs(3600),
                     ..Default::default()
                 })
                 .await;
 
             for worker in &group.workers {
-                assert_eq!(worker.series_index_task_state.is_some(), enabled);
-                assert_eq!(worker.series_index_handle.lock().await.is_some(), enabled);
+                assert!(worker.series_index_handle.lock().await.is_some());
             }
             assert_eq!(root.is_dir(), existing_index);
             if existing_index {

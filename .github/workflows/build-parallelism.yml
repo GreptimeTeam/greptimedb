@@ -1,0 +1,47 @@
+name: Build parallelism
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-parallelism-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  report:
+    name: Cargo dependency report (advisory)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - id: base
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      # The default pull_request checkout includes the same base as the PR merge.
+      - id: candidate
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          path: candidate
+          persist-credentials: false
+      - name: Compare normal dependencies of cmd
+        id: report
+        if: steps.base.outcome == 'success' && steps.candidate.outcome == 'success'
+        continue-on-error: true
+        run: |
+          python3 candidate/.github/ci/tests/test_build_parallelism.py
+          python3 candidate/.github/ci/build_parallelism.py base candidate
+      - name: Report unavailable comparison
+        if: ${{ !cancelled() && steps.report.outcome != 'success' }}
+        run: |
+          echo "::warning::Build parallelism check could not finish. See the workflow logs."
+          echo "Build parallelism report unavailable. See the workflow logs." >> "$GITHUB_STEP_SUMMARY"

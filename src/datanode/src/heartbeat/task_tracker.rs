@@ -14,7 +14,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use snafu::ResultExt;
@@ -102,28 +101,6 @@ impl<T: Send + Sync + Clone> RegisterResult<T> {
     }
 }
 
-/// The result of waiting.
-pub(crate) enum WaitResult<T> {
-    Timeout,
-    Finish(Result<T>),
-}
-
-#[cfg(test)]
-impl<T> WaitResult<T> {
-    /// Returns true if it's [WaitResult::Timeout].
-    pub(crate) fn is_timeout(&self) -> bool {
-        matches!(self, WaitResult::Timeout)
-    }
-
-    /// Into the [WaitResult::Timeout] if it's.
-    pub(crate) fn into_finish(self) -> Option<Result<T>> {
-        match self {
-            WaitResult::Timeout => None,
-            WaitResult::Finish(result) => Some(result),
-        }
-    }
-}
-
 impl<T: Send + Sync + Clone + 'static> TaskTracker<T> {
     /// Returns an empty [AsyncTaskTracker].
     pub(crate) fn new() -> Self {
@@ -132,19 +109,7 @@ impl<T: Send + Sync + Clone + 'static> TaskTracker<T> {
         }
     }
 
-    /// Waits for a [RegisterResult] and returns a [WaitResult].
-    pub(crate) async fn wait(
-        &self,
-        watcher: &mut TaskWatcher<T>,
-        timeout: Duration,
-    ) -> WaitResult<T> {
-        match tokio::time::timeout(timeout, wait(watcher)).await {
-            Ok(result) => WaitResult::Finish(result),
-            Err(_) => WaitResult::Timeout,
-        }
-    }
-
-    /// Waits for a [RegisterResult] and returns a [WaitResult].
+    /// Waits until the task of a [RegisterResult] finishes.
     pub(crate) async fn wait_until_finish(&self, watcher: &mut TaskWatcher<T>) -> Result<T> {
         wait(watcher).await
     }
@@ -196,7 +161,6 @@ impl<T: Send + Sync + Clone + 'static> TaskTracker<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
 
     use store_api::storage::RegionId;
     use tokio::sync::oneshot;
@@ -248,37 +212,5 @@ mod tests {
             )
             .await;
         assert!(result.is_running());
-    }
-
-    #[tokio::test]
-    async fn test_async_task_tracker_wait_timeout() {
-        let tracker = TaskTracker::<TestResult>::new();
-        let region_id = RegionId::new(1024, 1);
-        let (tx, rx) = oneshot::channel::<()>();
-
-        let result = tracker
-            .try_register(
-                region_id,
-                Box::pin(async move {
-                    let _ = rx.await;
-                    Ok(TestResult { value: 1024 })
-                }),
-            )
-            .await;
-
-        let mut watcher = result.into_watcher();
-        let result = tracker.wait(&mut watcher, Duration::from_millis(100)).await;
-        assert!(result.is_timeout());
-
-        // Triggers first future return.
-        tx.send(()).unwrap();
-        let result = tracker
-            .wait(&mut watcher, Duration::from_millis(100))
-            .await
-            .into_finish()
-            .unwrap()
-            .unwrap();
-        assert_eq!(TestResult { value: 1024 }, result);
-        assert!(tracker.watcher(region_id).await.is_none());
     }
 }

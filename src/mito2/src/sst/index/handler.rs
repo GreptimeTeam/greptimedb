@@ -16,13 +16,14 @@
 
 pub(crate) mod builtin;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use common_error::ext::BoxedError;
 use datatypes::arrow::record_batch::RecordBatch;
-use index::target::IndexTarget;
+use index::target::{IndexTarget, JsonPathTarget};
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::ColumnId;
 
@@ -61,6 +62,8 @@ pub struct PlanContext<'a> {
     pub existing_indexes: &'a [ColumnIndexMetadata],
 }
 
+pub(crate) type SkippedJsonPaths = BTreeMap<IndexKind, BTreeSet<JsonPathTarget>>;
+
 /// Inputs for constructing all of one handler's indexes in a single output file.
 pub struct BuildContext<'a> {
     /// Shared output schema.
@@ -87,6 +90,19 @@ pub struct BuildContext<'a> {
     pub row_group_size: Option<usize>,
     /// Exact row count when rebuilding an existing SST; unknown for compaction outputs.
     pub output_rows: Option<u64>,
+    /// Physical JSON paths excluded from this file's rebuild, grouped by index kind.
+    pub(crate) skipped_json_paths: &'a SkippedJsonPaths,
+}
+
+impl BuildContext<'_> {
+    pub(crate) fn should_skip(&self, kind: IndexKind, target: &IndexTarget) -> bool {
+        let IndexTarget::JsonPath(path) = target else {
+            return false;
+        };
+        self.skipped_json_paths
+            .get(&kind)
+            .is_some_and(|paths| paths.contains(path))
+    }
 }
 
 /// Shared plugin installed by the embedding application.
@@ -123,6 +139,11 @@ pub trait PlannedIndex: Send + Sync + Debug {
     /// Requested column formats. Every entry kind must belong to this plan.
     fn entries(&self) -> &[PlanEntry];
 
+    /// Built-in JSON paths whose physical type must be checked when rebuilding an SST.
+    fn json_path_indexes(&self) -> Box<dyn Iterator<Item = (IndexKind, &JsonPathTarget)> + '_> {
+        Box::new(std::iter::empty())
+    }
+
     /// Prepares input reuse before any output batch is consumed.
     async fn build(
         &self,
@@ -136,6 +157,12 @@ pub trait PlannedIndex: Send + Sync + Debug {
     /// Whether building this plan can reuse persisted input summaries.
     /// Row-only plans do not require checking input object existence.
     fn needs_input_reuse(&self) -> bool {
+        false
+    }
+
+    /// Whether the creator can rebuild from sparse keys weighted by sample count.
+    /// Time-windowed sketches need individual timestamps and must leave this disabled.
+    fn supports_series_updates(&self) -> bool {
         false
     }
 
@@ -160,6 +187,17 @@ pub trait IndexCreator: Send {
 
     /// Borrows array data; cloning shared array handles is allowed.
     async fn update_flat(&mut self, batch: &RecordBatch) -> Result<(), BoxedError>;
+
+    /// Observe a retained sparse key with its original multiplicity. A key can
+    /// occur in several inputs. Only plans supporting series updates receive these.
+    fn update_series(&mut self, _key: &[u8], _count: u64) -> Result<(), BoxedError> {
+        Err(BoxedError::new(
+            crate::error::UnsupportedOperationSnafu {
+                err_msg: "index creator cannot consume series rows",
+            }
+            .build(),
+        ))
+    }
 
     /// Writes completed entries. Publication waits for the engine to close Puffin.
     /// The creator is dropped afterward, including on error, without calling its

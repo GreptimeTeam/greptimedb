@@ -360,7 +360,7 @@ fn check_show_warnings(query: &str, session: &SessionRef) -> Option<Output> {
 }
 
 // Check for SET or others query, this is the final check of the federated query.
-fn check_others(query: &str, _query_ctx: QueryContextRef) -> Option<Output> {
+fn check_others(query: &str) -> Option<Output> {
     if OTHER_NOT_SUPPORTED_STMT.is_match(query.as_bytes()) {
         return Some(Output::new_with_record_batches(RecordBatches::empty()));
     }
@@ -550,17 +550,17 @@ pub(crate) fn check(
         // First to check the query is like "select @@variables".
         check_select_variable(query, query_ctx.clone())
             .or_else(|| check_select_user_or_var(query, query_ctx.clone()))
-            .or_else(|| check_others(query, query_ctx))
+            .or_else(|| check_others(query))
     } else if keyword.eq_ignore_ascii_case("SHOW") {
         check_show_variables(query)
             .or_else(|| check_show_warnings(query, &session))
-            .or_else(|| check_others(query, query_ctx))
+            .or_else(|| check_others(query))
     } else if query.starts_with("/*!")
         || OTHER_LEADING_KEYWORDS
             .iter()
             .any(|k| k.eq_ignore_ascii_case(keyword))
     {
-        check_others(query, query_ctx)
+        check_others(query)
     } else {
         return None;
     };

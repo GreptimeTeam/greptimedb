@@ -20,6 +20,7 @@
 //! router does produce - raw, evaluated, aggregate state - is answered for, because every one of
 //! them is a value this crate holds.
 
+use std::any::Any;
 use std::sync::Arc;
 
 use common_query::series_frame::frame_schema_with;
@@ -47,20 +48,16 @@ fn the_raw_source_hands_its_chunks_over() {
     );
 }
 
-/// The answer is the operator itself, and `as_any` is how a caller says which one.
-///
-/// A downcast to `dyn SeriesExecutionPlan` is not expressible - [`Any::downcast_ref`] wants a sized
-/// target - so the trait exposes its object as `dyn Any` and a caller that wants the operator back
-/// names it. That is what makes the guard useful beyond a yes or no: a consumer holding the answer
-/// can still ask whether it was handed a source or a router.
+/// The answer is the operator itself: a caller upcasts it to `dyn Any` and names the operator it
+/// wants back, so a consumer holding the answer can still ask whether it was handed a source or a
+/// router.
 #[test]
 fn the_answer_is_the_operator_that_was_asked() {
     let source = raw_source(per_series_scan(1));
     let answered =
         series_execution_plan(source.as_ref()).expect("the raw source hands chunks over");
     assert!(
-        answered
-            .as_any()
+        (answered as &dyn Any)
             .downcast_ref::<RawSeriesSourceExec>()
             .is_some(),
         "the guard answered with the raw source it was asked about"
@@ -73,8 +70,7 @@ fn the_answer_is_the_operator_that_was_asked() {
     let answered = series_execution_plan(router.as_ref()).expect("a raw router hands chunks over");
     assert_eq!(
         2,
-        answered
-            .as_any()
+        (answered as &dyn Any)
             .downcast_ref::<SeriesRepartitionExec>()
             .expect("the guard answered with the router it was asked about")
             .outputs(),
@@ -129,8 +125,7 @@ fn every_content_a_router_publishes_is_handed_over() {
         let answered = series_execution_plan(router.as_ref())
             .unwrap_or_else(|| panic!("a router over {name} hands its publication over"));
         assert!(
-            answered
-                .as_any()
+            (answered as &dyn Any)
                 .downcast_ref::<SeriesRepartitionExec>()
                 .is_some(),
             "the answer over {name} is the router itself"

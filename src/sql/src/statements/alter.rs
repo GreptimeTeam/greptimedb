@@ -26,7 +26,7 @@ use sqlparser::ast::{DataType, Expr, Ident, ObjectName, TableConstraint};
 use sqlparser_derive::{Visit, VisitMut};
 
 use crate::statements::OptionMap;
-use crate::statements::create::{Column, Json2Options, Partitions};
+use crate::statements::create::{self, Column, Json2Options, Partitions};
 
 #[derive(Debug, Clone, PartialEq, Eq, Visit, VisitMut, Serialize)]
 pub struct AlterTable {
@@ -70,7 +70,8 @@ impl Display for AlterTable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let table_name = self.table_name();
         let alter_operation = self.alter_operation();
-        write!(f, r#"ALTER TABLE {table_name} {alter_operation}"#)
+        write!(f, "ALTER TABLE {table_name} {alter_operation}")?;
+        self.options.write_with_clause(f)
     }
 }
 
@@ -203,13 +204,27 @@ impl Display for RepartitionOperation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Visit, VisitMut, Serialize)]
 pub enum SetIndexOperation {
+    Mg {
+        column_name: Ident,
+        capacity: u32,
+    },
+    Kll {
+        column_name: Ident,
+        capacity: u16,
+    },
+    Hll {
+        column_name: Ident,
+        precision: u8,
+    },
     /// `MODIFY COLUMN <column_name> SET FULLTEXT INDEX [WITH <options>]`
     Fulltext {
         column_name: Ident,
         options: FulltextOptions,
     },
     /// `MODIFY COLUMN <column_name> SET INVERTED INDEX`
-    Inverted { column_name: Ident },
+    Inverted {
+        column_name: Ident,
+    },
     /// `MODIFY COLUMN <column_name> SET SKIPPING INDEX`
     Skipping {
         column_name: Ident,
@@ -219,12 +234,27 @@ pub enum SetIndexOperation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Visit, VisitMut, Serialize)]
 pub enum UnsetIndexOperation {
+    Mg {
+        column_name: Ident,
+    },
+    Kll {
+        column_name: Ident,
+    },
+    Hll {
+        column_name: Ident,
+    },
     /// `MODIFY COLUMN <column_name> UNSET FULLTEXT INDEX`
-    Fulltext { column_name: Ident },
+    Fulltext {
+        column_name: Ident,
+    },
     /// `MODIFY COLUMN <column_name> UNSET INVERTED INDEX`
-    Inverted { column_name: Ident },
+    Inverted {
+        column_name: Ident,
+    },
     /// `MODIFY COLUMN <column_name> UNSET SKIPPING INDEX`
-    Skipping { column_name: Ident },
+    Skipping {
+        column_name: Ident,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Visit, VisitMut, Serialize)]
@@ -309,12 +339,30 @@ impl Display for AlterTableOperation {
                     column_name,
                     options,
                 } => {
-                    write!(
-                        f,
-                        "MODIFY COLUMN {column_name} SET FULLTEXT INDEX WITH(analyzer={0}, case_sensitive={1}, backend={2})",
-                        options.analyzer, options.case_sensitive, options.backend
-                    )
+                    write!(f, "MODIFY COLUMN {column_name} SET ")?;
+                    create::write_fulltext_index(f, options)
                 }
+                SetIndexOperation::Hll {
+                    column_name,
+                    precision,
+                } => write!(
+                    f,
+                    "MODIFY COLUMN {column_name} SET HLL INDEX WITH(precision={precision})"
+                ),
+                SetIndexOperation::Kll {
+                    column_name,
+                    capacity,
+                } => write!(
+                    f,
+                    "MODIFY COLUMN {column_name} SET KLL INDEX WITH(capacity={capacity})"
+                ),
+                SetIndexOperation::Mg {
+                    column_name,
+                    capacity,
+                } => write!(
+                    f,
+                    "MODIFY COLUMN {column_name} SET MG INDEX WITH(capacity={capacity})"
+                ),
                 SetIndexOperation::Inverted { column_name } => {
                     write!(f, "MODIFY COLUMN {column_name} SET INVERTED INDEX")
                 }
@@ -322,16 +370,22 @@ impl Display for AlterTableOperation {
                     column_name,
                     options,
                 } => {
-                    write!(
-                        f,
-                        "MODIFY COLUMN {column_name} SET SKIPPING INDEX WITH(granularity={0}, index_type={1})",
-                        options.granularity, options.index_type
-                    )
+                    write!(f, "MODIFY COLUMN {column_name} SET ")?;
+                    create::write_skipping_index(f, options)
                 }
             },
             AlterTableOperation::UnsetIndex { options } => match options {
                 UnsetIndexOperation::Fulltext { column_name } => {
                     write!(f, "MODIFY COLUMN {column_name} UNSET FULLTEXT INDEX")
+                }
+                UnsetIndexOperation::Hll { column_name } => {
+                    write!(f, "MODIFY COLUMN {column_name} UNSET HLL INDEX")
+                }
+                UnsetIndexOperation::Kll { column_name } => {
+                    write!(f, "MODIFY COLUMN {column_name} UNSET KLL INDEX")
+                }
+                UnsetIndexOperation::Mg { column_name } => {
+                    write!(f, "MODIFY COLUMN {column_name} UNSET MG INDEX")
                 }
                 UnsetIndexOperation::Inverted { column_name } => {
                     write!(f, "MODIFY COLUMN {column_name} UNSET INVERTED INDEX")
@@ -453,6 +507,60 @@ mod tests {
     use crate::parser::{ParseOptions, ParserContext};
     use crate::statements::create::Json2Options;
     use crate::statements::statement::Statement;
+
+    fn parse_statement(sql: &str) -> Statement {
+        let mut statements =
+            ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
+                .unwrap();
+        assert_eq!(statements.len(), 1);
+        statements.remove(0)
+    }
+
+    #[test]
+    fn test_display_alter_table_partition_options() {
+        for operation in [
+            "PARTITION ON COLUMNS (a) (a < 10, a >= 10)",
+            "REPARTITION (a < 10) INTO (a < 5, a >= 5 AND a < 10)",
+            "SPLIT PARTITION (a < 10) INTO (a < 5, a >= 5 AND a < 10)",
+            "MERGE PARTITION (a < 5, a >= 5 AND a < 10)",
+        ] {
+            let sql = format!("ALTER TABLE t {operation}");
+            let plain = parse_statement(&sql).to_string();
+            assert!(!plain.contains(" WITH "));
+            let with_options =
+                parse_statement(&format!("{sql} WITH (WAIT = false, TIMEOUT = '25m')"));
+            let formatted = with_options.to_string();
+            assert_eq!(
+                formatted,
+                format!("{plain} WITH (timeout = '25m', wait = 'false')")
+            );
+            assert_eq!(parse_statement(&formatted).to_string(), formatted);
+        }
+    }
+
+    #[test]
+    fn test_display_alter_table_filtered_options() {
+        let stmt = parse_statement("ALTER TABLE t ADD COLUMN a INT WITH (wait = NULL)");
+        assert_eq!(stmt.to_string(), "ALTER TABLE t ADD COLUMN a INT");
+
+        let stmt = parse_statement("ALTER TABLE t ADD COLUMN a INT WITH (connection = 'secret')");
+        assert_eq!(
+            stmt.to_string(),
+            "ALTER TABLE t ADD COLUMN a INT WITH (connection = '******')"
+        );
+    }
+
+    #[test]
+    fn test_display_alter_table_index_options() {
+        for index in [
+            "FULLTEXT INDEX WITH (backend='bloom', granularity=1000, false_positive_rate=0.02)",
+            "FULLTEXT INDEX WITH (backend='tantivy')",
+            "SKIPPING INDEX WITH (type='BLOOM', granularity=8192, false_positive_rate=0.05)",
+        ] {
+            let statement = parse_statement(&format!("ALTER TABLE t MODIFY COLUMN a SET {index}"));
+            assert_eq!(parse_statement(&statement.to_string()), statement);
+        }
+    }
 
     #[test]
     fn test_display_alter() {
@@ -613,7 +721,7 @@ ALTER TABLE monitor RENAME monitor_new"#,
                 let new_sql = format!("\n{}", set);
                 assert_eq!(
                     r#"
-ALTER TABLE monitor MODIFY COLUMN a SET FULLTEXT INDEX WITH(analyzer=English, case_sensitive=false, backend=bloom)"#,
+ALTER TABLE monitor MODIFY COLUMN a SET FULLTEXT INDEX WITH (analyzer = 'English', case_sensitive = 'false', backend = 'bloom', granularity = '10240', false_positive_rate = '0.01')"#,
                     &new_sql
                 );
             }

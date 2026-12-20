@@ -26,7 +26,7 @@ use tests_integration::test_util::{
 };
 
 use crate::event_recorder_test_util::{
-    assert_eventually_eq, assert_procedure_actor, find_eventually_string,
+    assert_eventually_eq, assert_procedure_actor, find_submitted_procedure_id,
 };
 
 const TABLE_NAME: &str = "repartition_events";
@@ -280,25 +280,4 @@ ORDER BY source_region_id"#
 +-------------------+--------------+-------------+--------------------+----------+-----------------------------+--------------+------------------+----------------------+--------------------+------------------+----------------------+-------------+";
 
     assert_eventually_eq(instance, &query, expected).await;
-}
-
-async fn find_submitted_procedure_id(
-    instance: &Arc<frontend::instance::Instance>,
-    event_type: &str,
-    predicate: &str,
-) -> String {
-    find_eventually_string(
-        instance,
-        &format!(
-            r#"SELECT procedure_id
-FROM greptime_private.events
-WHERE type = '{event_type}'
-  AND json_path_match(procedure_trigger, '$.type == "Submitted"')
-  AND {predicate}
-ORDER BY timestamp DESC
-LIMIT 1"#
-        ),
-        "procedure_id",
-    )
-    .await
 }

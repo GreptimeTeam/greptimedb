@@ -53,9 +53,9 @@ use partition::manager::PartitionRuleManager;
 use pipeline::pipeline_operator::PipelineOperator;
 use query::QueryEngineFactory;
 use query::region_query::RegionQueryHandlerFactoryRef;
-use servers::batcher::table::TablePendingRowsBatcher;
-use servers::batcher::{BatchingProtocol, pending_rows_batch_sync_enabled};
-use servers::request_memory_limiter::ServerMemoryLimiter;
+use servers_api::batcher::table::TablePendingRowsBatcher;
+use servers_api::batcher::{BatchingProtocol, pending_rows_batch_sync_enabled};
+use servers_api::request_memory_limiter::ServerMemoryLimiter;
 use snafu::{OptionExt, ResultExt};
 
 use crate::error::{
@@ -64,7 +64,9 @@ use crate::error::{
 use crate::events::EventHandlerImpl;
 use crate::frontend::FrontendOptions;
 use crate::instance::Instance;
+use crate::instance::dashboard::StoredTableReaderImpl;
 use crate::instance::entity_graph::EntityGraphProviderImpl;
+use crate::instance::metadata_visibility::PermissionBasedVisibility;
 use crate::instance::otlp::TraceAuxCache;
 use crate::instance::query_option_value::build_query_option_value_provider;
 use crate::instance::region_query::FrontendRegionQueryHandler;
@@ -124,11 +126,9 @@ impl FrontendBuilder {
         self
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_test(
-        options: &FrontendOptions,
-        meta_client: meta_client::MetaClientRef,
-    ) -> Self {
+    /// Creates a test frontend with an in-memory catalog and metadata backend.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn new_test(options: &FrontendOptions, meta_client: meta_client::MetaClientRef) -> Self {
         use cache::{build_fundamental_cache_registry, with_default_composite_cache_registry};
         use common_meta::cache::LayeredCacheRegistryBuilder;
         use common_meta::kv_backend::memory::MemoryKvBackend;
@@ -373,6 +373,13 @@ impl FrontendBuilder {
             kv_catalog.set_query_option_value_provider(build_query_option_value_provider(
                 query_engine.clone(),
             ));
+            if let Some(checker) = plugins.get::<PermissionCheckerRef>() {
+                kv_catalog.set_stored_table_reader(Arc::new(StoredTableReaderImpl(
+                    Arc::downgrade(&query_engine),
+                )));
+                kv_catalog
+                    .set_metadata_visibility_provider(Arc::new(PermissionBasedVisibility(checker)));
+            }
         }
 
         let frontend_peer_addr = self.options.peer_addr();
@@ -464,7 +471,6 @@ impl FrontendBuilder {
                 })?;
                 info!(
                     max_bytes = config.max_bytes(),
-                    chunk = ?config.chunk(),
                     tail = ?config.tail(),
                     ttl = ?config.ttl(),
                     "PromQL rollup cache enabled"
@@ -491,13 +497,11 @@ impl FrontendBuilder {
             process_manager,
             slow_query_options: self.options.slow_query.clone(),
             influxdb_default_merge_mode: self.options.influxdb.default_merge_mode,
-            auto_create_physical_table_timestamp_unit: self
-                .options
-                .auto_create_physical_table_timestamp_unit,
             trace_ingest_chunk_size: self.options.otlp.trace_ingest_chunk_size,
             trace_aux_cache: TraceAuxCache::new(self.options.otlp.trace_aux_cache_size.as_bytes()),
             trace_aux_limiter,
             otlp_resource_info: self.options.otlp.experimental_enable_resource_info,
+            otlp_store_exemplars: self.options.otlp.store_exemplars,
             suspend: Arc::new(AtomicBool::new(false)),
             promql_rollup_cache,
         })

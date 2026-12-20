@@ -20,9 +20,9 @@ use snafu::ResultExt;
 use tracing_appender::non_blocking::WorkerGuard;
 
 use crate::options::GlobalOptions;
-use crate::{App, Result, error};
+use crate::{BuiltinApp, Result, error};
+
 pub const APP_NAME: &str = "greptime-cli";
-use async_trait::async_trait;
 
 pub struct Instance {
     tool: Box<dyn Tool>,
@@ -44,8 +44,7 @@ impl Instance {
     }
 }
 
-#[async_trait]
-impl App for Instance {
+impl BuiltinApp for Instance {
     fn name(&self) -> &str {
         APP_NAME
     }
@@ -210,7 +209,9 @@ mod tests {
             "schema",
         ]);
         let mut cli_app = cli.build(LoggingOptions::default()).await?;
-        cli_app.start().await?;
+        let app: &mut dyn App = &mut cli_app;
+        assert!(!app.wait_signal());
+        app.run().await?;
 
         instance.stop().await?;
 

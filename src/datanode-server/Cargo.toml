@@ -1,0 +1,19 @@
+[package]
+name = "datanode-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+common-config.workspace = true
+datanode.workspace = true
+servers.workspace = true
+snafu.workspace = true
+
+[dev-dependencies]
+api.workspace = true
+datanode = { workspace = true, features = ["testing"] }
+tokio.workspace = true

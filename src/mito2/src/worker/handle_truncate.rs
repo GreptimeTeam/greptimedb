@@ -91,7 +91,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     timestamp_ms: None,
                 };
 
-                self.handle_manifest_truncate_action(region, truncate, sender);
+                self.handle_manifest_truncate_action(region, truncate, Vec::new(), sender);
             }
             RegionTruncateRequest::Unflushed => {
                 let memtables = &version_data.version.memtables;
@@ -161,7 +161,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 );
 
                 // this could happen if all files are not fully contained in the time ranges
-                if files_to_truncate.is_empty() {
+                if files_to_truncate.is_empty()
+                    && version_data.version.options.sst_format
+                        != Some(crate::sst::FormatType::Narthex)
+                {
                     info!("No files to truncate in region {}", region_id);
                     // directly send success back as no files to truncate
                     // and no background notify is needed
@@ -175,7 +178,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     },
                     timestamp_ms: None,
                 };
-                self.handle_manifest_truncate_action(region, truncate, sender);
+                self.handle_manifest_truncate_action(region, truncate, time_ranges, sender);
             }
         };
     }
@@ -197,11 +200,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         region.switch_state_to_writable(RegionLeaderState::Truncating);
 
         match truncate_result.result {
-            Ok(()) => {
+            Ok(indexes) => {
                 // Applies the truncate action to the region.
                 region
                     .version_control
-                    .truncate(truncate_result.kind.clone());
+                    .truncate(truncate_result.kind.clone(), indexes);
             }
             Err(e) => {
                 // Unable to truncate the region.

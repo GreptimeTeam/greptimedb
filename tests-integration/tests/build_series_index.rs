@@ -26,7 +26,6 @@ use tests_integration::test_util::{
 
 fn config() -> MitoConfig {
     MitoConfig {
-        experimental_enable_series_index: true,
         experimental_series_index_maintenance_interval: Duration::from_secs(3600),
         ..Default::default()
     }
@@ -55,7 +54,6 @@ async fn exercise_admin(frontend: &Arc<Instance>) {
     "#,
     )
     .await;
-    // The default build threshold is four SSTs per window.
     for timestamp in [1000, 2000, 3000, 4000] {
         execute_sql(
             frontend,
